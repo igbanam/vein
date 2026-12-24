@@ -868,7 +868,8 @@ pub service Store {
 pub layer Store.Memory(config: Config): Store needs { std.sys.Clock }
 pub layer Store.Null: Store
 // vein.cache.db:    pub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log }
-// vein.cache.redis: pub layer vein.cache.Store.Redis(config): vein.cache.Store needs { ... }
+// vein.cache.redis: pub layer vein.cache.Store.Redis(config: vein.cache.redis.Config): vein.cache.Store needs { ... }
+// vein.cache.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cache:" }
 
 pub fn fetch<T: bind.Pack>(key: str, ttl: Option<std.time.Duration>, compute: () -> T from { compute } fails E) -> T
     needs { Store } fails E
@@ -876,7 +877,8 @@ pub fn read_as<T: bind.Pack>(key: str) -> Option<T> needs { Store }
 pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>) needs { Store }
 ```
 
-`vein.cache.db` also exposes `schema_sql(dialect)`.
+`vein.cache.db` also exposes `schema_sql(dialect: sql.Dialect) -> str`. It has no `Config`, because
+`Store.Db` takes no argument (WP-02 ruling).
 
 ## 15. `vein.assets`
 
@@ -917,7 +919,8 @@ namespace vein.turbo
 @derive(Copy, Eq, Show)
 pub enum Action { Append, Prepend, Replace, Update, Remove, Before, After, Refresh }
 
-pub fn frame(id: str, move body: vein.html.Markup, attrs: [(str, str)] = []) -> vein.html.Markup
+/// `attrs` is a `Vec`: a defaulted slice parameter is refused at each call that omits it (WP-02 ruling).
+pub fn frame(id: str, move body: vein.html.Markup, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn stream(action: Action, target: str, move body: vein.html.Markup) -> vein.html.Markup
 pub fn respond(streams: [vein.html.Markup]) -> http.Response
 /// The Turbo stream-source tag for a signed SSE URL.
@@ -1104,7 +1107,8 @@ pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
 // vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
 // vein.cable.pg.Config { pub channel: str = "vein_cable" }
-// vein.cable.redis.Config { pub url: str = "redis://127.0.0.1:6379", pub prefix: str = "vein:cable:" }
+// vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
+//   (`url` may embed a password; ruling P33)
 
 /// The `@derive(http.Api)` service with the SSE (and later WebSocket) endpoints; the app mounts it.
 pub service Streams { ... }                       // frozen as `pub service Streams {}`; operations in WP-34
@@ -1127,7 +1131,8 @@ namespace vein.testing
 pub struct Browser { priv jar: http.CookieJar, priv last: Option<Reply> }
 /// What the browser got back.
 pub struct Reply { pub status: u16, pub body: str, priv headers: ... }
-pub fn Browser.new() -> Browser
+/// The jar's hashing key comes from `std.sys.Random`, as upstream `http.CookieJar.new` needs (ruling P36).
+pub fn Browser.new() -> Browser needs { std.sys.Random } fails { std.sys.IoError }
 pub fn Browser.get(mut b: Browser, target: str) -> Reply needs { http.App, std.sys.Clock }
 pub fn Browser.post(mut b: Browser, target: str, form: [(str, str)]) -> Reply needs { http.App, std.sys.Clock }
 /// Fill and submit the form matching `form_css` on the last reply, including its hidden fields.
