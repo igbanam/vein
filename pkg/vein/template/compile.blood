@@ -1,24 +1,181 @@
 namespace vein.template
 
-/// Compile every template of an app into one unit per folder. Namespace: `<app>.views.<folder>`.
+/// Compile every template of an app into one unit per folder. Namespace: `<app>.views.<folder>`,
+/// path `gen/views/<folder>.blood`; `admin/posts/index.html.vein` goes to
+/// `gen/views/admin/posts.blood` and `<app>.views.admin.posts`.
 /// The generated functions call `vein.html.begin`, `Builder.lit`, `Builder.val` and
 /// `Builder.finish` directly.
-// pending: WP-1B
+///
+/// Output is deterministic: units in path order, functions in template-path order, the same
+/// bytes for the same templates whatever their order in `sources`. Fails `BadName` for a name
+/// `kind_of` or `function_name` refuses, a template directly under app/views, a folder name that
+/// is not `[a-z][a-z0-9_]*` (or is a Blood keyword), or two templates with one function name in
+/// a folder; the scanner's errors for a malformed template; and `UnsafeHole` with the template
+/// line of the first hole of an `.html.vein` template that `vein.html.audit` reports.
+///
+/// Limits: the audit reads the literal text in source order and does not follow code, so a hole
+/// whose position depends on a branch is checked on the text as written; the run-time builder
+/// stays the second check, and the URL scheme rule is enforced only there. The generated
+/// function binds `b` (html) or `out` (text): a template must not use those names.
+/// `app` is copied into the namespace as given.
 pub fn compile(app: str, sources: [Source]) -> Vec<Unit> fails { Error } {
-    assert false
-    []
+    let order: Vec<u64> = []
+    for i in 0..sources.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => std.text.cmp(sources[a].path, sources[b].path) }
+    let compiled: Vec<Compiled> = []
+    let folders: Vec<str> = []
+    let names: Set<str> = Set.new()
+    for i in order {
+        let source = sources[i]
+        let path = source.path.clone()
+        let kind = kind_of(path)?
+        let name = function_name(path)?
+        let folder = folder_of(path)?
+        let key = folder.clone()
+        key.push(":")
+        key.push(name)
+        if !names.insert(key) { fail .BadName { path } }
+        let parsed = scan(path, source.text)?
+        if kind == .Html { check_holes(path, parsed)? }
+        if !folders.contains(folder) { folders.push(folder.clone()) }
+        compiled.push(Compiled {
+            path: path.clone()
+            folder: folder.clone()
+            kind
+            name
+            header_line: header_line(source.text)
+            parsed
+            digest: digest(source.text)
+        })
+    }
+    folders.sort_by { a, b => std.text.cmp(unit_path(a), unit_path(b)) }
+    let units: Vec<Unit> = []
+    for folder in folders {
+        let fns: Vec<Compiled> = []
+        for k in 0..compiled.len() {
+            if compiled[k].folder == folder {
+                fns.push(take_compiled(mut compiled, k))
+            }
+        }
+        let space = app.clone()
+        space.push(".views.")
+        space.push(folder.replace("/", "."))
+        let w = emit_unit(space, fns)
+        let Writer { out, map, line: _ } = w
+        units.push(Unit { path: unit_path(folder), blood: out, map })
+    }
+    units
 }
 
-/// The template path and line for a line of generated source, from a unit's map.
-// pending: WP-1B
+// Moves one compiled template out, leaving an empty one with a path that matches no folder.
+priv fn take_compiled(mut all: Vec<Compiled>, k: u64) -> Compiled {
+    let empty = Compiled {
+        path: ""
+        folder: ""
+        kind: .Text
+        name: ""
+        header_line: 0
+        parsed: Parsed { params: "", needs: "", fails: "", pieces: [] }
+        digest: ""
+    }
+    std.mem.replace(mut all[k], empty)
+}
+
+priv fn unit_path(folder: str) -> str { "gen/views/$folder.blood" }
+
+// The folder part of a template path: every segment `[a-z][a-z0-9_]*` and not a keyword.
+priv fn folder_of(path: str) -> str fails { Error } {
+    let end = last_segment_start(path)
+    if end < 2 { fail .BadName { path: path.clone() } }
+    let folder = byte_range(path, 0, end - 1)
+    for segment in folder.split("/") {
+        if !is_name(segment) { fail .BadName { path: path.clone() } }
+    }
+    folder
+}
+
+// The template line of the first thing after leading white space: the `params` directive.
+priv fn header_line(text: str) -> u64 {
+    let line: u64 = 1
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\n' {
+            line = line.saturating_add(1)
+        } else if c != ' ' && c != '\t' && c != '\r' {
+            return line
+        }
+    }
+    line
+}
+
+// Replays the literal text around the holes through `vein.html.audit` and fails `UnsafeHole`
+// for the first hole it reports.
+priv fn check_holes(path: str, parsed: Parsed) fails { Error } {
+    let chunks: Vec<str> = []
+    let current: str = ""
+    let offsets: Vec<u64> = []
+    let lines: Vec<u64> = []
+    let at: u64 = 0
+    for piece in parsed.pieces {
+        match piece {
+            .Lit { text, .. } => {
+                current.push(text)
+                at = at.saturating_add(text.len())
+            }
+            .Hole { line, .. } => {
+                chunks.push(std.mem.take(mut current))
+                offsets.push(at)
+                lines.push(line)
+            }
+            .Code { .. } => {}
+        }
+    }
+    chunks.push(current)
+    let issues = vein.html.audit(chunks)
+    let .Some(issue) = issues.get_view(0) else { return }
+    let line: u64 = 0
+    for k in 0..offsets.len() {
+        if offsets[k] == issue.at {
+            line = lines[k]
+            break
+        }
+    }
+    fail .UnsafeHole { path: path.clone(), line, position: issue.position }
+}
+
+/// The template path and line for a line of generated source, from a unit's map: the entry for
+/// `generated_line`, or the nearest earlier entry when the next entry after it comes from the
+/// same template (so the line is inside that template's function). `None` for a line before the
+/// first entry, after the last, between two functions, or for a map it cannot read (a line
+/// without three tab-separated fields, a number it cannot read, lines not in rising order).
 pub fn locate(map: str, generated_line: u64) -> Option<(str, u64)> {
-    assert false
-    .None
+    let best: Option<(u64, str, u64)> = .None
+    let next_path: Option<str> = .None
+    let previous: u64 = 0
+    for row in map.split("\n") {
+        if row.is_empty() { continue }
+        let fields = row.split("\t")
+        if fields.len() != 3 { return .None }
+        let .Some(gen) = (try std.num.parse_u64(fields[0])).ok() else { return .None }
+        let .Some(tline) = (try std.num.parse_u64(fields[2])).ok() else { return .None }
+        if gen <= previous || fields[1].is_empty() { return .None }
+        previous = gen
+        if gen <= generated_line {
+            best = .Some((gen, fields[1].clone(), tline))
+        } else if next_path is .None {
+            next_path = .Some(fields[1].clone())
+        }
+    }
+    let .Some((gen, path, tline)) = best else { return .None }
+    if gen == generated_line { return .Some((path, tline)) }
+    let .Some(after) = next_path else { return .None }
+    if after == path { .Some((path, tline)) } else { .None }
 }
 
-/// The digest written into generated source and checked by the app's freshness test.
-// pending: WP-1B
+/// The digest written into generated source and checked by the app's freshness test: the
+/// lower-case hex SHA-256 of the template text (an unkeyed digest).
 pub fn digest(text: str) -> str {
-    assert false
-    ""
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
 }

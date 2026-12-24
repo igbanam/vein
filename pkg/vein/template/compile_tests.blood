@@ -1,0 +1,162 @@
+namespace vein.template
+
+priv fn src(path: str, text: str) -> Source { Source { path: path.clone(), text: text.clone() } }
+
+// The 1-based number of the first line of `text` that contains `needle`, or 0.
+priv fn line_of(text: str, needle: str) -> u64 {
+    let n: u64 = 1
+    for line in text.lines() {
+        if line.contains(needle) { return n }
+        n += 1
+    }
+    0
+}
+
+priv const TINY: str = "<%@ params() %>\n<p>x</p>\n"
+
+test "two folders make two units, in path order" {
+    let units = compile("blog", [src("posts/show.html.vein", TINY), src("admin/posts/index.html.vein", TINY), src("mailers/welcome.text.vein", TINY)])?
+    assert units.len() == 3
+    assert units[0].path == "gen/views/admin/posts.blood"
+    assert units[1].path == "gen/views/mailers.blood"
+    assert units[2].path == "gen/views/posts.blood"
+}
+
+test "a nested folder is a nested namespace" {
+    let units = compile("blog", [src("admin/posts/index.html.vein", TINY)])?
+    assert units[0].blood.contains("namespace blog.views.admin.posts\n")
+}
+
+test "compiling twice gives the same bytes" {
+    let sources = [src("posts/show.html.vein", TINY), src("posts/index.html.vein", TINY), src("mailers/welcome.text.vein", TINY)]
+    let a = compile("blog", sources)?
+    let b = compile("blog", sources)?
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].blood == b[i].blood
+        assert a[i].map == b[i].map
+    }
+}
+
+test "the order of the sources does not change the output" {
+    let a = compile("blog", [src("posts/show.html.vein", TINY), src("posts/index.html.vein", TINY)])?
+    let b = compile("blog", [src("posts/index.html.vein", TINY), src("posts/show.html.vein", TINY)])?
+    assert a[0].blood == b[0].blood
+}
+
+test "no templates make no units" {
+    let none: Vec<Source> = []
+    assert compile("blog", none)?.is_empty()
+}
+
+test "a hole in an unsafe position is refused with its template line" {
+    let bad = "<%@ params(c: str) %>\n<p>ok</p>\n<p class=<%= c %>>x</p>\n"
+    assert (try compile("blog", [Source { path: "posts/bad.html.vein", text: bad }])).err() is .Some(.UnsafeHole { line: 3, position: .AttrUnquoted, .. })
+}
+
+test "the refused hole names its template path" {
+    let bad = "<%@ params(c: str) %>\n<p class=<%= c %>>x</p>\n"
+    assert (try compile("blog", [src("posts/bad.html.vein", bad)])).err() is .Some(.UnsafeHole { path: "posts/bad.html.vein", .. })
+}
+
+test "a hole inside script is refused" {
+    let bad = "<%@ params(c: str) %>\n<script>\nvar x = <%= c %>;\n</script>\n"
+    assert (try compile("blog", [src("posts/bad.html.vein", bad)])).err() is .Some(.UnsafeHole { line: 3, position: .RawText, .. })
+}
+
+test "the first unsafe hole is reported even after a safe one" {
+    let bad = "<%@ params(a: str, c: str) %>\n<p><%= a %></p>\n<p class=<%= c %>>x</p>\n<%= a %>"
+    assert (try compile("blog", [src("posts/bad.html.vein", bad)])).err() is .Some(.UnsafeHole { line: 3, .. })
+}
+
+test "a hole in an event handler value is refused" {
+    let bad = "<%@ params(c: str) %>\n<a onclick=\"go(<%= c %>)\">x</a>\n"
+    assert (try compile("blog", [src("posts/bad.html.vein", bad)])).err() is .Some(.UnsafeHole { line: 2, position: .RawText, .. })
+}
+
+test "holes in text and quoted values are accepted" {
+    let good = "<%@ params(c: str) %>\n<a href=\"/p/<%= c %>\" title=\"<%= c %>\"><%= c %></a>\n"
+    assert compile("blog", [src("posts/good.html.vein", good)])?.len() == 1
+}
+
+test "a text template is not audited" {
+    let text = "<%@ params(c: str) %>\n<p class=<%= c %>>\n"
+    assert compile("blog", [src("mailers/raw.text.vein", text)])?.len() == 1
+}
+
+test "a scan error in any template fails the compile" {
+    assert (try compile("blog", [src("posts/show.html.vein", TINY), src("posts/bad.html.vein", "<p>")])).err() is .Some(.MissingParams { path: "posts/bad.html.vein" })
+}
+
+test "a template directly under the views folder is refused" {
+    assert (try compile("blog", [src("show.html.vein", TINY)])).err() is .Some(.BadName { path: "show.html.vein" })
+}
+
+test "a folder name that is not a blood name is refused" {
+    for bad in ["Posts/show.html.vein", "posts-x/show.html.vein", "fn/show.html.vein", "/show.html.vein", "a//show.html.vein", "../show.html.vein", "admin/2x/show.html.vein"] {
+        assert (try compile("blog", [src(bad, TINY)])).err() is .Some(.BadName { .. })
+    }
+}
+
+test "two templates with one function name in a folder are refused" {
+    assert (try compile("blog", [src("posts/show.text.vein", TINY), src("posts/show_text.html.vein", TINY)])).err() is .Some(.BadName { .. })
+}
+
+test "one function name in two folders is fine" {
+    assert compile("blog", [src("posts/show.html.vein", TINY), src("users/show.html.vein", TINY)])?.len() == 2
+}
+
+test "a generated line maps back to its template line" {
+    let units = compile("blog", [src("posts/show.html.vein", "<%@ params(post: blog.Post, page: vein.view.Page) %>\n<%@ needs { vein.i18n.Catalog } %>\n<h1><%= post.title %></h1>\n")])?
+    assert locate(units[0].map, line_of(units[0].blood, "b.val(post.title)")) == .Some(("posts/show.html.vein", 3))
+    assert locate(units[0].map, 1) is .None
+    assert locate("not a map", 5) is .None
+}
+
+test "a line after the last function maps to nothing" {
+    let units = compile("blog", [src("posts/show.html.vein", TINY)])?
+    assert locate(units[0].map, line_of(units[0].blood, "DIGEST_SHOW")) is .None
+}
+
+test "a line between two functions maps to nothing" {
+    let units = compile("blog", [src("posts/index.html.vein", TINY), src("posts/show.html.vein", TINY)])?
+    let gap = line_of(units[0].blood, "/// Generated from app/views/posts/show.html.vein") - 1
+    assert locate(units[0].map, gap) is .None
+}
+
+test "a line inside a function without an entry maps to the nearest earlier entry" {
+    let map = "4\ta/b.html.vein\t1\n6\ta/b.html.vein\t2\n"
+    assert locate(map, 5) == .Some(("a/b.html.vein", 1))
+}
+
+test "a line between entries of two templates maps to nothing" {
+    let map = "4\ta/b.html.vein\t1\n6\ta/c.html.vein\t2\n"
+    assert locate(map, 5) is .None
+}
+
+test "a code line of a text template maps to its template line" {
+    let units = compile("blog", [src("mailers/list.text.vein", "<%@ params(xs: [str]) %>\n<% for x in xs { %>\n- <%= x %>\n<% } %>\n")])?
+    assert locate(units[0].map, line_of(units[0].blood, "for x in xs {")) == .Some(("mailers/list.text.vein", 2))
+    assert locate(units[0].map, line_of(units[0].blood, "let h = x")) == .Some(("mailers/list.text.vein", 3))
+}
+
+test "a map with entries out of order cannot be read" {
+    assert locate("6\ta/b.html.vein\t2\n4\ta/b.html.vein\t1\n", 6) is .None
+}
+
+test "a map line without three fields cannot be read" {
+    assert locate("4\ta/b.html.vein\n", 4) is .None
+}
+
+test "a map with a number too large to read cannot be read" {
+    assert locate("99999999999999999999999\ta/b.html.vein\t1\n", 4) is .None
+}
+
+test "an empty map maps nothing" {
+    assert locate("", 1) is .None
+}
+
+test "the digest is the sha-256 of the template text" {
+    assert digest("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
