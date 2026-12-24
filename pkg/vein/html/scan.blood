@@ -6,9 +6,18 @@ namespace vein.html
 // states, double- and single-quoted and unquoted values, comments and bogus comments, the
 // raw-text elements (`script`, `style`, `xmp`, `iframe`, `noembed`, `noframes`, `noscript`,
 // `plaintext`), the escapable raw-text elements (`title`, `textarea`), and the escaped and
-// double-escaped states inside `script`. Time is linear in the literal text; memory is constant:
-// tag and attribute names are kept to their first 32 bytes, which is longer than any name the
-// scanner looks for.
+// double-escaped states inside `script`.
+//
+// Foreign content: inside `svg` or `math` a browser switches the tokenizer to raw text only when
+// the element sits at an HTML integration point (`foreignObject`, `desc`, `title`, `mi`, ...), a
+// decision that needs the whole tree. The scanner does not build the tree. Instead, a raw-text
+// element that starts inside `svg` or `math` is ambiguous: the scanner reads on as ordinary
+// markup and, beside it, as raw text; every hole is refused until both readings meet at the
+// element's end tag. If they do not meet, or a second raw-text element or a CDATA section starts
+// while one reading is uncertain, the scanner is lost and refuses every later hole.
+//
+// Time is linear in the literal text; memory is constant: tag and attribute names are kept to
+// their first 32 bytes, which is longer than any name the scanner looks for.
 
 priv const NAME_LIMIT: u64 = 32
 
@@ -43,49 +52,75 @@ priv enum RawKind { Script, Style, Xmp, Iframe, Noembed, Noframes, Noscript, Tit
 @derive(Copy)
 priv enum ScriptEscape { Normal, Escaped, Double }
 
-// What a double-quoted value holds, decided by its attribute's name.
+// What a double-quoted value holds, decided by its element's and attribute's names.
 @derive(Copy)
 priv enum ValueKind { Plain, Url, Script }
 
-priv struct Scan {
-    priv mode: Mode
-    priv raw: RawKind
+// Raw text of one element, read until its end tag.
+@derive(Copy)
+priv struct RawScan {
+    priv kind: RawKind
     priv escape: ScriptEscape
     priv window: u64
     priv end_at: u64
+}
+
+priv struct Scan {
+    priv mode: Mode
+    priv raw: RawScan
     priv end_tag: bool
+    priv self_closing: bool
     priv name: std.bytes.Bytes
     priv attr: std.bytes.Bytes
     priv value: ValueKind
+    priv value_id: u64
+    priv bad_scheme: bool
     priv dashes: u64
     priv bang: bool
     priv fresh: bool
     priv url: UrlScan
+    priv svg_depth: u64
+    priv math_depth: u64
+    priv ambiguous: bool
+    priv shadow: RawScan
+    priv lost: bool
 }
 
 priv fn scan_new() -> Scan {
     Scan {
         mode: .Data
-        raw: .Script
-        escape: .Normal
-        window: 0
-        end_at: 0
+        raw: raw_new(.Script)
         end_tag: false
+        self_closing: false
         name: std.bytes.Bytes.new()
         attr: std.bytes.Bytes.new()
         value: .Plain
+        value_id: 0
+        bad_scheme: false
         dashes: 0
         bang: false
         fresh: false
         url: url_closed()
+        svg_depth: 0
+        math_depth: 0
+        ambiguous: false
+        shadow: raw_new(.Script)
+        lost: false
     }
 }
 
 /// Where a hole placed now would sit.
 priv fn scan_position(s: Scan) -> Position {
+    if s.lost { return .RawText }
+    let p = scan_markup_position(s)
+    if s.ambiguous && writable(p) { .RawText } else { p }
+}
+
+// The position by the ordinary reading alone.
+priv fn scan_markup_position(s: Scan) -> Position {
     match s.mode {
         .Data => .Text
-        .Raw => match s.raw {
+        .Raw => match s.raw.kind {
             .Title => .Text
             .Textarea => .Text
             _ => .RawText
@@ -106,6 +141,16 @@ priv fn scan_position(s: Scan) -> Position {
     }
 }
 
+/// The double-quoted value the scanner is in, or was last in: one number per value.
+priv fn scan_value_id(s: Scan) -> u64 { s.value_id }
+
+/// True once since the last call when literal text closed a disallowed scheme in a URL value.
+priv fn scan_take_bad_scheme(mut s: Scan) -> bool {
+    let bad = s.bad_scheme
+    s.bad_scheme = false
+    bad
+}
+
 /// Advances over literal text of the template.
 priv fn scan_advance(mut s: Scan, text: str) {
     for i in 0..text.len() {
@@ -113,7 +158,21 @@ priv fn scan_advance(mut s: Scan, text: str) {
     }
 }
 
+/// Advances over one byte of literal text.
 priv fn scan_step(mut s: Scan, c: u8) {
+    if s.lost { return }
+    let was_ambiguous = s.ambiguous
+    scan_byte(mut s, c)
+    if was_ambiguous && s.ambiguous && !s.lost && raw_feed(mut s.shadow, c) {
+        // The raw reading has just read the element's end tag; the ordinary reading must have
+        // read the same end tag, or the two have parted.
+        let meets = s.end_tag && same(s.name.view_of(), raw_name(s.shadow.kind))
+            && (s.mode is .Data || s.mode is .BeforeAttrName || s.mode is .SelfClosing)
+        if meets { s.ambiguous = false } else { s.lost = true }
+    }
+}
+
+priv fn scan_byte(mut s: Scan, c: u8) {
     match s.mode {
         .Data => if c == '<' { s.mode = .TagOpen }
         .Raw => scan_raw_byte(mut s, c)
@@ -129,7 +188,7 @@ priv fn scan_step(mut s: Scan, c: u8) {
                 s.mode = .BogusComment
             } else {
                 s.mode = .Data
-                scan_step(mut s, c)
+                scan_byte(mut s, c)
             }
         }
         .EndTagOpen => {
@@ -203,8 +262,8 @@ priv fn scan_step(mut s: Scan, c: u8) {
             if c == '"' {
                 s.mode = .AfterAttrValue
                 s.url = url_closed()
-            } else {
-                let _ = url_feed(mut s.url, c)
+            } else if !url_feed(mut s.url, c) {
+                s.bad_scheme = true
             }
         }
         .AttrValueSingle => if c == '\'' { s.mode = .AfterAttrValue }
@@ -224,23 +283,27 @@ priv fn scan_step(mut s: Scan, c: u8) {
                 scan_emit(mut s)
             } else {
                 s.mode = .BeforeAttrName
-                scan_step(mut s, c)
+                scan_byte(mut s, c)
             }
         }
         .SelfClosing => {
             if c == '>' {
+                s.self_closing = true
                 scan_emit(mut s)
             } else {
                 s.mode = .BeforeAttrName
-                scan_step(mut s, c)
+                scan_byte(mut s, c)
             }
         }
         .BangOpen => {
             if c == '-' {
                 s.mode = .BangDash
             } else {
+                // `<![CDATA[` is a CDATA section in foreign content and a bogus comment
+                // elsewhere; inside `svg` or `math` the scanner cannot tell which.
+                if c == '[' && scan_in_foreign(s) { s.lost = true }
                 s.mode = .BogusComment
-                scan_step(mut s, c)
+                scan_byte(mut s, c)
             }
         }
         .BangDash => {
@@ -251,7 +314,7 @@ priv fn scan_step(mut s: Scan, c: u8) {
                 s.fresh = true
             } else {
                 s.mode = .BogusComment
-                scan_step(mut s, c)
+                scan_byte(mut s, c)
             }
         }
         .Comment => scan_comment_byte(mut s, c)
@@ -259,9 +322,12 @@ priv fn scan_step(mut s: Scan, c: u8) {
     }
 }
 
+priv fn scan_in_foreign(s: Scan) -> bool { s.svg_depth > 0 || s.math_depth > 0 }
+
 priv fn scan_start_name(mut s: Scan, end_tag: bool, c: u8) {
     s.mode = .TagName
     s.end_tag = end_tag
+    s.self_closing = false
     s.name.clear()
     push_name(mut s.name, c)
 }
@@ -274,8 +340,10 @@ priv fn scan_start_attr(mut s: Scan, c: u8) {
 
 priv fn scan_start_value(mut s: Scan) {
     s.mode = .AttrValueDouble
+    s.value_id = s.value_id.saturating_add(1)
+    let tag = s.name.view_of()
     let name = s.attr.view_of()
-    if is_script_attribute(name) {
+    if is_script_attribute(name) || loads_code(tag, name) {
         s.value = .Script
         s.url = url_closed()
     } else if is_url_attribute(name) {
@@ -287,41 +355,71 @@ priv fn scan_start_value(mut s: Scan) {
     }
 }
 
-// The end of a tag: an end tag returns to element text; a start tag of a raw-text element
-// enters its raw text. A self-closing slash does not matter, as in a browser.
+// The end of a tag. An end tag returns to element text and closes `svg` or `math`; a start tag
+// opens `svg` or `math` unless self-closing, and a start tag of a raw-text element enters its
+// raw text, or the ambiguous reading inside foreign content. A self-closing slash on any other
+// element does not matter, as in a browser.
 priv fn scan_emit(mut s: Scan) {
     s.mode = .Data
-    if s.end_tag { return }
     let name = s.name.view_of()
-    if same(name, "script") {
-        scan_enter_raw(mut s, .Script)
-    } else if same(name, "style") {
-        scan_enter_raw(mut s, .Style)
-    } else if same(name, "xmp") {
-        scan_enter_raw(mut s, .Xmp)
-    } else if same(name, "iframe") {
-        scan_enter_raw(mut s, .Iframe)
-    } else if same(name, "noembed") {
-        scan_enter_raw(mut s, .Noembed)
-    } else if same(name, "noframes") {
-        scan_enter_raw(mut s, .Noframes)
-    } else if same(name, "noscript") {
-        scan_enter_raw(mut s, .Noscript)
-    } else if same(name, "title") {
-        scan_enter_raw(mut s, .Title)
-    } else if same(name, "textarea") {
-        scan_enter_raw(mut s, .Textarea)
-    } else if same(name, "plaintext") {
-        s.mode = .Plaintext
+    if s.end_tag {
+        if same(name, "svg") && s.svg_depth > 0 {
+            s.svg_depth -= 1
+        } else if same(name, "math") && s.math_depth > 0 {
+            s.math_depth -= 1
+        }
+        return
+    }
+    if same(name, "svg") {
+        if !s.self_closing { s.svg_depth = s.svg_depth.saturating_add(1) }
+        return
+    }
+    if same(name, "math") {
+        if !s.self_closing { s.math_depth = s.math_depth.saturating_add(1) }
+        return
+    }
+    let foreign = scan_in_foreign(s)
+    if same(name, "plaintext") {
+        if foreign || s.ambiguous { s.lost = true } else { s.mode = .Plaintext }
+        return
+    }
+    let .Some(kind) = raw_kind_of(name) else { return }
+    if s.ambiguous {
+        s.lost = true
+    } else if foreign {
+        s.ambiguous = true
+        s.shadow = raw_new(kind)
+    } else {
+        s.mode = .Raw
+        s.raw = raw_new(kind)
     }
 }
 
-priv fn scan_enter_raw(mut s: Scan, kind: RawKind) {
-    s.mode = .Raw
-    s.raw = kind
-    s.escape = .Normal
-    s.window = 0
-    s.end_at = 0
+priv fn raw_kind_of(name: [u8]) -> Option<RawKind> {
+    if same(name, "script") { return .Some(.Script) }
+    if same(name, "style") { return .Some(.Style) }
+    if same(name, "xmp") { return .Some(.Xmp) }
+    if same(name, "iframe") { return .Some(.Iframe) }
+    if same(name, "noembed") { return .Some(.Noembed) }
+    if same(name, "noframes") { return .Some(.Noframes) }
+    if same(name, "noscript") { return .Some(.Noscript) }
+    if same(name, "title") { return .Some(.Title) }
+    if same(name, "textarea") { return .Some(.Textarea) }
+    .None
+}
+
+priv fn raw_name(kind: RawKind) -> str {
+    match kind {
+        .Script => "script"
+        .Style => "style"
+        .Xmp => "xmp"
+        .Iframe => "iframe"
+        .Noembed => "noembed"
+        .Noframes => "noframes"
+        .Noscript => "noscript"
+        .Title => "title"
+        .Textarea => "textarea"
+    }
 }
 
 priv fn end_tag_of(kind: RawKind) -> str {
@@ -338,6 +436,8 @@ priv fn end_tag_of(kind: RawKind) -> str {
     }
 }
 
+priv fn raw_new(kind: RawKind) -> RawScan { RawScan { kind, escape: .Normal, window: 0, end_at: 0 } }
+
 // The last bytes seen, lower-cased, eight to a word: "<!-", "--" and "<script".
 priv const OPEN_COMMENT_START: u64 = 0x3C212D
 priv const TWO_DASHES: u64 = 0x2D2D
@@ -346,46 +446,55 @@ priv const LOW_2: u64 = 0xFFFF
 priv const LOW_3: u64 = 0xFF_FFFF
 priv const LOW_7: u64 = 0x00FF_FFFF_FFFF_FFFF
 
-priv fn scan_raw_byte(mut s: Scan, c: u8) {
+/// Feeds one byte of raw text; true when this byte ends the element: it follows `</name` and is
+/// white space, `/` or `>`, outside a double-escaped script.
+priv fn raw_feed(mut r: RawScan, c: u8) -> bool {
     let lc = lower(c)
-    let target = end_tag_of(s.raw)
-    let script = s.raw is .Script
-    if s.end_at == target.len() && is_tag_end(c) {
-        if script && s.escape is .Double {
-            s.escape = .Escaped
+    let target = end_tag_of(r.kind)
+    let script = r.kind is .Script
+    if r.end_at == target.len() && is_tag_end(c) {
+        if script && r.escape is .Double {
+            r.escape = .Escaped
         } else {
-            s.end_tag = true
-            s.name.clear()
-            if c == '>' {
-                s.mode = .Data
-            } else if c == '/' {
-                s.mode = .SelfClosing
-            } else {
-                s.mode = .BeforeAttrName
-            }
-            return
+            r.end_at = 0
+            return true
         }
     }
-    if s.end_at < target.len() && lc == target.byte(s.end_at) {
-        s.end_at += 1
+    if r.end_at < target.len() && lc == target.byte(r.end_at) {
+        r.end_at += 1
     } else if c == '<' {
-        s.end_at = 1
+        r.end_at = 1
     } else {
-        s.end_at = 0
+        r.end_at = 0
     }
-    if !script { return }
-    let before = s.window
-    s.window = ((before & LOW_7) << 8) | lc.to_u64()
-    match s.escape {
-        .Normal => if c == '-' && (before & LOW_3) == OPEN_COMMENT_START { s.escape = .Escaped }
+    if !script { return false }
+    let before = r.window
+    r.window = ((before & LOW_7) << 8) | lc.to_u64()
+    match r.escape {
+        .Normal => if c == '-' && (before & LOW_3) == OPEN_COMMENT_START { r.escape = .Escaped }
         .Escaped => {
             if c == '>' && (before & LOW_2) == TWO_DASHES {
-                s.escape = .Normal
+                r.escape = .Normal
             } else if is_tag_end(c) && (before & LOW_7) == SCRIPT_START {
-                s.escape = .Double
+                r.escape = .Double
             }
         }
-        .Double => if c == '>' && (before & LOW_2) == TWO_DASHES { s.escape = .Normal }
+        .Double => if c == '>' && (before & LOW_2) == TWO_DASHES { r.escape = .Normal }
+    }
+    false
+}
+
+priv fn scan_raw_byte(mut s: Scan, c: u8) {
+    if !raw_feed(mut s.raw, c) { return }
+    s.end_tag = true
+    s.self_closing = false
+    s.name.clear()
+    if c == '>' {
+        s.mode = .Data
+    } else if c == '/' {
+        s.mode = .SelfClosing
+    } else {
+        s.mode = .BeforeAttrName
     }
 }
 
