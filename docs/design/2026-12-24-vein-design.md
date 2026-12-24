@@ -611,7 +611,10 @@ Seams and names are in the contracts document.
   the environment for settings. Invalid or missing keys are reported together, with secrets
   redacted, before the server binds.
 - Credentials are one TOML document sealed with AES-256-GCM through `vein.crypto`, stored as
-  `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`.
+  `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`. The
+  kernel opens the file with that key directly (`vein.crypto.MasterKey.open`), because the
+  `Keys` service is not running yet: its rotation list (`secret_key_base`, then
+  `secret_key_base_previous`) comes from the decrypted credentials through `vein.key_ring`.
   `vein credentials edit` opens the plaintext in `$EDITOR` from a private temporary file;
   `<app> credentials fetch KEY` prints one value for deploy scripts.
 - `vein.Command` parses the app binary's admin commands with `std.cli` derives.

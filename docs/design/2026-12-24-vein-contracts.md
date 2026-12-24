@@ -126,6 +126,9 @@ pub layer Secrets.Memory(move pairs: Vec<(str, str)>): Secrets
 pub fn credentials_open(root: str, key: vein.crypto.MasterKey) -> str needs { std.sys.Fs } fails { Error }
 pub fn credentials_save(root: str, key: vein.crypto.MasterKey, plain: str) needs { std.sys.Fs, std.sys.Random } fails { Error }
 pub fn master_key(root: str) -> vein.crypto.MasterKey needs { std.sys.Fs, std.sys.Env } fails { Error }
+/// The rotation list for `vein.crypto.Keys.Live`, from the text `credentials_open` returns:
+/// `secret_key_base` first, then `secret_key_base_previous` in order (ruling P44).
+pub fn key_ring(credentials: str) -> Vec<vein.crypto.MasterKey> fails { Error }
 
 /// The admin commands every app binary answers.
 @derive(cli.Command)
@@ -152,6 +155,13 @@ pub enum CredentialsCommand { Show, Fetch(FetchArgs) }
 pub struct FetchArgs { @cli.Command(positional: true) pub key: str }
 pub fn Command.parse(args: [std.bytes.Bytes]) -> Command fails { cli.Usage }
 ```
+
+The kernel decrypts credentials with the key directly: `credentials_open` reads
+`config/credentials.enc` and opens it with `vein.crypto.MasterKey.open(key, "vein.credentials",
+...)`; `credentials_save` seals with `MasterKey.seal` under the same purpose. No `Keys` layer
+exists yet at that point, because `Keys.Live` takes its keys from the credentials: `main` reads
+the master key, opens the credentials, and passes `key_ring(credentials)` to `Keys.Live`
+(ruling P44).
 
 The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
 its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
@@ -202,6 +212,12 @@ pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
+/// A key from secret text of at least 32 bytes (`secret_key_base`): HKDF-SHA-256; shorter fails `WeakSecret`.
+pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
+/// Key-direct AEAD for the kernel's credentials file, before any `Keys` layer exists (ruling P44).
+/// Same format as `Keys.seal`; the key is borrowed, never moved.
+pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
+pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
