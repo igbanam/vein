@@ -1,0 +1,83 @@
+// F11: the root layer registers catch-all routes with the server, keeps its own compiled router
+// as layer state, rewrites the method before routing, answers some paths itself and dispatches
+// the rest through that router.
+namespace pre_routing
+
+@derive(http.Api)
+pub service Posts {
+    @http.get(path: "/{id}")
+    fn show(id: u64) -> http.Response
+
+    @http.patch(path: "/{id}")
+    fn revise(id: u64) -> http.Response
+}
+
+pub layer Posts.Live: Posts {
+    fn show(id: u64) -> http.Response { http.Response.text(200, "show $id\n") }
+    fn revise(id: u64) -> http.Response { http.Response.text(200, "revise $id\n") }
+}
+
+@derive(http.Api)
+pub service Site {
+    @http.mount(path: "/posts")
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response
+}
+
+pub layer Site.Live: Site needs { Posts } {
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response { Posts.handle(mut r) }
+}
+
+pub fn site_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let _ = Site.Routes.register(mut b, 0)?
+    b.compile()?
+}
+
+pub layer Site.Web: http.App fails { http.RouteConflict } {
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*path", 0)?
+        b.add(.Post, "/*path", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.path().eq(b"/robots.txt") { return http.Response.text(200, "static\n") }
+        if req.head.method is .Post && (req.header("X-Method") ?? "") == "PATCH" {
+            req.head.method = .Patch
+        }
+        provide { Posts.Live, Site.Live, Site.App } {
+            http.dispatch(router, mut req)
+        }
+    }
+}
+
+test "the root answers a path itself before routing" {
+    provide { Site.Web } {
+        assert http.call(.Get, "/robots.txt").status == 200
+    }
+}
+
+test "the root dispatches a matched path through its own router" {
+    provide { Site.Web } {
+        assert http.call(.Get, "/posts/7").status == 200
+    }
+}
+
+test "an unmatched method still answers 405" {
+    provide { Site.Web } {
+        assert http.call(.Post, "/posts/7").status == 405
+    }
+}
+
+test "a method rewritten before routing reaches its route" {
+    provide { Site.Web } {
+        assert http.call(.Post, "/posts/7", "X-Method: PATCH\r\n").status == 200
+    }
+}
+
+test "an unmatched path still answers 404" {
+    provide { Site.Web } {
+        assert http.call(.Get, "/nowhere").status == 404
+    }
+}
