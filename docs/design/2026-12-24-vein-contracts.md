@@ -765,12 +765,22 @@ pub fn rate_limit(key: str, limit: u64, per: std.time.Duration) needs { vein.cac
 /// `http.serve_file`; refuses traversal.
 pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response needs { std.sys.Fs }
 
-/// Run the server for the provided `http.App`, honouring signals.
+/// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
+/// `workers` above 1: that many processes binding the port with SO_REUSEPORT (one process takes
+/// every connection on macOS; Linux spread unmeasured until WP-23, ruling P41).
 pub struct ServeOptions { pub addr: str = "127.0.0.1", pub port: u16 = 3000, pub workers: u64 = 1 }
 pub fn serve(options: ServeOptions, config: Config)
-    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
+    needs { http.Exchange, http.Ticker, http.SseHub,
+            std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
     fails { std.sys.IoError, http.RouteConflict }
 ```
+
+`serve` runs upstream's `BoundServer.run_on_signals` with `http.WorkerLane.None` and
+`http.PipeLane.None`. The root is an `http.Exchange` because an `http.App` cannot hold a stream
+open (ruling S4). `main` provides `http.Exchange.FromApp`, `http.Ticker.None` and
+`http.SseHub.None` in an app without live updates, and `Site.Root`, `Site.Tick` and
+`http.SseHub.Memory(...)` in an app with them (design 7). Each process has its own hub; the
+cable's `PubSub` carries messages between processes.
 
 `Visit` is a companion family: `Visit` the state handle and `Visit.State` its data. Its layers
 are one per request-scoped service (`Session.Live` ... `Current.Live`, and `.Memory` doubles),
@@ -1040,7 +1050,9 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 Guarantees, stated exactly: at-least-once execution; no ordering guarantee between jobs beyond
 priority then id among ready jobs on one queue; a job runs under at most one valid claim at a
 time, enforced by the fencing token; a job enqueued inside a transaction on the same database
-is visible if and only if that transaction commits.
+is visible if and only if that transaction commits. Several worker processes over one database
+are the scaling path (design C23; ruling S4 ran two over one SQLite file with the one-statement
+claim: 1,000 rows, each claimed exactly once).
 
 ## 19. `vein.storage`
 
@@ -1110,18 +1122,32 @@ pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
 // vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
 //   (`url` may embed a password; ruling P33)
 
-/// The `@derive(http.Api)` service with the SSE (and later WebSocket) endpoints; the app mounts it.
-pub service Streams { ... }                       // frozen as `pub service Streams {}`; operations in WP-34
+// The cable's part of the app's root `http.Exchange` (`Site.Root`, design 7; ruling S4).
+/// Registers the stream routes on the root exchange's router.
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+/// The outcome for a stream route: an SSE stream subscribed in `http.SseHub`; `None` otherwise.
+pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
+    needs { http.SseHub, vein.crypto.Keys }
+/// Forgets the subscriptions of a stream that closed (from `Exchange.on_close`).
+pub fn forget(meta: http.RequestMeta) needs { http.SseHub }
+/// The read position of each listened topic, kept by the app's `Site.Tick` between pumps.
+pub struct Cursors { priv ... }
+pub fn Cursors.new() -> Cursors
 pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys }
-/// Called from the server tick: move new messages for listened topics to connected clients.
-pub fn pump() needs { PubSub, std.Log }
+/// Called from the server tick (`http.Ticker.on_tick`): move new messages for listened topics to
+/// connected clients through `http.SseHub`. Never waits.
+pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, std.Log }
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
 
 Guarantees: best-effort fan-out; a subscriber that reconnects resumes from its cursor within the
 retention window (`PubSub.Db`), otherwise it starts from now. No delivery guarantee to a
-disconnected client beyond that window. The exact shape of `Streams` and `pump` follows the
-ruling of spike S4.
+disconnected client beyond that window.
+
+The streams are not a mounted `@derive(http.Api)` service: an `http.App` answers with a buffered
+response and cannot hold a stream open (ruling S4). The WebSocket endpoint (wave 3) uses the
+same root: `Outcome.Upgrade` answers `101` and `Exchange.on_upgrade` hands the detached
+connection to the cable.
 
 ## 21. `vein.testing`
 

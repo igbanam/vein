@@ -1,0 +1,101 @@
+// Step 3: live updates from the root. An `http.App` root cannot hold a stream open: `App.handle`
+// answers a buffered `http.Response`, and `serve_with` neither needs `http.SseHub` nor delivers
+// its frames. So the root here is an `http.Exchange` layer over the app's `http.App`: it answers
+// `/live` itself as an SSE stream subscribed in `http.SseHub`, upgrades `/ws` to a WebSocket,
+// and hands every other request to the app. The tick is the `http.Ticker` service of
+// `serve_exchange_on`; `Live.Pump` publishes from it, as `vein.cable.pump` would.
+namespace process_model
+
+priv const LIVE_ROUTE: u32 = 1000
+priv const WS_ROUTE: u32 = 1001
+priv const LIVE_TOPIC: str = "posts"
+
+/// The root: SSE on `/live`, a WebSocket on `/ws`, the app for everything else.
+pub layer Live.Root: http.Exchange needs { http.App, http.SseHub, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add_stream(.Get, "/live", LIVE_ROUTE)?
+        b.add(.Get, "/ws", WS_ROUTE, http.RoutePolicy { route_kind: .Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == LIVE_ROUTE {
+            if !http.SseHub.subscribe(meta.conn_id, LIVE_TOPIC) {
+                return http.Outcome.Reply(http.Response.status(503))
+            }
+            return http.Outcome.Sse { head: http.ResponseHead.sse() }
+        }
+        if meta.route_id == WS_ROUTE {
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            let head: Option<http.ResponseHead> = try {
+                http.ResponseHead.new(101)
+                    .with_header("Upgrade", "websocket")?
+                    .with_header("Connection", "Upgrade")?
+                    .with_header("Sec-WebSocket-Accept", http.websocket_accept_key(key))?
+            }
+            return match head {
+                .Some(h) => http.Outcome.Upgrade { head: h },
+                .None => http.Outcome.Reply(http.Response.status(400)),
+            }
+        }
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    /// Owns the upgraded connection: sends one text frame and closes it. A real cable would hand
+    /// the descriptor to its own loop here.
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, _buffered) = detached.into_fd()
+        let frame = http.ws_encode_frame(true, 1, std.bytes.of_str("hello from the root"), .None)
+        std.sys.Net.send(fd, frame.view_of()) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+        .None
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// The server tick: while anyone listens, publishes one numbered event per tick; stops the
+/// server `limit_ms` after its first tick.
+pub layer Live.Pump(limit_ms: u64): http.Ticker needs { http.SseHub } {
+    let first: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if http.SseHub.subscriber_count(LIVE_TOPIC) > 0 {
+            let n = sent.fetch_add(1, std.sync.Ordering.AcqRel) + 1
+            let _ = http.SseHub.publish(LIVE_TOPIC, http.SseFrame { event: "tick", id: "$n", data: "tick $n" })
+        }
+        stop_after(first, now_ms, limit_ms)
+    }
+}
+
+/// Serves the root on `listener` with the tick every 50 ms until `Live.Pump` stops it.
+pub fn serve_live(listener: std.os.Fd) -> Option<()>
+    needs { http.Exchange, http.Ticker, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        provide { http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(50) })?
+        }
+    }
+}
+
+/// `serve-live DB PORT SECONDS`: the skeleton behind the `Live.Root` exchange, for the throughput
+/// comparison with the plain `http.App` root.
+priv fn serve_live_command(rest: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random }
+    fails { std.Malformed, std.sys.IoError, sql.Error, http.RouteConflict }
+{
+    let db = arg(rest, 0)
+    let port = number(rest, 1)?.to_u16()
+    let seconds = number(rest, 2)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    provide { sql.sqlite.Open(db, .{}), Site.Web(0, 0), http.SseHub.Memory(http.SseHubConfig {}), Live.Root, Live.Pump(seconds * 1000) } {
+        if serve_live(listener) is .None { std.sys.Stdio.eprintln("serve-live: the server failed") }
+    }
+    0
+}

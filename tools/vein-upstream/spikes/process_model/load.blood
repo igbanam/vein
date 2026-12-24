@@ -1,0 +1,173 @@
+// The load generator: `conns` tasks, each sending `GET path` back to back over one keep-alive
+// client connection until the time is up. Each task times every request on the client side and
+// counts it in a histogram with 1 µs buckets. Histograms are merged (bucket counts added) across
+// tasks and across client processes before any percentile is read; no percentile is averaged.
+namespace process_model
+
+/// Buckets of 1 µs below this many microseconds; slower requests are counted in the last bucket
+/// and their exact value is kept in `slow_us`.
+priv const HISTOGRAM_US: u64 = 200_000
+
+priv const WORKER_SLOTS: u64 = 8
+
+/// Latency counts and outcome counts of some requests.
+pub struct Histogram {
+    pub buckets: Vec<u64>
+    pub slow_us: Vec<u64>
+    pub ok: u64
+    pub failed: u64
+    pub other_status: u64
+    /// Answers per `X-Worker` value 0 to 7.
+    pub by_worker: Vec<u64>
+    pub first_error: str
+}
+
+/// An empty histogram.
+pub fn Histogram.empty() -> Histogram {
+    Histogram {
+        buckets: Vec.filled<u64>(HISTOGRAM_US + 1, 0),
+        slow_us: [],
+        ok: 0,
+        failed: 0,
+        other_status: 0,
+        by_worker: [0, 0, 0, 0, 0, 0, 0, 0],
+        first_error: "",
+    }
+}
+
+/// Counts one answered request that took `us` microseconds.
+pub fn Histogram.record(mut h: Histogram, us: u64) {
+    h.ok += 1
+    if us < HISTOGRAM_US {
+        h.buckets[us] += 1
+    } else {
+        h.buckets[HISTOGRAM_US] += 1
+        h.slow_us.push(us)
+    }
+}
+
+/// Adds every count of `other` into `h`.
+pub fn Histogram.merge(mut h: Histogram, other: Histogram) {
+    for i in 0..h.buckets.len() { h.buckets[i] += other.buckets[i] }
+    for us in other.slow_us { h.slow_us.push(us) }
+    h.ok += other.ok
+    h.failed += other.failed
+    h.other_status += other.other_status
+    for i in 0..WORKER_SLOTS { h.by_worker[i] += other.by_worker[i] }
+    if h.first_error.len() == 0 { h.first_error = other.first_error.clone() }
+}
+
+/// The latency at quantile `per_mille`/1000 (nearest rank), in microseconds.
+pub fn Histogram.quantile_us(h: Histogram, per_mille: u64) -> u64 {
+    if h.ok == 0 { return 0 }
+    let rank = (h.ok * per_mille + 999) / 1000
+    let target = if rank == 0 { 1 } else { rank }
+    let seen: u64 = 0
+    for us in 0..HISTOGRAM_US {
+        seen += h.buckets[us]
+        if seen >= target { return us }
+    }
+    let slow = h.slow_us.clone()
+    slow.sort()
+    let index = target - seen - 1
+    if index < slow.len() { slow[index] } else { HISTOGRAM_US }
+}
+
+/// The text form written by a client process and read back by `compare`: one `key value...` line
+/// per fact, and `us count` for each non-empty bucket.
+pub fn Histogram.encode(h: Histogram) -> str {
+    let out = "ok ${h.ok}\nfailed ${h.failed}\nother ${h.other_status}\n"
+    out.push("workers")
+    for c in h.by_worker { out.push(" $c") }
+    out.push("\n")
+    if h.first_error.len() > 0 { out.push("error ${h.first_error.replace("\n", " ")}\n") }
+    for us in h.slow_us { out.push("slow $us\n") }
+    for us in 0..HISTOGRAM_US {
+        if h.buckets[us] > 0 { out.push("$us ${h.buckets[us]}\n") }
+    }
+    out
+}
+
+/// Reads what `encode` wrote; lines it does not know are skipped.
+pub fn Histogram.decode(text: str) -> Histogram {
+    let h = Histogram.empty()
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(line, " ")
+        if parts.len() < 2 { continue }
+        let key = parts[0].clone()
+        let value = std.num.parse_u64(parts[1]) ?? 0
+        if key == "ok" { h.ok = value; continue }
+        if key == "failed" { h.failed = value; continue }
+        if key == "other" { h.other_status = value; continue }
+        if key == "slow" { h.slow_us.push(value); h.buckets[HISTOGRAM_US] += 1; continue }
+        if key == "error" { h.first_error = line.clone(); continue }
+        if key == "workers" {
+            for i in 0..WORKER_SLOTS {
+                if i + 1 < parts.len() { h.by_worker[i] = std.num.parse_u64(parts[i + 1]) ?? 0 }
+            }
+            continue
+        }
+        let us = std.num.parse_u64(key) ?? HISTOGRAM_US
+        if us < HISTOGRAM_US { h.buckets[us] += value }
+    }
+    h
+}
+
+/// Sends requests to `url` until `deadline_ns` (a `std.perf.now_ns` reading).
+priv fn drive(url: str, deadline_ns: u64) -> Histogram needs { http.Client } {
+    let h = Histogram.empty()
+    while std.perf.now_ns() < deadline_ns {
+        let started = std.perf.now_ns()
+        let answer = try { http.Client.execute(http.ClientRequest.get(url))? }
+        let took_us = std.perf.now_ns().saturating_sub(started) / 1000
+        match answer {
+            .Ok(resp) => {
+                if resp.status == 200 {
+                    h.record(took_us)
+                    let worker = resp.headers.get("X-Worker") ?? "0"
+                    let slot = std.num.parse_u64(worker) ?? 0
+                    if slot < WORKER_SLOTS { h.by_worker[slot] += 1 }
+                } else {
+                    h.other_status += 1
+                }
+            },
+            .Err(e) => {
+                if h.failed == 0 { h.first_error = "$e" }
+                h.failed += 1
+            },
+        }
+    }
+    h
+}
+
+/// Runs `conns` tasks against `http://127.0.0.1:port{path}` for `seconds` seconds and answers
+/// their merged histogram.
+pub fn load(port: u16, path: str, seconds: u64, conns: u64) -> Histogram needs { http.Client, std.tasks.Tasks } {
+    let url = "http://127.0.0.1:$port$path"
+    let deadline = std.perf.now_ns() + seconds * 1_000_000_000
+    let parts: Vec<Histogram> = scope {
+        let running: Vec<std.tasks.Task<Histogram, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Histogram, std.tasks.NoError>>()
+        for _ in 0..conns {
+            running.push_linear(fork { drive(url, deadline) })
+        }
+        let done: Vec<Histogram> = []
+        for t in move running { done.push(std.tasks.Task.join_ok(move t)) }
+        done
+    }
+    let all = Histogram.empty()
+    for p in parts { all.merge(p) }
+    all
+}
+
+/// One row of the README table for a run of `seconds` seconds.
+pub fn Histogram.row(h: Histogram, label: str, seconds: u64) -> str {
+    let rps = h.ok / (if seconds == 0 { 1 } else { seconds })
+    let spread = "${h.by_worker[0]}/${h.by_worker[1]}/${h.by_worker[2]}/${h.by_worker[3]}"
+    let p50 = h.quantile_us(500)
+    let p95 = h.quantile_us(950)
+    let p99 = h.quantile_us(990)
+    let max = h.quantile_us(1000)
+    let line = "| $label | ${h.ok} | $rps | $p50 | $p95 | $p99 | $max | ${h.failed} | ${h.other_status} | $spread |"
+    if h.first_error.len() > 0 { line.push(" first failure: ${h.first_error}") }
+    line
+}
