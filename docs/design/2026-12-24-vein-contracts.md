@@ -628,14 +628,14 @@ Generator-written companions per model (ordinary source, not derived): `T.create
 namespace vein.web
 
 pub enum Error { BadParams { issues: Vec<str> }, Forbidden, TooLarge, CookieOverflow }
-impl http.Status for Error
+impl http.Status for Error                           // 400, 403, 413, 500 in that order
 
 pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
     pub force_tls: bool = false
     pub trusted_proxies: Vec<str> = []
     pub session_cookie: str = "_session"
-    pub session_ttl: std.time.Duration               // default 14 days
+    pub session_ttl: std.time.Duration = std.time.seconds(1_209_600)   // 14 days
     pub csrf_exempt_prefixes: Vec<str> = []
     pub filter_parameters: Vec<str> = ["password", "token", "secret", "key", "email"]
     pub public_dir: str = "public"
@@ -648,14 +648,15 @@ pub struct Config {
     pub json_errors: bool = false                    // always answer errors as JSON (API-only apps)
     pub diagnostics: bool = false                    // detailed error pages (development)
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
-    pub drain: std.time.Duration                     // default 5 seconds
+    pub drain: std.time.Duration = std.time.seconds(5)
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
 
 @derive(Copy, Eq, Show)
 pub enum Format { Html, Json, TurboStream, Markdown, Text, Other }
 
-// Request-scoped services. One layer implements all five.
+// Request-scoped services. Each has its own layer over the visit's state: one layer cannot
+// answer two services that share an op name (`get`, `set`, `remove`), ledger WP-02 Task 8b.
 pub service Session {
     fn id() -> str
     fn get(key: str) -> Option<str>
@@ -702,9 +703,18 @@ pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
 /// A response to send instead of dispatching (failed CSRF check).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag
-pub layer Visit.Live(move state: Shared<Mutex<Visit.State>>): Session, Flash, Cookies, Csrf, Current
-/// A visit with no request behind it, for unit tests of controller layers.
-pub layer Visit.Memory: Session, Flash, Cookies, Csrf, Current
+// The live layers, one per service, each over the same `Visit.share()` handle.
+pub layer Session.Live(move state: Shared<Mutex<Visit.State>>): Session
+pub layer Flash.Live(move state: Shared<Mutex<Visit.State>>): Flash
+pub layer Cookies.Live(move state: Shared<Mutex<Visit.State>>): Cookies
+pub layer Csrf.Live(move state: Shared<Mutex<Visit.State>>): Csrf
+pub layer Current.Live(move state: Shared<Mutex<Visit.State>>): Current
+/// A visit with no request behind it, for unit tests of controller layers: one per service.
+pub layer Session.Memory: Session
+pub layer Flash.Memory: Flash
+pub layer Cookies.Memory: Cookies
+pub layer Csrf.Memory: Csrf
+pub layer Current.Memory: Current
 
 pub service SessionStore {
     fn load(id: str) -> Option<Vec<u8>>
@@ -715,6 +725,7 @@ pub layer SessionStore.Cookie: SessionStore                 // data lives in the
 pub layer SessionStore.Cache: SessionStore needs { vein.cache.Store }
 
 // The pipeline, called from the app's Site.Web layer in this order.
+/// Registers `/` and `/*path` for GET, POST, PUT, PATCH, DELETE and OPTIONS (HEAD follows GET).
 pub fn catch_all(mut b: http.RouterBuilder) fails { http.RouteConflict }
 /// Host check, TLS redirect, cross-origin preflight, static files, method override. `Some` is a
 /// response to send now. `finish` adds the cross-origin headers to every other response.
@@ -751,8 +762,12 @@ pub fn serve(options: ServeOptions, config: Config)
     fails { std.sys.IoError, http.RouteConflict }
 ```
 
-`Visit` is a companion family: `Visit` the state handle, `Visit.State` its data, `Visit.Live`
-and `Visit.Memory` the layers.
+`Visit` is a companion family: `Visit` the state handle and `Visit.State` its data. Its layers
+are one per request-scoped service (`Session.Live` ... `Current.Live`, and `.Memory` doubles),
+because one layer cannot answer `Session`, `Flash` and `Cookies` together (they share `get`,
+`set` and `remove`; refused with `duplicate_definition`). The composition root provides all
+five live layers, `Session.Live(visit.share()), Flash.Live(visit.share()), ...`; a `bundle`
+cannot carry the argument (ruling S6a).
 
 ### `vein.web.record` (the bridge)
 
@@ -787,9 +802,9 @@ pub fn Page.slot(p: Page, slot: str) -> vein.html.Markup
 
 pub fn tag(name: str, attrs: [(str, str)], move body: vein.html.Markup) -> vein.html.Markup
 pub fn void_tag(name: str, attrs: [(str, str)]) -> vein.html.Markup
-pub fn link_to(label: str, href: str, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> vein.html.Markup
-pub fn image_tag(logical: str, attrs: [(str, str)] = []) -> vein.html.Markup needs { vein.assets.Manifest }
+pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn stylesheet_link_tag(logical: str) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn javascript_importmap_tags(page: Page) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn csrf_meta_tags(page: Page) -> vein.html.Markup
@@ -797,11 +812,11 @@ pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str
 
 pub struct Form { priv ... }
 pub fn Form.new<T: vein.model.Fields + vein.model.Named>(page: Page, model: T, errors: vein.model.Errors) -> Form
-pub fn Form.open(f: Form, action: str, method: http.Method, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn Form.open(f: Form, action: str, method: http.Method, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn Form.close(f: Form) -> vein.html.Markup
 pub fn Form.label(f: Form, field: str) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn Form.text_field(f: Form, field: str, attrs: [(str, str)] = []) -> vein.html.Markup
-pub fn Form.text_area(f: Form, field: str, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn Form.text_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
+pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn Form.check_box(f: Form, field: str) -> vein.html.Markup
 pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> vein.html.Markup
 pub fn Form.hidden_field(f: Form, field: str) -> vein.html.Markup
