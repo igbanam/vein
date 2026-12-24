@@ -241,3 +241,9 @@ Each spike is a standalone package with a README holding the method and every ra
 - Rulings in `plans/wp/WP-14a.md`. Lead (W1-12): the private tree accessors are free functions `root/children/tag/attrs/text_of(d, …)` (0.0.22 limits private companions to their own file); a `NodeId` from another document is rejected only with high probability (a stamp in the contract's `u32`).
 - Review: one Important — adjacent text was joined quadratically (4 MiB of `<` stalled `parse`); fixed in round 1 (one growing buffer per text node; 4M `<` under 1 s). Deferred minor: the `select` cost bound also grows with attribute entries and class bytes.
 - Gates: 34/34, fuzz 60 s, mutants caught; gate 5 refuses tape tests. The four sanitiser functions stay pending for WP-14b.
+
+## WP-17 (wave 1 Task 10: vein kernel)
+
+- Rulings and hand-offs in `plans/wp/WP-17.md` (WP-27: `vein.job.Id.parse(text)` for `JobRef`; WP-2A: generated `main` wiring; credentials text must not be kept beyond `key_ring`). P57: `VEIN_ENV` unset means Development. Implementer rulings accepted: process variables read by listing the environment (two names differing only in case collapse, order-dependent); file-system failures return `Usage` text naming the file (no I/O variant in contracts 2); a quoted dotted key colliding with a nested key keeps the later value.
+- Deferred minors: the key-file permission test depends on a 022-style umask; `.env` quoting and `export` lines are not pinned by a kernel test; decrypted text and secret strings stay as ordinary strings (Blood strings cannot be wiped).
+- Review: approved, no fix round. Gates: 49/49 kernel tests, `pkg/vein` 250/250, 5 mutants caught, blog 6/6.

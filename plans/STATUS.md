@@ -21,7 +21,7 @@ test derives from it.
 | WP-14b | 1 | todo | design | | | vein.dom sanitiser. Depends on WP-14a; second, security-focused reviewer (P62). |
 | WP-15 | 1 | todo | design | | | vein.i18n. Depends on WP-04. |
 | WP-16 | 1 | todo | design | | | vein.zone. Depends on WP-04. |
-| WP-17 | 1 | todo | design | | | vein kernel files. Depends on WP-04 and WP-11 (P64). |
+| WP-17 | 1 | done | design | | | vein kernel files. Depends on WP-04 and WP-11 (P64). |
 | WP-18 | 1 | done | design | | | vein.model. Depends on WP-04, WP-10. |
 | WP-19 | 1 | todo | design | | | vein.cache core. Depends on WP-04. |
 | WP-1A | 1 | done | design | | | vein.gen plan. Depends on WP-04, WP-10. |
