@@ -1,6 +1,6 @@
 # Vein: a convention-driven web framework for Blood
 
-Status: draft for owner approval
+Status: frozen at wave 0; the seams it names compile (contracts document)
 Date: 2026-12-24
 Feature reference: Ruby on Rails 8.1.4.1 on Ruby 4.0.10 (the stable releases on this date)
 Toolchain: the Blood 0.0.22 release (`anomalyco/blood`, tag `v0.0.22`), macOS arm64 and Linux.
@@ -289,9 +289,9 @@ foundations stay at `caps: []` or close to it.
 vein/                              the Vein workspace (this folder, named blood-rails until D9's rename)
   workspace.blood                  members, toolchain pin "0.0.22", grants
   AGENTS.md                        rules for agents, 8 KiB limit like upstream
-  blood-lint.json                  {"lexicon": true}
+  blood-lint.json                  {"lexicon": true, "allow": ["unused_needs", "unused_fails"]}
   pkg/vein/                        package "vein"
-  pkg/vein/<child>/                package "vein.<child>", own package.blood, README.md
+  pkg/vein/<child>/                package "vein.<child>", own package.blood (README.md from WP-42)
   apps/vein/                       package "veincli", entry "veincli.main", binary "vein"
   tools/vein-check/                dependency, capability and convention checks, in Blood
   tools/vein-accept/               the end-to-end acceptance tool, in Blood
@@ -318,6 +318,7 @@ blog/
   app/
     site.blood             root service Site, its layer, the Site.Web composition root
     jobs.blood             enum Jobs and Jobs.run
+    test_layers.blood      the documented provide list tests copy (section 9.15)
     controllers/posts.blood
     models/post.blood
     views/layouts/application.html.vein
@@ -652,7 +653,8 @@ comparison.
   name or a checksum) may use `std.crypto` or `std.hash` directly. `tools/vein-check` enforces
   the rule by a list of allowed `std.crypto` functions outside `vein.crypto`. Replacing the
   backend later means writing one new layer.
-- The package README and every generated app's README state that the primitives are unaudited.
+- The package README (written by WP-42) and every generated app's README state that the
+  primitives are unaudited.
 
 ### 9.4 `vein.html` and `vein.view`
 
@@ -686,7 +688,9 @@ omission is the second line of defence.
   come from the derived `vein.model.Fields` trait, not reflection. Forms always include the CSRF
   token and the method-override field.
 - Text, numbers, dates: `simple_format`, `truncate`, `pluralize`, `number_to_currency`,
-  `number_to_human_size`, `time_ago_in_words`, `l` (localise).
+  `number_to_human_size`, `time_ago_in_words`, `l` (localise). `l` is not yet a seam: the
+  contracts have `vein.i18n.l_date` and `l_time`, and WP-25 adds the view helper over them
+  through the lead (ruling P52).
 - `vein.view.Page` is the explicit view context: title, flash messages, CSRF token, current
   path, CSP nonce, and named content slots a view fills for its layout.
 - Layouts and partials are functions. A collection is `vein.html.join(posts) { p => row(p) }`.
@@ -737,8 +741,10 @@ loops between the calls and get the same escaping.
 - `vein.zone` loads named zones from the OS database through the `time` package (D5), caches
   them, and falls back to UTC with a logged warning if the database is absent. It adds calendar
   periods (`months(1)`, `days(3)`) that are distinct from fixed `std.time.Duration`, and helpers
-  such as `beginning_of_day`, `end_of_month`, `ago`, `from_now`. A `Zone` service carries the
-  current zone the same way `Locale` carries the locale.
+  such as `beginning_of_day`, `end_of_day`, `beginning_of_month`, `end_of_month`, `ago`,
+  `from_now`. A `Zone` service carries the current zone the same way `Locale` carries the
+  locale. Not yet seams (ruling P52): `end_of_month`, and the `std.Log` that the warning needs
+  in `Zones.System`'s `needs`; WP-16 adds both through the lead.
 - Timestamps are stored in UTC. Zones apply only when formatting or parsing user input.
 
 ### 9.6 `vein.model`
@@ -820,6 +826,8 @@ Enums stored as text or integer (`@derive(vein.record.Enum)`); `Sealed` columns 
 ciphertext and are opened explicitly with `needs { vein.crypto.Keys }`; signed ids; bulk
 `insert_all` and `upsert_all` over `sql.insert_many`; pessimistic `lock()`; `touch`;
 per-call database selection for replicas by providing a different `sql.Db` layer around a call.
+The `Enum` derive, `insert_all` and `upsert_all` are not yet seams; WP-37 adds them to contracts
+section 11 through the lead (ruling P52).
 
 Differences from Rails: no lazy loading, no side-effect callbacks, no runtime schema reflection,
 no single-table inheritance (use an `enum` column), no polymorphic association magic (an `enum`
@@ -1129,7 +1137,9 @@ connection (F10). Version 1 behaviour:
 `std.Log` is the only logging and event interface. Development logs readable lines to stderr;
 production logs JSON lines. Stable targets: `vein.web.request`, `vein.record.query`,
 `vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
-`vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.error`. Every record
+`vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.i18n.missing`,
+`vein.error`; contracts section 24 lists each target's level and fields. `vein.record.slow` is
+not in that table yet: WP-20 adds its row when it wires `sql.SlowLog` (ruling P52). Every record
 within a request carries the request id through a span. Metrics and tracing exporters
 (`metrics`, `otel`) are extension points outside the approved list until those packages mature.
 

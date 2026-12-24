@@ -1,6 +1,6 @@
 # Vein: package contracts
 
-Status: draft for owner approval, companion to `2026-12-24-vein-design.md`
+Status: frozen at wave 0, compiling; companion to `2026-12-24-vein-design.md`
 Date: 2026-12-24
 
 This document lists the seams between packages: manifests, services, layers, core types, error
@@ -10,11 +10,10 @@ enums and derives. Parallel work packages code against these and nothing else.
 
 - **Names and shapes are normative.** Service names, operation names, layer names, type names,
   error variants and derive names are the contract.
-- **Signatures are the intended shape, not yet compiled.** Work package WP-02 lands every seam
-  here as compiling Blood with stub layers, before fan-out. If the compiler refuses a shape,
-  WP-02 records a ruling in `plans/wp/ledger.md` and updates this file in the same commit.
-  WP-04 may amend seams once more after the runtime spikes. After wave 0, this file changes
-  only by a lead ruling.
+- **Signatures compile.** WP-02 landed every seam here as compiling Blood with stub layers,
+  and WP-04 amended seams after the runtime spikes; where the compiler refused a shape, the
+  ruling is in `plans/wp/ledger.md`. The file is frozen at the end of wave 0 and changes only
+  by a lead ruling.
 - Everything follows the Blood style guide and Lexicon: `pub`/`priv` on every item, effects
   after the return type, `Service.Impl` layer names, one `Error` per package, `Options` for
   per-call choices and `Config` for long-lived settings, `mut out` last on sinks, no `get_`
@@ -668,6 +667,7 @@ namespace vein.web
 
 pub enum Error { BadParams { issues: Vec<str> }, Forbidden, TooLarge, CookieOverflow }
 impl http.Status for Error                           // 400, 403, 413, 500 in that order
+// A failed CSRF check is not an `Error`: `Visit.refusal` answers it with 422 (design 9.8).
 
 pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
@@ -740,7 +740,7 @@ pub struct Visit.State { priv ... }
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
-/// A response to send instead of dispatching (failed CSRF check).
+/// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag
 // The live layers, one per service, each over the same `Visit.share()` handle.
