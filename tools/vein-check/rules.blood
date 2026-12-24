@@ -3,7 +3,7 @@ namespace vein_check
 
 /// Which rule a finding breaks.
 @derive(Copy, Eq, Show)
-pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice }
+pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice, KeysFixedOutsideTests, ReservedPurpose }
 
 /// One broken rule, at a repository-relative `path`.
 pub struct Finding { pub rule: Rule, pub path: str, pub detail: str }
@@ -156,6 +156,81 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// Reports uses of `Keys.Fixed` (the layer whose key is public knowledge) outside tests, and
+/// calls of `Keys.mac`, `Keys.seal`, `Keys.open` and `Keys.mac_matches` (also written
+/// `vein.crypto.Keys.…`) whose first argument is a string literal starting `"vein.` outside
+/// `pkg/vein/`. `Keys.Fixed` is allowed in `*_tests.blood`, `pkg/vein/crypto/` and
+/// `pkg/vein/testing/`. Text inside `//` comments and string literals is not code; a purpose that
+/// is not a literal is not flagged (review checks that purposes are constants).
+pub fn check_key_use(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let fixed_ok = path.ends_with("_tests.blood") || path.starts_with("pkg/vein/crypto/") || path.starts_with("pkg/vein/testing/")
+    let reserved_ok = path.starts_with("pkg/vein/")
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let code = code_of(line, false)
+        if !fixed_ok && code.contains("Keys.Fixed") {
+            out.push(finding(.KeysFixedOutsideTests, path, "line $line_no: Keys.Fixed has a public key; use it only in tests"))
+        }
+        if reserved_ok { continue }
+        let kept = code_of(line, true)
+        for call in ["Keys.mac(", "Keys.seal(", "Keys.open(", "Keys.mac_matches("] {
+            let from: u64 = 0
+            while true {
+                let at = std.text.find_from(code, call, from) ?? code.len()
+                if at >= code.len() { break }
+                let arg = at + call.len()
+                while arg < kept.len() && kept.byte(arg) == ' ' { arg += 1 }
+                if starts_at(kept, arg, "\"vein.") {
+                    out.push(finding(.ReservedPurpose, path, "line $line_no: purposes starting vein. are reserved for Vein's own formats"))
+                }
+                from = at + call.len()
+            }
+        }
+    }
+    out
+}
+
+priv fn starts_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() { return false }
+    for j in 0..prefix.len() {
+        if text.byte(at + j) != prefix.byte(j) { return false }
+    }
+    true
+}
+
+/// `line` without its trailing `//` comment. With `keep_strings` false, the contents of string
+/// literals are blanked to spaces (same length), so searches cannot match inside them.
+priv fn code_of(line: str, keep_strings: bool) -> str {
+    let out: Vec<u8> = []
+    let in_string = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if in_string {
+            if c == '\\' && i + 1 < line.len() {
+                out.push(if keep_strings { c } else { ' ' })
+                out.push(if keep_strings { line.byte(i + 1) } else { ' ' })
+                i += 2
+                continue
+            }
+            if c == '"' {
+                in_string = false
+                out.push(c)
+            } else {
+                out.push(if keep_strings { c } else { ' ' })
+            }
+        } else {
+            if c == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' { break }
+            if c == '"' { in_string = true }
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// The function names used after each `prefix` in `line`: called, or named as a value. A name whose
