@@ -5,10 +5,17 @@ priv const SNIFF_TEXT_MAX: u64 = 1_024
 
 /// The content type the leading bytes imply, or `None`.
 ///
-/// Signatures: PNG, JPEG, GIF, WebP, PDF, ZIP, gzip, MP4, WebM, MP3, Ogg and WAV. Text that
-/// starts, after white space and an optional `<?xml ... ?>`, with `<svg` is `image/svg+xml`, and
-/// with `<!doctype html` or `<html` (any case) is `text/html`. Only the first 1 KiB is read.
-/// The answer is a hint from the bytes, not proof of what they are.
+/// Signatures: PNG, JPEG, GIF, WebP, PDF, ZIP, gzip, MP4, WebM, MP3, Ogg and WAV. For markup it
+/// first skips, within the first 1 KiB, a UTF-8 byte order mark, white space, any number of
+/// `<!-- ... -->` comments, `<!DOCTYPE ...>` and `<?xml ... ?>`, then matches without case:
+/// `<svg` or `<svg:svg` is `image/svg+xml`; `<!doctype html`, `<html`, and the tags a browser
+/// sniffs as HTML (`<script`, `<iframe`, `<h1`, `<div`, `<font`, `<table`, `<a`, `<style`,
+/// `<title`, `<b`, `<body`, `<br`, `<p`, `<head`, each followed by white space or `>`) are
+/// `text/html`.
+///
+/// A hint for choosing a stored type; never the XSS defence. Serve uploads with an allow-listed
+/// stored type, `X-Content-Type-Options: nosniff`, and `Content-Disposition: attachment` where
+/// the type is not displayable.
 pub fn sniff(bytes: [u8]) -> Option<str> {
     if starts(bytes, 0, [137, 80, 78, 71, 13, 10, 26, 10]) { return .Some("image/png") }
     if starts(bytes, 0, [255, 216, 255]) { return .Some("image/jpeg") }
@@ -51,16 +58,54 @@ priv fn ends_name(bytes: [u8], at: u64) -> bool {
     at >= bytes.len() || is_space(byte_at(bytes, at)) || byte_at(bytes, at) == '>' || byte_at(bytes, at) == '/'
 }
 
+/// The tags the WHATWG MIME sniffing algorithm reads as HTML, lower-case, without `<`.
+priv fn html_tags() -> Vec<str> {
+    ["script", "iframe", "h1", "div", "font", "table", "a", "style", "title", "b", "body", "br", "p", "head"]
+}
+
+/// True when `<tag` lies at `at` (without case) and is followed by white space or `>`.
+priv fn tag_at(bytes: [u8], at: u64, tag: str) -> bool {
+    if byte_at(bytes, at) != '<' || !starts_folded(bytes, at + 1, tag) { return false }
+    let next = at + 1 + tag.len()
+    next < bytes.len() && (is_space(byte_at(bytes, next)) || byte_at(bytes, next) == '>')
+}
+
+/// The offset just past the first `end` at or after `from`, or `None`.
+priv fn past(bytes: [u8], from: u64, end: [u8]) -> Option<u64> {
+    let i = from
+    while i < bytes.len() {
+        if matches_at(bytes, i, end) { return .Some(i + end.len()) }
+        i += 1
+    }
+    .None
+}
+
 priv fn sniff_markup(bytes: [u8]) -> Option<str> {
-    let i = skip_space(bytes, 0)
-    if starts_folded(bytes, i, "<?xml") {
-        let j = i + 5
-        while j + 1 < bytes.len() && !(byte_at(bytes, j) == '?' && byte_at(bytes, j + 1) == '>') { j += 1 }
-        if j + 1 >= bytes.len() { return .None }
-        i = skip_space(bytes, j + 2)
+    let i: u64 = 0
+    if starts(bytes, 0, [0xEF, 0xBB, 0xBF]) { i = 3 }
+    // Skip white space, comments and declarations; each turn moves past at least one byte.
+    loop {
+        i = skip_space(bytes, i)
+        if starts(bytes, i, std.bytes.of_str("<!--")) {
+            let .Some(after) = past(bytes, i + 4, std.bytes.of_str("-->")) else { return .None }
+            i = after
+        } else if starts_folded(bytes, i, "<!doctype html") && ends_name(bytes, i + 14) {
+            return .Some("text/html")
+        } else if starts_folded(bytes, i, "<!doctype") {
+            let .Some(after) = past(bytes, i + 9, std.bytes.of_str(">")) else { return .None }
+            i = after
+        } else if starts_folded(bytes, i, "<?xml") {
+            let .Some(after) = past(bytes, i + 5, std.bytes.of_str("?>")) else { return .None }
+            i = after
+        } else {
+            break
+        }
     }
     if starts_folded(bytes, i, "<svg") && ends_name(bytes, i + 4) { return .Some("image/svg+xml") }
-    if starts_folded(bytes, i, "<!doctype html") && ends_name(bytes, i + 14) { return .Some("text/html") }
+    if starts_folded(bytes, i, "<svg:svg") && ends_name(bytes, i + 8) { return .Some("image/svg+xml") }
     if starts_folded(bytes, i, "<html") && ends_name(bytes, i + 5) { return .Some("text/html") }
+    for tag in html_tags() {
+        if tag_at(bytes, i, tag) { return .Some("text/html") }
+    }
     .None
 }

@@ -96,8 +96,11 @@ priv fn trim_wsp(s: str) -> str {
 /// starts with a space or tab continues the previous value, joined by one space. The block (its
 /// lines and their line ends, not the blank line) is at most `max` bytes, else `TooLarge`, and
 /// the reader stops there without reading further. A block that runs to `last` without a blank line
-/// ends there when `end_ok`, and is `Truncated` otherwise.
-priv fn read_header_block(data: [u8], first: u64, last: u64, ends: LineEnds, max: u64, end_ok: bool) -> HeaderBlock fails { Error } {
+/// ends there when `end_ok`, and is `Truncated` otherwise. With `LineEnds.Crlf` a CR inside a
+/// line is `BadHeader`. A line that starts with `stop` (a form body's `--boundary`, empty for
+/// none) ends the block without its blank line, which is `BadHeader`: a boundary may hold `:`,
+/// so its delimiter line could otherwise be read as a header and the next part swallowed.
+priv fn read_header_block(data: [u8], first: u64, last: u64, ends: LineEnds, max: u64, end_ok: bool, stop: [u8]) -> HeaderBlock fails { Error } {
     let to = if last < data.len() { last } else { data.len() }
     let from = if first < to { first } else { to }
     let limit = if max < to - from { from + max } else { to }
@@ -117,6 +120,7 @@ priv fn read_header_block(data: [u8], first: u64, last: u64, ends: LineEnds, max
             if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
             return HeaderBlock { headers, blank_at: at, body_at: at + 2 }
         }
+        if !stop.is_empty() && matches_at(data, at, stop) { fail .BadHeader }
         // Find the end of this line without looking past the limit.
         let lf = at
         while lf < limit && byte_at(data, lf) != '\n' { lf += 1 }
@@ -137,6 +141,11 @@ priv fn read_header_block(data: [u8], first: u64, last: u64, ends: LineEnds, max
             return HeaderBlock { headers, blank_at: at, body_at: to }
         }
         let line = range_of(data, at, line_end)
+        if ends is .Crlf {
+            for c in line {
+                if c == '\r' { fail .BadHeader }
+            }
+        }
         if is_wsp(byte_at(line, 0)) {
             if !open { fail .BadHeader }
             let i: u64 = 0
@@ -183,8 +192,10 @@ priv fn media_type_of(value: str) -> str {
     std.text.ascii_lower_str(trim_wsp(head))
 }
 
-/// The parameters of a header value: `; name=token` or `; name="quoted \" string"`. A parameter
-/// without `=` is skipped; an unterminated quoted string ends the list.
+/// The parameters of a header value: `; name=token` or `; name="quoted \" string"`. In a quoted
+/// string `\"` and `\\` are escapes and a backslash before anything else is kept, so
+/// `"C:\dir\f.txt"` reads as sent. A parameter without `=` is skipped; an unterminated quoted
+/// string ends the list.
 priv fn params_of(value: str) -> Vec<Param> {
     let bytes = std.bytes.of_str(value)
     let n = bytes.len()
@@ -216,7 +227,7 @@ priv fn params_of(value: str) -> Vec<Param> {
                 let c = byte_at(bytes, i)
                 if c == '"' {
                     closed = true
-                } else if c == '\\' && i + 1 < n {
+                } else if c == '\\' && i + 1 < n && (byte_at(bytes, i + 1) == '"' || byte_at(bytes, i + 1) == '\\') {
                     i += 1
                     v.push_byte(byte_at(bytes, i))
                 } else {
@@ -240,7 +251,8 @@ priv fn params_of(value: str) -> Vec<Param> {
     }
 }
 
-/// The value of the first parameter named `name`, compared without case.
+/// The value of the first parameter named `name`, compared without case: a repeated parameter
+/// is read as its first occurrence.
 priv fn param_in(params: [Param], name: str) -> Option<str> {
     for p in params {
         if std.text.eq_ignore_ascii_case(p.name, name) { return .Some(p.value.clone()) }

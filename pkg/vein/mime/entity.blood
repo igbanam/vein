@@ -28,7 +28,10 @@ priv const LINE_MAX: u64 = 78
 /// `Content-Transfer-Encoding`: `7bit`, `8bit`, `binary` or none as is, `base64`,
 /// `quoted-printable`; anything else is `BadEncoding`. `multipart/*` needs a valid boundary
 /// (else `BadBoundary`) and its closing delimiter (else `Truncated`), and nests at most
-/// `max_depth` multiparts deep (at most 100 whatever the limit), else `TooDeep`.
+/// `max_depth` multiparts deep (at most 100 whatever the limit), else `TooDeep`. A repeated
+/// header (`Content-Type`, `Content-Transfer-Encoding`) is read as its first occurrence, and a
+/// repeated parameter as its first occurrence. `--boundary--` followed by anything closes the
+/// body; the rest is the epilogue and is ignored.
 ///
 /// Limits: input longer than `max_bytes` is `TooLarge`; more than `max_parts` parts, counted at
 /// every depth, is `TooManyParts`; a header block longer than `max_header_bytes` is `TooLarge`.
@@ -41,7 +44,7 @@ pub fn parse_entity(bytes: [u8], limits: Limits = Limits {}) -> Entity fails { E
 
 /// The entity in `data`, `depth` multiparts deep; `seen` counts the parts read so far.
 priv fn parse_entity_in(data: [u8], limits: Limits, depth: u64, mut seen: u64) -> Entity fails { Error } {
-    let block = read_header_block(data, 0, data.len(), .Any, limits.max_header_bytes, true)?
+    let block = read_header_block(data, 0, data.len(), .Any, limits.max_header_bytes, true, [])?
     let headers = block.headers
     let content_type = header_in(headers, "content-type") ?? ""
     let media = media_type_of(content_type)
@@ -102,20 +105,28 @@ priv fn decode_body(encoding: Option<str>, raw: [u8]) -> Vec<u8> fails { Error }
 
 /// Writes the entity as a message: CRLF lines, headers, a blank line, then the body.
 ///
-/// A leaf is encoded by its `Content-Transfer-Encoding` header: `base64` in lines of 76
-/// characters, `quoted-printable`, anything else as is. A header line longer than 78 characters
-/// is folded at its last space that is followed by text. Every CR, LF and NUL in a header name
-/// or value, and every `:` in a name, is written as one space, so no value can start a header.
+/// Headers: every CR, LF and NUL in a value is written as one space, so no value can start a
+/// header. A header whose name is not an RFC 7230 token (empty, starting with a space or tab,
+/// or holding any other non-token byte such as CR, LF, NUL, `:` or a space) is not written at
+/// all: the encoder cannot fail, and dropping the header is the one answer that cannot turn it
+/// into a continuation of the previous header or a header of the attacker's choosing. A header
+/// line longer than 78 characters is folded at its last space that is followed by text.
+///
+/// Bodies: a leaf is encoded by its first `Content-Transfer-Encoding` header: `base64` in lines
+/// of 76 characters, `quoted-printable`; anything else (`7bit`, `8bit`, `binary`, none or an
+/// unknown name) is written byte for byte. SMTP dot-stuffing and line-length limits are the
+/// mail transport's job (WP-28), not this function's.
 ///
 /// A multipart entity gets a fresh boundary, `"vein-"` and the first 32 hex digits of
 /// `sha256(boundary_seed ++ level ++ counter)` (level and counter as big-endian `u64`; level 0 is
 /// the outermost multipart), the counter going up from 0 until the boundary appears in no
 /// encoded part. The boundary is predictable from the seed, so pass a fresh random one (16 bytes
-/// from `std.sys.Random`) per message. Its `Content-Type` is written as `multipart/<subtype>` with the header's other
-/// parameters and the boundary (a subtype that is not a token is written `mixed`); one is added
-/// when the entity has none. `parse_entity(encode(e))` gives `e` back when each multipart entity
-/// carries a `Content-Type` of `multipart/<subtype>` and its parameters, no leaf body sent as is
-/// ends in a line break, and header values are text without leading, trailing or doubled spaces.
+/// from `std.sys.Random`) per message. Its first `Content-Type` is written as
+/// `multipart/<subtype>` with the header's other parameters and the boundary (a subtype that is
+/// not a token is written `mixed`); one is added when the entity has none. `parse_entity(encode(e))`
+/// gives `e` back when each multipart entity carries a `Content-Type` of `multipart/<subtype>`
+/// and its parameters, no leaf body sent as is ends in a line break, header names are tokens and
+/// header values are text without leading, trailing or doubled spaces.
 pub fn Entity.encode_into(e: Entity, boundary_seed: [u8], mut out: std.bytes.Bytes) {
     encode_entity(e, boundary_seed, 0, mut out)
 }
@@ -245,14 +256,15 @@ priv fn header_safe(c: u8) -> u8 {
     if c == '\r' || c == '\n' || c == 0 { ' ' } else { c }
 }
 
-/// One header line, its CR, LF and NUL (and a `:` in the name) written as spaces, folded at
-/// spaces when longer than 78 characters.
+/// One header line, its value's CR, LF and NUL written as spaces, folded at spaces when longer
+/// than 78 characters. Nothing is written when the name is not an RFC 7230 token: a name that
+/// is empty, starts with a space or tab (which would continue the previous header), or holds
+/// any other byte outside the token set (CR, LF, NUL and `:` among them; once replaced by a
+/// space they still are not token bytes).
 priv fn write_header(name: str, value: str, mut out: std.bytes.Bytes) {
+    if !is_token(name) { return }
     let line = std.bytes.Bytes.with_capacity(name.len() + value.len() + 2)
-    for i in 0..name.len() {
-        let c = header_safe(name.byte(i))
-        line.push_byte(if c == ':' { ' ' } else { c })
-    }
+    line.push_str(name)
     line.push_str(": ")
     for i in 0..value.len() { line.push_byte(header_safe(value.byte(i))) }
     let text = line.view_of()

@@ -45,7 +45,8 @@ priv struct Found {
 /// The largest body a `Span` can address.
 priv const SPAN_MAX: u64 = 4_294_967_295
 
-/// The first header named `name` (compared without case), as sent after unfolding.
+/// The first header named `name` (compared without case), as sent after unfolding: a repeated
+/// header is read as its first occurrence.
 pub fn Part.header(p: Part, name: str) -> Option<view str> {
     for h in p.headers {
         if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value) }
@@ -55,8 +56,10 @@ pub fn Part.header(p: Part, name: str) -> Option<view str> {
 
 /// The part's `Content-Disposition`: its kind and its `name` and `filename` parameters.
 /// Parameters may be tokens or quoted strings with `\"` and `\\`; `filename*=UTF-8''...` is
-/// percent-decoded and wins over `filename` when it decodes to UTF-8. RFC 2231 continuations
-/// (`filename*0=`) are not read. `None` when the header is absent or has no kind.
+/// percent-decoded and wins over `filename` when it decodes to UTF-8. A backslash before
+/// anything but `"` or `\` is kept. A repeated header or parameter is read as its first
+/// occurrence. RFC 2231 continuations (`filename*0=`) are not read. `None` when the header is
+/// absent or has no kind.
 pub fn Part.disposition(p: Part) -> Option<Disposition> {
     let .Some(value) = header_in(p.headers, "content-disposition") else { return .None }
     disposition_of_value(value)
@@ -142,9 +145,12 @@ priv fn next_delimiter(data: [u8], from: u64, delim: [u8], ends: LineEnds, at_st
 
 /// The parts of a form body (`multipart/form-data` over HTTP), strictly.
 ///
-/// Lines end in CRLF. The boundary is 1 to 70 characters of the RFC 2046 set, else
-/// `BadBoundary`. The preamble and the epilogue are ignored; a body without its closing delimiter
-/// is `Truncated`. Limits are checked before the bytes they guard are read: a body longer than
+/// Lines end in CRLF; a bare LF, or a CR inside a header line, is `BadHeader`. The boundary is 1
+/// to 70 characters of the RFC 2046 set, else `BadBoundary`. Each part's header block must end in
+/// a blank line: a delimiter line inside it is `BadHeader` (never read as a header, which a
+/// boundary holding `:` would allow). The preamble and the epilogue are ignored; `--boundary--`
+/// closes the body even with text after it on its line, and everything after is ignored. A body
+/// without its closing delimiter is `Truncated`. Limits are checked before the bytes they guard are read: a body longer than
 /// `max_bytes` (or than 4 GiB, the most a `Span` addresses) is `TooLarge`, more than `max_parts`
 /// parts is `TooManyParts`, and a part's header block longer than `max_header_bytes` is
 /// `TooLarge`. Each `Part.body` is a span into `body`. Time is linear in the body.
@@ -160,7 +166,7 @@ pub fn parse_multipart(body: [u8], boundary: str, limits: Limits = Limits {}) ->
     loop {
         let .Next(start) = next else { return parts }
         if parts.len() >= limits.max_parts { fail .TooManyParts }
-        let block = read_header_block(body, start, body.len(), .Crlf, limits.max_header_bytes, false)?
+        let block = read_header_block(body, start, body.len(), .Crlf, limits.max_header_bytes, false, delim.view_of())?
         let .Some(found) = next_delimiter(body, block.blank_at, delim.view_of(), .Crlf, false) else { fail .Truncated }
         let from = block.body_at
         let to = if found.body_end > from { found.body_end } else { from }
