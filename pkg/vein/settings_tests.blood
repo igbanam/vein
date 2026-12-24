@@ -1,0 +1,221 @@
+namespace vein
+
+priv const SETTINGS_HEX: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const APP_TOML_TEXT: str = "[default]\nport = 3000\nname = \"blog\"\n[default.database]\nurl = \"x\"\n[development]\nport = 3001\n"
+
+/// The value `settings(env, "/app", "BLOG")` holds for `key`, or "" when it holds none.
+priv fn setting(env: Env, key: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let s = settings(env, "/app", "BLOG")?
+    match s.get_str(key) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+/// Seals `plain` as the credentials of "/app" under `SETTINGS_HEX` and names that key in
+/// `VEIN_MASTER_KEY`.
+priv fn save_credentials(plain: str) needs { std.sys.Fs, std.sys.Env.TestControl, std.sys.Random } fails { Error } {
+    let key = vein.crypto.MasterKey.from_hex(SETTINGS_HEX) catch { e => fail .Credentials(e) }
+    credentials_save("/app", key, plain) catch {
+        e => {
+            key.wipe()
+            fail e
+        }
+    }
+    key.wipe()
+    std.sys.Env.TestControl.set("VEIN_MASTER_KEY", SETTINGS_HEX)
+}
+
+@derive(Copy, config.Config)
+priv struct PortOnly {
+    port: u16
+}
+
+test "later settings sources win, in the documented order" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        put("/app/config/app.toml", "[default]\nport = 3000\nname = \"blog\"\n")?
+        assert setting(.Development, "port")? == "3000"
+        put("/app/config/app.toml", APP_TOML_TEXT)?
+        assert setting(.Development, "port")? == "3001"
+        put("/app/.env", "PORT=3002\n")?
+        assert setting(.Development, "port")? == "3002"
+        std.sys.Env.TestControl.set("BLOG_PORT", "3003")
+        assert setting(.Development, "port")? == "3003"
+        save_credentials("port = 3004\n")?
+        assert setting(.Development, "port")? == "3004"
+    }
+}
+
+test "the section of another environment is not read" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", APP_TOML_TEXT)?
+        assert setting(.Test, "port")? == "3000"
+    }
+}
+
+test "nested tables flatten to dotted keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", APP_TOML_TEXT)?
+        assert setting(.Development, "database.url")? == "x"
+    }
+}
+
+test "a missing app.toml is an empty source" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert settings(.Test, "/app", "BLOG")?.is_empty()
+    }
+}
+
+test "a section that is not an environment is reported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", "[default]\nport = 3000\n[producton]\nport = 3001\n")?
+        assert (try settings(.Production, "/app", "BLOG")).err() is .Some(.Settings { .. })
+    }
+}
+
+test "the report names the misspelt section" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", "[default]\nport = 3000\n[producton]\nport = 3001\n")?
+        let shown = match (try settings(.Production, "/app", "BLOG")).err() {
+            .Some(.Settings { issues }) => std.text.show(issues),
+            _ => "",
+        }
+        assert shown.contains("producton")
+    }
+}
+
+test "an app.toml that is not TOML is reported without its text" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", "[default]\npassword = = s3cr3t\n")?
+        let shown = match (try settings(.Test, "/app", "BLOG")).err() {
+            .Some(.Settings { issues }) => std.text.show(issues),
+            _ => "s3cr3t",
+        }
+        assert !shown.contains("s3cr3t")
+    }
+}
+
+test "the dotenv file is read in development only" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", "[default]\nport = 3000\n")?
+        put("/app/.env", "PORT=3002\n")?
+        assert setting(.Production, "port")? == "3000"
+        assert setting(.Test, "port")? == "3000"
+        assert setting(.Development, "port")? == "3002"
+    }
+}
+
+test "a double underscore in a variable is a dot in the key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", APP_TOML_TEXT)?
+        std.sys.Env.TestControl.set("BLOG_DATABASE__URL", "postgres://db")
+        assert setting(.Test, "database.url")? == "postgres://db"
+    }
+}
+
+test "a variable overrides a key no file names" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOG_SMTP__HOST", "mail.example")
+        assert setting(.Test, "smtp.host")? == "mail.example"
+    }
+}
+
+test "a variable of another prefix is not read" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOGX_PORT", "1")
+        std.sys.Env.TestControl.set("OTHER_PORT", "2")
+        assert settings(.Test, "/app", "BLOG")?.is_empty()
+    }
+}
+
+test "an empty prefix reads no variables" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("PORT", "1")
+        assert settings(.Test, "/app", "")?.is_empty()
+    }
+}
+
+test "a prefix given with its underscore reads the same variables" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BLOG_PORT", "3003")
+        let s = settings(.Test, "/app", "BLOG_")?
+        let port = match s.get_str("port") {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        assert port == "3003"
+    }
+}
+
+test "the master key never becomes a setting" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("VEIN_MASTER_KEY", SETTINGS_HEX)
+        std.sys.Env.TestControl.set("VEIN_ENV", "test")
+        std.sys.Env.TestControl.set("VEIN_PORT", "4000")
+        let s = settings(.Test, "/app", "VEIN")?
+        assert !s.contains("master_key")
+        assert !s.contains("env")
+        assert s.contains("port")
+    }
+}
+
+test "no credentials file means no credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        put("/app/config/app.toml", "[default]\nport = 3000\n")?
+        assert setting(.Test, "port")? == "3000"
+    }
+}
+
+test "a credentials file with no master key is reported as missing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        save_credentials("port = 3004\n")?
+        std.sys.Env.TestControl.unset("VEIN_MASTER_KEY")
+        assert (try settings(.Test, "/app", "BLOG")).err() is .Some(.MasterKeyMissing)
+    }
+}
+
+test "a credentials file that does not open is a credentials error" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        save_credentials("port = 3004\n")?
+        std.sys.Env.TestControl.set("VEIN_MASTER_KEY", "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100")
+        assert (try settings(.Test, "/app", "BLOG")).err() is .Some(.Credentials(.BadSignature))
+    }
+}
+
+test "credentials nest like app.toml" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        save_credentials("[stripe]\nkey = \"sk_live_123\"\n")?
+        assert setting(.Test, "stripe.key")? == "sk_live_123"
+    }
+}
+
+test "a settings error names the key and never the secret value" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        save_credentials("port = \"not-a-number-s3cr3t\"\n")?
+        let s = settings(.Test, "/app", "BLOG")?
+        let shown = match (try s.decode<PortOnly>()).err() {
+            .Some(e) => std.text.show(e),
+            .None => "",
+        }
+        assert shown.contains("port")
+        assert !shown.contains("s3cr3t")
+    }
+}
+
+test "credentials that are not TOML are reported without their text" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        save_credentials("password = = s3cr3t\n")?
+        let shown = match (try settings(.Test, "/app", "BLOG")).err() {
+            .Some(.Settings { issues }) => std.text.show(issues),
+            _ => "s3cr3t",
+        }
+        assert !shown.contains("s3cr3t")
+    }
+}
+
+/// Writes `text` to `path` under "/app", making "/app/config" first: an in-memory file system
+/// starts empty.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/config")?
+    std.sys.write_text(path, text)?
+}
