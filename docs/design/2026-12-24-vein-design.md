@@ -220,7 +220,8 @@ Site.Web.handle(request)                   app/site.blood, generated, ~40 lines
   before routing           host guard, force TLS, static files, method override
   open the visit           session, flash, cookies, CSRF check, request id, locale
   provide request-lifetime layers
-    vein.web.Visit.Live, vein.i18n.Locale.Fixed, a query budget in development and test,
+    vein.web.Session.Live, Flash.Live, Cookies.Live, Csrf.Live, Current.Live (one shared visit),
+    vein.i18n.Locale.Fixed, a query budget in development and test,
     every controller layer, Site.Live (the routes' own layer), Site.App (the derived adapter)
   http.dispatch            route, decode parameters, call the action
   finish                   cookies, security headers, error pages, ETag, log line
@@ -419,7 +420,11 @@ pub layer Site.Web(config: vein.web.Config): http.App
         let visit = vein.web.Visit.open(req, config)
         if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
-            vein.web.Visit.Live(visit.share()),
+            vein.web.Session.Live(visit.share()),
+            vein.web.Flash.Live(visit.share()),
+            vein.web.Cookies.Live(visit.share()),
+            vein.web.Csrf.Live(visit.share()),
+            vein.web.Current.Live(visit.share()),
             vein.i18n.Locale.Fixed(visit.locale()),
             sql.QueryBudget(config.query_budget),
             // vein:controllers
@@ -447,7 +452,7 @@ What each Rails idea became:
 | A filter that redirects | A function that fails with `http.Answered` carrying the redirect; the derived handler sends it. |
 | `rescue_from` | The action's `try { ... }` handed to `vein.web.record.reply`, which picks the response for each failure and logs it; or a wrapping layer for controller-specific handling. |
 | Rack middleware | Wrapping layers on `http.App`, or steps in `Site.Web.handle`. |
-| `session`, `flash`, `cookies` | Services (`vein.web.Session`, `Flash`, `Cookies`, `Csrf`, `Current`), all implemented by the one request layer `vein.web.Visit.Live`. |
+| `session`, `flash`, `cookies` | Services (`vein.web.Session`, `Flash`, `Cookies`, `Csrf`, `Current`), each implemented by a request layer over the one shared visit (`Session.Live(visit.share())` and so on; one layer cannot implement all five because their operations share names, ruling P31). |
 | Strong parameters | A struct that derives its decoder. Fields the struct does not declare are never read. |
 | Integration tests | `provide { ...layers... } { http.call(.Get, "/posts") }`: no socket, no port. |
 
