@@ -1,0 +1,460 @@
+namespace vein.template
+
+// The template scanner: template text into header clauses and a list of pieces.
+//
+// Tags: `<%@ ... %>` is a directive, `<%= ... %>` a hole, `<%# ... %>` a comment and `<% ... %>`
+// code. Inside a hole, code or a directive, `%>` inside a Blood string (`"..."` with its
+// `${...}` interpolations, `"""` block strings, `r"..."` and `r#"..."#` raw strings) or a
+// character literal does not close the tag; inside a comment the first `%>` closes it. `<%%` in
+// text is the text `<%`.
+//
+// A line holding only spaces or tabs and one code, comment or directive tag writes nothing, its
+// line end included. Adjacent text pieces are joined, so a comment leaves nothing behind.
+//
+// Time is linear in the text; a template is at most `MAX_TEMPLATE_BYTES` long and yields at most
+// `MAX_PIECES` pieces.
+
+priv const MAX_TEMPLATE_BYTES: u64 = 1_048_576
+priv const MAX_PIECES: u64 = 10_000
+
+/// One piece of a template's body, with the template line it starts on.
+@derive(Eq, Show)
+priv enum Piece {
+    Lit { text: str, line: u64 }
+    Hole { expr: str, line: u64 }
+    Code { text: str, line: u64 }
+}
+
+/// A scanned template: the text of its `params(...)`, `needs { ... }` and `fails { ... }`
+/// clauses (inside the delimiters, trimmed; empty when absent) and its body.
+priv struct Parsed {
+    priv params: str
+    priv needs: str
+    priv fails: str
+    priv pieces: Vec<Piece>
+}
+
+@derive(Copy, Eq)
+priv enum TokKind { Text, Hole, Code, Comment, Directive }
+
+// A raw token. For `Text`, `text` is the literal text with `<%%` already turned into `<%`; for a
+// tag it is the tag's body, trimmed.
+priv struct Tok {
+    priv kind: TokKind
+    priv text: str
+    priv line: u64
+}
+
+// String-literal states while looking for a tag's closer.
+priv const IN_STRING: u64 = 0
+priv const IN_BLOCK: u64 = 1
+// An interpolation `${...}` holds `IN_HOLE + open braces`.
+priv const IN_HOLE: u64 = 2
+
+/// Scans a template. Fails `MissingParams` when the first thing after white space is not a
+/// `params(...)` directive, `BadHeader` for an unknown, repeated, malformed or late directive
+/// (and with line 0 when the template is larger than 1 MiB or has more than 10,000 pieces), and
+/// `Unclosed` with the opening line for a tag left open.
+priv fn scan(path: str, text: str) -> Parsed fails { Error } {
+    if text.len() > MAX_TEMPLATE_BYTES { fail .BadHeader { path: path.clone(), line: 0 } }
+    let toks = tokenize(path, text)?
+    strip_standalone_lines(mut toks)
+    let parsed = assemble(path, toks)?
+    if parsed.pieces.len() > MAX_PIECES { fail .BadHeader { path: path.clone(), line: 0 } }
+    parsed
+}
+
+priv fn tokenize(path: str, text: str) -> Vec<Tok> fails { Error } {
+    let toks: Vec<Tok> = []
+    let lit = std.bytes.Bytes.new()
+    let lit_line: u64 = 1
+    let line: u64 = 1
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '<' && i + 1 < n && text.byte(i + 1) == '%' {
+            if i + 2 < n && text.byte(i + 2) == '%' {
+                if lit.is_empty() { lit_line = line }
+                lit.push_str("<%")
+                i += 3
+                continue
+            }
+            if !lit.is_empty() {
+                toks.push(Tok { kind: .Text, text: std.mem.take(mut lit).into_str_lossy(), line: lit_line })
+            }
+            let marker: u8 = if i + 2 < n { text.byte(i + 2) } else { 0 }
+            let (kind, skip) = match marker {
+                '=' => (TokKind.Hole, 3u64)
+                '#' => (TokKind.Comment, 3u64)
+                '@' => (TokKind.Directive, 3u64)
+                _ => (TokKind.Code, 2u64)
+            }
+            let open_line = line
+            let body_start = i + skip
+            let literal_aware = kind != TokKind.Comment
+            let .Some(close) = find_close(text, body_start, literal_aware) else {
+                fail .Unclosed { path: path.clone(), line: open_line }
+            }
+            let body = byte_range(text, body_start, close)
+            line = line.saturating_add(count_newlines(body))
+            toks.push(Tok { kind, text: std.text.trim(body), line: open_line })
+            i = close + 2
+            continue
+        }
+        if lit.is_empty() { lit_line = line }
+        lit.push_byte(c)
+        if c == '\n' { line = line.saturating_add(1) }
+        i += 1
+    }
+    if !lit.is_empty() {
+        toks.push(Tok { kind: .Text, text: lit.into_str_lossy(), line: lit_line })
+    }
+    toks
+}
+
+// The offset of the `%>` that closes a tag whose body starts at `from`, or `None` when the text
+// ends first. With `literal_aware`, a `%>` inside a Blood string or character literal is skipped.
+priv fn find_close(text: str, from: u64, literal_aware: bool) -> Option<u64> {
+    let n = text.len()
+    let stack: Vec<u64> = []
+    let i = from
+    while i < n {
+        let c = text.byte(i)
+        let top = stack.get_cloned(stack.len().saturating_sub(1))
+        let in_code = stack.is_empty() || (top is .Some(t) && t >= IN_HOLE)
+        if in_code {
+            if stack.is_empty() && c == '%' && i + 1 < n && text.byte(i + 1) == '>' { return .Some(i) }
+            if !literal_aware {
+                i += 1
+                continue
+            }
+            if c == '"' {
+                if i + 2 < n && text.byte(i + 1) == '"' && text.byte(i + 2) == '"' {
+                    stack.push(IN_BLOCK)
+                    i += 3
+                } else {
+                    stack.push(IN_STRING)
+                    i += 1
+                }
+                continue
+            }
+            if c == 'r' && (i == from || !is_word_byte(text.byte(i - 1))) {
+                if raw_string_end(text, i) is .Some(end) {
+                    if end == 0 { return .None }
+                    i = end
+                    continue
+                }
+            }
+            if c == '\'' {
+                if char_literal_end(text, i) is .Some(end) {
+                    i = end
+                    continue
+                }
+            }
+            if top is .Some(t) && t >= IN_HOLE {
+                let last = stack.len() - 1
+                if c == '{' {
+                    stack.items[last] = t.saturating_add(1)
+                } else if c == '}' {
+                    if t == IN_HOLE {
+                        stack.truncate(last)
+                    } else {
+                        stack.items[last] = t - 1
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        // Inside a string or block string.
+        let block = top is .Some(t) && t == IN_BLOCK
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < n {
+            let next = text.byte(i + 1)
+            if next == '$' {
+                i += 2
+                continue
+            }
+            if next == '{' {
+                stack.push(IN_HOLE)
+                i += 2
+                continue
+            }
+        }
+        if c == '"' {
+            if !block {
+                stack.truncate(stack.len() - 1)
+                i += 1
+                continue
+            }
+            if i + 2 < n && text.byte(i + 1) == '"' && text.byte(i + 2) == '"' {
+                stack.truncate(stack.len() - 1)
+                i += 3
+                continue
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// For a raw string starting at `at` (`r"..."` or `r#..#"..."#..#`): `Some(end)` with the offset
+// just past it, `Some(0)` when it never ends, `None` when `at` does not start a raw string.
+priv fn raw_string_end(text: str, at: u64) -> Option<u64> {
+    let n = text.len()
+    let j = at + 1
+    let hashes: u64 = 0
+    while j < n && text.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || text.byte(j) != '"' { return .None }
+    j += 1
+    while j < n {
+        if text.byte(j) == '"' {
+            let k: u64 = 0
+            while k < hashes && j + 1 + k < n && text.byte(j + 1 + k) == '#' {
+                k += 1
+            }
+            if k == hashes { return .Some(j + 1 + hashes) }
+        }
+        j += 1
+    }
+    .Some(0)
+}
+
+// For a character literal starting at `at` (`'x'`, `'\n'`, `'\''`, `'\u{e9}'`, one UTF-8
+// character): the offset just past it. `None` when the quote does not start one, so an
+// apostrophe in code (`// it's`) is ordinary text.
+priv fn char_literal_end(text: str, at: u64) -> Option<u64> {
+    let n = text.len()
+    if at + 2 >= n { return .None }
+    let c1 = text.byte(at + 1)
+    if c1 == '\\' {
+        let limit = std.num.min(at + 16, n)
+        let j = at + 3
+        while j < limit {
+            if text.byte(j) == '\'' { return .Some(j + 1) }
+            j += 1
+        }
+        return .None
+    }
+    if c1 == '\'' || c1 == '\n' || c1 == '\r' { return .None }
+    let width: u64 = if c1 < 0x80 { 1 } else if c1 >= 0xF0 { 4 } else if c1 >= 0xE0 { 3 } else { 2 }
+    let close = at + 1 + width
+    if close < n && text.byte(close) == '\'' { return .Some(close + 1) }
+    .None
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn count_newlines(s: str) -> u64 {
+    let k: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { k += 1 }
+    }
+    k
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+// Bytes to cut from the end of `prev` when the tag after it is alone on its line: everything
+// after its last line feed when that is spaces and tabs. `None` when the tag is not alone.
+// `first` says `prev` is the first token, so text without a line feed starts the file.
+priv fn line_start_cut(prev: str, first: bool) -> Option<u64> {
+    let n = prev.len()
+    let i = n
+    while i > 0 {
+        let c = prev.byte(i - 1)
+        if c == '\n' { return .Some(n - i) }
+        if c != ' ' && c != '\t' { return .None }
+        i -= 1
+    }
+    if first { .Some(n) } else { .None }
+}
+
+// Bytes to cut from the start of `next` when the tag before it is alone on its line: spaces and
+// tabs, then a line feed (or carriage return and line feed). `last` says `next` is the last
+// token, so text without a line feed ends the file. `None` when the tag is not alone.
+priv fn line_end_cut(next: str, last: bool) -> Option<u64> {
+    let n = next.len()
+    let i: u64 = 0
+    while i < n {
+        let c = next.byte(i)
+        if c == '\n' { return .Some(i + 1) }
+        if c == '\r' && i + 1 < n && next.byte(i + 1) == '\n' { return .Some(i + 2) }
+        if c != ' ' && c != '\t' { return .None }
+        i += 1
+    }
+    if last { .Some(n) } else { .None }
+}
+
+// Applies the standalone-line rule: decides every tag first, then cuts the text around them.
+priv fn strip_standalone_lines(mut toks: Vec<Tok>) {
+    let count = toks.len()
+    let front: Vec<u64> = []
+    let back: Vec<u64> = []
+    for _ in 0..count {
+        front.push(0)
+        back.push(0)
+    }
+    for k in 0..count {
+        let kind = toks[k].kind
+        if kind == .Text || kind == .Hole { continue }
+        let before: Option<u64> = if k == 0 {
+            .Some(0)
+        } else if toks[k - 1].kind == .Text {
+            line_start_cut(toks[k - 1].text, k - 1 == 0)
+        } else {
+            .None
+        }
+        let after: Option<u64> = if k + 1 == count {
+            .Some(0)
+        } else if toks[k + 1].kind == .Text {
+            line_end_cut(toks[k + 1].text, k + 2 == count)
+        } else {
+            .None
+        }
+        if before is .Some(b) && after is .Some(a) {
+            if k > 0 { back.items[k - 1] = b }
+            if k + 1 < count { front.items[k + 1] = a }
+        }
+    }
+    for k in 0..count {
+        let cut_front = front[k]
+        let cut_back = back[k]
+        if cut_front == 0 && cut_back == 0 { continue }
+        let t = toks[k].text.clone()
+        let stop = t.len().saturating_sub(cut_back)
+        let start = std.num.min(cut_front, stop)
+        let removed = byte_range(t, 0, start)
+        toks.items[k].line = toks[k].line.saturating_add(count_newlines(removed))
+        toks.items[k].text = byte_range(t, start, stop)
+    }
+}
+
+// Turns tokens into header clauses and pieces, checking where directives may appear.
+priv fn assemble(path: str, toks: Vec<Tok>) -> Parsed fails { Error } {
+    let parsed = Parsed { params: "", needs: "", fails: "", pieces: [] }
+    let seen_params = false
+    let seen_needs = false
+    let seen_fails = false
+    let body = false
+    // White space after the header that is written only if the body follows it.
+    let pending = ""
+    let pending_line: u64 = 0
+    for tok in toks {
+        match tok.kind {
+            .Text => {
+                if tok.text.is_empty() { continue }
+                if !seen_params {
+                    if is_blank(tok.text) { continue }
+                    fail .MissingParams { path: path.clone() }
+                }
+                if !body && is_blank(tok.text) {
+                    pending = tok.text.clone()
+                    pending_line = tok.line
+                    continue
+                }
+                flush_pending(mut parsed.pieces, mut pending, pending_line)
+                push_lit(mut parsed.pieces, tok.text, tok.line)
+                body = true
+            }
+            .Comment => {}
+            .Directive => {
+                let (word, rest) = directive_parts(tok.text)
+                if !seen_params {
+                    if word != "params" { fail .MissingParams { path: path.clone() } }
+                    let .Some(inner) = delimited(rest, '(', ')') else {
+                        fail .BadHeader { path: path.clone(), line: tok.line }
+                    }
+                    parsed.params = inner
+                    seen_params = true
+                    continue
+                }
+                if body { fail .BadHeader { path: path.clone(), line: tok.line } }
+                pending = ""
+                if word == "needs" && !seen_needs {
+                    let .Some(inner) = delimited(rest, '{', '}') else {
+                        fail .BadHeader { path: path.clone(), line: tok.line }
+                    }
+                    parsed.needs = inner
+                    seen_needs = true
+                } else if word == "fails" && !seen_fails {
+                    let .Some(inner) = delimited(rest, '{', '}') else {
+                        fail .BadHeader { path: path.clone(), line: tok.line }
+                    }
+                    parsed.fails = inner
+                    seen_fails = true
+                } else {
+                    fail .BadHeader { path: path.clone(), line: tok.line }
+                }
+            }
+            .Hole => {
+                if !seen_params { fail .MissingParams { path: path.clone() } }
+                flush_pending(mut parsed.pieces, mut pending, pending_line)
+                parsed.pieces.push(.Hole { expr: tok.text.clone(), line: tok.line })
+                body = true
+            }
+            .Code => {
+                if !seen_params { fail .MissingParams { path: path.clone() } }
+                if tok.text.is_empty() { continue }
+                flush_pending(mut parsed.pieces, mut pending, pending_line)
+                parsed.pieces.push(.Code { text: tok.text.clone(), line: tok.line })
+                body = true
+            }
+        }
+    }
+    if !seen_params { fail .MissingParams { path: path.clone() } }
+    flush_pending(mut parsed.pieces, mut pending, pending_line)
+    parsed
+}
+
+priv fn flush_pending(mut pieces: Vec<Piece>, mut pending: str, line: u64) {
+    if pending.is_empty() { return }
+    let text = std.mem.take(mut pending)
+    push_lit(mut pieces, text, line)
+}
+
+// Appends text, joining it to a text piece just before it.
+priv fn push_lit(mut pieces: Vec<Piece>, text: str, line: u64) {
+    let last = pieces.len()
+    if last > 0 {
+        if pieces[last - 1] is .Lit { text: prev, line: prev_line } {
+            let joined = prev.clone()
+            joined.push(text)
+            let start = prev_line
+            pieces.items[last - 1] = .Lit { text: joined, line: start }
+            return
+        }
+    }
+    pieces.push(.Lit { text: text.clone(), line })
+}
+
+// A directive body split into its leading word and the rest, trimmed.
+priv fn directive_parts(body: str) -> (str, str) {
+    let i: u64 = 0
+    while i < body.len() && is_word_byte(body.byte(i)) {
+        i += 1
+    }
+    (byte_range(body, 0, i), std.text.trim(byte_range(body, i, body.len())))
+}
+
+// The text between `open` at the start of `s` and `close` at its end, trimmed.
+priv fn delimited(s: str, open: u8, close: u8) -> Option<str> {
+    let n = s.len()
+    if n < 2 || s.byte(0) != open || s.byte(n - 1) != close { return .None }
+    .Some(std.text.trim(byte_range(s, 1, n - 1)))
+}

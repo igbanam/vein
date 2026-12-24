@@ -1,0 +1,160 @@
+namespace vein.template
+
+priv fn count_markup_bytes(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '<' || c == '>' || c == '"' { n += 1 }
+    }
+    n
+}
+
+// A literal chunk whose holes can only be in element text or a double-quoted value.
+priv fn safe_chunk(mut t: std.Tape) -> str {
+    match t.pick(6) {
+        0 => "<p>"
+        1 => "</p>"
+        2 => "<a href=\""
+        3 => "\">"
+        4 => "</a>"
+        _ => "text"
+    }
+}
+
+test "compiling then rendering a template with text holes never changes the tag structure" {
+    verify.property(seed: 18, trials: 300) { mut t =>
+        let n = t.uint_span(1, 6)
+        let literal: str = ""
+        let template: str = "<%@ params(x: str) %>\n"
+        for k in 0..n {
+            if k > 0 { template.push("<%= x %>") }
+            let chunk = safe_chunk(mut t)
+            literal.push(chunk)
+            template.push(chunk)
+        }
+        let .Some(parsed) = (try scan("p/q.html.vein", template)).ok() else { return false }
+        let b = vein.html.begin(n - 1, literal.len())
+        for piece in parsed.pieces {
+            match piece {
+                .Lit { text, .. } => b.lit(text)
+                .Hole { .. } => b.val(t.utf8(32))
+                .Code { .. } => {}
+            }
+        }
+        let out = b.finish()
+        count_markup_bytes(out.as_str()) == count_markup_bytes(literal)
+    }
+}
+
+// Text with no line break and no tag opener.
+priv fn plain_text(mut t: std.Tape) -> str {
+    let raw = t.ascii(12)
+    let out: str = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < 128 && c != '<' && c != '\n' && c != '\r' { out.push_byte(c) }
+    }
+    out
+}
+
+priv fn indent(mut t: std.Tape) -> str {
+    match t.pick(3) {
+        0 => ""
+        1 => "  "
+        _ => "\t"
+    }
+}
+
+test "the text pieces joined are the template without its tags and standalone lines" {
+    verify.property(seed: 19, trials: 300) { mut t =>
+        let template: str = "<%@ params(x: str) %>\n"
+        let want: str = ""
+        let lines = t.uint_span(0, 8)
+        for _ in 0..lines {
+            match t.pick(6) {
+                0 => {
+                    let s = plain_text(mut t)
+                    template.push("$s\n")
+                    want.push("$s\n")
+                }
+                1 => {
+                    let a = plain_text(mut t)
+                    let z = plain_text(mut t)
+                    template.push("$a<%= x %>$z\n")
+                    want.push("$a$z\n")
+                }
+                2 => template.push("${indent(mut t)}<% let v = 1 %>${indent(mut t)}\n")
+                3 => template.push("${indent(mut t)}<%# note %>\n")
+                4 => {
+                    let a = plain_text(mut t)
+                    let z = plain_text(mut t)
+                    template.push("$a<%# note %>$z\n")
+                    // Only spaces and tabs around the comment make it a line of its own.
+                    if !(is_blank(a) && is_blank(z)) { want.push("$a$z\n") }
+                }
+                _ => {
+                    let a = plain_text(mut t)
+                    template.push("$a<%% x\n")
+                    want.push("$a<% x\n")
+                }
+            }
+        }
+        let .Some(parsed) = (try scan("p/q.html.vein", template)).ok() else { return false }
+        let joined: str = ""
+        for piece in parsed.pieces {
+            if piece is .Lit { text, .. } { joined.push(text) }
+        }
+        joined == want
+    }
+}
+
+test "fuzz: scan and compile never trap on arbitrary template text" (seed: u64, mut t: std.Tape) {
+    let raw = std.bytes.Bytes.new()
+    if t.bool() { raw.push_str("<%@ params(x: str) %>\n") }
+    raw.push_bytes(t.bytes(256))
+    let text = raw.into_str_lossy()
+    let scanned = match try scan("p/q.html.vein", text) {
+        .Ok(parsed) => parsed.pieces.len() <= 10_000
+        .Err(e) => error_path(e) == "p/q.html.vein"
+    }
+    assert scanned
+    let path = if t.bool() { "p/q.html.vein" } else { t.ascii(16) }
+    let compiled = match try compile("blog", [Source { path: path.clone(), text }]) {
+        .Ok(units) => units.len() == 1
+        .Err(e) => error_path(e) == path
+    }
+    assert compiled
+}
+
+priv fn error_path(e: Error) -> str {
+    match e {
+        .MissingParams { path } => path.clone()
+        .BadHeader { path, .. } => path.clone()
+        .Unclosed { path, .. } => path.clone()
+        .UnsafeHole { path, .. } => path.clone()
+        .BadName { path } => path.clone()
+    }
+}
+
+// A located entry always names a template.
+priv fn names_a_template(found: Option<(str, u64)>) -> bool {
+    match found {
+        .Some((path, _)) => !path.is_empty()
+        .None => true
+    }
+}
+
+test "fuzz: locate never traps on an arbitrary map" (seed: u64, mut t: std.Tape) {
+    let map: str = ""
+    if t.bool() {
+        let rows = t.uint_span(0, 6)
+        for _ in 0..rows {
+            map.push("${t.uint_span(0, 40)}\t${t.ascii(8)}\t${t.uint_span(0, 40)}\n")
+        }
+    } else {
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(t.bytes(128))
+        map = raw.into_str_lossy()
+    }
+    assert names_a_template(locate(map, t.uint_span(0, 50)))
+}
