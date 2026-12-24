@@ -1083,10 +1083,11 @@ connection (F10). Version 1 behaviour:
 - The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
   queries are in-process calls.
 - `<app> serve --workers N` starts N processes binding the port with `SO_REUSEPORT`. This is
-  the scaling path that needs no shared-state changes and no `shareable` seams. Linux spreads
-  connections across the processes; macOS sends every new connection to the process that
-  bound last, so on a Mac `--workers` adds nothing (spike S4: 20 of 20 new connections, and
-  every request of each multi-process run, went to one process).
+  the intended scaling path: it needs no shared-state changes and no `shareable` seams. On
+  macOS the kernel sends every new connection to one process, so on a Mac `--workers` adds
+  nothing (spike S4: 20 of 20 new connections, and every request of each multi-process run,
+  went to one process). Whether Linux spreads the connections is unmeasured; WP-23 measures it
+  on Linux before `--workers` is documented as the scaling path (ruling P41).
 - A job worker process runs one job at a time; `<app> jobs work --workers N` starts N
   processes. The queue's fenced claims make that safe (spike S4: two processes over one SQLite
   file claimed 1,000 rows, each exactly once, with no busy failures).
@@ -1104,9 +1105,9 @@ connection (F10). Version 1 behaviour:
   database-backed layer (`Queue`, `PubSub`, `Store`, `Blobs`, `SessionStore`) are not, because
   `sql.Db` is not. Seams over immutable state (`Keys`, `Catalog`, `Zones`, `Manifest`,
   `Secrets`) are.
-- Spike S4 measures the alternatives for web, jobs and live updates together (upstream's worker
-  lanes, a database layer per task) and records a ruling. If it finds a better model, the
-  affected seams change in wave 0, before fan-out.
+- Spike S4 measured the alternatives for web, jobs and live updates together (upstream's worker
+  lanes, a database layer per task); Ruling S4 in the ledger records the result, and the seams
+  it changed (`vein.web.serve`, the cable's streams) changed in wave 0.
 
 ### 10.5 Observability
 

@@ -73,34 +73,69 @@ Final run (`compare`, the code as committed). `by worker` counts answers per `X-
 | (e) 1 process, worker lane x4, SQLite | 6941 | 347 | 196394 | 265959 | 422268 | 1083689 | 0 | 0 | 6941/0/0/0 |
 | (f) 1 process, Exchange root, SQLite | 950865 | 47543 | 1201 | 2362 | 2737 | 25751 | 0 | 0 | 950865/0/0/0 |
 
-Earlier runs of the same code before lint-only edits (req/s; p50/p99 µs):
+Earlier runs of the same code (before lint-only edits), every row as `compare` printed it.
 
-| scenario | run 1 | run 2 | run 3 |
-|---|---|---|---|
-| (a) 1 process, SQLite | 44868; 1203/4442 | 56703; 1011/2247 | 28101 and 38445 (interleaved with f) |
-| (b) 2 processes, SQLite | 47217; 1178/2800 | 57218; 1004/2251 | |
-| (b) 4 processes, SQLite | 45144; 1230/3832 | 55759; 1033/2293 | |
-| (c/a) 1 process, 20 ms | 48; 1397353/2784655 | | |
-| (c/b) 2 / 4 processes, 20 ms | 42 / 41 | | |
-| (d) 2 reactors, SQLite | 71336; 745/3432 | 67100; 820/3281 | |
-| (d) 4 reactors, SQLite | 61969; 792/5198 | 63921; 825/3987 | |
-| (d) 4 / 16 reactors, 20 ms | 161 / 659 | | |
-| (e) lane x4 / x16, 20 ms | 164 / 640 | | |
-| (e) lane x4, SQLite | 490; 137140/319667 | 304; 207843/499967 | |
-| (f) Exchange root, SQLite | | | 36430 and 41713 (interleaved with a) |
+Run 0, the first full run, before rows (d) to (f) existed:
 
-The first full run, before rows (d) to (f) existed: (a) 36293 req/s, p50/p99 1308/9282 µs;
-(b) 2 processes 35852, 1391/7385; (b) 4 processes 43422, 1270/4175; (c) 47, 47 and 47 req/s;
-again every multi-process run answered from one process.
+| scenario | requests | req/s | p50 µs | p95 µs | p99 µs | max µs | failed | non-200 | by worker 0/1/2/3 |
+|---|---|---|---|---|---|---|---|---|---|
+| (a) 1 process, SQLite | 725862 | 36293 | 1308 | 4088 | 9282 | 112028 | 0 | 0 | 725862/0/0/0 |
+| (b) 2 processes, SQLite | 717056 | 35852 | 1391 | 3080 | 7385 | 107360 | 0 | 0 | 0/717056/0/0 |
+| (b) 4 processes, SQLite | 868448 | 43422 | 1270 | 2572 | 4175 | 116259 | 0 | 0 | 0/0/868448/0 |
+| (c/a) 1 process, 20 ms | 945 | 47 | 1426946 | 1469059 | 2808244 | 2915241 | 0 | 0 | 945/0/0/0 |
+| (c/b) 2 processes, 20 ms | 955 | 47 | 1411361 | 1441832 | 2814226 | 2860298 | 0 | 0 | 0/955/0/0 |
+| (c/b) 4 processes, 20 ms | 944 | 47 | 1429039 | 1481977 | 2832776 | 2963483 | 0 | 0 | 0/944/0/0 |
+
+Run 1, rows (a) to (e):
+
+| scenario | requests | req/s | p50 µs | p95 µs | p99 µs | max µs | failed | non-200 | by worker 0/1/2/3 |
+|---|---|---|---|---|---|---|---|---|---|
+| (a) 1 process, SQLite | 897377 | 44868 | 1203 | 2462 | 4442 | 69735 | 0 | 0 | 897377/0/0/0 |
+| (b) 2 processes, SQLite | 944340 | 47217 | 1178 | 2290 | 2800 | 120789 | 0 | 0 | 0/944340/0/0 |
+| (b) 4 processes, SQLite | 902895 | 45144 | 1230 | 2478 | 3832 | 74228 | 0 | 0 | 0/0/0/902895 |
+| (c/a) 1 process, 20 ms | 960 | 48 | 1397353 | 1456214 | 2784655 | 2870237 | 0 | 0 | 960/0/0/0 |
+| (c/b) 2 processes, 20 ms | 851 | 42 | 1595154 | 1678297 | 3154467 | 3317533 | 0 | 0 | 0/851/0/0 |
+| (c/b) 4 processes, 20 ms | 837 | 41 | 1632355 | 1676783 | 3245154 | 3322802 | 0 | 0 | 837/0/0/0 |
+| (d) 1 process, 2 reactors, SQLite | 1426726 | 71336 | 745 | 1890 | 3432 | 101900 | 0 | 0 | 757343/669383/0/0 |
+| (d) 1 process, 4 reactors, SQLite | 1239380 | 61969 | 792 | 2400 | 5198 | 104170 | 0 | 0 | 508268/406013/157944/167155 |
+| (d) 1 process, 4 reactors, 20 ms | 3224 | 161 | 257619 | 1123963 | 1187978 | 2271717 | 0 | 0 | 794/832/805/793 |
+| (d) 1 process, 16 reactors, 20 ms | 13182 | 659 | 27911 | 492922 | 510473 | 1012910 | 0 | 0 | 822/837/816/825 |
+| (e) 1 process, worker lane x4, 20 ms | 3298 | 164 | 395292 | 409771 | 415798 | 424008 | 0 | 0 | 3298/0/0/0 |
+| (e) 1 process, worker lane x16, 20 ms | 12809 | 640 | 100018 | 109999 | 117258 | 134181 | 0 | 0 | 12809/0/0/0 |
+| (e) 1 process, worker lane x4, SQLite | 9803 | 490 | 137140 | 223666 | 319667 | 741898 | 0 | 0 | 9803/0/0/0 |
+
+Run 2, the SQLite rows only:
+
+| scenario | requests | req/s | p50 µs | p95 µs | p99 µs | max µs | failed | non-200 | by worker 0/1/2/3 |
+|---|---|---|---|---|---|---|---|---|---|
+| (a) 1 process, SQLite | 1134073 | 56703 | 1011 | 1908 | 2247 | 7315 | 0 | 0 | 1134073/0/0/0 |
+| (b) 2 processes, SQLite | 1144364 | 57218 | 1004 | 1889 | 2251 | 12380 | 0 | 0 | 1144364/0/0/0 |
+| (b) 4 processes, SQLite | 1115181 | 55759 | 1033 | 1946 | 2293 | 9898 | 0 | 0 | 0/0/1115181/0 |
+| (d) 1 process, 2 reactors, SQLite | 1342016 | 67100 | 820 | 1947 | 3281 | 54889 | 0 | 0 | 691055/650961/0/0 |
+| (d) 1 process, 4 reactors, SQLite | 1278421 | 63921 | 825 | 2189 | 3987 | 71981 | 0 | 0 | 295320/203829/316138/463134 |
+| (e) 1 process, worker lane x4, SQLite | 6093 | 304 | 207843 | 290644 | 499967 | 1238332 | 0 | 0 | 6093/0/0/0 |
+
+Run 3, (a) and (f) interleaved, a then f, twice:
+
+| scenario | requests | req/s | p50 µs | p95 µs | p99 µs | max µs | failed | non-200 | by worker 0/1/2/3 |
+|---|---|---|---|---|---|---|---|---|---|
+| (a) 1 process, SQLite | 562025 | 28101 | 1430 | 4828 | 17850 | 215166 | 0 | 0 | 562025/0/0/0 |
+| (f) 1 process, Exchange root, SQLite | 728614 | 36430 | 1367 | 3470 | 7633 | 125789 | 0 | 0 | 728614/0/0/0 |
+| (a) 1 process, SQLite | 768918 | 38445 | 1327 | 2933 | 6503 | 127874 | 0 | 0 | 768918/0/0/0 |
+| (f) 1 process, Exchange root, SQLite | 834260 | 41713 | 1290 | 3250 | 5818 | 123609 | 0 | 0 | 834260/0/0/0 |
+
+In every multi-process run, every request was answered by one process.
 
 ### Processes sharing the port (b, c/b)
 
 Each `serve` process binds with `std.sys.ListenOptions { reuse_port: true }` and serves through
 `http.serve_on`. On this macOS kernel **every connection went to one process** in every
-multi-process run (the `by worker` column). With four processes bound 0.3 s apart, 20 of 20
-fresh `curl` connections went to the last one to bind (`20 X-Worker: 3`). So on macOS N
-processes on one port give no more throughput than one, slow database or not. Linux spreads
-`SO_REUSEPORT` connections across the sockets; that could not be measured on this machine.
+multi-process run (the `by worker` column). With four processes started 0.3 s apart, 20 of 20
+fresh `curl` connections went to one process (`20 X-Worker: 3`, the one started last; the bind
+order itself was not recorded). So on macOS N processes on one port give no more throughput
+than one, slow database or not (41 to 47 req/s at 20 ms). **Unmeasured:** whether Linux spreads
+`SO_REUSEPORT` connections across the processes; this machine cannot show it. WP-23 measures it
+on Linux before `--workers` is documented as the scaling path (ruling P41).
 
 ### A slow database (c)
 
@@ -199,9 +234,10 @@ claimed once. Also found: `sql.exec_script` refuses a recursive `WITH ... INSERT
 ## Answer
 
 - **Web:** C23 stands. One reactor per process with handlers inline is the default; on SQLite
-  it served 28k to 57k req/s at p99 2.2 to 18 ms with 64 connections. `--workers N` (N
-  processes, `SO_REUSEPORT`) is the scaling path for Linux; on macOS it adds nothing, because
-  the kernel gives every connection to one process. A blocking database caps one reactor at
+  it served 28k to 57k req/s at p50 1.0 to 1.4 ms and p99 2.2 to 17.9 ms with 64 connections
+  (runs 0 to 3 and the final run). `--workers N` (N processes, `SO_REUSEPORT`) adds nothing on
+  macOS, because the kernel gives every connection to one process; whether it scales on Linux
+  is unmeasured, and WP-23 measures it before documenting it as the scaling path. A blocking database caps one reactor at
   1/latency (47 req/s at 20 ms); in-process reactors and worker lanes both raise that (to 628
   and 578 req/s) but each needs the server, not `main`, to open the database layers, which is a
   seam change not made for version 1.

@@ -38,3 +38,9 @@ Peak RSS 2.1 MiB in every run.
 layers cost nothing measurable beyond the two-layer case. A fresh `Shared<Mutex<T>>` per request
 adds 16 to 22 ns more, which the visit pays once per request whatever the layers do.
 Design 7 stands: controller layers stay request-scoped inside `Site.Web.handle`.
+
+This is a best case. Every call is statically visible to the optimiser at `-O3`, so the
+stateless layers may be inlined away entirely. In an app the layers are provided around
+`http.dispatch` through a derived router, which the optimiser may not see through as well; the
+margin (three orders of magnitude) leaves room for that, but the number is not a measurement of
+the real request path.

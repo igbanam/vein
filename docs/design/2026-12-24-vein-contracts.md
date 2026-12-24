@@ -766,7 +766,8 @@ pub fn rate_limit(key: str, limit: u64, per: std.time.Duration) needs { vein.cac
 pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response needs { std.sys.Fs }
 
 /// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
-/// `workers` above 1: that many processes binding the port with SO_REUSEPORT.
+/// `workers` above 1: that many processes binding the port with SO_REUSEPORT (one process takes
+/// every connection on macOS; Linux spread unmeasured until WP-23, ruling P41).
 pub struct ServeOptions { pub addr: str = "127.0.0.1", pub port: u16 = 3000, pub workers: u64 = 1 }
 pub fn serve(options: ServeOptions, config: Config)
     needs { http.Exchange, http.Ticker, http.SseHub,
