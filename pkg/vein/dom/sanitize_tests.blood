@@ -20,7 +20,7 @@ test "the basic policy lists the formatting, link, list and image tags" {
 }
 
 test "the basic policy lists its attributes" {
-    let want: Vec<str> = ["href", "src", "alt", "title", "width", "height", "cite", "datetime", "lang", "dir", "class"]
+    let want: Vec<str> = ["href", "src", "alt", "title", "width", "height", "cite", "datetime", "lang", "dir"]
     assert Policy.basic().attrs == want
 }
 
@@ -87,14 +87,14 @@ test "markup too deep to read comes back as text" {
     assert sanitize(deep, Policy.basic()).as_str().starts_with("&lt;i&gt;")
 }
 
-test "markup too deep to read comes back as the escape of the whole input" {
-    let deep = nested("i", 300)
-    assert sanitize(deep, Policy.basic()).as_str() == vein.html.escape(deep).as_str()
+test "markup too deep to read comes back as the whole input written as text" {
+    let deep = "${nested("i", 300)}\"'&"
+    assert sanitize(deep, Policy.basic()).as_str() == "${repeated("&lt;i&gt;", 300)}\"'&amp;"
 }
 
-test "markup too large to read comes back as the escape of the whole input" {
+test "markup too large to read comes back as the whole input written as text" {
     let big = too_large()
-    assert sanitize(big, Policy.basic()).as_str() == vein.html.escape(big).as_str()
+    assert sanitize(big, Policy.basic()).as_str().starts_with("&lt;b&gt;xxx")
 }
 
 test "markup at the depth limit is kept" {
@@ -209,7 +209,7 @@ priv fn danger_draw(mut t: std.Tape) -> str {
         "<", ">", "\"", "'", "&", "<script", "</script>", "<svg", "<math", "on", "=", "javascript:",
         "&#", "&colon;", "<!--", "-->", "<![CDATA[", "\t", "\n", "a", "b", "p", "i", "x", "href",
         "src", " ", "/", ":", "img", "title", "<a ", "<b>", "</b>", "<p>", "<li>", "<button>",
-        "&#106;", "&#x09;", "1",
+        "&#106;", "&#x09;", "1", "<pre>", "<table>", "<textarea>", "<title>", "&quot;", "&#39;",
     ]
     let n = t.uint_span(0, 32)
     let out = ""
@@ -241,4 +241,96 @@ test "a deep list of six hundred thousand items is sanitised" {
 test "a deep list near the size limit is sanitised" {
     let out = sanitize(deep_list(838_000), Policy.basic()).into_str()
     assert out.starts_with("<ul><li><ul><li>")
+}
+
+test "markup too deep to read is unchanged when sanitised again" {
+    let deep = "${nested("i", 300)}a\"b'c&d<e>"
+    let once = sanitize(deep, Policy.basic()).into_str()
+    assert sanitize(once, Policy.basic()).as_str() == once
+}
+
+test "class is not in the basic policy" {
+    assert !has(Policy.basic().attrs, "class")
+}
+
+test "an app that wants class lists it in its own policy" {
+    let p = Policy { tags: ["b"], attrs: ["class"], schemes: [] }
+    assert sanitize("<b class=\"c\">t</b>", p).as_str() == "<b class=\"c\">t</b>"
+}
+
+test "a policy cannot allow frames, applets, portals or the raw-text elements" {
+    let wide = Policy {
+        tags: ["frame", "frameset", "applet", "portal", "xmp", "plaintext", "noembed", "noframes", "b"]
+        attrs: []
+        schemes: []
+    }
+    let html = "<frameset><frame src=x></frameset><applet>a</applet><portal>p</portal><xmp>1</xmp><noembed>2</noembed><noframes>3</noframes><b>k</b><plaintext>4"
+    assert sanitize(html, wide).as_str() == "ap<b>k</b>"
+}
+
+test "a policy cannot allow srcset or ping" {
+    let wide = Policy { tags: ["img", "a"], attrs: ["srcset", "ping", "alt"], schemes: [] }
+    assert sanitize("<img srcset=\"x 2x\" alt=a><a ping=\"/p\">t</a>", wide).as_str() == "<img alt=\"a\"><a>t</a>"
+}
+
+test "a policy cannot allow the javascript, vbscript or data schemes" {
+    let wide = Policy { tags: ["a"], attrs: ["href"], schemes: ["javascript", "vbscript", "data", "http"] }
+    let html = "<a href=\"javascript:x\">1</a><a href=\"vbscript:x\">2</a><a href=\"data:text/html,x\">3</a><a href=\"http://x.example\">4</a>"
+    assert sanitize(html, wide).as_str() == "<a>1</a><a>2</a><a>3</a><a href=\"http://x.example\">4</a>"
+}
+
+test "the further url attributes are checked" {
+    let p = Policy { tags: ["x"], attrs: ["xlink:href", "longdesc", "usemap", "lowsrc", "dynsrc", "manifest", "codebase", "imagesrcset", "alt"], schemes: [] }
+    let html = "<x xlink:href=\"javascript:1\" longdesc=\"javascript:2\" usemap=\"javascript:3\" lowsrc=\"javascript:4\" dynsrc=\"javascript:5\" manifest=\"javascript:6\" codebase=\"javascript:7\" imagesrcset=\"javascript:8\" alt=a>t</x>"
+    assert sanitize(html, p).as_str() == "<x alt=\"a\">t</x>"
+}
+
+test "the further url attributes keep a relative url" {
+    let p = Policy { tags: ["x"], attrs: ["longdesc", "usemap"], schemes: [] }
+    assert sanitize("<x longdesc=\"/d\" usemap=\"#m\">t</x>", p).as_str() == "<x longdesc=\"/d\" usemap=\"#m\">t</x>"
+}
+
+test "the sanitiser's two passes rest on writing then reading its own output giving the same tree" {
+    // `sanitize` returns the allowed tree written, read back and written again. Its idempotence
+    // holds because the reader gives back the same tree for markup the writer wrote; this pins
+    // that on the output of the bypass table.
+    for row in bypass_rows() {
+        let d = parse_fragment(row.1)?
+        assert (row.1.clone(), d.to_html()) == (row.1.clone(), row.1.clone())
+    }
+}
+
+test "property: strip_tags never returns text from inside a dropped-content element" {
+    verify.property(seed: 16, trials: 300) { mut t =>
+        let x = "${danger_draw(mut t)}<script>SECRET</script><style>SECRET</style><svg>SECRET</svg><title>SECRET</title><noframes>SECRET</noframes>${danger_draw(mut t)}"
+        // A drawn piece can move SECRET out of the dropped elements (`<a title=<script>`); the
+        // fact holds for every SECRET the reader leaves inside one.
+        let d = (try parse_fragment(x)).ok()
+        let outside = if d is .Some(doc) { marker_outside_dropped(doc, "SECRET") } else { false }
+        outside || !strip_tags(x).contains("SECRET")
+    }
+}
+
+// `s` written `count` times.
+priv fn repeated(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    out.into_str_lossy()
+}
+
+// Whether a text node holding `marker` lies outside every dropped-content element.
+priv fn marker_outside_dropped(d: Document, marker: str) -> bool {
+    let stack: Vec<(NodeId, bool)> = [(root(d), false)]
+    while (try stack.pop()).ok() is .Some(entry) {
+        let inside = entry.1 || (tag(d, entry.0) is .Some(name) && listed(name, DROPPED_CONTENT))
+        if !inside && text_of(d, entry.0) is .Some(text) && text.contains(marker) {
+            return true
+        }
+        for child in children(d, entry.0) {
+            stack.push((child, inside))
+        }
+    }
+    false
 }

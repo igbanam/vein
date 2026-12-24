@@ -1,9 +1,21 @@
 namespace vein.dom
 
 /// What `sanitize` keeps: element names, attribute names and URL schemes. Letter case does not
-/// matter. Whatever a policy lists, `sanitize` never keeps the elements `script style iframe
-/// object embed base meta link template noscript svg math form`, nor the attributes `style`,
-/// `srcdoc`, `formaction` and every name that starts with `on`.
+/// matter.
+///
+/// Whatever a policy lists, `sanitize` never keeps:
+/// - the elements `script style iframe object embed base meta link template noscript svg math
+///   form frame frameset applet portal xmp plaintext noembed noframes`;
+/// - the attributes `style srcdoc formaction srcset ping` and every name that starts with `on`;
+/// - a URL whose scheme is `javascript`, `vbscript` or `data`.
+///
+/// What a policy that allows links and images still lets through, by design:
+/// - `//host` and `\\host` are relative URLs, so they are kept, and they lead off-site.
+/// - `<img src>` loads from any allowed URL, so it allows tracking pixels.
+/// - Links are not rewritten: no `rel="noopener nofollow"` or `target` is added.
+/// - `class` and `id` let page CSS style the content; utility CSS can turn a link into a
+///   full-page overlay (`class="fixed inset-0 z-50"`). `Policy.basic()` leaves both out; an
+///   app that wants `class` lists it in its own `Policy`.
 pub struct Policy {
     pub tags: Vec<str>
     pub attrs: Vec<str>
@@ -13,7 +25,8 @@ pub struct Policy {
 /// Formatting, links, lists and images: the tags `a abbr address b blockquote br cite code dd
 /// del dfn div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre s samp small span
 /// strong sub sup u ul var`, the attributes `href src alt title width height cite datetime lang
-/// dir class`, and the schemes `http https mailto`.
+/// dir`, and the schemes `http https mailto`. No `class` (ruling W1-16): an app that wants it
+/// builds its own `Policy` with `class` added to `attrs`.
 pub fn Policy.basic() -> Policy {
     Policy {
         tags: [
@@ -22,7 +35,7 @@ pub fn Policy.basic() -> Policy {
             "kbd", "li", "mark", "ol", "p", "pre", "s", "samp", "small", "span", "strong", "sub",
             "sup", "u", "ul", "var",
         ]
-        attrs: ["href", "src", "alt", "title", "width", "height", "cite", "datetime", "lang", "dir", "class"]
+        attrs: ["href", "src", "alt", "title", "width", "height", "cite", "datetime", "lang", "dir"]
         schemes: ["http", "https", "mailto"]
     }
 }
@@ -33,13 +46,17 @@ pub fn Policy.strict() -> Policy {
 }
 
 // Elements never kept, whatever the policy lists.
-priv const NEVER_KEPT_TAGS: [str; 13] = [
+priv const NEVER_KEPT_TAGS: [str; 21] = [
     "script", "style", "iframe", "object", "embed", "base", "meta", "link", "template", "noscript",
-    "svg", "math", "form",
+    "svg", "math", "form", "frame", "frameset", "applet", "portal", "xmp", "plaintext", "noembed",
+    "noframes",
 ]
 
 // Attributes never kept, whatever the policy lists (with every name that starts with `on`).
-priv const NEVER_KEPT_ATTRS: [str; 3] = ["style", "srcdoc", "formaction"]
+priv const NEVER_KEPT_ATTRS: [str; 5] = ["style", "srcdoc", "formaction", "srcset", "ping"]
+
+// Schemes never kept, whatever the policy lists.
+priv const NEVER_KEPT_SCHEMES: [str; 3] = ["javascript", "vbscript", "data"]
 
 // Elements that, when not kept, are dropped with everything inside them.
 priv const DROPPED_CONTENT: [str; 16] = [
@@ -47,8 +64,12 @@ priv const DROPPED_CONTENT: [str; 16] = [
     "textarea", "title", "xmp", "plaintext", "noembed", "noframes", "select",
 ]
 
-// Attributes whose value is a URL.
-priv const URL_ATTRS: [str; 7] = ["href", "src", "cite", "poster", "data", "background", "action"]
+// Attributes whose value is a URL (`imagesrcset` is checked on its first URL; `formaction` is
+// never kept anyway).
+priv const URL_ATTRS: [str; 16] = [
+    "href", "src", "cite", "poster", "data", "background", "action", "xlink:href", "longdesc",
+    "usemap", "lowsrc", "dynsrc", "manifest", "codebase", "formaction", "imagesrcset",
+]
 
 /// Reads `html` as a fragment and writes back only what `policy` allows.
 ///
@@ -56,38 +77,63 @@ priv const URL_ATTRS: [str; 7] = ["href", "src", "cite", "poster", "data", "back
 ///   element is dropped and its children are kept, except `script style iframe object embed
 ///   noscript template svg math textarea title xmp plaintext noembed noframes select`, which are
 ///   dropped with all their content.
-/// - The never-kept elements and attributes named on `Policy` are dropped whatever it lists, and
-///   so is any element or attribute whose name holds a byte other than an ASCII letter, a digit,
-///   `-`, `_`, `:` or `.`.
-/// - A URL attribute (`href src cite poster data background action`) is kept only when its
-///   decoded value, with white space and control bytes removed before the first `:`, `/`, `?`
-///   or `#`, has no scheme or a scheme `policy.schemes` lists.
+/// - The never-kept elements, attributes and schemes named on `Policy` are dropped whatever it
+///   lists, and so is any element or attribute whose name holds a byte other than an ASCII
+///   letter, a digit, `-`, `_`, `:` or `.`.
+/// - A URL attribute (`href src cite poster data background action xlink:href longdesc usemap
+///   lowsrc dynsrc manifest codebase formaction imagesrcset`) is kept only when its decoded
+///   value, with white space and control bytes removed before the first `:`, `/`, `?` or `#`,
+///   has no scheme or a scheme `policy.schemes` lists that is not `javascript`, `vbscript` or
+///   `data`.
 /// - The output is written afresh, never copied from the input: text with `& < >` escaped,
 ///   attribute values double-quoted with `& " < >` escaped, no comment, doctype or raw text.
 /// - Markup `parse_fragment` refuses at the default `Limits` (`TooLarge`, `TooDeep`) comes back
-///   as `vein.html.escape(html)`: all of it as text, none of it as markup.
+///   as one text node: all of it written as text with `& < >` escaped, none of it as markup.
 ///
-/// Guarantee: the output holds only the policy's elements and attributes, every URL attribute
-/// holds a relative URL or one of the policy's schemes, and sanitising the output again returns
-/// it unchanged (while the output itself fits the default `Limits`).
+/// Where the output is safe: in element content only, such as inside a `div`. It is not safe
+/// inside `textarea`, `title`, `style` or `script`, nor inside an attribute value. See `Policy`
+/// for what an allowed link or image still does (off-site `//host` links, tracking pixels, no
+/// `rel` rewriting).
+///
+/// Guarantee: the output holds only the policy's elements and attributes, and every URL
+/// attribute holds a relative URL or one of the policy's schemes. Sanitising the output again
+/// returns it unchanged while the output fits the default `Limits` (at most `max_bytes` long,
+/// and no deeper than `max_depth`); an output longer than that, from an input near the limit,
+/// is refused when sanitised again and comes back escaped once more.
 ///
 /// Cost: two linear passes. The first writes the allowed tree; the second reads that back and
 /// writes it again, so markup whose nesting the reader would change (a `p` left inside a `p`
-/// once the element between them is dropped) is written in the shape it reads back as.
+/// once the element between them is dropped) is written in the shape it reads back as. That
+/// second pass is a fixed point because the reader gives back the same tree for markup the
+/// writer wrote (`parse(write(T)) == T`, pinned by the trees table and a property test on
+/// `Document.to_html`, and by the bypass table's own rows).
 pub fn sanitize(html: str, policy: Policy) -> vein.html.Markup {
     let rules = rules_of(policy)
     let first = try parse_fragment(html)
-    let .Ok(d) = first else { return vein.html.escape(html) }
+    let .Ok(d) = first else { return as_text(html) }
     let once = write_allowed(d, rules)
     // The second read takes our own output, which may be longer than the input once escaped.
     let second = try parse_fragment(once, Limits { max_bytes: std.u64.MAX })
-    let .Ok(e) = second else { return vein.html.escape(html) }
+    let .Ok(e) = second else { return as_text(html) }
     vein.html.Markup.raw_trusted(write_allowed(e, rules))
+}
+
+// `html` written as one text node, the way `write_allowed` writes text, so sanitising it again
+// returns it unchanged.
+priv fn as_text(html: str) -> vein.html.Markup {
+    let out = std.bytes.Bytes.new()
+    push_text(mut out, html)
+    vein.html.Markup.raw_trusted(out.into_str_lossy())
 }
 
 /// The text of `html` with character references decoded, leaving out comments and the content
 /// of `script style iframe object embed noscript template svg math textarea title xmp plaintext
-/// noembed noframes select`. A plain `str`, not markup: escape it before writing it as HTML.
+/// noembed noframes select`.
+///
+/// The result is plain decoded text, not markup: `&lt;script&gt;` comes back as `<script>`.
+/// Write it through normal escaping (a `vein.html` hole or `vein.html.escape`), never through
+/// `Markup.raw_trusted`.
+///
 /// `""` when `parse_fragment` refuses the markup at the default `Limits`.
 pub fn strip_tags(html: str) -> str {
     let got = try parse_fragment(html)
@@ -198,6 +244,7 @@ priv fn keeps_attr(rules: Rules, name: str, value: str) -> bool {
     if !has(rules.attrs, name) || !is_safe_name(name) {
         return false
     }
+    // The parser lower-cases attribute names, so `OnClick` reaches this check as `onclick`.
     if listed(name, NEVER_KEPT_ATTRS) || name.starts_with("on") {
         return false
     }
@@ -242,7 +289,8 @@ priv fn url_allowed(value: str, schemes: Vec<str>) -> bool {
             continue
         }
         if c == ':' {
-            return has(schemes, scheme.into_str_lossy())
+            let name = scheme.into_str_lossy()
+            return has(schemes, name) && !listed(name, NEVER_KEPT_SCHEMES)
         }
         if c == '/' || c == '?' || c == '#' {
             return true
