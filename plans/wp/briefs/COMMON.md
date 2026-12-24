@@ -21,21 +21,23 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 
 ## Isolation (your own of everything)
 
-- Worktree: `git worktree add ../blood-rails-<wp-slug> -b <prefix>/<wp-slug> <trunk>` (a sibling
-  path). Pass it as `workdir` on every command; never work in the main checkout.
-- Blood store: `--db <worktree>/.blood/store`, so builds do not contend.
+- Names used below: `<repo>` is the repository folder's name (`blood-rails` until it is renamed
+  `vein`, design D9); `<trunk>` is the wave's trunk branch and `<prefix>` the wave's branch prefix,
+  both named in your brief (for example `wave-1` and `w1`); `<wp-slug>` is your WP id and a short
+  name (for example `wp-12-html`); `<worktree>` is the folder the next line creates.
+- Worktree: from the main checkout, `git worktree add ../<repo>.worktrees/<wp-slug> -b
+  <prefix>/<wp-slug> <trunk>`. Pass it as `workdir` on every command; never work in the main
+  checkout, and work only in the paths you own.
+- Blood store: every `blood` command takes `--db <worktree>/.blood/store` right after the verb
+  (`blood test --db <worktree>/.blood/store pkg/vein/<pkg>/`), so builds do not contend. Never
+  run two builds on one store at once.
 - Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems. No
   package test opens a port, a shared database or the network.
-- Never run two builds on one store at once.
 
 ### Rules every WP follows
 
 - Read first, in order: the design, the contracts section for your package, `COMMON.md`, your
   brief, the Blood skill, the Blood style guide and Lexicon.
-- Work only in your worktree and the paths you own. Use your own Blood store
-  (`--db <worktree>/.blood/store`) so builds do not contend.
-- Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems.
-  No package test opens a port, a shared database or the network.
 - Write the test first and watch it fail. Tests are sentences. One `assert` per fact.
 - No dependency outside design section 5. No `ffi`. No `unsafe`. No shell or Python tooling.
 - No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
@@ -43,15 +45,25 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Do not edit a path you do not own. If you need something from it, write a seam that fails
   loudly naming the owning WP, add a pending test naming it, and report the hand-off.
 - Record upstream friction in `plans/upstream.md` instead of working around it silently.
+- Upstream symbols: contracts 25, `vein_upstream.symbols()`, `tools/vein-inventory` and the
+  baseline are not yours. If your code names an upstream symbol that
+  `tools/vein-upstream/symbols.blood` does not list, name it under **Upstream symbols** in your
+  report: its path, its signature from `blood show --sig <path>` at 0.0.22, and the Vein package
+  that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
+  baseline at merge (ruling P48).
 - Never push. Never print secrets.
 
 ### Gates (run before reporting)
+
+Every command below also takes `--db <worktree>/.blood/store` right after its verb (`blood test
+--db <worktree>/.blood/store pkg/vein/<pkg>/`, `blood run --db <worktree>/.blood/store
+vein_check.main -- pkg/vein/<pkg>`); it is left out of the table to keep it readable.
 
 | # | Gate | Command |
 |---|---|---|
 | 1 | Package tests | `blood test pkg/vein/<pkg>/` |
 | 2 | Types, ownership, lints | `blood check pkg/vein/<pkg>/ && blood lint pkg/vein/<pkg>/` |
-| 3 | Dependency graph, capability, crypto and checksum rules | `blood run vein_check.main -- pkg/vein/<pkg>` |
+| 3 | Dependency graph, capability ceilings, test dependencies, ffi grants, keyed crypto, file names, ownership map and vendored checksums | While working: `blood run vein_check.main -- pkg/vein/<pkg>` (your package only). Before reporting: `blood run vein_check.main` with no argument, which adds the vendored checksums and the whole ownership map; it must exit 0. A mistyped folder exits 2. |
 | 4 | Parsers of untrusted input | `blood test --fuzz 60s -k fuzz pkg/vein/<pkg>/` |
 | 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/` |
 | 6 | Example app still builds and passes | `blood test examples/blog/` |
@@ -64,7 +76,8 @@ reported as blocked with the reason. It is never faked or silently skipped.
 ### Report shape
 
 `status, head commit, gate results (1-7), seams implemented (n/m), hand-offs opened and closed,
-upstream friction recorded, open concerns`.
+upstream friction recorded, upstream symbols (path, signature, Vein user; or none), open
+concerns`.
 
 ### Models, concurrency, review
 
@@ -83,7 +96,8 @@ upstream friction recorded, open concerns`.
 - Merge with `--no-ff`. After the merge commit exists, a trunk verifier runs gates 1, 2, 3 and 6
   across the whole workspace on that head, plus gate 8 from the end of wave 2. A red trunk
   stops merging.
-- After each wave the lead runs the upgrade procedure in section 9, then reports what shipped and what changed in Blood, and waits for the owner's go-ahead (decisions D6 and D8).
+- After each wave the lead runs the upgrade procedure in section 9 of
+  `docs/design/2026-12-24-vein-work-packages.md` (Toolchain upgrades), then reports what shipped and what changed in Blood, and waits for the owner's go-ahead (decisions D6 and D8).
 
 ## Process
 
