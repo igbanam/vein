@@ -267,3 +267,9 @@ Each spike is a standalone package with a README holding the method and every ra
 - Hand-off WP-23 / WP-39 / WP-42: upstream refuses symlinked zone files (`O_NOFOLLOW`); on many Linux systems alias names such as `UTC` are symlinks and load as `UnknownZone` (`load_or_utc` falls back with a warning). The deployment docs and the generated Dockerfile must say so.
 - Deferred minors: `end_of_day`/`end_of_month` saturate one nanosecond apart in two overflow branches at the top of the range; the 64-zone cap and cache reuse are not tested; `ago`/`from_now` overflow paths untested.
 - Review: approved, no fix round. Gates: 52/52, property test seed 16, blog 6/6.
+
+## WP-15 (wave 1 Task 8: vein.i18n)
+
+- Rulings in `plans/wp/WP-15.md`. Lead W1-19: the built-in English `short` and `long` date and time patterns (`%-d %b`, `%A %-d %B %Y`; `%-I:%M %p`, `%A %-d %B %Y %H:%M`) are accepted as the fall-back when a locale defines no entry for the requested format; a locale's own `date.formats.<f>` always wins — cost if wrong: a locale without a `short` entry shows an English-shaped pattern with its own month names. The locale-file fuzz test calls the flattener directly (a tape test cannot provide `MemFs` on 0.0.22, `plans/upstream.md`); 23 fixed hostile files go through `load_dir`. `Tables` uses unseeded maps (developer keys, documented). `vein.i18n.Error` has no `Eq`/`Show` (contracts 9; adding one is a seam change).
+- Deferred minors: a scalar directly under a tag (`en: x`) is stored at key `en`; alias expansion is bounded at 100,000 nodes per file (about 100 MB worst case, developer files); languages without a listed rule use One/Other.
+- Review: approved, no fix round. Gates: 77/77, four fuzz tests, 7 guards mutation-checked; gate 5 refuses tape tests.
