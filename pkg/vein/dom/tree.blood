@@ -77,7 +77,7 @@ priv fn build(html: str, limits: Limits) -> Document fails { Error } {
         fail .TooLarge
     }
     let d = empty_document(stamp_of(html))
-    let open: Vec<u64> = [0]
+    let open = new_open()
     let pending = PendingText { at: 0, buf: std.bytes.Bytes.new() }
     let at: u64 = 0
     loop {
@@ -90,12 +90,12 @@ priv fn build(html: str, limits: Limits) -> Document fails { Error } {
             .Start(tag) => {
                 let name = tag.name.clone()
                 imply_ends(mut d, mut open, name)
-                if open.len() > limits.max_depth {
+                if open.ids.len() > limits.max_depth {
                     fail .TooDeep
                 }
                 let i = add_element(mut d, open, move tag)?
                 if !is_void(name) {
-                    open.push(i)
+                    push_open(mut open, i, name)
                     let raw = name == "script" || name == "style"
                     if raw || name == "textarea" || name == "title" {
                         let content = raw_text(html, mut at, name, !raw)
@@ -111,7 +111,7 @@ priv fn build(html: str, limits: Limits) -> Document fails { Error } {
         }
     }
     flush_text(mut d, mut pending)
-    while open.len() > 1 {
+    while open.ids.len() > 1 {
         pop_open(mut d, mut open)
     }
     let total = d.kinds.len().to_u32()
@@ -130,14 +130,14 @@ priv fn top_of(open: Vec<u64>) -> u64 {
 }
 
 // Appends a node under the innermost open element and answers its index.
-priv fn add_node(mut d: Document, open: Vec<u64>, kind: u8, move data: str) -> u64 fails { Error } {
+priv fn add_node(mut d: Document, open: Open, kind: u8, move data: str) -> u64 fails { Error } {
     let i = d.kinds.len()
     if i >= MAX_NODES {
         fail .TooLarge
     }
     let at = d.attr_names.len().to_u32()
     d.kinds.push(kind)
-    d.parents.push(top_of(open).to_u32())
+    d.parents.push(top_of(open.ids).to_u32())
     d.ends.push((i + 1).to_u32())
     d.datas.push(data)
     d.attr_from.push(at)
@@ -145,7 +145,7 @@ priv fn add_node(mut d: Document, open: Vec<u64>, kind: u8, move data: str) -> u
     i
 }
 
-priv fn add_leaf(mut d: Document, open: Vec<u64>, kind: u8, move data: str) fails { Error } {
+priv fn add_leaf(mut d: Document, open: Open, kind: u8, move data: str) fails { Error } {
     let _ = add_node(mut d, open, kind, move data)?
 }
 
@@ -171,12 +171,12 @@ priv fn flush_text(mut d: Document, mut pending: PendingText) {
 }
 
 // Text right after text in the same element joins it, so adjacent text is one node.
-priv fn add_text(mut d: Document, open: Vec<u64>, mut pending: PendingText, text: str) fails { Error } {
+priv fn add_text(mut d: Document, open: Open, mut pending: PendingText, text: str) fails { Error } {
     if text.is_empty() {
         return
     }
     let last = d.kinds.len() - 1
-    if pending.at != 0 && pending.at == last && parent_of(d, last) == top_of(open) {
+    if pending.at != 0 && pending.at == last && parent_of(d, last) == top_of(open.ids) {
         pending.buf.push_str(text)
         return
     }
@@ -186,7 +186,7 @@ priv fn add_text(mut d: Document, open: Vec<u64>, mut pending: PendingText, text
     pending.buf.push_str(text)
 }
 
-priv fn add_element(mut d: Document, open: Vec<u64>, move tag: StartTag) -> u64 fails { Error } {
+priv fn add_element(mut d: Document, open: Open, move tag: StartTag) -> u64 fails { Error } {
     let i = add_node(mut d, open, KIND_ELEMENT, tag.name)?
     for name in move tag.names {
         d.attr_names.push(name)
@@ -198,44 +198,81 @@ priv fn add_element(mut d: Document, open: Vec<u64>, move tag: StartTag) -> u64 
     i
 }
 
+// The stack of open elements. `ids[p]` is the node index of the element at position `p` (the
+// root at 0). `nearest` maps a name to the position of the innermost open element of that name
+// (0: none), and `prev[p]` is the position of the next open element below `p` with `p`'s name.
+// So "where is the nearest open `li`?" and "is a stop element above it?" are a few map lookups,
+// not a walk down the stack: a start or end tag costs O(1) plus the elements it closes, which
+// are each closed once.
+priv struct Open {
+    ids: Vec<u64>
+    prev: Vec<u64>
+    nearest: Map<str, u64>
+}
+
+priv fn new_open() -> Open {
+    Open { ids: [0], prev: [0], nearest: Map.new() }
+}
+
+// The position of the innermost open element named `name`; 0 when none is open.
+priv fn nearest_open(open: Open, name: str) -> u64 {
+    open.nearest.get_cloned_str(name) ?? 0
+}
+
+priv fn push_open(mut open: Open, i: u64, name: str) {
+    let p = open.ids.len()
+    open.prev.push(nearest_open(open, name))
+    open.ids.push(i)
+    open.nearest.insert_str_view(name, p)
+}
+
 // Closes the innermost open element, recording where its subtree ends.
-priv fn pop_open(mut d: Document, mut open: Vec<u64>) {
-    if open.len() <= 1 {
+priv fn pop_open(mut d: Document, mut open: Open) {
+    let p = open.ids.len()
+    if p <= 1 {
         return
     }
-    let i = top_of(open)
-    open.truncate(open.len() - 1)
+    let i = top_of(open.ids)
+    let below = open.prev.get_cloned(p - 1) ?? 0
+    open.nearest.insert_str_view(name_at(d, i), below)
+    open.ids.truncate(p - 1)
+    open.prev.truncate(p - 1)
     let total = d.kinds.len().to_u32()
     set_u32(mut d.ends, i, total)
 }
 
-// Closes the nearest open element named `name` and everything inside it. The search stops at
-// an element named in `stops`, and never reaches the root.
-priv fn close_named(mut d: Document, mut open: Vec<u64>, name: str, stops: [str]) {
-    let found = loop (k: u64 = open.len()) {
-        if k <= 1 {
-            break 0
+// Whether an element named in `stops` is open above position `p`.
+priv fn stopped_above(open: Open, p: u64, stops: [str]) -> bool {
+    for s in stops {
+        if nearest_open(open, s) > p {
+            return true
         }
-        let i = open.get_cloned(k - 1) ?? 0
-        let here = name_at(d, i)
-        if here == name {
-            break k - 1
-        }
-        if listed(here, stops) {
-            break 0
-        }
-        continue(k - 1)
     }
-    if found == 0 {
+    false
+}
+
+// Closes everything from position `p` up.
+priv fn close_from(mut d: Document, mut open: Open, p: u64) {
+    if p == 0 {
         return
     }
-    while open.len() > found {
+    while open.ids.len() > p {
         pop_open(mut d, mut open)
     }
 }
 
+// Closes the nearest open element named `name` and everything inside it, unless an element
+// named in `stops` is open inside it. Never closes the root.
+priv fn close_named(mut d: Document, mut open: Open, name: str, stops: [str]) {
+    let p = nearest_open(open, name)
+    if p == 0 || stopped_above(open, p, stops) {
+        return
+    }
+    close_from(mut d, mut open, p)
+}
+
 // The implied end tags a start tag named `name` causes.
-priv fn imply_ends(mut d: Document, mut open: Vec<u64>, name: str) {
+priv fn imply_ends(mut d: Document, mut open: Open, name: str) {
     if listed(name, CLOSES_P) {
         if name == "li" {
             close_named(mut d, mut open, "li", LI_STOPS)
@@ -248,26 +285,11 @@ priv fn imply_ends(mut d: Document, mut open: Vec<u64>, name: str) {
     }
 }
 
-// Closes the nearest open `dt` or `dd`, stopping at `dl`.
-priv fn close_nearest_dt_dd(mut d: Document, mut open: Vec<u64>) {
-    let found = loop (k: u64 = open.len()) {
-        if k <= 1 {
-            break 0
-        }
-        let i = open.get_cloned(k - 1) ?? 0
-        let here = name_at(d, i)
-        if here == "dt" || here == "dd" {
-            break k - 1
-        }
-        if listed(here, DL_STOPS) {
-            break 0
-        }
-        continue(k - 1)
-    }
-    if found == 0 {
+// Closes the nearest open `dt` or `dd`, unless a `dl` (or another stop) is open inside it.
+priv fn close_nearest_dt_dd(mut d: Document, mut open: Open) {
+    let p = std.num.max(nearest_open(open, "dt"), nearest_open(open, "dd"))
+    if p == 0 || stopped_above(open, p, DL_STOPS) {
         return
     }
-    while open.len() > found {
-        pop_open(mut d, mut open)
-    }
+    close_from(mut d, mut open, p)
 }
