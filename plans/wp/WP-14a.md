@@ -54,6 +54,8 @@ Ruling: a document holds at most `2^32 - 1` nodes; more is `TooLarge` — the in
 
 Ruling: the five tree accessors for WP-14b are free private functions `root(d)`, `children(d, node)`, `tag(d, node)`, `attrs(d, node)` and `text_of(d, node)` in `document.blood`, with the parameters and results the brief names, instead of `priv fn Document.root(d)` and so on — on 0.0.22 a private companion is visible only in its own file (probed: calling `priv fn Document.root` from a sibling file fails `dot_call` / `trait_impl`), so WP-14b's `sanitize.blood` could not call the companion forms; free `priv fn`s resolve across files of the package — WP-14b calls `tag(d, n)` instead of `d.tag(n)`; if the lead prefers other names, it is a rename inside the package.
 
+Hand-off to WP-14b (Task 7): the accessors are free functions. `Document.tag(n)` (and `d.tag(n)`, `d.children(n)` and so on) call syntax does not exist; write `tag(d, n)`, `children(d, n)`, `attrs(d, n)`, `text_of(d, n)` and `root(d)`.
+
 ## Gate notes
 
 - Gate 5 (`BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release`): the three `fuzz:` tests take

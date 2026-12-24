@@ -78,12 +78,13 @@ priv fn build(html: str, limits: Limits) -> Document fails { Error } {
     }
     let d = empty_document(stamp_of(html))
     let open: Vec<u64> = [0]
+    let pending = PendingText { at: 0, buf: std.bytes.Bytes.new() }
     let at: u64 = 0
     loop {
         match next_token(html, mut at) {
             .Eof => break
             .Dropped => {}
-            .Text(t) => add_text(mut d, open, move t)?
+            .Text(t) => add_text(mut d, open, mut pending, t)?
             .Comment(c) => add_leaf(mut d, open, KIND_COMMENT, move c)?
             .End(name) => close_named(mut d, mut open, name, [])
             .Start(tag) => {
@@ -109,6 +110,7 @@ priv fn build(html: str, limits: Limits) -> Document fails { Error } {
             }
         }
     }
+    flush_text(mut d, mut pending)
     while open.len() > 1 {
         pop_open(mut d, mut open)
     }
@@ -147,21 +149,41 @@ priv fn add_leaf(mut d: Document, open: Vec<u64>, kind: u8, move data: str) fail
     let _ = add_node(mut d, open, kind, move data)?
 }
 
+// The text node still being read: its index (`0`, the root, means none) and its text so far.
+// Adjacent text tokens append to `buf`, and the node's text is written once, when another text
+// node starts or the parse ends, so joining n tokens costs O(total length), not O(n^2).
+priv struct PendingText {
+    at: u64
+    buf: std.bytes.Bytes
+}
+
+// Writes the pending text into its node and clears it.
+priv fn flush_text(mut d: Document, mut pending: PendingText) {
+    if pending.at == 0 {
+        return
+    }
+    let buf = std.mem.replace(mut pending.buf, std.bytes.Bytes.new())
+    let text = buf.into_str_lossy()
+    if pending.at < d.datas.len() {
+        d.datas.items.set(pending.at, text)
+    }
+    pending.at = 0
+}
+
 // Text right after text in the same element joins it, so adjacent text is one node.
-priv fn add_text(mut d: Document, open: Vec<u64>, move text: str) fails { Error } {
+priv fn add_text(mut d: Document, open: Vec<u64>, mut pending: PendingText, text: str) fails { Error } {
     if text.is_empty() {
         return
     }
     let last = d.kinds.len() - 1
-    if kind_of(d, last) == KIND_TEXT && parent_of(d, last) == top_of(open) {
-        let joined = if d.datas.get_view(last) is .Some(t) { t.to_owned() } else { "" }
-        joined.push(text)
-        if last < d.datas.len() {
-            d.datas.items.set(last, joined)
-        }
+    if pending.at != 0 && pending.at == last && parent_of(d, last) == top_of(open) {
+        pending.buf.push_str(text)
         return
     }
-    add_leaf(mut d, open, KIND_TEXT, move text)?
+    flush_text(mut d, mut pending)
+    let i = add_node(mut d, open, KIND_TEXT, "")?
+    pending.at = i
+    pending.buf.push_str(text)
 }
 
 priv fn add_element(mut d: Document, open: Vec<u64>, move tag: StartTag) -> u64 fails { Error } {
