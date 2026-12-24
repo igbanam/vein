@@ -22,14 +22,21 @@ pub const ALL_PACKAGES: str = "all Vein packages"
 /// What an absent symbol's `after` text says.
 priv const ABSENT: str = "(absent)"
 
+/// What `diff` answers: the findings, and one line per thing it could not compare.
+pub struct Compared { pub findings: Vec<Finding>, pub blocked: Vec<str> }
+
 /// Pure. `new_symbols` are public names present in the newer toolchain and absent in the older.
 /// A value marked blocked on either side, and a `Blocked` probe, is never compared. Findings come
 /// grouped by class in the order of `Class`.
 pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
-            facts: [Fact], calls: [Call], stand_ins: [StandIn], symbols: [Symbol]) -> Vec<Finding> {
+            facts: [Fact], calls: [Call], stand_ins: [StandIn], symbols: [Symbol]) -> Compared {
     let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
     for s in symbols {
-        let .Some(old) = value_of(before.signatures, s.path) else { continue }
+        let .Some(old) = value_of(before.signatures, s.path) else {
+            blocked.push("symbol ${s.path}: ${unrecorded(before.toolchain)}")
+            continue
+        }
         if changed(.Break, s.path, old, value_of(after.signatures, s.path), s.used_by) is .Some(f) { found.push(f) }
     }
     for pair in before.signatures {
@@ -40,15 +47,23 @@ pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
     }
     for pair in before.caps {
         let .Some(now) = value_of(after.caps, pair.0) else { continue }
+        if pair.1.is_empty() || now.is_empty() { continue }
         let prefix = "${pair.0}."
         let users = users_of(symbols, { s => s.path.starts_with(prefix) })
         if changed(.Capability, pair.0, pair.1, .Some(now), users) is .Some(f) { found.push(f) }
     }
+    for fact in facts {
+        if probe_of(before.probes, fact.probe) is .None {
+            blocked.push("fact ${fact.id} ${fact.probe}: ${unrecorded(before.toolchain)}")
+        }
+    }
     for result in after.probes {
         let .Some(old) = probe_of(before.probes, result.probe) else { continue }
-        if old.outcome is .Blocked || result.outcome is .Blocked || old.outcome == result.outcome { continue }
+        if old.outcome is .Blocked || result.outcome is .Blocked { continue }
+        if old.outcome == result.outcome && !reason_moved(result.probe, old, result, facts) { continue }
         found.push(flipped(result.probe, old, result, facts, calls))
     }
+    let new_packages = if stand_ins.is_empty() { [] } else { added_packages(before, after, mut blocked) }
     for stand in stand_ins {
         let matched: Vec<str> = []
         for name in new_symbols {
@@ -57,15 +72,68 @@ pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
                 if lower.contains(std.text.ascii_lower_str(term)) && !matched.contains(name) { matched.push(name.clone()) }
             }
         }
+        for (name, description) in new_packages {
+            let shown = "package $name ($description)"
+            let lower = std.text.ascii_lower_str("$name $description")
+            for term in stand.watch {
+                if lower.contains(std.text.ascii_lower_str(term)) && !matched.contains(shown) { matched.push(shown.clone()) }
+            }
+        }
         if !matched.is_empty() {
             found.push(Finding { class: .StandInOvertaken, subject: stand.name.clone(), before: "", after: listed(matched), touches: [stand.package.clone()] })
         }
     }
     for pair in before.guides {
-        let .Some(now) = value_of(after.guides, pair.0) else { continue }
-        if changed(.Convention, pair.0, pair.1, .Some(now), []) is .Some(f) { found.push(f) }
+        if changed(.Convention, pair.0, pair.1, value_of(after.guides, pair.0), []) is .Some(f) { found.push(f) }
     }
-    by_class(found)
+    for pair in after.guides {
+        if value_of(before.guides, pair.0) is .Some(_) || is_blocked(pair.1) { continue }
+        found.push(Finding { class: .Convention, subject: pair.0.clone(), before: ABSENT, after: pair.1.clone(), touches: [] })
+    }
+    Compared { findings: by_class(found), blocked }
+}
+
+/// Pure: the first-party packages `after` lists and `before` does not, or none, with a line in
+/// `blocked` saying why, when either list was not recorded.
+priv fn added_packages(before: Baseline, after: Baseline, mut blocked: Vec<str>) -> Vec<(str, str)> {
+    if before.packages.is_empty() {
+        blocked.push("first-party package list: ${unrecorded(before.toolchain)}")
+        return []
+    }
+    for pair in before.packages {
+        if is_blocked(pair.1) {
+            blocked.push("first-party package list: ${pair.1}")
+            return []
+        }
+    }
+    for pair in after.packages {
+        if is_blocked(pair.1) {
+            blocked.push("first-party package list: ${pair.1}")
+            return []
+        }
+    }
+    let added: Vec<(str, str)> = []
+    for (name, description) in after.packages {
+        if value_of(before.packages, name) is .None { added.push((name.clone(), description.clone())) }
+    }
+    added
+}
+
+/// Pure: whether a probe refused on both sides holds a fact's expected diagnostic on one side only,
+/// so it is now refused for another reason (or, newly, for the fact's). As in the `probes` command,
+/// only the fact's diagnostic text is compared, never the whole line, which carries positions.
+priv fn reason_moved(probe: str, old: ProbeResult, now: ProbeResult, facts: [Fact]) -> bool {
+    if !(old.outcome is .Refused) || !(now.outcome is .Refused) { return false }
+    for fact in facts {
+        if fact.probe != probe || fact.diagnostic.is_empty() { continue }
+        if old.diagnostic.contains(fact.diagnostic) != now.diagnostic.contains(fact.diagnostic) { return true }
+    }
+    false
+}
+
+/// Pure: why something tracked today was not compared: the older baseline predates it.
+priv fn unrecorded(toolchain: str) -> str {
+    "not in the $toolchain baseline, which predates it; re-record that baseline (docs/upgrading-blood.md)"
 }
 
 /// Pure: a finding when `old` and `now` differ and neither is marked blocked; `now` absent counts
@@ -169,7 +237,7 @@ priv fn class_name(class: Class) -> str {
 priv fn action(class: Class) -> str {
     match class {
         .Break => "Fix in the packages named; no ruling needed."
-        .Capability => "Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner)."
+        .Capability => "Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner). A workspace grant the new release asks for is the lead's (workspace.blood); one marked OWNER QUESTION asks for foreign code or callbacks and goes to the owner first (design 5)."
         .FactFlipped => "Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner."
         .StandInOvertaken => "Decide whether to retire the stand-in for the upstream name; record the call. Adding or swapping a dependency goes to the owner."
         .Convention => "Re-read the guide topic and bring code and docs in line; no ruling needed."
@@ -498,6 +566,16 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let found: Vec<Finding> = []
     let blocked: Vec<str> = []
     let update = run_tool(copy, ["pkg", "update"], env, true)
+    if !update.ok && update.text.contains(NEEDS_GRANTS) {
+        let pinned = repinned(workspace, toolchain)
+        for f in grant_findings(pinned, update.text) { found.push(copy_of(f)) }
+        let granted = try { std.sys.write_text(std.path.join(copy, "workspace.blood"), with_grants(pinned, grants_asked(update.text)))? }
+        if granted is .Err(e) {
+            temp.close_quiet()
+            fail e
+        }
+        update = run_tool(copy, ["pkg", "update"], env, true)
+    }
     if !update.ok {
         blocked.push("workspace under $toolchain: ${answer_or_blocked("pkg update", update)}")
         temp.close_quiet()
@@ -515,10 +593,91 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let tested = run_tool(copy, ["test"], env, true)
     let (test_outcome, _) = test_verdict(tested.text)
     temp.close_quiet()
-    if !check_ok { add_breaks(mut found, "check", check.text, packages, from) }
-    if !lint_ok { add_breaks(mut found, "lint", lint.text, packages, from) }
-    if !(test_outcome is .Passes) { add_breaks(mut found, "test", tested.text, packages, from) }
+    let runs = [
+        WorkspaceRun { name: "check", ran: check, passed: check_ok }
+        WorkspaceRun { name: "lint", ran: lint, passed: lint_ok }
+        WorkspaceRun { name: "test", ran: tested, passed: test_outcome is .Passes }
+    ]
+    let (breaks, unfinished) = workspace_findings(runs, packages, from, toolchain)
+    for f in breaks { found.push(copy_of(f)) }
+    for line in unfinished { blocked.push(line.clone()) }
     (found, blocked)
+}
+
+/// One of the `check`, `lint` and `test` runs on the workspace copy, and whether it passed.
+priv struct WorkspaceRun { name: str, ran: Ran, passed: bool }
+
+/// Pure: a `Break` for each package a failed run names (or one for the whole workspace when it
+/// names none), and a blocked line for each run that never finished, which is not a break.
+priv fn workspace_findings(runs: [WorkspaceRun], packages: [(str, str)], from: str, to: str) -> (Vec<Finding>, Vec<str>) {
+    let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
+    for run in runs {
+        if !run.ran.unfinished.is_empty() {
+            blocked.push("workspace under $to: blood ${run.name}: ${run.ran.unfinished}")
+            continue
+        }
+        if !run.passed { add_breaks(mut found, run.name, run.ran.text, packages, from) }
+    }
+    (found, blocked)
+}
+
+/// Pure: a `Capability` finding for each grant a refused `blood pkg update` asks for, `before`
+/// being the workspace's grant on the same path ("" when it has none) and `after` the grant asked.
+/// A grant asking for foreign code (`allow_ffi`) or callbacks (`allow_callbacks`) is an owner
+/// question (design 5): its subject says so. The grants live in `workspace.blood`, which no Vein
+/// package owns, so the findings touch none and route to the lead.
+priv fn grant_findings(workspace: str, refusal: str) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    for grant in grants_asked(refusal) {
+        let via = grant_via(grant)
+        let before = ""
+        for raw in workspace.lines() {
+            let line = raw.trim()
+            if line.starts_with("Grant {") && grant_via(line) == via { before = line.clone() }
+        }
+        let foreign = grant.contains("allow_ffi: true") || grant.contains("allow_callbacks")
+        let subject = if foreign { "OWNER QUESTION (design 5, foreign code): workspace grant via $via" } else { "workspace grant via $via" }
+        found.push(Finding { class: .Capability, subject, before, after: grant.clone(), touches: [] })
+    }
+    found
+}
+
+/// Pure: the `via: [..]` list of a one-line `Grant { .. }`, or "" when it has none.
+priv fn grant_via(grant: str) -> str {
+    let parts = grant.split("via: [")
+    if parts.len() < 2 { return "" }
+    let list = parts[1].split("]")
+    if list.is_empty() { return "" }
+    "[${list[0]}]"
+}
+
+/// Pure: `workspace` with each of `grants` in its `grants: [` list, replacing a one-line grant on
+/// the same path, or in a new `grants` list before the last closing `}` when it has none.
+priv fn with_grants(workspace: str, grants: [str]) -> str {
+    let vias = [grant_via(g) for g in grants]
+    let lines: Vec<str> = []
+    let listed = false
+    for raw in workspace.lines() {
+        let line = raw.trim()
+        if line.starts_with("Grant {") && vias.contains(grant_via(line)) { continue }
+        lines.push(raw.clone())
+        if !listed && line == "grants: [" {
+            for g in grants { lines.push("        $g") }
+            listed = true
+        }
+    }
+    let out = ""
+    let last_close = (for i in 0..lines.len() { if lines[lines.len() - 1 - i].trim() == "}" { break lines.len() - 1 - i } } else { lines.len() })
+    for i in 0..lines.len() {
+        if !listed && i == last_close {
+            out.push("    grants: [\n")
+            for g in grants { out.push("        $g\n") }
+            out.push("    ]\n")
+        }
+        out.push("${lines[i]}\n")
+    }
+    out
 }
 
 priv fn add_breaks(mut found: Vec<Finding>, run: str, output: str, packages: [(str, str)], from: str) {

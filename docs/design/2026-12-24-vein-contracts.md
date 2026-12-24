@@ -1293,15 +1293,15 @@ packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upst
 | Package | Used |
 |---|---|
 | `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only); supporting types the inventory names to call the above: `Query`, `ServeOptions`, `WireRequest`, `Precondition`, `SseFrame`, `WsDecoded`, `OpenedResponse`, `ClientError`, `ClientRequest`, `CompletedBody`, `TickAction`, `BoundServer`, `WorkerLane`, `PipeLane`, `SseHubConfig`; `App`, `Body`, `CorsConfig`, `RouteConflict`; the server's root `Exchange`, `Exchange.FromApp`, `Ticker`, `RequestMeta`, `Outcome`, `BoundServer.run_on_signals`, `SseHub.Memory` (Task 12, ruling P40) |
-| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch`, `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
+| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch` (`sql.FieldPatch<T>`, four states: `std.FieldPatch`'s three and `.Default`), `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
 | `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
 | `time` | `TimeZone`, `load_system`, `TzError` (supporting) |
 | `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
-| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. The owning work package adds the symbols it calls to this table, to `symbols()` and to the inventory in the same commit. |
+| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
-The inventory and this table agree in both directions (ruling P43): every upstream name the inventory names is in `symbols()` and in a row above, and every `symbols()` path is named in the inventory. A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the owning work package when it first calls the symbol.
+The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
 
 ## 27. `vein.template`
 
@@ -1350,8 +1350,10 @@ holding only a `<% %>` or `<%# %>` tag emits no text. The generated function cal
 
 ## 26. `tools/vein-upstream` data
 
-Repository tooling, not a package apps depend on. Its three tables are data in Blood, kept
-beside the tool and changed in the same commit as the design text they mirror.
+Repository tooling, not a package apps depend on. Its four tables (facts, calls, stand-ins,
+symbols) are data in Blood, kept beside the tool and changed in the same commit as the design
+text they mirror. A change to the facts or the symbols also re-records the pinned baseline
+(section 25).
 
 ```blood
 namespace vein_upstream
@@ -1394,13 +1396,18 @@ pub struct Baseline {
     pub caps: Vec<(str, str)>              // first-party package, capabilities it asks for
     pub probes: Vec<ProbeResult>
     pub guides: Vec<(str, str)>            // topic, SHA-256 of its text
+    pub packages: Vec<(str, str)> = []     // Blood's own package, its description; empty when not recorded
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Class { Break, Capability, FactFlipped, StandInOvertaken, Convention }
 
 @derive(std.Json)
 pub struct Finding { pub class: Class, pub subject: str, pub before: str, pub after: str, pub touches: Vec<str> }
+
+/// What `diff` answers: the findings, and one line per thing it could not compare (a tracked
+/// symbol, fact or package list the older baseline never recorded).
+pub struct Compared { pub findings: Vec<Finding>, pub blocked: Vec<str> }
 ```
 
 Commands: `baseline`, `survey --to VERSION`, `impact`. Reports are written under

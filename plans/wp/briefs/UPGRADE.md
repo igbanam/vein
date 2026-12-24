@@ -81,4 +81,11 @@ findings and any ruling to `plans/wp/ledger.md` under `## Upgrade <new>: <packag
 - [ ] No D-numbered or dependency-list question is open for this package.
 - [ ] Step 4 is merged, so the implementer reads the updated design and tables.
 - [ ] Review: the reviewer gets this brief, the survey lines, and the diff.
-- [ ] After merge, the package's `impact` line is cleared when the survey is re-run under `<new>`.
+- [ ] After merge, gate U holds on the trunk: the workspace-run `Break` lines naming this
+      package (`<package> (blood check|lint|test)`) no longer appear when `blood check`,
+      `blood lint pkg apps tools examples` and `blood test` run under `<new>`. Signature `Break`
+      findings stay in a re-run survey from `<old>` (the old signature is still the old one);
+      they are cleared by re-recording the baseline under `<new>` in step 7.
+- [ ] If this package now uses an upstream symbol Vein did not track, it is in contracts 25,
+      `symbols()` and the inventory, and the pinned baseline is re-recorded at merge (ruling P48;
+      `docs/upgrading-blood.md`, "Keep the pinned baseline current").
