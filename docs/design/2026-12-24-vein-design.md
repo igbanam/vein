@@ -542,7 +542,8 @@ pub fn publish(id: i64) -> Post needs { sql.Db, std.sys.Clock, vein.job.Queue } 
 
 ```blood
 test "a published post appears on the index" {
-    provide { blog.TestStack } {
+    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(blog.test_db()), vein.crypto.Keys.Fixed,
+              vein.job.Queue.Memory, vein.mail.Delivery.Memory, blog.Site.Web(blog.test_config()) } {
         let _ = Post.create(Post.Draft { title: "Hello", published: true })?
         let page = vein.testing.Browser.new().get("/posts")
         assert page.status == 200
@@ -922,7 +923,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   queue now.
 - Database per test: in-memory SQLite with the app's migrations applied and typed fixtures
   loaded. Time travel is upstream's `std.sys.Clock.Test`.
-- Each app defines one `TestStack` so a test needs a single `provide`.
+- Each app generates one documented `provide` list for tests (in `app/test_layers.blood`), because a Blood bundle cannot hold a layer that takes parameters (ruling S6a); a test copies that list.
 
 ### 9.16 `vein.gen` and the `vein` command
 
