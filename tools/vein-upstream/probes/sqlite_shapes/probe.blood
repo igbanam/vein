@@ -1,0 +1,91 @@
+// S8: the statement shapes the record and job layers use, each on `sql.sqlite.Memory` with
+// `std.sys.Clock.Fixed`, one test per shape.
+namespace sqlite_shapes
+
+@derive(sql.Row)
+pub struct Item {
+    pub id: i64
+    pub name: str
+}
+
+priv fn create_items() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?
+}
+
+@derive(Copy, sql.Row)
+pub struct Claimed {
+    pub id: i64
+}
+
+/// Claims the oldest unclaimed job in one statement; `None` when every job is claimed.
+priv fn claim() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let row = sql"UPDATE jobs SET claimed = 1 WHERE id = (SELECT id FROM jobs WHERE claimed = 0 ORDER BY id LIMIT 1) RETURNING id".returning_opt<Claimed>()?
+    match row {
+        .Some(c) => .Some(c.id)
+        .None => .None
+    }
+}
+
+priv fn create_jobs() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE jobs(id INTEGER PRIMARY KEY, claimed INTEGER NOT NULL DEFAULT 0)")?
+    sql.exec_script("INSERT INTO jobs(claimed) VALUES (0), (0), (1)")?
+}
+
+test "INSERT ... RETURNING answers the new row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_items()?
+        let name = "alpha"
+        let row = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?
+        assert row.id == 1 && row.name == "alpha"
+    }
+}
+
+test "UPDATE ... RETURNING answers the changed row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_items()?
+        let _ = sql"INSERT INTO items(name) VALUES('alpha')".exec()?
+        let name = "beta"
+        let row = sql"UPDATE items SET name = $name WHERE id = 1 RETURNING id, name".returning_one<Item>()?
+        assert row.name == "beta"
+    }
+}
+
+test "DELETE ... RETURNING answers the removed row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_items()?
+        let _ = sql"INSERT INTO items(name) VALUES('alpha')".exec()?
+        let row = sql"DELETE FROM items WHERE id = 1 RETURNING id, name".returning_one<Item>()?
+        assert row.name == "alpha"
+        assert sql"SELECT count(*) FROM items".scalar<i64>()? == 0
+    }
+}
+
+test "INSERT ... ON CONFLICT DO NOTHING changes no row on a duplicate" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_items()?
+        let first = sql"INSERT INTO items(name) VALUES('alpha') ON CONFLICT DO NOTHING".exec()?
+        let second = sql"INSERT INTO items(name) VALUES('alpha') ON CONFLICT DO NOTHING".exec()?
+        assert first == 1 && second == 0
+    }
+}
+
+test "UPDATE with a claiming subselect ... RETURNING claims the oldest free row once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        create_jobs()?
+        let first = claim()?
+        let second = claim()?
+        let third = claim()?
+        assert first == .Some(1) && second == .Some(2) && third is .None
+    }
+}
+
+test "sql.migrate records a migration whose row can be read and deleted" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let m = sql.Migration { version: 1, name: "create items", up: "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)" }
+        let applied = sql.migrate([m])?
+        assert applied == 1
+        assert sql"SELECT version FROM schema_migrations".scalar<i64>()? == 1
+        assert sql"DELETE FROM schema_migrations WHERE version = 1".exec()? == 1
+        assert sql"SELECT count(*) FROM schema_migrations".scalar<i64>()? == 0
+    }
+}

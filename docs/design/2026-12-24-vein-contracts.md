@@ -27,7 +27,11 @@ enums and derives. Parallel work packages code against these and nothing else.
 - **Settings.** `Config` structs are plain values with defaults. No Vein package other than the
   kernel depends on the `config` package; the app builds each `Config` from its own settings.
 - **`shareable`.** A service is declared `shareable` only when every layer planned for it can
-  be. Services with a database-backed layer are not (design section 10.4).
+  be. Services with a database-backed layer are not (design section 10.4). The compiler's rule
+  (spike S11): every service a layer of a `shareable` service `needs` must itself be
+  `shareable` (refused otherwise with `layer_service_mismatch`); layer parameters and
+  stateless layers are fine. Every `needs` planned below for a `shareable` service
+  (`std.sys.Random`, `std.sys.Fs`) is `shareable` upstream.
 - **Test doubles.** A layer steered from a test is `Service.Memory`, and its control surface is
   the companion service `Service.MemoryControl`, following upstream's `Clock.Test` and
   `Clock.TestControl`.
@@ -451,7 +455,8 @@ pub struct ValidateAttrs {
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }
 
-pub trait Normalize { fn normalize(mut x: Self) }
+/// Defaults to a no-op; a model writes `normalize` only when it changes something (spike S7).
+pub trait Normalize { fn normalize(mut x: Self) {} }
 
 /// Field names and their text forms, for forms and error display.
 @deriver(vein.model.derive_fields)
@@ -1091,9 +1096,10 @@ pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run 
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
 
-Each app defines its own test wiring (a bundle if bundles accept parameterised layers, otherwise
-a documented `provide` list; spike S6 decides). The per-test database is upstream's
-`sql.sqlite.MemoryWith` given the app's migrations.
+Each app defines its own test wiring as a documented `provide` list. It is not a bundle
+(no `TestStack`): a bundle cannot name a layer with arguments
+(spike S6a, ledger ruling S6a). The per-test database is upstream's `sql.sqlite.MemoryWith`
+given the app's migrations.
 
 ## 22. `vein.gen`
 
