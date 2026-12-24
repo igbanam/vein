@@ -1,6 +1,13 @@
 namespace vein.html
 
-/// Where a hole sits in the markup around it.
+/// Where a hole sits in the markup around it. `Text` is element text, including the content of
+/// `title` and `textarea`. `Tag` is inside a tag but outside any attribute name or value.
+/// `AttrName` is inside an attribute's name. `AttrValue` is inside a double-quoted value; `url`
+/// is true for `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, `background`,
+/// `ping`, `manifest` and `xlink:href`. `AttrUnquoted` is after `=` when the value is unquoted
+/// or single-quoted. `RawText` is inside `script`, `style`, the other raw-text elements
+/// (`xmp`, `iframe`, `noembed`, `noframes`, `noscript`, `plaintext`), a comment or a `<!...>`
+/// declaration, and inside the double-quoted value of an event handler (`on...`) or `srcdoc`.
 @derive(Copy, Eq, Show)
 pub enum Position { Text, Tag, AttrName, AttrValue { url: bool }, AttrUnquoted, RawText }
 
@@ -11,35 +18,166 @@ pub struct Issue {
     pub position: Position
 }
 
-/// The state of a `vein.html"..."` string while it is built.
+/// The state of a `vein.html"..."` string while it is built. It tracks the `Position` of the
+/// next hole and the number of holes it refused.
 pub struct Builder {
     priv out: std.bytes.Bytes
     priv state: Position
     priv refused: u32
+    priv scan: Scan
+    // Where hole output began in the current URL value while its scheme was undecided.
+    priv url_mark: u64
+    priv url_marked: bool
+    // The literal bytes written into that value since `url_mark`.
+    priv url_literal: std.bytes.Bytes
+    // A URL value whose scheme was decided disallowed: every later hole in it is refused.
+    priv poisoned_value: u64
 }
 
-// partial: WP-12 adds positions
 @interpolator
 pub fn begin(holes: u64, static_bytes: u64) -> Builder {
-    Builder { out: std.bytes.Bytes.with_capacity(static_bytes), state: .Text, refused: 0 }
+    let capacity = static_bytes.saturating_add(holes.saturating_mul(8))
+    Builder {
+        out: std.bytes.Bytes.with_capacity(capacity)
+        state: .Text
+        refused: 0
+        scan: scan_new()
+        url_mark: 0
+        url_marked: false
+        url_literal: std.bytes.Bytes.new()
+        poisoned_value: 0
+    }
 }
 
-// partial: WP-12 adds positions
-pub fn Builder.lit(mut b: Builder, s: str) { b.out.push_str(s) }
+/// Writes `s` to the output unescaped, byte for byte. Only the literal text of a template may
+/// reach it (ruling P61): generated views and Vein's own packages call it, and `vein check`
+/// flags any other caller. An `impl Hole` must never pass it data; a hole goes through
+/// `Builder.val`.
+///
+/// When this literal text closes a disallowed scheme in a URL value that holes have written
+/// into (`href="${a}:..."`), the holes' bytes in that value are removed (its literal bytes
+/// stay), the hole counts as refused, and every later hole in the value is refused.
+pub fn Builder.lit(mut b: Builder, s: str) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let tracking = b.url_marked && url_open(b.scan.url)
+        scan_step(mut b.scan, c)
+        let bad = scan_take_bad_scheme(mut b.scan)
+        if tracking {
+            if bad {
+                push_range(mut b.out, s, from, i)
+                drop_url_holes(mut b)
+                from = i
+                b.poisoned_value = scan_value_id(b.scan)
+                refuse_hole(mut b)
+            } else if url_open(b.scan.url) {
+                b.url_literal.push_byte(c)
+            } else {
+                unmark_url(mut b)
+            }
+        }
+    }
+    if from == 0 { b.out.push_str(s) } else { push_range(mut b.out, s, from, s.len()) }
+    b.state = scan_position(b.scan)
+}
 
-// partial: WP-12 adds positions
+/// Fills a hole. In `Text`, text and numbers are escaped and `Markup` is copied. In `AttrValue`
+/// everything is escaped, `Markup` included. In a URL attribute, while the value's scheme is
+/// undecided, the value must not come to open a scheme other than `http`, `https` or `mailto`
+/// (after leading white space and control bytes): a hole that would is refused, and so is a
+/// later `:` in the literal text, which removes every hole byte of that value. Anywhere else the
+/// hole is refused. A refused hole writes nothing and adds one to the refused count.
 pub fn Builder.val<T: Hole>(mut b: Builder, x: T) { Hole.write_hole(x, mut b) }
 
-// partial: WP-12 adds positions
 pub fn Builder.finish(move b: Builder) -> Markup {
-    let Builder { out, state: _, refused: _ } = b
+    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _ } = b
     Markup { text: out.into_str_lossy() }
 }
 
+// The one place a hole's text reaches the output; every `Hole` impl ends here.
+priv fn put_hole(mut b: Builder, text: str, markup: bool) {
+    match b.state {
+        .Text => {
+            if markup { b.out.push_str(text) } else { push_escaped(mut b.out, text) }
+        }
+        .AttrValue { url } => {
+            if url && !url_hole_allowed(mut b, text) {
+                refuse_hole(mut b)
+                return
+            }
+            push_escaped(mut b.out, text)
+        }
+        _ => refuse_hole(mut b)
+    }
+}
+
+// The URL rule for a hole about to be written into the current URL value.
+priv fn url_hole_allowed(mut b: Builder, text: str) -> bool {
+    let id = scan_value_id(b.scan)
+    if b.poisoned_value == id { return false }
+    if url_open(b.scan.url) && !b.url_marked {
+        b.url_marked = true
+        b.url_mark = b.out.len()
+        b.url_literal.clear()
+    }
+    if url_accepts(mut b.scan.url, text) {
+        if !url_open(b.scan.url) { unmark_url(mut b) }
+        return true
+    }
+    if b.url_marked { drop_url_holes(mut b) }
+    b.poisoned_value = id
+    false
+}
+
+// Removes every hole byte written into the marked URL value: the output goes back to the mark
+// and the value's literal bytes since the mark are written again.
+priv fn drop_url_holes(mut b: Builder) {
+    b.out.truncate(b.url_mark)
+    b.out.push_bytes(b.url_literal.view_of())
+    unmark_url(mut b)
+}
+
+priv fn unmark_url(mut b: Builder) {
+    b.url_marked = false
+    b.url_literal.clear()
+}
+
+priv fn push_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    for j in from..to {
+        out.push_byte(s.byte(j))
+    }
+}
+
+priv fn refuse_hole(mut b: Builder) { b.refused = b.refused.saturating_add(1) }
+
 /// The hole positions a template's literal chunks imply; any position other than `Text` or
-/// `AttrValue` is an issue. The run-time builder uses the same state machine.
-// pending: WP-12
+/// `AttrValue` is an issue. `chunks` holds the literal text around the holes, so
+/// `chunks.len()` is the number of holes plus one; `at` is the hole's byte offset in the chunks
+/// joined together. The run-time builder uses the same state machine. The URL rule depends on
+/// the holes' values, so the audit cannot apply it: it is enforced only at run time, by the
+/// builder.
 pub fn audit(chunks: [str]) -> Vec<Issue> {
-    assert false
-    []
+    let issues: Vec<Issue> = []
+    let scan = scan_new()
+    let at: u64 = 0
+    let first = true
+    for chunk in chunks {
+        if !first {
+            let position = scan_position(scan)
+            if !writable(position) { issues.push(Issue { at, position }) }
+        }
+        scan_advance(mut scan, chunk)
+        at = at.saturating_add(chunk.len())
+        first = false
+    }
+    issues
+}
+
+priv fn writable(p: Position) -> bool {
+    match p {
+        .Text => true
+        .AttrValue { url: _ } => true
+        _ => false
+    }
 }
