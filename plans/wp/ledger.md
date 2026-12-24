@@ -27,6 +27,19 @@
 - Finding vein.mail: a layer `let` step holding `Shared<Mutex<Vec<Message>>>` (`Delivery.Memory`) compiles with no explicit release, and each `provide` starts empty (pinned by "each memory delivery starts empty").
 - Finding vein.assets: `Embedded { pub bytes: [u8] }` (a slice field in a public struct) compiles on 0.0.22.
 - Test seam (vein.assets): no `Manifest` layer exists until WP-26, so `contract_tests.blood` holds a test-only `priv layer Manifest.Unwired` whose operations trap, only so the seam test can name the operations inside a `provide`. Delete it when WP-26 lands a layer.
+||||||| 4cd2477
+## WP-02 (Task 7a: vein, i18n, model, cache, gen)
+
+- Ruling vein: `Serve(Command.Serve)` with a `pub struct Command.Serve` (a type named like a variant of its own enum) refused with duplicate_definition — the payloads are top-level types `ServeArgs`, `DbCommand`, `JobsCommand` (with `WorkArgs`), `CredentialsCommand` (with `FetchArgs`), and the contract now spells out the shapes its comments described; `serve` and `jobs work` options are `Option`s so the app's settings supply defaults — cost: none beyond the names; `<app> serve --port` parsing is untested until WP-17.
+- Ruling vein.cache: `Config { pub namespace: str }` refused with syntax_error (`namespace` is a keyword; `r#namespace` would name it) — the field is `key_prefix` — cost: a Rails user looks for `namespace`; the doc comment on the field says so.
+- Finding (workspace): a file named `*_spec.blood` is a test file that builds skip (`blood guide testing`), while `blood check` and `blood test` keep it. `vein.gen`'s `app_spec.blood` passed check and test but made `blood build` and `blood run` of every workspace binary refuse with unbound_name; the file is `new_app.blood`. No source file may end `_spec.blood`.
+- Finding (lead): contracts 15 has `vein.assets.embed_source(public_dir: str, namespace: str)`; that parameter name meets the same keyword refusal (Task 7b's package, not changed here).
+- Lint vein: `unmarked_copy` advice — `@derive(Copy)` added to `DbCommand`, `JobsCommand`, `WorkArgs`; contracts 2 updated.
+- Finding vein: `cli` and `bind` (used by `vein.Command` and `vein.cache.fetch`) resolve on 0.0.22 without a `deps` entry, so no manifest or dependency-list change.
+- Behaviour chosen (real layers): `Secrets.Memory` answers the first pair for a key; `Store.Null.increment` answers `by` (every key is absent, so each increment creates it at `by` and keeps nothing); `Catalog.Memory` matches locale and key exactly, `plural` answers `.Other`, `fallbacks` answers `[]`; `Locale.Default` answers `en`.
+- Hidden field vein.i18n: `Tables { priv entries: Vec<(str, str, str)> }` is a placeholder; WP-15 may change it freely.
+- Pending derivers (vein.model): `derive_validate`, `derive_fields`, `derive_named` return `Refuse { reason: "pending: WP-18" }` and carry `@budget(max_steps: 500000)` as the S5 probes do.
+- Test seam (vein.model): `contract_tests.blood` holds test-only impls of `Validate`, `Normalize`, `Fields` and `Named` for `Errors`, whose bodies trap, only so the seam test can name the traits as bounds; never called. Delete them when WP-18 lands the derivers and a derived test type replaces them.
 
 ## WP-01 (Task 5: language spikes)
 

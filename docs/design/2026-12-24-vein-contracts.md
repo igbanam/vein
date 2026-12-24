@@ -130,15 +130,32 @@ pub fn master_key(root: str) -> vein.crypto.MasterKey needs { std.sys.Fs, std.sy
 /// The admin commands every app binary answers.
 @derive(cli.Command)
 pub enum Command {
-    Serve(Command.Serve)               // --addr, --port, --workers
-    Db(Command.Db)                     // create | migrate | rollback | seed | reset | check | console
-    Jobs(Command.Jobs)                 // work [--workers N] | failed | retry | discard
+    Serve(ServeArgs)
+    Db(DbCommand)
+    Jobs(JobsCommand)
     Routes
-    Credentials(Command.Credentials)   // show | fetch KEY
+    Credentials(CredentialsCommand)
     Version
 }
+/// An option left out takes the app's setting.
+@derive(cli.Command)
+pub struct ServeArgs { pub addr: Option<str> = .None, pub port: Option<u16> = .None, pub workers: Option<u64> = .None }
+@derive(Copy, cli.Command)
+pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
+@derive(Copy, cli.Command)
+pub enum JobsCommand { Work(WorkArgs), Failed, Retry, Discard }
+@derive(Copy, cli.Command)
+pub struct WorkArgs { pub workers: Option<u64> = .None }
+@derive(cli.Command)
+pub enum CredentialsCommand { Show, Fetch(FetchArgs) }
+@derive(cli.Command)
+pub struct FetchArgs { @cli.Command(positional: true) pub key: str }
 pub fn Command.parse(args: [std.bytes.Bytes]) -> Command fails { cli.Usage }
 ```
+
+The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
+its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
+0.0.22 without a `deps` entry.
 
 The app owns `Settings` (generated, `@derive(config.Config)`) and one function per package that
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
@@ -811,7 +828,8 @@ pub fn cached(key: str, ttl: std.time.Duration, body: () -> vein.html.Markup fro
 ```blood
 namespace vein.cache
 
-pub struct Config { pub max_entries: u64 = 10_000, pub namespace: str = "" }
+/// `key_prefix` is Rails' `namespace`, which is a keyword in Blood (WP-02 ruling).
+pub struct Config { pub max_entries: u64 = 10_000, pub key_prefix: str = "" }
 
 /// A byte cache. Operations never fail the caller: a backend error is logged and reads as a miss.
 pub service Store {
