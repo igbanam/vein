@@ -1,62 +1,139 @@
 namespace vein.zone
 
-// pending: WP-16
+priv const NANOS_PER_SEC: i64 = 1_000_000_000
+priv const SECS_PER_DAY: i64 = 86_400
+priv const SECS_PER_HOUR: i64 = 3_600
+priv const SECS_PER_MINUTE: i64 = 60
+
+/// The clock's instant as a local date and time in the current zone.
 pub fn now() -> std.time.DateTime needs { Zone, std.sys.Clock } {
-    assert false
-    std.time.utc(std.time.Timestamp { ns: 0 })
+    local(clock_instant())
 }
 
-// pending: WP-16
+/// `t` as a local date and time in the current zone.
 pub fn local(t: std.time.Timestamp) -> std.time.DateTime needs { Zone } {
-    assert false
-    std.time.utc(t)
+    Zone.current().date_time_at(t)
 }
 
-// pending: WP-16
+/// `t` moved by `p` on the local calendar of the current zone: months first (a day past the end
+/// of the month becomes its last day), then days, keeping the local time of day; a local time
+/// that happens twice is its earlier instant, one that does not exist is the first instant after
+/// the gap. `p.nanos` is then added as a fixed length. Fails `std.Overflow` when a step leaves
+/// the calendar or the `i64` nanosecond range (1677 to 2262); never traps.
 pub fn add(t: std.time.Timestamp, p: Period) -> std.time.Timestamp needs { Zone } fails { std.Overflow } {
-    assert false
-    t
+    let tz = Zone.current()
+    let start = tz.date_time_at(t)
+    let .Some(by_months) = std.time.add_months_checked(start.date, p.months) else { fail std.Overflow {} }
+    let .Some(by_days) = std.time.add_days_checked(by_months, p.days) else { fail std.Overflow {} }
+    let moved = instant_of(tz, std.time.DateTime { date: by_days, time: start.time })?
+    std.time.Timestamp { ns: moved.ns.checked_add(p.nanos)? }
 }
 
-// pending: WP-16
+/// The clock's instant moved back by `p` on the local calendar (see `add`).
 pub fn ago(p: Period) -> std.time.Timestamp needs { Zone, std.sys.Clock } fails { std.Overflow } {
-    assert false
-    std.time.Timestamp { ns: 0 }
+    let back = Period { months: p.months.checked_neg()?, days: p.days.checked_neg()?, nanos: p.nanos.checked_neg()? }
+    add(clock_instant(), back)?
 }
 
-// pending: WP-16
+/// The clock's instant moved forward by `p` on the local calendar (see `add`).
 pub fn from_now(p: Period) -> std.time.Timestamp needs { Zone, std.sys.Clock } fails { std.Overflow } {
-    assert false
-    std.time.Timestamp { ns: 0 }
+    add(clock_instant(), p)?
 }
 
-// pending: WP-16
+/// The first instant of `t`'s local day: local midnight, or the first instant after a gap that
+/// swallows midnight. Saturates at the earliest `Timestamp` when that instant is before 1677.
 pub fn beginning_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone } {
-    assert false
-    t
+    let tz = Zone.current()
+    let day = tz.date_time_at(t).date
+    start_of(tz, day, std.i64.MIN)
 }
 
-// pending: WP-16
+/// The last nanosecond of `t`'s local day: one before the beginning of the next local day.
+/// Saturates at the latest `Timestamp` when the next day begins after 2262.
 pub fn end_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone } {
-    assert false
-    t
+    let tz = Zone.current()
+    let day = tz.date_time_at(t).date
+    let .Some(next) = std.time.add_days_checked(day, 1) else { return std.time.Timestamp { ns: std.i64.MAX } }
+    just_before(start_of(tz, next, std.i64.MAX))
 }
 
-// pending: WP-16
+/// The first instant of the first local day of `t`'s month (see `beginning_of_day`).
 pub fn beginning_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone } {
-    assert false
-    t
+    let tz = Zone.current()
+    let day = tz.date_time_at(t).date
+    start_of(tz, first_of_month(day), std.i64.MIN)
 }
 
-// pending: WP-16
+/// The last nanosecond of the last local day of `t`'s month (see `end_of_day`).
 pub fn end_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone } {
-    assert false
-    t
+    let tz = Zone.current()
+    let day = tz.date_time_at(t).date
+    let .Some(next) = std.time.add_months_checked(first_of_month(day), 1) else { return std.time.Timestamp { ns: std.i64.MAX } }
+    just_before(start_of(tz, next, std.i64.MAX))
 }
 
-/// The zone named `name`, or UTC with a warning when it cannot be loaded.
-// pending: WP-16
+/// The zone named `name`, or UTC with one `Warn` record (target `vein.zone`, fields `zone` and
+/// `reason`) when it cannot be loaded (ruling P59).
 pub fn load_or_utc(name: str) -> time.TimeZone needs { Zones, std.Log } {
-    assert false
+    let reason = match try Zones.load(name) {
+        .Ok(tz) => return tz.clone(),
+        .Err(.UnknownZone { .. }) => "unknown zone",
+        .Err(.DatabaseMissing) => "database missing",
+    }
+    std.Log.log(.Warn, "vein.zone", "time zone not loaded; using UTC", [.Str("zone", name), .Str("reason", reason)])
     time.TimeZone.utc()
+}
+
+priv fn clock_instant() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.time.Timestamp { ns: std.time.wall_ns() }
+}
+
+priv fn first_of_month(d: std.time.Date) -> std.time.Date {
+    std.time.Date { year: d.year, month: d.month, day: 1 }
+}
+
+priv fn just_before(t: std.time.Timestamp) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.ns.saturating_sub(1) }
+}
+
+/// The first instant of local day `d` in `tz`, or `bound` when it is outside the `Timestamp`
+/// range.
+priv fn start_of(tz: time.TimeZone, d: std.time.Date, bound: i64) -> std.time.Timestamp {
+    let midnight = std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }
+    instant_of(tz, midnight) catch { std.Overflow { .. } => std.time.Timestamp { ns: bound } }
+}
+
+/// The instant a local date and time names in `tz`: the only one, the earlier of two in a fold,
+/// or the first instant after a gap.
+priv fn instant_of(tz: time.TimeZone, dt: std.time.DateTime) -> std.time.Timestamp fails { std.Overflow } {
+    let clock = dt.time.hour.to_i64() * SECS_PER_HOUR + dt.time.minute.to_i64() * SECS_PER_MINUTE + dt.time.second.to_i64()
+    let local_secs = std.time.days_from_civil(dt.date).checked_mul(SECS_PER_DAY)?.checked_add(clock)?
+    let utc_secs = match tz.resolve_local(local_secs) {
+        .Unique(z) => local_secs.checked_sub(z.offset_secs.to_i64())?,
+        .Ambiguous { earlier, .. } => local_secs.checked_sub(earlier.offset_secs.to_i64())?,
+        .Gap { before, after, .. } => return seconds(gap_end(tz, local_secs, before.offset_secs, after.offset_secs)?, 0)?,
+    }
+    seconds(utc_secs, dt.time.nano.to_i64())?
+}
+
+priv fn seconds(secs: i64, nano: i64) -> std.time.Timestamp fails { std.Overflow } {
+    std.time.Timestamp { ns: secs.checked_mul(NANOS_PER_SEC)?.checked_add(nano)? }
+}
+
+/// The transition that opens the gap holding `local_secs`: read on the clock before it the time
+/// is not yet reached, read on the clock after it the time is already past, so the transition
+/// lies in `(local_secs - after, local_secs - before]`. A binary search over that window (no
+/// wider than the gap) finds its first second whose offset is no longer `before`.
+priv fn gap_end(tz: time.TimeZone, local_secs: i64, before: i32, after: i32) -> i64 fails { std.Overflow } {
+    let lo = local_secs.checked_sub(after.to_i64())?
+    let hi = local_secs.checked_sub(before.to_i64())?
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if tz.offset_at(mid).offset_secs == before {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    hi
 }

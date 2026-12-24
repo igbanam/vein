@@ -23,3 +23,51 @@ pub layer Zones.UtcOnly: Zones {
         if name == "UTC" { time.TimeZone.utc() } else { fail .UnknownZone { name: name.clone() } }
     }
 }
+
+/// Zones from the OS database at `/usr/share/zoneinfo`, read through `std.sys.Fs`.
+///
+/// A name that is not a safe relative zone name (empty, longer than 255 bytes, starting with
+/// `/`, holding a `.` or `..` segment, a control byte, `\` or `:`) is `UnknownZone` before any
+/// file is touched. No zone folder is `DatabaseMissing`; a missing, unreadable, symlinked or
+/// malformed zone file (over 1 MiB, or not TZif) is `UnknownZone`. The first 64 zones loaded are
+/// kept for the life of the `provide`; past that a zone is loaded each time it is asked for.
+pub layer Zones.System: Zones needs { std.sys.Fs } {
+    let kept: Shared<Mutex<Map<str, time.TimeZone>>> = Shared.new_mutex(Map.new())
+
+    fn load(name: str) -> time.TimeZone fails { Error } {
+        if !is_safe_zone_name(name) {
+            fail .UnknownZone { name: name.clone() }
+        }
+        let known: Option<time.TimeZone> = kept.with_mutex { all => all.get_cloned(name) }
+        if known is .Some(tz) {
+            return tz
+        }
+        let tz = load_from_folder(name)?
+        kept.with_mutex { all =>
+            if all.len() < MAX_KEPT_ZONES {
+                all.insert(name.clone(), tz.clone())
+            }
+        }
+        tz
+    }
+}
+
+/// How many zones `Zones.System` keeps.
+priv const MAX_KEPT_ZONES: u64 = 64
+
+/// Whether `name` stays inside the zone folder: `time.is_valid_zone_name`, and no `..` and no
+/// leading `/` anywhere, checked here as well so the guard does not rest on one upstream check.
+priv fn is_safe_zone_name(name: str) -> bool {
+    time.is_valid_zone_name(name) && !std.text.contains(name, "..") && !std.text.starts_with(name, "/")
+}
+
+priv fn load_from_folder(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Error } {
+    let has_folder = std.sys.Fs.exists(time.DEFAULT_ZONEINFO_DIR) catch { std.sys.IoError { .. } => false }
+    if !has_folder {
+        fail .DatabaseMissing
+    }
+    time.load_system(name) catch {
+        time.TzError { .. } => fail .UnknownZone { name: name.clone() },
+        std.sys.IoError { .. } => fail .UnknownZone { name: name.clone() },
+    }
+}
