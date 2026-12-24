@@ -687,6 +687,7 @@ pub struct Config {
     pub json_errors: bool = false                    // always answer errors as JSON (API-only apps)
     pub diagnostics: bool = false                    // detailed error pages (development)
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
+    pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
@@ -776,6 +777,7 @@ pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> h
 
 // Parameters
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
+@derive(Copy)
 pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub max_bytes: u64 = 8_388_608 }
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }
