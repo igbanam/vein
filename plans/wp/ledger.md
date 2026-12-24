@@ -254,3 +254,9 @@ Each spike is a standalone package with a README holding the method and every ra
 - Hand-off WP-2A: a template `admin/posts.html.vein` beside a folder `admin/posts` gives a function and a namespace with one name — untested whether Blood accepts both; the acceptance tool covers it, or `compile` refuses it later. A view taking `vein.view.Page` cannot be called until WP-25 lands `Page.new`.
 - Deferred minors: adjacent literal pieces joined by rebuilding (quadratic on a 1 MiB template of comment tags; developer input); a hole's map line is the tag's opening line; trailing `\r` in multi-line code of CRLF templates; the keyword list may over-refuse contextual words.
 - Review: approved, no fix round. Gates: 78/78, fuzz about 96k cases (found and fixed a byte above 127 bug), both mutants caught, generated units compile and render in a scratch workspace; gate 5 refuses tape tests.
+
+## WP-19 (wave 1 Task 12: vein.cache core)
+
+- Rulings in `plans/wp/WP-19.md`. For WP-36's stores to match: a `ttl` of zero or less stores nothing and drops any old value; an `increment` that creates a key with such a `ttl` answers `by` and stores nothing; `max_entries` is clamped to `cache.MAX_ENTRIES`; bytes left after unpacking a typed value read as a miss. `fetch` is not single-flight (documented).
+- Deferred minors: the clock is read before the lock (harmless today; WP-36 reads it under the lock); the key prefix is pinned only on `stored_key` (WP-36 pins it on shared stores).
+- Review: approved, no fix round. Gates: 42/42, check and lint clean, 2 guards mutation-checked, blog 6/6.

@@ -23,7 +23,7 @@ test derives from it.
 | WP-16 | 1 | todo | design | | | vein.zone. Depends on WP-04. |
 | WP-17 | 1 | done | design | | | vein kernel files. Depends on WP-04 and WP-11 (P64). |
 | WP-18 | 1 | done | design | | | vein.model. Depends on WP-04, WP-10. |
-| WP-19 | 1 | todo | design | | | vein.cache core. Depends on WP-04. |
+| WP-19 | 1 | done | design | | | vein.cache core. Depends on WP-04. |
 | WP-1A | 1 | done | design | | | vein.gen plan. Depends on WP-04, WP-10. |
 | WP-1B | 1 | done | design | | | vein.template. Depends on WP-04, WP-12. |
 | WP-20 | 2a | todo | design | | | vein.record core. Depends on WP-02, WP-10, WP-11, WP-18. |
