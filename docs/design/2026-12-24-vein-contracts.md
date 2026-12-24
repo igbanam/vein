@@ -408,8 +408,10 @@ namespace vein.i18n
 pub enum Error { BadLocaleFile { path: str, at: u64 }, BadTag { tag: str } }
 
 /// A validated BCP 47 language tag ("en", "pt-BR").
+@derive(Eq, Show)
 pub struct Tag { priv text: str }
 pub fn Tag.parse(text: str) -> Tag fails { Error }
+pub fn Tag.as_str(t: Tag) -> view str                                    // the hidden field's accessor (F18)
 
 @derive(Copy, Eq, Show)
 pub enum Plural { Zero, One, Two, Few, Many, Other }
