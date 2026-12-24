@@ -918,8 +918,11 @@ pub layer Delivery.Log: Delivery needs { std.Log }
 pub layer Delivery.Null: Delivery
 pub layer Delivery.Memory: Delivery, Delivery.MemoryControl
 pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
-// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: SmtpConfig): vein.mail.Delivery
+// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: vein.mail.smtp.Config): vein.mail.Delivery
 //                   needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+// vein.mail.smtp.Config { pub host: str, pub port: u16 = 587, pub implicit_tls: bool = false,
+//     pub username: str = "", pub password: std.Redacted<str> = std.Redacted.new(""),
+//     pub timeout: std.time.Duration = std.time.seconds(30) }
 
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
@@ -1012,11 +1015,13 @@ pub service Blobs {
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
-// vein.storage.s3: pub layer vein.storage.Blobs.S3(config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
+//     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
 
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "vein_blobs")
-pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: std.time.Timestamp }
+pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: i64 }   // created_at: ns since the epoch, as std.time.Timestamp.ns
 
 pub fn store(filename: str, content_type: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 pub fn attach(record: str, record_id: i64, name: str, blob: Blob) needs { sql.Db, std.sys.Clock } fails { Error }
@@ -1034,7 +1039,7 @@ pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sy
 pub layer Previewer.None: Previewer
 
 /// The `@derive(http.Api)` service that serves blobs by signed path; the app mounts it.
-pub service Files { ... }
+pub service Files { ... }                         // frozen as `pub service Files {}`; operations in WP-31
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
 
@@ -1043,7 +1048,7 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 ```blood
 namespace vein.cable
 
-pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
+@derive(Copy) pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
 
 pub service PubSub {
     fn publish(topic: str, payload: [u8]) fails { Error }
@@ -1054,10 +1059,12 @@ pub service PubSub {
 }
 pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
-// vein.cable.pg / vein.cable.redis add PubSub.Pg and PubSub.Redis
+// vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
+// vein.cable.pg.Config { pub channel: str = "vein_cable" }
+// vein.cable.redis.Config { pub url: str = "redis://127.0.0.1:6379", pub prefix: str = "vein:cable:" }
 
 /// The `@derive(http.Api)` service with the SSE (and later WebSocket) endpoints; the app mounts it.
-pub service Streams { ... }
+pub service Streams { ... }                       // frozen as `pub service Streams {}`; operations in WP-34
 pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys }
 /// Called from the server tick: move new messages for listened topics to connected clients.
 pub fn pump() needs { PubSub, std.Log }
