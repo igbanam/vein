@@ -235,3 +235,9 @@ Each spike is a standalone package with a README holding the method and every ra
 - Implementer rulings accepted (in `plans/wp/WP-18.md`): `presence` checks the text inside `Some`; whether `min`/`max` was set is read from the attribute; extra refusals (bound outside the field's type, negative length, checks on unsupported types); trimmed `one_of`; ASCII white space. `format` compiles in the deriver and again per call.
 - Upstream symbols for the wave exit: `regex.Matcher.compile`, `regex.CompileOptions`, and the `std.meta` deriver API (`def_info`, `builder`, `str_lit`, `emit`, `ImplFn`, `attr_fn`, `named_ty`, `let_expr`, `CallArg`, `DerivePlan`) — the lead decides at the wave exit whether contracts 25 tracks `std.meta`.
 - Review: approved (the one Important was these unreported symbols, bookkeeping). Gates: 32/32, check and lint clean, pending 0, blog 6/6.
+
+## WP-14a (wave 1 Task 6: vein.dom parser, selectors, serializer)
+
+- Rulings in `plans/wp/WP-14a.md`. Lead (W1-12): the private tree accessors are free functions `root/children/tag/attrs/text_of(d, …)` (0.0.22 limits private companions to their own file); a `NodeId` from another document is rejected only with high probability (a stamp in the contract's `u32`).
+- Review: one Important — adjacent text was joined quadratically (4 MiB of `<` stalled `parse`); fixed in round 1 (one growing buffer per text node; 4M `<` under 1 s). Deferred minor: the `select` cost bound also grows with attribute entries and class bytes.
+- Gates: 34/34, fuzz 60 s, mutants caught; gate 5 refuses tape tests. The four sanitiser functions stay pending for WP-14b.
