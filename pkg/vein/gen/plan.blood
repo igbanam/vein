@@ -22,8 +22,201 @@ pub struct Plan {
 }
 
 /// Apply one edit to a file's text: insert before the anchor line, once.
-// pending: WP-1A
+///
+/// The anchor is the line whose text, trimmed, equals `edit.anchor`. No such line is
+/// `AnchorMissing { path, anchor }`; more than one is `Conflict { path }`. Each line of
+/// `edit.insert` goes in before the anchor line with the anchor line's indentation (its leading
+/// spaces and tabs) and its line ending (CRLF when the anchor line ends in CR, else LF); a blank
+/// insert line gets no indentation, and one trailing newline of the insert adds no line. When
+/// those lines already stand directly above the anchor the text comes back unchanged, so applying
+/// an edit twice equals applying it once. An insert holding a line that is itself the anchor is
+/// `Conflict { path }`, since the file could not be edited at that anchor again. Never traps.
 pub fn apply_edit(text: str, edit: Edit) -> str fails { Error } {
-    assert false
-    ""
+    let lines = text.split("\n")
+    let at: u64 = 0
+    let found = false
+    let i: u64 = 0
+    for line in lines {
+        if line.trim() == edit.anchor {
+            if found {
+                fail .Conflict { path: edit.path.clone() }
+            }
+            found = true
+            at = i
+        }
+        i += 1
+    }
+    if !found {
+        fail .AnchorMissing { path: edit.path.clone(), anchor: edit.anchor.clone() }
+    }
+    let anchor_line = lines.get_cloned(at) ?? ""
+    let ending = if anchor_line.ends_with("\r") { "\r" } else { "" }
+    let block = insert_lines(edit.insert, leading_blanks(anchor_line), ending)
+    for line in block {
+        if line.trim() == edit.anchor {
+            fail .Conflict { path: edit.path.clone() }
+        }
+    }
+    if block.is_empty() || stands_above(lines, at, block) {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let k: u64 = 0
+    for line in lines {
+        if k == at {
+            for b in block {
+                out.push(b.clone())
+            }
+        }
+        out.push(line.clone())
+        k += 1
+    }
+    std.text.join(out, "\n")
+}
+
+// The lines `insert` adds: each with `indent` in front unless blank, a trailing CR dropped, and
+// `ending` after. One trailing empty piece (an insert ending in LF) is no line.
+priv fn insert_lines(insert: str, indent: str, ending: str) -> Vec<str> {
+    let pieces = insert.split("\n")
+    let last_empty = pieces.get_view(pieces.len().saturating_sub(1)) is .Some("")
+    if last_empty {
+        pieces.truncate(pieces.len().saturating_sub(1))
+    }
+    let out: Vec<str> = []
+    for piece in pieces {
+        let body = without_cr(piece)
+        let line = if body.is_empty() { "" } else { indent.clone() }
+        line.push(body)
+        line.push(ending)
+        out.push(line)
+    }
+    out
+}
+
+// Whether `block` is exactly the lines right above line `at`.
+priv fn stands_above(lines: Vec<str>, at: u64, block: Vec<str>) -> bool {
+    let m = block.len()
+    if at < m {
+        return false
+    }
+    let start = at - m
+    for j in 0..m {
+        let above = lines.get_view(start + j)
+        let wanted = block.get_view(j)
+        if above is .Some(a) {
+            if wanted is .Some(w) {
+                if a != w {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// The spaces and tabs `line` starts with.
+priv fn leading_blanks(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b != ' ' && b != '\t' {
+            break
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+// `s` without one trailing CR. Dropping an ASCII byte keeps the text valid UTF-8.
+priv fn without_cr(s: str) -> str {
+    if !s.ends_with("\r") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len().saturating_sub(1) {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? s.clone()
+}
+
+// A plan with nothing in it. Callable only from this file on 0.0.22; other files call
+// `plan_empty`.
+priv fn Plan.empty() -> Plan {
+    plan_empty()
+}
+
+// `other` folded into `into`; see `plan_merge`. Callable only from this file on 0.0.22; other
+// files call `plan_merge`.
+priv fn Plan.merge(mut into: Plan, move other: Plan) fails { Error } {
+    plan_merge(mut into, move other)?
+}
+
+// A plan with nothing in it.
+priv fn plan_empty() -> Plan {
+    Plan { files: [], edits: [], notes: [] }
+}
+
+// `other` folded into `into`. A file whose path is already planned with the same contents and
+// mode is kept once; with other contents or mode it is `Conflict { path }`, and `into` is left as
+// it was. Edits and notes append, in order; an edit equal to one already planned is kept once.
+priv fn plan_merge(mut into: Plan, move other: Plan) fails { Error } {
+    let i: u64 = 0
+    for f in other.files {
+        for g in into.files {
+            if g.path == f.path && !same_file(f, g) {
+                fail .Conflict { path: f.path.clone() }
+            }
+        }
+        let j: u64 = 0
+        for g in other.files {
+            if j < i && g.path == f.path && !same_file(f, g) {
+                fail .Conflict { path: f.path.clone() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    for f in other.files {
+        if !has_file(into.files, f) {
+            into.files.push(File { path: f.path.clone(), contents: f.contents.clone(), executable: f.executable })
+        }
+    }
+    for e in other.edits {
+        if !has_edit(into.edits, e) {
+            into.edits.push(Edit { path: e.path.clone(), anchor: e.anchor.clone(), insert: e.insert.clone() })
+        }
+    }
+    for n in other.notes {
+        into.notes.push(n.clone())
+    }
+}
+
+priv fn same_file(a: File, b: File) -> bool {
+    a.contents == b.contents && a.executable == b.executable
+}
+
+priv fn has_file(files: Vec<File>, f: File) -> bool {
+    for g in files {
+        if g.path == f.path && same_file(f, g) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_edit(edits: Vec<Edit>, e: Edit) -> bool {
+    for d in edits {
+        if d.path == e.path && d.anchor == e.anchor && d.insert == e.insert {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `Plan.empty` and `Plan.merge` answer what the free functions answer (a test checks it).
+priv fn companions_agree() -> bool {
+    let p = Plan.empty()
+    let q = plan_empty()
+    let merged = try Plan.merge(mut p, Plan { files: [File { path: "a", contents: "1" }], edits: [], notes: ["n"] })
+    merged.is_ok() && p.files.len() == 1 && p.notes.len() == 1 && q.files.len() == 0
 }
