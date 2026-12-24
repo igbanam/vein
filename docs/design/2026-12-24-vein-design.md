@@ -186,7 +186,7 @@ These are my choices. Each is cheap to reverse now; tell me which to change.
 | C20 | Fixtures are typed Blood functions. | Compile-checked; no YAML decoding of app types. |
 | C21 | Vein packages take plain `Config` values. The app owns one `Settings` struct, loads it with the `config` package, and builds each package's `Config` from it in generated code. | Keeps `.Env` and `.Fs` out of every package's capability ceiling (F15). |
 | C22 | Record failures reach HTTP through one bridge function, `vein.web.record.reply`, in a small bridge package. Actions wrap their body in `try { ... }` and pass the result to it. | The orphan rule (F16). It also lets the bridge log the failure with the request id, which a pure status mapping could not. |
-| C23 | Version 1 runs one reactor per process and one job at a time per worker process. More throughput means more processes on the same socket or queue. | `sql.Db` is not `shareable` (F10). Processes need no shared-state design. Spike S4 measures the alternatives. |
+| C23 | Version 1 runs one reactor per process and one job at a time per worker process. More throughput means more processes on the same socket or queue. The root of the server is an `http.Exchange`, which reaches the SSE hub, the tick and the WebSocket upgrade. | `sql.Db` is not `shareable` (F10). Processes need no shared-state design. Ruling S4 (ledger) holds the measurements, including that macOS does not spread one port across processes. |
 
 ## 6. Architecture
 
@@ -438,6 +438,43 @@ pub layer Site.Web(config: vein.web.Config): http.App
     }
 }
 ```
+
+The server's root is one step further out (ruling S4). An `http.App` answers each request with
+a buffered `http.Response`, so it cannot hold an event stream open; upstream's SSE hub, the
+server tick and the WebSocket upgrade are reached only from an `http.Exchange` served by
+`BoundServer.run_on_signals`. `vein.web.serve` therefore needs an `http.Exchange`. An app
+without live updates provides `http.Exchange.FromApp` over `Site.Web`; an app with them gets
+`Site.Root` and `Site.Tick` in `app/site.blood`, ordinary layers the generator writes:
+
+```blood
+pub layer Site.Root: http.Exchange
+    needs { http.App, http.SseHub, vein.crypto.Keys }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        vein.cable.routes(mut b)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+}
+
+pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, std.Log } {
+    let cursors: Shared<Mutex<vein.cable.Cursors>> = Shared.new_mutex(vein.cable.Cursors.new())
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        cursors.with_mutex { mut c => vein.cable.pump(mut c) }
+        .Continue
+    }
+}
+```
+
+`Site.Web` and the controllers do not change. The exchange path measured within the run-to-run
+spread of the plain `http.App` path (spike S4, rows a and f).
 
 What each Rails idea became:
 
@@ -902,9 +939,14 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   (`LISTEN`/`NOTIFY`), `PubSub.Redis`.
 - The SSE endpoint serves signed stream names for Turbo (section 9.9). Nothing blocks the
   reactor: the server's periodic tick reads new messages for the topics that have listeners
-  and hands them to upstream's SSE hub. Spike S4 confirms the root layer can reach the hub.
+  and hands them to upstream's SSE hub. The streams are answered by the app's root
+  `http.Exchange` (`Site.Root`, section 7) through `vein.cable.routes`, `answer` and `forget`,
+  and the tick is the app's `http.Ticker` layer calling `vein.cable.pump` (ruling S4: two
+  events from the tick reached a client through `http.SseHub.Memory`).
 - The WebSocket endpoint and channels (an app `enum Channels` with a generated `match`) follow
-  in wave 3 once spike S4 settles how the root layer reaches upstream's upgrade path.
+  in wave 3. The same root reaches the upgrade path: `Outcome.Upgrade` answers `101`, and
+  `Exchange.on_upgrade` receives the detached connection, which the cable then owns (ruling
+  S4). No second listener is needed.
 - No client script is bundled; the wire format is documented JSON.
 
 ### 9.14 `vein.dom`, `vein.mime`, `vein.richtext`
@@ -1040,12 +1082,24 @@ connection (F10). Version 1 behaviour:
 
 - The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
   queries are in-process calls.
-- `<app> serve --workers N` starts N processes sharing the listening socket. This is the
-  scaling path that needs no shared-state changes and no `shareable` seams.
+- `<app> serve --workers N` starts N processes binding the port with `SO_REUSEPORT`. This is
+  the scaling path that needs no shared-state changes and no `shareable` seams. Linux spreads
+  connections across the processes; macOS sends every new connection to the process that
+  bound last, so on a Mac `--workers` adds nothing (spike S4: 20 of 20 new connections, and
+  every request of each multi-process run, went to one process).
 - A job worker process runs one job at a time; `<app> jobs work --workers N` starts N
-  processes. The queue's fenced claims make that safe.
+  processes. The queue's fenced claims make that safe (spike S4: two processes over one SQLite
+  file claimed 1,000 rows, each exactly once, with no busy failures).
 - Live updates do not hold the reactor: the SSE endpoint is fed from the server tick
-  (section 9.13).
+  (section 9.13). The server's root is an `http.Exchange` (section 7); an `http.App` root cannot
+  hold a stream open.
+- Measured and not adopted for version 1 (spike S4, README in
+  `tools/vein-upstream/spikes/process_model`): several reactors in one process, each a task
+  with its own database layer, accepting from one listener (works on macOS too, 1.1 to 1.6
+  times one reactor on SQLite, unfair latency when a handler blocks); upstream's worker lanes
+  (`http.WorkerHandler` is `shareable`, so its layer cannot need `sql.Db`; opening SQLite per
+  request added 4 to 13 ms). Adopting either later changes the `vein.web.serve` seam, because
+  the server, not `main`, would then open each database layer.
 - A seam is declared `shareable` only when every layer planned for it can be. Seams with a
   database-backed layer (`Queue`, `PubSub`, `Store`, `Blobs`, `SessionStore`) are not, because
   `sql.Db` is not. Seams over immutable state (`Keys`, `Catalog`, `Zones`, `Manifest`,

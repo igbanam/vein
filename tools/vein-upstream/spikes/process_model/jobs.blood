@@ -1,0 +1,124 @@
+// Step 4: two worker processes claim rows from one SQLite file with the S8 claim statement.
+// Each worker records its number in the row it claimed and counts its claims; the parent then
+// checks that every row was claimed exactly once and that the counts add up.
+namespace process_model
+
+priv const JOB_ROWS: u64 = 1000
+priv const JOB_WORKERS: u64 = 2
+/// The work each job stands for, so that the two workers overlap.
+priv const JOB_WORK_MS: u64 = 2
+
+@derive(sql.Row, Copy)
+priv struct Claimed { id: i64 }
+
+@derive(sql.Row, Copy)
+priv struct Count { n: i64 }
+
+/// Claims the oldest unclaimed row for `worker` in one statement; `None` when none is left.
+priv fn claim_one(worker: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let row = sql"UPDATE jobs SET claimed = 1, worker = $worker, claims = claims + 1 WHERE id = (SELECT id FROM jobs WHERE claimed = 0 ORDER BY id LIMIT 1) RETURNING id".returning_opt<Claimed>()?
+    match row {
+        .Some(c) => .Some(c.id),
+        .None => .None,
+    }
+}
+
+/// `claim DB WORKER WORK_MS`. One worker: claims until nothing is left, sleeping WORK_MS per job, then prints how many it claimed and how many
+/// statements failed (for example on a busy database).
+priv fn claim_jobs(rest: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.Malformed } {
+    let worker = number(rest, 1)?.to_i64()
+    let work_ms = number(rest, 2)?.to_i64()
+    let claimed: u64 = 0
+    let busy: u64 = 0
+    provide { sql.sqlite.Open(arg(rest, 0), busy_ms: 5_000) } {
+        loop {
+            let got = try { claim_one(worker)? }
+            match got {
+                .Ok(.Some(_)) => {
+                    claimed += 1
+                    if work_ms > 0 { std.sys.Clock.sleep(std.time.millis(work_ms)) }
+                },
+                .Ok(.None) => break,
+                .Err(e) => {
+                    busy += 1
+                    if busy > 100 {
+                        std.sys.Stdio.eprintln("worker $worker: giving up: $e")
+                        break
+                    }
+                },
+            }
+        }
+    }
+    say("$claimed $busy")
+    0
+}
+
+priv fn count(q: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    q.query_one<Count>()?.n
+}
+
+/// The jobs table with `JOB_ROWS` unclaimed rows.
+priv fn create_jobs() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE jobs(id INTEGER PRIMARY KEY, claimed INTEGER NOT NULL DEFAULT 0, worker INTEGER NOT NULL DEFAULT -1, claims INTEGER NOT NULL DEFAULT 0)")?
+    // A recursive `WITH` in `exec_script` is refused with `Error.Usage`; one insert per row instead.
+    for _ in 0..JOB_ROWS { sql"INSERT INTO jobs(claimed) VALUES (0)".exec()? }
+}
+
+/// Creates `JOB_ROWS` rows in `DB`, runs `JOB_WORKERS` claimers at once, and checks the result.
+priv fn run_jobs(rest: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { sql.Error, std.sys.IoError } {
+    let db = arg(rest, 0)
+    try {
+        provide { sql.sqlite.Open(db, .{}) } { create_jobs()? }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("jobs: cannot create the rows: $e")
+            return 1
+        },
+    }
+    let me = std.sys.Process.self_path()?
+    let started = std.perf.now_ns()
+    let cmds: Vec<std.sys.Command> = []
+    for w in 0..JOB_WORKERS {
+        cmds.push(std.sys.Command {
+            program: me.clone(),
+            args: ["claim", db.clone(), "$w", "$JOB_WORK_MS"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 120_000_000_000,
+        })
+    }
+    let outputs: Vec<str> = scope {
+        let running: Vec<std.tasks.Task<str, std.sys.IoError>> = Vec.new_linear<std.tasks.Task<str, std.sys.IoError>>()
+        for w in 0..JOB_WORKERS {
+            running.push_linear(fork { run_child(cmds[w])? })
+        }
+        let got: Vec<str> = []
+        for t in move running {
+            match std.tasks.Task.join(move t) {
+                .Ok(s) => got.push(s),
+                .Err(e) => got.push("failed: $e"),
+            }
+        }
+        got
+    }
+    let elapsed_ms = std.perf.now_ns().saturating_sub(started) / 1_000_000
+    for i in 0..outputs.len() { say("worker $i (claimed, failed statements | stderr): ${outputs[i]}") }
+    let (rows, unclaimed, twice, by0, by1) = provide { sql.sqlite.Open(db, .{}) } {
+        (
+            count(sql"SELECT COUNT(*) AS n FROM jobs")?,
+            count(sql"SELECT COUNT(*) AS n FROM jobs WHERE claimed = 0 OR worker < 0")?,
+            count(sql"SELECT COUNT(*) AS n FROM jobs WHERE claims <> 1")?,
+            count(sql"SELECT COUNT(*) AS n FROM jobs WHERE worker = 0")?,
+            count(sql"SELECT COUNT(*) AS n FROM jobs WHERE worker = 1")?,
+        )
+    }
+    say("rows $rows, unclaimed $unclaimed, claimed other than once $twice, by worker 0: $by0, by worker 1: $by1, wall $elapsed_ms ms")
+    if rows == JOB_ROWS.to_i64() && unclaimed == 0 && twice == 0 && by0 + by1 == rows { 0 } else { 1 }
+}
+
+/// Runs `cmd` to the end and answers its standard output and standard error on one line.
+priv fn run_child(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(cmd)?
+    "${out.stdout.trim()} | ${out.stderr.trim()}"
+}

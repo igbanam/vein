@@ -1,0 +1,43 @@
+// Step 2, the in-process alternatives: several reactors in one process, each a task with its own
+// database layer, all accepting from one listener.
+namespace process_model
+
+/// `serve-reactors DB PORT REACTORS SECONDS DELAY_MS`: one listener, REACTORS tasks, each serving it
+/// with its own `sql.sqlite.Open` and `Site.Web` (so `X-Worker` names the reactor).
+priv fn serve_reactors(rest: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.Malformed, std.sys.IoError }
+{
+    let db = arg(rest, 0)
+    let port = number(rest, 1)?.to_u16()
+    let reactors = number(rest, 2)?
+    let seconds = number(rest, 3)?
+    let delay_ms = number(rest, 4)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for r in 0..reactors {
+            running.push_linear(fork { reactor(listener, db, r, seconds, delay_ms) })
+        }
+        for t in move running { std.tasks.Task.join_ok(move t) }
+    }
+    0
+}
+
+/// One reactor over `listener` with a database layer of its own; failures are printed.
+priv fn reactor(listener: std.os.Fd, db: str, index: u64, seconds: u64, delay_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+{
+    let first = std.sync.Atomic.new(0u64)
+    let limit_ms = seconds * 1000
+    let served: Option<()> = try {
+        provide { sql.sqlite.Open(db, .{}), Site.Web(delay_ms, index) } {
+            http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100) }, |now_ms: u64| -> http.TickAction {
+                stop_after(first, now_ms, limit_ms)
+            })?
+        }
+    }
+    if served is .None { std.sys.Stdio.eprintln("reactor $index: failed") }
+}
