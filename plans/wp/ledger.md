@@ -27,7 +27,7 @@
 - Finding vein.mail: a layer `let` step holding `Shared<Mutex<Vec<Message>>>` (`Delivery.Memory`) compiles with no explicit release, and each `provide` starts empty (pinned by "each memory delivery starts empty").
 - Finding vein.assets: `Embedded { pub bytes: [u8] }` (a slice field in a public struct) compiles on 0.0.22.
 - Test seam (vein.assets): no `Manifest` layer exists until WP-26, so `contract_tests.blood` holds a test-only `priv layer Manifest.Unwired` whose operations trap, only so the seam test can name the operations inside a `provide`. Delete it when WP-26 lands a layer.
-||||||| 4cd2477
+
 ## WP-02 (Task 7a: vein, i18n, model, cache, gen)
 
 - Ruling vein: `Serve(Command.Serve)` with a `pub struct Command.Serve` (a type named like a variant of its own enum) refused with duplicate_definition — the payloads are top-level types `ServeArgs`, `DbCommand`, `JobsCommand` (with `WorkArgs`), `CredentialsCommand` (with `FetchArgs`), and the contract now spells out the shapes its comments described; `serve` and `jobs work` options are `Option`s so the app's settings supply defaults — cost: none beyond the names; `<app> serve --port` parsing is untested until WP-17.
@@ -40,6 +40,16 @@
 - Hidden field vein.i18n: `Tables { priv entries: Vec<(str, str, str)> }` is a placeholder; WP-15 may change it freely.
 - Pending derivers (vein.model): `derive_validate`, `derive_fields`, `derive_named` return `Refuse { reason: "pending: WP-18" }` and carry `@budget(max_steps: 500000)` as the S5 probes do.
 - Test seam (vein.model): `contract_tests.blood` holds test-only impls of `Validate`, `Normalize`, `Fields` and `Named` for `Errors`, whose bodies trap, only so the seam test can name the traits as bounds; never called. Delete them when WP-18 lands the derivers and a derived test type replaces them.
+
+## WP-02 (Task 8a: record; ruling P29)
+
+- Every shape in contracts 11 compiled as written on 0.0.22, including the `sql` items it names (`sql.Col<T>`, `sql.Patch`, `sql.Table`, `sql.Row`, `sql.Dialect`, `sql.Query`, `sql.Val`, `sql.FromVal`, `sql.Error`), `std.SecureMap<i64, Vec<C>>`, the forwarded failure row on `Relation.each_batch` (`each: [T] -> () from { each } fails E` with `fails { Error, E }`), the three-entry `outputs` list on the `Model` deriver, and defaulted option parameters (`vein.crypto.SignOptions {}`, `ColumnOptions {}`, `IndexOptions {}`, `ReferenceOptions {}`). No compiler ruling was needed.
+- Ruling vein.record: `Table { priv ... }` listed its builders only in a comment — they are pending functions with signatures `Table.text/integer/boolean/timestamp(mut t, name: str, options: ColumnOptions = ColumnOptions {})`, `Table.references(mut t, to: str, options: ReferenceOptions = ReferenceOptions {})`, `Table.timestamps(mut t)`, `Table.lock_version(mut t)`, plus `Table.column(mut t, name, kind: Column, options)` for the column kinds with no named builder (`BigInt`, `Real`, `Decimal`, `Date`, `Bytes`, `Json`, `Uuid`); contracts 11 updated — cost: WP-21 and `vein.gen` code against these exact names; a missing kind-specific builder (`t.decimal`) is a seam change later.
+- Lint vein.record: `unmarked_copy` advice — `@derive(Copy)` added to `ReferenceOptions`; contracts 11 updated.
+- Pending bodies: functions returning a generic `T` (`create`, `patch`, `require`, `belongs_to`, `require_signed`) and `preload` (whose `std.SecureMap.new` needs `std.sys.Random` and fails `std.sys.IoError`) are `assert false` then `fail .NotFound` (ruling P6). `Relation` builders are pending (P29), not real.
+- Hidden fields (not fixed by the contracts; WP-20/WP-21 may change them): `Relation<T> { table: str, conditions, orders, joins, groups: Vec<sql.Query>, limit, offset: Option<u64>, columns: Option<sql.Query>, distinct, lock, none: bool }` (`T` is a phantom parameter, as in upstream `sql.Col<T>`); `Migration.ops: Vec<Op>` and `Table { ops: Vec<Op> }` with a `priv enum Op` of one variant per migration builder; `Sealed { bytes: Vec<u8> }`.
+- Test seam (vein.record): `contract_tests.blood` holds a test-only `@derive(sql.Table) priv struct Post`, `PostDraft`, `@derive(sql.Patch) PostPatch`, hand-written `Model`, `vein.model.Named`, `Draft` and `vein.model.Validate` impls whose bodies trap, and a `priv layer Keys.Unwired: vein.crypto.Keys` (same shape as vein.crypto's own); `sql.Db` is upstream's `sql.Recorder(.Sqlite)`. None is called. Delete the impls when WP-20 lands the derivers, and `Keys.Unwired` when WP-11 lands `Keys.Fixed`.
+- Finding (lead): `plans/wp/ledger.md` carried a stray diff3 base marker (`||||||| 4cd2477`) from the Task 7a merge, between the Task 7b and Task 7a sections; removed here.
 
 ## WP-01 (Task 5: language spikes)
 
