@@ -961,8 +961,11 @@ pub layer Delivery.Log: Delivery needs { std.Log }
 pub layer Delivery.Null: Delivery
 pub layer Delivery.Memory: Delivery, Delivery.MemoryControl
 pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
-// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: SmtpConfig): vein.mail.Delivery
+// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: vein.mail.smtp.Config): vein.mail.Delivery
 //                   needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+// vein.mail.smtp.Config { pub host: str, pub port: u16 = 587, pub implicit_tls: bool = false,
+//     pub username: str = "", pub password: std.Redacted<str> = std.Redacted.new(""),
+//     pub timeout: std.time.Duration = std.time.seconds(30) }
 
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
@@ -1055,11 +1058,13 @@ pub service Blobs {
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
-// vein.storage.s3: pub layer vein.storage.Blobs.S3(config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
+//     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
 
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "vein_blobs")
-pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: std.time.Timestamp }
+pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: i64 }   // created_at: ns since the epoch, as std.time.Timestamp.ns
 
 pub fn store(filename: str, content_type: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 pub fn attach(record: str, record_id: i64, name: str, blob: Blob) needs { sql.Db, std.sys.Clock } fails { Error }
@@ -1077,7 +1082,7 @@ pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sy
 pub layer Previewer.None: Previewer
 
 /// The `@derive(http.Api)` service that serves blobs by signed path; the app mounts it.
-pub service Files { ... }
+pub service Files { ... }                         // frozen as `pub service Files {}`; operations in WP-31
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
 
@@ -1086,7 +1091,7 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 ```blood
 namespace vein.cable
 
-pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
+@derive(Copy) pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
 
 pub service PubSub {
     fn publish(topic: str, payload: [u8]) fails { Error }
@@ -1097,10 +1102,12 @@ pub service PubSub {
 }
 pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
-// vein.cable.pg / vein.cable.redis add PubSub.Pg and PubSub.Redis
+// vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
+// vein.cable.pg.Config { pub channel: str = "vein_cable" }
+// vein.cable.redis.Config { pub url: str = "redis://127.0.0.1:6379", pub prefix: str = "vein:cable:" }
 
 /// The `@derive(http.Api)` service with the SSE (and later WebSocket) endpoints; the app mounts it.
-pub service Streams { ... }
+pub service Streams { ... }                       // frozen as `pub service Streams {}`; operations in WP-34
 pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys }
 /// Called from the server tick: move new messages for listened topics to connected clients.
 pub fn pump() needs { PubSub, std.Log }
@@ -1218,16 +1225,18 @@ any field.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages.
+packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+`tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
 |---|---|
-| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, `public`; `At`, `Request`, `RequestHead`, `Response` constructors, `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, the SSE writer, WebSocket frame codec; the client (S3 only) |
-| `sql` | `Db`, the `sql"..."` string, `Query` and clause helpers, `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and its bookkeeping table; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open` |
-| `config`, `toml` | `Loader`, `Snapshot`, `@derive(config.Config)` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli`, `time`, `compress` (gzip, zstd), `crypto` (HKDF, HMAC-SHA-256, AES-256-GCM, Argon2id, SHA-256, MD5, constant-time compare), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex` |
+| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only) |
+| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open` |
+| `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named) |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex` |
 | `time` | `TimeZone`, `load_system` |
-| `cache`, `schedule`, `regex`, `md`, `yaml`, `image`, `decimal`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | As named in the owning package's section |
+| `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
+| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. The owning work package adds the symbols it calls to this table, to `symbols()` and to the inventory in the same commit. |
 
 ## 27. `vein.template`
 
@@ -1307,7 +1316,7 @@ pub struct Symbol { pub path: str, pub used_by: Vec<str> }
 pub fn facts() -> Vec<Fact>
 pub fn calls() -> Vec<Call>
 pub fn stand_ins() -> Vec<StandIn>
-pub fn symbols() -> Vec<Symbol>
+pub fn symbols() -> Vec<Symbol>            // `priv` until the `baseline` command calls it (lint `unwired_export`)
 
 @derive(std.Json)
 pub struct ProbeResult { pub probe: str, pub outcome: Outcome, pub diagnostic: str }
