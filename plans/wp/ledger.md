@@ -14,6 +14,20 @@
 - Lint (workspace): `unused_needs` and `unused_fails` added to `allow` in `blood-lint.json`, because a pending body (`assert false` and a value) reaches none of its written `needs` and raises none of its `fails`. Remove both when `pending` reaches 0.
 - Test seam (vein.crypto): no `Keys` layer exists until WP-11, so `contract_tests.blood` holds a test-only `priv layer Keys.Unwired` whose operations trap, only so the seam test can name `sign`, `verify`, `encrypt`, `decrypt`, `token` and the `Keys` operations inside a `provide`. The test never calls one. Delete it when WP-11 lands `Keys.Fixed`.
 
+## WP-02 (Task 7b: assets, mail, job, template; ruling P22)
+
+- Ruling vein.assets: `embed_source(public_dir: str, namespace: str)` refused with syntax_error (`namespace` is a keyword) — the parameter is `r#namespace: str` — cost: none at call sites, which pass it by position.
+- Ruling vein.mail: `@derive(std.Json)` on `Message` refused with derive_attr (`Address` has no `Json` impl; then `headers: Vec<(str, str)>` has none, a tuple has no `Json` impl) — `Address` and `Attachment` also derive `std.Json`, and `headers` is `Vec<Header>` with a new `@derive(std.Json) pub struct Header { pub name: str, pub value: str }` (not `vein.mime.Header`, which has no `Json` impl and is another package's type) — cost: callers write `Header { name, value }` instead of a pair. Note: `blood test` did not reach the derive; only `blood check` refused it.
+- Ruling vein.job: `pub fn work<J>(..., run: (move J, mut Steps) -> () from { run } fails E) ... fails { Error }` refused with syntax_error (`expected E in forwarded failure row`) — `fails { Error, E }` — cost: the worker binary's caller handles `E` too; WP-27 still turns a failed `run` into a retry, so `E` escapes only if WP-27 chooses to let it.
+- Ruling vein.job: `JobId` reported by lint `lex_stutter_type` — renamed `vein.job.Id` (contracts 18 updated; no other section named it) — cost: none.
+- Ruling vein.job: `WorkerConfig` durations had defaults only in comments — written as field defaults `std.time.seconds(300)`, `seconds(1)`, `seconds(25)`, which compile, so `WorkerConfig {}` builds — cost: none.
+- Ruling vein.job: `Queue.Null` operations on a claim (`complete`, `retry`, `discard`, `extend`, `checkpoint`) fail `LeaseLost`, since the null queue never gives a claim; contracts 18 says so — cost if wrong: a caller that expects them to succeed silently gets an error instead.
+- Lint vein.assets: `unmarked_copy` advice — `@derive(Copy)` added to `vein.assets.Built`; contracts 15 updated.
+- Hidden fields (not fixed by the contracts; the owning WP may change them): `vein.assets.Table { paths: Map<str, str>, importmap: str, preloads: Vec<str> }`; `vein.job.Steps { claim: Claim, cursor: Option<Vec<u8>> }`; `vein.job.Cursor { claim: Claim, step: str, position: Option<i64> }` (the step name keeps `Cursor` from being an all-`Copy` struct that lint would mark `Copy`).
+- Finding vein.mail: a layer `let` step holding `Shared<Mutex<Vec<Message>>>` (`Delivery.Memory`) compiles with no explicit release, and each `provide` starts empty (pinned by "each memory delivery starts empty").
+- Finding vein.assets: `Embedded { pub bytes: [u8] }` (a slice field in a public struct) compiles on 0.0.22.
+- Test seam (vein.assets): no `Manifest` layer exists until WP-26, so `contract_tests.blood` holds a test-only `priv layer Manifest.Unwired` whose operations trap, only so the seam test can name the operations inside a `provide`. Delete it when WP-26 lands a layer.
+
 ## WP-01 (Task 5: language spikes)
 
 Each spike is a kept probe under `tools/vein-upstream/probes/` with a row in `facts()`; `blood run vein_upstream.main -- probes` re-checks them on every release.
