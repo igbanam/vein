@@ -144,3 +144,9 @@ Each spike is a standalone package with a README holding the method and every ra
 
 - Ruling: a flip of F18 (another package's `priv` field read is refused) touches all Vein packages, through a new `fact_reach()` table in `calls.blood` (`F18 → all Vein packages`), not a new call row — design 3 says every Vein type that hides a field offers a public accessor, a convention across every package rather than one of the C1 to C23 calls — cost if wrong: an F18 flip opens a work item for every package, most of which need no change. F17 (static files in `http`) reaches `vein.web` through the same table.
 - `impact` now names each package's owning work package from `plans/wp_map.yml` (longest listed path wins: `pkg/vein/web/record` is WP-2C, not WP-22) and always ends with an `Unrouted (n) LEAD:` line for findings that reach no package.
+
+## Final fix wave F2 (upstream tool)
+
+- Ruling: `diff` answers `Compared { findings, blocked }`; a `symbols()` path or a fact's probe absent from the older baseline is a Blocked line ("not in the <v> baseline ... re-record"), never skipped; a path absent only from the newer baseline stays a Break — cost if wrong: a survey from a stale baseline exits 3 instead of 0 until the lead re-records it.
+- Ruling: `diff` reports a probe refused on both sides as FactFlipped when the fact's expected diagnostic is in one side's text only (the `probes` command's rule); the whole diagnostic line is not compared, since it carries positions — cost if wrong: a reworded refusal that still contains the fact's text goes unreported.
+- Ruling: the S6a fact's diagnostic now includes the position of the bundle argument (`... found `(` (probe.blood) at probe.blood:13:35`, what 0.0.22 prints); editing that probe means editing the fact in the same commit — cost if wrong: a reformatted probe reads as "refused for another reason" until the fact is updated.
