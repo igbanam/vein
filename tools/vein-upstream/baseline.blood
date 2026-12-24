@@ -79,11 +79,13 @@ priv fn answer_or_blocked(what: str, ran: Ran) -> str {
 /// The tool prints each found symbol's signature as a line starting with `pub ` (a trait or
 /// service adds indented lines for its operations, which belong to the same signature; one symbol
 /// asked alone comes numbered `1 | pub ...`) and, for a symbol it cannot find, an error line that
-/// names it, which may come after the signatures (stderr follows stdout). A signature is paired
-/// with the next symbol asked whose last path segment it names as a whole word; a line naming
-/// none of the symbols still to come is left out, as is any line that is neither a signature, its
-/// indented continuation, nor that error line.
+/// names it by full path, which may come after the signatures (stderr follows stdout). Those error
+/// lines are read first, so a symbol reported missing is never paired. A signature is paired with
+/// the next symbol asked, not reported missing, whose last path segment it names as a whole word;
+/// a line naming none of the symbols still to come is left out, as is any line that is neither a
+/// signature, its indented continuation, nor that error line.
 pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
+    let missing = reported_missing(asked, output)
     let pairs: Vec<(str, str)> = []
     let next = 0
     let open = false
@@ -107,7 +109,7 @@ pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
             open = false
             continue
         }
-        let .Some(at) = named_from(asked, line, next) else {
+        let .Some(at) = named_from(asked, missing, line, next) else {
             open = false
             continue
         }
@@ -135,11 +137,12 @@ priv fn all_digits(text: str) -> bool {
     true
 }
 
-/// The position, at or after `next`, of the first symbol asked whose last path segment `line` names.
-priv fn named_from(asked: [str], line: str, next: u64) -> Option<u64> {
+/// The position, at or after `next`, of the first symbol asked, and not in `missing`, whose last
+/// path segment `line` names.
+priv fn named_from(asked: [str], missing: Vec<str>, line: str, next: u64) -> Option<u64> {
     let at = next
     while at < asked.len() {
-        if names_word(line, last_segment(asked[at])) { return .Some(at) }
+        if !missing.contains(asked[at]) && names_word(line, last_segment(asked[at])) { return .Some(at) }
         at = at + 1
     }
     .None
@@ -344,7 +347,7 @@ pub fn capture(root: str, toolchain: Option<str>, symbols: [Symbol]) -> Baseline
         }
         for name in dependency_names(manifest) {
             let info = answer_or_blocked("pkg info $name", run_tool(copy, ["pkg", "info", name.clone()], env, false))
-            caps.push((name.clone(), if is_blocked(info) { info } else { capabilities_of(info) }))
+            caps.push((name.clone(), caps_value(name, info)))
         }
     } else {
         let reason = answer_or_blocked("pkg update", ready.update)
@@ -437,20 +440,40 @@ priv fn declared_name(line: str) -> str {
     ""
 }
 
-/// Pure: the dependency names a `package.blood` lists, in order.
+/// Pure: the dependency names a `package.blood` lists, in order. A `Dep {` may close on its own
+/// line or on a later one; its `name:` is read from whichever of its lines holds it.
 priv fn dependency_names(manifest: str) -> Vec<str> {
     let names: Vec<str> = []
+    let open = false
     for raw in manifest.lines() {
         let line = raw.trim()
-        if !line.starts_with("Dep {") { continue }
-        let marker = "name: \""
-        let parts = line.split(marker)
-        if parts.len() < 2 { continue }
-        let quoted = parts[1]
-        let name = quoted.split("\"")[0]
-        names.push(name.clone())
+        if line.starts_with("Dep {") { open = true }
+        if !open { continue }
+        if quoted_name(line) is .Some(name) {
+            names.push(name)
+            open = false
+            continue
+        }
+        if line.contains("}") { open = false }
     }
     names
+}
+
+/// Pure: the quoted value of a `name: "..."` field on `line`, or `.None`.
+priv fn quoted_name(line: str) -> Option<str> {
+    let parts = line.split("name: \"")
+    if parts.len() < 2 { return .None }
+    let rest = parts[1].split("\"")
+    if rest.is_empty() { return .None }
+    .Some(rest[0].clone())
+}
+
+/// Pure: what the baseline records for a package's capabilities from its `blood pkg info` answer:
+/// the `caps:` list, or a value marked blocked when the run failed or printed no `caps:` line.
+priv fn caps_value(name: str, info: str) -> str {
+    if is_blocked(info) { return info.clone() }
+    let caps = capabilities_of(info)
+    if caps.is_empty() { "${BLOCKED}pkg info $name: no caps: line" } else { caps }
 }
 
 /// Pure: the capabilities a `blood pkg info` answer lists, as the text after its `caps:` label.
