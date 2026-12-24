@@ -1,22 +1,327 @@
 namespace vein.mime
 
+/// A mail entity (RFC 2045): its headers and either a decoded body or its parts.
 pub struct Entity {
     pub headers: Vec<Header>
     pub content: Content
 }
 
 pub enum Content {
+    /// A body, decoded from its `Content-Transfer-Encoding`.
     Leaf { body: Vec<u8> }
+    /// The parts of a `multipart/<subtype>` entity; the subtype is lower-cased.
     Multipart { subtype: str, parts: Vec<Entity> }
 }
 
-// pending: WP-13
+/// The deepest nesting `parse_entity` follows whatever `Limits.max_depth` says, so the
+/// recursion's stack stays bounded.
+priv const DEPTH_CEILING: u64 = 100
+
+/// The longest header line `encode_into` writes when the line has a space to fold at.
+priv const LINE_MAX: u64 = 78
+
+/// A mail entity from its bytes (a message, or a part of one), leniently, as mail arrives.
+///
+/// Lines may end in CRLF or LF. Header lines are unfolded and otherwise kept as sent, except that
+/// a multipart entity's `Content-Type` loses its `boundary` parameter (the encoder writes a fresh
+/// one). A byte in a header that is not UTF-8 becomes U+FFFD. A leaf's body is decoded by its
+/// `Content-Transfer-Encoding`: `7bit`, `8bit`, `binary` or none as is, `base64`,
+/// `quoted-printable`; anything else is `BadEncoding`. `multipart/*` needs a valid boundary
+/// (else `BadBoundary`) and its closing delimiter (else `Truncated`), and nests at most
+/// `max_depth` multiparts deep (at most 100 whatever the limit), else `TooDeep`. A repeated
+/// header (`Content-Type`, `Content-Transfer-Encoding`) is read as its first occurrence, and a
+/// repeated parameter as its first occurrence. `--boundary--` followed by anything closes the
+/// body; the rest is the epilogue and is ignored.
+///
+/// Limits: input longer than `max_bytes` is `TooLarge`; more than `max_parts` parts, counted at
+/// every depth, is `TooManyParts`; a header block longer than `max_header_bytes` is `TooLarge`.
+/// Time is linear in the input for each level of nesting.
 pub fn parse_entity(bytes: [u8], limits: Limits = Limits {}) -> Entity fails { Error } {
-    assert false
-    Entity { headers: [], content: .Leaf { body: [] } }
+    if bytes.len() > limits.max_bytes { fail .TooLarge }
+    let seen: u64 = 0
+    parse_entity_in(bytes, limits, 0, mut seen)?
 }
 
-// pending: WP-13
+/// The entity in `data`, `depth` multiparts deep; `seen` counts the parts read so far.
+priv fn parse_entity_in(data: [u8], limits: Limits, depth: u64, mut seen: u64) -> Entity fails { Error } {
+    let block = read_header_block(data, 0, data.len(), .Any, limits.max_header_bytes, true, [])?
+    let headers = block.headers
+    let content_type = header_in(headers, "content-type") ?? ""
+    let media = media_type_of(content_type)
+    if !media.starts_with("multipart/") {
+        let raw = range_of(data, block.body_at, data.len())
+        let body = decode_body(header_in(headers, "content-transfer-encoding"), raw)?
+        return Entity { headers, content: .Leaf { body } }
+    }
+    let ceiling = if limits.max_depth < DEPTH_CEILING { limits.max_depth } else { DEPTH_CEILING }
+    if depth >= ceiling { fail .TooDeep }
+    let .Some(boundary) = boundary_of(content_type) else { fail .BadBoundary }
+    let subtype = text_of(range_of(std.bytes.of_str(media), 10, media.len()))
+    let done = false
+    for h in mut headers {
+        if !done && std.text.eq_ignore_ascii_case(h.name, "content-type") {
+            h.value = without_param(h.value, "boundary")
+            done = true
+        }
+    }
+    let delim = std.bytes.Bytes.new()
+    delim.push_str("--")
+    delim.push_str(boundary)
+    let body = range_of(data, block.body_at, data.len())
+    let parts: Vec<Entity> = []
+    let .Some(first) = next_delimiter(body, 0, delim.view_of(), .Any, true) else { fail .Truncated }
+    let next = first.kind
+    loop {
+        let .Next(start) = next else { return Entity { headers, content: .Multipart { subtype, parts } } }
+        if seen >= limits.max_parts { fail .TooManyParts }
+        seen += 1
+        let .Some(found) = next_delimiter(body, start, delim.view_of(), .Any, true) else { fail .Truncated }
+        let end = if found.body_end > start { found.body_end } else { start }
+        parts.push(parse_entity_in(range_of(body, start, end), limits, depth + 1, mut seen)?)
+        next = found.kind
+    }
+}
+
+/// A leaf body decoded by its transfer encoding.
+priv fn decode_body(encoding: Option<str>, raw: [u8]) -> Vec<u8> fails { Error } {
+    let name = std.text.ascii_lower_str(trim_wsp(encoding ?? ""))
+    if name.is_empty() || name == "7bit" || name == "8bit" || name == "binary" {
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        out.push_bytes(raw)
+        return out.into_vec()
+    }
+    if name == "base64" {
+        let clean = std.bytes.Bytes.with_capacity(raw.len())
+        for c in raw {
+            if !is_space(c) { clean.push_byte(c) }
+        }
+        return std.enc.base64_decode_vec_with(clean.view_of(), .Standard, .Lenient) catch { std.Malformed { .. } => fail .BadEncoding }
+    }
+    if name == "quoted-printable" {
+        return quoted_printable_decode(raw)?
+    }
+    fail .BadEncoding
+}
+
+/// Writes the entity as a message: CRLF lines, headers, a blank line, then the body.
+///
+/// Headers: every CR, LF and NUL in a value is written as one space, so no value can start a
+/// header. A header whose name is not an RFC 7230 token (empty, starting with a space or tab,
+/// or holding any other non-token byte such as CR, LF, NUL, `:` or a space) is not written at
+/// all: the encoder cannot fail, and dropping the header is the one answer that cannot turn it
+/// into a continuation of the previous header or a header of the attacker's choosing. A header
+/// line longer than 78 characters is folded at its last space that is followed by text.
+///
+/// Bodies: a leaf is encoded by its first `Content-Transfer-Encoding` header: `base64` in lines
+/// of 76 characters, `quoted-printable`; anything else (`7bit`, `8bit`, `binary`, none or an
+/// unknown name) is written byte for byte. SMTP dot-stuffing and line-length limits are the
+/// mail transport's job (WP-28), not this function's.
+///
+/// A multipart entity gets a fresh boundary, `"vein-"` and the first 32 hex digits of
+/// `sha256(boundary_seed ++ level ++ counter)` (level and counter as big-endian `u64`; level 0 is
+/// the outermost multipart), the counter going up from 0 until the boundary appears in no
+/// encoded part. The boundary is predictable from the seed, so pass a fresh random one (16 bytes
+/// from `std.sys.Random`) per message. Its first `Content-Type` is written as
+/// `multipart/<subtype>` with the header's other parameters and the boundary (a subtype that is
+/// not a token is written `mixed`); one is added when the entity has none. `parse_entity(encode(e))`
+/// gives `e` back when each multipart entity carries a `Content-Type` of `multipart/<subtype>`
+/// and its parameters, no leaf body sent as is ends in a line break, header names are tokens and
+/// header values are text without leading, trailing or doubled spaces.
 pub fn Entity.encode_into(e: Entity, boundary_seed: [u8], mut out: std.bytes.Bytes) {
-    assert false
+    encode_entity(e, boundary_seed, 0, mut out)
+}
+
+priv fn encode_entity(e: Entity, seed: [u8], level: u64, mut out: std.bytes.Bytes) {
+    match e.content {
+        .Leaf { body } => {
+            for h in e.headers { write_header(h.name, h.value, mut out) }
+            out.push_str("\r\n")
+            write_leaf_body(header_in(e.headers, "content-transfer-encoding"), body, mut out)
+        }
+        .Multipart { subtype, parts } => {
+            let encoded: Vec<std.bytes.Bytes> = []
+            for p in parts {
+                let b = std.bytes.Bytes.new()
+                encode_entity(p, seed, level + 1, mut b)
+                encoded.push(b)
+            }
+            let boundary = pick_boundary(seed, level, encoded)
+            let sub = if is_token(subtype) { subtype.clone() } else { "mixed" }
+            let wrote_type = false
+            for h in e.headers {
+                if !wrote_type && std.text.eq_ignore_ascii_case(h.name, "content-type") {
+                    write_header(h.name, multipart_type(sub, h.value, boundary), mut out)
+                    wrote_type = true
+                } else {
+                    write_header(h.name, h.value, mut out)
+                }
+            }
+            if !wrote_type { write_header("Content-Type", multipart_type(sub, "", boundary), mut out) }
+            out.push_str("\r\n")
+            for b in encoded {
+                out.push_str("--")
+                out.push_str(boundary)
+                out.push_str("\r\n")
+                out.push_bytes(b.view_of())
+                out.push_str("\r\n")
+            }
+            out.push_str("--")
+            out.push_str(boundary)
+            out.push_str("--\r\n")
+        }
+    }
+}
+
+/// `multipart/<subtype>`, the parameters of `value` but its boundary, and the new boundary.
+priv fn multipart_type(subtype: str, value: str, boundary: str) -> str {
+    let kept = without_param(value, "boundary")
+    let semi: u64 = 0
+    while semi < kept.len() && kept.byte(semi) != ';' { semi += 1 }
+    let params = text_of(range_of(std.bytes.of_str(kept), semi, kept.len()))
+    "multipart/$subtype$params; boundary=\"$boundary\""
+}
+
+/// The boundary for a multipart at `level`: the first candidate that appears in no part.
+///
+/// A candidate occurs in a part exactly when the part holds `vein-` and the candidate's 32 hex
+/// digits, so the parts are scanned once for every such string, which are sorted; each candidate
+/// is then a binary search. A part stuffed with candidates (a seed that leaked) costs
+/// `n log n`, not a scan of every part per candidate.
+priv fn pick_boundary(seed: [u8], level: u64, parts: [std.bytes.Bytes]) -> str {
+    let taken = taken_boundaries(parts)
+    let counter: u64 = 0
+    loop {
+        let b = boundary_candidate(seed, level, counter)
+        if !sorted_contains(taken, b) || counter == std.u64.MAX { return b }
+        counter += 1
+    }
+}
+
+/// Every `vein-` followed by 32 lower-case hex digits in the parts, sorted.
+priv fn taken_boundaries(parts: [std.bytes.Bytes]) -> Vec<str> {
+    let prefix = std.bytes.of_str("vein-")
+    let found: Vec<str> = []
+    for p in parts {
+        let data = p.view_of()
+        let i: u64 = 0
+        while i < data.len() {
+            if byte_at(data, i) == 'v' && matches_at(data, i, prefix) && is_hex_run(data, i + 5, 32) {
+                found.push(text_of(range_of(data, i, i + 37)))
+                i += 5
+            } else {
+                i += 1
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+/// True when `data[at..at + n]` lies inside `data` and is lower-case hex.
+priv fn is_hex_run(data: [u8], at: u64, n: u64) -> bool {
+    if at > data.len() || data.len() - at < n { return false }
+    for i in 0..n {
+        if !std.enc.is_lower_hex_byte(byte_at(data, at + i)) { return false }
+    }
+    true
+}
+
+/// True when the sorted `items` hold `key`.
+priv fn sorted_contains(items: Vec<str>, key: str) -> bool {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let .Some(item) = items.get_view(mid) else { return false }
+        if item == key { return true }
+        if item < key { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// `"vein-"` and the first 32 hex digits of `sha256(seed ++ level ++ counter)`.
+priv fn boundary_candidate(seed: [u8], level: u64, counter: u64) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(seed)
+    input.push_u64_be(level)
+    input.push_u64_be(counter)
+    let digest = std.crypto.sha256(input.view_of())
+    let text = "vein-"
+    std.enc.push_hex(mut text, digest, 16)
+    text
+}
+
+/// `c`, or a space when it could end a header line.
+priv fn header_safe(c: u8) -> u8 {
+    if c == '\r' || c == '\n' || c == 0 { ' ' } else { c }
+}
+
+/// One header line, its value's CR, LF and NUL written as spaces, folded at spaces when longer
+/// than 78 characters. Nothing is written when the name is not an RFC 7230 token: a name that
+/// is empty, starts with a space or tab (which would continue the previous header), or holds
+/// any other byte outside the token set (CR, LF, NUL and `:` among them; once replaced by a
+/// space they still are not token bytes).
+priv fn write_header(name: str, value: str, mut out: std.bytes.Bytes) {
+    if !is_token(name) { return }
+    let line = std.bytes.Bytes.with_capacity(name.len() + value.len() + 2)
+    line.push_str(name)
+    line.push_str(": ")
+    for i in 0..value.len() { line.push_byte(header_safe(value.byte(i))) }
+    let text = line.view_of()
+    let n = text.len()
+    // The first fold point lies inside the value, so the first line keeps some of it.
+    let first_fold = name.len() + 3
+    let start: u64 = 0
+    loop {
+        if n - start <= LINE_MAX { break }
+        let lo = if start == 0 { first_fold } else { start + 1 }
+        let at = fold_point(text, lo, start + LINE_MAX)
+        let .Some(fold) = at else { break }
+        out.push_bytes(range_of(text, start, fold))
+        out.push_str("\r\n")
+        start = fold
+    }
+    out.push_bytes(range_of(text, start, n))
+    out.push_str("\r\n")
+}
+
+/// The last space in `text[lo..=hi]` followed by text, else the first one after `hi`.
+priv fn fold_point(text: [u8], lo: u64, hi: u64) -> Option<u64> {
+    let i = if hi < text.len() { hi + 1 } else { text.len() }
+    while i > lo {
+        i -= 1
+        if is_fold_at(text, i) { return .Some(i) }
+    }
+    let j = if hi + 1 > lo { hi + 1 } else { lo }
+    while j < text.len() {
+        if is_fold_at(text, j) { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+/// A space at `i` with text after it.
+priv fn is_fold_at(text: [u8], i: u64) -> bool {
+    byte_at(text, i) == ' ' && i + 1 < text.len() && !is_wsp(byte_at(text, i + 1))
+}
+
+/// A leaf body in its transfer encoding.
+priv fn write_leaf_body(encoding: Option<str>, body: [u8], mut out: std.bytes.Bytes) {
+    let name = std.text.ascii_lower_str(trim_wsp(encoding ?? ""))
+    if name == "base64" {
+        let text = std.enc.base64_str(body, .Standard)
+        let at: u64 = 0
+        while at < text.len() {
+            if at > 0 { out.push_str("\r\n") }
+            let count = if text.len() - at < 76 { text.len() - at } else { 76 }
+            out.push_str_range(text, at, count)
+            at += count
+        }
+        return
+    }
+    if name == "quoted-printable" {
+        quoted_printable_encode_into(body, mut out)
+        return
+    }
+    out.push_bytes(body)
 }

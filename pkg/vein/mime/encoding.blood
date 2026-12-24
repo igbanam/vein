@@ -1,25 +1,270 @@
 namespace vein.mime
 
-/// RFC 2047 encoded word.
-// pending: WP-13
+/// The most bytes of text one `=?UTF-8?B?...?=` word carries: 45 bytes are 60 base64
+/// characters, and with the 12 characters around them the word is 72, under RFC 2047's 75.
+priv const WORD_BYTES: u64 = 45
+
+/// The longest charset name `decode_words` reads.
+priv const CHARSET_MAX: u64 = 64
+
+/// A decoded word and the offset just past it.
+priv struct Word {
+    priv end: u64
+    priv bytes: Vec<u8>
+}
+
+/// The length of the UTF-8 sequence that starts with `lead`.
+priv fn utf8_len(lead: u8) -> u64 {
+    if lead < 0xC0 { return 1 }
+    if lead < 0xE0 { return 2 }
+    if lead < 0xF0 { return 3 }
+    4
+}
+
+/// Printable ASCII that holds no `=?`, which a reader could take for an encoded word.
+priv fn is_plain_word(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c > 126 { return false }
+        if c == '=' && i + 1 < text.len() && text.byte(i + 1) == '?' { return false }
+    }
+    true
+}
+
+/// RFC 2047 encoded words for a header value.
+///
+/// Printable ASCII is returned unchanged unless it holds `=?`. Anything else becomes
+/// `=?UTF-8?B?...?=` words of at most 75 characters, joined by one space; a word never splits a
+/// character. `decode_words(encode_word(s)) == s` for any text without CR, LF or NUL (those come
+/// back as spaces).
 pub fn encode_word(text: str) -> str {
-    assert false
-    ""
+    if is_plain_word(text) { return text.clone() }
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let word_start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let n = utf8_len(byte_at(bytes, i))
+        if i + n - word_start > WORD_BYTES && i > word_start {
+            push_word(mut out, range_of(bytes, word_start, i))
+            word_start = i
+        }
+        i += n
+    }
+    push_word(mut out, range_of(bytes, word_start, bytes.len()))
+    out.into_str() ?? ""
 }
 
-// pending: WP-13
+priv fn push_word(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if !out.is_empty() { out.push_byte(' ') }
+    out.push_str("=?UTF-8?B?")
+    out.push_str(std.enc.base64_str(bytes, .Standard))
+    out.push_str("?=")
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn all_space(bytes: [u8]) -> bool {
+    for c in bytes {
+        if !is_space(c) { return false }
+    }
+    true
+}
+
+/// Header text with its RFC 2047 encoded words decoded.
+///
+/// `B` and `Q` words in `UTF-8`, `US-ASCII` and `ISO-8859-1` (a `*language` suffix on the
+/// charset is ignored) are decoded; white space between two adjacent decoded words is dropped.
+/// Anything that cannot be decoded (another charset, a bad escape, bytes the charset does not
+/// allow, an unterminated word) is left as it was. Every CR, LF and NUL a word decodes to becomes
+/// one space (so `=0D=0A` gives two spaces); text outside words is returned as given. It never
+/// fails, and time is linear. The result is untrusted header text: escape it for wherever it is
+/// shown, and never write it back into a header unchecked.
 pub fn decode_words(text: str) -> str {
-    assert false
-    ""
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let had_word = false
+    let i: u64 = 0
+    while i + 1 < n {
+        if byte_at(bytes, i) == '=' && byte_at(bytes, i + 1) == '?' {
+            if decode_word_at(bytes, i) is .Some(word) {
+                let gap = range_of(bytes, copied, i)
+                if !(had_word && all_space(gap)) { out.push_bytes(gap) }
+                out.push_bytes(word.bytes)
+                copied = word.end
+                i = word.end
+                had_word = true
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push_bytes(range_of(bytes, copied, n))
+    out.into_str() ?? text.clone()
 }
 
-// pending: WP-13
+/// The encoded word starting at `at` (on its `=?`), decoded to UTF-8, or `None`. The scan stops at
+/// the first `?` or white space of each section, so it never passes the word's end.
+priv fn decode_word_at(bytes: [u8], at: u64) -> Option<Word> {
+    let n = bytes.len()
+    let i = at + 2
+    let charset_from = i
+    while i < n && byte_at(bytes, i) != '?' && !is_space(byte_at(bytes, i)) && i - charset_from < CHARSET_MAX { i += 1 }
+    if i >= n || byte_at(bytes, i) != '?' || i == charset_from { return .None }
+    // A `*language` suffix (RFC 2231) is not part of the charset.
+    let charset_to = charset_from
+    while charset_to < i && byte_at(bytes, charset_to) != '*' { charset_to += 1 }
+    let charset = std.text.ascii_lower_str(text_of(range_of(bytes, charset_from, charset_to)))
+    let kind = std.text.ascii_lower(byte_at(bytes, i + 1))
+    if byte_at(bytes, i + 2) != '?' || i + 2 >= n { return .None }
+    let text_from = i + 3
+    let j = text_from
+    while j < n && byte_at(bytes, j) != '?' && !is_space(byte_at(bytes, j)) { j += 1 }
+    if j + 1 >= n || byte_at(bytes, j) != '?' || byte_at(bytes, j + 1) != '=' { return .None }
+    let encoded = range_of(bytes, text_from, j)
+    let raw: Vec<u8> = []
+    if kind == 'b' {
+        raw = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    } else if kind == 'q' {
+        let .Some(q) = q_decode(encoded) else { return .None }
+        raw = q
+    } else {
+        return .None
+    }
+    let .Some(utf8) = to_utf8(charset, move raw) else { return .None }
+    // A decoded CR, LF or NUL could end or split a header line wherever the text is written.
+    for c in mut utf8 {
+        if c == '\r' || c == '\n' || c == 0 { c = ' ' }
+    }
+    .Some(Word { end: j + 2, bytes: utf8 })
+}
+
+/// The RFC 2047 `Q` encoding: `_` is a space, `=XX` a byte in either hex case.
+priv fn q_decode(encoded: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < encoded.len() {
+        let c = byte_at(encoded, i)
+        if c == '_' {
+            out.push_byte(' ')
+            i += 1
+        } else if c == '=' {
+            let .Some(hi) = std.enc.hex_nibble(byte_at(encoded, i + 1)) else { return .None }
+            let .Some(lo) = std.enc.hex_nibble(byte_at(encoded, i + 2)) else { return .None }
+            if i + 2 >= encoded.len() { return .None }
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Some(out.into_vec())
+}
+
+/// Bytes in `charset` as UTF-8, or `None` for another charset or bytes it does not allow.
+priv fn to_utf8(charset: str, move raw: Vec<u8>) -> Option<Vec<u8>> {
+    if charset == "utf-8" {
+        if !std.bytes.is_valid_utf8(raw) { return .None }
+        return .Some(raw)
+    }
+    if charset == "us-ascii" {
+        for c in raw {
+            if c > 127 { return .None }
+        }
+        return .Some(raw)
+    }
+    if charset == "iso-8859-1" {
+        let out = std.bytes.Bytes.new()
+        for c in raw {
+            if c < 0x80 {
+                out.push_byte(c)
+            } else {
+                out.push_byte(0xC0 | (c >> 6))
+                out.push_byte(0x80 | (c & 0x3F))
+            }
+        }
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+/// Quoted-printable (RFC 2045) for a body.
+///
+/// Lines are at most 76 characters, broken with `=` soft breaks. `=`, bytes outside 33 to 126,
+/// and a space or tab that ends a line or the data are written `=XX` in upper-case hex; a space
+/// or tab inside a line is written as is. A CRLF in the data is kept as a line break; a lone CR or
+/// LF is encoded.
 pub fn quoted_printable_encode_into(data: [u8], mut out: std.bytes.Bytes) {
-    assert false
+    let n = data.len()
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = byte_at(data, i)
+        if c == '\r' && i + 1 < n && byte_at(data, i + 1) == '\n' {
+            out.push_str("\r\n")
+            col = 0
+            i += 2
+            continue
+        }
+        let at_line_end = i + 1 >= n || (i + 2 < n && byte_at(data, i + 1) == '\r' && byte_at(data, i + 2) == '\n')
+        let literal = (c >= 33 && c <= 126 && c != '=') || ((c == ' ' || c == '\t') && !at_line_end)
+        let width: u64 = if literal { 1 } else { 3 }
+        if col + width > 75 {
+            out.push_str("=\r\n")
+            col = 0
+        }
+        if literal {
+            out.push_byte(c)
+        } else {
+            out.push_byte('=')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+        col += width
+        i += 1
+    }
 }
 
-// pending: WP-13
+/// Bytes from quoted-printable (RFC 2045).
+///
+/// `=XX` takes either hex case; `=` before a line break (CRLF or LF) is a soft break and is
+/// dropped; spaces and tabs that end a line or the data are dropped, as the RFC asks of a
+/// decoder. `=` followed by anything but two hex digits or a line break is `BadEncoding`. Time
+/// is linear.
 pub fn quoted_printable_decode(data: [u8]) -> Vec<u8> fails { Error } {
-    assert false
-    []
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = byte_at(data, i)
+        if c == '=' {
+            let next = byte_at(data, i + 1)
+            if i + 2 < n && next == '\r' && byte_at(data, i + 2) == '\n' {
+                i += 3
+            } else if i + 1 < n && next == '\n' {
+                i += 2
+            } else {
+                if i + 2 >= n { fail .BadEncoding }
+                let .Some(hi) = std.enc.hex_nibble(next) else { fail .BadEncoding }
+                let .Some(lo) = std.enc.hex_nibble(byte_at(data, i + 2)) else { fail .BadEncoding }
+                out.push_byte(hi * 16 + lo)
+                i += 3
+            }
+        } else if c == ' ' || c == '\t' {
+            let j = i
+            while j < n && is_wsp(byte_at(data, j)) { j += 1 }
+            let ends_line = j >= n || byte_at(data, j) == '\n' || (byte_at(data, j) == '\r' && j + 1 < n && byte_at(data, j + 1) == '\n')
+            if !ends_line { out.push_bytes(range_of(data, i, j)) }
+            i = j
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_vec()
 }

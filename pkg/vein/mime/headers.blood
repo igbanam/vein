@@ -1,0 +1,290 @@
+namespace vein.mime
+
+// The header block reader, unfolding and parameter parsing shared by form parts and mail
+// entities, and the byte reads every parser here goes through.
+//
+// Every read of caller data is `byte_at` (0 past the end) or `range_of` (clamped to the input),
+// so no index or slice in this package can trap on input. Every loop advances by at least one
+// byte and never rescans what it passed, so time is linear in the input.
+
+/// Where a line may end: a form body (HTTP) ends every line in CRLF; mail also takes a bare LF.
+@derive(Copy)
+priv enum LineEnds { Crlf, Any }
+
+priv struct HeaderBlock {
+    priv headers: Vec<Header>
+    /// Offset of the blank line that ended the block, or the end of the range.
+    priv blank_at: u64
+    /// Offset of the first byte after the blank line, or the end of the range.
+    priv body_at: u64
+}
+
+priv struct Param {
+    priv name: str
+    priv value: str
+    /// Offset of the `;` that opens the parameter.
+    priv from: u64
+    /// Offset just past the parameter (its value and any white space after it).
+    priv to: u64
+}
+
+/// The byte at `i`, or 0 past the end of `data`.
+priv fn byte_at(data: [u8], i: u64) -> u8 {
+    if i < data.len() { data[i] } else { 0 }
+}
+
+/// `data[from..to]`, clamped to `data`: empty when the range is empty or outside it.
+priv fn range_of(data: [u8], from: u64, to: u64) -> [u8] {
+    let end = if to < data.len() { to } else { data.len() }
+    if from >= end { return data[0..0] }
+    data[from..end]
+}
+
+/// True when `pat` occurs in `data` at `at`.
+priv fn matches_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || data.len() - at < pat.len() { return false }
+    for i in 0..pat.len() {
+        if byte_at(data, at + i) != pat[i] { return false }
+    }
+    true
+}
+
+priv fn is_wsp(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// An RFC 7230 token character.
+priv fn is_tchar(c: u8) -> bool {
+    if std.text.is_ascii_alnum(c) { return true }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+'
+        || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// True when `s` is a non-empty RFC 7230 token.
+priv fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_tchar(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Text from bytes; a byte that is not UTF-8 becomes U+FFFD.
+priv fn text_of(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `s` without trailing spaces and tabs.
+priv fn trim_wsp_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && is_wsp(s.byte(end - 1)) { end -= 1 }
+    if end == s.len() { return s.clone() }
+    text_of(range_of(std.bytes.of_str(s), 0, end))
+}
+
+/// The value as sent, without surrounding spaces and tabs.
+priv fn trim_wsp(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() && is_wsp(s.byte(from)) { from += 1 }
+    let rest = text_of(range_of(std.bytes.of_str(s), from, s.len()))
+    trim_wsp_end(rest)
+}
+
+/// Reads the header lines of `data[first..last]` up to the blank line that ends them.
+///
+/// A line is `name ":" value`, the name made of token characters, else `BadHeader`. A line that
+/// starts with a space or tab continues the previous value, joined by one space. The block (its
+/// lines and their line ends, not the blank line) is at most `max` bytes, else `TooLarge`, and
+/// the reader stops there without reading further. A block that runs to `last` without a blank line
+/// ends there when `end_ok`, and is `Truncated` otherwise. With `LineEnds.Crlf` a CR inside a
+/// line is `BadHeader`. A line that starts with `stop` (a form body's `--boundary`, empty for
+/// none) ends the block without its blank line, which is `BadHeader`: a boundary may hold `:`,
+/// so its delimiter line could otherwise be read as a header and the next part swallowed.
+priv fn read_header_block(data: [u8], first: u64, last: u64, ends: LineEnds, max: u64, end_ok: bool, stop: [u8]) -> HeaderBlock fails { Error } {
+    let to = if last < data.len() { last } else { data.len() }
+    let from = if first < to { first } else { to }
+    let limit = if max < to - from { from + max } else { to }
+    let headers: Vec<Header> = []
+    let name: str = ""
+    let value = std.bytes.Bytes.new()
+    let open = false
+    let at = from
+    loop {
+        // A blank line ends the block.
+        if at < to && byte_at(data, at) == '\n' {
+            if ends is .Crlf { fail .BadHeader }
+            if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
+            return HeaderBlock { headers, blank_at: at, body_at: at + 1 }
+        }
+        if at + 1 < to && byte_at(data, at) == '\r' && byte_at(data, at + 1) == '\n' {
+            if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
+            return HeaderBlock { headers, blank_at: at, body_at: at + 2 }
+        }
+        if !stop.is_empty() && matches_at(data, at, stop) { fail .BadHeader }
+        // Find the end of this line without looking past the limit.
+        let lf = at
+        while lf < limit && byte_at(data, lf) != '\n' { lf += 1 }
+        let line_end = lf
+        let next = lf + 1
+        if lf >= limit {
+            if limit < to { fail .TooLarge }
+            if !end_ok { fail .Truncated }
+            next = to
+        } else if lf > at && byte_at(data, lf - 1) == '\r' {
+            line_end = lf - 1
+        } else if ends is .Crlf {
+            fail .BadHeader
+        }
+        if at >= line_end {
+            // An empty line at the end of the range (a lone CR, or nothing).
+            if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
+            return HeaderBlock { headers, blank_at: at, body_at: to }
+        }
+        let line = range_of(data, at, line_end)
+        if ends is .Crlf {
+            for c in line {
+                if c == '\r' { fail .BadHeader }
+            }
+        }
+        if is_wsp(byte_at(line, 0)) {
+            if !open { fail .BadHeader }
+            let i: u64 = 0
+            while i < line.len() && is_wsp(byte_at(line, i)) { i += 1 }
+            value.push_byte(' ')
+            value.push_bytes(range_of(line, i, line.len()))
+        } else {
+            let colon: u64 = 0
+            while colon < line.len() && byte_at(line, colon) != ':' { colon += 1 }
+            if colon == 0 || colon >= line.len() { fail .BadHeader }
+            for i in 0..colon {
+                if !is_tchar(byte_at(line, i)) { fail .BadHeader }
+            }
+            if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
+            name = text_of(range_of(line, 0, colon))
+            value.clear()
+            let i = colon + 1
+            while i < line.len() && is_wsp(byte_at(line, i)) { i += 1 }
+            value.push_bytes(range_of(line, i, line.len()))
+            open = true
+        }
+        if next >= to {
+            if !end_ok { fail .Truncated }
+            if open { headers.push(Header { name: std.mem.take(mut name), value: trim_wsp_end(text_of(value.view_of())) }) }
+            return HeaderBlock { headers, blank_at: to, body_at: to }
+        }
+        at = next
+    }
+}
+
+/// The first header named `name`, compared without case.
+priv fn header_in(headers: [Header], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// The media type of a header value (the part before the first `;`), trimmed and lower-cased.
+priv fn media_type_of(value: str) -> str {
+    let end: u64 = 0
+    while end < value.len() && value.byte(end) != ';' { end += 1 }
+    let head = text_of(range_of(std.bytes.of_str(value), 0, end))
+    std.text.ascii_lower_str(trim_wsp(head))
+}
+
+/// The parameters of a header value: `; name=token` or `; name="quoted \" string"`. In a quoted
+/// string `\"` and `\\` are escapes and a backslash before anything else is kept, so
+/// `"C:\dir\f.txt"` reads as sent. A parameter without `=` is skipped; an unterminated quoted
+/// string ends the list.
+priv fn params_of(value: str) -> Vec<Param> {
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    let params: Vec<Param> = []
+    let at: u64 = 0
+    while at < n && byte_at(bytes, at) != ';' { at += 1 }
+    loop {
+        if at >= n { return params }
+        // `at` is on a `;`.
+        let from = at
+        let i = at + 1
+        while i < n && is_wsp(byte_at(bytes, i)) { i += 1 }
+        let name_from = i
+        while i < n && byte_at(bytes, i) != '=' && byte_at(bytes, i) != ';' && !is_wsp(byte_at(bytes, i)) { i += 1 }
+        let name = text_of(range_of(bytes, name_from, i))
+        while i < n && is_wsp(byte_at(bytes, i)) { i += 1 }
+        if i >= n || byte_at(bytes, i) != '=' {
+            while i < n && byte_at(bytes, i) != ';' { i += 1 }
+            at = i
+            continue
+        }
+        i += 1
+        while i < n && is_wsp(byte_at(bytes, i)) { i += 1 }
+        let v = std.bytes.Bytes.new()
+        if byte_at(bytes, i) == '"' && i < n {
+            i += 1
+            let closed = false
+            while i < n && !closed {
+                let c = byte_at(bytes, i)
+                if c == '"' {
+                    closed = true
+                } else if c == '\\' && i + 1 < n && (byte_at(bytes, i + 1) == '"' || byte_at(bytes, i + 1) == '\\') {
+                    i += 1
+                    v.push_byte(byte_at(bytes, i))
+                } else {
+                    v.push_byte(c)
+                }
+                i += 1
+            }
+            if !closed { return params }
+        } else {
+            while i < n && byte_at(bytes, i) != ';' && !is_wsp(byte_at(bytes, i)) {
+                v.push_byte(byte_at(bytes, i))
+                i += 1
+            }
+        }
+        let to = i
+        while i < n && is_wsp(byte_at(bytes, i)) { i += 1 }
+        if i < n && byte_at(bytes, i) == ';' { to = i }
+        params.push(Param { name, value: text_of(v.view_of()), from, to })
+        while i < n && byte_at(bytes, i) != ';' { i += 1 }
+        at = i
+    }
+}
+
+/// The value of the first parameter named `name`, compared without case: a repeated parameter
+/// is read as its first occurrence.
+priv fn param_in(params: [Param], name: str) -> Option<str> {
+    for p in params {
+        if std.text.eq_ignore_ascii_case(p.name, name) { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+/// `value` with every parameter named `name` removed, with the `;` that opened it.
+priv fn without_param(value: str, name: str) -> str {
+    let params = params_of(value)
+    let bytes = std.bytes.of_str(value)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for p in params {
+        if std.text.eq_ignore_ascii_case(p.name, name) {
+            out.push_bytes(range_of(bytes, at, p.from))
+            at = p.to
+        }
+    }
+    out.push_bytes(range_of(bytes, at, bytes.len()))
+    trim_wsp_end(text_of(out.view_of()))
+}
+
+/// A boundary of 1 to 70 characters of the RFC 2046 set, not ending in a space.
+priv fn is_valid_boundary(b: str) -> bool {
+    if b.is_empty() || b.len() > 70 { return false }
+    if b.byte(b.len() - 1) == ' ' { return false }
+    for i in 0..b.len() {
+        let c = b.byte(i)
+        let ok = std.text.is_ascii_alnum(c) || c == '\'' || c == '(' || c == ')' || c == '+' || c == '_'
+            || c == ',' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '?' || c == ' '
+        if !ok { return false }
+    }
+    true
+}
