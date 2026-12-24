@@ -260,3 +260,10 @@ Each spike is a standalone package with a README holding the method and every ra
 - Rulings in `plans/wp/WP-19.md`. For WP-36's stores to match: a `ttl` of zero or less stores nothing and drops any old value; an `increment` that creates a key with such a `ttl` answers `by` and stores nothing; `max_entries` is clamped to `cache.MAX_ENTRIES`; bytes left after unpacking a typed value read as a miss. `fetch` is not single-flight (documented).
 - Deferred minors: the clock is read before the lock (harmless today; WP-36 reads it under the lock); the key prefix is pinned only on `stored_key` (WP-36 pins it on shared stores).
 - Review: approved, no fix round. Gates: 42/42, check and lint clean, 2 guards mutation-checked, blog 6/6.
+
+## WP-16 (wave 1 Task 9: vein.zone)
+
+- Rulings in `plans/wp/WP-16.md`, accepted: day and month boundaries clamp at the `Timestamp` limits (years 1677 and 2262) instead of trapping, because contracts 8 makes them infallible; an I/O error while checking the zone folder counts as `DatabaseMissing`; the checked `time` forms are used. The zone cache lasts for one `provide` of `Zones.System` (the layer takes no arguments). The name guard's mutation is caught by "a bad name is unknown even when there is no zone folder" (the `time` loader re-checks names).
+- Hand-off WP-23 / WP-39 / WP-42: upstream refuses symlinked zone files (`O_NOFOLLOW`); on many Linux systems alias names such as `UTC` are symlinks and load as `UnknownZone` (`load_or_utc` falls back with a warning). The deployment docs and the generated Dockerfile must say so.
+- Deferred minors: `end_of_day`/`end_of_month` saturate one nanosecond apart in two overflow branches at the top of the range; the 64-zone cap and cache reuse are not tested; `ago`/`from_now` overflow paths untested.
+- Review: approved, no fix round. Gates: 52/52, property test seed 16, blog 6/6.
