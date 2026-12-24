@@ -1,0 +1,251 @@
+namespace vein.dom
+
+// The tree builder. Tokens are appended under the innermost open element, so nodes are created
+// in document order. `open` is the explicit stack of open elements, the root at its bottom.
+
+priv const VOID_TAGS: [str; 13] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+]
+
+// Elements whose start tag closes an open `p` (the standard's list, plus `li`, `dd` and `dt`).
+priv const CLOSES_P: [str; 40] = [
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol",
+    "p", "search", "section", "summary", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "listing",
+    "form", "table", "hr", "xmp", "li", "dd", "dt",
+]
+
+// Where the search for an open `p` to close stops.
+priv const P_STOPS: [str; 6] = ["button", "table", "td", "th", "caption", "template"]
+
+// Where the search for an open `li` stops.
+priv const LI_STOPS: [str; 8] = ["ul", "ol", "menu", "table", "td", "th", "button", "template"]
+
+// Where the search for an open `dt` or `dd` stops.
+priv const DL_STOPS: [str; 6] = ["dl", "table", "td", "th", "button", "template"]
+
+// Where the search for an open `option` stops.
+priv const OPTION_STOPS: [str; 3] = ["select", "datalist", "optgroup"]
+
+// The largest node count: a node's index must fit the `u32` in a `NodeId`.
+priv const MAX_NODES: u64 = 4_294_967_295
+
+priv fn listed(name: str, list: [str]) -> bool {
+    for entry in list {
+        if entry == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_void(name: str) -> bool {
+    listed(name, VOID_TAGS)
+}
+
+// The document's stamp: FNV-1a over the input, then the murmur3 finaliser, so ids of documents
+// read from different text rarely line up.
+priv fn stamp_of(html: str) -> u32 {
+    let h: u32 = 2_166_136_261
+    for k in 0..html.len() {
+        h = (h ^ html.byte(k).to_u32()).wrapping_mul(16_777_619)
+    }
+    h = h ^ (h >> 16)
+    h = h.wrapping_mul(0x85EB_CA6B)
+    h = h ^ (h >> 13)
+    h = h.wrapping_mul(0xC2B2_AE35)
+    h ^ (h >> 16)
+}
+
+priv fn empty_document(stamp: u32) -> Document {
+    Document {
+        stamp
+        kinds: [KIND_ROOT]
+        parents: [0]
+        ends: [1]
+        datas: [""]
+        attr_from: [0]
+        attr_to: [0]
+        attr_names: []
+        attr_values: []
+    }
+}
+
+priv fn build(html: str, limits: Limits) -> Document fails { Error } {
+    if html.len() > limits.max_bytes {
+        fail .TooLarge
+    }
+    let d = empty_document(stamp_of(html))
+    let open: Vec<u64> = [0]
+    let at: u64 = 0
+    loop {
+        match next_token(html, mut at) {
+            .Eof => break
+            .Dropped => {}
+            .Text(t) => add_text(mut d, open, move t)?
+            .Comment(c) => add_leaf(mut d, open, KIND_COMMENT, move c)?
+            .End(name) => close_named(mut d, mut open, name, [])
+            .Start(tag) => {
+                let name = tag.name.clone()
+                imply_ends(mut d, mut open, name)
+                if open.len() > limits.max_depth {
+                    fail .TooDeep
+                }
+                let i = add_element(mut d, open, move tag)?
+                if !is_void(name) {
+                    open.push(i)
+                    let raw = name == "script" || name == "style"
+                    if raw || name == "textarea" || name == "title" {
+                        let content = raw_text(html, mut at, name, !raw)
+                        if !content.text.is_empty() {
+                            add_leaf(mut d, open, KIND_TEXT, content.text)?
+                        }
+                        if content.closed {
+                            close_named(mut d, mut open, name, [])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while open.len() > 1 {
+        pop_open(mut d, mut open)
+    }
+    let total = d.kinds.len().to_u32()
+    set_u32(mut d.ends, 0, total)
+    d
+}
+
+priv fn set_u32(mut v: Vec<u32>, i: u64, x: u32) {
+    if i < v.len() {
+        v.items.set(i, x)
+    }
+}
+
+priv fn top_of(open: Vec<u64>) -> u64 {
+    open.get_cloned(open.len().saturating_sub(1)) ?? 0
+}
+
+// Appends a node under the innermost open element and answers its index.
+priv fn add_node(mut d: Document, open: Vec<u64>, kind: u8, move data: str) -> u64 fails { Error } {
+    let i = d.kinds.len()
+    if i >= MAX_NODES {
+        fail .TooLarge
+    }
+    let at = d.attr_names.len().to_u32()
+    d.kinds.push(kind)
+    d.parents.push(top_of(open).to_u32())
+    d.ends.push((i + 1).to_u32())
+    d.datas.push(data)
+    d.attr_from.push(at)
+    d.attr_to.push(at)
+    i
+}
+
+priv fn add_leaf(mut d: Document, open: Vec<u64>, kind: u8, move data: str) fails { Error } {
+    let _ = add_node(mut d, open, kind, move data)?
+}
+
+// Text right after text in the same element joins it, so adjacent text is one node.
+priv fn add_text(mut d: Document, open: Vec<u64>, move text: str) fails { Error } {
+    if text.is_empty() {
+        return
+    }
+    let last = d.kinds.len() - 1
+    if kind_of(d, last) == KIND_TEXT && parent_of(d, last) == top_of(open) {
+        let joined = if d.datas.get_view(last) is .Some(t) { t.to_owned() } else { "" }
+        joined.push(text)
+        if last < d.datas.len() {
+            d.datas.items.set(last, joined)
+        }
+        return
+    }
+    add_leaf(mut d, open, KIND_TEXT, move text)?
+}
+
+priv fn add_element(mut d: Document, open: Vec<u64>, move tag: StartTag) -> u64 fails { Error } {
+    let i = add_node(mut d, open, KIND_ELEMENT, tag.name)?
+    for name in move tag.names {
+        d.attr_names.push(name)
+    }
+    for value in move tag.values {
+        d.attr_values.push(value)
+    }
+    set_u32(mut d.attr_to, i, d.attr_names.len().to_u32())
+    i
+}
+
+// Closes the innermost open element, recording where its subtree ends.
+priv fn pop_open(mut d: Document, mut open: Vec<u64>) {
+    if open.len() <= 1 {
+        return
+    }
+    let i = top_of(open)
+    open.truncate(open.len() - 1)
+    let total = d.kinds.len().to_u32()
+    set_u32(mut d.ends, i, total)
+}
+
+// Closes the nearest open element named `name` and everything inside it. The search stops at
+// an element named in `stops`, and never reaches the root.
+priv fn close_named(mut d: Document, mut open: Vec<u64>, name: str, stops: [str]) {
+    let found = loop (k: u64 = open.len()) {
+        if k <= 1 {
+            break 0
+        }
+        let i = open.get_cloned(k - 1) ?? 0
+        let here = name_at(d, i)
+        if here == name {
+            break k - 1
+        }
+        if listed(here, stops) {
+            break 0
+        }
+        continue(k - 1)
+    }
+    if found == 0 {
+        return
+    }
+    while open.len() > found {
+        pop_open(mut d, mut open)
+    }
+}
+
+// The implied end tags a start tag named `name` causes.
+priv fn imply_ends(mut d: Document, mut open: Vec<u64>, name: str) {
+    if listed(name, CLOSES_P) {
+        if name == "li" {
+            close_named(mut d, mut open, "li", LI_STOPS)
+        } else if name == "dt" || name == "dd" {
+            close_nearest_dt_dd(mut d, mut open)
+        }
+        close_named(mut d, mut open, "p", P_STOPS)
+    } else if name == "option" {
+        close_named(mut d, mut open, "option", OPTION_STOPS)
+    }
+}
+
+// Closes the nearest open `dt` or `dd`, stopping at `dl`.
+priv fn close_nearest_dt_dd(mut d: Document, mut open: Vec<u64>) {
+    let found = loop (k: u64 = open.len()) {
+        if k <= 1 {
+            break 0
+        }
+        let i = open.get_cloned(k - 1) ?? 0
+        let here = name_at(d, i)
+        if here == "dt" || here == "dd" {
+            break k - 1
+        }
+        if listed(here, DL_STOPS) {
+            break 0
+        }
+        continue(k - 1)
+    }
+    if found == 0 {
+        return
+    }
+    while open.len() > found {
+        pop_open(mut d, mut open)
+    }
+}
