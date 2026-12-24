@@ -1,0 +1,168 @@
+namespace vein.zone
+
+/// Writes the New York fixture at `/usr/share/zoneinfo/America/New_York`.
+priv fn install_new_york() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/usr/share/zoneinfo/America")?
+    std.sys.Fs.write("/usr/share/zoneinfo/America/New_York", new_york_2024_bytes())?
+}
+
+test "a system zone loads by name from the zone folder" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        provide { Zones.System } {
+            assert Zones.load("America/New_York")?.offset_at_timestamp(at("2024-07-01T00:00:00Z")).offset_secs == -14400
+        }
+    }
+}
+
+test "a system zone loads the same way the second time" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        provide { Zones.System } {
+            let _ = Zones.load("America/New_York")?
+            assert Zones.load("America/New_York")?.offset_at_timestamp(at("2024-01-01T00:00:00Z")).offset_secs == -18000
+        }
+    }
+}
+
+test "a zone the folder does not hold is unknown" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        provide { Zones.System } {
+            assert (try Zones.load("Mars/Olympus")).err() is .Some(.UnknownZone { .. })
+        }
+    }
+}
+
+test "a zone file that is not TZif is unknown" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        std.sys.Fs.write("/usr/share/zoneinfo/America/Broken", b"not a zone".to_vec())?
+        provide { Zones.System } {
+            assert (try Zones.load("America/Broken")).err() is .Some(.UnknownZone { .. })
+        }
+    }
+}
+
+test "a zone name cannot leave the zone folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/etc/passwd", new_york_2024_bytes())?
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo")?
+        provide { Zones.System } {
+            for name in ["../../../etc/passwd", "/etc/passwd", "America/../../../etc/passwd", ""] {
+                assert (try Zones.load(name)).err() is .Some(.UnknownZone { .. })
+            }
+        }
+    }
+}
+
+test "an unknown zone error names the zone asked for" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo")?
+        provide { Zones.System } {
+            let .Some(.UnknownZone { name }) = (try Zones.load("Mars/Olympus")).err() else {
+                assert false
+                return
+            }
+            assert name == "Mars/Olympus"
+        }
+    }
+}
+
+test "no zone folder is a missing database" {
+    provide { std.sys.MemFs, Zones.System } {
+        assert (try Zones.load("America/New_York")).err() is .Some(.DatabaseMissing)
+    }
+}
+
+test "a bad name is unknown even when there is no zone folder" {
+    provide { std.sys.MemFs, Zones.System } {
+        assert (try Zones.load("../etc/passwd")).err() is .Some(.UnknownZone { .. })
+    }
+}
+
+/// One `Warn` record kept by `Recorded.Log`.
+@derive(Eq, Show)
+priv struct Warning {
+    priv target: str
+    priv zone: str
+    priv reason: str
+}
+
+/// What `Recorded.Log` kept.
+priv service Recorded {
+    fn warnings() -> Vec<Warning>
+}
+
+/// A log that keeps every `Warn` record and its `zone` and `reason` fields.
+priv layer Recorded.Log: std.Log, Recorded {
+    let kept: Shared<Mutex<Vec<Warning>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level != .Warn { return }
+        let zone = ""
+        let reason = ""
+        for f in fields {
+            if f is .Str(k, v) {
+                if k == "zone" { zone = v.to_owned() }
+                if k == "reason" { reason = v.to_owned() }
+            }
+        }
+        let w = Warning { target: target.clone(), zone, reason }
+        kept.with_mutex { all => all.push(w.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn warnings() -> Vec<Warning> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+test "the lenient loader answers UTC when the zone cannot be loaded" {
+    provide { std.sys.MemFs, Zones.System, Recorded.Log } {
+        assert load_or_utc("America/New_York").offset_at(0).offset_secs == 0
+    }
+}
+
+test "the lenient loader says once why it fell back" {
+    provide { std.sys.MemFs, Zones.System, Recorded.Log } {
+        let _ = load_or_utc("America/New_York")
+        assert Recorded.warnings().len() == 1
+    }
+}
+
+test "the lenient loader's warning names its target, the zone and the reason" {
+    provide { std.sys.MemFs, Zones.System, Recorded.Log } {
+        let _ = load_or_utc("America/New_York")
+        assert Recorded.warnings() == [Warning { target: "vein.zone", zone: "America/New_York", reason: "database missing" }]
+    }
+}
+
+test "the lenient loader answers the zone when it loads" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        provide { Zones.System, Recorded.Log } {
+            assert load_or_utc("America/New_York").offset_at_timestamp(at("2024-07-01T00:00:00Z")).offset_secs == -14400
+        }
+    }
+}
+
+test "the lenient loader is silent when the zone loads" {
+    provide { std.sys.MemFs } {
+        install_new_york()?
+        provide { Zones.System, Recorded.Log } {
+            let _ = load_or_utc("America/New_York")
+            assert Recorded.warnings().len() == 0
+        }
+    }
+}

@@ -1,0 +1,118 @@
+namespace vein.zone
+
+// A TZif version 2 writer used only by tests, so no test reads the machine's zone database.
+
+/// One local time type of a TZif file: offset east of UTC, daylight flag and the byte index of
+/// its designation in the designation string.
+@derive(Copy)
+priv struct FixtureType {
+    priv offset_secs: i32
+    priv is_dst: bool
+    priv abbrev_at: u8
+}
+
+/// TZif version 2 bytes: a minimal version 1 block, then the 64-bit block with the explicit
+/// `transitions` (Unix seconds and the type each one starts) and an empty footer, so the last
+/// type holds after the last transition.
+priv fn tzif_v2(transitions: [(i64, u8)], types: [FixtureType], abbrevs: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // Version 1 block: no transitions, one type, one designation byte.
+    tzif_header(mut w, 0, 1, 1)
+    w.push_u32_be(0)
+    w.push_u8(0)
+    w.push_u8(0)
+    w.push_u8(0)
+    // Version 2 block.
+    let chars: [u8] = abbrevs
+    tzif_header(mut w, transitions.len().to_u32(), types.len().to_u32(), chars.len().to_u32() + 1)
+    for tr in transitions {
+        w.push_u64_be(tr.0.cast_unsigned())
+    }
+    for tr in transitions {
+        w.push_u8(tr.1)
+    }
+    for ty in types {
+        w.push_u32_be(ty.offset_secs.cast_unsigned())
+        w.push_u8(if ty.is_dst { 1 } else { 0 })
+        w.push_u8(ty.abbrev_at)
+    }
+    w.push_bytes(chars)
+    w.push_u8(0)
+    w.push_u8('\n')
+    w.push_u8('\n')
+    w.into_vec()
+}
+
+priv fn tzif_header(mut w: std.bytes.Writer, timecnt: u32, typecnt: u32, charcnt: u32) {
+    w.push_bytes(b"TZif2")
+    for _ in 0..15 {
+        w.push_u8(0)
+    }
+    w.push_u32_be(0)
+    w.push_u32_be(0)
+    w.push_u32_be(0)
+    w.push_u32_be(timecnt)
+    w.push_u32_be(typecnt)
+    w.push_u32_be(charcnt)
+}
+
+priv fn at(text: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fixture_broken(std.time.Timestamp { ns: 0 }) }
+}
+
+priv fn unix_secs(text: str) -> i64 {
+    at(text).ns / 1_000_000_000
+}
+
+/// America/New_York in 2024: EST until 2024-03-10T07:00:00Z, EDT until 2024-11-03T06:00:00Z,
+/// then EST.
+priv fn new_york_2024_bytes() -> Vec<u8> {
+    tzif_v2(
+        [(unix_secs("2024-03-10T07:00:00Z"), 1), (unix_secs("2024-11-03T06:00:00Z"), 0)],
+        [
+            FixtureType { offset_secs: -18000, is_dst: false, abbrev_at: 0 },
+            FixtureType { offset_secs: -14400, is_dst: true, abbrev_at: 4 },
+        ],
+        "EST\u{0}EDT",
+    )
+}
+
+priv fn new_york_2024() -> time.TimeZone {
+    parse_fixture(new_york_2024_bytes())
+}
+
+/// America/Sao_Paulo in 2018: -03 until 2018-11-04T03:00:00Z, then -02, so local midnight on
+/// 4 November does not exist.
+priv fn sao_paulo_2018() -> time.TimeZone {
+    parse_fixture(tzif_v2(
+        [(unix_secs("2018-11-04T03:00:00Z"), 1)],
+        [
+            FixtureType { offset_secs: -10800, is_dst: false, abbrev_at: 0 },
+            FixtureType { offset_secs: -7200, is_dst: true, abbrev_at: 4 },
+        ],
+        "-03\u{0}-02",
+    ))
+}
+
+priv fn parse_fixture(bytes: Vec<u8>) -> time.TimeZone {
+    time.TimeZone.parse(bytes.view_of()) catch { time.TzError { .. } => fixture_broken(time.TimeZone.utc()) }
+}
+
+test "the New York fixture changes offset at the two 2024 instants" {
+    let tz = new_york_2024()
+    assert tz.offset_at_timestamp(at("2024-03-10T06:59:59Z")).offset_secs == -18000
+    assert tz.offset_at_timestamp(at("2024-03-10T07:00:00Z")).offset_secs == -14400
+    assert tz.offset_at_timestamp(at("2024-11-03T06:00:00Z")).offset_secs == -18000
+}
+
+test "the Sao Paulo fixture moves forward an hour at local midnight on 4 November 2018" {
+    let tz = sao_paulo_2018()
+    assert tz.offset_at_timestamp(at("2018-11-04T02:59:59Z")).offset_secs == -10800
+    assert tz.offset_at_timestamp(at("2018-11-04T03:00:00Z")).offset_secs == -7200
+}
+
+/// Stops the test when a fixture cannot be built; `value` only satisfies the type.
+priv fn fixture_broken<T>(move value: T) -> T {
+    assert false
+    value
+}
