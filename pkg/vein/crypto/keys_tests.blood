@@ -164,3 +164,60 @@ test "fuzz: open never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
         assert opened.is_err() || opened.is_ok()
     }
 }
+
+/// Sealed bytes in the v1 layout whose AES-GCM associated data is `gcm_aad` as given, so a test
+/// can seal with the version byte bound into the associated data correctly or not.
+priv fn sealed_with_gcm_aad(key: [u8], plain: [u8], gcm_aad: [u8]) -> Vec<u8> {
+    let nonce: Vec<u8> = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_bytes(nonce)
+    let sealed = try std.crypto.aes_gcm_seal(key, nonce, gcm_aad, plain, mut out)
+    assert sealed.is_ok()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the version byte is bound into the associated data" {
+    let key = subkey(first_prk(key_ring(fixed_secrets())), "seal/", "p")
+    let plain = std.bytes.of_str("hello")
+    let aad = std.bytes.of_str("row 7")
+    let bound: Vec<u8> = [1]
+    for b in aad { bound.push(b) }
+    let after: Vec<u8> = []
+    for b in aad { after.push(b) }
+    after.push(1)
+    provide { Keys.Fixed } {
+        assert Keys.open("p", sealed_with_gcm_aad(key, plain, bound), aad)? == plain
+        assert (try Keys.open("p", sealed_with_gcm_aad(key, plain, aad), aad)).err() is .Some(.BadSignature)
+        assert (try Keys.open("p", sealed_with_gcm_aad(key, plain, after), aad)).err() is .Some(.BadSignature)
+    }
+}
+
+test "changing the version byte of a valid seal is malformed" {
+    provide { Keys.Fixed } {
+        let sealed = Keys.seal("p", std.bytes.of_str("hello"), [])
+        let versions: Vec<u8> = [0, 2, 255]
+        for version in versions {
+            let other: Vec<u8> = [version]
+            let at: u64 = 0
+            for b in sealed {
+                if at > 0 {
+                    other.push(b)
+                }
+                at += 1
+            }
+            assert (try Keys.open("p", other, [])).err() is .Some(.Malformed)
+        }
+    }
+}
+
+test "the fixed nonce frames the plaintext's length" {
+    let key = subkey(first_prk(key_ring(fixed_secrets())), "seal/", "p")
+    assert fixed_nonce(key, std.bytes.of_str("ab"), std.bytes.of_str("c"))
+        != fixed_nonce(key, std.bytes.of_str("a"), std.bytes.of_str("bc"))
+    provide { Keys.Fixed } {
+        let one = Keys.seal("p", std.bytes.of_str("ab"), std.bytes.of_str("c"))
+        let two = Keys.seal("p", std.bytes.of_str("a"), std.bytes.of_str("bc"))
+        assert one.slice(1, 13) != two.slice(1, 13)
+    }
+}

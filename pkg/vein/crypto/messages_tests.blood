@@ -1,9 +1,48 @@
 namespace vein.crypto
 
-// `sign("login", "hello")` under `Keys.Fixed`; see conformance/vectors_tests.blood.
-priv const HELLO: str = "v1.QoghNQ6WkUkAAAAAAAAAAGhlbGxv.g6EbcYJbA3LAbc3RCZcNsnKu3hodPTJAR3yzA_ypbxM"
-// `sign("login", "user-7")` under `Keys.Fixed`: its body ends in a partial group.
-priv const USER_7: str = "v1.QoghNQ6WkUkAAAAAAAAAAHVzZXItNw.sFfbUF-lFTn_KZ1zxSZlxU63J0CXOc-zXKc8S4trpWQ"
+priv const URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// Segment `i` of a dotted token.
+priv fn segment(token: str, i: u64) -> str {
+    token.split(".").get_cloned(i) ?? ""
+}
+
+/// `seg` with its last character swapped for its alphabet neighbour (index xor 1). In a segment
+/// whose last group is full this is another canonical spelling of other bytes; in a partial last
+/// group, whose unused low bits are zero, it sets a trailing bit: the same bytes, non-canonical.
+priv fn moved_last(seg: str) -> str {
+    moved_at(seg, seg.len() - 1)
+}
+
+/// `seg` with character `i` swapped for its alphabet neighbour (index xor 1).
+priv fn moved_at(seg: str, i: u64) -> str {
+    let n = seg.len()
+    let here = std.text.from_utf8_slice([seg.byte(i)]) ?? ""
+    let idx = URL_ALPHABET.find(here) ?? 0
+    let other = idx ^ 1
+    let out = "${seg[0..i]}"
+    out.push("${URL_ALPHABET[other..other + 1]}")
+    out.push("${seg[i + 1..n]}")
+    out
+}
+
+test "a signed body is a 16-byte purpose tag, an 8-byte expiry and the payload" {
+    provide { Keys.Fixed } {
+        let token = sign("login", std.bytes.of_str("hello"))
+        let body = unb64(segment(token, 1)) ?? []
+        assert body.len() == 24 + 5
+        let digest = std.crypto.sha256(std.bytes.of_str("login"))
+        let tag: Vec<u8> = []
+        for b in digest {
+            if tag.len() < 16 {
+                tag.push(b)
+            }
+        }
+        assert body.slice(0, 16) == tag
+        assert body.slice(16, 24) == [0, 0, 0, 0, 0, 0, 0, 0]
+        assert body.slice(24, 29) == std.bytes.of_str("hello")
+    }
+}
 
 test "a signed message verifies under its purpose" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
@@ -23,35 +62,39 @@ test "a message for another purpose is refused as the wrong purpose" {
 
 test "one changed character is a bad signature" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
-        assert verify("login", HELLO)? == std.bytes.of_str("hello")
-        let changed = HELLO.replace("bGxv.", "bGxw.")
-        assert changed != HELLO
+        // 24 + 6 bytes: the body's last group is full.
+        let token = sign("login", std.bytes.of_str("user-7"))
+        assert verify("login", token)? == std.bytes.of_str("user-7")
+        let changed = "v1.${moved_last(segment(token, 1))}.${segment(token, 2)}"
+        assert changed != token
         assert (try verify("login", changed)).err() is .Some(.BadSignature)
     }
 }
 
 test "a signature from another message is a bad signature" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
-        let hello = HELLO.split(".")
-        let user = USER_7.split(".")
-        let spliced = "v1.${user.get_cloned(1) ?? ""}.${hello.get_cloned(2) ?? ""}"
+        let hello = sign("login", std.bytes.of_str("hello"))
+        let user = sign("login", std.bytes.of_str("user-7"))
+        let spliced = "v1.${segment(user, 1)}.${segment(hello, 2)}"
         assert (try verify("login", spliced)).err() is .Some(.BadSignature)
     }
 }
 
 test "a padded or non-canonical segment is malformed" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
-        assert verify("login", USER_7)? == std.bytes.of_str("user-7")
-        assert (try verify("login", USER_7.replace("ItNw.", "ItNw=."))).err() is .Some(.Malformed)
-        assert (try verify("login", USER_7.replace("ItNw.", "ItNx."))).err() is .Some(.Malformed)
-        assert (try verify("login", USER_7.replace("-", "+"))).err() is .Some(.Malformed)
-        assert (try verify("login", USER_7.replace("_", "/"))).err() is .Some(.Malformed)
-        let spaced = USER_7.clone()
-        spaced.push(" ")
-        assert (try verify("login", spaced)).err() is .Some(.Malformed)
-        assert (try verify("login", USER_7.replace("ItNw.", "ItNw\n."))).err() is .Some(.Malformed)
-        assert (try verify("login", "v1.QoghNQ6WkUkAAAAAAAAAAHVzZXItNw")).err() is .Some(.Malformed)
-        assert (try verify("login", USER_7.replace("v1.", "v2."))).err() is .Some(.Malformed)
+        // 24 + 5 bytes: the body's last group is partial, its unused bits zero.
+        let token = sign("login", std.bytes.of_str("hello"))
+        let body = segment(token, 1)
+        let mac = segment(token, 2)
+        assert verify("login", token)? == std.bytes.of_str("hello")
+        assert (try verify("login", "v1.${body}=.${mac}")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.${moved_last(body)}.${mac}")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.${body}.+${mac[1..mac.len()]}")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.${body}./${mac[1..mac.len()]}")).err() is .Some(.Malformed)
+        assert (try verify("login", "${token} ")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.${body}\n.${mac}")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.${body}")).err() is .Some(.Malformed)
+        assert (try verify("login", "v2.${body}.${mac}")).err() is .Some(.Malformed)
         assert (try verify("login", "")).err() is .Some(.Malformed)
         assert (try verify("login", "v1..")).err() is .Some(.Malformed)
     }
@@ -109,7 +152,8 @@ test "an encrypted message for another purpose is refused as the wrong purpose" 
 test "a changed or cut encrypted message is refused" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
         let token = encrypt("login", std.bytes.of_str("hello"))
-        let changed = token.replace("v1.AU", "v1.AV")
+        // Character 2 holds nonce bits of a full group: another canonical spelling.
+        let changed = "v1.${moved_at(segment(token, 1), 2)}"
         assert (try decrypt("login", changed)).err() is .Some(.BadSignature)
         assert (try decrypt("login", "v1.AQ")).err() is .Some(.Malformed)
         assert (try decrypt("login", "v2.${token.replace("v1.", "")}")).err() is .Some(.Malformed)
@@ -120,16 +164,20 @@ test "a changed or cut encrypted message is refused" {
 
 test "a signed message is not an encrypted one" {
     provide { Keys.Fixed, std.sys.Clock.Fixed } {
-        assert (try decrypt("login", HELLO)).err() is .Some(.Malformed)
+        let signed = sign("login", std.bytes.of_str("hello"))
+        assert (try decrypt("login", signed)).err() is .Some(.Malformed)
         let sealed = encrypt("login", std.bytes.of_str("hello"))
         assert (try verify("login", sealed)).err() is .Some(.Malformed)
     }
 }
 
-test "a token is URL-safe and carries the entropy asked for, at most 1024 bytes" {
+test "a token is URL-safe and carries the entropy asked for, at least 16 and at most 1024 bytes" {
     provide { Keys.Fixed } {
         assert token().len() == 43
-        assert token(3) == "AAEC"
+        assert token(16) == "AAECAwQFBgcICQoLDA0ODw"
+        assert token(0) == "AAECAwQFBgcICQoLDA0ODw"
+        assert token(1) == "AAECAwQFBgcICQoLDA0ODw"
+        assert token(17).len() == 23
         assert token(5000).len() == 1366
         assert !token(300).contains("=")
     }
@@ -182,6 +230,20 @@ test "any payload round-trips under any purpose, and no flipped bit verifies" {
                 true
             }
             signed_ok && sealed_ok && signed_refused && sealed_refused
+        }
+    }
+}
+
+test "a message made for one purpose never reads under another" {
+    verify.property(verify.TrialOptions { seed: 12, trials: 300 }) { mut t =>
+        let a = t.ascii(32)
+        let b = t.ascii(32)
+        t.assume(a != b)
+        let payload = t.bytes(64)
+        provide { Keys.Fixed, std.sys.Clock.Fixed } {
+            let signed = try verify(b, sign(a, payload))
+            let sealed = try decrypt(b, encrypt(a, payload))
+            signed.err() is .Some(.WrongPurpose) && sealed.err() is .Some(.WrongPurpose)
         }
     }
 }
