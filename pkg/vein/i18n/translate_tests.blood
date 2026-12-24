@@ -1,0 +1,150 @@
+namespace vein.i18n
+
+// One log record as the recording layer kept it, string fields only.
+@derive(Eq, Show)
+priv struct Rec {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service RecLogRead {
+    fn records() -> Vec<Rec>
+}
+
+// A `std.Log` that keeps every event, for asserting on what was logged.
+priv layer RecLog: std.Log, RecLogRead {
+    let state: std.sync.Mutex<Vec<Rec>> = std.sync.Mutex.new<Vec<Rec>>([])
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept: Vec<(str, str)> = []
+        for f in fields {
+            if f is .Str(k, v) {
+                kept.push((k.to_owned(), v.to_owned()))
+            }
+        }
+        let rec = Rec { level, target: target.clone(), fields: kept }
+        state.with(|mut recs: Vec<Rec>| -> () { recs.push(rec.clone()) })
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn records() -> Vec<Rec> {
+        state.with(|mut recs: Vec<Rec>| -> Vec<Rec> { recs.clone() })
+    }
+}
+
+priv fn posts() -> Vec<(str, str, str)> {
+    [
+        ("en", "posts.edit", "Edit"),
+        ("en", "posts.count.one", "1 post"),
+        ("en", "posts.count.other", "%{count} posts"),
+        ("en", "hi", "Hello %{name}, %{other} %%{x}"),
+    ]
+}
+
+test "a missing key says so and is logged" {
+    provide { Catalog.Memory([]), Locale.Default, RecLog } {
+        assert t("posts.nope") == "translation missing: en.posts.nope"
+        let recs = RecLogRead.records()
+        assert recs.len() == 1
+        let rec = recs.get_cloned(0) ?? Rec { level: .Trace, target: "", fields: [] }
+        assert rec.level == .Warn
+        assert rec.target == "vein.i18n.missing"
+        assert rec.fields == [("locale", "en"), ("key", "posts.nope")]
+    }
+}
+
+test "a found key logs nothing" {
+    provide { Catalog.Memory(posts()), Locale.Default, RecLog } {
+        assert t("posts.edit") == "Edit"
+        assert RecLogRead.records().is_empty()
+    }
+}
+
+test "a key missing in the locale is found in its fallback" {
+    provide { Catalog.Live(Tables.from_entries([("pt", "posts.edit", "Editar")])), Locale.Fixed(Tag.parse("pt-BR")?), std.Log.Null } {
+        assert t("posts.edit") == "Editar"
+    }
+}
+
+test "the locale's own text wins over its fallback" {
+    provide { Catalog.Live(Tables.from_entries([("pt", "hi", "Olá"), ("pt-BR", "hi", "Oi")])), Locale.Fixed(Tag.parse("pt-BR")?), std.Log.Null } {
+        assert t("hi") == "Oi"
+    }
+}
+
+test "a missing key names the current locale, not a fallback" {
+    provide { Catalog.Live(Tables.from_entries([])), Locale.Fixed(Tag.parse("pt-BR")?), std.Log.Null } {
+        assert t("hi") == "translation missing: pt-BR.hi"
+    }
+}
+
+test "names are filled in and unknown names are left" {
+    provide { Catalog.Memory(posts()), Locale.Default, std.Log.Null } {
+        assert t_with("hi", [("name", "Ada")]) == "Hello Ada, %{other} %{x}"
+    }
+}
+
+test "a value is not escaped and not read again" {
+    provide { Catalog.Memory([("en", "k", "<%{a}>")]), Locale.Default, std.Log.Null } {
+        assert t_with("k", [("a", "%{a} & <b>")]) == "<%{a} & <b>>"
+    }
+}
+
+test "an unclosed name and a lone percent stay as written" {
+    provide { Catalog.Memory([("en", "k", "100% %{open"), ("en", "j", "%%x %%%{a}")]), Locale.Default, std.Log.Null } {
+        assert t_with("k", [("open", "x")]) == "100% %{open"
+        assert t_with("j", [("a", "1")]) == "%%x %%{a}"
+    }
+}
+
+test "a missing key with names says it is missing" {
+    provide { Catalog.Memory([]), Locale.Default, std.Log.Null } {
+        assert t_with("nope", [("a", "1")]) == "translation missing: en.nope"
+    }
+}
+
+test "a count picks its plural form and falls back to other" {
+    provide { Catalog.Live(Tables.from_entries(posts())), Locale.Default, std.Log.Null } {
+        assert t_count("posts.count", 1) == "1 post"
+        assert t_count("posts.count", 5) == "5 posts"
+    }
+}
+
+test "a catalogue with only other answers it for one as well" {
+    provide { Catalog.Live(Tables.from_entries([("en", "n.other", "%{count} things")])), Locale.Default, std.Log.Null } {
+        assert t_count("n", 1) == "1 things"
+    }
+}
+
+test "a count writes negative numbers and the smallest integer" {
+    provide { Catalog.Live(Tables.from_entries(posts())), Locale.Default, std.Log.Null } {
+        assert t_count("posts.count", -3) == "-3 posts"
+        assert t_count("posts.count", -9223372036854775807 - 1) == "-9223372036854775808 posts"
+    }
+}
+
+test "a count uses the fallback's forms when the locale has none" {
+    provide { Catalog.Live(Tables.from_entries([("ru", "n.few", "%{count} поста"), ("ru", "n.other", "%{count} постов")])), Locale.Fixed(Tag.parse("ru-RU")?), std.Log.Null } {
+        assert t_count("n", 3) == "3 поста"
+    }
+}
+
+test "a missing count is logged once under its key" {
+    provide { Catalog.Memory([]), Locale.Default, RecLog } {
+        assert t_count("n", 2) == "translation missing: en.n"
+        assert RecLogRead.records().len() == 1
+    }
+}
+
+test "property: text without a name marker comes back as it is" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(64)
+    t.assume(!text.contains("%"))
+    provide { Catalog.Memory([("en", "k", text.clone())]), Locale.Default, std.Log.Null } {
+        assert t_with("k", [("a", "b")]) == text
+    }
+}

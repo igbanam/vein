@@ -1,0 +1,220 @@
+namespace vein.i18n
+
+// The path and line of a `BadLocaleFile`, or `None` for anything else.
+priv fn where_bad(e: Option<Error>) -> Option<(str, u64)> {
+    if e is .Some(.BadLocaleFile { path, at }) {
+        return .Some((path.clone(), at))
+    }
+    .None
+}
+
+priv const EN_YAML: str = "en:\n  posts:\n    edit: \"Edit\"\n    count:\n      one: \"1 post\"\n      other: \"%{count} posts\"\n  date:\n    month_names: [~, January, February]\n"
+
+test "a locale folder loads into dotted keys" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", EN_YAML)?
+        std.sys.write_text("/l/pt.yaml", "pt:\n  posts:\n    edit: \"Editar\"\n")?
+        provide { Catalog.Live(Tables.load_dir("/l")?), Locale.Fixed(Tag.parse("pt-BR")?) } {
+            assert t("posts.edit") == "Editar"
+            assert Catalog.lookup(Tag.parse("en")?, "date.month_names.2") == .Some("February")
+        }
+    }
+}
+
+test "a null item in a sequence defines nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", EN_YAML)?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "date.month_names.0") is .None
+            assert Catalog.lookup(Tag.parse("en")?, "date.month_names.1") == .Some("January")
+        }
+    }
+}
+
+test "a parent key has no text of its own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", EN_YAML)?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "posts") is .None
+            assert Catalog.lookup(Tag.parse("en")?, "posts.count.other") == .Some("%{count} posts")
+        }
+    }
+}
+
+test "a later file replaces a text an earlier one set" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/a.yml", "en:\n  hi: \"first\"\n  keep: \"kept\"\n")?
+        std.sys.write_text("/l/b.yaml", "en:\n  hi: \"second\"\n")?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "hi") == .Some("second")
+            assert Catalog.lookup(Tag.parse("en")?, "keep") == .Some("kept")
+        }
+    }
+}
+
+test "files that are not yaml and folders below are not read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "en:\n  hi: \"Hi\"\n")?
+        std.sys.write_text("/l/notes.txt", "this: [is not: yaml")?
+        std.sys.Fs.make_dir_all("/l/sub")?
+        std.sys.write_text("/l/sub/de.yaml", "de:\n  hi: \"Hallo\"\n")?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "hi") == .Some("Hi")
+            assert Catalog.lookup(Tag.parse("de")?, "hi") is .None
+        }
+    }
+}
+
+test "a top-level key is stored under its usual case" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/pt.yaml", "PT-br:\n  hi: \"Oi\"\n")?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("pt-BR")?, "hi") == .Some("Oi")
+        }
+    }
+}
+
+test "a key that is both text and a parent is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/a.yaml", "en:\n  posts: \"Posts\"\n")?
+        std.sys.write_text("/l/b.yaml", "en:\n  posts:\n    edit: \"Edit\"\n")?
+        let got = try Tables.load_dir("/l")
+        assert got.is_err()
+        assert where_bad(got.err()) == .Some(("/l/b.yaml", 0))
+    }
+}
+
+test "a key that is a parent and then text is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/a.yaml", "en:\n  posts:\n    edit: \"Edit\"\n")?
+        std.sys.write_text("/l/b.yaml", "en:\n  posts: \"Posts\"\n")?
+        assert (try Tables.load_dir("/l")).is_err()
+    }
+}
+
+test "a file whose top key is not a tag is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "en:\n  hi: \"Hi\"\nposts_en:\n  edit: \"Edit\"\n")?
+        let got = try Tables.load_dir("/l")
+        assert where_bad(got.err()) == .Some(("/l/en.yaml", 3))
+    }
+}
+
+test "a file that is not yaml is a bad locale file at its line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "en:\n  hi: \"Hi\"\n  bad: [unclosed\n")?
+        let got = try Tables.load_dir("/l")
+        let .Some(.BadLocaleFile { path, at }) = got.err() else {
+            assert false
+            return
+        }
+        assert path == "/l/en.yaml"
+        assert at >= 3
+    }
+}
+
+test "a file whose top level is not a map is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "- en\n- fr\n")?
+        assert (try Tables.load_dir("/l")).is_err()
+    }
+}
+
+test "an empty file defines nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "")?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "hi") is .None
+        }
+    }
+}
+
+test "a file larger than one mebibyte is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let big = std.bytes.Bytes.with_capacity(LOCALE_FILE_MAX_BYTES + 16)
+        big.push_str("en:\n  hi: \"")
+        loop (n: u64 = big.len()) {
+            if n > LOCALE_FILE_MAX_BYTES {
+                break
+            }
+            big.push_byte('a')
+            continue(n + 1)
+        }
+        big.push_str("\"\n")
+        std.sys.write_text("/l/en.yaml", big.into_str_lossy())?
+        assert (try Tables.load_dir("/l")).is_err()
+    }
+}
+
+test "a folder that does not exist is a bad locale file" {
+    provide { std.sys.MemFs } {
+        let got = try Tables.load_dir("/nowhere")
+        assert where_bad(got.err()) == .Some(("/nowhere", 0))
+    }
+}
+
+test "nesting deeper than the limit is a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let deep = std.bytes.Bytes.with_capacity(4096)
+        deep.push_str("en: ")
+        for i in 0..40 {
+            deep.push_str("{a: ")
+        }
+        deep.push_str("x")
+        for i in 0..40 {
+            deep.push_str("}")
+        }
+        deep.push_str("\n")
+        std.sys.write_text("/l/en.yaml", deep.into_str_lossy())?
+        assert (try Tables.load_dir("/l")).is_err()
+    }
+}
+
+test "aliases that expand past the node limit are a bad locale file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        let text = "en:\n  a: &a [x, x, x, x, x, x, x, x, x, x]\n  b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n  c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n  d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n  boom: [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+        std.sys.write_text("/l/en.yaml", text)?
+        assert (try Tables.load_dir("/l")).is_err()
+    }
+}
+
+test "an alias to a text is followed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/l")?
+        std.sys.write_text("/l/en.yaml", "en:\n  save: &save \"Save\"\n  posts:\n    save: *save\n")?
+        provide { Catalog.Live(Tables.load_dir("/l")?) } {
+            assert Catalog.lookup(Tag.parse("en")?, "posts.save") == .Some("Save")
+        }
+    }
+}
+
+test "generated entries answer by locale and key" {
+    provide { Catalog.Live(Tables.from_entries([("en", "hi", "Hi"), ("pt-BR", "hi", "Oi"), ("en", "hi", "Hello")])) } {
+        assert Catalog.lookup(Tag.parse("en")?, "hi") == .Some("Hello")
+        assert Catalog.lookup(Tag.parse("pt-BR")?, "hi") == .Some("Oi")
+        assert Catalog.lookup(Tag.parse("pt")?, "hi") is .None
+    }
+}
+
+test "a live catalogue's fallbacks drop subtags from the right" {
+    provide { Catalog.Live(Tables.from_entries([])) } {
+        assert Catalog.fallbacks(Tag.parse("pt-BR")?) == [Tag.parse("pt")?]
+        assert Catalog.fallbacks(Tag.parse("zh-Hant-TW")?) == [Tag.parse("zh-Hant")?, Tag.parse("zh")?]
+        assert Catalog.fallbacks(Tag.parse("en")?).is_empty()
+    }
+}
