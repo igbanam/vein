@@ -1131,7 +1131,8 @@ namespace vein.testing
 pub struct Browser { priv jar: http.CookieJar, priv last: Option<Reply> }
 /// What the browser got back.
 pub struct Reply { pub status: u16, pub body: str, priv headers: ... }
-pub fn Browser.new() -> Browser
+/// The jar's hashing key comes from `std.sys.Random`, as upstream `http.CookieJar.new` needs (ruling P36).
+pub fn Browser.new() -> Browser needs { std.sys.Random } fails { std.sys.IoError }
 pub fn Browser.get(mut b: Browser, target: str) -> Reply needs { http.App, std.sys.Clock }
 pub fn Browser.post(mut b: Browser, target: str, form: [(str, str)]) -> Reply needs { http.App, std.sys.Clock }
 /// Fill and submit the form matching `form_css` on the last reply, including its hidden fields.
@@ -1150,11 +1151,6 @@ pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run 
     needs { vein.job.Queue, vein.job.Queue.MemoryControl } fails { vein.job.Error, E }
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
-
-`Browser.new` has no `needs`, but at 0.0.22 an `http.CookieJar` comes only from
-`CookieJar.new` (`needs { std.sys.Random } fails { std.sys.IoError }`) or `CookieJar.with_key`
-(a `std.crypto.SipKey`, which only `vein.crypto` may build). WP-2B settles which, and changes
-this signature if it must (WP-02 finding).
 
 Each app defines its own test wiring as a documented `provide` list. It is not a bundle
 (no `TestStack`): a bundle cannot name a layer with arguments
