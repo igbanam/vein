@@ -1,0 +1,143 @@
+namespace vein.crypto
+
+// `sign("login", "hello")` under `Keys.Fixed`; see conformance/vectors_tests.blood.
+priv const HELLO: str = "v1.QoghNQ6WkUkAAAAAAAAAAGhlbGxv.g6EbcYJbA3LAbc3RCZcNsnKu3hodPTJAR3yzA_ypbxM"
+// `sign("login", "user-7")` under `Keys.Fixed`: its body ends in a partial group.
+priv const USER_7: str = "v1.QoghNQ6WkUkAAAAAAAAAAHVzZXItNw.sFfbUF-lFTn_KZ1zxSZlxU63J0CXOc-zXKc8S4trpWQ"
+
+test "a signed message verifies under its purpose" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let token = sign("login", std.bytes.of_str("user-7"))
+        assert token.starts_with("v1.")
+        assert token.split(".").len() == 3
+        assert verify("login", token)? == std.bytes.of_str("user-7")
+    }
+}
+
+test "a message for another purpose is refused as the wrong purpose" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let token = sign("login", std.bytes.of_str("user-7"))
+        assert (try verify("reset", token)).err() is .Some(.WrongPurpose)
+    }
+}
+
+test "one changed character is a bad signature" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        assert verify("login", HELLO)? == std.bytes.of_str("hello")
+        let changed = HELLO.replace("bGxv.", "bGxw.")
+        assert changed != HELLO
+        assert (try verify("login", changed)).err() is .Some(.BadSignature)
+    }
+}
+
+test "a signature from another message is a bad signature" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let hello = HELLO.split(".")
+        let user = USER_7.split(".")
+        let spliced = "v1.${user.get_cloned(1) ?? ""}.${hello.get_cloned(2) ?? ""}"
+        assert (try verify("login", spliced)).err() is .Some(.BadSignature)
+    }
+}
+
+test "a padded or non-canonical segment is malformed" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        assert verify("login", USER_7)? == std.bytes.of_str("user-7")
+        assert (try verify("login", USER_7.replace("ItNw.", "ItNw=."))).err() is .Some(.Malformed)
+        assert (try verify("login", USER_7.replace("ItNw.", "ItNx."))).err() is .Some(.Malformed)
+        assert (try verify("login", USER_7.replace("-", "+"))).err() is .Some(.Malformed)
+        assert (try verify("login", USER_7.replace("_", "/"))).err() is .Some(.Malformed)
+        let spaced = USER_7.clone()
+        spaced.push(" ")
+        assert (try verify("login", spaced)).err() is .Some(.Malformed)
+        assert (try verify("login", USER_7.replace("ItNw.", "ItNw\n."))).err() is .Some(.Malformed)
+        assert (try verify("login", "v1.QoghNQ6WkUkAAAAAAAAAAHVzZXItNw")).err() is .Some(.Malformed)
+        assert (try verify("login", USER_7.replace("v1.", "v2."))).err() is .Some(.Malformed)
+        assert (try verify("login", "")).err() is .Some(.Malformed)
+        assert (try verify("login", "v1..")).err() is .Some(.Malformed)
+    }
+}
+
+test "a message expires at its instant, not after it" {
+    provide { Keys.Fixed, std.sys.Clock.Test } {
+        let now = std.sys.Clock.wall()
+        let at = std.time.add(now, std.time.seconds(60))?
+        let token = sign("login", std.bytes.of_str("x"), SignOptions { expires_at: .Some(at) })
+        std.sys.Clock.Test.advance(std.time.nanos(59_999_999_999))
+        assert verify("login", token)? == std.bytes.of_str("x")
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try verify("login", token)).err() is .Some(.Expired)
+    }
+}
+
+test "an encrypted message expires at its instant, not after it" {
+    provide { Keys.Fixed, std.sys.Clock.Test } {
+        let at = std.time.add(std.sys.Clock.wall(), std.time.seconds(60))?
+        let token = encrypt("login", std.bytes.of_str("x"), SignOptions { expires_at: .Some(at) })
+        std.sys.Clock.Test.advance(std.time.nanos(59_999_999_999))
+        assert decrypt("login", token)? == std.bytes.of_str("x")
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try decrypt("login", token)).err() is .Some(.Expired)
+    }
+}
+
+test "an expiry at the epoch is already past, not no expiry" {
+    provide { Keys.Fixed, std.sys.Clock.Test } {
+        let epoch = std.sys.Clock.wall()
+        let token = sign("login", std.bytes.of_str("x"), SignOptions { expires_at: .Some(epoch) })
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try verify("login", token)).err() is .Some(.Expired)
+    }
+}
+
+test "an encrypted message hides its payload and round-trips" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let token = encrypt("login", std.bytes.of_str("user-7"))
+        assert token.starts_with("v1.")
+        assert !token.contains("user-7")
+        assert !token.contains("dXNlci03")
+        assert decrypt("login", token)? == std.bytes.of_str("user-7")
+    }
+}
+
+test "an encrypted message for another purpose is refused as the wrong purpose" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let token = encrypt("login", std.bytes.of_str("user-7"))
+        assert (try decrypt("reset", token)).err() is .Some(.WrongPurpose)
+    }
+}
+
+test "a changed or cut encrypted message is refused" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        let token = encrypt("login", std.bytes.of_str("hello"))
+        let changed = token.replace("v1.AU", "v1.AV")
+        assert (try decrypt("login", changed)).err() is .Some(.BadSignature)
+        assert (try decrypt("login", "v1.AQ")).err() is .Some(.Malformed)
+        assert (try decrypt("login", "v2.${token.replace("v1.", "")}")).err() is .Some(.Malformed)
+        assert (try decrypt("login", "${token}.x")).err() is .Some(.Malformed)
+        assert (try decrypt("login", "${token}=")).err() is .Some(.Malformed)
+    }
+}
+
+test "a signed message is not an encrypted one" {
+    provide { Keys.Fixed, std.sys.Clock.Fixed } {
+        assert (try decrypt("login", HELLO)).err() is .Some(.Malformed)
+        let sealed = encrypt("login", std.bytes.of_str("hello"))
+        assert (try verify("login", sealed)).err() is .Some(.Malformed)
+    }
+}
+
+test "a token is URL-safe and carries the entropy asked for, at most 1024 bytes" {
+    provide { Keys.Fixed } {
+        assert token().len() == 43
+        assert token(3) == "AAEC"
+        assert token(5000).len() == 1366
+        assert !token(300).contains("=")
+    }
+}
+
+test "secure comparison answers byte equality" {
+    assert secure_eq(std.bytes.of_str("abc"), std.bytes.of_str("abc"))
+    assert !secure_eq(std.bytes.of_str("abc"), std.bytes.of_str("abd"))
+    assert !secure_eq(std.bytes.of_str("abc"), std.bytes.of_str("ab"))
+    assert secure_eq([], [])
+}
