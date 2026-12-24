@@ -1,0 +1,40 @@
+# Vein: agent guide
+
+Vein is a Rails-like web framework written in Blood. Read this file first, then follow the route.
+
+## Route
+
+- `docs/design/2026-12-24-vein-design.md`: the design. It is the authority.
+- `docs/design/2026-12-24-vein-contracts.md`: package seams. Section 1 is the dependency graph
+  and capability ceilings.
+- `docs/design/2026-12-24-vein-work-packages.md`: how the work is cut, owned and merged.
+- `plans/`: the wave plans and their bookkeeping (`plans/STATUS.md`, `plans/wp/`).
+- The Blood skill: `skills/blood/SKILL.md` in the Blood checkout. That checkout may be on
+  another commit than the pinned toolchain; check any API with `blood show` or `blood map`
+  inside this workspace.
+
+## Workflow
+
+- Inner loop: `blood test <path>` on the files you touch.
+- Once at the end: `blood check`, `blood lint`, `blood run vein_check.main`.
+- `blood lint` with no arguments also reports advice inside fetched first-party packages; our
+  own code must lint clean with `blood lint pkg apps tools`.
+
+## Invariants
+
+- Toolchain pin is exactly `0.0.22`. Check any upstream API with `blood show` or `blood map` inside a project pinned to it; the Blood checkout on this machine is on another commit and is not the reference.
+- Dependencies: only `std`, the approved first-party packages in design 5, and the vendored Turbo and Stimulus builds. No `.Git` source, no `ffi`, no `allow_ffi`, no `unsafe`.
+- Every item is `pub` or `priv`. Layers are named `Service.Impl`. One `Error` enum per package. No `util`, `helpers` or `misc` folders. Tests are sentences in `*_tests.blood` beside the source.
+- The dependency graph and capability ceilings are exactly the table in contracts 1.
+- Tooling is written in Blood. The only shell in this plan is commands a person types.
+- No trap reachable from request data: no `v[i]` or unchecked arithmetic on values that come from a request.
+- All paths are relative to the repository root. The folder is renamed from `blood-rails` to `vein` after planning (design D9); nothing here depends on its name.
+- Commit by explicit paths. Never `git add -A`, never push.
+- Stop and ask the owner before anything that changes the approved dependency list or an owner decision (design 5, D1 to D12).
+- **Pending rule** (used from Task 6 on): a function or operation whose real body belongs to a later work package has the comment `// pending: WP-nn` directly above it and the body `assert false` followed by a value of its return type. A deriver that is pending returns `std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-nn" }`. A layer that is pending is not declared at all.
+
+## Models
+
+- Implementers: a strong model.
+- Reviewers: a cheap model.
+- At most three strong-model sessions at once.
