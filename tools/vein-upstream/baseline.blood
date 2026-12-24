@@ -58,17 +58,35 @@ impl std.Json for Baseline {
 /// What `blood show --sig` prints, as of 0.0.22, for a symbol it cannot find, up to the symbol's name.
 priv const MISSING: str = "error: not found: definition `"
 
+/// The mark on a recorded value that could not be captured: the tool run that should have given it
+/// failed. `diff` never compares a marked value.
+priv const BLOCKED: str = "blocked: "
+
+/// Whether a recorded value is marked as not captured.
+priv fn is_blocked(value: str) -> bool { value.starts_with(BLOCKED) }
+
+/// Pure: the text a tool run answered, or, when it failed, a value marked blocked naming the run
+/// and the first line of its stderr (the line that says why), else the last line it printed.
+priv fn answer_or_blocked(what: str, ran: Ran) -> str {
+    if ran.ok { return ran.text.clone() }
+    let why = first_line(ran.err)
+    "$BLOCKED$what: ${if why.is_empty() { last_line(ran.text) } else { why }}"
+}
+
 /// Pure: one signature per symbol from the text `blood show --sig` printed, in the order asked.
 /// The tool prints each found symbol's signature as a line starting with `pub ` (a trait or
-/// service adds indented lines for its operations, which belong to the same signature) and, for
-/// a symbol it cannot find, an error line that names it. It stops at the first such line, so the
-/// symbols after it are never answered. A symbol the tool reported missing is left out, and so is
-/// any line that is neither a signature, its indented continuation, nor that error line.
+/// service adds indented lines for its operations, which belong to the same signature; one symbol
+/// asked alone comes numbered `1 | pub ...`) and, for a symbol it cannot find, an error line that
+/// names it, which may come after the signatures (stderr follows stdout). A signature is paired
+/// with the next symbol asked whose last path segment it names as a whole word; a line naming
+/// none of the symbols still to come is left out, as is any line that is neither a signature, its
+/// indented continuation, nor that error line.
 pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
     let pairs: Vec<(str, str)> = []
     let next = 0
     let open = false
-    for raw in output.lines() {
+    for numbered in output.lines() {
+        let raw = unnumbered(numbered)
         let line = raw.trim()
         if line.is_empty() { continue }
         if line.starts_with(MISSING) {
@@ -87,15 +105,69 @@ pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
             open = false
             continue
         }
-        if next >= asked.len() {
+        let .Some(at) = named_from(asked, line, next) else {
             open = false
             continue
         }
-        pairs.push((asked[next].clone(), line.clone()))
-        next = next + 1
+        pairs.push((asked[at].clone(), line.clone()))
+        next = at + 1
         open = true
     }
     pairs
+}
+
+/// Pure: `line` without a leading `N | ` line number.
+priv fn unnumbered(line: str) -> str {
+    let parts = line.split(" | ")
+    if parts.len() < 2 { return line.clone() }
+    let number = parts[0].trim()
+    if number.is_empty() || !all_digits(number) { return line.clone() }
+    line.replace("${parts[0]} | ", "")
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+/// The position, at or after `next`, of the first symbol asked whose last path segment `line` names.
+priv fn named_from(asked: [str], line: str, next: u64) -> Option<u64> {
+    let at = next
+    while at < asked.len() {
+        if names_word(line, last_segment(asked[at])) { return .Some(at) }
+        at = at + 1
+    }
+    .None
+}
+
+/// Pure: the part of a dotted path after its last `.`.
+priv fn last_segment(path: str) -> str {
+    let parts = path.split(".")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+/// Pure: whether `word` occurs in `line` with no letter, digit or `_` right before or after it.
+priv fn names_word(line: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    let parts = line.split(word)
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let before = parts[i]
+        let after = parts[i + 1]
+        let open_before = before.is_empty() || !is_word_byte(std.text.byte(before, before.len() - 1))
+        let open_after = after.is_empty() || !is_word_byte(std.text.byte(after, 0))
+        if open_before && open_after { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 }
 
 /// The position in `asked` just past the symbol an error line names, or `next` when it names none
@@ -110,102 +182,214 @@ priv fn after_missing(asked: [str], line: str, next: u64) -> u64 {
     next
 }
 
-/// Pure: the position in `asked` of the first symbol the tool reported missing, if any.
-priv fn first_missing(asked: [str], output: str) -> Option<u64> {
+/// Pure: the symbols of `asked` that an error line reports missing.
+priv fn reported_missing(asked: [str], output: str) -> Vec<str> {
+    let missing: Vec<str> = []
     for raw in output.lines() {
         let line = raw.trim()
         if !line.starts_with(MISSING) { continue }
-        let at = 0
-        while at < asked.len() {
-            let name = asked[at]
-            if line.starts_with("$MISSING$name`") { return .Some(at) }
-            at = at + 1
+        for name in asked {
+            if line.starts_with("$MISSING$name`") && !missing.contains(name) { missing.push(name.clone()) }
         }
     }
-    .None
+    missing
 }
 
-/// The workspace the inventory copy sits in: the grants the real workspace and the inventory's
-/// first-party dependencies need, since a copy outside the repository inherits none.
-priv const WORKSPACE: str = "Workspace {\n    members: [\"vein-inventory\"]\n    grants: [\n        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n"
+/// What one `blood show --sig` batch settled: the signatures it answered, the batches still to ask,
+/// and the symbols recorded as blocked because the tool would not answer them even alone.
+priv struct Round { found: Vec<(str, str)>, retry: Vec<Vec<str>>, blocked: Vec<(str, str)> }
+
+/// Pure: settles one batch from what the tool printed. A symbol neither answered nor reported
+/// missing is asked again: the rest together when the batch made progress, one by one when it made
+/// none, and a symbol asked alone that still gets no answer is recorded blocked, so an unexpected
+/// error line never silently drops the symbols after it.
+priv fn settle(batch: [str], output: str) -> Round {
+    let found = parse_signatures(batch, output)
+    let missing = reported_missing(batch, output)
+    let rest: Vec<str> = []
+    for name in batch {
+        let answered = found.find({ p => p.0 == name }) is .Some(_)
+        if !answered && !missing.contains(name) { rest.push(name.clone()) }
+    }
+    if rest.is_empty() { return Round { found, retry: [], blocked: [] } }
+    if rest.len() < batch.len() { return Round { found, retry: [rest], blocked: [] } }
+    if batch.len() > 1 { return Round { found, retry: [[name.clone()] for name in batch], blocked: [] } }
+    Round { found, retry: [], blocked: [(batch[0].clone(), "${BLOCKED}show --sig: ${last_line(output)}")] }
+}
+
+/// Asks about every path in batches of `size` through `ask`, which runs `blood show --sig` on a
+/// batch and answers what it printed, until each path is answered, reported missing or blocked.
+/// A missing path is absent from the answer; a blocked one carries a value marked blocked.
+priv fn ask_all(paths: [str], size: u64, ask: [str] -> str) -> Vec<(str, str)> {
+    let queue: Vec<Vec<str>> = []
+    let at: u64 = 0
+    let step = if size == 0 { 1 } else { size }
+    while at < paths.len() {
+        let end = if at + step < paths.len() { at + step } else { paths.len() }
+        queue.push([paths[i].clone() for i in at..end])
+        at = end
+    }
+    let answers: Vec<(str, str)> = []
+    let next: u64 = 0
+    while next < queue.len() {
+        let batch = queue[next].clone()
+        let round = settle(batch, ask(batch))
+        for pair in round.found { answers.push((pair.0.clone(), pair.1.clone())) }
+        for pair in round.blocked { answers.push((pair.0.clone(), pair.1.clone())) }
+        for again in round.retry { queue.push(again.clone()) }
+        next = next + 1
+    }
+    answers
+}
+
+/// Pure: the `Grant { .. }` texts a refused `blood pkg update` prints on its `grants:` lines.
+priv fn grants_asked(output: str) -> Vec<str> {
+    let grants: Vec<str> = []
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.starts_with("grants:") { continue }
+        let grant = line.replace("grants:", "").trim()
+        if !grant.is_empty() && !grants.contains(grant) { grants.push(grant.clone()) }
+    }
+    grants
+}
+
+/// Pure: the `workspace.blood` of the temporary workspace the inventory copy sits in.
+priv fn workspace_text(grants: [str]) -> str {
+    let text = "Workspace {\n    members: [\"vein-inventory\"]\n    grants: [\n"
+    for grant in grants { text.push("        $grant\n") }
+    text.push("    ]\n}\n")
+    text
+}
+
+/// The source the inventory copy holds while signatures are read: it names nothing, so an older
+/// toolchain that lacks a symbol the real inventory names still loads the copy.
+priv const STUB: str = "/// Stands in for the inventory while signatures are read.\nnamespace vein_inventory\n"
+
+/// What `blood pkg update` prints when it needs grants no member lists.
+priv const NEEDS_GRANTS: str = "authority approval required"
 
 /// How many symbols one `blood show --sig` call is asked about.
 priv const BATCH: u64 = 20
 
-/// Records everything about one toolchain: signatures of the symbols Vein relies on, the
-/// capabilities of each first-party package it depends on, every kept probe's verdict and the
-/// SHA-256 of each guide topic and of `blood --help-all`. Works in a copy of `tools/vein-inventory`
-/// in a temporary directory, so the workspace is left as it was.
-pub fn capture(root: str, toolchain: Option<str>) -> Baseline
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+/// A temporary workspace holding a copy of the inventory's manifest with its dependencies fetched
+/// under one toolchain. `update` is the last `blood pkg update` run; when it failed, nothing that
+/// needs the dependencies can be asked.
+priv struct Prepared { temp: std.test.TempDir, copy: str, env: Option<Vec<str>>, update: Ran }
+
+/// Makes the temporary workspace with `source` as the inventory's only file. Its grants are the
+/// ones `blood pkg update` asks for, taken from the refusal and granted, so they follow the
+/// inventory's manifest instead of a list kept by hand; this copy is thrown away after the capture.
+priv fn prepare(manifest: str, source: str, toolchain: Option<str>) -> Prepared
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
 {
-    let source = std.path.join(root, "tools/vein-inventory")
-    let inventory = std.sys.Fs.read_text(std.path.join(source, "inventory.blood"))?
-    let manifest = std.sys.Fs.read_text(std.path.join(source, "package.blood"))?
     let temp = std.test.TempDir.with_prefix("vein-baseline")?
     let copy = std.path.join(temp.path(), "vein-inventory")
-    let copied = try { copy_tree(source, copy)? }
-    if copied is .Err(e) {
-        temp.close_quiet()
-        fail e
+    let wrote = try {
+        std.sys.Fs.make_dir_all(copy)?
+        std.sys.write_text(std.path.join(copy, "package.blood"), manifest)?
+        std.sys.write_text(std.path.join(copy, "inventory.blood"), source)?
+        std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), workspace_text([]))?
     }
-    let wrote = try { std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), WORKSPACE)? }
     if wrote is .Err(e) {
         temp.close_quiet()
         fail e
     }
     let env = child_env(toolchain)
-    let version = toolchain_version(copy, env)
-    let _ = run_blood(copy, ["pkg", "update"], env, true)
-    let signatures = signatures_of(copy, env, [s.path.clone() for s in symbols()])
-    for (trait, sample) in derive_samples(inventory) {
-        let expanded = run_blood(copy, ["show", "--expanded", "vein_inventory.$sample"], env, false)
-        signatures.push(("derive:$trait", expanded.trim()))
+    let update = run_tool(copy, ["pkg", "update"], env, true)
+    if !update.ok && update.text.contains(NEEDS_GRANTS) {
+        let grants = grants_asked(update.text)
+        let granted = try { std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), workspace_text(grants))? }
+        if granted is .Err(e) {
+            temp.close_quiet()
+            fail e
+        }
+        update = run_tool(copy, ["pkg", "update"], env, true)
     }
+    Prepared { temp, copy, env, update }
+}
+
+/// Records everything about one toolchain: signatures of `symbols`, the capabilities of each
+/// first-party package the inventory depends on, every kept probe's verdict and the SHA-256 of each
+/// guide topic and of `blood --help-all`. Works in a temporary workspace, so the repository is left
+/// as it was. Signatures are read with a stub as the inventory's source, so they can be read under a
+/// toolchain the real inventory does not compile with; the real source then answers the derive
+/// expansions. A tool run that fails is recorded as a value marked blocked; when `blood pkg update`
+/// fails, every signature and capability is.
+pub fn capture(root: str, toolchain: Option<str>, symbols: [Symbol]) -> Baseline
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+{
+    let source = std.path.join(root, "tools/vein-inventory")
+    let inventory = std.sys.Fs.read_text(std.path.join(source, "inventory.blood"))?
+    let manifest = std.sys.Fs.read_text(std.path.join(source, "package.blood"))?
+    let ready = prepare(manifest, STUB, toolchain)?
+    let copy = ready.copy.clone()
+    let env = ready.env.clone()
+    let version = toolchain_version(copy, env)
+    let paths = [s.path.clone() for s in symbols]
+    let signatures: Vec<(str, str)> = []
     let caps: Vec<(str, str)> = []
-    for name in dependency_names(manifest) {
-        caps.push((name.clone(), capabilities_of(run_blood(copy, ["pkg", "info", name.clone()], env, false))))
+    if ready.update.ok {
+        signatures = ask_all(paths, BATCH, { batch => show_signatures(copy, env, batch) })
+        let real = try { std.sys.write_text(std.path.join(copy, "inventory.blood"), inventory)? }
+        if real is .Err(e) {
+            ready.temp.close_quiet()
+            fail e
+        }
+        for (trait, sample) in derive_samples(inventory) {
+            let expanded = run_tool(copy, ["show", "--expanded", "vein_inventory.$sample"], env, false)
+            signatures.push(("derive:$trait", answer_or_blocked("show --expanded", expanded).trim()))
+        }
+        for name in dependency_names(manifest) {
+            let info = answer_or_blocked("pkg info $name", run_tool(copy, ["pkg", "info", name.clone()], env, false))
+            caps.push((name.clone(), if is_blocked(info) { info } else { capabilities_of(info) }))
+        }
+    } else {
+        let reason = answer_or_blocked("pkg update", ready.update)
+        for path in paths { signatures.push((path.clone(), reason.clone())) }
+        for name in dependency_names(manifest) { caps.push((name.clone(), reason.clone())) }
     }
     let guides: Vec<(str, str)> = []
     for topic in guide_topics(run_blood(copy, ["guide", "list"], env, false)) {
-        guides.push((topic.clone(), digest(run_blood(copy, ["guide", topic.clone()], env, false))))
+        guides.push((topic.clone(), digest_or_blocked("guide $topic", run_tool(copy, ["guide", topic.clone()], env, false))))
     }
-    guides.push(("help-all", digest(run_blood(copy, ["--help-all"], env, false))))
-    temp.close_quiet()
+    guides.push(("help-all", digest_or_blocked("--help-all", run_tool(copy, ["--help-all"], env, false))))
+    ready.temp.close_quiet()
     let probes: Vec<ProbeResult> = []
     for fact in facts() { probes.push(run_probe(root, fact, toolchain)?) }
     Baseline { toolchain: version, signatures, caps, probes, guides }
 }
 
-/// The toolchain version that answers in `cwd`: the first word after `blood` in `blood --version`.
-priv fn toolchain_version(cwd: str, env: Option<Vec<str>>) -> str needs { std.sys.Process } {
-    let text = run_blood(cwd, ["--version"], env, false)
-    for word in first_line(text).split(" ") {
-        if word.contains(".") && !word.contains("/") { return word.replace("v0", "0") }
-    }
-    first_line(text)
+/// The digest of what a run printed, or the value marked blocked when it failed.
+priv fn digest_or_blocked(what: str, ran: Ran) -> str {
+    let answer = answer_or_blocked(what, ran)
+    if is_blocked(answer) { answer } else { digest(answer) }
 }
 
-/// Asks `blood show --sig` in batches. After a miss the rest of the batch is asked again, because
-/// the tool stops at the first symbol it cannot find.
-priv fn signatures_of(cwd: str, env: Option<Vec<str>>, paths: [str]) -> Vec<(str, str)> needs { std.sys.Process } {
-    let found: Vec<(str, str)> = []
-    let at: u64 = 0
-    while at < paths.len() {
-        let end = if at + BATCH < paths.len() { at + BATCH } else { paths.len() }
-        let pending: Vec<str> = [paths[i].clone() for i in at..end]
-        while !pending.is_empty() {
-            let args: Vec<str> = ["show", "--sig"]
-            for p in pending { args.push(p.clone()) }
-            let output = run_blood(cwd, args, env, true)
-            for pair in parse_signatures(pending, output) { found.push((pair.0.clone(), pair.1.clone())) }
-            let .Some(miss) = first_missing(pending, output) else { break }
-            let rest: Vec<str> = [pending[i].clone() for i in (miss + 1)..pending.len()]
-            pending = rest
+/// One `blood show --sig` run over `batch`, stdout then stderr.
+priv fn show_signatures(cwd: str, env: Option<Vec<str>>, batch: [str]) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["show", "--sig"]
+    for p in batch { args.push(p.clone()) }
+    run_blood(cwd, args, env, true)
+}
+
+/// The toolchain version that answers in `cwd`.
+priv fn toolchain_version(cwd: str, env: Option<Vec<str>>) -> str needs { std.sys.Process } {
+    version_word(first_line(run_blood(cwd, ["--version"], env, false)))
+}
+
+/// Pure: the first word of a `blood --version` line that holds a `.` and no `/`, without a leading
+/// `v`; the whole line when no word does.
+priv fn version_word(line: str) -> str {
+    for word in line.split(" ") {
+        if word.contains(".") && !word.contains("/") {
+            if !word.starts_with("v") { return word.clone() }
+            let cut = try { word.strip_prefix("v")? }
+            if cut is .Ok(rest) { return rest }
+            return word.clone()
         }
-        at = end
     }
-    found
+    line.clone()
 }
 
 /// Pure: `(trait, sample type)` for each upstream derive the inventory applies: the traits named

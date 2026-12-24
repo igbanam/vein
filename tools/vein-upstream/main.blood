@@ -1,79 +1,269 @@
-/// Follows Blood releases: re-runs the kept probes and reports facts that changed, and records
-/// what a release looks like in a baseline file.
+/// Follows Blood releases: re-runs the kept probes and reports facts that changed, records what a
+/// release looks like in a baseline file, surveys what changed between two releases and says which
+/// Vein packages each change touches. The procedure is docs/upgrading-blood.md.
 namespace vein_upstream
 
-priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]\n       blood run vein_upstream.main -- baseline [--toolchain VERSION] [--out FILE]"
+priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]\n       blood run vein_upstream.main -- baseline [--toolchain VERSION] [--out FILE] [--symbols FILE]\n       blood run vein_upstream.main -- survey --to VERSION [--from FILE] [--symbols FILE] [--stand-ins FILE]\n       blood run vein_upstream.main -- impact"
 
-/// Runs the command named on the command line and returns the exit status: for `probes`, 0 when
-/// every probe matches its fact, 1 on a difference, 2 on a usage or I/O error, 3 when a probe is
-/// blocked and none differ; for `baseline`, 0 when the file is written and 2 on a usage or I/O error.
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.is_empty() || (args[0] != "probes" && args[0] != "baseline") {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
-    let toolchain: Option<str> = .None
-    let out: Option<str> = .None
+/// The options a command line may carry; each command reads the ones it accepts.
+priv struct Options {
+    toolchain: Option<str>
+    out: Option<str>
+    to: Option<str>
+    from: Option<str>
+    symbols: Option<str>
+    stand_ins: Option<str>
+}
+
+/// Pure: the options after the command word, or `.None` when one is unknown to `command`, lacks
+/// its value, or a required one is missing.
+priv fn parse_options(command: str, args: [str]) -> Option<Options> {
+    let o = Options { toolchain: .None, out: .None, to: .None, from: .None, symbols: .None, stand_ins: .None }
     let at: u64 = 1
     while at < args.len() {
-        if args[at] == "--toolchain" && at + 1 < args.len() {
-            toolchain = .Some(args[at + 1].clone())
-        } else if args[0] == "baseline" && args[at] == "--out" && at + 1 < args.len() {
-            out = .Some(args[at + 1].clone())
+        if at + 1 >= args.len() { return .None }
+        let flag = args[at]
+        let value: Option<str> = .Some(args[at + 1].clone())
+        if flag == "--toolchain" && (command == "probes" || command == "baseline") {
+            o.toolchain = value
+        } else if flag == "--out" && command == "baseline" {
+            o.out = value
+        } else if flag == "--symbols" && (command == "baseline" || command == "survey") {
+            o.symbols = value
+        } else if flag == "--to" && command == "survey" {
+            o.to = value
+        } else if flag == "--from" && command == "survey" {
+            o.from = value
+        } else if flag == "--stand-ins" && command == "survey" {
+            o.stand_ins = value
         } else {
-            std.sys.Stdio.eprintln(USAGE)
-            return 2
+            return .None
         }
         at = at + 2
     }
-    let status = try { if args[0] == "probes" { probes(toolchain)? } else { baseline(toolchain, out)? } } catch {
+    if command == "survey" && o.to is .None { return .None }
+    .Some(o)
+}
+
+/// Runs the command named on the command line and returns the exit status.
+///
+/// - `probes`: 0 when every probe matches its fact, 1 on a difference, 3 when a probe is blocked
+///   and none differ.
+/// - `baseline`: 0 when the file is written; 1 when no symbol was found at all (the inventory did
+///   not resolve), and nothing is written; 3 when `blood pkg update` failed, so every signature is
+///   blocked, and nothing is written.
+/// - `survey`: 0 with no findings and nothing blocked, 1 with findings, 3 with no findings but
+///   something blocked; `survey.json` and `survey.md` are written in every case.
+/// - `impact`: 0 when a survey was read.
+///
+/// Every command answers 2 on a usage or I/O error.
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let commands: Vec<str> = ["probes", "baseline", "survey", "impact"]
+    if args.is_empty() || !commands.contains(args[0]) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let command = args[0].clone()
+    let .Some(o) = parse_options(command, args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let status = try { run(command, o)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vein-upstream: ${args[0]} failed: I/O error")
+            std.sys.Stdio.eprintln("vein-upstream: $command failed: I/O error")
             2
         }
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("vein-upstream: ${args[0]} failed: a file is not valid text")
+            std.sys.Stdio.eprintln("vein-upstream: $command failed: a file is not valid text")
+            2
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("vein-upstream: $command failed: a JSON file is not in the expected shape")
             2
         }
     }
     status
 }
 
-/// Captures a baseline and writes it, by default to `plans/upstream/baseline-<version>.json`
-/// under the repository root. Prints one summary line.
-priv fn baseline(toolchain: Option<str>, out: Option<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run(command: str, o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let .Some(root) = find_root(std.sys.Fs.resolve(".")?) else {
         std.sys.Stdio.eprintln("vein-upstream: no workspace.blood in this folder or any folder above it")
         return 2
     }
-    let captured = capture(root, toolchain)?
+    if command == "probes" { return probes(root, o.toolchain)? }
+    if command == "baseline" { return baseline(root, o)? }
+    if command == "survey" { return survey(root, o)? }
+    impact_command(root)?
+}
+
+/// Captures a baseline and writes it, pretty-printed, by default to
+/// `plans/upstream/baseline-<version>.json` under the repository root. Prints one summary line.
+priv fn baseline(root: str, o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let table = symbols_table(o.symbols)?
+    let captured = capture(root, o.toolchain, table)?
     let known: u64 = 0
-    for pair in captured.signatures { if !pair.0.starts_with("derive:") { known = known + 1 } }
+    let blocked: u64 = 0
+    let reason: str = ""
+    for pair in captured.signatures {
+        if pair.0.starts_with("derive:") { continue }
+        if is_blocked(pair.1) {
+            blocked = blocked + 1
+            reason = pair.1.clone()
+        } else {
+            known = known + 1
+        }
+    }
+    if known == 0 && blocked > 0 {
+        std.sys.Stdio.eprintln("vein-upstream: $reason; no baseline is written")
+        return 3
+    }
     if known == 0 {
         std.sys.Stdio.eprintln("vein-upstream: no symbol was found; the inventory did not resolve, so no baseline is written")
         return 1
     }
-    let path = match out {
+    let path = match o.out {
         .Some(p) => p.clone()
         .None => std.path.join(root, "plans/upstream/baseline-${captured.toolchain}.json")
     }
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-    std.sys.write_text(path, "${std.json.encode(captured)}\n")?
-    let asked = symbols().len()
-    let missing = asked - known
-    say("baseline ${captured.toolchain}: $asked symbols asked, $missing missing, ${captured.probes.len()} probes, ${captured.guides.len()} guides; tracking ${calls().len()} calls and ${stand_ins().len()} stand-ins")?
+    std.sys.write_text(path, "${std.json.format_pretty(std.json.encode(captured))?}\n")?
+    let asked = table.len()
+    let missing = asked - known - blocked
+    say("baseline ${captured.toolchain}: $asked symbols asked, $missing missing, $blocked blocked, ${captured.probes.len()} probes, ${captured.guides.len()} guides; tracking ${calls().len()} calls and ${stand_ins().len()} stand-ins")?
+    for line in blocked_lines(captured.probes) { say(line)? }
     say("wrote $path")?
     0
 }
 
-/// Runs every kept probe, prints one line per probe, the differences and the blocked probes,
-/// and returns the exit status.
-priv fn probes(toolchain: Option<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(root) = find_root(std.sys.Fs.resolve(".")?) else {
-        std.sys.Stdio.eprintln("vein-upstream: no workspace.blood in this folder or any folder above it")
+/// Surveys what changed between the `--from` baseline (by default the pinned toolchain's) and
+/// `--to`, writes `plans/upstream/<from>-<to>/survey.json` and `survey.md`, and prints a summary.
+priv fn survey(root: str, o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let to = o.to ?? ""
+    let workspace = std.sys.Fs.read_text(std.path.join(root, "workspace.blood"))?
+    let from_path = match o.from {
+        .Some(p) => p.clone()
+        .None => std.path.join(root, "plans/upstream/baseline-${pinned_toolchain(workspace)}.json")
+    }
+    let before = std.json.decode<Baseline>(std.sys.Fs.read_text(from_path)?)?
+    let from = before.toolchain.clone()
+    let table = symbols_table(o.symbols)?
+    let watched = stand_ins_table(o.stand_ins)?
+    say("survey $from to $to: capturing $to")?
+    let after = capture(root, .Some(to.clone()), table)?
+    let blocked: Vec<str> = []
+    for (key, value) in before.signatures { if is_blocked(value) { blocked.push("$from signature $key: $value") } }
+    for (key, value) in after.signatures { if is_blocked(value) { blocked.push("$to signature $key: $value") } }
+    for (key, value) in after.caps { if is_blocked(value) { blocked.push("$to caps $key: $value") } }
+    for (key, value) in after.guides { if is_blocked(value) { blocked.push("$to guide $key: $value") } }
+    for line in blocked_lines(before.probes) { blocked.push("$from probe $line") }
+    for line in blocked_lines(after.probes) { blocked.push("$to probe $line") }
+    say("survey $from to $to: listing public names")?
+    let older = names_under(root, from)?
+    let newer = names_under(root, to)?
+    let new_symbols: Vec<str> = []
+    if older is .Err(why) { blocked.push(why.clone()) }
+    if newer is .Err(why) { blocked.push(why.clone()) }
+    if older is .Ok(a) && newer is .Ok(b) { new_symbols = added_names(a, b) }
+    let findings = diff(before, after, new_symbols, facts(), calls(), watched, table)
+    say("survey $from to $to: checking, linting and testing a copy of the workspace")?
+    let (breaks, unbuilt) = workspace_breaks(root, workspace, Upgrade { from: from.clone(), to: to.clone() })?
+    for f in breaks { findings.push(copy_of(f)) }
+    for line in unbuilt { blocked.push(line.clone()) }
+    let ordered = by_class(findings)
+    let dir = std.path.join(root, "plans/upstream/$from-$to")
+    std.sys.Fs.make_dir_all(dir)?
+    let written = Survey { from: from.clone(), to: to.clone(), findings: ordered, blocked: blocked.clone() }
+    std.sys.write_text(std.path.join(dir, "survey.json"), "${std.json.format_pretty(std.json.encode(written))?}\n")?
+    let md = report(written.findings, from, to)
+    if !written.blocked.is_empty() {
+        md.push("\n## Blocked (${written.blocked.len()})\n\nNot compared, because a tool run failed. Never read these as changes; re-run when the cause is fixed.\n\n")
+        for line in written.blocked { md.push("- ${one_line(line)}\n") }
+    }
+    std.sys.write_text(std.path.join(dir, "survey.md"), md)?
+    say("survey $from to $to: ${written.findings.len()} findings, ${written.blocked.len()} blocked")?
+    say("wrote $dir/survey.md")?
+    if !written.findings.is_empty() { return 1 }
+    if !written.blocked.is_empty() { return 3 }
+    0
+}
+
+/// Reads the latest survey under `plans/upstream` and prints one line per package it touches.
+priv fn impact_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let base = std.path.join(root, "plans/upstream")
+    let surveys: Vec<str> = []
+    for entry in std.sys.Fs.list(base)? {
+        if entry.kind is .Dir && std.sys.Fs.exists(std.path.join(std.path.join(base, entry.name), "survey.json"))? {
+            surveys.push(entry.name.clone())
+        }
+    }
+    let .Some(latest) = latest_survey(surveys) else {
+        std.sys.Stdio.eprintln("vein-upstream: no survey under plans/upstream; run the survey command first")
         return 2
     }
+    let read = std.json.decode<Survey>(std.sys.Fs.read_text(std.path.join(std.path.join(base, latest), "survey.json"))?)?
+    say("impact of plans/upstream/$latest (${read.findings.len()} findings, ${read.blocked.len()} blocked)")?
+    for (package, subjects) in impact(read.findings) { say("$package: ${joined(subjects, "; ")}")? }
+    0
+}
+
+/// Pure: the survey folder (`<from>-<to>`) with the highest `to` version, then the highest `from`.
+priv fn latest_survey(names: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    for name in names {
+        let ends = name.split("-")
+        if ends.len() != 2 { continue }
+        let replace = match best {
+            .None => true
+            .Some(b) => {
+                let old = b.split("-")
+                let by_to = version_order(ends[1], old[1])
+                by_to > 0 || (by_to == 0 && version_order(ends[0], old[0]) > 0)
+            }
+        }
+        if replace { best = .Some(name.clone()) }
+    }
+    best
+}
+
+/// Pure: 1, 0 or -1 as dotted version `a` is above, equal to or below `b`; a part that is not a
+/// number counts as 0.
+priv fn version_order(a: str, b: str) -> i64 {
+    let x = a.split(".")
+    let y = b.split(".")
+    let n = if x.len() > y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        let p = if i < x.len() { number(x[i]) } else { 0 }
+        let q = if i < y.len() { number(y[i]) } else { 0 }
+        if p > q { return 1 }
+        if p < q { return -1 }
+    }
+    0
+}
+
+priv fn number(part: str) -> u64 {
+    let parsed = try { std.num.parse_u64(part)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    parsed
+}
+
+/// The symbols table: the built-in one, or the JSON file named, of the same shape.
+priv fn symbols_table(file: Option<str>) -> Vec<Symbol> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(path) = file else { return symbols() }
+    std.json.decode<Vec<Symbol>>(std.sys.Fs.read_text(path)?)?
+}
+
+/// The stand-ins table: the built-in one, or the JSON file named, of the same shape.
+priv fn stand_ins_table(file: Option<str>) -> Vec<StandIn> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(path) = file else { return stand_ins() }
+    std.json.decode<Vec<StandIn>>(std.sys.Fs.read_text(path)?)?
+}
+
+/// Runs every kept probe, prints one line per probe, the differences and the blocked probes,
+/// and returns the exit status.
+priv fn probes(root: str, toolchain: Option<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let all = facts()
     let results: Vec<ProbeResult> = []
     for fact in all {

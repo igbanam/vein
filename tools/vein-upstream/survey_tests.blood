@@ -1,0 +1,166 @@
+namespace vein_upstream
+
+priv fn base(move sigs: Vec<(str, str)>, move probes: Vec<ProbeResult>) -> Baseline {
+    Baseline { toolchain: "a", signatures: sigs, caps: [], probes, guides: [] }
+}
+priv fn one_symbol() -> Vec<Symbol> { [Symbol { path: "sql.sqlite.Memory", used_by: ["vein.testing"] }] }
+priv fn classes(fs: Vec<Finding>) -> Vec<Class> { [f.class for f in fs] }
+
+test "identical baselines produce no findings" {
+    let b = base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], [])
+    assert diff(b, b, [], [], [], [], one_symbol()).is_empty()
+}
+
+test "a symbol missing from the newer baseline is a break naming its users" {
+    let fs = diff(base([("sql.sqlite.Memory", "x")], []), base([], []), [], [], [], [], one_symbol())
+    assert classes(fs) == [Class.Break]
+    assert fs[0].touches == ["vein.testing"]
+}
+
+test "a changed signature is a break carrying both texts" {
+    let fs = diff(base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], []),
+                  base([("sql.sqlite.Memory", "pub layer Memory: sql.Db needs { std.sys.Clock }")], []),
+                  [], [], [], [], one_symbol())
+    assert fs[0].before.contains("sql.Db")
+    assert fs[0].after.contains("std.sys.Clock")
+}
+
+test "a probe that changed outcome is a flipped fact touching the calls that rest on it" {
+    let facts = [Fact { id: "F18", probe: "sealed_field_read", stage: .Check, outcome: .Passes, diagnostic: "" }]
+    let calls = [Call { id: "C4", rests_on: ["F18"], packages: ["vein.record"] }]
+    let before = base([], [ProbeResult { probe: "sealed_field_read", outcome: .Passes, diagnostic: "" }])
+    let after = base([], [ProbeResult { probe: "sealed_field_read", outcome: .Refused, diagnostic: "sealed_field_read" }])
+    let fs = diff(before, after, [], facts, calls, [], [])
+    assert classes(fs) == [Class.FactFlipped]
+    assert fs[0].touches.contains("C4")
+    assert fs[0].touches.contains("vein.record")
+}
+
+test "a blocked probe is never a flipped fact" {
+    let facts = [Fact { id: "F18", probe: "p", stage: .Check, outcome: .Passes, diagnostic: "" }]
+    let before = base([], [ProbeResult { probe: "p", outcome: .Passes, diagnostic: "" }])
+    let after = base([], [ProbeResult { probe: "p", outcome: .Blocked, diagnostic: "" }])
+    assert diff(before, after, [], facts, [], [], []).is_empty()
+}
+
+test "a new upstream name matching a watch term overtakes the stand-in" {
+    let stand = [StandIn { name: "static files", package: "vein.web", watch: ["serve_file"] }]
+    let fs = diff(base([], []), base([], []), ["http.serve_file"], [], [], stand, [])
+    assert classes(fs) == [Class.StandInOvertaken]
+    assert fs[0].touches == ["vein.web"]
+}
+
+test "a guide whose text changed is a convention finding" {
+    let before = Baseline { toolchain: "a", signatures: [], caps: [], probes: [], guides: [("naming", "aaa")] }
+    let after = Baseline { toolchain: "b", signatures: [], caps: [], probes: [], guides: [("naming", "bbb")] }
+    assert classes(diff(before, after, [], [], [], [], [])) == [Class.Convention]
+}
+
+test "a package asking for more capabilities is a capability finding" {
+    let before = Baseline { toolchain: "a", signatures: [], caps: [("sql", "Clock")], probes: [], guides: [] }
+    let after = Baseline { toolchain: "b", signatures: [], caps: [("sql", "Clock, Fs")], probes: [], guides: [] }
+    assert classes(diff(before, after, [], [], [], [], [])) == [Class.Capability]
+}
+
+test "an entry that could not be captured on either side is never a finding" {
+    let before = Baseline { toolchain: "a", signatures: [("sql.sqlite.Memory", "blocked: pkg update failed")], caps: [("sql", "Clock")], probes: [], guides: [("naming", "aaa")] }
+    let after = Baseline { toolchain: "b", signatures: [("sql.sqlite.Memory", "pub layer Memory: sql.Db")], caps: [("sql", "blocked: pkg info failed")], probes: [], guides: [("naming", "blocked: guide failed")] }
+    assert diff(before, after, [], [], [], [], one_symbol()).is_empty()
+    let gone = Baseline { toolchain: "b", signatures: [], caps: [], probes: [], guides: [] }
+    assert diff(after, gone, [], [], [], [], one_symbol()).len() == 1
+    let blocked_after = Baseline { toolchain: "b", signatures: [("sql.sqlite.Memory", "blocked: no answer")], caps: [], probes: [], guides: [] }
+    assert diff(after, blocked_after, [], [], [], [], one_symbol()).is_empty()
+}
+
+test "a new name that matches no watch term overtakes nothing" {
+    let stand = [StandIn { name: "SMTP client", package: "vein.mail.smtp", watch: ["smtp"] }]
+    assert diff(base([], []), base([], []), ["http.serve_file"], [], [], stand, []).is_empty()
+}
+
+test "the report groups findings under one heading per class and says when there are none" {
+    let fs = [
+        Finding { class: .Convention, subject: "naming", before: "aaa", after: "bbb", touches: [] }
+        Finding { class: .Break, subject: "std.sync.Mutex.with_try", before: "pub fn Mutex.with_try", after: "(absent)", touches: ["vein.web"] }
+    ]
+    let md = report(fs, "0.0.19", "0.0.22")
+    assert md.contains("0.0.19")
+    assert md.contains("0.0.22")
+    assert md.contains("## Break")
+    assert md.contains("## Convention")
+    assert !md.contains("## Capability")
+    assert md.contains("std.sync.Mutex.with_try")
+    let breaks = md.find("## Break")?
+    let conventions = md.find("## Convention")?
+    assert breaks < conventions
+    assert report([], "0.0.22", "0.0.22").contains("No findings")
+}
+
+test "impact lists each touched package once with the subjects that touch it, leaving out call ids" {
+    let fs = [
+        Finding { class: .Break, subject: "a", before: "", after: "", touches: ["vein.web", "vein.testing"] }
+        Finding { class: .FactFlipped, subject: "F18 b", before: "", after: "", touches: ["C4", "vein.web"] }
+    ]
+    let lines = impact(fs)
+    assert lines.len() == 2
+    assert lines[0].0 == "vein.testing"
+    assert lines[1].0 == "vein.web"
+    assert lines[1].1 == ["a", "F18 b"]
+}
+
+test "public names are read from the pub lines blood map prints, qualified by their package" {
+    let out = ".blood/pkgs/abc/algebra.blood:\n  impl r#std.r#Eq for r#MethodSet\n  pub struct MethodSet\n  pub fn MethodSet.all_standard() -> MethodSet\n  pub fn serve_file( root: std.path.OsPath ) -> Response\n  pub shareable service Fs default SystemFs\n  pub const ACCEPT_BUDGET: u64 = 3\n"
+    let names = public_names("http", out)
+    assert names == ["http.MethodSet", "http.MethodSet.all_standard", "http.serve_file", "http.Fs", "http.ACCEPT_BUDGET"]
+}
+
+test "failing workspace output is attributed to the deepest package folder it names" {
+    let packages = [("pkg/vein/web", "vein.web"), ("pkg/vein/web/record", "vein.web.record"), ("apps/vein", "vein")]
+    let out = "[load] rejected unbound_name: nope is not bound (pkg/vein/web/record/r.blood) at pkg/vein/web/record/r.blood:4:23\n --> pkg/vein/web/record/r.blood:4:23\n  fail cases=1: assert failed in x (apps/vein/main_tests.blood:2)\n"
+    let failing = failing_packages(out, packages)
+    assert failing.len() == 2
+    assert failing[0].0 == "vein.web.record"
+    assert failing[0].1.contains("unbound_name")
+    assert failing[1].0 == "vein"
+}
+
+test "a survey file survives a round trip through json" {
+    let s = Survey { from: "0.0.19", to: "0.0.22", findings: [Finding { class: .StandInOvertaken, subject: "static files", before: "", after: "http.serve_file", touches: ["vein.web"] }], blocked: ["F1 p: blocked: no network"] }
+    let back = std.json.decode<Survey>(std.json.encode(s))?
+    assert back.findings[0].class == Class.StandInOvertaken
+    assert back.blocked.len() == 1
+}
+
+test "a flipped fact names the fact and probe and spells out both outcomes" {
+    let facts = [Fact { id: "F17", probe: "static_file", stage: .Check, outcome: .Passes, diagnostic: "" }]
+    let before = base([], [ProbeResult { probe: "static_file", outcome: .Refused, diagnostic: "unbound_name" }])
+    let after = base([], [ProbeResult { probe: "static_file", outcome: .Passes, diagnostic: "" }])
+    let fs = diff(before, after, [], facts, [], [], [])
+    assert fs[0].subject == "F17 static_file"
+    assert fs[0].before == "Refused: unbound_name"
+    assert fs[0].after == "Passes"
+}
+
+test "the latest survey is the one reaching the highest version, then starting from the highest" {
+    assert latest_survey(["0.0.19-0.0.22", "0.0.22-0.0.22", "0.0.9-0.0.10"]) == .Some("0.0.22-0.0.22")
+    assert latest_survey(["0.0.22-0.0.23", "0.0.22-0.0.22"]) == .Some("0.0.22-0.0.23")
+    assert latest_survey([]) is .None
+}
+
+test "new names are those the newer listing has and the older lacks, each once" {
+    assert added_names(["http.a", "http.b"], ["http.c", "http.a", "http.c"]) == ["http.c"]
+}
+
+test "the workspace pin is read and replaced" {
+    let ws = "Workspace {\n    members: [\"pkg/**\"]\n    toolchain: \"0.0.22\"\n}\n"
+    assert pinned_toolchain(ws) == "0.0.22"
+    assert pinned_toolchain(repinned(ws, "0.0.23")) == "0.0.23"
+    assert repinned(ws, "0.0.23").contains("members: [\"pkg/**\"]")
+}
+
+test "only a command's own options are accepted, and survey needs a target version" {
+    assert parse_options("survey", ["survey", "--to", "0.0.22", "--stand-ins", "s.json"]) is .Some(_)
+    assert parse_options("survey", ["survey", "--from", "b.json"]) is .None
+    assert parse_options("probes", ["probes", "--out", "x"]) is .None
+    assert parse_options("baseline", ["baseline", "--symbols"]) is .None
+    assert parse_options("baseline", ["baseline", "--symbols", "s.json", "--toolchain", "0.0.19"]) is .Some(_)
+}
