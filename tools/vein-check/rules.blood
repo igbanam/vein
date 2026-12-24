@@ -104,34 +104,69 @@ pub fn check_file_name(path: str) -> Vec<Finding> {
     out
 }
 
-/// Reports every `std.crypto.<name>(` call whose name takes a key, secret, nonce, salt or password,
-/// unless the file is inside `pkg/vein/crypto/`. Comment lines are skipped.
+/// Reports every use of a function that takes a key, secret, nonce, salt or password, unless the
+/// file is inside `pkg/vein/crypto/` (design 5: anything that uses a key lives in `vein.crypto`).
+/// That is any `std.crypto` function not on the unkeyed list, and the keyed `std.hash` BLAKE3
+/// modes. A use is a call (`name(`) or the function named as a value (`let f = std.crypto.name`);
+/// a capitalised last segment with no call is a type name (`std.crypto.AeadError`) and is left
+/// alone. Comment lines are skipped.
 pub fn check_source(path: str, text: str) -> Vec<Finding> {
     let out: Vec<Finding> = []
     if path.starts_with("pkg/vein/crypto/") { return out }
     let unkeyed = unkeyed_crypto()
-    let prefix = "std.crypto."
+    let keyed_hash = keyed_hashes()
     let line_no: u64 = 0
     for line in text.lines() {
         line_no += 1
         if line.trim().starts_with("//") { continue }
-        let from: u64 = 0
-        while true {
-            let at = std.text.find_from(line, prefix, from) ?? line.len()
-            if at >= line.len() { break }
-            let start = at + prefix.len()
-            let end = start
-            while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
-            if end < line.len() && line.byte(end) == '(' && end > start {
-                let called = line[start..end].clone()
-                if !unkeyed.contains(called.clone()) {
-                    out.push(finding(.KeyedCrypto, path, "line $line_no calls std.crypto.$called; keyed crypto belongs in vein.crypto"))
+        for prefix in ["std.crypto.", "std.hash."] {
+            for used in uses_after(line, prefix) {
+                let keyed = if prefix == "std.crypto." { !unkeyed.contains(used.clone()) } else { keyed_hash.contains(used.clone()) }
+                if keyed {
+                    out.push(finding(.KeyedCrypto, path, "line $line_no uses $prefix$used; keyed crypto belongs in vein.crypto"))
                 }
             }
-            from = end
         }
     }
     out
+}
+
+/// The function names used after each `prefix` in `line`: called, or named as a value. A name whose
+/// last segment starts with a capital letter and is not called is a type and is skipped.
+priv fn uses_after(line: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(line, prefix, from) ?? line.len()
+        if at >= line.len() { break }
+        let start = at + prefix.len()
+        let end = start
+        while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
+        // A trailing `.` belongs to the sentence or a field access, not to the name.
+        let last = end
+        while last > start && line.byte(last - 1) == '.' { last -= 1 }
+        if last > start {
+            let name = line[start..last].clone()
+            let called = end < line.len() && line.byte(end) == '('
+            if called || !is_type_name(name) { out.push(name) }
+        }
+        from = if end > at { end } else { at + 1 }
+    }
+    out
+}
+
+/// Whether the last `.` segment of `name` starts with an ASCII capital letter.
+priv fn is_type_name(name: str) -> bool {
+    let cut = if last_dot(name) is .Some(i) { i + 1 } else { 0 }
+    cut < name.len() && name.byte(cut) >= 'A' && name.byte(cut) <= 'Z'
+}
+
+priv fn last_dot(name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { found = .Some(i) }
+    }
+    found
 }
 
 priv fn is_name_byte(c: u8) -> bool {
