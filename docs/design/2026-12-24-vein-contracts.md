@@ -1,6 +1,6 @@
 # Vein: package contracts
 
-Status: draft for owner approval, companion to `2026-12-24-vein-design.md`
+Status: frozen at wave 0, compiling; companion to `2026-12-24-vein-design.md`
 Date: 2026-12-24
 
 This document lists the seams between packages: manifests, services, layers, core types, error
@@ -10,11 +10,10 @@ enums and derives. Parallel work packages code against these and nothing else.
 
 - **Names and shapes are normative.** Service names, operation names, layer names, type names,
   error variants and derive names are the contract.
-- **Signatures are the intended shape, not yet compiled.** Work package WP-02 lands every seam
-  here as compiling Blood with stub layers, before fan-out. If the compiler refuses a shape,
-  WP-02 records a ruling in `plans/wp/ledger.md` and updates this file in the same commit.
-  WP-04 may amend seams once more after the runtime spikes. After wave 0, this file changes
-  only by a lead ruling.
+- **Signatures compile.** WP-02 landed every seam here as compiling Blood with stub layers,
+  and WP-04 amended seams after the runtime spikes; where the compiler refused a shape, the
+  ruling is in `plans/wp/ledger.md`. The file is frozen at the end of wave 0 and changes only
+  by a lead ruling.
 - Everything follows the Blood style guide and Lexicon: `pub`/`priv` on every item, effects
   after the return type, `Service.Impl` layer names, one `Error` per package, `Options` for
   per-call choices and `Config` for long-lived settings, `mut out` last on sinks, no `get_`
@@ -126,6 +125,9 @@ pub layer Secrets.Memory(move pairs: Vec<(str, str)>): Secrets
 pub fn credentials_open(root: str, key: vein.crypto.MasterKey) -> str needs { std.sys.Fs } fails { Error }
 pub fn credentials_save(root: str, key: vein.crypto.MasterKey, plain: str) needs { std.sys.Fs, std.sys.Random } fails { Error }
 pub fn master_key(root: str) -> vein.crypto.MasterKey needs { std.sys.Fs, std.sys.Env } fails { Error }
+/// The rotation list for `vein.crypto.Keys.Live`, from the text `credentials_open` returns:
+/// `secret_key_base` first, then `secret_key_base_previous` in order (ruling P44).
+pub fn key_ring(credentials: str) -> Vec<vein.crypto.MasterKey> fails { Error }
 
 /// The admin commands every app binary answers.
 @derive(cli.Command)
@@ -152,6 +154,13 @@ pub enum CredentialsCommand { Show, Fetch(FetchArgs) }
 pub struct FetchArgs { @cli.Command(positional: true) pub key: str }
 pub fn Command.parse(args: [std.bytes.Bytes]) -> Command fails { cli.Usage }
 ```
+
+The kernel decrypts credentials with the key directly: `credentials_open` reads
+`config/credentials.enc` and opens it with `vein.crypto.MasterKey.open(key, "vein.credentials",
+...)`; `credentials_save` seals with `MasterKey.seal` under the same purpose. No `Keys` layer
+exists yet at that point, because `Keys.Live` takes its keys from the credentials: `main` reads
+the master key, opens the credentials, and passes `key_ring(credentials)` to `Keys.Live`
+(ruling P44).
 
 The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
 its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
@@ -202,6 +211,12 @@ pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
+/// A key from secret text of at least 32 bytes (`secret_key_base`): HKDF-SHA-256; shorter fails `WeakSecret`.
+pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
+/// Key-direct AEAD for the kernel's credentials file, before any `Keys` layer exists (ruling P44).
+/// Same format as `Keys.seal`; the key is borrowed, never moved.
+pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
+pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
@@ -392,8 +407,10 @@ namespace vein.i18n
 pub enum Error { BadLocaleFile { path: str, at: u64 }, BadTag { tag: str } }
 
 /// A validated BCP 47 language tag ("en", "pt-BR").
+@derive(Eq, Show)
 pub struct Tag { priv text: str }
 pub fn Tag.parse(text: str) -> Tag fails { Error }
+pub fn Tag.as_str(t: Tag) -> view str                                    // the hidden field's accessor (F18)
 
 @derive(Copy, Eq, Show)
 pub enum Plural { Zero, One, Two, Few, Many, Other }
@@ -509,8 +526,19 @@ pub enum Error {
     Database(sql.Error)
 }
 
+/// A UTC instant as a column value: nanoseconds since the epoch (ruling P47). `sql.Table`
+/// refuses a `std.time.Timestamp` field, and neither type is Vein's, so models use this.
+@derive(Copy, Eq, Show)
+pub struct Time { pub ns: i64 }
+pub fn Time.from_timestamp(t: std.time.Timestamp) -> Time
+pub fn Time.to_timestamp(t: Time) -> std.time.Timestamp
+pub fn Time.now() -> Time needs { std.sys.Clock }
+impl sql.ToVal for Time
+impl sql.FromVal for Time
+impl sql.Param for Time
+
 pub struct ModelAttrs {
-    pub timestamps: bool = true        // created_at, updated_at
+    pub timestamps: bool = true        // created_at, updated_at, both `Time`
     pub lock: bool = false             // lock_version
     pub unique: str = ""               // "index_name:field,index_name:field"
 }
@@ -639,6 +667,7 @@ namespace vein.web
 
 pub enum Error { BadParams { issues: Vec<str> }, Forbidden, TooLarge, CookieOverflow }
 impl http.Status for Error                           // 400, 403, 413, 500 in that order
+// A failed CSRF check is not an `Error`: `Visit.refusal` answers it with 422 (design 9.8).
 
 pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
@@ -658,6 +687,7 @@ pub struct Config {
     pub json_errors: bool = false                    // always answer errors as JSON (API-only apps)
     pub diagnostics: bool = false                    // detailed error pages (development)
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
+    pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
@@ -710,7 +740,7 @@ pub struct Visit.State { priv ... }
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
-/// A response to send instead of dispatching (failed CSRF check).
+/// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag
 // The live layers, one per service, each over the same `Visit.share()` handle.
@@ -747,6 +777,7 @@ pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> h
 
 // Parameters
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
+@derive(Copy)
 pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub max_bytes: u64 = 8_388_608 }
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }

@@ -1,5 +1,7 @@
 # Spike S4: the process model for web, jobs and live updates
 
+> Evidence for ruling S4 at Blood 0.0.22. Not run by the gates; may stop building as pkg/ and examples/ change. Not current guidance.
+
 **Question.** Design C23 runs one reactor per process with handlers inline, more processes on
 the same socket or queue for throughput, and live updates fed from the server tick. Measured
 here: (a) the skeleton as is; (b) two and four processes sharing the port; (c) the same handler

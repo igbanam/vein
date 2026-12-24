@@ -1,5 +1,7 @@
 # Spike S3: asset embedding (WP-04, Task 11)
 
+> Evidence for ruling S3 at Blood 0.0.22. Not run by the gates; may stop building as pkg/ and examples/ change. Not current guidance.
+
 ## Question
 
 Can generated Blood source embed the vendored assets as byte constants with acceptable build
@@ -101,7 +103,7 @@ plain); the other variants stay within 860 to 916 MiB.
 `.clone()`, is refused with `view_escapes` ("the view is kept past what it borrows"). An owned
 field works: `bytes: Vec<u8>` filled at start-up from the constant (one copy of the assets when
 the process starts). This spike's accessors, which append each constant to a
-`std.bytes.Bytes`, work too.
+`std.bytes.Bytes`, work too. Contracts 15 was amended to `Embedded.bytes: Vec<u8>` (ruling P38).
 
 ## Answer
 
@@ -109,4 +111,5 @@ Yes. Embedding Turbo, Stimulus and a 100 KiB stylesheet costs 1.05× (text form)
 (`\xNN` form) of the plain cold release build; about 2 MiB costs 0.99× to 1.23×. All are well
 inside the 2× limit, and peak memory does not change measurably. `Manifest.Embedded` stays.
 `embed_source` should write UTF-8 assets as escaped `str` constants and other files as
-`b"\xNN"` constants, and `Embedded.bytes` needs an owned type (see the seam finding).
+`b"\xNN"` constants, and `Embedded.bytes` needs an owned type (see the seam finding); contracts
+15 was amended to `Embedded.bytes: Vec<u8>` (ruling P38).
