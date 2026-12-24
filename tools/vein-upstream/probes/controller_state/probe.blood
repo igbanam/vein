@@ -1,0 +1,81 @@
+// F5: controllers are `@derive(http.Api)` services, one mounted under the other. Both read and
+// change per-request state supplied by a layer over `Shared<Mutex<T>>`, and the root reads that
+// state back after the action and answers with it in a header.
+namespace controller_state
+
+pub struct Visit {
+    pub user: str
+    pub touches: u64
+}
+
+pub service Current {
+    fn user() -> str
+    fn touch()
+}
+
+pub layer Current.Live(move state: Shared<Mutex<Visit>>): Current {
+    fn user() -> str { state.with_mutex { v => v.user.clone() } }
+    fn touch() { state.with_mutex { v => v.touches += 1 } }
+}
+
+@derive(http.Api)
+pub service Posts {
+    @http.get(path: "/{id}")
+    fn show(id: u64) -> http.Response
+}
+
+pub layer Posts.Live: Posts needs { Current } {
+    fn show(id: u64) -> http.Response {
+        Current.touch()
+        http.Response.text(200, "post $id for ${Current.user()}\n")
+    }
+}
+
+@derive(http.Api)
+pub service Site {
+    @http.mount(path: "/posts")
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response
+}
+
+pub layer Site.Live: Site needs { Posts, Current } {
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response {
+        Current.touch()
+        Posts.handle(mut r)
+    }
+}
+
+pub fn site_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let _ = Site.Routes.register(mut b, 0)?
+    b.compile()?
+}
+
+pub layer Site.Web: http.App fails { http.RouteConflict } {
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*path", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let state = Shared.new_mutex(Visit { user: "ada", touches: 0 })
+        let reply = provide { Current.Live(state.share()), Posts.Live, Site.Live, Site.App } {
+            http.dispatch(router, mut req)
+        }
+        let touches = state.with_mutex { v => v.touches }
+        Shared.release_mutex(move state)
+        reply.with_header("X-Touches", "$touches")
+    }
+}
+
+test "a mounted controller reads the request state" {
+    provide { Site.Web } {
+        assert http.call(.Get, "/posts/7").status == 200
+    }
+}
+
+test "the root reads back the state both controllers changed" {
+    provide { Site.Web } {
+        assert http.call(.Get, "/posts/7").header("X-Touches") == .Some("2")
+    }
+}

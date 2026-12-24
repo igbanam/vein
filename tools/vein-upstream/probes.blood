@@ -1,0 +1,237 @@
+/// The kept probes: what a Blood fact says, what its probe did, and whether the two agree.
+namespace vein_upstream
+
+/// `Blocked` means the probe could not run (no package cache, no network, toolchain missing).
+/// It is never read as a changed fact.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Outcome { Passes, Refused, Blocked }
+
+/// Where a probe's verdict comes from: locking its manifest, checking it, or running its tests.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Stage { Lock, Check, Test }
+
+/// A fact from design section 3 and the kept probe that demonstrates it. `diagnostic` is text
+/// the tool's output must contain when the outcome is `Refused`.
+pub struct Fact { pub id: str, pub probe: str, pub stage: Stage, pub outcome: Outcome, pub diagnostic: str = "" }
+
+@derive(std.Json)
+pub struct ProbeResult { pub probe: str, pub outcome: Outcome, pub diagnostic: str }
+
+/// What `blood pkg lock` prints once every dependency is fetched and verified, even when there
+/// are none.
+priv const LOCKED: str = "verified dependencies"
+
+/// Pure: the verdict for one probe from the tool output of its stage.
+pub fn classify(fact: Fact, lock_output: str, check_json: str, test_output: str) -> ProbeResult {
+    let verdict = match fact.stage {
+        .Lock => lock_verdict(fact.diagnostic, lock_output)
+        .Check => if lock_output.contains(LOCKED) { check_verdict(check_json) } else { blocked(lock_output) }
+        .Test => if lock_output.contains(LOCKED) { test_verdict(test_output) } else { blocked(lock_output) }
+    }
+    let (outcome, diagnostic) = verdict
+    ProbeResult { probe: fact.probe.clone(), outcome, diagnostic }
+}
+
+/// A probe that could not run, with the last line of what the tool printed: the line that
+/// usually says why.
+priv fn blocked(output: str) -> (Outcome, str) {
+    (.Blocked, last_line(output))
+}
+
+priv fn lock_verdict(expected: str, output: str) -> (Outcome, str) {
+    if !expected.is_empty() && output.contains(expected) { return (.Refused, line_with(output, expected)) }
+    if output.contains(LOCKED) { return (.Passes, "") }
+    blocked(output)
+}
+
+/// `blood --json check` answers one object whose `ok` says whether the package checked clean
+/// and whose `diagnostics` lists the refusals as strings.
+priv fn check_verdict(json: str) -> (Outcome, str) {
+    let verdict = try { read_check(json)? } catch { std.json.Bad { .. } => blocked(json) }
+    verdict
+}
+
+priv fn read_check(json: str) -> (Outcome, str) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(json))
+    if doc.field("ok")?.as_bool()? { return (.Passes, "") }
+    let diagnostics = doc.field("diagnostics")?
+    let first = diagnostics.index(0) catch { std.json.Bad { .. } => { return (.Refused, "") } }
+    (.Refused, first_line(first.as_str()?))
+}
+
+/// `blood test` ends with a summary line of `key=count` words, such as
+/// `listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0`.
+priv fn test_verdict(output: str) -> (Outcome, str) {
+    let summary = summary_line(output)
+    if summary.is_empty() { return blocked(output) }
+    let words = summary.split(" ")
+    if words.contains("failed=0") && words.contains("refused=0") && !words.contains("executed=0") {
+        return (.Passes, "")
+    }
+    let rejected = line_with(output, "rejected ")
+    (.Refused, if rejected.is_empty() { summary } else { rejected })
+}
+
+priv fn summary_line(output: str) -> str {
+    let found: str = ""
+    for line in output.lines() {
+        if line.contains("failed=") && line.contains("refused=") { found = line.trim() }
+    }
+    found
+}
+
+/// The first line of `output` containing `text`, or "" when none does.
+priv fn line_with(output: str, text: str) -> str {
+    for line in output.lines() {
+        if line.contains(text) { return line.trim() }
+    }
+    ""
+}
+
+priv fn last_line(output: str) -> str {
+    let found: str = ""
+    for line in output.lines() {
+        if !line.trim().is_empty() { found = line.trim() }
+    }
+    found
+}
+
+priv fn first_line(output: str) -> str {
+    for line in output.lines() {
+        if !line.trim().is_empty() { return line.trim() }
+    }
+    ""
+}
+
+/// One line per probe whose result differs from its fact. `Blocked` results are listed
+/// separately and are never differences.
+pub fn compare(facts: [Fact], results: [ProbeResult]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for fact in facts {
+        let .Some(result) = result_for(results, fact.probe) else {
+            lines.push("${fact.id} ${fact.probe}: no result")
+            continue
+        }
+        if result.outcome is .Blocked { continue }
+        if result.outcome != fact.outcome {
+            lines.push("${fact.id} ${fact.probe}: expected ${std.text.show(fact.outcome)}, got ${std.text.show(result.outcome)} ${result.diagnostic}")
+            continue
+        }
+        if fact.outcome is .Refused && fact.diagnostic.is_empty() {
+            lines.push("${fact.id} ${fact.probe}: refused with no diagnostic recorded: ${result.diagnostic}")
+            continue
+        }
+        if fact.outcome is .Refused && !result.diagnostic.contains(fact.diagnostic) {
+            lines.push("${fact.id} ${fact.probe}: refused for another reason: ${result.diagnostic}")
+        }
+    }
+    lines
+}
+
+priv fn result_for(results: [ProbeResult], probe: str) -> Option<ProbeResult> {
+    for r in results {
+        if r.probe == probe {
+            return .Some(ProbeResult { probe: r.probe.clone(), outcome: r.outcome, diagnostic: r.diagnostic.clone() })
+        }
+    }
+    .None
+}
+
+/// One line per probe that could not run.
+pub fn blocked_lines(results: [ProbeResult]) -> Vec<str> {
+    [ "${r.probe}: blocked: ${r.diagnostic}" for r in results if r.outcome is .Blocked ]
+}
+
+/// How long one `blood` step may run before it is killed and the probe counts as blocked.
+priv const STEP_TIMEOUT_NS: u64 = 900_000_000_000
+
+/// Copies the probe folder to a fresh temporary directory outside the workspace and runs
+/// `blood pkg lock`, `blood --json check`, `blood test` there, under `toolchain` when given.
+pub fn run_probe(root: str, fact: Fact, toolchain: Option<str>) -> ProbeResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
+{
+    let source = std.path.join(std.path.join(root, "tools/vein-upstream/probes"), fact.probe)
+    let temp = std.test.TempDir.with_prefix("vein-probe")?
+    let copy = std.path.join(temp.path(), fact.probe)
+    let copied = try { copy_tree(source, copy)? }
+    if copied is .Err(e) {
+        temp.close_quiet()
+        fail e
+    }
+    let env = child_env(toolchain)
+    let lock_output = run_blood(copy, ["pkg", "lock"], env, true)
+    let check_json: str = ""
+    let test_output: str = ""
+    if lock_output.contains(LOCKED) {
+        if fact.stage is .Check { check_json = run_blood(copy, ["--json", "check"], env, false) }
+        if fact.stage is .Test { test_output = run_blood(copy, ["test"], env, true) }
+    }
+    temp.close_quiet()
+    classify(fact, lock_output, check_json, test_output)
+}
+
+/// The child's environment: inherited, unless a toolchain is named, which then rides on top
+/// of the current environment as `BLOOD_TOOLCHAIN`.
+priv fn child_env(toolchain: Option<str>) -> Option<Vec<str>> needs { std.sys.Env } {
+    let .Some(version) = toolchain else { return .None }
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "BLOOD_TOOLCHAIN" { entries.push("$key=$value") }
+    }
+    entries.push("BLOOD_TOOLCHAIN=$version")
+    .Some(entries)
+}
+
+/// Runs `blood` with `args` in `cwd` and answers what it printed: stdout, then stderr when
+/// `with_stderr` is set. A `blood` that cannot start answers a line saying so, which classifies
+/// as blocked.
+priv fn run_blood(cwd: str, args: Vec<str>, env: Option<Vec<str>>, with_stderr: bool) -> str needs { std.sys.Process } {
+    run_tool(cwd, args, env, with_stderr).text
+}
+
+/// What one `blood` run answered: whether it started and exited 0, what it printed, its stderr
+/// when that was not asked to follow stdout in `text`, and, when it never finished (could not
+/// start, or was killed at the time limit), why.
+priv struct Ran { ok: bool, text: str, err: str = "", unfinished: str = "" }
+
+/// Runs `blood` like `run_blood` and also says whether it exited 0.
+priv fn run_tool(cwd: str, args: Vec<str>, env: Option<Vec<str>>, with_stderr: bool) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "blood",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: env.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: STEP_TIMEOUT_NS,
+    }
+    let ran = try { std.sys.run_bytes(cmd, 0)? }
+    let .Ok(output) = ran else { return Ran { ok: false, text: "could not run blood", unfinished: "could not run blood" } }
+    if output.spawn is .Some(_) { return Ran { ok: false, text: "could not start blood", unfinished: "could not start blood" } }
+    let text = std.text.from_utf8_lossy(output.stdout)
+    let err = std.text.from_utf8_lossy(output.stderr)
+    if with_stderr {
+        text.push("\n")
+        text.push(err)
+        err = ""
+    }
+    let ok = output.status == std.sys.Exit.Code { code: 0 } && !output.timed_out
+    let unfinished = if output.timed_out { "timed out after ${STEP_TIMEOUT_NS / 60_000_000_000} minutes" } else { "" }
+    Ran { ok, text, err, unfinished }
+}
+
+/// Copies the files and folders under `from` into a new folder `to`, leaving out any local
+/// `.blood` store so the copy starts fresh.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name == ".blood" || entry.name == "package.lock" { continue }
+        let source = std.path.join(from, entry.name)
+        let target = std.path.join(to, entry.name)
+        match entry.kind {
+            .Dir => copy_tree(source, target)?
+            .File => { let _ = std.sys.Fs.copy_file(source, target)? }
+            .Symlink | .Other => {}
+        }
+    }
+}

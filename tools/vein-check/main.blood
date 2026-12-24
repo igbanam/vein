@@ -1,0 +1,86 @@
+/// Checks the repository against the Vein rules.
+namespace vein_check
+
+/// Runs every check from the repository root found above the working directory. An optional
+/// first argument limits the report to that folder, read from the working directory or else from
+/// the root. Prints one `rule path: detail` line per finding, then `pending: N`. Exits 0 with no
+/// findings, 1 with findings, 2 when there is no root, the repository cannot be read, or the
+/// folder does not exist, lies outside the root or holds no workspace member.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vein-check: cannot read the working directory")
+                return 2
+            },
+        }
+        let .Some(root) = find_root(cwd) else {
+            std.sys.Stdio.eprintln("vein-check: no workspace.blood found above $cwd")
+            return 2
+        }
+        let args = std.os.args()
+        let only: Option<str> = .None
+        if args.get_cloned(0) is .Some(arg) {
+            let candidates: Vec<(str, bool)> = []
+            for base in [cwd.clone(), root.clone()] {
+                let path = if arg.starts_with("/") { std.path.normalize(arg) } else { std.path.join(base, arg) }
+                let found = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+                candidates.push((found.clone(), std.sys.Fs.exists(found) ?? false))
+            }
+            let packages = member_packages(root) catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("vein-check: cannot read $path")
+                    return 2
+                },
+                std.Malformed { at } => {
+                    std.sys.Stdio.eprintln("vein-check: workspace.blood is malformed at byte $at")
+                    return 2
+                },
+            }
+            match Scope.of(root, arg, candidates, packages) {
+                .Whole => {},
+                .Folder { path } => { only = .Some(path.clone()) },
+                .Refused { reason } => {
+                    std.sys.Stdio.eprintln("vein-check: $reason; name a folder in the repository that holds a package")
+                    return 2
+                },
+            }
+        }
+        let report = try {
+            let findings = run(root, only)?
+            let pending = pending_in(root, only)?
+            (findings, pending)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("vein-check: cannot read $path")
+                return 2
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("vein-check: workspace.blood is malformed at byte $at")
+                return 2
+            },
+        }
+        let text = ""
+        for f in report.0 {
+            text.push("${rule_name(f.rule)} ${f.path}: ${f.detail}\n")
+        }
+        text.push("pending: ${report.1}\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return 2 }
+        if report.0.is_empty() { 0 } else { 1 }
+    }
+}
+
+priv fn rule_name(rule: Rule) -> str {
+    match rule {
+        .UndeclaredDep => "UndeclaredDep",
+        .UnapprovedPackage => "UnapprovedPackage",
+        .Ffi => "Ffi",
+        .GitSource => "GitSource",
+        .KeyedCrypto => "KeyedCrypto",
+        .Checksum => "Checksum",
+        .Unowned => "Unowned",
+        .SpecFileName => "SpecFileName",
+        .Capability => "Capability",
+        .OwnedTwice => "OwnedTwice",
+    }
+}

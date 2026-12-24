@@ -1,6 +1,6 @@
 # Vein: package contracts
 
-Status: draft for owner approval, companion to `2026-12-24-vein-design.md`
+Status: frozen at wave 0, compiling; companion to `2026-12-24-vein-design.md`
 Date: 2026-12-24
 
 This document lists the seams between packages: manifests, services, layers, core types, error
@@ -10,11 +10,10 @@ enums and derives. Parallel work packages code against these and nothing else.
 
 - **Names and shapes are normative.** Service names, operation names, layer names, type names,
   error variants and derive names are the contract.
-- **Signatures are the intended shape, not yet compiled.** Work package WP-02 lands every seam
-  here as compiling Blood with stub layers, before fan-out. If the compiler refuses a shape,
-  WP-02 records a ruling in `plans/wp/ledger.md` and updates this file in the same commit.
-  WP-04 may amend seams once more after the runtime spikes. After wave 0, this file changes
-  only by a lead ruling.
+- **Signatures compile.** WP-02 landed every seam here as compiling Blood with stub layers,
+  and WP-04 amended seams after the runtime spikes; where the compiler refused a shape, the
+  ruling is in `plans/wp/ledger.md`. The file is frozen at the end of wave 0 and changes only
+  by a lead ruling.
 - Everything follows the Blood style guide and Lexicon: `pub`/`priv` on every item, effects
   after the return type, `Service.Impl` layer names, one `Error` per package, `Options` for
   per-call choices and `Config` for long-lived settings, `mut out` last on sinks, no `get_`
@@ -27,7 +26,11 @@ enums and derives. Parallel work packages code against these and nothing else.
 - **Settings.** `Config` structs are plain values with defaults. No Vein package other than the
   kernel depends on the `config` package; the app builds each `Config` from its own settings.
 - **`shareable`.** A service is declared `shareable` only when every layer planned for it can
-  be. Services with a database-backed layer are not (design section 10.4).
+  be. Services with a database-backed layer are not (design section 10.4). The compiler's rule
+  (spike S11): every service a layer of a `shareable` service `needs` must itself be
+  `shareable` (refused otherwise with `layer_service_mismatch`); layer parameters and
+  stateless layers are fine. Every `needs` planned below for a `shareable` service
+  (`std.sys.Random`, `std.sys.Fs`) is `shareable` upstream.
 - **Test doubles.** A layer steered from a test is `Service.Memory`, and its control surface is
   the companion service `Service.MemoryControl`, following upstream's `Clock.Test` and
   `Clock.TestControl`.
@@ -122,19 +125,46 @@ pub layer Secrets.Memory(move pairs: Vec<(str, str)>): Secrets
 pub fn credentials_open(root: str, key: vein.crypto.MasterKey) -> str needs { std.sys.Fs } fails { Error }
 pub fn credentials_save(root: str, key: vein.crypto.MasterKey, plain: str) needs { std.sys.Fs, std.sys.Random } fails { Error }
 pub fn master_key(root: str) -> vein.crypto.MasterKey needs { std.sys.Fs, std.sys.Env } fails { Error }
+/// The rotation list for `vein.crypto.Keys.Live`, from the text `credentials_open` returns:
+/// `secret_key_base` first, then `secret_key_base_previous` in order (ruling P44).
+pub fn key_ring(credentials: str) -> Vec<vein.crypto.MasterKey> fails { Error }
 
 /// The admin commands every app binary answers.
 @derive(cli.Command)
 pub enum Command {
-    Serve(Command.Serve)               // --addr, --port, --workers
-    Db(Command.Db)                     // create | migrate | rollback | seed | reset | check | console
-    Jobs(Command.Jobs)                 // work [--workers N] | failed | retry | discard
+    Serve(ServeArgs)
+    Db(DbCommand)
+    Jobs(JobsCommand)
     Routes
-    Credentials(Command.Credentials)   // show | fetch KEY
+    Credentials(CredentialsCommand)
     Version
 }
+/// An option left out takes the app's setting.
+@derive(cli.Command)
+pub struct ServeArgs { pub addr: Option<str> = .None, pub port: Option<u16> = .None, pub workers: Option<u64> = .None }
+@derive(Copy, cli.Command)
+pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
+@derive(Copy, cli.Command)
+pub enum JobsCommand { Work(WorkArgs), Failed, Retry, Discard }
+@derive(Copy, cli.Command)
+pub struct WorkArgs { pub workers: Option<u64> = .None }
+@derive(cli.Command)
+pub enum CredentialsCommand { Show, Fetch(FetchArgs) }
+@derive(cli.Command)
+pub struct FetchArgs { @cli.Command(positional: true) pub key: str }
 pub fn Command.parse(args: [std.bytes.Bytes]) -> Command fails { cli.Usage }
 ```
+
+The kernel decrypts credentials with the key directly: `credentials_open` reads
+`config/credentials.enc` and opens it with `vein.crypto.MasterKey.open(key, "vein.credentials",
+...)`; `credentials_save` seals with `MasterKey.seal` under the same purpose. No `Keys` layer
+exists yet at that point, because `Keys.Live` takes its keys from the credentials: `main` reads
+the master key, opens the credentials, and passes `key_ring(credentials)` to `Keys.Live`
+(ruling P44).
+
+The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
+its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
+0.0.22 without a `deps` entry.
 
 The app owns `Settings` (generated, `@derive(config.Config)`) and one function per package that
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
@@ -173,12 +203,20 @@ conformance table, `singularize(pluralize(w)) == w`.
 ```blood
 namespace vein.crypto
 
+@derive(Copy)
 pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 
-/// 32 bytes of key material. Not `Show`; wiped on drop.
-pub struct MasterKey { priv bytes: std.crypto.Secret }
+/// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder must
+/// consume it (WP-11 adds the consuming call that wipes it).
+pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
+/// A key from secret text of at least 32 bytes (`secret_key_base`): HKDF-SHA-256; shorter fails `WeakSecret`.
+pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
+/// Key-direct AEAD for the kernel's credentials file, before any `Keys` layer exists (ruling P44).
+/// Same format as `Keys.seal`; the key is borrowed, never moved.
+pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
+pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
@@ -200,6 +238,7 @@ pub layer Keys.Live(move secrets: Vec<MasterKey>): Keys needs { std.sys.Random }
 /// Deterministic keys and nonces for tests.
 pub layer Keys.Fixed: Keys
 
+@derive(Copy)
 pub struct SignOptions { pub expires_at: Option<std.time.Timestamp> = .None }
 
 /// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`.
@@ -235,7 +274,8 @@ pub fn escape(text: str) -> Markup
 pub trait Hole {
     fn write_hole(x: Self, mut b: Builder)
 }
-// impls: str, view str, bool, u8..u64, i8..i64, f64, Markup, Option<T: Hole>, Vec<Markup>
+// impls: str (also takes `view str` holes), bool, u8..u64, i8..i64, f64, Markup,
+// Option<T: Hole>, Vec<Markup>
 
 pub struct Builder { priv out: std.bytes.Bytes, priv state: Position, priv refused: u32 }
 
@@ -248,6 +288,7 @@ pub fn Builder.finish(move b: Builder) -> Markup
 @derive(Copy, Eq, Show)
 pub enum Position { Text, Tag, AttrName, AttrValue { url: bool }, AttrUnquoted, RawText }
 
+@derive(Copy)
 pub struct Issue { pub at: u64, pub position: Position }
 
 /// The hole positions a template's literal chunks imply; any position other than `Text` or
@@ -265,8 +306,10 @@ pub fn concat(parts: [Markup]) -> Markup
 ```blood
 namespace vein.mime
 
+@derive(Copy)
 pub enum Error { TooLarge, TooManyParts, TooDeep, BadBoundary, BadHeader, BadEncoding, Truncated }
 
+@derive(Copy)
 pub struct Limits {
     pub max_bytes: u64 = 16_777_216
     pub max_parts: u64 = 256
@@ -300,8 +343,10 @@ pub fn sniff(bytes: [u8]) -> Option<str>             // content type from leadin
 ```blood
 namespace vein.dom
 
+@derive(Copy)
 pub enum Error { TooLarge, TooDeep, BadSelector }
 
+@derive(Copy)
 pub struct Limits { pub max_bytes: u64 = 4_194_304, pub max_depth: u64 = 256 }
 
 pub struct Document { priv ... }
@@ -335,7 +380,7 @@ pub layer Zone.Fixed(move zone: time.TimeZone): Zone
 
 pub shareable service Zones { fn load(name: str) -> time.TimeZone fails { Error } }
 pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached
-pub layer Zones.UtcOnly: Zones
+pub layer Zones.UtcOnly: Zones                            // answers "UTC", refuses every other name
 
 /// A calendar length: months and days are not fixed durations.
 @derive(Copy, Eq, Show)
@@ -362,8 +407,10 @@ namespace vein.i18n
 pub enum Error { BadLocaleFile { path: str, at: u64 }, BadTag { tag: str } }
 
 /// A validated BCP 47 language tag ("en", "pt-BR").
+@derive(Eq, Show)
 pub struct Tag { priv text: str }
 pub fn Tag.parse(text: str) -> Tag fails { Error }
+pub fn Tag.as_str(t: Tag) -> view str                                    // the hidden field's accessor (F18)
 
 @derive(Copy, Eq, Show)
 pub enum Plural { Zero, One, Two, Few, Many, Other }
@@ -442,7 +489,8 @@ pub struct ValidateAttrs {
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }
 
-pub trait Normalize { fn normalize(mut x: Self) }
+/// Defaults to a no-op; a model writes `normalize` only when it changes something (spike S7).
+pub trait Normalize { fn normalize(mut x: Self) {} }
 
 /// Field names and their text forms, for forms and error display.
 @deriver(vein.model.derive_fields)
@@ -478,8 +526,19 @@ pub enum Error {
     Database(sql.Error)
 }
 
+/// A UTC instant as a column value: nanoseconds since the epoch (ruling P47). `sql.Table`
+/// refuses a `std.time.Timestamp` field, and neither type is Vein's, so models use this.
+@derive(Copy, Eq, Show)
+pub struct Time { pub ns: i64 }
+pub fn Time.from_timestamp(t: std.time.Timestamp) -> Time
+pub fn Time.to_timestamp(t: Time) -> std.time.Timestamp
+pub fn Time.now() -> Time needs { std.sys.Clock }
+impl sql.ToVal for Time
+impl sql.FromVal for Time
+impl sql.Param for Time
+
 pub struct ModelAttrs {
-    pub timestamps: bool = true        // created_at, updated_at
+    pub timestamps: bool = true        // created_at, updated_at, both `Time`
     pub lock: bool = false             // lock_version
     pub unique: str = ""               // "index_name:field,index_name:field"
 }
@@ -568,9 +627,19 @@ pub fn Migration.down_sql(m: Migration, dialect: sql.Dialect) -> str fails { Err
 pub enum Column { Text, Integer, BigInt, Real, Decimal { precision: u8, scale: u8 }, Boolean, Timestamp, Date, Bytes, Json, Uuid }
 pub struct ColumnOptions { pub null: bool = true, pub default_expr: str = "", pub unique: bool = false }
 pub struct IndexOptions { pub unique: bool = false, pub name: str = "" }
+@derive(Copy)
 pub struct ReferenceOptions { pub null: bool = false, pub on_delete: OnDelete = .Restrict, pub index: bool = true }
 @derive(Copy, Eq, Show) pub enum OnDelete { Restrict, Cascade, SetNull }
-pub struct Table { priv ... }      // t.text(name, options), t.integer, t.boolean, t.timestamp, t.references, t.timestamps, t.lock_version
+/// The columns of a table being created, filled by `create_table`'s block.
+pub struct Table { priv ... }
+pub fn Table.column(mut t: Table, name: str, kind: Column, options: ColumnOptions = ColumnOptions {})
+pub fn Table.text(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.integer(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.boolean(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.timestamp(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.references(mut t: Table, to: str, options: ReferenceOptions = ReferenceOptions {})
+pub fn Table.timestamps(mut t: Table)          // created_at, updated_at
+pub fn Table.lock_version(mut t: Table)
 
 pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error }
 pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fails { Error }
@@ -597,14 +666,15 @@ Generator-written companions per model (ordinary source, not derived): `T.create
 namespace vein.web
 
 pub enum Error { BadParams { issues: Vec<str> }, Forbidden, TooLarge, CookieOverflow }
-impl http.Status for Error
+impl http.Status for Error                           // 400, 403, 413, 500 in that order
+// A failed CSRF check is not an `Error`: `Visit.refusal` answers it with 422 (design 9.8).
 
 pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
     pub force_tls: bool = false
     pub trusted_proxies: Vec<str> = []
     pub session_cookie: str = "_session"
-    pub session_ttl: std.time.Duration               // default 14 days
+    pub session_ttl: std.time.Duration = std.time.seconds(1_209_600)   // 14 days
     pub csrf_exempt_prefixes: Vec<str> = []
     pub filter_parameters: Vec<str> = ["password", "token", "secret", "key", "email"]
     pub public_dir: str = "public"
@@ -617,14 +687,16 @@ pub struct Config {
     pub json_errors: bool = false                    // always answer errors as JSON (API-only apps)
     pub diagnostics: bool = false                    // detailed error pages (development)
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
-    pub drain: std.time.Duration                     // default 5 seconds
+    pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
+    pub drain: std.time.Duration = std.time.seconds(5)
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
 
 @derive(Copy, Eq, Show)
 pub enum Format { Html, Json, TurboStream, Markdown, Text, Other }
 
-// Request-scoped services. One layer implements all five.
+// Request-scoped services. Each has its own layer over the visit's state: one layer cannot
+// answer two services that share an op name (`get`, `set`, `remove`), ledger WP-02 Task 8b.
 pub service Session {
     fn id() -> str
     fn get(key: str) -> Option<str>
@@ -668,12 +740,21 @@ pub struct Visit.State { priv ... }
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
-/// A response to send instead of dispatching (failed CSRF check).
+/// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag
-pub layer Visit.Live(move state: Shared<Mutex<Visit.State>>): Session, Flash, Cookies, Csrf, Current
-/// A visit with no request behind it, for unit tests of controller layers.
-pub layer Visit.Memory: Session, Flash, Cookies, Csrf, Current
+// The live layers, one per service, each over the same `Visit.share()` handle.
+pub layer Session.Live(move state: Shared<Mutex<Visit.State>>): Session
+pub layer Flash.Live(move state: Shared<Mutex<Visit.State>>): Flash
+pub layer Cookies.Live(move state: Shared<Mutex<Visit.State>>): Cookies
+pub layer Csrf.Live(move state: Shared<Mutex<Visit.State>>): Csrf
+pub layer Current.Live(move state: Shared<Mutex<Visit.State>>): Current
+/// A visit with no request behind it, for unit tests of controller layers: one per service.
+pub layer Session.Memory: Session
+pub layer Flash.Memory: Flash
+pub layer Cookies.Memory: Cookies
+pub layer Csrf.Memory: Csrf
+pub layer Current.Memory: Current
 
 pub service SessionStore {
     fn load(id: str) -> Option<Vec<u8>>
@@ -684,6 +765,7 @@ pub layer SessionStore.Cookie: SessionStore                 // data lives in the
 pub layer SessionStore.Cache: SessionStore needs { vein.cache.Store }
 
 // The pipeline, called from the app's Site.Web layer in this order.
+/// Registers `/` and `/*path` for GET, POST, PUT, PATCH, DELETE and OPTIONS (HEAD follows GET).
 pub fn catch_all(mut b: http.RouterBuilder) fails { http.RouteConflict }
 /// Host check, TLS redirect, cross-origin preflight, static files, method override. `Some` is a
 /// response to send now. `finish` adds the cross-origin headers to every other response.
@@ -695,6 +777,7 @@ pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> h
 
 // Parameters
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
+@derive(Copy)
 pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub max_bytes: u64 = 8_388_608 }
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }
@@ -713,15 +796,29 @@ pub fn rate_limit(key: str, limit: u64, per: std.time.Duration) needs { vein.cac
 /// `http.serve_file`; refuses traversal.
 pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response needs { std.sys.Fs }
 
-/// Run the server for the provided `http.App`, honouring signals.
+/// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
+/// `workers` above 1: that many processes binding the port with SO_REUSEPORT (one process takes
+/// every connection on macOS; Linux spread unmeasured until WP-23, ruling P41).
 pub struct ServeOptions { pub addr: str = "127.0.0.1", pub port: u16 = 3000, pub workers: u64 = 1 }
 pub fn serve(options: ServeOptions, config: Config)
-    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
+    needs { http.Exchange, http.Ticker, http.SseHub,
+            std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
     fails { std.sys.IoError, http.RouteConflict }
 ```
 
-`Visit` is a companion family: `Visit` the state handle, `Visit.State` its data, `Visit.Live`
-and `Visit.Memory` the layers.
+`serve` runs upstream's `BoundServer.run_on_signals` with `http.WorkerLane.None` and
+`http.PipeLane.None`. The root is an `http.Exchange` because an `http.App` cannot hold a stream
+open (ruling S4). `main` provides `http.Exchange.FromApp`, `http.Ticker.None` and
+`http.SseHub.None` in an app without live updates, and `Site.Root`, `Site.Tick` and
+`http.SseHub.Memory(...)` in an app with them (design 7). Each process has its own hub; the
+cable's `PubSub` carries messages between processes.
+
+`Visit` is a companion family: `Visit` the state handle and `Visit.State` its data. Its layers
+are one per request-scoped service (`Session.Live` ... `Current.Live`, and `.Memory` doubles),
+because one layer cannot answer `Session`, `Flash` and `Cookies` together (they share `get`,
+`set` and `remove`; refused with `duplicate_definition`). The composition root provides all
+five live layers, `Session.Live(visit.share()), Flash.Live(visit.share()), ...`; a `bundle`
+cannot carry the argument (ruling S6a).
 
 ### `vein.web.record` (the bridge)
 
@@ -756,9 +853,9 @@ pub fn Page.slot(p: Page, slot: str) -> vein.html.Markup
 
 pub fn tag(name: str, attrs: [(str, str)], move body: vein.html.Markup) -> vein.html.Markup
 pub fn void_tag(name: str, attrs: [(str, str)]) -> vein.html.Markup
-pub fn link_to(label: str, href: str, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> vein.html.Markup
-pub fn image_tag(logical: str, attrs: [(str, str)] = []) -> vein.html.Markup needs { vein.assets.Manifest }
+pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn stylesheet_link_tag(logical: str) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn javascript_importmap_tags(page: Page) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn csrf_meta_tags(page: Page) -> vein.html.Markup
@@ -766,11 +863,11 @@ pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str
 
 pub struct Form { priv ... }
 pub fn Form.new<T: vein.model.Fields + vein.model.Named>(page: Page, model: T, errors: vein.model.Errors) -> Form
-pub fn Form.open(f: Form, action: str, method: http.Method, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn Form.open(f: Form, action: str, method: http.Method, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn Form.close(f: Form) -> vein.html.Markup
 pub fn Form.label(f: Form, field: str) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn Form.text_field(f: Form, field: str, attrs: [(str, str)] = []) -> vein.html.Markup
-pub fn Form.text_area(f: Form, field: str, attrs: [(str, str)] = []) -> vein.html.Markup
+pub fn Form.text_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
+pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn Form.check_box(f: Form, field: str) -> vein.html.Markup
 pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> vein.html.Markup
 pub fn Form.hidden_field(f: Form, field: str) -> vein.html.Markup
@@ -797,7 +894,8 @@ pub fn cached(key: str, ttl: std.time.Duration, body: () -> vein.html.Markup fro
 ```blood
 namespace vein.cache
 
-pub struct Config { pub max_entries: u64 = 10_000, pub namespace: str = "" }
+/// `key_prefix` is Rails' `namespace`, which is a keyword in Blood (WP-02 ruling).
+pub struct Config { pub max_entries: u64 = 10_000, pub key_prefix: str = "" }
 
 /// A byte cache. Operations never fail the caller: a backend error is logged and reads as a miss.
 pub service Store {
@@ -811,7 +909,8 @@ pub service Store {
 pub layer Store.Memory(config: Config): Store needs { std.sys.Clock }
 pub layer Store.Null: Store
 // vein.cache.db:    pub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log }
-// vein.cache.redis: pub layer vein.cache.Store.Redis(config): vein.cache.Store needs { ... }
+// vein.cache.redis: pub layer vein.cache.Store.Redis(config: vein.cache.redis.Config): vein.cache.Store needs { ... }
+// vein.cache.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cache:" }
 
 pub fn fetch<T: bind.Pack>(key: str, ttl: Option<std.time.Duration>, compute: () -> T from { compute } fails E) -> T
     needs { Store } fails E
@@ -819,7 +918,8 @@ pub fn read_as<T: bind.Pack>(key: str) -> Option<T> needs { Store }
 pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>) needs { Store }
 ```
 
-`vein.cache.db` also exposes `schema_sql(dialect)`.
+`vein.cache.db` also exposes `schema_sql(dialect: sql.Dialect) -> str`. It has no `Config`, because
+`Store.Db` takes no argument (WP-02 ruling).
 
 ## 15. `vein.assets`
 
@@ -840,14 +940,14 @@ pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
 pub layer Manifest.Embedded(table: [Embedded]): Manifest                // only if spike S3 passes
 pub struct Table { priv ... }
-pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: [u8] }
+pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
 
-pub struct Built { pub files: u64, pub bytes: u64 }
+@derive(Copy) pub struct Built { pub files: u64, pub bytes: u64 }
 pub fn build(source_dir: str, public_dir: str, importmap_path: str) -> Built needs { std.sys.Fs } fails { Error }
 pub fn clean(public_dir: str, keep: u64) needs { std.sys.Fs } fails { Error }
 /// Blood source declaring an `[Embedded]` table for `Manifest.Embedded`.
-pub fn embed_source(public_dir: str, namespace: str) -> str needs { std.sys.Fs } fails { Error }
+pub fn embed_source(public_dir: str, r#namespace: str) -> str needs { std.sys.Fs } fails { Error }
 ```
 
 File digests are plain SHA-256, which the crypto rule allows outside `vein.crypto`.
@@ -860,7 +960,8 @@ namespace vein.turbo
 @derive(Copy, Eq, Show)
 pub enum Action { Append, Prepend, Replace, Update, Remove, Before, After, Refresh }
 
-pub fn frame(id: str, move body: vein.html.Markup, attrs: [(str, str)] = []) -> vein.html.Markup
+/// `attrs` is a `Vec`: a defaulted slice parameter is refused at each call that omits it (WP-02 ruling).
+pub fn frame(id: str, move body: vein.html.Markup, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn stream(action: Action, target: str, move body: vein.html.Markup) -> vein.html.Markup
 pub fn respond(streams: [vein.html.Markup]) -> http.Response
 /// The Turbo stream-source tag for a signed SSE URL.
@@ -877,7 +978,7 @@ namespace vein.mail
 
 pub enum Error { BadAddress { text: str }, Rejected { code: u16 }, Transport, Timeout, TooLarge }
 
-pub struct Address { pub email: str, pub name: str = "" }
+@derive(std.Json) pub struct Address { pub email: str, pub name: str = "" }
 pub fn Address.parse(text: str) -> Address fails { Error }
 
 @derive(std.Json)
@@ -891,9 +992,10 @@ pub struct Message {
     pub text: Option<str> = .None
     pub html: Option<str> = .None                 // rendered markup, from `Markup.into_str`
     pub attachments: Vec<Attachment> = []
-    pub headers: Vec<(str, str)> = []
+    pub headers: Vec<Header> = []
 }
-pub struct Attachment { pub filename: str, pub content_type: str, pub bytes: Vec<u8>, pub inline: bool = false }
+@derive(std.Json) pub struct Header { pub name: str, pub value: str }
+@derive(std.Json) pub struct Attachment { pub filename: str, pub content_type: str, pub bytes: Vec<u8>, pub inline: bool = false }
 pub fn Message.with_html(move m: Message, move body: vein.html.Markup) -> Message
 pub fn Message.encode(m: Message, message_id: str, date: std.time.Timestamp) -> Vec<u8> fails { Error }
 
@@ -903,8 +1005,11 @@ pub layer Delivery.Log: Delivery needs { std.Log }
 pub layer Delivery.Null: Delivery
 pub layer Delivery.Memory: Delivery, Delivery.MemoryControl
 pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
-// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: SmtpConfig): vein.mail.Delivery
+// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: vein.mail.smtp.Config): vein.mail.Delivery
 //                   needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+// vein.mail.smtp.Config { pub host: str, pub port: u16 = 587, pub implicit_tls: bool = false,
+//     pub username: str = "", pub password: std.Redacted<str> = std.Redacted.new(""),
+//     pub timeout: std.time.Duration = std.time.seconds(30) }
 
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
@@ -916,7 +1021,7 @@ namespace vein.job
 
 pub enum Error { Database(sql.Error), Encoding, LeaseLost, Timeout, Failed { message: str } }
 
-@derive(Copy, Eq, Hash, Show) pub struct JobId { priv raw: i64 }
+@derive(Copy, Eq, Hash, Show) pub struct Id { priv raw: i64 }
 
 pub struct Options {
     pub queue: str = "default"
@@ -930,11 +1035,11 @@ pub struct Options {
 pub struct Envelope { pub payload: str, pub options: Options }
 
 /// Proof of a live claim. `token` is the fencing token.
-@derive(Copy, Eq, Show) pub struct Claim { pub id: JobId, pub token: i64 }
+@derive(Copy, Eq, Show) pub struct Claim { pub id: Id, pub token: i64 }
 pub struct Claimed { pub claim: Claim, pub payload: str, pub attempt: u32, pub cursor: Option<Vec<u8>> }
 
 pub service Queue {
-    fn push(move job: Envelope) -> Option<JobId> fails { Error }        // None when `key` already queued
+    fn push(move job: Envelope) -> Option<Id> fails { Error }           // None when `key` already queued
     /// Atomically claim the next ready job on `queues`, leased for `lease`.
     fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error }
     fn complete(claim: Claim) fails { Error }                           // LeaseLost on a stale token
@@ -945,20 +1050,20 @@ pub service Queue {
 }
 pub layer Queue.Db: Queue needs { sql.Db }
 pub layer Queue.Memory: Queue, Queue.MemoryControl
-pub layer Queue.Null: Queue
+pub layer Queue.Null: Queue      // push and claim answer None; operations on a claim fail LeaseLost
 pub service Queue.MemoryControl { fn pending() -> Vec<Envelope>; fn clear() }
 
-pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<JobId> needs { Queue, std.Log } fails { Error }
+pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id> needs { Queue, std.Log } fails { Error }
 
 pub struct WorkerConfig {
     pub queues: Vec<str> = ["default"]
-    pub lease: std.time.Duration                  // default 5 minutes
-    pub poll: std.time.Duration                   // default 1 second
-    pub shutdown: std.time.Duration               // default 25 seconds
+    pub lease: std.time.Duration = std.time.seconds(300)
+    pub poll: std.time.Duration = std.time.seconds(1)
+    pub shutdown: std.time.Duration = std.time.seconds(25)
 }
 /// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`.
 pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
-    needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
+    needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
 /// Resumable steps inside one job (continuations).
 pub struct Steps { priv ... }
@@ -976,7 +1081,9 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 Guarantees, stated exactly: at-least-once execution; no ordering guarantee between jobs beyond
 priority then id among ready jobs on one queue; a job runs under at most one valid claim at a
 time, enforced by the fencing token; a job enqueued inside a transaction on the same database
-is visible if and only if that transaction commits.
+is visible if and only if that transaction commits. Several worker processes over one database
+are the scaling path (design C23; ruling S4 ran two over one SQLite file with the one-statement
+claim: 1,000 rows, each claimed exactly once).
 
 ## 19. `vein.storage`
 
@@ -997,11 +1104,13 @@ pub service Blobs {
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
-// vein.storage.s3: pub layer vein.storage.Blobs.S3(config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+// vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
+//     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
 
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "vein_blobs")
-pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: std.time.Timestamp }
+pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: i64 }   // created_at: ns since the epoch, as std.time.Timestamp.ns
 
 pub fn store(filename: str, content_type: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 pub fn attach(record: str, record_id: i64, name: str, blob: Blob) needs { sql.Db, std.sys.Clock } fails { Error }
@@ -1019,7 +1128,7 @@ pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sy
 pub layer Previewer.None: Previewer
 
 /// The `@derive(http.Api)` service that serves blobs by signed path; the app mounts it.
-pub service Files { ... }
+pub service Files { ... }                         // frozen as `pub service Files {}`; operations in WP-31
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
 
@@ -1028,7 +1137,7 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 ```blood
 namespace vein.cable
 
-pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
+@derive(Copy) pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
 
 pub service PubSub {
     fn publish(topic: str, payload: [u8]) fails { Error }
@@ -1039,20 +1148,37 @@ pub service PubSub {
 }
 pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
-// vein.cable.pg / vein.cable.redis add PubSub.Pg and PubSub.Redis
+// vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
+// vein.cable.pg.Config { pub channel: str = "vein_cable" }
+// vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
+//   (`url` may embed a password; ruling P33)
 
-/// The `@derive(http.Api)` service with the SSE (and later WebSocket) endpoints; the app mounts it.
-pub service Streams { ... }
+// The cable's part of the app's root `http.Exchange` (`Site.Root`, design 7; ruling S4).
+/// Registers the stream routes on the root exchange's router.
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+/// The outcome for a stream route: an SSE stream subscribed in `http.SseHub`; `None` otherwise.
+pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
+    needs { http.SseHub, vein.crypto.Keys }
+/// Forgets the subscriptions of a stream that closed (from `Exchange.on_close`).
+pub fn forget(meta: http.RequestMeta) needs { http.SseHub }
+/// The read position of each listened topic, kept by the app's `Site.Tick` between pumps.
+pub struct Cursors { priv ... }
+pub fn Cursors.new() -> Cursors
 pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys }
-/// Called from the server tick: move new messages for listened topics to connected clients.
-pub fn pump() needs { PubSub, std.Log }
+/// Called from the server tick (`http.Ticker.on_tick`): move new messages for listened topics to
+/// connected clients through `http.SseHub`. Never waits.
+pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, std.Log }
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
 
 Guarantees: best-effort fan-out; a subscriber that reconnects resumes from its cursor within the
 retention window (`PubSub.Db`), otherwise it starts from now. No delivery guarantee to a
-disconnected client beyond that window. The exact shape of `Streams` and `pump` follows the
-ruling of spike S4.
+disconnected client beyond that window.
+
+The streams are not a mounted `@derive(http.Api)` service: an `http.App` answers with a buffered
+response and cannot hold a stream open (ruling S4). The WebSocket endpoint (wave 3) uses the
+same root: `Outcome.Upgrade` answers `101` and `Exchange.on_upgrade` hands the detached
+connection to the cable.
 
 ## 21. `vein.testing`
 
@@ -1062,7 +1188,8 @@ namespace vein.testing
 pub struct Browser { priv jar: http.CookieJar, priv last: Option<Reply> }
 /// What the browser got back.
 pub struct Reply { pub status: u16, pub body: str, priv headers: ... }
-pub fn Browser.new() -> Browser
+/// The jar's hashing key comes from `std.sys.Random`, as upstream `http.CookieJar.new` needs (ruling P36).
+pub fn Browser.new() -> Browser needs { std.sys.Random } fails { std.sys.IoError }
 pub fn Browser.get(mut b: Browser, target: str) -> Reply needs { http.App, std.sys.Clock }
 pub fn Browser.post(mut b: Browser, target: str, form: [(str, str)]) -> Reply needs { http.App, std.sys.Clock }
 /// Fill and submit the form matching `form_css` on the last reply, including its hidden fields.
@@ -1082,9 +1209,10 @@ pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run 
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
 
-Each app defines its own test wiring (a bundle if bundles accept parameterised layers, otherwise
-a documented `provide` list; spike S6 decides). The per-test database is upstream's
-`sql.sqlite.MemoryWith` given the app's migrations.
+Each app defines its own test wiring as a documented `provide` list. It is not a bundle
+(no `TestStack`): a bundle cannot name a layer with arguments
+(spike S6a, ledger ruling S6a). The per-test database is upstream's `sql.sqlite.MemoryWith`
+given the app's migrations.
 
 ## 22. `vein.gen`
 
@@ -1159,16 +1287,21 @@ any field.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages.
+packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+`tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
 |---|---|
-| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, `public`; `At`, `Request`, `RequestHead`, `Response` constructors, `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, the SSE writer, WebSocket frame codec; the client (S3 only) |
-| `sql` | `Db`, the `sql"..."` string, `Query` and clause helpers, `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and its bookkeeping table; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open` |
-| `config`, `toml` | `Loader`, `Snapshot`, `@derive(config.Config)` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli`, `time`, `compress` (gzip, zstd), `crypto` (HKDF, HMAC-SHA-256, AES-256-GCM, Argon2id, SHA-256, MD5, constant-time compare), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex` |
-| `time` | `TimeZone`, `load_system` |
-| `cache`, `schedule`, `regex`, `md`, `yaml`, `image`, `decimal`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | As named in the owning package's section |
+| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only); supporting types the inventory names to call the above: `Query`, `ServeOptions`, `WireRequest`, `Precondition`, `SseFrame`, `WsDecoded`, `OpenedResponse`, `ClientError`, `ClientRequest`, `CompletedBody`, `TickAction`, `BoundServer`, `WorkerLane`, `PipeLane`, `SseHubConfig`; `App`, `Body`, `CorsConfig`, `RouteConflict`; the server's root `Exchange`, `Exchange.FromApp`, `Ticker`, `RequestMeta`, `Outcome`, `BoundServer.run_on_signals`, `SseHub.Memory` (Task 12, ruling P40) |
+| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; the column-value traits `ToVal`, `FromVal`, `Param` (`vein.record.Time` implements all three); `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch` (`sql.FieldPatch<T>`, four states: `std.FieldPatch`'s three and `.Default`), `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
+| `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error` |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `os.args`, `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `time` | `TimeZone`, `load_system`, `TzError` (supporting) |
+| `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
+| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
+
+
+The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
 
 ## 27. `vein.template`
 
@@ -1217,8 +1350,10 @@ holding only a `<% %>` or `<%# %>` tag emits no text. The generated function cal
 
 ## 26. `tools/vein-upstream` data
 
-Repository tooling, not a package apps depend on. Its three tables are data in Blood, kept
-beside the tool and changed in the same commit as the design text they mirror.
+Repository tooling, not a package apps depend on. Its four tables (facts, calls, stand-ins,
+symbols) are data in Blood, kept beside the tool and changed in the same commit as the design
+text they mirror. A change to the facts or the symbols also re-records the pinned baseline
+(section 25).
 
 ```blood
 namespace vein_upstream
@@ -1248,7 +1383,7 @@ pub struct Symbol { pub path: str, pub used_by: Vec<str> }
 pub fn facts() -> Vec<Fact>
 pub fn calls() -> Vec<Call>
 pub fn stand_ins() -> Vec<StandIn>
-pub fn symbols() -> Vec<Symbol>
+pub fn symbols() -> Vec<Symbol>            // `priv` until the `baseline` command calls it (lint `unwired_export`)
 
 @derive(std.Json)
 pub struct ProbeResult { pub probe: str, pub outcome: Outcome, pub diagnostic: str }
@@ -1261,13 +1396,18 @@ pub struct Baseline {
     pub caps: Vec<(str, str)>              // first-party package, capabilities it asks for
     pub probes: Vec<ProbeResult>
     pub guides: Vec<(str, str)>            // topic, SHA-256 of its text
+    pub packages: Vec<(str, str)> = []     // Blood's own package, its description; empty when not recorded
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Class { Break, Capability, FactFlipped, StandInOvertaken, Convention }
 
 @derive(std.Json)
 pub struct Finding { pub class: Class, pub subject: str, pub before: str, pub after: str, pub touches: Vec<str> }
+
+/// What `diff` answers: the findings, and one line per thing it could not compare (a tracked
+/// symbol, fact or package list the older baseline never recorded).
+pub struct Compared { pub findings: Vec<Finding>, pub blocked: Vec<str> }
 ```
 
 Commands: `baseline`, `survey --to VERSION`, `impact`. Reports are written under

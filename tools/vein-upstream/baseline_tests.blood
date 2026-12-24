@@ -1,0 +1,215 @@
+namespace vein_upstream
+
+/// Pure: what the pinned baseline lacks: each tracked symbol it records no signature for (or only
+/// a blocked one) and each kept probe it records no verdict for.
+priv fn unrecorded_in(b: Baseline, symbols: [Symbol], facts: [Fact]) -> Vec<str> {
+    let lacking: Vec<str> = []
+    for s in symbols {
+        let recorded = b.signatures.find({ p => p.0 == s.path && !is_blocked(p.1) }) is .Some(_)
+        if !recorded { lacking.push(s.path.clone()) }
+    }
+    for fact in facts {
+        if b.probes.find({ r => r.probe == fact.probe }) is .None { lacking.push("${fact.id} ${fact.probe}") }
+    }
+    lacking
+}
+
+test "the pinned toolchain's baseline records every tracked symbol and every fact" {
+    provide { std.sys.Host } {
+        let pin = pinned_toolchain(std.sys.Fs.read_text("workspace.blood")?)
+        assert !pin.is_empty()
+        let b = std.json.decode<Baseline>(std.sys.Fs.read_text("plans/upstream/baseline-$pin.json")?)?
+        assert b.toolchain == pin
+        assert unrecorded_in(b, symbols(), facts()) == []
+    }
+}
+
+test "a baseline lacking a tracked symbol or a fact is caught, and a blocked signature counts as lacking" {
+    let b = Baseline { toolchain: "x", signatures: [("a.One", "pub struct One"), ("a.Two", "blocked: show --sig: no")], caps: [], probes: [], guides: [] }
+    let table = [Symbol { path: "a.One", used_by: [] }, Symbol { path: "a.Two", used_by: [] }, Symbol { path: "a.Three", used_by: [] }]
+    let facts = [Fact { id: "F1", probe: "p", stage: .Check, outcome: .Passes }]
+    assert unrecorded_in(b, table, facts) == ["a.Two", "a.Three", "F1 p"]
+}
+
+test "signatures are paired with the symbols asked for and missing ones are left out" {
+    let out = "pub fn dispatch(router: Router, mut req: Request) -> Response needs { App }\nerror: not found: definition `http.gone` — branch main has no such definition; did you mean: http.dispatch?\n"
+    let pairs = parse_signatures(["http.dispatch", "http.gone"], out)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "http.dispatch"
+    assert pairs[0].1.contains("-> Response")
+}
+
+test "a missing symbol is skipped and the symbols after it are paired with their own lines" {
+    let out = "pub struct a\nerror: not found: definition `b` — no such definition\npub struct c\n"
+    let pairs = parse_signatures(["a", "b", "c"], out)
+    assert pairs.len() == 2
+    assert pairs[0].0 == "a"
+    assert pairs[1].0 == "c"
+    assert pairs[1].1 == "pub struct c"
+}
+
+test "a line that is neither a signature nor the missing-symbol error is left out" {
+    let out = "warning: stale cache\npub struct a\nExit code: 2\nerror: could not format definition `b`\n"
+    let pairs = parse_signatures(["a", "b"], out)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "a"
+    assert pairs[0].1 == "pub struct a"
+}
+
+test "indented operation lines belong to the signature above them" {
+    let out = "pub trait Status\n  fn status(e: Self) -> u16\npub struct Next\n"
+    let pairs = parse_signatures(["http.Status", "http.Next"], out)
+    assert pairs.len() == 2
+    assert pairs[0].1.contains("fn status(e: Self) -> u16")
+    assert pairs[1].0 == "http.Next"
+}
+
+test "a baseline survives a round trip through json" {
+    let probe = ProbeResult { probe: "p", outcome: .Passes, diagnostic: "" }
+    let b = Baseline { toolchain: "0.0.22", signatures: [("a", "b")], caps: [("http", "[.Net]")], probes: [probe], guides: [("language", "abc123")] }
+    let back = std.json.decode<Baseline>(std.json.encode(b))?
+    assert back.toolchain == "0.0.22"
+    assert back.signatures.len() == 1
+    assert back.signatures[0].0 == "a"
+    assert back.signatures[0].1 == "b"
+    assert back.caps[0].0 == "http"
+    assert back.caps[0].1 == "[.Net]"
+    assert back.probes[0].probe == "p"
+    assert back.guides[0].0 == "language"
+    assert back.guides[0].1 == "abc123"
+}
+
+test "derive samples pair each upstream trait with the type declared under it" {
+    let text = "@derive(Copy, sql.Row)\npriv struct Count {\n}\n@derive(http.Api)\npriv service Samples {\n}\n"
+    let pairs = derive_samples(text)
+    assert pairs.len() == 2
+    assert pairs[0].0 == "sql.Row" && pairs[0].1 == "Count"
+    assert pairs[1].0 == "http.Api" && pairs[1].1 == "Samples"
+}
+
+test "dependency names and guide topics are read from their listings" {
+    let manifest = "    deps: [\n        Dep { name: \"http\", source: .Blood }\n        Dep { name: \"sql.pg\", source: .Blood }\n    ]\n"
+    let names = dependency_names(manifest)
+    assert names.len() == 2 && names[1] == "sql.pg"
+    let topics = guide_topics("Blood guide topics:\n  overview      Default overview\n  std           Card\n")
+    assert topics.len() == 2 && topics[1] == "std"
+    assert capabilities_of("http 0.1.0\n  caps: [.Clock, .Net]\n") == "[.Clock, .Net]"
+}
+
+test "a signature line that does not name the symbol asked for is not paired with it" {
+    let out = "pub fn dispatch(router: Router, mut req: Request) -> Response\npub struct Mutex<T>\n"
+    let pairs = parse_signatures(["http.serve_file", "std.sync.Mutex"], out)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "std.sync.Mutex"
+}
+
+test "a symbol whose name is only the start of another word is not paired with it" {
+    let pairs = parse_signatures(["http.Request"], "pub struct RequestHead\n")
+    assert pairs.is_empty()
+}
+
+test "an error printed after the signatures does not shift the pairing" {
+    let out = "pub fn Mutex.with_try<T>(m: view Mutex<T>) -> R\npub fn dispatch(router: Router) -> Response\n\nerror: not found: definition `http.serve_file` — no such definition\n"
+    let pairs = parse_signatures(["std.sync.Mutex.with_try", "http.serve_file", "http.dispatch"], out)
+    assert pairs.len() == 2
+    assert pairs[0].0 == "std.sync.Mutex.with_try"
+    assert pairs[1].0 == "http.dispatch"
+}
+
+test "a numbered signature line, as one symbol alone is printed, is read without its number" {
+    let pairs = parse_signatures(["sql.sqlite.Memory"], "1 | pub layer Memory: sql.Db, Sqlite fails { sql.Error }\n")
+    assert pairs.len() == 1
+    assert pairs[0].1 == "pub layer Memory: sql.Db, Sqlite fails { sql.Error }"
+}
+
+test "a batch the tool stopped early is asked again for the symbols it left unanswered" {
+    let round = settle(["a", "b", "c"], "pub struct a\nerror: something unexpected\n")
+    assert round.found.len() == 1
+    assert round.retry == [["b", "c"]]
+    assert round.blocked.is_empty()
+}
+
+test "a batch with no answer at all is asked one symbol at a time, and a lone silent symbol is recorded blocked" {
+    let round = settle(["a", "b"], "error: something unexpected\n")
+    assert round.retry == [["a"], ["b"]]
+    let lone = settle(["a"], "error: something unexpected\n")
+    assert lone.retry.is_empty()
+    assert lone.blocked.len() == 1
+    assert lone.blocked[0].0 == "a"
+    assert lone.blocked[0].1.starts_with("blocked: ")
+    assert lone.blocked[0].1.contains("something unexpected")
+}
+
+test "a symbol the tool reports missing is neither asked again nor recorded" {
+    let round = settle(["a", "b"], "pub struct a\nerror: not found: definition `b` — no such definition\n")
+    assert round.found.len() == 1
+    assert round.retry.is_empty()
+    assert round.blocked.is_empty()
+}
+
+test "the retry loop drives every batch to an answer, a miss or a blocked entry" {
+    let answers = ask_all(["a", "b", "c", "d"], 3, { batch => fake_show(batch) })
+    assert answers.len() == 3
+    assert answers.find({ p => p.0 == "a" }) is .Some(_)
+    assert answers.find({ p => p.0 == "c" }) is .Some(_)
+    let d = answers.find({ p => p.0 == "d" }) ?? fail std.NotFound {}
+    assert d.1.starts_with("blocked: ")
+}
+
+/// Answers like `blood show --sig` would if it stopped at `b` (missing) and never answered `d`.
+priv fn fake_show(batch: [str]) -> str {
+    let out = ""
+    for name in batch {
+        if name == "b" {
+            out.push("error: not found: definition `b` — no such definition\n")
+            return out
+        }
+        if name == "d" {
+            out.push("warning: d could not be formatted\n")
+            continue
+        }
+        out.push("pub struct $name\n")
+    }
+    out
+}
+
+test "the grants a refused pkg update asks for are read from its grants lines" {
+    let out = "pkg: authority approval required (no files modified)\n  transitive dependency 'bsqlite' (via sql.sqlite -> bsqlite) requires caps: [.Clock]\n    grants:   Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock] }\n    grants:   Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n"
+    let grants = grants_asked(out)
+    assert grants == ["Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock] }", "Grant { via: [\"http\", \"tls\"], caps: [.Fs] }"]
+    let ws = workspace_text(grants)
+    assert ws.contains("members: [\"vein-inventory\"]")
+    assert ws.contains("        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n")
+    assert workspace_text([]).contains("grants: [\n    ]")
+}
+
+test "the toolchain version drops only a leading v" {
+    assert version_word("blood v0.0.22 (#609f4152)") == "0.0.22"
+    assert version_word("blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)") == "0.0.19"
+    assert version_word("blood 1.v0.3 (#x)") == "1.v0.3"
+}
+
+test "a tool run that failed is stored marked blocked, never as an ordinary value" {
+    assert answer_or_blocked("show --expanded", Ran { ok: false, text: "error: not found\nexit 2" }) == "blocked: show --expanded: exit 2"
+    assert answer_or_blocked("guide", Ran { ok: true, text: "text" }) == "text"
+    let why = Ran { ok: false, text: "", err: "[load] rejected unbound_name: http.serve_file\n  --> inventory.blood:86:5\n" }
+    assert answer_or_blocked("show --expanded", why) == "blocked: show --expanded: [load] rejected unbound_name: http.serve_file"
+}
+
+test "a symbol reported missing is never paired with a later signature that names its last segment" {
+    let out = "pub fn use_gone(g: Gone) -> Gone\nerror: not found: definition `http.Gone` — no such definition\n"
+    let pairs = parse_signatures(["http.Gone", "http.use_gone"], out)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "http.use_gone"
+}
+
+test "a dependency written over several lines is read like a one-line one" {
+    let manifest = "    deps: [\n        Dep { name: \"http\", source: .Blood }\n        Dep {\n            name: \"sql.pg\"\n            source: .Blood\n        }\n        Dep {\n            source: .Blood, name: \"regex\"\n        }\n    ]\n"
+    assert dependency_names(manifest) == ["http", "sql.pg", "regex"]
+}
+
+test "a pkg info answer with no caps line is recorded blocked, never as an empty list" {
+    assert caps_value("regex", "regex 0.1.0\n  caps: []\n") == "[]"
+    assert caps_value("regex", "regex 0.1.0\n  deps: []\n").starts_with("blocked: ")
+    assert caps_value("regex", "blocked: pkg info regex: offline") == "blocked: pkg info regex: offline"
+}

@@ -1,0 +1,319 @@
+/// The rules: each one reads text the caller has loaded and answers findings.
+namespace vein_check
+
+/// Which rule a finding breaks.
+@derive(Copy, Eq, Show)
+pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice }
+
+/// One broken rule, at a repository-relative `path`.
+pub struct Finding { pub rule: Rule, pub path: str, pub detail: str }
+
+priv fn finding(rule: Rule, path: str, detail: str) -> Finding {
+    Finding { rule: rule, path: path.clone(), detail: detail.clone() }
+}
+
+/// `vein` and `vein.*` are workspace packages; every other name is first-party or foreign.
+priv fn is_vein(name: str) -> bool {
+    name == "vein" || name.starts_with("vein.")
+}
+
+/// The folder holding `path`, or `""` for a file at the root.
+priv fn folder_of(path: str) -> str {
+    let .Some(cut) = last_slash(path) else { return "" }
+    path[0..cut].clone()
+}
+
+priv fn last_slash(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+/// Checks one manifest against its row in `table` and the approved list. A manifest under `pkg/`
+/// or `apps/` must have a row; one elsewhere (a tool) is held only to the approved list.
+pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let name = manifest.name.clone()
+    if manifest.has_ffi {
+        out.push(finding(.Ffi, path, "package $name has an ffi block"))
+    }
+    let row: Option<Allowed> = .None
+    for r in table {
+        if r.name == name {
+            row = .Some(Allowed { name: r.name.clone(), folder: r.folder.clone(), caps: r.caps.clone(), vein_deps: r.vein_deps.clone(), first_party: r.first_party.clone() })
+        }
+    }
+    let folder = folder_of(path)
+    if row is .Some(r) {
+        if r.folder != folder {
+            out.push(finding(.UndeclaredDep, path, "package $name belongs in ${r.folder}, contracts 1"))
+        }
+        if manifest.caps is .Some(caps) {
+            for cap in caps {
+                if !r.caps.contains(cap.clone()) {
+                    out.push(finding(.Capability, path, "package $name declares .$cap, above its ceiling in contracts 1"))
+                }
+            }
+        } else {
+            out.push(finding(.Capability, path, "package $name has no caps list; contracts 1 sets its ceiling"))
+        }
+    } else if path.starts_with("pkg/") || path.starts_with("apps/") {
+        out.push(finding(.UndeclaredDep, path, "package $name has no row in contracts 1"))
+    }
+    for dep in manifest.deps {
+        for f in move check_dep(path, name, dep, row, false) { out.push(move f) }
+    }
+    for dep in manifest.test_deps {
+        for f in move check_dep(path, name, dep, row, true) { out.push(move f) }
+    }
+    out
+}
+
+/// Checks one entry of `deps` (or of `test_deps` when `as_test`) of package `name`. `verify` is
+/// approved only as a test dependency (design 5), and as one it is allowed for every package
+/// without a contracts-1 entry; every other test dependency is held to the same rules as a
+/// dependency.
+priv fn check_dep(path: str, name: str, dep: ManifestDep, row: Option<Allowed>, as_test: bool) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let approved = approved_first_party()
+    let dep_name = dep.name.clone()
+    if dep.allow_ffi {
+        out.push(finding(.Ffi, path, "dependency $dep_name sets allow_ffi"))
+    }
+    if dep.allow_callbacks {
+        out.push(finding(.Ffi, path, "dependency $dep_name sets allow_callbacks"))
+    }
+    if as_test && dep_name == TEST_ONLY && dep.source == "Blood" { return out }
+    if dep.source == "Git" {
+        out.push(finding(.GitSource, path, "dependency $dep_name has a Git source"))
+    } else if dep.source == "Blood" {
+        if dep_name == TEST_ONLY {
+            out.push(finding(.UnapprovedPackage, path, "$dep_name is approved only as a test dependency, design 5"))
+        } else if !approved.contains(dep_name.clone()) {
+            out.push(finding(.UnapprovedPackage, path, "$dep_name is not on the approved list, design 5"))
+        }
+    } else if !is_vein(dep_name) {
+        out.push(finding(.UnapprovedPackage, path, "$dep_name is neither a Vein package nor first-party"))
+    }
+    if row is .Some(r) {
+        let listed = if is_vein(dep_name) { r.vein_deps.contains(dep_name.clone()) } else { r.first_party.contains(dep_name.clone()) }
+        if !listed {
+            out.push(finding(.UndeclaredDep, path, "$name may not depend on $dep_name, contracts 1"))
+        }
+    }
+    out
+}
+
+/// Reports each workspace `Grant` that lets C code in: `allow_ffi: true` or a non-empty
+/// `allow_callbacks` (design 5 forbids any `allow_ffi`; a grant reaches every member).
+pub fn check_workspace(workspace: Workspace) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for grant in workspace.grants {
+        let via = std.text.join(grant.via, " > ")
+        if grant.allow_ffi {
+            out.push(finding(.Ffi, "workspace.blood", "grant via $via sets allow_ffi"))
+        }
+        if grant.allow_callbacks {
+            out.push(finding(.Ffi, "workspace.blood", "grant via $via sets allow_callbacks"))
+        }
+    }
+    out
+}
+
+/// Reports a file named `*_spec.blood`: `blood build` treats it as a test file and skips it.
+pub fn check_file_name(path: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if path.ends_with("_spec.blood") {
+        out.push(finding(.SpecFileName, path, "builds skip *_spec.blood files; rename to *_tests.blood or another name"))
+    }
+    out
+}
+
+/// Reports every use of a function that takes a key, secret, nonce, salt or password, unless the
+/// file is inside `pkg/vein/crypto/` (design 5: anything that uses a key lives in `vein.crypto`).
+/// That is any `std.crypto` function not on the unkeyed list, and the keyed `std.hash` BLAKE3
+/// modes. A use is a call (`name(`) or the function named as a value (`let f = std.crypto.name`);
+/// a capitalised last segment with no call is a type name (`std.crypto.AeadError`) and is left
+/// alone. Comment lines are skipped.
+pub fn check_source(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if path.starts_with("pkg/vein/crypto/") { return out }
+    let unkeyed = unkeyed_crypto()
+    let keyed_hash = keyed_hashes()
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        if line.trim().starts_with("//") { continue }
+        for prefix in ["std.crypto.", "std.hash."] {
+            for used in uses_after(line, prefix) {
+                let keyed = if prefix == "std.crypto." { !unkeyed.contains(used.clone()) } else { keyed_hash.contains(used.clone()) }
+                if keyed {
+                    out.push(finding(.KeyedCrypto, path, "line $line_no uses $prefix$used; keyed crypto belongs in vein.crypto"))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The function names used after each `prefix` in `line`: called, or named as a value. A name whose
+/// last segment starts with a capital letter and is not called is a type and is skipped.
+priv fn uses_after(line: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(line, prefix, from) ?? line.len()
+        if at >= line.len() { break }
+        let start = at + prefix.len()
+        let end = start
+        while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
+        // A trailing `.` belongs to the sentence or a field access, not to the name.
+        let last = end
+        while last > start && line.byte(last - 1) == '.' { last -= 1 }
+        if last > start {
+            let name = line[start..last].clone()
+            let called = end < line.len() && line.byte(end) == '('
+            if called || !is_type_name(name) { out.push(name) }
+        }
+        from = if end > at { end } else { at + 1 }
+    }
+    out
+}
+
+/// Whether the last `.` segment of `name` starts with an ASCII capital letter.
+priv fn is_type_name(name: str) -> bool {
+    let cut = if last_dot(name) is .Some(i) { i + 1 } else { 0 }
+    cut < name.len() && name.byte(cut) >= 'A' && name.byte(cut) <= 'Z'
+}
+
+priv fn last_dot(name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { found = .Some(i) }
+    }
+    found
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+/// Counts lines whose text, after indentation, starts `// pending: WP-`.
+pub fn count_pending(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.trim().starts_with("// pending: WP-") { n += 1 }
+    }
+    n
+}
+
+/// Compares each file's SHA-256 with its line in `sums` (`<hex>  <name>`, as `sha256sum` writes).
+/// A differing digest, a line with no file, and a `.js` file with no line are each reported;
+/// documentation (licences, READMEs) need not be listed, since the rule covers vendored code.
+pub fn check_sums(sums: str, files: [(str, Vec<u8>)]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let listed: Vec<(str, str)> = []
+    for line in sums.lines() {
+        let entry = line.trim()
+        if entry.is_empty() { continue }
+        let gap = std.text.find(entry, "  ") ?? entry.len()
+        if gap >= entry.len() { continue }
+        listed.push((entry[0..gap].clone(), entry[gap + 2..entry.len()].trim()))
+    }
+    for file in files {
+        let name = file.0.clone()
+        let actual = std.enc.hex_32(std.crypto.sha256(file.1))
+        let expected: Option<str> = .None
+        for pair in listed {
+            if pair.1 == name { expected = .Some(pair.0.clone()) }
+        }
+        if expected is .Some(want) {
+            if want != actual {
+                out.push(finding(.Checksum, name, "SHA-256 is $actual, SHA256SUMS says $want"))
+            }
+        } else if name.ends_with(".js") {
+            out.push(finding(.Checksum, name, "script not listed in SHA256SUMS"))
+        }
+    }
+    for pair in listed {
+        let present = (for file in files { if file.0 == pair.1 { break true } } else { false })
+        if !present {
+            out.push(finding(.Checksum, pair.1, "listed in SHA256SUMS but missing"))
+        }
+    }
+    out
+}
+
+/// Reports each folder that no entry of the ownership map owns. An entry owns a folder when one
+/// of its `paths` equals the folder or is an ancestor of it at a `/` boundary.
+pub fn check_ownership(map: str, folders: [str]) -> Vec<Finding> {
+    let owned = owned_paths(map)
+    let out: Vec<Finding> = []
+    for folder in folders {
+        let found = (for p in owned { if folder == p || folder.starts_with("$p/") { break true } } else { false })
+        if !found {
+            out.push(finding(.Unowned, folder, "no entry in plans/wp_map.yml owns this folder"))
+        }
+    }
+    out
+}
+
+/// Reports each path that two `paths:` listings of the map name: a path is owned by exactly one
+/// entry. A deeper path under another entry's path is not a repeat (the deepest path wins). The
+/// finding's path is the repeated one.
+pub fn check_single_owner(map: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let seen: Vec<(str, str)> = []
+    for (entry, paths) in entries_of(map) {
+        for path in paths {
+            let first: Option<str> = .None
+            for pair in seen {
+                if first is .None && pair.0 == path { first = .Some(pair.1.clone()) }
+            }
+            if first is .Some(owner) {
+                out.push(finding(.OwnedTwice, path, "listed by $owner and $entry in plans/wp_map.yml"))
+            } else {
+                seen.push((path.clone(), entry.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Every path listed in a `paths: [a, b]` line of the map, whichever entry holds it.
+priv fn owned_paths(map: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, paths) in entries_of(map) {
+        for path in paths { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Each entry of the map (a line at column 0 ending in `:`) with the paths of its inline
+/// `paths: [a, b]` line. Paths listed before any entry belong to the entry named `""`.
+priv fn entries_of(map: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let name = ""
+    let paths: Vec<str> = []
+    for line in map.lines() {
+        let entry = line.trim()
+        let top = !line.is_empty() && line.byte(0) != ' ' && line.byte(0) != '#'
+        if top && entry.ends_with(":") {
+            if !name.is_empty() || !paths.is_empty() { out.push((name.clone(), std.mem.take(mut paths))) }
+            name = entry[0..entry.len() - 1].clone()
+            continue
+        }
+        if !entry.starts_with("paths:") { continue }
+        let list = entry[6..entry.len()].trim()
+        if !list.starts_with("[") || !list.ends_with("]") || list.len() < 2 { continue }
+        let inner = list[1..list.len() - 1].clone()
+        for p in inner.split(",") {
+            let path = p.trim()
+            if !path.is_empty() { paths.push(path) }
+        }
+    }
+    if !name.is_empty() || !paths.is_empty() { out.push((name.clone(), paths)) }
+    out
+}

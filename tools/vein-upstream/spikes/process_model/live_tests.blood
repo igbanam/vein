@@ -1,0 +1,122 @@
+namespace process_model
+
+/// Opens `/live` on `port` and answers the `data:` lines of the first `want` events.
+priv fn read_events(port: u16, want: u64) -> Vec<str> needs { http.Client } fails { http.ClientError } {
+    let opened = http.Client.open(http.ClientRequest.get("http://127.0.0.1:$port/live"))?
+    let (_, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let text = ""
+    let events: Vec<str> = []
+    let failed = false
+    while events.len() < want && !failed {
+        let chunk = try { http.Client.read_body(mut body, 4096)? }
+        match chunk {
+            .Ok(c) => {
+                text.push(std.text.from_utf8_lossy(c.data))
+                events = data_lines(text)
+                if c.done { break }
+            },
+            .Err(_) => failed = true,
+        }
+    }
+    http.Client.close_body(move body) ?? ()
+    events
+}
+
+/// The values of the `data:` lines in `text`.
+priv fn data_lines(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        if (try std.text.strip_prefix(line, "data: ")) is .Ok(value) { found.push(value.trim().clone()) }
+    }
+    found
+}
+
+/// Sends a WebSocket handshake for `/ws` on `port`; answers the status line and the text of the
+/// first frame the server sent.
+priv fn open_websocket(port: u16) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"))?
+    let got = std.bytes.Bytes.new()
+    let status = ""
+    let message = ""
+    while got.len() < 4096 {
+        let n = std.sys.Net.recv_upto(fd, mut got, 4096 - got.len())?
+        let all: [u8] = got.view_of()
+        let at = std.bytes.find(all, 0, all.len(), std.bytes.of_str("\r\n\r\n"))
+        if at + 4 <= all.len() {
+            let head_lines = std.text.lines(std.text.from_utf8_lossy(all[0..at]))
+            status = head_lines.get_cloned(0) ?? ""
+            let rest: [u8] = all[at + 4..all.len()]
+            if http.ws_decode_frame(rest, 1024) is .Frame { frame, .. } {
+                message = std.text.from_utf8_lossy(frame.payload)
+                break
+            }
+        }
+        if n == 0 { break }
+    }
+    (status, message)
+}
+
+test "the root exchange streams two events fed from the server tick" {
+    let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client),
+        sql.sqlite.Memory, Site.Web(0, 0), http.SseHub.Memory(http.SseHubConfig {}), Live.Root, Live.Pump(2_000),
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, events) = scope {
+            let server = fork { serve_live(listener) }
+            let events: Vec<str> = (try read_events(port, 2)).ok() ?? []
+            (std.tasks.Task.join_ok(move server), events)
+        }
+        assert served is .Some(_)
+        assert events.len() >= 2
+        assert events[0].starts_with("tick ")
+        assert events[1].starts_with("tick ")
+        assert events[0] != events[1]
+    }
+}
+
+test "the same root still answers the app's routes" {
+    let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client),
+        sql.sqlite.Memory, Site.Web(0, 0), http.SseHub.Memory(http.SseHubConfig {}), Live.Root, Live.Pump(1_000),
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let status = scope {
+            let server = fork { serve_live(listener) }
+            let up = (try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/up"))).ok()
+            let _ = std.tasks.Task.join_ok(move server)
+            match up {
+                .Some(r) => r.status,
+                .None => 0,
+            }
+        }
+        assert status == 200
+    }
+}
+
+test "the same root upgrades a WebSocket and owns the connection" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        sql.sqlite.Memory, Site.Web(0, 0), http.SseHub.Memory(http.SseHubConfig {}), Live.Root, Live.Pump(1_000),
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (status, message) = scope {
+            let server = fork { serve_live(listener) }
+            let answer = (try open_websocket(port)).ok() ?? ("", "")
+            let _ = std.tasks.Task.join_ok(move server)
+            answer
+        }
+        assert status == "HTTP/1.1 101 Switching Protocols"
+        assert message == "hello from the root"
+    }
+}

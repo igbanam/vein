@@ -1,0 +1,135 @@
+namespace vein_check
+
+const WORKSPACE: str = "Workspace { members: [\"pkg/**\", \"apps/*\", \"tools/*\"] }"
+
+/// A manifest that breaks the Git-source rule, so a check of it is visible.
+const GIT_MANIFEST: str = "Package { name: \"probe\" deps: [Dep { name: \"x\", source: .Git { url: \"u\" } }] }"
+
+test "the root is found from a subfolder" {
+    provide { std.sys.MemFs } {
+        // MemFs writes only into folders that exist.
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web")?
+        std.sys.write_text("repo/workspace.blood", "Workspace { members: [] }")?
+        std.sys.write_text("repo/pkg/vein/web/web.blood", "namespace vein.web")?
+        assert find_root("repo/pkg/vein/web") == .Some("repo")
+        assert find_root("elsewhere") == .None
+    }
+}
+
+test "run checks source under pkg but not tests, tools or .blood folders" {
+    provide { std.sys.MemFs } {
+        let call = "pub fn f(k: [u8], d: [u8]) -> [u8; 32] { std.crypto.hmac_sha256(k, d) }"
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web/.blood")?
+        std.sys.Fs.make_dir_all("repo/tools/probe")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/package.blood", "Package { name: \"vein.web\" caps: [] }")?
+        std.sys.write_text("repo/tools/probe/package.blood", "Package { name: \"probe\" }")?
+        std.sys.write_text("repo/pkg/vein/web/web.blood", call)?
+        std.sys.write_text("repo/pkg/vein/web/web_tests.blood", call)?
+        std.sys.write_text("repo/pkg/vein/web/.blood/cached.blood", call)?
+        std.sys.write_text("repo/tools/probe/probe.blood", call)?
+        let findings = run("repo", .None)?
+        assert [f.path.clone() for f in findings] == ["pkg/vein/web/web.blood"]
+    }
+}
+
+test "run limited to a folder does not report outside it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web")?
+        std.sys.Fs.make_dir_all("repo/pkg/vein/html")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/package.blood", "Package { name: \"vein.web\" caps: [] }")?
+        std.sys.write_text("repo/pkg/vein/web/web.blood", "let m = std.crypto.hmac_sha256(k, d)")?
+        assert run("repo", .Some("pkg/vein/html"))?.is_empty()
+    }
+}
+
+test "a member under pkg/** is checked" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web/record")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/record/package.blood", "Package { name: \"vein.web.record\" deps: [Dep { name: \"quic\", source: .Blood }] }")?
+        assert [f.rule for f in run("repo", .None)?].contains(Rule.UnapprovedPackage)
+    }
+}
+
+test "a package two levels under tools with members tools/* is skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/tools/a/b")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/tools/a/b/package.blood", GIT_MANIFEST)?
+        std.sys.write_text("repo/tools/a/b/b.blood", "// pending: WP-10\npub fn b() {}")?
+        assert run("repo", .None)?.is_empty()
+        assert pending_in("repo", .None)? == 0
+    }
+}
+
+test "a package one level under tools with members tools/* is checked" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/tools/a")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/tools/a/package.blood", GIT_MANIFEST)?
+        std.sys.write_text("repo/tools/a/a.blood", "// pending: WP-10\npub fn a() {}")?
+        assert [f.rule for f in run("repo", .None)?] == [Rule.GitSource]
+        assert pending_in("repo", .None)? == 1
+    }
+}
+
+test "the members globs match one level, any depth or one folder" {
+    let members = ["pkg/**", "tools/*", "examples/blog"]
+    assert is_member("pkg/vein/web/record", members)
+    assert is_member("tools/a", members)
+    assert !is_member("tools/a/b", members)
+    assert !is_member("tools", members)
+    assert !is_member("pkg", members)
+    assert is_member("examples/blog", members)
+    assert !is_member("examples/blog/inner", members)
+}
+
+test "the workspace members are read from their list" {
+    assert Workspace.scan(WORKSPACE)?.members == ["pkg/**", "apps/*", "tools/*"]
+}
+
+test "run limited to a folder inside a package still checks that package's files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web/visit")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/package.blood", "Package { name: \"vein.web\" caps: [] }")?
+        std.sys.write_text("repo/pkg/vein/web/visit/session.blood", "let m = std.crypto.hmac_sha256(k, d)")?
+        assert [f.path.clone() for f in run("repo", .Some("pkg/vein/web/visit"))?] == ["pkg/vein/web/visit/session.blood"]
+    }
+}
+
+test "run reports a _spec.blood file in a member package" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/package.blood", "Package { name: \"vein.web\" caps: [] }")?
+        std.sys.write_text("repo/pkg/vein/web/app_spec.blood", "namespace vein.web")?
+        let findings = run("repo", .None)?
+        assert [f.rule for f in findings] == [Rule.SpecFileName]
+        assert [f.path.clone() for f in findings] == ["pkg/vein/web/app_spec.blood"]
+    }
+}
+
+test "run reports a workspace grant that allows ffi" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg")?
+        std.sys.write_text("repo/workspace.blood", "Workspace { members: [\"pkg/**\"] grants: [Grant { via: [\"http\", \"walk\"], allow_ffi: true }] }")?
+        let findings = run("repo", .None)?
+        assert [f.rule for f in findings] == [Rule.Ffi]
+        assert [f.path.clone() for f in findings] == ["workspace.blood"]
+    }
+}
+
+test "run reports a path the ownership map lists twice only when it lies in the scope" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/vein/web")?
+        std.sys.Fs.make_dir_all("repo/plans")?
+        std.sys.write_text("repo/workspace.blood", WORKSPACE)?
+        std.sys.write_text("repo/pkg/vein/web/package.blood", "Package { name: \"vein.web\" caps: [] }")?
+        std.sys.write_text("repo/plans/wp_map.yml", "WP-17:\n  paths: [pkg/vein]\nWP-22:\n  paths: [pkg/vein/web]\nWP-30:\n  paths: [tools/x]\nWP-31:\n  paths: [tools/x]\n")?
+        assert [f.rule for f in run("repo", .None)?] == [Rule.OwnedTwice]
+        assert run("repo", .Some("pkg/vein/web"))?.is_empty()
+    }
+}

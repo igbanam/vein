@@ -1,0 +1,222 @@
+// The spike's commands. `compare` and `jobs` start the other commands as child processes of this
+// same binary, so one typed command runs a whole measurement and stops everything it started.
+//
+//   process_model seed DB
+//   process_model serve DB PORT WORKER SECONDS DELAY_MS     one server process, SO_REUSEPORT on
+//   process_model serve-reactors DB PORT REACTORS SECONDS DELAY_MS   one process, REACTORS reactor tasks
+//   process_model serve-lane DB PORT WORKERS SECONDS DELAY_MS        one reactor, a worker lane
+//   process_model serve-live DB PORT SECONDS                          one reactor, the Live.Root exchange
+//   process_model load PORT SECONDS CONNS [OUT]             one client process; OUT gets its histogram
+//   process_model compare DB PORT DIR [FILTER]              the web scenarios whose label holds FILTER
+//   process_model claim DB WORKER WORK_MS                           one job worker (Step 4)
+//   process_model jobs DB                                   1,000 rows, two workers, the check
+namespace process_model
+
+priv const USAGE: str = "usage: process_model seed DB | serve DB PORT WORKER SECONDS DELAY_MS | serve-reactors DB PORT REACTORS SECONDS DELAY_MS | serve-lane DB PORT WORKERS SECONDS DELAY_MS | serve-live DB PORT SECONDS | load PORT SECONDS CONNS [OUT] | compare DB PORT DIR [FILTER] | claim DB WORKER WORK_MS | jobs DB"
+
+pub fn main() -> u8 {
+    let client = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(64)
+        .with_max_idle_total(128)
+        .with_max_conns_per_host(64)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client) } {
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args.get_cloned(i) ?? "") }
+        let status = try {
+            match command {
+                "seed" => seed(rest)?,
+                "serve" => serve(rest)?,
+                "serve-reactors" => serve_reactors(rest)?,
+                "serve-lane" => serve_lane(rest)?,
+                "serve-live" => serve_live_command(rest)?,
+                "load" => load_once(rest)?,
+                "compare" => compare(rest)?,
+                "claim" => claim_jobs(rest)?,
+                "jobs" => run_jobs(rest)?,
+                _ => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    2
+                },
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("process_model: ${kind.message()}"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); 2 },
+            _ => { std.sys.Stdio.eprintln("process_model: a database statement failed or the routes conflict"); 1 },
+        }
+        status
+    }
+}
+
+priv fn arg(rest: [str], i: u64) -> str {
+    if i < rest.len() { rest[i].clone() } else { "" }
+}
+
+priv fn number(rest: [str], i: u64) -> u64 fails { std.Malformed } {
+    std.num.parse_u64(arg(rest, i)) catch { _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn seed(rest: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(arg(rest, 0), .{}) } { seed_posts()? }
+    0
+}
+
+/// One server process: binds `PORT` with `SO_REUSEPORT`, serves for `SECONDS`, then drains.
+priv fn serve(rest: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, std.Malformed, std.sys.IoError, http.RouteConflict }
+{
+    let db = arg(rest, 0)
+    let port = number(rest, 1)?.to_u16()
+    let worker = number(rest, 2)?
+    let seconds = number(rest, 3)?
+    let delay_ms = number(rest, 4)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: true, backlog: 1024 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let first = std.sync.Atomic.new(0u64)
+    let limit_ms = seconds * 1000
+    provide { sql.sqlite.Open(db, .{}), Site.Web(delay_ms, worker) } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100) }, |now_ms: u64| -> http.TickAction {
+            stop_after(first, now_ms, limit_ms)
+        })?
+    }
+    0
+}
+
+/// `.Stop` once `limit_ms` have passed since the first tick.
+priv fn stop_after(first: std.sync.Atomic<u64>, now_ms: u64, limit_ms: u64) -> http.TickAction {
+    let at = first.load(std.sync.Ordering.Acquire)
+    if at == 0 {
+        first.store(now_ms + 1, std.sync.Ordering.Release)
+        return .Continue
+    }
+    if now_ms + 1 >= at + limit_ms { .Stop } else { .Continue }
+}
+
+priv fn load_once(rest: [str]) -> u8
+    needs { http.Client, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError }
+{
+    let port = number(rest, 0)?.to_u16()
+    let seconds = number(rest, 1)?
+    let h = load(port, "/posts/1", seconds, number(rest, 2)?)
+    let out = arg(rest, 3)
+    if out.len() > 0 { std.sys.Fs.write(out, std.bytes.of_str(h.encode()))? }
+    say(h.row("load", seconds))
+    0
+}
+
+/// A scenario of Step 2: how many server processes, and the simulated database delay.
+/// `reactors` above 0 means one process with that many reactor tasks instead.
+/// `lane` above 0 means one reactor with an `http.WorkerLane` of that many workers; `exchange`
+/// means one reactor behind the `Live.Root` exchange.
+priv struct Scenario { label: str, processes: u64, reactors: u64 = 0, delay_ms: u64, lane: u64 = 0, exchange: bool = false }
+
+priv const LOAD_SECONDS: u64 = 20
+/// 64 connections in all, from `CLIENTS` client processes: one process of upstream's client
+/// cannot keep 64 connections busy (README, "The load generator").
+priv const CLIENTS: u64 = 4
+priv const CONNS_PER_CLIENT: u64 = 16
+
+/// Runs every scenario whose label contains FILTER (all when empty) on `PORT` over the seeded
+/// `DB`, with the clients' histograms in `DIR`, and prints the table.
+priv fn compare(rest: [str]) -> u8
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError }
+{
+    let db = arg(rest, 0)
+    let port = number(rest, 1)?.to_u16()
+    let dir = arg(rest, 2)
+    let only = arg(rest, 3)
+    let scenarios: Vec<Scenario> = [
+        Scenario { label: "(a) 1 process, SQLite", processes: 1, delay_ms: 0 },
+        Scenario { label: "(b) 2 processes, SQLite", processes: 2, delay_ms: 0 },
+        Scenario { label: "(b) 4 processes, SQLite", processes: 4, delay_ms: 0 },
+        Scenario { label: "(c/a) 1 process, 20 ms", processes: 1, delay_ms: 20 },
+        Scenario { label: "(c/b) 2 processes, 20 ms", processes: 2, delay_ms: 20 },
+        Scenario { label: "(c/b) 4 processes, 20 ms", processes: 4, delay_ms: 20 },
+        Scenario { label: "(d) 1 process, 2 reactors, SQLite", processes: 1, reactors: 2, delay_ms: 0 },
+        Scenario { label: "(d) 1 process, 4 reactors, SQLite", processes: 1, reactors: 4, delay_ms: 0 },
+        Scenario { label: "(d) 1 process, 4 reactors, 20 ms", processes: 1, reactors: 4, delay_ms: 20 },
+        Scenario { label: "(d) 1 process, 16 reactors, 20 ms", processes: 1, reactors: 16, delay_ms: 20 },
+        Scenario { label: "(e) 1 process, worker lane x4, 20 ms", processes: 1, reactors: 0, delay_ms: 20, lane: 4 },
+        Scenario { label: "(e) 1 process, worker lane x16, 20 ms", processes: 1, reactors: 0, delay_ms: 20, lane: 16 },
+        Scenario { label: "(e) 1 process, worker lane x4, SQLite", processes: 1, reactors: 0, delay_ms: 0, lane: 4 },
+        Scenario { label: "(f) 1 process, Exchange root, SQLite", processes: 1, delay_ms: 0, exchange: true },
+    ]
+    let me = std.sys.Process.self_path()?
+    say("| scenario | requests | req/s | p50 µs | p95 µs | p99 µs | max µs | failed | non-200 | by worker 0/1/2/3 |")
+    say("|---|---|---|---|---|---|---|---|---|---|")
+    for s in scenarios {
+        if only.len() > 0 && !s.label.contains(only) { continue }
+        let servers: Vec<std.sys.Command> = []
+        if s.exchange {
+            servers.push(child(me, ["serve-live", db.clone(), "$port", "${LOAD_SECONDS + 4}"]))
+        } else if s.lane > 0 {
+            servers.push(child(me, ["serve-lane", db.clone(), "$port", "${s.lane}", "${LOAD_SECONDS + 4}", "${s.delay_ms}"]))
+        } else if s.reactors > 0 {
+            servers.push(child(me, ["serve-reactors", db.clone(), "$port", "${s.reactors}", "${LOAD_SECONDS + 4}", "${s.delay_ms}"]))
+        } else {
+            for w in 0..s.processes {
+                servers.push(child(me, ["serve", db.clone(), "$port", "$w", "${LOAD_SECONDS + 4}", "${s.delay_ms}"]))
+            }
+        }
+        let clients: Vec<std.sys.Command> = []
+        let files: Vec<str> = []
+        for c in 0..CLIENTS {
+            let file = std.path.join(dir, "client-$c.hist")
+            clients.push(child(me, ["load", "$port", "$LOAD_SECONDS", "$CONNS_PER_CLIENT", file.clone()]))
+            files.push(file)
+        }
+        scope {
+            let running: Vec<std.tasks.Task<str, std.sys.IoError>> = Vec.new_linear<std.tasks.Task<str, std.sys.IoError>>()
+            for w in 0..servers.len() { running.push_linear(fork { run_child(servers[w])? }) }
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let loading: Vec<std.tasks.Task<str, std.sys.IoError>> = Vec.new_linear<std.tasks.Task<str, std.sys.IoError>>()
+            for c in 0..clients.len() { loading.push_linear(fork { run_child(clients[c])? }) }
+            for t in move loading { report_child("client", std.tasks.Task.join(move t), true) }
+            for t in move running { report_child("server", std.tasks.Task.join(move t), false) }
+        }
+        let merged = Histogram.empty()
+        for file in files {
+            let text: Option<str> = try std.sys.Fs.read_text(file)
+            match text {
+                .Some(t) => merged.merge(Histogram.decode(t)),
+                .None => std.sys.Stdio.eprintln("compare: no histogram in $file"),
+            }
+            std.sys.Fs.remove(file) ?? ()
+        }
+        say(merged.row(s.label, LOAD_SECONDS))
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    0
+}
+
+/// A child run of this binary with `args`, its output captured, killed after 60 seconds.
+priv fn child(me: str, args: Vec<str>) -> std.sys.Command {
+    std.sys.Command {
+        program: me.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60_000_000_000,
+    }
+}
+
+/// Prints what a child said on standard error, and its standard output when `verbose`.
+priv fn report_child(kind: str, ran: Result<str, std.sys.IoError>, verbose: bool) needs { std.sys.Stdio } {
+    match ran {
+        .Ok(text) => if verbose || text.trim().len() > 1 { std.sys.Stdio.eprintln("$kind: $text") },
+        .Err(e) => std.sys.Stdio.eprintln("$kind: ${e.kind.message()}"),
+    }
+}
+
+/// Writes `line` and a line break to standard output; a closed stdout is ignored.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
+}

@@ -1,0 +1,728 @@
+/// What changed between two toolchains, read through the four tables, and which Vein packages each
+/// change touches (design 10.8).
+namespace vein_upstream
+
+/// What kind of change a finding is, which decides who acts on it (docs/upgrading-blood.md).
+@derive(Copy, Eq, Show, std.Json)
+pub enum Class { Break, Capability, FactFlipped, StandInOvertaken, Convention }
+
+/// One change between two toolchains: what changed, its text before and after, and the Vein
+/// packages and design calls it touches.
+@derive(std.Json)
+pub struct Finding { pub class: Class, pub subject: str, pub before: str, pub after: str, pub touches: Vec<str> }
+
+/// A survey as written to `survey.json`: the findings, and one line per thing that could not be
+/// compared because a tool run failed.
+@derive(std.Json)
+pub struct Survey { pub from: str, pub to: str, pub findings: Vec<Finding>, pub blocked: Vec<str> }
+
+/// The touch that stands for every Vein package (each package folder under `pkg/vein`).
+pub const ALL_PACKAGES: str = "all Vein packages"
+
+/// What an absent symbol's `after` text says.
+priv const ABSENT: str = "(absent)"
+
+/// What `diff` answers: the findings, and one line per thing it could not compare.
+pub struct Compared { pub findings: Vec<Finding>, pub blocked: Vec<str> }
+
+/// Pure. `new_symbols` are public names present in the newer toolchain and absent in the older.
+/// A value marked blocked on either side, and a `Blocked` probe, is never compared. Findings come
+/// grouped by class in the order of `Class`.
+pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
+            facts: [Fact], calls: [Call], stand_ins: [StandIn], symbols: [Symbol]) -> Compared {
+    let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
+    for s in symbols {
+        let .Some(old) = value_of(before.signatures, s.path) else {
+            blocked.push("symbol ${s.path}: ${unrecorded(before.toolchain)}")
+            continue
+        }
+        if changed(.Break, s.path, old, value_of(after.signatures, s.path), s.used_by) is .Some(f) { found.push(f) }
+    }
+    for pair in before.signatures {
+        if !pair.0.starts_with("derive:") { continue }
+        let trait = pair.0.replace("derive:", "")
+        let users = users_of(symbols, { s => s.path == trait })
+        if changed(.Break, pair.0, pair.1, value_of(after.signatures, pair.0), users) is .Some(f) { found.push(f) }
+    }
+    for pair in before.caps {
+        let .Some(now) = value_of(after.caps, pair.0) else { continue }
+        if pair.1.is_empty() || now.is_empty() { continue }
+        let prefix = "${pair.0}."
+        let users = users_of(symbols, { s => s.path.starts_with(prefix) })
+        if changed(.Capability, pair.0, pair.1, .Some(now), users) is .Some(f) { found.push(f) }
+    }
+    for fact in facts {
+        if probe_of(before.probes, fact.probe) is .None {
+            blocked.push("fact ${fact.id} ${fact.probe}: ${unrecorded(before.toolchain)}")
+        }
+    }
+    for result in after.probes {
+        let .Some(old) = probe_of(before.probes, result.probe) else { continue }
+        if old.outcome is .Blocked || result.outcome is .Blocked { continue }
+        if old.outcome == result.outcome && !reason_moved(result.probe, old, result, facts) { continue }
+        found.push(flipped(result.probe, old, result, facts, calls))
+    }
+    let new_packages = if stand_ins.is_empty() { [] } else { added_packages(before, after, mut blocked) }
+    for stand in stand_ins {
+        let matched: Vec<str> = []
+        for name in new_symbols {
+            let lower = std.text.ascii_lower_str(name)
+            for term in stand.watch {
+                if lower.contains(std.text.ascii_lower_str(term)) && !matched.contains(name) { matched.push(name.clone()) }
+            }
+        }
+        for (name, description) in new_packages {
+            let shown = "package $name ($description)"
+            let lower = std.text.ascii_lower_str("$name $description")
+            for term in stand.watch {
+                if lower.contains(std.text.ascii_lower_str(term)) && !matched.contains(shown) { matched.push(shown.clone()) }
+            }
+        }
+        if !matched.is_empty() {
+            found.push(Finding { class: .StandInOvertaken, subject: stand.name.clone(), before: "", after: listed(matched), touches: [stand.package.clone()] })
+        }
+    }
+    for pair in before.guides {
+        if changed(.Convention, pair.0, pair.1, value_of(after.guides, pair.0), []) is .Some(f) { found.push(f) }
+    }
+    for pair in after.guides {
+        if value_of(before.guides, pair.0) is .Some(_) || is_blocked(pair.1) { continue }
+        found.push(Finding { class: .Convention, subject: pair.0.clone(), before: ABSENT, after: pair.1.clone(), touches: [] })
+    }
+    Compared { findings: by_class(found), blocked }
+}
+
+/// Pure: the first-party packages `after` lists and `before` does not, or none, with a line in
+/// `blocked` saying why, when either list was not recorded.
+priv fn added_packages(before: Baseline, after: Baseline, mut blocked: Vec<str>) -> Vec<(str, str)> {
+    if before.packages.is_empty() {
+        blocked.push("first-party package list: ${unrecorded(before.toolchain)}")
+        return []
+    }
+    for pair in before.packages {
+        if is_blocked(pair.1) {
+            blocked.push("first-party package list: ${pair.1}")
+            return []
+        }
+    }
+    for pair in after.packages {
+        if is_blocked(pair.1) {
+            blocked.push("first-party package list: ${pair.1}")
+            return []
+        }
+    }
+    let added: Vec<(str, str)> = []
+    for (name, description) in after.packages {
+        if value_of(before.packages, name) is .None { added.push((name.clone(), description.clone())) }
+    }
+    added
+}
+
+/// Pure: whether a probe refused on both sides holds a fact's expected diagnostic on one side only,
+/// so it is now refused for another reason (or, newly, for the fact's). As in the `probes` command,
+/// only the fact's diagnostic text is compared, never the whole line, which carries positions.
+priv fn reason_moved(probe: str, old: ProbeResult, now: ProbeResult, facts: [Fact]) -> bool {
+    if !(old.outcome is .Refused) || !(now.outcome is .Refused) { return false }
+    for fact in facts {
+        if fact.probe != probe || fact.diagnostic.is_empty() { continue }
+        if old.diagnostic.contains(fact.diagnostic) != now.diagnostic.contains(fact.diagnostic) { return true }
+    }
+    false
+}
+
+/// Pure: why something tracked today was not compared: the older baseline predates it.
+priv fn unrecorded(toolchain: str) -> str {
+    "not in the $toolchain baseline, which predates it; re-record that baseline (docs/upgrading-blood.md)"
+}
+
+/// Pure: a finding when `old` and `now` differ and neither is marked blocked; `now` absent counts
+/// as a change.
+priv fn changed(class: Class, subject: str, old: str, now: Option<str>, touches: [str]) -> Option<Finding> {
+    if is_blocked(old) { return .None }
+    let after = match now {
+        .None => ABSENT
+        .Some(text) => text.clone()
+    }
+    if is_blocked(after) || after == old { return .None }
+    .Some(Finding { class, subject: subject.clone(), before: old.clone(), after, touches: [t.clone() for t in touches] })
+}
+
+/// Pure: a flipped fact for `probe`, touching every call that rests on a fact the probe demonstrates
+/// and the packages of those calls.
+priv fn flipped(probe: str, old: ProbeResult, now: ProbeResult, facts: [Fact], calls: [Call]) -> Finding {
+    let ids: Vec<str> = []
+    for fact in facts { if fact.probe == probe && !ids.contains(fact.id) { ids.push(fact.id.clone()) } }
+    let touches: Vec<str> = []
+    for call in calls {
+        let rests = false
+        for id in ids { if call.rests_on.contains(id) { rests = true } }
+        if !rests { continue }
+        if !touches.contains(call.id) { touches.push(call.id.clone()) }
+        for p in call.packages { if !touches.contains(p) { touches.push(p.clone()) } }
+    }
+    for row in fact_reach() {
+        if !ids.contains(row.0) { continue }
+        for p in row.1 { if !touches.contains(p) { touches.push(p.clone()) } }
+    }
+    let subject = if ids.is_empty() { probe.clone() } else { "${joined(ids, ", ")} $probe" }
+    Finding { class: .FactFlipped, subject, before: outcome_text(old), after: outcome_text(now), touches }
+}
+
+priv fn outcome_text(r: ProbeResult) -> str {
+    let shown = match r.outcome {
+        .Passes => "Passes"
+        .Refused => "Refused"
+        .Blocked => "Blocked"
+    }
+    if r.diagnostic.is_empty() { shown } else { "$shown: ${r.diagnostic}" }
+}
+
+/// Pure: the Vein packages that use any symbol `keep` accepts, each once, in table order.
+priv fn users_of(symbols: [Symbol], keep: Symbol -> bool) -> Vec<str> {
+    let users: Vec<str> = []
+    for s in symbols {
+        if !keep(s) { continue }
+        for u in s.used_by { if !users.contains(u) { users.push(u.clone()) } }
+    }
+    users
+}
+
+priv fn value_of(pairs: [(str, str)], key: str) -> Option<str> {
+    for p in pairs { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
+priv fn probe_of(results: [ProbeResult], probe: str) -> Option<ProbeResult> {
+    for r in results {
+        if r.probe == probe { return .Some(ProbeResult { probe: r.probe.clone(), outcome: r.outcome, diagnostic: r.diagnostic.clone() }) }
+    }
+    .None
+}
+
+/// How many matched names a stand-in finding spells out before it only counts the rest.
+priv const LISTED: u64 = 12
+
+priv fn listed(names: [str]) -> str {
+    if names.len() <= LISTED { return joined(names, ", ") }
+    let shown = [names[i].clone() for i in 0..LISTED]
+    "${joined(shown, ", ")} and ${names.len() - LISTED} more"
+}
+
+priv fn all_classes() -> Vec<Class> { [.Break, .Capability, .FactFlipped, .StandInOvertaken, .Convention] }
+
+priv fn by_class(found: [Finding]) -> Vec<Finding> {
+    let ordered: Vec<Finding> = []
+    for class in all_classes() {
+        for f in found { if f.class == class { ordered.push(copy_of(f)) } }
+    }
+    ordered
+}
+
+priv fn copy_of(f: Finding) -> Finding {
+    Finding { class: f.class, subject: f.subject.clone(), before: f.before.clone(), after: f.after.clone(), touches: f.touches.clone() }
+}
+
+priv fn class_name(class: Class) -> str {
+    match class {
+        .Break => "Break"
+        .Capability => "Capability"
+        .FactFlipped => "FactFlipped"
+        .StandInOvertaken => "StandInOvertaken"
+        .Convention => "Convention"
+    }
+}
+
+/// What the lead does with a class of finding, as docs/upgrading-blood.md rules it.
+priv fn action(class: Class) -> str {
+    match class {
+        .Break => "Fix in the packages named; no ruling needed."
+        .Capability => "Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner). A workspace grant the new release asks for is the lead's (workspace.blood); one marked OWNER QUESTION asks for foreign code or callbacks and goes to the owner first (design 5)."
+        .FactFlipped => "Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner."
+        .StandInOvertaken => "Decide whether to retire the stand-in for the upstream name; record the call. Adding or swapping a dependency goes to the owner."
+        .Convention => "Re-read the guide topic and bring code and docs in line; no ruling needed."
+    }
+}
+
+/// Pure: the survey as markdown, one heading per class that has findings, in the order of `Class`.
+pub fn report(findings: [Finding], from: str, to: str) -> str {
+    let md = "# Blood upgrade survey: $from to $to\n\n"
+    if findings.is_empty() {
+        md.push("No findings: nothing Vein records about Blood changed.\n")
+        return md
+    }
+    md.push("${findings.len()} findings.\n")
+    for class in all_classes() {
+        let these = [copy_of(f) for f in findings if f.class == class]
+        if these.is_empty() { continue }
+        md.push("\n## ${class_name(class)} (${these.len()})\n\n${action(class)}\n\n")
+        for f in these {
+            let touches = if f.touches.is_empty() { "" } else { ": touches ${joined(f.touches, ", ")}" }
+            md.push("- **${f.subject}**$touches\n")
+            if !f.before.is_empty() { md.push("  - before: `${one_line(f.before)}`\n") }
+            if !f.after.is_empty() { md.push("  - after: `${one_line(f.after)}`\n") }
+        }
+    }
+    md
+}
+
+priv fn one_line(text: str) -> str { text.replace("\n", " / ") }
+
+/// Pure: `parts` with `sep` between each two.
+priv fn joined(parts: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Pure: each Vein package the findings touch, in name order, with the subjects that touch it in
+/// finding order. Call ids (`C1` to `C23`) among the touches are left out.
+pub fn impact(findings: [Finding]) -> Vec<(str, Vec<str>)> {
+    let packages: Vec<str> = []
+    for f in findings {
+        for t in f.touches { if !is_call_id(t) && !packages.contains(t) { packages.push(t.clone()) } }
+    }
+    packages.sort()
+    let lines: Vec<(str, Vec<str>)> = []
+    for p in packages {
+        let subjects: Vec<str> = []
+        for f in findings { if f.touches.contains(p) && !subjects.contains(f.subject) { subjects.push(f.subject.clone()) } }
+        lines.push((p.clone(), subjects))
+    }
+    lines
+}
+
+/// One upgrade work item: a Vein package, its folder, the work package owning that folder in
+/// `plans/wp_map.yml` ("" when none does), and the subjects of the findings touching it.
+pub struct WorkItem { pub package: str, pub folder: str, pub owner: str, pub subjects: Vec<str> }
+
+/// Pure: one work item per Vein package the findings touch, in name order. `packages` is the
+/// `(folder, name)` table of the workspace; a touch of `ALL_PACKAGES` reaches every package under
+/// `pkg/vein`; call ids are left out.
+pub fn work_items(findings: [Finding], packages: [(str, str)], owners: [(str, str)]) -> Vec<WorkItem> {
+    let expanded = [Finding { class: f.class, subject: f.subject.clone(), before: "", after: "", touches: reached(f, packages) } for f in findings]
+    let items: Vec<WorkItem> = []
+    for (name, subjects) in impact(expanded) {
+        let folder = folder_of(name, packages)
+        items.push(WorkItem { package: name.clone(), folder: folder.clone(), owner: owner_of(folder, owners), subjects: subjects.clone() })
+    }
+    items
+}
+
+/// Pure: the Vein packages one finding reaches.
+priv fn reached(f: Finding, packages: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in f.touches {
+        if is_call_id(t) { continue }
+        if t == ALL_PACKAGES {
+            for (dir, name) in packages {
+                if (dir == "pkg/vein" || dir.starts_with("pkg/vein/")) && !out.contains(name) { out.push(name.clone()) }
+            }
+            continue
+        }
+        if !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Pure: the subjects of findings that reach no package (no touch, or only call ids). They are
+/// the lead's.
+pub fn unrouted(findings: [Finding]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in findings {
+        let routed = false
+        for t in f.touches { if !is_call_id(t) { routed = true } }
+        if !routed { out.push(f.subject.clone()) }
+    }
+    out
+}
+
+/// Pure: `(path, entry id)` for every path in a `paths: [a, b]` line of `plans/wp_map.yml`, under
+/// the top-level `ID:` line above it.
+pub fn owners_of(map: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let id = ""
+    for raw in map.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !raw.starts_with(" ") && line.ends_with(":") {
+            id = line.replace(":", "")
+            continue
+        }
+        if !line.starts_with("paths:") { continue }
+        let list = line.replace("paths:", "").trim().replace("[", "").replace("]", "")
+        for p in list.split(",") {
+            let path = p.trim()
+            if !path.is_empty() { out.push((path.clone(), id.clone())) }
+        }
+    }
+    out
+}
+
+/// Pure: the entry owning `folder`: the one listing the longest path equal to it or above it at a
+/// `/` boundary; "" when none does.
+pub fn owner_of(folder: str, owners: [(str, str)]) -> str {
+    let best = ""
+    let best_len: u64 = 0
+    for (path, id) in owners {
+        if (folder == path || folder.starts_with("$path/")) && path.len() > best_len {
+            best = id.clone()
+            best_len = path.len()
+        }
+    }
+    best
+}
+
+/// Pure: a package's folder from the `(folder, name)` table, else by convention `pkg/` and its
+/// dotted name as a path.
+pub fn folder_of(name: str, packages: [(str, str)]) -> str {
+    for (dir, n) in packages { if n == name { return dir.clone() } }
+    "pkg/${name.replace(".", "/")}"
+}
+
+priv fn is_call_id(t: str) -> bool {
+    t.len() > 1 && t.starts_with("C") && all_digits(t.replace("C", ""))
+}
+
+/// The words that introduce a declared item's name in a `pub` line.
+priv fn is_kind(word: str) -> bool {
+    word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "service" || word == "layer" || word == "const" || word == "type" || word == "effect" || word == "bundle"
+}
+
+/// Pure: the public names `blood map --sig '<package>.*'` lists, qualified by `package`, in the
+/// order printed.
+pub fn public_names(package: str, output: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.starts_with("pub ") { continue }
+        let name = item_name(line)
+        if !name.is_empty() { names.push("$package.$name") }
+    }
+    names
+}
+
+priv fn item_name(line: str) -> str {
+    let seen_kind = false
+    for word in line.split(" ") {
+        if seen_kind { return bare_name(word) }
+        if is_kind(word) { seen_kind = true }
+    }
+    ""
+}
+
+/// Pure: a declared name without what follows it on the same word (`(`, `<`, `:`, `{`, `=`) and
+/// without a raw-identifier `r#`.
+priv fn bare_name(word: str) -> str {
+    let name = word.replace("r#", "")
+    for cut in ["(", "<", ":", "{", "=", ","] {
+        let parts = name.split(cut)
+        if !parts.is_empty() { name = parts[0].clone() }
+    }
+    name
+}
+
+/// Pure: the names in `newer` that `older` lacks, each once, in name order.
+pub fn added_names(older: [str], newer: [str]) -> Vec<str> {
+    let a = [n.clone() for n in older]
+    let b = [n.clone() for n in newer]
+    a.sort()
+    b.sort()
+    let added: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < b.len() {
+        if i < a.len() && a[i] < b[j] {
+            i = i + 1
+            continue
+        }
+        let present = i < a.len() && a[i] == b[j]
+        let repeat = !added.is_empty() && added[added.len() - 1] == b[j]
+        if !present && !repeat { added.push(b[j].clone()) }
+        j = j + 1
+    }
+    added
+}
+
+/// Pure: each package `(folder, name)` that a failing tool output names a file of, with the first
+/// line naming it. A path is credited to the deepest package folder it lies in.
+pub fn failing_packages(output: str, packages: [(str, str)]) -> Vec<(str, str)> {
+    let failing: Vec<(str, str)> = []
+    for raw in output.lines() {
+        for token in raw.split(" ") {
+            if !token.contains(".blood") { continue }
+            let path = token.replace("(", "").replace(")", "")
+            let best = ""
+            let best_dir = ""
+            for (dir, name) in packages {
+                if path.starts_with("$dir/") && dir.len() > best_dir.len() {
+                    best_dir = dir.clone()
+                    best = name.clone()
+                }
+            }
+            if best.is_empty() { continue }
+            if failing.find({ f => f.0 == best }) is .Some(_) { continue }
+            failing.push((best.clone(), raw.trim()))
+        }
+    }
+    failing
+}
+
+/// Pure: the package name a `package.blood` declares, or `.None`.
+priv fn package_name(manifest: str) -> Option<str> {
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        if !line.starts_with("name:") { continue }
+        let parts = line.split("\"")
+        if parts.len() >= 2 { return .Some(parts[1].clone()) }
+    }
+    .None
+}
+
+/// Pure: the toolchain a `workspace.blood` pins, or "" when it pins none.
+pub fn pinned_toolchain(workspace: str) -> str {
+    for raw in workspace.lines() {
+        let line = raw.trim()
+        if !line.starts_with("toolchain:") { continue }
+        let parts = line.split("\"")
+        if parts.len() >= 2 { return parts[1].clone() }
+    }
+    ""
+}
+
+/// Pure: `workspace` with its toolchain pin set to `version`.
+priv fn repinned(workspace: str, version: str) -> str {
+    let out = ""
+    for raw in workspace.lines() {
+        if raw.trim().starts_with("toolchain:") {
+            out.push("    toolchain: \"$version\"\n")
+        } else {
+            out.push("$raw\n")
+        }
+    }
+    out
+}
+
+/// The public names of `std` and every first-party package the inventory depends on, under
+/// `toolchain`, or a line saying why they could not be listed.
+pub fn names_under(root: str, toolchain: str) -> Result<Vec<str>, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+{
+    let manifest = std.sys.Fs.read_text(std.path.join(root, "tools/vein-inventory/package.blood"))?
+    let ready = prepare(manifest, STUB, .Some(toolchain.clone()))?
+    if !ready.update.ok {
+        ready.temp.close_quiet()
+        return .Err("public names under $toolchain: ${answer_or_blocked("pkg update", ready.update)}")
+    }
+    let packages: Vec<str> = ["std"]
+    for name in dependency_names(manifest) { packages.push(name.clone()) }
+    let names: Vec<str> = []
+    for package in packages {
+        let ran = run_tool(ready.copy, ["map", "--sig", "$package.*"], ready.env, false)
+        if !ran.ok {
+            ready.temp.close_quiet()
+            return .Err("public names of $package under $toolchain: ${answer_or_blocked("map --sig", ran)}")
+        }
+        for n in public_names(package, ran.text) { names.push(n.clone()) }
+    }
+    ready.temp.close_quiet()
+    .Ok(names)
+}
+
+/// The workspace folders `blood lint` covers, as the gates run it; a folder the workspace lacks is
+/// left out.
+priv const LINTED: [str; 4] = ["pkg", "apps", "tools", "examples"]
+
+/// The two toolchains of an upgrade.
+pub struct Upgrade { pub from: str, pub to: str }
+
+/// Runs `blood check`, `blood lint` and `blood test` on a temporary copy of the workspace, its
+/// `workspace.blood` being `workspace` pinned to the upgrade's `to`, and answers a `Break` for each
+/// package a failing run names (or one for the whole workspace when a run fails naming none), and
+/// the lines for runs that could not be made.
+pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Finding>, Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
+{
+    let toolchain = upgrade.to.clone()
+    let from = upgrade.from.clone()
+    let temp = std.test.TempDir.with_prefix("vein-survey")?
+    let copy = std.path.join(temp.path(), "workspace")
+    let made = try {
+        copy_workspace(root, copy)?
+        std.sys.write_text(std.path.join(copy, "workspace.blood"), repinned(workspace, toolchain))?
+        package_folders(copy, "")?
+    }
+    let packages = match made {
+        .Ok(p) => p
+        .Err(e) => {
+            temp.close_quiet()
+            fail e
+        }
+    }
+    let env = child_env(.Some(toolchain.clone()))
+    let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
+    let update = run_tool(copy, ["pkg", "update"], env, true)
+    if !update.ok && update.text.contains(NEEDS_GRANTS) {
+        let pinned = repinned(workspace, toolchain)
+        for f in grant_findings(pinned, update.text) { found.push(copy_of(f)) }
+        let granted = try { std.sys.write_text(std.path.join(copy, "workspace.blood"), with_grants(pinned, grants_asked(update.text)))? }
+        if granted is .Err(e) {
+            temp.close_quiet()
+            fail e
+        }
+        update = run_tool(copy, ["pkg", "update"], env, true)
+    }
+    if !update.ok {
+        blocked.push("workspace under $toolchain: ${answer_or_blocked("pkg update", update)}")
+        temp.close_quiet()
+        return (found, blocked)
+    }
+    let check = run_tool(copy, ["check"], env, true)
+    let check_ok = check.ok && check.text.contains("ok: check")
+    let lint_args: Vec<str> = ["lint"]
+    for folder in LINTED {
+        let present = try { std.sys.Fs.exists(std.path.join(copy, folder))? }
+        if present is .Ok(true) { lint_args.push(folder.clone()) }
+    }
+    let lint = run_tool(copy, lint_args, env, true)
+    let lint_ok = lint.text.contains("ok: 0 lint findings")
+    let tested = run_tool(copy, ["test"], env, true)
+    let (test_outcome, _) = test_verdict(tested.text)
+    temp.close_quiet()
+    let runs = [
+        WorkspaceRun { name: "check", ran: check, passed: check_ok }
+        WorkspaceRun { name: "lint", ran: lint, passed: lint_ok }
+        WorkspaceRun { name: "test", ran: tested, passed: test_outcome is .Passes }
+    ]
+    let (breaks, unfinished) = workspace_findings(runs, packages, from, toolchain)
+    for f in breaks { found.push(copy_of(f)) }
+    for line in unfinished { blocked.push(line.clone()) }
+    (found, blocked)
+}
+
+/// One of the `check`, `lint` and `test` runs on the workspace copy, and whether it passed.
+priv struct WorkspaceRun { name: str, ran: Ran, passed: bool }
+
+/// Pure: a `Break` for each package a failed run names (or one for the whole workspace when it
+/// names none), and a blocked line for each run that never finished, which is not a break.
+priv fn workspace_findings(runs: [WorkspaceRun], packages: [(str, str)], from: str, to: str) -> (Vec<Finding>, Vec<str>) {
+    let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
+    for run in runs {
+        if !run.ran.unfinished.is_empty() {
+            blocked.push("workspace under $to: blood ${run.name}: ${run.ran.unfinished}")
+            continue
+        }
+        if !run.passed { add_breaks(mut found, run.name, run.ran.text, packages, from) }
+    }
+    (found, blocked)
+}
+
+/// Pure: a `Capability` finding for each grant a refused `blood pkg update` asks for, `before`
+/// being the workspace's grant on the same path ("" when it has none) and `after` the grant asked.
+/// A grant asking for foreign code (`allow_ffi`) or callbacks (`allow_callbacks`) is an owner
+/// question (design 5): its subject says so. The grants live in `workspace.blood`, which no Vein
+/// package owns, so the findings touch none and route to the lead.
+priv fn grant_findings(workspace: str, refusal: str) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    for grant in grants_asked(refusal) {
+        let via = grant_via(grant)
+        let before = ""
+        for raw in workspace.lines() {
+            let line = raw.trim()
+            if line.starts_with("Grant {") && grant_via(line) == via { before = line.clone() }
+        }
+        let foreign = grant.contains("allow_ffi: true") || grant.contains("allow_callbacks")
+        let subject = if foreign { "OWNER QUESTION (design 5, foreign code): workspace grant via $via" } else { "workspace grant via $via" }
+        found.push(Finding { class: .Capability, subject, before, after: grant.clone(), touches: [] })
+    }
+    found
+}
+
+/// Pure: the `via: [..]` list of a one-line `Grant { .. }`, or "" when it has none.
+priv fn grant_via(grant: str) -> str {
+    let parts = grant.split("via: [")
+    if parts.len() < 2 { return "" }
+    let list = parts[1].split("]")
+    if list.is_empty() { return "" }
+    "[${list[0]}]"
+}
+
+/// Pure: `workspace` with each of `grants` in its `grants: [` list, replacing a one-line grant on
+/// the same path, or in a new `grants` list before the last closing `}` when it has none.
+priv fn with_grants(workspace: str, grants: [str]) -> str {
+    let vias = [grant_via(g) for g in grants]
+    let lines: Vec<str> = []
+    let listed = false
+    for raw in workspace.lines() {
+        let line = raw.trim()
+        if line.starts_with("Grant {") && vias.contains(grant_via(line)) { continue }
+        lines.push(raw.clone())
+        if !listed && line == "grants: [" {
+            for g in grants { lines.push("        $g") }
+            listed = true
+        }
+    }
+    let out = ""
+    let last_close = (for i in 0..lines.len() { if lines[lines.len() - 1 - i].trim() == "}" { break lines.len() - 1 - i } } else { lines.len() })
+    for i in 0..lines.len() {
+        if !listed && i == last_close {
+            out.push("    grants: [\n")
+            for g in grants { out.push("        $g\n") }
+            out.push("    ]\n")
+        }
+        out.push("${lines[i]}\n")
+    }
+    out
+}
+
+priv fn add_breaks(mut found: Vec<Finding>, run: str, output: str, packages: [(str, str)], from: str) {
+    let failing = failing_packages(output, packages)
+    if failing.is_empty() {
+        found.push(Finding { class: .Break, subject: "workspace (blood $run)", before: "blood $run passed at $from", after: last_line(output), touches: [] })
+        return
+    }
+    for (name, line) in failing {
+        found.push(Finding { class: .Break, subject: "$name (blood $run)", before: "blood $run passed at $from", after: line.clone(), touches: [name.clone()] })
+    }
+}
+
+/// Copies the workspace to `to`, leaving out dot folders (`.git`, `.blood`, `.superpowers`),
+/// `plans` and `docs`, which no build reads.
+priv fn copy_workspace(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name.starts_with(".") || entry.name == "plans" || entry.name == "docs" || entry.name == "package.lock" { continue }
+        let source = std.path.join(from, entry.name)
+        let target = std.path.join(to, entry.name)
+        match entry.kind {
+            .Dir => copy_tree(source, target)?
+            .File => { let _ = std.sys.Fs.copy_file(source, target)? }
+            .Symlink | .Other => {}
+        }
+    }
+}
+
+/// Every `(folder, name)` under `base`, folders relative to `base`, for each `package.blood` found.
+priv fn package_folders(base: str, rel: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel.is_empty() { base.clone() } else { std.path.join(base, rel) }
+    let found: Vec<(str, str)> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") { continue }
+        let child = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.kind is .Dir {
+            for pair in package_folders(base, child)? { found.push((pair.0.clone(), pair.1.clone())) }
+            continue
+        }
+        if entry.name == "package.blood" && !rel.is_empty() {
+            let text: Option<str> = try { std.sys.Fs.read_text(std.path.join(dir, entry.name))? }
+            let .Some(manifest) = text else { continue }
+            if package_name(manifest) is .Some(name) { found.push((rel.clone(), name)) }
+        }
+    }
+    found
+}

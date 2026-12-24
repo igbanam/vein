@@ -1,0 +1,98 @@
+// A copy of the walking skeleton's request path (examples/blog), with the `vein.*` stand-ins
+// replaced by their upstream equivalents so this package stands alone: `vein.web.catch_all` by the
+// same routes, `vein.html` views by `http.HtmlBuf`, `vein.record.Error` by `sql.Error`.
+// Two knobs serve the spike: `delay_ms` sleeps inside `Posts.show`, standing in for a slow
+// database, and `worker` is echoed in `X-Worker` so the load generator sees which process answered.
+namespace process_model
+
+/// A stored post.
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "posts")
+pub struct Post { pub id: i64, pub title: str, pub body: str }
+
+/// The post with `id`, if any.
+pub fn Post.lookup(id: i64) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, body FROM posts WHERE id = $id".query_opt<Post>()?
+}
+
+/// Creates the posts table with one post in it.
+pub fn seed_posts() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL)")?
+    sql.exec_script("INSERT INTO posts(title, body) VALUES ('Hi <b>', 'The first post.')")?
+}
+
+/// The routes under `/posts`.
+@derive(http.Api)
+pub service Posts {
+    @http.get(path: "/{id}")
+    fn show(id: i64) -> http.Response
+}
+
+pub layer Posts.Live(delay_ms: u64): Posts needs { sql.Db, std.sys.Clock } {
+    fn show(id: i64) -> http.Response {
+        if delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64())) }
+        match try { Post.lookup(id)? } {
+            .Ok(.Some(post)) => http.Response.html(200, page(post)),
+            .Ok(.None) => http.Response.status(404),
+            .Err(_) => http.Response.status(500),
+        }
+    }
+}
+
+/// The layout around one post, as the skeleton's `views.layouts.application` and `views.posts.show`.
+priv fn page(post: Post) -> http.SafeHtml {
+    let b = http.HtmlBuf.with_capacity(512)
+    b.raw("<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>")
+    b.text(post.title)
+    b.raw("</title></head>\n<body>\n<h1>")
+    b.text(post.title)
+    b.raw("</h1>\n<p>")
+    b.text(post.body)
+    b.raw("</p>\n\n</body>\n</html>\n")
+    b.finish()
+}
+
+/// Every route of the app.
+@derive(http.Api)
+pub service Site {
+    @http.get(path: "/up", public: true)
+    fn up() -> http.Response
+
+    @http.mount(path: "/posts")
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response
+}
+
+pub layer Site.Live: Site needs { Posts } {
+    fn up() -> http.Response { http.Response.text(200, "ok\n") }
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response { Posts.handle(mut r) }
+}
+
+/// The compiled router of `Site`.
+pub fn site_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let _ = Site.Routes.register(mut b, 0)?
+    b.compile()?
+}
+
+/// The root layer, as the skeleton's: catch-all routes, then dispatch through `site_router` with
+/// the controller layers provided per request.
+pub layer Site.Web(delay_ms: u64, worker: u64): http.App needs { sql.Db, std.sys.Clock } fails { http.RouteConflict } {
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options]
+        let id: u32 = 0
+        for method in methods {
+            b.add(method, "/", id)?
+            b.add(method, "/*path", id + 1)?
+            id = id + 2
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let reply = provide { Posts.Live(delay_ms), Site.Live, Site.App } {
+            http.dispatch(router, mut req)
+        }
+        reply.with_header("X-Worker", "$worker")
+    }
+}

@@ -1,0 +1,118 @@
+# Common brief mechanics (every WP brief refers to this)
+
+Read this with your WP's brief. It holds what is identical for every work
+package; the WP brief holds only what is specific. Where they differ, the WP
+brief's numbered **Lead rulings** win, then the WP brief, then this file.
+
+## Authority and sources
+
+- The specification: `docs/design/2026-12-24-vein-design.md` (decisions D1 to D12 in section 5)
+  and `docs/design/2026-12-24-vein-contracts.md` (your package's section). Delivery rules:
+  `docs/design/2026-12-24-vein-work-packages.md`. Where the code and the contracts disagree,
+  record a ledger ruling; never change a seam yourself.
+- Ownership truth: `plans/wp_map.yml`. Your WP's STATUS row carries hand-offs other WPs left
+  for you.
+- Your WP note `plans/wp/<WP>.md` is your own spec: what you read, every decision you took, and
+  anything you deliberately left out and why.
+- Toolchain: Blood 0.0.22 (pinned in `workspace.blood`).
+- **The release is the reference.** Check an upstream API with `blood show` or `blood map` in a
+  project pinned to 0.0.22. The Blood checkout is on another commit and may show APIs that do
+  not exist in the release.
+
+## Isolation (your own of everything)
+
+- Names used below: `<repo>` is the repository folder's name (`blood-rails` until it is renamed
+  `vein`, design D9); `<trunk>` is the wave's trunk branch and `<prefix>` the wave's branch prefix,
+  both named in your brief (for example `wave-1` and `w1`); `<wp-slug>` is your WP id and a short
+  name (for example `wp-12-html`); `<worktree>` is the folder the next line creates.
+- Worktree: from the main checkout, `git worktree add ../<repo>.worktrees/<wp-slug> -b
+  <prefix>/<wp-slug> <trunk>`. Pass it as `workdir` on every command; never work in the main
+  checkout, and work only in the paths you own.
+- Blood store: every `blood` command takes `--db <worktree>/.blood/store` right after the verb
+  (`blood test --db <worktree>/.blood/store pkg/vein/<pkg>/`), so builds do not contend. Never
+  run two builds on one store at once.
+- Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems. No
+  package test opens a port, a shared database or the network.
+
+### Rules every WP follows
+
+- Read first, in order: the design, the contracts section for your package, `COMMON.md`, your
+  brief, the Blood skill, the Blood style guide and Lexicon.
+- Write the test first and watch it fail. Tests are sentences. One `assert` per fact.
+- No dependency outside design section 5. No `ffi`. No `unsafe`. No shell or Python tooling.
+- No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
+- Do not change a seam. If it cannot work, stop and report.
+- Do not edit a path you do not own. If you need something from it, write a seam that fails
+  loudly naming the owning WP, add a pending test naming it, and report the hand-off.
+- Record upstream friction in `plans/upstream.md` instead of working around it silently.
+- Upstream symbols: contracts 25, `vein_upstream.symbols()`, `tools/vein-inventory` and the
+  baseline are not yours. If your code names an upstream symbol that
+  `tools/vein-upstream/symbols.blood` does not list, name it under **Upstream symbols** in your
+  report: its path, its signature from `blood show --sig <path>` at 0.0.22, and the Vein package
+  that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
+  baseline at merge (ruling P48).
+- Never push. Never print secrets.
+
+### Gates (run before reporting)
+
+Every command below also takes `--db <worktree>/.blood/store` right after its verb (`blood test
+--db <worktree>/.blood/store pkg/vein/<pkg>/`, `blood run --db <worktree>/.blood/store
+vein_check.main -- pkg/vein/<pkg>`); it is left out of the table to keep it readable.
+
+| # | Gate | Command |
+|---|---|---|
+| 1 | Package tests | `blood test pkg/vein/<pkg>/` |
+| 2 | Types, ownership, lints | `blood check pkg/vein/<pkg>/ && blood lint pkg/vein/<pkg>/` |
+| 3 | Dependency graph, capability ceilings, test dependencies, ffi grants, keyed crypto, file names, ownership map and vendored checksums | While working: `blood run vein_check.main -- pkg/vein/<pkg>` (your package only). Before reporting: `blood run vein_check.main` with no argument, which adds the vendored checksums and the whole ownership map; it must exit 0. A mistyped folder exits 2. |
+| 4 | Parsers of untrusted input | `blood test --fuzz 60s -k fuzz pkg/vein/<pkg>/` |
+| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/` |
+| 6 | Example app still builds and passes | `blood test examples/blog/` |
+| 7 | Guards that protect security or integrity are mutation-checked | Remove the guard, the named test fails; restore it. |
+| 8 | Acceptance (trunk verifier only, from the end of wave 2) | `blood run vein_accept.main` |
+
+A gate that cannot run (real PostgreSQL, SMTP, S3, `ffmpeg` absent, an empty package cache) is
+reported as blocked with the reason. It is never faked or silently skipped.
+
+### Report shape
+
+`status, head commit, gate results (1-7), seams implemented (n/m), hand-offs opened and closed,
+upstream friction recorded, upstream symbols (path, signature, Vein user; or none), open
+concerns`.
+
+### Models, concurrency, review
+
+| Role | Model |
+|---|---|
+| Implementer, and any fix round that changes product code | strong |
+| Reviewer, re-reviewer, trunk verifier, brief writer, bookkeeping | cheap |
+
+- Always pass the model explicitly.
+- At most three strong agents thinking at once (decision D10).
+- Review: the lead builds a review package (commit list, stat, the diff against the trunk) and
+  gives a reviewer the contract section plus three to eight named risks. Large diffs split by
+  area. Security-sensitive packages (`vein.crypto`, `vein.web`, `vein.mime`, `vein.dom`,
+  `vein.storage`) get a second, focused reviewer. One fix round, then a scoped re-review of the
+  fix commits, then merge.
+- Merge with `--no-ff`. After the merge commit exists, a trunk verifier runs gates 1, 2, 3 and 6
+  across the whole workspace on that head, plus gate 8 from the end of wave 2. A red trunk
+  stops merging.
+- After each wave the lead runs the upgrade procedure in section 9 of
+  `docs/design/2026-12-24-vein-work-packages.md` (Toolchain upgrades), then reports what shipped and what changed in Blood, and waits for the owner's go-ahead (decisions D6 and D8).
+
+## Process
+
+1. First commit: STATUS row → `claimed` (branch, owner).
+2. WP note.
+3. Tests first; watch them fail.
+4. Implement against the contracts; never report success for an effect that did not happen.
+5. Seams: code you cannot finish because another WP owns it fails loudly naming that WP; its test
+   pends naming that WP; add a hand-off line to that WP's row.
+6. Gates; then report, ledger, STATUS row → `review` with the numbers.
+
+## Ledger, commits, reporting
+
+- Ledger under `## <WP>`: `Ruling: <what> — <why> — <cost if wrong>`; final gate results.
+- Conventional commits; every commit leaves the workspace green; commit after each green step.
+  **Never push.** Never commit secrets.
+- **Never print the environment or any secret** (`env`, `printenv`, `.env` files).
+- Reply to the lead with only the report shape above. Detail belongs in the ledger and the WP note.

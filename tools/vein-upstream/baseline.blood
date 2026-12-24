@@ -1,0 +1,535 @@
+/// Everything recorded about one toolchain, and the pure reading of what `blood show --sig` printed.
+namespace vein_upstream
+
+/// Everything recorded about one toolchain. `std.Json` has no impl for tuples at 0.0.22 (and the
+/// orphan rule bars adding one), so `Baseline` reads and writes JSON through `Wire`, which writes
+/// each pair as an object `{"key":..,"value":..}`.
+pub struct Baseline {
+    pub toolchain: str
+    pub signatures: Vec<(str, str)>        // symbol path, signature text; missing symbols are absent
+    pub caps: Vec<(str, str)>              // first-party package, capabilities it asks for
+    pub probes: Vec<ProbeResult>
+    pub guides: Vec<(str, str)>            // topic, SHA-256 of its text
+    pub packages: Vec<(str, str)> = []     // first-party package, its description; empty when not recorded
+}
+
+@derive(std.Json)
+priv struct Entry { key: str, value: str }
+
+@derive(std.Json)
+priv struct Wire {
+    toolchain: str
+    signatures: Vec<Entry>
+    caps: Vec<Entry>
+    probes: Vec<ProbeResult>
+    guides: Vec<Entry>
+    packages: Vec<Entry> = []
+}
+
+priv fn entries(pairs: [(str, str)]) -> Vec<Entry> {
+    [Entry { key: p.0.clone(), value: p.1.clone() } for p in pairs]
+}
+
+priv fn pairs_of(entries: [Entry]) -> Vec<(str, str)> {
+    [(e.key.clone(), e.value.clone()) for e in entries]
+}
+
+priv fn to_wire(b: Baseline) -> Wire {
+    Wire { toolchain: b.toolchain.clone(), signatures: entries(b.signatures), caps: entries(b.caps), probes: b.probes.clone(), guides: entries(b.guides), packages: entries(b.packages) }
+}
+
+priv fn from_wire(w: Wire) -> Baseline {
+    Baseline { toolchain: w.toolchain.clone(), signatures: pairs_of(w.signatures), caps: pairs_of(w.caps), probes: w.probes.clone(), guides: pairs_of(w.guides), packages: pairs_of(w.packages) }
+}
+
+impl std.Json for Baseline {
+    fn to_json(x: Baseline, mut out: [u8], mut at: u64) {
+        Wire.to_json(to_wire(x), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Baseline fails { std.json.Bad } {
+        from_wire(Wire.from_json(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Baseline fails { std.json.Bad } {
+        from_wire(Wire.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Baseline fails { std.json.Bad } {
+        from_wire(Wire.absent()?)
+    }
+}
+
+/// What `blood show --sig` prints, as of 0.0.22, for a symbol it cannot find, up to the symbol's name.
+priv const MISSING: str = "error: not found: definition `"
+
+/// The mark on a recorded value that could not be captured: the tool run that should have given it
+/// failed. `diff` never compares a marked value.
+priv const BLOCKED: str = "blocked: "
+
+/// Whether a recorded value is marked as not captured.
+priv fn is_blocked(value: str) -> bool { value.starts_with(BLOCKED) }
+
+/// Pure: the text a tool run answered, or, when it failed, a value marked blocked naming the run
+/// and the first line of its stderr (the line that says why), else the last line it printed.
+priv fn answer_or_blocked(what: str, ran: Ran) -> str {
+    if ran.ok { return ran.text.clone() }
+    let why = first_line(ran.err)
+    "$BLOCKED$what: ${if why.is_empty() { last_line(ran.text) } else { why }}"
+}
+
+/// Pure: one signature per symbol from the text `blood show --sig` printed, in the order asked.
+/// The tool prints each found symbol's signature as a line starting with `pub ` (a trait or
+/// service adds indented lines for its operations, which belong to the same signature; one symbol
+/// asked alone comes numbered `1 | pub ...`) and, for a symbol it cannot find, an error line that
+/// names it by full path, which may come after the signatures (stderr follows stdout). Those error
+/// lines are read first, so a symbol reported missing is never paired. A signature is paired with
+/// the next symbol asked, not reported missing, whose last path segment it names as a whole word;
+/// a line naming none of the symbols still to come is left out, as is any line that is neither a
+/// signature, its indented continuation, nor that error line.
+pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
+    let missing = reported_missing(asked, output)
+    let pairs: Vec<(str, str)> = []
+    let next = 0
+    let open = false
+    for numbered in output.lines() {
+        let raw = unnumbered(numbered)
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with(MISSING) {
+            next = after_missing(asked, line, next)
+            open = false
+            continue
+        }
+        if raw.starts_with(" ") {
+            if open {
+                let last = pairs.len() - 1
+                pairs[last] = (pairs[last].0.clone(), "${pairs[last].1}\n$line")
+            }
+            continue
+        }
+        if !line.starts_with("pub ") {
+            open = false
+            continue
+        }
+        let .Some(at) = named_from(asked, missing, line, next) else {
+            open = false
+            continue
+        }
+        pairs.push((asked[at].clone(), line.clone()))
+        next = at + 1
+        open = true
+    }
+    pairs
+}
+
+/// Pure: `line` without a leading `N | ` line number.
+priv fn unnumbered(line: str) -> str {
+    let parts = line.split(" | ")
+    if parts.len() < 2 { return line.clone() }
+    let number = parts[0].trim()
+    if number.is_empty() || !all_digits(number) { return line.clone() }
+    line.replace("${parts[0]} | ", "")
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+/// The position, at or after `next`, of the first symbol asked, and not in `missing`, whose last
+/// path segment `line` names.
+priv fn named_from(asked: [str], missing: Vec<str>, line: str, next: u64) -> Option<u64> {
+    let at = next
+    while at < asked.len() {
+        if !missing.contains(asked[at]) && names_word(line, last_segment(asked[at])) { return .Some(at) }
+        at = at + 1
+    }
+    .None
+}
+
+/// Pure: the part of a dotted path after its last `.`.
+priv fn last_segment(path: str) -> str {
+    let parts = path.split(".")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+/// Pure: whether `word` occurs in `line` with no letter, digit or `_` right before or after it.
+priv fn names_word(line: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    let parts = line.split(word)
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let before = parts[i]
+        let after = parts[i + 1]
+        let open_before = before.is_empty() || !is_word_byte(std.text.byte(before, before.len() - 1))
+        let open_after = after.is_empty() || !is_word_byte(std.text.byte(after, 0))
+        if open_before && open_after { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// The position in `asked` just past the symbol an error line names, or `next` when it names none
+/// of the symbols still to come.
+priv fn after_missing(asked: [str], line: str, next: u64) -> u64 {
+    let at = next
+    while at < asked.len() {
+        let name = asked[at]
+        if line.starts_with("$MISSING$name`") { return at + 1 }
+        at = at + 1
+    }
+    next
+}
+
+/// Pure: the symbols of `asked` that an error line reports missing.
+priv fn reported_missing(asked: [str], output: str) -> Vec<str> {
+    let missing: Vec<str> = []
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.starts_with(MISSING) { continue }
+        for name in asked {
+            if line.starts_with("$MISSING$name`") && !missing.contains(name) { missing.push(name.clone()) }
+        }
+    }
+    missing
+}
+
+/// What one `blood show --sig` batch settled: the signatures it answered, the batches still to ask,
+/// and the symbols recorded as blocked because the tool would not answer them even alone.
+priv struct Round { found: Vec<(str, str)>, retry: Vec<Vec<str>>, blocked: Vec<(str, str)> }
+
+/// Pure: settles one batch from what the tool printed. A symbol neither answered nor reported
+/// missing is asked again: the rest together when the batch made progress, one by one when it made
+/// none, and a symbol asked alone that still gets no answer is recorded blocked, so an unexpected
+/// error line never silently drops the symbols after it.
+priv fn settle(batch: [str], output: str) -> Round {
+    let found = parse_signatures(batch, output)
+    let missing = reported_missing(batch, output)
+    let rest: Vec<str> = []
+    for name in batch {
+        let answered = found.find({ p => p.0 == name }) is .Some(_)
+        if !answered && !missing.contains(name) { rest.push(name.clone()) }
+    }
+    if rest.is_empty() { return Round { found, retry: [], blocked: [] } }
+    if rest.len() < batch.len() { return Round { found, retry: [rest], blocked: [] } }
+    if batch.len() > 1 { return Round { found, retry: [[name.clone()] for name in batch], blocked: [] } }
+    Round { found, retry: [], blocked: [(batch[0].clone(), "${BLOCKED}show --sig: ${last_line(output)}")] }
+}
+
+/// Asks about every path in batches of `size` through `ask`, which runs `blood show --sig` on a
+/// batch and answers what it printed, until each path is answered, reported missing or blocked.
+/// A missing path is absent from the answer; a blocked one carries a value marked blocked.
+priv fn ask_all(paths: [str], size: u64, ask: [str] -> str) -> Vec<(str, str)> {
+    let queue: Vec<Vec<str>> = []
+    let at: u64 = 0
+    let step = if size == 0 { 1 } else { size }
+    while at < paths.len() {
+        let end = if at + step < paths.len() { at + step } else { paths.len() }
+        queue.push([paths[i].clone() for i in at..end])
+        at = end
+    }
+    let answers: Vec<(str, str)> = []
+    let next: u64 = 0
+    while next < queue.len() {
+        let batch = queue[next].clone()
+        let round = settle(batch, ask(batch))
+        for pair in round.found { answers.push((pair.0.clone(), pair.1.clone())) }
+        for pair in round.blocked { answers.push((pair.0.clone(), pair.1.clone())) }
+        for again in round.retry { queue.push(again.clone()) }
+        next = next + 1
+    }
+    answers
+}
+
+/// Pure: the `Grant { .. }` texts a refused `blood pkg update` prints on its `grants:` lines.
+priv fn grants_asked(output: str) -> Vec<str> {
+    let grants: Vec<str> = []
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.starts_with("grants:") { continue }
+        let grant = line.replace("grants:", "").trim()
+        if !grant.is_empty() && !grants.contains(grant) { grants.push(grant.clone()) }
+    }
+    grants
+}
+
+/// Pure: the `workspace.blood` of the temporary workspace the inventory copy sits in.
+priv fn workspace_text(grants: [str]) -> str {
+    let text = "Workspace {\n    members: [\"vein-inventory\"]\n    grants: [\n"
+    for grant in grants { text.push("        $grant\n") }
+    text.push("    ]\n}\n")
+    text
+}
+
+/// The source the inventory copy holds while signatures are read: it names nothing, so an older
+/// toolchain that lacks a symbol the real inventory names still loads the copy.
+priv const STUB: str = "/// Stands in for the inventory while signatures are read.\nnamespace vein_inventory\n"
+
+/// What `blood pkg update` prints when it needs grants no member lists.
+priv const NEEDS_GRANTS: str = "authority approval required"
+
+/// How many symbols one `blood show --sig` call is asked about.
+priv const BATCH: u64 = 20
+
+/// A temporary workspace holding a copy of the inventory's manifest with its dependencies fetched
+/// under one toolchain. `update` is the last `blood pkg update` run; when it failed, nothing that
+/// needs the dependencies can be asked.
+priv struct Prepared { temp: std.test.TempDir, copy: str, env: Option<Vec<str>>, update: Ran }
+
+/// Makes the temporary workspace with `source` as the inventory's only file. Its grants are the
+/// ones `blood pkg update` asks for, taken from the refusal and granted, so they follow the
+/// inventory's manifest instead of a list kept by hand; this copy is thrown away after the capture.
+priv fn prepare(manifest: str, source: str, toolchain: Option<str>) -> Prepared
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError }
+{
+    let temp = std.test.TempDir.with_prefix("vein-baseline")?
+    let copy = std.path.join(temp.path(), "vein-inventory")
+    let wrote = try {
+        std.sys.Fs.make_dir_all(copy)?
+        std.sys.write_text(std.path.join(copy, "package.blood"), manifest)?
+        std.sys.write_text(std.path.join(copy, "inventory.blood"), source)?
+        std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), workspace_text([]))?
+    }
+    if wrote is .Err(e) {
+        temp.close_quiet()
+        fail e
+    }
+    let env = child_env(toolchain)
+    let update = run_tool(copy, ["pkg", "update"], env, true)
+    if !update.ok && update.text.contains(NEEDS_GRANTS) {
+        let grants = grants_asked(update.text)
+        let granted = try { std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), workspace_text(grants))? }
+        if granted is .Err(e) {
+            temp.close_quiet()
+            fail e
+        }
+        update = run_tool(copy, ["pkg", "update"], env, true)
+    }
+    Prepared { temp, copy, env, update }
+}
+
+/// Records everything about one toolchain: signatures of `symbols`, the capabilities of each
+/// first-party package the inventory depends on, every kept probe's verdict and the SHA-256 of each
+/// guide topic and of `blood --help-all`. Works in a temporary workspace, so the repository is left
+/// as it was. Signatures are read with a stub as the inventory's source, so they can be read under a
+/// toolchain the real inventory does not compile with; the real source then answers the derive
+/// expansions. A tool run that fails is recorded as a value marked blocked; when `blood pkg update`
+/// fails, every signature and capability is.
+pub fn capture(root: str, toolchain: Option<str>, symbols: [Symbol]) -> Baseline
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+{
+    let source = std.path.join(root, "tools/vein-inventory")
+    let inventory = std.sys.Fs.read_text(std.path.join(source, "inventory.blood"))?
+    let manifest = std.sys.Fs.read_text(std.path.join(source, "package.blood"))?
+    let ready = prepare(manifest, STUB, toolchain)?
+    let copy = ready.copy.clone()
+    let env = ready.env.clone()
+    let version = toolchain_version(copy, env)
+    let paths = [s.path.clone() for s in symbols]
+    let signatures: Vec<(str, str)> = []
+    let caps: Vec<(str, str)> = []
+    if ready.update.ok {
+        signatures = ask_all(paths, BATCH, { batch => show_signatures(copy, env, batch) })
+        let real = try { std.sys.write_text(std.path.join(copy, "inventory.blood"), inventory)? }
+        if real is .Err(e) {
+            ready.temp.close_quiet()
+            fail e
+        }
+        for (trait, sample) in derive_samples(inventory) {
+            let expanded = run_tool(copy, ["show", "--expanded", "vein_inventory.$sample"], env, false)
+            signatures.push(("derive:$trait", answer_or_blocked("show --expanded", expanded).trim()))
+        }
+        for name in dependency_names(manifest) {
+            let info = answer_or_blocked("pkg info $name", run_tool(copy, ["pkg", "info", name.clone()], env, false))
+            caps.push((name.clone(), caps_value(name, info)))
+        }
+    } else {
+        let reason = answer_or_blocked("pkg update", ready.update)
+        for path in paths { signatures.push((path.clone(), reason.clone())) }
+        for name in dependency_names(manifest) { caps.push((name.clone(), reason.clone())) }
+    }
+    let guides: Vec<(str, str)> = []
+    for topic in guide_topics(run_blood(copy, ["guide", "list"], env, false)) {
+        guides.push((topic.clone(), digest_or_blocked("guide $topic", run_tool(copy, ["guide", topic.clone()], env, false))))
+    }
+    guides.push(("help-all", digest_or_blocked("--help-all", run_tool(copy, ["--help-all"], env, false))))
+    let listed = answer_or_blocked("guide packages", run_tool(copy, ["guide", "packages"], env, false))
+    let packages: Vec<(str, str)> = if is_blocked(listed) { [(PACKAGES_BLOCKED, listed)] } else { first_party_packages(listed) }
+    ready.temp.close_quiet()
+    let probes: Vec<ProbeResult> = []
+    for fact in facts() { probes.push(run_probe(root, fact, toolchain)?) }
+    Baseline { toolchain: version, signatures, caps, probes, guides, packages }
+}
+
+/// The digest of what a run printed, or the value marked blocked when it failed.
+priv fn digest_or_blocked(what: str, ran: Ran) -> str {
+    let answer = answer_or_blocked(what, ran)
+    if is_blocked(answer) { answer } else { digest(answer) }
+}
+
+/// One `blood show --sig` run over `batch`, stdout then stderr.
+priv fn show_signatures(cwd: str, env: Option<Vec<str>>, batch: [str]) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["show", "--sig"]
+    for p in batch { args.push(p.clone()) }
+    run_blood(cwd, args, env, true)
+}
+
+/// The toolchain version that answers in `cwd`.
+priv fn toolchain_version(cwd: str, env: Option<Vec<str>>) -> str needs { std.sys.Process } {
+    version_word(first_line(run_blood(cwd, ["--version"], env, false)))
+}
+
+/// Pure: the first word of a `blood --version` line that holds a `.` and no `/`, without a leading
+/// `v`; the whole line when no word does.
+priv fn version_word(line: str) -> str {
+    for word in line.split(" ") {
+        if word.contains(".") && !word.contains("/") {
+            if !word.starts_with("v") { return word.clone() }
+            let cut = try { word.strip_prefix("v")? }
+            if cut is .Ok(rest) { return rest }
+            return word.clone()
+        }
+    }
+    line.clone()
+}
+
+/// Pure: `(trait, sample type)` for each upstream derive the inventory applies: the traits named
+/// with a `.` in an `@derive(..)` line, each paired with the type declared right below it. A trait
+/// is listed once, with the first type that derives it.
+priv fn derive_samples(inventory: str) -> Vec<(str, str)> {
+    let samples: Vec<(str, str)> = []
+    let traits: Vec<str> = []
+    for raw in inventory.lines() {
+        let line = raw.trim()
+        if line.starts_with("@derive(") {
+            let inner = line.replace("@derive(", "").replace(")", "")
+            for part in inner.split(",") {
+                let name = part.trim()
+                if name.contains(".") { traits.push(name.clone()) }
+            }
+            continue
+        }
+        if traits.is_empty() || line.starts_with("@") { continue }
+        let name = declared_name(line)
+        if !name.is_empty() {
+            for trait in traits {
+                let listed = false
+                for sample in samples { if sample.0 == trait { listed = true } }
+                if !listed { samples.push((trait.clone(), name.clone())) }
+            }
+        }
+        traits = []
+    }
+    samples
+}
+
+/// Pure: the name a declaration line such as `priv struct Sample {` introduces, or "".
+priv fn declared_name(line: str) -> str {
+    let words = line.split(" ")
+    let seen_kind = false
+    for word in words {
+        if seen_kind { return word.replace("{", "") }
+        if word == "struct" || word == "enum" || word == "service" || word == "layer" { seen_kind = true }
+    }
+    ""
+}
+
+/// Pure: the dependency names a `package.blood` lists, in order. A `Dep {` may close on its own
+/// line or on a later one; its `name:` is read from whichever of its lines holds it.
+priv fn dependency_names(manifest: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let open = false
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        if line.starts_with("Dep {") { open = true }
+        if !open { continue }
+        if quoted_name(line) is .Some(name) {
+            names.push(name)
+            open = false
+            continue
+        }
+        if line.contains("}") { open = false }
+    }
+    names
+}
+
+/// Pure: the quoted value of a `name: "..."` field on `line`, or `.None`.
+priv fn quoted_name(line: str) -> Option<str> {
+    let parts = line.split("name: \"")
+    if parts.len() < 2 { return .None }
+    let rest = parts[1].split("\"")
+    if rest.is_empty() { return .None }
+    .Some(rest[0].clone())
+}
+
+/// Pure: what the baseline records for a package's capabilities from its `blood pkg info` answer:
+/// the `caps:` list, or a value marked blocked when the run failed or printed no `caps:` line.
+priv fn caps_value(name: str, info: str) -> str {
+    if is_blocked(info) { return info.clone() }
+    let caps = capabilities_of(info)
+    if caps.is_empty() { "${BLOCKED}pkg info $name: no caps: line" } else { caps }
+}
+
+/// Pure: the capabilities a `blood pkg info` answer lists, as the text after its `caps:` label.
+priv fn capabilities_of(info: str) -> str {
+    for raw in info.lines() {
+        let line = raw.trim()
+        if line.starts_with("caps:") { return line.replace("caps:", "").trim() }
+    }
+    ""
+}
+
+/// Pure: the topics `blood guide list` prints, one per indented line, first word.
+priv fn guide_topics(listing: str) -> Vec<str> {
+    let topics: Vec<str> = []
+    for raw in listing.lines() {
+        if !raw.starts_with("  ") { continue }
+        let words = raw.trim().split(" ")
+        if words.is_empty() { continue }
+        topics.push(words[0].clone())
+    }
+    topics
+}
+
+/// The key of the one entry a package list holds when `blood guide packages` failed; its value is
+/// marked blocked.
+priv const PACKAGES_BLOCKED: str = "(guide packages)"
+
+/// Pure: `(name, description)` for each of Blood's own packages, from the list `blood guide
+/// packages` ends with (after its `# Blood packages` heading): each `- `name`, `name2` (early):
+/// description` line gives one pair per backquoted name, the `(early)` mark left out.
+priv fn first_party_packages(guide: str) -> Vec<(str, str)> {
+    let packages: Vec<(str, str)> = []
+    let listing = false
+    for raw in guide.lines() {
+        let line = raw.trim()
+        if line.starts_with("# Blood packages") {
+            listing = true
+            continue
+        }
+        if !listing || !line.starts_with("- `") { continue }
+        let parts = line.split(": ")
+        if parts.len() < 2 { continue }
+        let rest = [parts[i].clone() for i in 1..parts.len()]
+        let description = joined(rest, ": ")
+        let quoted = parts[0].split("`")
+        let i: u64 = 1
+        while i < quoted.len() {
+            let name = quoted[i].trim()
+            if !name.is_empty() { packages.push((name.clone(), description.clone())) }
+            i = i + 2
+        }
+    }
+    packages
+}
+
+/// The SHA-256 of `text` as 64 lowercase hex digits.
+priv fn digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}

@@ -1,0 +1,69 @@
+// Step 2, upstream's worker lanes: one reactor hands every route to an `http.WorkerPool`.
+// `http.WorkerHandler` is `shareable`, so its layer cannot need `sql.Db` (README, "Worker
+// lanes", has the compiler's answer). The layer here needs only shareable std services and opens
+// the database inside each request instead: a database layer per task.
+namespace process_model
+
+/// The root `http.Exchange` of the lane server: every path goes to the worker lane.
+pub layer Lane.Root: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 0, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/*path", 1, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.text(500, "the worker lane is not running\n"))
+    }
+}
+
+/// Answers each request on a worker task: opens `db`, provides the skeleton's controller layers,
+/// and dispatches through the site router compiled once.
+pub layer Lane.Site(db: str, delay_ms: u64): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock } fails { http.RouteConflict } {
+    let router: http.Router = site_router()?
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let reply: Option<http.Response> = try {
+            provide { sql.sqlite.Open(db, .{}), Posts.Live(delay_ms), Site.Live, Site.App } {
+                http.dispatch(router, mut req)
+            }
+        }
+        http.Outcome.Reply(reply ?? http.Response.status(503))
+    }
+}
+
+/// Stops the server `limit_ms` after its first tick.
+pub layer Lane.Stop(limit_ms: u64): http.Ticker {
+    let first: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction { stop_after(first, now_ms, limit_ms) }
+}
+
+/// `serve-lane DB PORT WORKERS SECONDS DELAY_MS`.
+priv fn serve_lane(rest: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.Malformed, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let db = arg(rest, 0)
+    let port = number(rest, 1)?.to_u16()
+    let workers = number(rest, 2)?
+    let seconds = number(rest, 3)?
+    let delay_ms = number(rest, 4)?
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 256 } })?
+    defer pool.release()
+    provide { http.SseHub.None, http.PipeLane.None, Lane.Root, Lane.Site(db, delay_ms), Lane.Stop(seconds * 1000) } {
+        scope {
+            let running = fork { pool.run() }
+            let served: Option<()> = try {
+                provide { http.WorkerLane.FromPool(pool) } {
+                    http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(100) })?
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move running)
+            if served is .None { std.sys.Stdio.eprintln("serve-lane: the server failed") }
+        }
+    }
+    0
+}

@@ -1,0 +1,91 @@
+// The process entry: `blog db migrate` and `blog serve [PORT]`.
+namespace blog
+
+priv const DATABASE: str = "blog.db"
+priv const USAGE: str = "usage: blog db migrate | blog serve [PORT]"
+priv const DEFAULT_PORT: u16 = 3000
+
+/// Runs the command in the arguments. Exits 0 on success, 1 when the database is missing or
+/// the command fails, 2 on an unknown command.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // stand-in: WP-17 (hand argument parsing until vein.Command.parse)
+        let args = std.os.args()
+        let command = args.get_cloned(0) ?? ""
+        let operand = args.get_cloned(1)
+        if command == "db" && operand == .Some("migrate") && args.len() == 2 {
+            return migrate_database()
+        }
+        if command == "serve" && args.len() <= 2 {
+            return serve_site(operand)
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}
+
+/// Opens or creates `blog.db` and applies every pending migration.
+priv fn migrate_database() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let applied = try {
+        provide { sql.sqlite.Open(DATABASE, .{}) } { sql.migrate(migrations())? }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blog: cannot migrate $DATABASE: $e")
+            return 1
+        },
+    }
+    let noun = if applied == 1 { "migration" } else { "migrations" }
+    std.sys.Stdio.write_out(std.bytes.of_str("$applied $noun applied\n")) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+/// Serves the site on `port` (default 3000) over the existing `blog.db`.
+priv fn serve_site(port_arg: Option<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+{
+    let port: u16 = DEFAULT_PORT
+    if port_arg is .Some(text) {
+        port = std.num.parse_u16(text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("blog: not a port: $text")
+                return 2
+            },
+        }
+    }
+    let present = std.sys.Fs.exists(DATABASE) ?? false
+    if !present {
+        std.sys.Stdio.eprintln("blog: no database; run \"blog db migrate\" first")
+        return 1
+    }
+    let status = try {
+        provide { sql.sqlite.Open(DATABASE, .{}) } { listen(port) }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blog: cannot open $DATABASE: $e")
+            return 1
+        },
+    }
+    status
+}
+
+/// Serves the site on `port` until the process stops. A bind failure is reported, not trapped.
+priv fn listen(port: u16) -> u8
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+{
+    try {
+        // stand-in: WP-23 (upstream http.serve until vein.web.serve)
+        provide { Site.Web } { http.serve(port)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blog: cannot listen on port $port: ${kind.message()}")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("blog: the routes conflict: $e")
+            return 1
+        },
+    }
+    0
+}

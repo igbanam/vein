@@ -1,0 +1,185 @@
+# Upgrading Blood
+
+Blood keeps no backward compatibility, so Vein carries a tool whose only job is to follow it
+(design 10.8, decision D7). This is the procedure the lead runs, the exact commands, the rule for
+who decides what, and how to read the tool's report. Work-packages section 9 says who does each
+step.
+
+## When
+
+At the end of a wave (decision D6), or when the owner asks. Never during a wave.
+
+## What the tool knows
+
+`tools/vein-upstream` reads four tables kept beside it, changed in the same commit as the design
+text they mirror:
+
+| Table | File | Each row says |
+|---|---|---|
+| Facts | `facts.blood` | A fact (F1 to F19, S5 to S11), its kept probe under `probes/<name>/`, and the outcome expected today. |
+| Calls | `calls.blood` | A design call (C1 to C23), the facts it rests on, and the Vein packages it shapes. |
+| Stand-ins | `stand_ins.blood` | Something Vein wrote only because Blood lacked it, and the words that would reveal an upstream equivalent. |
+| Symbols | `symbols.blood` | An upstream symbol Vein relies on (contracts 25) and the Vein packages that use it. `tools/vein-inventory` names every one in compiling Blood. |
+
+A **baseline** (`plans/upstream/baseline-<version>.json`) records, for one toolchain: the
+signature of every symbol, what each upstream derive emits for a sample type
+(`derive:<trait>`), the capabilities each first-party package the inventory depends on asks for,
+every probe's verdict, a SHA-256 of each `blood guide` topic and of `blood --help-all`, and the
+list of Blood's own packages with their descriptions (the list `blood guide packages` ends
+with). A value that could not be captured because the tool run failed starts with `blocked:`; it
+is never compared.
+
+**Keep the pinned baseline current.** `survey` can only compare what the older baseline
+recorded: a tracked symbol or fact it lacks is listed as Blocked ("not in the <v> baseline ...
+re-record"). So whenever `symbols()`, the facts or `tools/vein-inventory` change, re-record the
+pinned toolchain's baseline in the same merge (`blood run vein_upstream.main -- baseline`, then
+commit `plans/upstream/baseline-<pin>.json`). The lead does this at merge (ruling P48): an
+implementer who needs a new upstream symbol names it in the report, and the lead adds it to
+contracts 25, `symbols()` and the inventory and re-records. The test "the pinned toolchain's
+baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is
+done. Capture is deterministic: two runs under the same toolchain write identical files.
+
+## The procedure
+
+Run every command from the repository root (or any folder under it), with
+`$HOME/.blood/bin` on `PATH`.
+
+1. **Is there a new release?** `blood update`. If the version did not change, write "no new
+   Blood release" in the checkpoint report and stop.
+2. **Survey, on a branch.**
+
+   ```sh
+   blood run vein_upstream.main -- survey --to <new>
+   blood run vein_upstream.main -- impact
+   ```
+
+   `survey` loads the baseline of the pinned toolchain (`--from FILE` names another), captures a
+   new one under `<new>`, lists the public names of `std` and of each first-party package the
+   inventory depends on under both toolchains, compares (including Blood's package list, so a
+   new first-party package is matched against the stand-ins too), and then runs `blood check`,
+   `blood lint pkg apps tools examples` and `blood test` on a temporary copy of the workspace
+   pinned to `<new>`. If `blood pkg update` on that copy is refused because the new release
+   needs a new or wider grant, each grant asked for is a `Capability` finding, the grant is
+   added to the copy, and the survey goes on. It writes
+   `plans/upstream/<old>-<new>/survey.json` and `survey.md`. It takes several minutes and needs
+   the network for `blood pkg update`. Exit status: 0 no findings, 1 findings, 3 nothing found
+   but something blocked, 2 usage or I/O error.
+
+   `impact` reads the latest survey (the one reaching the highest version; `--survey <old>-<new>`
+   names another) and prints one upgrade work item per Vein package: the package, its folder,
+   the work package that owns the folder in `plans/wp_map.yml` (the entry listing the longest
+   path above it), then the subjects of the findings that touch it. It always ends with an
+   `Unrouted` line: findings that reach no package (a flipped fact no call or reach row routes,
+   a Convention finding, a workspace-wide break). Unrouted findings are the lead's (`LEAD` in
+   `plans/wp_map.yml`) to classify and assign by hand.
+
+   Then read upstream's release notes for every version in between, quoting each "Breaking
+   changes" entry; the tool cannot read prose.
+3. **Classify and decide**, finding by finding, by this rule:
+
+   | Finding | Who decides |
+   |---|---|
+   | `Break`, `Capability`, `Convention` | Fixed without asking. |
+   | `FactFlipped` that overturns a C-numbered call | The lead rules, writes the ruling in `plans/wp/ledger.md`, and reports it at the checkpoint. |
+   | `StandInOvertaken` | The lead rules whether the stand-in goes (step 5) and records it. |
+   | Anything touching a D-numbered decision (D1 to D12) or the approved dependency list (design 5) | The owner, before anything changes. |
+
+   A capability finding that can only be met by changing the approved dependency list, or a
+   stand-in that could only be replaced by adding a dependency, is an owner question.
+4. **Documents lead code.** Update the design (facts, calls), the contracts, the four tables and
+   the probes first, so that `blood run vein_upstream.main -- probes --toolchain <new>` exits 0
+   against the new facts.
+5. **One upgrade work package per affected package** (brief: `plans/wp/briefs/UPGRADE.md`), with
+   the normal gates. Implementers branch from the lead's upgrade branch, which already pins
+   `<new>`; the trunk moves only in step 6. When upstream now ships something Vein wrote, Vein's version is deleted in
+   the same work package; if Vein's differs in a way the design needs, the lead records why it
+   stays.
+6. **Move the pin.** Set `toolchain:` in `workspace.blood`, run `blood pkg update`, merge the
+   upgrade work packages, and run the trunk gates and (from the end of wave 2) the acceptance
+   tool. The pin is also written out, as text, in `AGENTS.md` (Invariants),
+   `plans/wp/briefs/COMMON.md:17` (and its line 19) and work-packages section 9 (its first
+   line, and line 30 of that document); change them in the same commit. The tool's tests read
+   the pin from `workspace.blood`. The spikes under `tools/vein-upstream/spikes/` pin the
+   toolchain they were measured on and are left as they are.
+7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
+   `plans/upstream/baseline-<new>.json` (the command runs under the workspace pin unless
+   `--toolchain` names another, and prints the toolchain it used). Add a dated HANDOVER entry, and put "what changed in
+   Blood, what Vein changed in response, what was ruled" in the checkpoint report.
+
+If upstream removes something Vein relies on with no replacement, stop and bring the owner the
+options.
+
+## Reading the report
+
+`survey.md` starts with the two versions and the number of findings, then one section per class
+that has any, in this order, each opening with what to do:
+
+| Class | Means | `before` / `after` | `touches` |
+|---|---|---|---|
+| `Break` | A symbol removed or re-signed, a derive that emits something else, or a package that no longer checks, lints or tests clean under the new toolchain. | The old signature; the new one, or `(absent)`. For a workspace run: "passed", then the first line naming the package. | The Vein packages that use the symbol, or the failing package. |
+| `Capability` | A first-party package asks for other capabilities, or the workspace copy needs a grant it lacks (`workspace grant via [..]`). A grant that asks for `allow_ffi` or `allow_callbacks` has a subject starting `OWNER QUESTION`: it goes to the owner before anything changes (design 5). | The two `caps:` lists; for a grant, the workspace's grant on the same path (empty when none) and the grant asked for. | The Vein packages using any of its symbols. A grant touches none: it is the lead's (`workspace.blood`). Check the ceilings of contracts 1. |
+| `FactFlipped` | A kept probe changed outcome, or is still refused but no longer with the fact's diagnostic (or newly with it). | Outcome and diagnostic, before and after. | The C-numbered calls resting on the fact, the packages those calls shape, and the packages `fact_reach()` (in `calls.blood`) names for the fact; `all Vein packages` reaches every package under `pkg/vein`. |
+| `StandInOvertaken` | A public name new in the target, or a first-party package new in the target (by name or description), matches a stand-in's watch word. | The matching names; a package shows as `package <name> (<description>)`. | The package holding the stand-in. A match is a lead to read, not proof. |
+| `Convention` | A guide topic or `blood --help-all` text changed, or a topic was added or removed. | The two SHA-256 digests; `(absent)` on the side that lacks the topic. | Nothing; read the topic with `blood guide <topic>`. |
+
+A final **Blocked** section lists what could not be compared: a probe that could not run, a
+signature, capability or guide whose tool run failed, a toolchain whose public names could not
+be listed, a tracked symbol, fact or package list the older baseline never recorded (re-record
+it), a workspace copy whose packages could not be fetched even with the grants asked for, and a
+`check`, `lint` or `test` run on the copy that timed out or never started. A blocked line is
+never a change. Fix the cause (install the toolchain, restore the network) and run the survey again; if
+it cannot be fixed, record the survey as blocked in the ledger. Never fake a result.
+
+`survey.json` holds the same findings and blocked lines for tools.
+
+## Other commands
+
+| Command | Does |
+|---|---|
+| `blood run vein_upstream.main -- probes [--toolchain V]` | Runs every kept probe and compares it with its fact. 0 all match, 1 a difference, 3 a probe blocked, 2 usage or I/O error. |
+| `blood run vein_upstream.main -- baseline [--toolchain V] [--out FILE] [--symbols FILE]` | Captures and writes a baseline (pretty-printed JSON, so diffs are readable). 0 written; 1 no symbol found, nothing written; 3 `blood pkg update` failed so every signature is blocked, nothing written; 2 usage or I/O error. |
+
+`probes` and `baseline` run under the workspace pin unless `--toolchain` names another version,
+and print `toolchain: <version>` first. An I/O error names the path and why.
+
+`--symbols FILE` (for `baseline` and `survey`) and `--stand-ins FILE` (for `survey`) replace the
+built-in tables with JSON arrays of the same shape:
+`[{ "path": "sql.sqlite.Memory", "used_by": ["vein.testing"] }]` and
+`[{ "name": "static files", "package": "vein.web", "watch": ["serve_file"] }]`.
+
+## The rehearsal
+
+The tool's own acceptance test replays the move from 0.0.19 to 0.0.22 with tables standing for
+what Vein relied on at 0.0.19 (`tools/vein-upstream/rehearsal/`). Both toolchains must be
+installed (`ls ~/.blood/toolchains`).
+
+```sh
+blood run vein_upstream.main -- baseline --toolchain 0.0.19 \
+    --symbols tools/vein-upstream/rehearsal/symbols.json \
+    --out tools/vein-upstream/rehearsal/baseline-0.0.19.json
+blood run vein_upstream.main -- survey --from tools/vein-upstream/rehearsal/baseline-0.0.19.json --to 0.0.22 \
+    --symbols tools/vein-upstream/rehearsal/symbols.json --stand-ins tools/vein-upstream/rehearsal/stand_ins.json
+blood run vein_upstream.main -- survey --to 0.0.22
+```
+
+The baseline takes the same `--symbols` table as the survey: a symbol is a break only when the
+older baseline recorded it.
+
+Expected from the second command (`plans/upstream/0.0.19-0.0.22/survey.md`):
+
+- `Break` `std.sync.Mutex.with_try`: removed.
+- `Break` `sql.sqlite.Memory`: now `needs { std.sys.Clock }`.
+- `FactFlipped` F18 `sealed_field_read`: reading another package's `priv` field passed at 0.0.19
+  and is refused at 0.0.22.
+- `FactFlipped` F17 `static_file`: refused at 0.0.19 (`http.Precondition` and `http.serve_file`
+  did not exist) and passes at 0.0.22. This is correct, and the other face of the next finding.
+- `StandInOvertaken` static files: `http.serve_file` appeared.
+- `Convention` findings for the guide topics whose text changed between the two releases.
+
+Under 0.0.19 the real inventory does not load (it names `http.serve_file`), so its derive
+expansions are recorded `blocked:` and listed in the Blocked section; signatures are read with a
+stub inventory and are unaffected. F14 `watch_dep` is blocked under 0.0.19 (that release
+refuses the `watch` tree for another reason). The rehearsal's 0.0.19 baseline was recorded
+before baselines held the package list, so the second command also lists "first-party package
+list: not in the 0.0.19 baseline" as Blocked; re-record it with the first command to clear that
+line. Expected from the third command: no findings, exit 0.
