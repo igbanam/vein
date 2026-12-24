@@ -1,0 +1,268 @@
+namespace vein.dom
+
+// A selector is a chain of compounds joined by combinators, read left to right. Matching walks
+// the document once in order with an explicit stack of ancestors; for each element and each
+// step it keeps two flags: the chain up to that step matches the element itself (`self`), and
+// it matches the element or one of its ancestors (`any`). A node is selected when the last step
+// matches it. The cost is the node count times the step count, whatever the selector.
+
+priv const SELECTOR_MAX: u64 = 1_024
+
+// One `[name]` or `[name=value]` test.
+priv struct AttrTest {
+    name: str
+    value: Option<str>
+}
+
+// One compound: every part must match. `child` says whether a `>` joins it to the step before.
+priv struct Step {
+    tag: str
+    ids: Vec<str>
+    classes: Vec<str>
+    tests: Vec<AttrTest>
+    child: bool
+}
+
+priv fn empty_step(child: bool) -> Step {
+    Step { tag: "", ids: [], classes: [], tests: [], child }
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    is_alnum(c) || c == '-' || c == '_' || c >= 128
+}
+
+// The offset where the identifier starting at `from` ends.
+priv fn ident_end(css: str, from: u64) -> u64 {
+    loop (k: u64 = from) {
+        if k >= css.len() || !is_ident_byte(css.byte(k)) {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn compile_selector(css: str) -> Vec<Step> fails { Error } {
+    if css.len() > SELECTOR_MAX {
+        fail .BadSelector
+    }
+    let n = css.len()
+    let steps: Vec<Step> = []
+    let i = skip_space(css, 0)
+    let child = false
+    loop {
+        if i >= n {
+            fail .BadSelector
+        }
+        let step = empty_step(child)
+        let parts: u64 = 0
+        let c = css.byte(i)
+        if c == '*' {
+            i += 1
+            parts += 1
+        } else if is_ident_byte(c) {
+            let e = ident_end(css, i)
+            step.tag = lower_range(css, i, e)
+            i = e
+            parts += 1
+        }
+        while i < n {
+            let p = css.byte(i)
+            if p == '#' || p == '.' {
+                let e = ident_end(css, i + 1)
+                if e == i + 1 {
+                    fail .BadSelector
+                }
+                let word = copy_range(css, i + 1, e)
+                if p == '#' { step.ids.push(word) } else { step.classes.push(word) }
+                i = e
+                parts += 1
+            } else if p == '[' {
+                let check = attr_test(css, mut i)?
+                step.tests.push(check)
+                parts += 1
+            } else {
+                break
+            }
+        }
+        if parts == 0 {
+            fail .BadSelector
+        }
+        steps.push(step)
+        // A combinator, or the end.
+        let after = skip_space(css, i)
+        if after >= n {
+            break
+        }
+        if css.byte(after) == '>' {
+            child = true
+            i = skip_space(css, after + 1)
+        } else if after > i {
+            child = false
+            i = after
+        } else {
+            fail .BadSelector
+        }
+    }
+    steps
+}
+
+// `[name]` or `[name=value]` at `at` (its `[`); moves past the `]`.
+priv fn attr_test(css: str, mut at: u64) -> AttrTest fails { Error } {
+    let n = css.len()
+    let i = skip_space(css, at + 1)
+    let e = ident_end(css, i)
+    if e == i {
+        fail .BadSelector
+    }
+    let name = lower_range(css, i, e)
+    let k = skip_space(css, e)
+    if k >= n {
+        fail .BadSelector
+    }
+    if css.byte(k) == ']' {
+        at = k + 1
+        return AttrTest { name, value: .None }
+    }
+    if css.byte(k) != '=' {
+        fail .BadSelector
+    }
+    let v = skip_space(css, k + 1)
+    if v >= n {
+        fail .BadSelector
+    }
+    let q = css.byte(v)
+    let value = ""
+    let rest: u64 = 0
+    if q == '"' || q == '\'' {
+        let close = find_byte(css, v + 1, q)
+        if close >= n {
+            fail .BadSelector
+        }
+        value = copy_range(css, v + 1, close)
+        rest = close + 1
+    } else {
+        let ve = ident_end(css, v)
+        if ve == v {
+            fail .BadSelector
+        }
+        value = copy_range(css, v, ve)
+        rest = ve
+    }
+    let end = skip_space(css, rest)
+    if end >= n || css.byte(end) != ']' {
+        fail .BadSelector
+    }
+    at = end + 1
+    AttrTest { name, value: .Some(value) }
+}
+
+// Whether the element at `i` matches every part of `step`.
+priv fn step_matches(d: Document, i: u64, step: Step) -> bool {
+    if kind_of(d, i) != KIND_ELEMENT {
+        return false
+    }
+    if !step.tag.is_empty() && name_at(d, i) != step.tag {
+        return false
+    }
+    for id in step.ids {
+        if !(attr_at(d, i, "id") is .Some(v) && v == id) {
+            return false
+        }
+    }
+    for class in step.classes {
+        let .Some(v) = attr_at(d, i, "class") else { return false }
+        if !has_word(v, class) {
+            return false
+        }
+    }
+    for check in step.tests {
+        let .Some(v) = attr_at(d, i, check.name) else { return false }
+        if check.value is .Some(want) && v != want {
+            return false
+        }
+    }
+    true
+}
+
+// The value of the attribute `name` (already lower case) on the element at `i`.
+priv fn attr_at(d: Document, i: u64, name: str) -> Option<view str> {
+    let from = u32_at(d.attr_from, i).to_u64()
+    let to = u32_at(d.attr_to, i).to_u64()
+    for k in from..to {
+        if d.attr_names.get_view(k) is .Some(n) && n == name {
+            return d.attr_values.get_view(k)
+        }
+    }
+    .None
+}
+
+// Whether `word` is one of the white-space separated words of `list`.
+priv fn has_word(list: str, word: str) -> bool {
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        if is_space(list.byte(i)) {
+            i += 1
+            continue
+        }
+        let e: u64 = i
+        while e < n && !is_space(list.byte(e)) {
+            e += 1
+        }
+        if same_text(word, list, i, e) {
+            return true
+        }
+        i = e
+    }
+    false
+}
+
+// The walk: `frames` holds, for each open ancestor, its index and its flags (`self` then `any`,
+// one pair per step), so only the current path is kept, never one row per node.
+priv fn select_all(d: Document, steps: Vec<Step>) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let k = steps.len()
+    let path: Vec<u64> = []
+    // `flags[depth * 2k + j]` is `self` of step j and `flags[depth * 2k + k + j]` its `any`.
+    let flags: Vec<bool> = []
+    let n = d.kinds.len()
+    for i in 1..n {
+        while path.len() > 0 && end_of(d, top_of(path)) <= i {
+            path.truncate(path.len() - 1)
+            flags.truncate(path.len() * 2 * k)
+        }
+        if kind_of(d, i) != KIND_ELEMENT {
+            continue
+        }
+        let base = flags.len()
+        let has_parent = path.len() > 0
+        let parent_base = if has_parent { base - 2 * k } else { 0 }
+        for j in 0..k {
+            let .Some(step) = steps.get_view(j) else { break }
+            let chained = if j == 0 {
+                true
+            } else if !has_parent {
+                false
+            } else if step.child {
+                flags.get_cloned(parent_base + j - 1) ?? false
+            } else {
+                flags.get_cloned(parent_base + k + j - 1) ?? false
+            }
+            flags.push(chained && step_matches(d, i, step))
+        }
+        for j in 0..k {
+            let mine = flags.get_cloned(base + j) ?? false
+            let above = if has_parent { flags.get_cloned(parent_base + k + j) ?? false } else { false }
+            flags.push(mine || above)
+        }
+        if k > 0 && (flags.get_cloned(base + k - 1) ?? false) {
+            out.push(id_of(d, i))
+        }
+        if end_of(d, i) > i + 1 {
+            path.push(i)
+        } else {
+            flags.truncate(base)
+        }
+    }
+    out
+}

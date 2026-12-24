@@ -1,0 +1,447 @@
+namespace vein.dom
+
+// The tokenizer reads markup one token at a time from a byte offset. It never slices the input:
+// every read is `src.byte(i)` under an `i < src.len()` guard, and text is copied with
+// `push_str_range` between offsets that sit on ASCII bytes, so on character boundaries.
+
+// A start tag: its lower-cased name and its attributes in source order, first value kept.
+priv struct StartTag {
+    name: str
+    names: Vec<str>
+    values: Vec<str>
+}
+
+priv enum Token {
+    Text(str)
+    Start(StartTag)
+    End(str)
+    Comment(str)
+    // A doctype, an empty end tag `</>`, or a tag cut off by the end of the input.
+    Dropped
+    Eof
+}
+
+// What `raw_text` read: the content, and whether the matching end tag closed it.
+priv struct RawText {
+    text: str
+    closed: bool
+}
+
+// More attributes than this on one tag are de-duplicated by sorting instead of a linear scan.
+priv const ATTR_SCAN_MAX: u64 = 8
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+// `src[from..to]` with ASCII letters lower-cased. Callers keep `from <= to <= src.len()` and both
+// offsets on ASCII bytes or the ends.
+priv fn lower_range(src: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for k in from..to {
+        out.push_byte(lower_byte(src.byte(k)))
+    }
+    out.into_str_lossy()
+}
+
+// `src[from..to]` as it is written.
+priv fn copy_range(src: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    if from < to && to <= src.len() {
+        out.push_str_range(src, from, to - from)
+    }
+    out.into_str_lossy()
+}
+
+// Whether `src` at `at` starts with `word`, ignoring ASCII case (`word` is lower case).
+priv fn starts_with_ci(src: str, at: u64, word: str) -> bool {
+    if at > src.len() || src.len() - at < word.len() {
+        return false
+    }
+    for k in 0..word.len() {
+        if lower_byte(src.byte(at + k)) != word.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+// The first offset at or after `from` where `byte` occurs, or `src.len()`.
+priv fn find_byte(src: str, from: u64, byte: u8) -> u64 {
+    loop (k: u64 = from) {
+        if k >= src.len() || src.byte(k) == byte {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+// The first offset at or after `from` where `-->` starts, or `src.len()`.
+priv fn find_comment_end(src: str, from: u64) -> u64 {
+    loop (k: u64 = from) {
+        if k >= src.len() {
+            break src.len()
+        }
+        if src.len() - k >= 3 && src.byte(k) == '-' && src.byte(k + 1) == '-' && src.byte(k + 2) == '>' {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+// The next token at `at`, which it moves past the token.
+priv fn next_token(src: str, mut at: u64) -> Token {
+    let n = src.len()
+    if at >= n {
+        return .Eof
+    }
+    if src.byte(at) != '<' {
+        let stop = find_byte(src, at + 1, '<')
+        let text = decode_range(src, at, stop)
+        at = stop
+        return .Text(text)
+    }
+    if n - at < 2 {
+        at = n
+        return .Text("<")
+    }
+    let c = src.byte(at + 1)
+    if is_letter(c) {
+        return start_tag(src, mut at)
+    }
+    if c == '/' {
+        if n - at < 3 {
+            at = n
+            return .Text("</")
+        }
+        let d = src.byte(at + 2)
+        if is_letter(d) {
+            return end_tag(src, mut at)
+        }
+        if d == '>' {
+            at += 3
+            return .Dropped
+        }
+        return bogus_comment(src, mut at, at + 2)
+    }
+    if c == '!' {
+        if starts_with_ci(src, at + 2, "--") {
+            let stop = find_comment_end(src, at + 4)
+            let text = copy_range(src, at + 4, stop)
+            at = if stop < n { stop + 3 } else { n }
+            return .Comment(text)
+        }
+        if starts_with_ci(src, at + 2, "doctype") {
+            let stop = find_byte(src, at + 2, '>')
+            at = if stop < n { stop + 1 } else { n }
+            return .Dropped
+        }
+        return bogus_comment(src, mut at, at + 2)
+    }
+    if c == '?' {
+        return bogus_comment(src, mut at, at + 1)
+    }
+    at += 1
+    .Text("<")
+}
+
+// A comment whose content runs from `from` to the next `>` (or the end), as the standard does for
+// `<!x>`, `<?x>`, `</ x>` and `<![CDATA[x]]>`.
+priv fn bogus_comment(src: str, mut at: u64, from: u64) -> Token {
+    let stop = find_byte(src, from, '>')
+    let text = copy_range(src, from, stop)
+    at = if stop < src.len() { stop + 1 } else { src.len() }
+    .Comment(text)
+}
+
+// The name that starts at `from`: up to white space, `/` or `>`.
+priv fn tag_name_end(src: str, from: u64) -> u64 {
+    loop (k: u64 = from) {
+        if k >= src.len() {
+            break k
+        }
+        let c = src.byte(k)
+        if is_space(c) || c == '/' || c == '>' {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn end_tag(src: str, mut at: u64) -> Token {
+    let from = at + 2
+    let stop = tag_name_end(src, from)
+    let name = lower_range(src, from, stop)
+    let close = find_byte(src, stop, '>')
+    if close >= src.len() {
+        at = src.len()
+        return .Dropped
+    }
+    at = close + 1
+    .End(name)
+}
+
+priv fn skip_space(src: str, from: u64) -> u64 {
+    loop (k: u64 = from) {
+        if k >= src.len() || !is_space(src.byte(k)) {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn start_tag(src: str, mut at: u64) -> Token {
+    let n = src.len()
+    let from = at + 1
+    let stop = tag_name_end(src, from)
+    let tag = StartTag { name: lower_range(src, from, stop), names: [], values: [] }
+    let i: u64 = stop
+    loop {
+        while i < n && (is_space(src.byte(i)) || src.byte(i) == '/') {
+            i += 1
+        }
+        if i >= n {
+            at = n
+            return .Dropped
+        }
+        if src.byte(i) == '>' {
+            at = i + 1
+            break
+        }
+        // An attribute name: its first byte may be `=`, then up to white space, `/`, `>` or `=`.
+        let name_from = i
+        i += 1
+        while i < n && !is_space(src.byte(i)) && src.byte(i) != '/' && src.byte(i) != '>' && src.byte(i) != '=' {
+            i += 1
+        }
+        let name = lower_range(src, name_from, i)
+        let after = skip_space(src, i)
+        if after < n && src.byte(after) == '=' {
+            let v = skip_space(src, after + 1)
+            if v >= n {
+                at = n
+                return .Dropped
+            }
+            let q = src.byte(v)
+            if q == '"' || q == '\'' {
+                let close = find_byte(src, v + 1, q)
+                if close >= n {
+                    at = n
+                    return .Dropped
+                }
+                tag.names.push(name)
+                tag.values.push(decode_range(src, v + 1, close))
+                i = close + 1
+            } else {
+                let e: u64 = v
+                while e < n && !is_space(src.byte(e)) && src.byte(e) != '>' {
+                    e += 1
+                }
+                tag.names.push(name)
+                tag.values.push(decode_range(src, v, e))
+                i = e
+            }
+        } else {
+            tag.names.push(name)
+            tag.values.push("")
+            i = after
+        }
+    }
+    keep_first_attrs(mut tag)
+    .Start(tag)
+}
+
+// Drops every attribute whose name appeared earlier on the same tag.
+priv fn keep_first_attrs(mut tag: StartTag) {
+    let count = tag.names.len()
+    if count < 2 {
+        return
+    }
+    let keep: Vec<bool> = []
+    if count <= ATTR_SCAN_MAX {
+        for k in 0..count {
+            let seen = false
+            for j in 0..k {
+                if tag.names[j] == tag.names[k] {
+                    seen = true
+                }
+            }
+            keep.push(!seen)
+        }
+    } else {
+        // Sort positions by (name, position); a position whose name equals its predecessor's is a
+        // later duplicate. O(n log n), so a tag with many repeated names stays cheap.
+        let order: Vec<u64> = [k for k in 0..count]
+        order.sort_by { a, b =>
+            let by_name = tag.names[a].cmp(tag.names[b])
+            if by_name == .Equal { a.cmp(b) } else { by_name }
+        }
+        for _ in 0..count {
+            keep.push(true)
+        }
+        for k in 1..count {
+            let here = order[k]
+            if tag.names[order[k - 1]] == tag.names[here] {
+                keep.items.set(here, false)
+            }
+        }
+    }
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for k in 0..count {
+        if keep[k] {
+            names.push(tag.names[k].clone())
+            values.push(tag.values[k].clone())
+        }
+    }
+    tag.names = names
+    tag.values = values
+}
+
+// Reads the content of a raw-text or escapable raw-text element (`script`, `style`; `textarea`,
+// `title`) from `at` up to `</name` followed by white space, `/` or `>`, and moves past that end
+// tag. `decode` decodes character references in the content.
+priv fn raw_text(src: str, mut at: u64, name: str, decode: bool) -> RawText {
+    let n = src.len()
+    let from = at
+    let found = loop (k: u64 = from) {
+        if k >= n {
+            break n
+        }
+        if src.byte(k) == '<' && n - k >= 2 && src.byte(k + 1) == '/' && starts_with_ci(src, k + 2, name) {
+            let after = k + 2 + name.len()
+            if after < n {
+                let c = src.byte(after)
+                if is_space(c) || c == '/' || c == '>' {
+                    break k
+                }
+            }
+        }
+        continue(k + 1)
+    }
+    let text = if decode { decode_range(src, from, found) } else { copy_range(src, from, found) }
+    if found >= n {
+        at = n
+        return RawText { text, closed: false }
+    }
+    let close = find_byte(src, found, '>')
+    at = if close < n { close + 1 } else { n }
+    RawText { text, closed: true }
+}
+
+// `src[from..to]` with character references decoded: `&name;` for the HTML 4 names, `&#digits;`
+// and `&#xhex;` (the `;` optional). A number that is zero, a surrogate or above U+10FFFF becomes
+// U+FFFD. Anything else stays as written.
+priv fn decode_range(src: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let run: u64 = from
+    let k: u64 = from
+    while k < to {
+        if src.byte(k) != '&' {
+            k += 1
+            continue
+        }
+        let r = reference_at(src, k, to)
+        if r.len == 0 {
+            k += 1
+            continue
+        }
+        if run < k {
+            out.push_str_range(src, run, k - run)
+        }
+        let _ = out.push_scalar(r.scalar)
+        k += r.len
+        run = k
+    }
+    if run < to {
+        out.push_str_range(src, run, to - run)
+    }
+    out.into_str_lossy()
+}
+
+// A reference read at an `&`: the scalar it stands for and how many bytes it took (`0`: none).
+@derive(Copy)
+priv struct Reference {
+    scalar: u32
+    len: u64
+}
+
+priv const REPLACEMENT: u32 = 0xFFFD
+
+priv fn reference_at(src: str, at: u64, to: u64) -> Reference {
+    let none = Reference { scalar: 0, len: 0 }
+    let k = at + 1
+    if k >= to {
+        return none
+    }
+    if src.byte(k) == '#' {
+        return number_at(src, at, to)
+    }
+    let e: u64 = k
+    while e < to && e - k <= NAMED_MAX && is_alnum(src.byte(e)) {
+        e += 1
+    }
+    if e >= to || src.byte(e) != ';' {
+        return none
+    }
+    if named_scalar(src, k, e) is .Some(c) {
+        Reference { scalar: c, len: e + 1 - at }
+    } else {
+        none
+    }
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_letter(c) || (c >= '0' && c <= '9')
+}
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a' + 10).to_u32())
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+// `&#...`: decimal, or hexadecimal after `x` or `X`. The value saturates just above U+10FFFF, so
+// any number of digits is read without overflow.
+priv fn number_at(src: str, at: u64, to: u64) -> Reference {
+    let none = Reference { scalar: 0, len: 0 }
+    let k: u64 = at + 2
+    let hex = k < to && (src.byte(k) == 'x' || src.byte(k) == 'X')
+    if hex {
+        k += 1
+    }
+    let base: u32 = if hex { 16 } else { 10 }
+    let digits_from = k
+    let value: u32 = 0
+    while k < to {
+        let c = src.byte(k)
+        let digit = if hex { hex_value(c) } else if c >= '0' && c <= '9' { Option<u32>.Some((c - '0').to_u32()) } else { Option<u32>.None }
+        let .Some(v) = digit else { break }
+        if value <= 0x10FFFF {
+            value = value * base + v
+        }
+        k += 1
+    }
+    if k == digits_from {
+        return none
+    }
+    if k < to && src.byte(k) == ';' {
+        k += 1
+    }
+    let scalar = if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) { REPLACEMENT } else { value }
+    Reference { scalar, len: k - at }
+}
