@@ -58,23 +58,42 @@ impl std.Json for Baseline {
 /// What `blood show --sig` prints, as of 0.0.22, for a symbol it cannot find, up to the symbol's name.
 priv const MISSING: str = "error: not found: definition `"
 
-/// Pure: one signature line per symbol from the text `blood show --sig` printed, in the order asked.
-/// A symbol the tool reported missing is left out. The tool prints one line per found symbol in
-/// the order asked and stops at the first missing one, so a line that follows a missing-symbol
-/// line is paired with the symbol after the missing one.
+/// Pure: one signature per symbol from the text `blood show --sig` printed, in the order asked.
+/// The tool prints each found symbol's signature as a line starting with `pub ` (a trait or
+/// service adds indented lines for its operations, which belong to the same signature) and, for
+/// a symbol it cannot find, an error line that names it. It stops at the first such line, so the
+/// symbols after it are never answered. A symbol the tool reported missing is left out, and so is
+/// any line that is neither a signature, its indented continuation, nor that error line.
 pub fn parse_signatures(asked: [str], output: str) -> Vec<(str, str)> {
     let pairs: Vec<(str, str)> = []
     let next = 0
+    let open = false
     for raw in output.lines() {
         let line = raw.trim()
         if line.is_empty() { continue }
         if line.starts_with(MISSING) {
             next = after_missing(asked, line, next)
+            open = false
             continue
         }
-        if next >= asked.len() { continue }
+        if raw.starts_with(" ") {
+            if open {
+                let last = pairs.len() - 1
+                pairs[last] = (pairs[last].0.clone(), "${pairs[last].1}\n$line")
+            }
+            continue
+        }
+        if !line.starts_with("pub ") {
+            open = false
+            continue
+        }
+        if next >= asked.len() {
+            open = false
+            continue
+        }
         pairs.push((asked[next].clone(), line.clone()))
         next = next + 1
+        open = true
     }
     pairs
 }
@@ -89,4 +108,185 @@ priv fn after_missing(asked: [str], line: str, next: u64) -> u64 {
         at = at + 1
     }
     next
+}
+
+/// Pure: the position in `asked` of the first symbol the tool reported missing, if any.
+priv fn first_missing(asked: [str], output: str) -> Option<u64> {
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.starts_with(MISSING) { continue }
+        let at = 0
+        while at < asked.len() {
+            let name = asked[at]
+            if line.starts_with("$MISSING$name`") { return .Some(at) }
+            at = at + 1
+        }
+    }
+    .None
+}
+
+/// The workspace the inventory copy sits in: the grants the real workspace and the inventory's
+/// first-party dependencies need, since a copy outside the repository inherits none.
+priv const WORKSPACE: str = "Workspace {\n    members: [\"vein-inventory\"]\n    grants: [\n        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n"
+
+/// How many symbols one `blood show --sig` call is asked about.
+priv const BATCH: u64 = 20
+
+/// Records everything about one toolchain: signatures of the symbols Vein relies on, the
+/// capabilities of each first-party package it depends on, every kept probe's verdict and the
+/// SHA-256 of each guide topic and of `blood --help-all`. Works in a copy of `tools/vein-inventory`
+/// in a temporary directory, so the workspace is left as it was.
+pub fn capture(root: str, toolchain: Option<str>) -> Baseline
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed }
+{
+    let source = std.path.join(root, "tools/vein-inventory")
+    let inventory = std.sys.Fs.read_text(std.path.join(source, "inventory.blood"))?
+    let manifest = std.sys.Fs.read_text(std.path.join(source, "package.blood"))?
+    let temp = std.test.TempDir.with_prefix("vein-baseline")?
+    let copy = std.path.join(temp.path(), "vein-inventory")
+    let copied = try { copy_tree(source, copy)? }
+    if copied is .Err(e) {
+        temp.close_quiet()
+        fail e
+    }
+    let wrote = try { std.sys.write_text(std.path.join(temp.path(), "workspace.blood"), WORKSPACE)? }
+    if wrote is .Err(e) {
+        temp.close_quiet()
+        fail e
+    }
+    let env = child_env(toolchain)
+    let version = toolchain_version(copy, env)
+    let _ = run_blood(copy, ["pkg", "update"], env, true)
+    let signatures = signatures_of(copy, env, [s.path.clone() for s in symbols()])
+    for (trait, sample) in derive_samples(inventory) {
+        let expanded = run_blood(copy, ["show", "--expanded", "vein_inventory.$sample"], env, false)
+        signatures.push(("derive:$trait", expanded.trim()))
+    }
+    let caps: Vec<(str, str)> = []
+    for name in dependency_names(manifest) {
+        caps.push((name.clone(), capabilities_of(run_blood(copy, ["pkg", "info", name.clone()], env, false))))
+    }
+    let guides: Vec<(str, str)> = []
+    for topic in guide_topics(run_blood(copy, ["guide", "list"], env, false)) {
+        guides.push((topic.clone(), digest(run_blood(copy, ["guide", topic.clone()], env, false))))
+    }
+    guides.push(("help-all", digest(run_blood(copy, ["--help-all"], env, false))))
+    temp.close_quiet()
+    let probes: Vec<ProbeResult> = []
+    for fact in facts() { probes.push(run_probe(root, fact, toolchain)?) }
+    Baseline { toolchain: version, signatures, caps, probes, guides }
+}
+
+/// The toolchain version that answers in `cwd`: the first word after `blood` in `blood --version`.
+priv fn toolchain_version(cwd: str, env: Option<Vec<str>>) -> str needs { std.sys.Process } {
+    let text = run_blood(cwd, ["--version"], env, false)
+    for word in first_line(text).split(" ") {
+        if word.contains(".") && !word.contains("/") { return word.replace("v0", "0") }
+    }
+    first_line(text)
+}
+
+/// Asks `blood show --sig` in batches. After a miss the rest of the batch is asked again, because
+/// the tool stops at the first symbol it cannot find.
+priv fn signatures_of(cwd: str, env: Option<Vec<str>>, paths: [str]) -> Vec<(str, str)> needs { std.sys.Process } {
+    let found: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < paths.len() {
+        let end = if at + BATCH < paths.len() { at + BATCH } else { paths.len() }
+        let pending: Vec<str> = [paths[i].clone() for i in at..end]
+        while !pending.is_empty() {
+            let args: Vec<str> = ["show", "--sig"]
+            for p in pending { args.push(p.clone()) }
+            let output = run_blood(cwd, args, env, true)
+            for pair in parse_signatures(pending, output) { found.push((pair.0.clone(), pair.1.clone())) }
+            let .Some(miss) = first_missing(pending, output) else { break }
+            let rest: Vec<str> = [pending[i].clone() for i in (miss + 1)..pending.len()]
+            pending = rest
+        }
+        at = end
+    }
+    found
+}
+
+/// Pure: `(trait, sample type)` for each upstream derive the inventory applies: the traits named
+/// with a `.` in an `@derive(..)` line, each paired with the type declared right below it. A trait
+/// is listed once, with the first type that derives it.
+priv fn derive_samples(inventory: str) -> Vec<(str, str)> {
+    let samples: Vec<(str, str)> = []
+    let traits: Vec<str> = []
+    for raw in inventory.lines() {
+        let line = raw.trim()
+        if line.starts_with("@derive(") {
+            let inner = line.replace("@derive(", "").replace(")", "")
+            for part in inner.split(",") {
+                let name = part.trim()
+                if name.contains(".") { traits.push(name.clone()) }
+            }
+            continue
+        }
+        if traits.is_empty() || line.starts_with("@") { continue }
+        let name = declared_name(line)
+        if !name.is_empty() {
+            for trait in traits {
+                let listed = false
+                for sample in samples { if sample.0 == trait { listed = true } }
+                if !listed { samples.push((trait.clone(), name.clone())) }
+            }
+        }
+        traits = []
+    }
+    samples
+}
+
+/// Pure: the name a declaration line such as `priv struct Sample {` introduces, or "".
+priv fn declared_name(line: str) -> str {
+    let words = line.split(" ")
+    let seen_kind = false
+    for word in words {
+        if seen_kind { return word.replace("{", "") }
+        if word == "struct" || word == "enum" || word == "service" || word == "layer" { seen_kind = true }
+    }
+    ""
+}
+
+/// Pure: the dependency names a `package.blood` lists, in order.
+priv fn dependency_names(manifest: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        if !line.starts_with("Dep {") { continue }
+        let marker = "name: \""
+        let parts = line.split(marker)
+        if parts.len() < 2 { continue }
+        let quoted = parts[1]
+        let name = quoted.split("\"")[0]
+        names.push(name.clone())
+    }
+    names
+}
+
+/// Pure: the capabilities a `blood pkg info` answer lists, as the text after its `caps:` label.
+priv fn capabilities_of(info: str) -> str {
+    for raw in info.lines() {
+        let line = raw.trim()
+        if line.starts_with("caps:") { return line.replace("caps:", "").trim() }
+    }
+    ""
+}
+
+/// Pure: the topics `blood guide list` prints, one per indented line, first word.
+priv fn guide_topics(listing: str) -> Vec<str> {
+    let topics: Vec<str> = []
+    for raw in listing.lines() {
+        if !raw.starts_with("  ") { continue }
+        let words = raw.trim().split(" ")
+        if words.is_empty() { continue }
+        topics.push(words[0].clone())
+    }
+    topics
+}
+
+/// The SHA-256 of `text` as 64 lowercase hex digits.
+priv fn digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
 }
