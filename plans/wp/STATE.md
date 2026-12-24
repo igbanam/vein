@@ -4,45 +4,40 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 1. Trunk
 
-- `wave-0` head: see git log; last verified green: none yet.
+- `wave-0` head `ecdd299`; last verified green `ecdd299` (2026-12-24): `blood check` ok, `blood lint pkg apps tools examples` 0 findings, `blood test` 172/172, `vein_check` exit 0 with pending 278, `vein_upstream probes` exit 0 (every probe matches its fact).
+- Toolchain: Blood 0.0.22; `blood update` at wave 0 exit reported it current.
 
 ## 2. Live work
 
-| WP | Branch / worktree | Session id (model) | Stage | Next step |
-|---|---|---|---|---|
-| WP-00 | | | implementing | Task 1 and Task 2 of the wave 0 plan |
-
-Queued (waiting for a strong-model slot or a dependency): everything else in `plans/STATUS.md`.
+None. Wave 0 (WP-00 to WP-05) is complete and waiting for the owner's go-ahead (decision D8).
 
 ## 3. Briefs
 
-`plans/wp/briefs/COMMON.md` only. Wave 1 briefs are written once wave 0 has shipped and the owner has given the go-ahead (D8).
+`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs are written after the owner's go-ahead.
 
 ## 4. Order of work
 
-Section 7 of `docs/design/2026-12-24-vein-work-packages.md`:
-
-```text
-wave 0    WP-00 -> WP-01 -> WP-02 -> WP-03 -> WP-04 -> owner go-ahead
-          WP-05 after WP-02, alongside WP-03 and WP-04
-wave 1    WP-10 .. WP-19 in parallel;  WP-18 (Named) and WP-1A after WP-10;  WP-1B after WP-12
-wave 2a   WP-20 WP-21 WP-22 WP-23 WP-24 WP-25 WP-26 WP-27 WP-28 WP-29 in parallel
-          WP-2B after WP-22, WP-23;  WP-2C after WP-20, WP-23
-wave 2b   WP-2A after all of wave 2a
-wave 3    WP-31 .. WP-38 in parallel;  WP-30 after WP-34;  WP-39 after WP-38
-wave 4    WP-40 WP-41 WP-42 in parallel;  then WP-3A, WP-43, WP-44 one at a time
-```
+Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A after WP-10; WP-1B after WP-12. See section 7 of `docs/design/2026-12-24-vein-work-packages.md`.
 
 ## 5. Rules
 
-`AGENTS.md` and `plans/wp/briefs/COMMON.md`. No lead rule added yet.
+`AGENTS.md`, `plans/wp/briefs/COMMON.md`. Lead rules added during wave 0:
+- Lint gate is `blood lint pkg apps tools examples` (plain `blood lint` also reports advice inside fetched first-party packages).
+- vein-check checks only workspace members (P20); checksums cover vendored scripts only (P21); `*_spec.blood` files are flagged (P28).
+- git's conflict style here is zdiff3: resolving a conflict also removes the `|||||||` line and the base text up to `=======`.
+- Upgrades follow `docs/upgrading-blood.md` at every wave end (D6).
 
 ## 6. Open for the owner (numbered; never renumber; mark DONE, don't delete)
 
-1. O4: client scripts for WebSocket channels, direct uploads and a rich-text editor. Left out; the lead raises it when wave 3 reaches those features.
-2. O6: the Git remote and tag apps fetch Vein from. Apps use `--vein-path`; the generated Dockerfile copies a prebuilt binary until the owner says the repository exists.
-3. O7: a spend or time limit for the run. None assumed; the per-wave checkpoint (D8) is where the owner can stop or redirect.
+1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them).
+2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
+3. O7 — spend or time limit (none assumed).
+4. Wave 0 checkpoint — go-ahead for wave 1, and confirmation of the design changes wave 0 made (Exchange root, per-service request layers, timestamp column type for WP-20).
 
-## 7+. Pause / resume entries (dated)
+## 7. Open items carried into later waves
 
-None.
+- P41 (WP-23): measure connection spread across `serve --workers N` processes on Linux before documenting it as the scaling path.
+- P39 (WP-38): re-measure the dev loop on an idle machine.
+- P32 (WP-20): `sql.Table` refuses `std.time.Timestamp`; Vein owns a timestamp column type.
+- P35 (WP-40, WP-41): contracts sections for vein.mailbox and vein.richtext.
+- Task 7a: `jobs retry` / `discard` take no job id (WP-17 / WP-35).

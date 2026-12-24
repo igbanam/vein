@@ -7,12 +7,12 @@ test derives from it.
 
 | WP | Phase | Status | Source | Branch | Owner | Notes |
 |---|---|---|---|---|---|---|
-| WP-00 | 0 | in progress | design | | | Workspace bootstrap. Depends on nothing. |
-| WP-01 | 0 | todo | design | | | Language spikes. Depends on WP-00. |
-| WP-02 | 0 | todo | design | | | Contract freeze. Depends on WP-01. |
-| WP-03 | 0 | todo | design | | | Walking skeleton. Depends on WP-02. |
-| WP-04 | 0 | todo | design | | | Runtime spikes. Depends on WP-03. |
-| WP-05 | 0 | todo | design | | | Upstream tracking. Depends on WP-02. |
+| WP-00 | 0 | done | design | | | Workspace bootstrap. Depends on nothing. |
+| WP-01 | 0 | done | design | | | Language spikes. Depends on WP-00. |
+| WP-02 | 0 | done | design | | | Contract freeze. Depends on WP-01. |
+| WP-03 | 0 | done | design | | | Walking skeleton. Depends on WP-02. |
+| WP-04 | 0 | done | design | | | Runtime spikes. Depends on WP-03. |
+| WP-05 | 0 | done | design | | | Upstream tracking. Depends on WP-02. |
 | WP-10 | 1 | todo | design | | | vein.inflect. Depends on WP-04. |
 | WP-11 | 1 | todo | design | | | vein.crypto. Depends on WP-04. |
 | WP-12 | 1 | todo | design | | | vein.html. Depends on WP-04. |
