@@ -144,8 +144,12 @@ pub enum Command {
 pub struct ServeArgs { pub addr: Option<str> = .None, pub port: Option<u16> = .None, pub workers: Option<u64> = .None }
 @derive(Copy, cli.Command)
 pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
-@derive(Copy, cli.Command)
-pub enum JobsCommand { Work(WorkArgs), Failed, Retry, Discard }
+/// `jobs retry ID` and `jobs discard ID`; the id `all` means every failed job (ruling P58).
+@derive(cli.Command)
+pub enum JobsCommand { Work(WorkArgs), Failed, Retry(JobRef), Discard(JobRef) }
+/// The job's id as text: the kernel does not depend on `vein.job`.
+@derive(cli.Command)
+pub struct JobRef { @cli.Command(positional: true) pub id: str }
 @derive(Copy, cli.Command)
 pub struct WorkArgs { pub workers: Option<u64> = .None }
 @derive(cli.Command)
@@ -207,7 +211,7 @@ namespace vein.crypto
 pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 
 /// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder must
-/// consume it (WP-11 adds the consuming call that wipes it).
+/// consume it with `MasterKey.wipe` (ruling P56).
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
@@ -217,6 +221,8 @@ pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
 /// Same format as `Keys.seal`; the key is borrowed, never moved.
 pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
 pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
+/// Wipes the key material and consumes the key (ruling P56).
+pub fn MasterKey.wipe(move k: MasterKey)
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
@@ -224,6 +230,9 @@ pub shareable service Keys {
     fn mac(purpose: str, data: [u8]) -> [u8; 32]
     /// HMAC-SHA-256 of `data` under a key the caller supplies (request signing).
     fn mac_with(key: [u8], data: [u8]) -> [u8; 32]
+    /// True when `tag` is the MAC of `data` under any entry of the rotation list; constant time
+    /// (ruling P55). `mac` answers under the first secret only.
+    fn mac_matches(purpose: str, data: [u8], tag: [u8]) -> bool
     /// AEAD seal under the app subkey for `purpose`; output carries version, nonce and tag.
     fn seal(purpose: str, plain: [u8], aad: [u8]) -> Vec<u8>
     fn open(purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { Error }
@@ -233,7 +242,9 @@ pub shareable service Keys {
     /// `n` bytes from the OS random source.
     fn random(n: u64) -> Vec<u8>
 }
-/// `secrets[0]` signs and seals; every entry verifies and opens (rotation).
+/// `secrets[0]` signs and seals; every entry verifies and opens (rotation). The layer cannot hold
+/// a `Vec<MasterKey>` as state (a `shareable` layer's state must be `Shareable` and `Portable`,
+/// ruling P56), so its first `let` step moves the secrets into a plain derived ring.
 pub layer Keys.Live(move secrets: Vec<MasterKey>): Keys needs { std.sys.Random }
 /// Deterministic keys and nonces for tests.
 pub layer Keys.Fixed: Keys
@@ -281,6 +292,7 @@ pub struct Builder { priv out: std.bytes.Bytes, priv state: Position, priv refus
 
 @interpolator
 pub fn begin(holes: u64, static_bytes: u64) -> Builder
+/// Literal text of the template only (ruling P61). `Builder` may gain private fields.
 pub fn Builder.lit(mut b: Builder, s: str)
 pub fn Builder.val<T: Hole>(mut b: Builder, x: T)
 pub fn Builder.finish(move b: Builder) -> Markup
@@ -379,7 +391,7 @@ pub layer Zone.Utc: Zone
 pub layer Zone.Fixed(move zone: time.TimeZone): Zone
 
 pub shareable service Zones { fn load(name: str) -> time.TimeZone fails { Error } }
-pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached
+pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached; fails `DatabaseMissing` when /usr/share/zoneinfo is absent
 pub layer Zones.UtcOnly: Zones                            // answers "UTC", refuses every other name
 
 /// A calendar length: months and days are not fixed durations.
@@ -397,6 +409,9 @@ pub fn from_now(p: Period) -> std.time.Timestamp needs { Zone, std.sys.Clock } f
 pub fn beginning_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
 pub fn end_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
 pub fn beginning_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
+pub fn end_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
+/// The named zone, or UTC with a logged warning when it cannot be loaded (ruling P59).
+pub fn load_or_utc(name: str) -> time.TimeZone needs { Zones, std.Log }
 ```
 
 ## 9. `vein.i18n`
@@ -483,7 +498,8 @@ pub struct ValidateAttrs {
     pub max: i64 = -1
     pub format: str = ""
     pub one_of: str = ""          // comma-separated
-    // with: a function `fn(value: FieldType, field: str, mut errors: Errors)`
+    /// Path of a function `fn(value: FieldType, field: str, mut errors: Errors)` (ruling P60).
+    pub with: str = ""
 }
 @deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }

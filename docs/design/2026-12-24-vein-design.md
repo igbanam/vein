@@ -609,8 +609,9 @@ Seams and names are in the contracts document.
 
 ### 9.1 `vein`: the kernel
 
-- `vein.Env` is an `enum` (`Development`, `Test`, `Production`), read from `VEIN_ENV`. A release
-  build defaults to `Production`, a `--dev` build to `Development`.
+- `vein.Env` is an `enum` (`Development`, `Test`, `Production`), read from `VEIN_ENV`. `VEIN_ENV`
+  unset means `Development`; production is set explicitly with `VEIN_ENV=production`, which the
+  generated Dockerfile and deploy config do (ruling P57, owner decision).
 - Settings load through the upstream `config` package in a fixed order: built-in defaults,
   `config/app.toml` `[default]`, the section for the environment, `.env` in development only,
   process environment variables with the app's prefix, then decrypted credentials. The app owns
@@ -646,6 +647,9 @@ seal and open, password hash and verify, random tokens. `Keys.Live` implements t
 sit helpers: signed messages with purpose and expiry, encrypted messages, signed ids, secure
 comparison.
 
+- `Keys.mac_matches(purpose, data, tag)` is true when `tag` is the MAC of `data` under any secret
+  in the rotation list, in constant time; `verify` uses it, since `mac` answers under the first
+  secret only (ruling P55).
 - Every output carries a format version prefix so algorithms can change.
 - `Keys.Live` takes a list of secrets: the first signs, all verify. That is key rotation.
 - The rule, stated once: anything that uses a key or a secret, or produces security-relevant
@@ -739,12 +743,12 @@ loops between the calls and get the same escaping.
 - `t(key)`, `t_with(key, args)` with `%{name}` interpolation, `t_count(key, n)` with CLDR plural
   categories, fallback chains, and a visible "translation missing" marker plus a log record.
 - `vein.zone` loads named zones from the OS database through the `time` package (D5), caches
-  them, and falls back to UTC with a logged warning if the database is absent. It adds calendar
+  them. `Zones.System` fails `DatabaseMissing` if the database is absent; a caller that wants the
+  lenient behaviour calls `load_or_utc(name)`, which falls back to UTC with a logged warning. It adds calendar
   periods (`months(1)`, `days(3)`) that are distinct from fixed `std.time.Duration`, and helpers
   such as `beginning_of_day`, `end_of_day`, `beginning_of_month`, `end_of_month`, `ago`,
   `from_now`. A `Zone` service carries the current zone the same way `Locale` carries the
-  locale. Not yet seams (ruling P52): `end_of_month`, and the `std.Log` that the warning needs
-  in `Zones.System`'s `needs`; WP-16 adds both through the lead.
+  locale.
 - Timestamps are stored in UTC. Zones apply only when formatting or parsing user input.
 
 ### 9.6 `vein.model`
@@ -754,7 +758,7 @@ loops between the calls and get the same escaping.
   Each kind has a message key. The view layer turns keys into text through `vein.i18n`;
   English strings are never stored in an error, and `vein.model` stays free of I/O.
 - `trait Validate { fn validate(x: Self, mut errors: Errors) }`. `@derive(vein.model.Validate)`
-  writes it from field attributes (`presence`, `min`, `max`, `format`, `one_of`, `with: some_fn`);
+  writes it from field attributes (`presence`, `min`, `max`, `format`, `one_of`, `with: "path.to.fn"`);
   a hand-written `impl` covers anything else. `vein.model.check(x)` fails with `Invalid`.
 - `trait Normalize { fn normalize(mut x: Self) }` for trimming and case folding before validation.
 - `@derive(vein.model.Fields)` gives form helpers the field names and a text form of each value.

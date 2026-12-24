@@ -73,6 +73,15 @@ vein_check.main -- pkg/vein/<pkg>`); it is left out of the table to keep it read
 A gate that cannot run (real PostgreSQL, SMTP, S3, `ffmpeg` absent, an empty package cache) is
 reported as blocked with the reason. It is never faked or silently skipped.
 
+### Wave 1 conventions
+
+- `<trunk>` is `wave-1` and `<prefix>` is `w1`: `git worktree add ../<repo>.worktrees/<wp-slug> -b w1/<wp-slug> wave-1`.
+- A fuzz test is named `fuzz: ...` and takes `(seed: u64, mut t: std.Tape)`; gate 4 runs `blood test --fuzz 60s -k fuzz <folder>`.
+- Behaviour tables live in `<package>/conformance/<name>_tests.blood`: a table of inputs and expected outputs and one test that walks it (design 11.3). They are test files, so builds skip them.
+- `verify` is a test dependency of inflect, crypto, html, mime, dom, zone, gen and template, for property tests.
+- No package README in wave 1 (WP-42 writes them); guarantees and limits go in `///` comments on the public items.
+- A seam that cannot work is a stop-and-report; the seam changes of this wave are rulings P55 to P61.
+
 ### Report shape
 
 `status, head commit, gate results (1-7), seams implemented (n/m), hand-offs opened and closed,
@@ -101,17 +110,17 @@ concerns`.
 
 ## Process
 
-1. First commit: STATUS row → `claimed` (branch, owner).
+1. First commit: the WP note (wave 1: the lead owns STATUS, P63).
 2. WP note.
 3. Tests first; watch them fail.
 4. Implement against the contracts; never report success for an effect that did not happen.
 5. Seams: code you cannot finish because another WP owns it fails loudly naming that WP; its test
    pends naming that WP; add a hand-off line to that WP's row.
-6. Gates; then report, ledger, STATUS row → `review` with the numbers.
+6. Gates; then report (wave 1: the lead updates ledger and STATUS).
 
 ## Ledger, commits, reporting
 
-- Ledger under `## <WP>`: `Ruling: <what> — <why> — <cost if wrong>`; final gate results.
+- Wave 1 (ruling P63): rulings go in your WP note `plans/wp/<WP>.md` as `Ruling: <what> — <why> — <cost if wrong>`. The lead copies them into the ledger and updates `plans/STATUS.md` at merge; do not edit `plans/wp/ledger.md` or `plans/STATUS.md`, and put the final gate results in your report. (Wave 0 wrote the ledger directly.)
 - Conventional commits; every commit leaves the workspace green; commit after each green step.
   **Never push.** Never commit secrets.
 - **Never print the environment or any secret** (`env`, `printenv`, `.env` files).
