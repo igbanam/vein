@@ -17,10 +17,10 @@ Fix in the packages named; no ruling needed.
 
 Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner.
 
-- **F17 static_file**
+- **F17 static_file**: touches vein.web
   - before: `Refused: [load] rejected unbound_name: http.Precondition (probe.blood) at probe.blood:8:36`
   - after: `Passes`
-- **F18 sealed_field_read**
+- **F18 sealed_field_read**: touches all Vein packages
   - before: `Passes`
   - after: `Refused: [check] rejected sealed_field_read: raw (sealed_field_read.peek) at probe.blood:4:37 (expr 0)`
 
