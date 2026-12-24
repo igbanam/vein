@@ -99,7 +99,7 @@ concerns`.
 - At most three strong agents thinking at once (decision D10).
 - Review: the lead builds a review package (commit list, stat, the diff against the trunk) and
   gives a reviewer the contract section plus three to eight named risks. Large diffs split by
-  area. Security-sensitive packages (`vein.crypto`, `vein.web`, `vein.mime`, `vein.dom`,
+  area. Security-sensitive packages (`vein.crypto`, `vein.html`, `vein.web`, `vein.mime`, `vein.dom`,
   `vein.storage`) get a second, focused reviewer. One fix round, then a scoped re-review of the
   fix commits, then merge.
 - Merge with `--no-ff`. After the merge commit exists, a trunk verifier runs gates 1, 2, 3 and 6
