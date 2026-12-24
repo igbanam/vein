@@ -43,3 +43,14 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
   `--engine native`): the test is refused, "allocator checks require native execution".
 - What Vein did instead: gate 5 runs every other test of the package under the memory checks; the
   `fuzz:` tests run under gate 4 (`--fuzz 60s`) on the VM only. Found in WP-14a (`vein.dom`).
+
+## A tape-taking test cannot provide `std.sys.MemFs` (WP-15)
+
+- Blood 0.0.22.
+- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { std.sys.MemFs } {
+  std.sys.Fs.make_dir_all("/l")? } }`, then `blood test <dir>` (also with `--engine native`, and
+  under `--fuzz 5s`): the test is refused, "host effects require native execution"; tape tests
+  run on the VM engine, which refuses the in-memory file system as a host effect.
+- Vein: `vein.i18n`'s locale-file fuzz test drives the parser and flattener `Tables.load_dir`
+  runs on each file's text (`load_text`) directly; a non-tape test takes 23 fixed hostile texts
+  through `std.sys.MemFs` and `load_dir` itself.
