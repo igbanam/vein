@@ -210,3 +210,9 @@ Each spike is a standalone package with a README holding the method and every ra
 
 - Rulings and known limits are in `plans/wp/WP-10.md`. Lead: the plan's round-trip property contradicted its own fixed values; narrowed to snake names with words of two bytes or more, plus a no-trap property over all text (W1-5). Plurals that differ from Rails (`octopuses`, `viruses`, no general `oes` rule) are accepted divergences; `singularize_with`/`classify_with` would be a seam change and are deferred (W1-6). Everyday std helpers are not tracked as upstream symbols (W1-4).
 - Review: approved with two Important (singular words ending -us/-is over-matched; corruptions undocumented), fixed in round 1; round 1 regressed `minibuses`, fixed in round 2. Gates: 19/19, check and lint clean, pending 0, blog 6/6.
+
+## WP-12 (wave 1 Task 4: vein.html)
+
+- Rulings, hand-offs and accepted limits are in `plans/wp/WP-12.md`. Lead: the implementer's stricter rulings accepted (W1-7): `on…`/`srcdoc` holes refused, the URL rule applies until the scheme is decided, extra raw-text elements. Security review fixes (W1-8): a literal `:` after a hole that closes a disallowed scheme drops every hole byte of the value; holes in values that load code or rebase the document are refused; svg/math depth tracked. `meta content` holes stay refused (W1-11); `vein.view`/`vein.assets` helpers build those tags (hand-off WP-25, WP-26). Design 9.4 amended.
+- Hand-off WP-2A: `vein check` flags `Builder.lit`, `begin` and `finish` outside `gen/` and `vein.*`; and a literal disallowed scheme followed by a hole (`href="javascript:${x}"`, author error).
+- Review: task review approved; security review two Important (scheme closed by a literal colon; code-loading attributes), fixed in round 1, re-review clean. Gates: 63/63, fuzz 60 s, mutations caught; gate 5 refuses tape tests (upstream.md).

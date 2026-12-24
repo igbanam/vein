@@ -676,7 +676,10 @@ inside a tag, inside a double-quoted attribute value, inside `script` or `style`
 |---|---|
 | Element text | `str` and numbers are entity-escaped. `Markup` is inserted as is. |
 | Double-quoted attribute value | Entity-escaped. In a URL attribute (`href`, `src`, `action`, ...) the value must be relative or use `http`, `https` or `mailto`. |
+| Values that run or load code: `on…` attributes, `srcdoc`; `script` `src`/`href`, `base` `href`, `object` `data`, `embed` `src`, `iframe`/`frame` `src`, `link` `href`, `meta` `content`, SVG animation `to`/`from`/`values`/`by` | Refused (rulings W1-7, W1-8, W1-11). Helpers in `vein.view` and `vein.assets` build these tags. |
 | Anywhere else (unquoted attribute, tag name, attribute name, `script`, `style`) | Refused: nothing is written for the hole. |
+
+The URL check applies to every hole of a URL value until its scheme is decided; when literal text or a hole decides a disallowed scheme, every hole byte of that value is dropped (W1-8). Inside `svg` and `math`, `title` and `textarea` are ordinary elements. Holes in a `style` attribute are only escaped, and protocol-relative URLs pass the check; both are documented limits.
 
 A refusal is a template bug, not a data condition, because hole positions are fixed by the
 literal text. The same state machine is exposed as a pure audit function, and `vein check` runs
