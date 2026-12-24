@@ -2,11 +2,28 @@
 namespace vein_check
 
 /// One `Dep { ... }` entry. `source` is the variant written after `source: .` (`"Blood"`,
-/// `"Git"`, `"Path"`), or `""` when the entry names a workspace member.
-pub struct ManifestDep { pub name: str, pub source: str, pub allow_ffi: bool }
+/// `"Git"`, `"Path"`), or `""` when the entry names a workspace member. `allow_callbacks` is set
+/// by a non-empty `allow_callbacks: [...]` list.
+pub struct ManifestDep { pub name: str, pub source: str, pub allow_ffi: bool, pub allow_callbacks: bool }
 
-/// What a manifest declares: its name, its dependencies and whether it has a top-level `ffi:`.
-pub struct Manifest { pub name: str, pub deps: Vec<ManifestDep>, pub has_ffi: bool }
+/// One `Grant { ... }` of a workspace: the `via` path it starts at, and whether it lets C code in
+/// (`allow_ffi: true`, or a non-empty `allow_callbacks: [...]`).
+pub struct Grant { pub via: Vec<str>, pub allow_ffi: bool, pub allow_callbacks: bool }
+
+/// What the rules read from `workspace.blood`: its `members` globs and its `grants`.
+pub struct Workspace { pub members: Vec<str>, pub grants: Vec<Grant> }
+
+/// What a manifest declares: its name, its `deps` and `test_deps`, whether it has a top-level `ffi:`, its
+/// `caps` (`.None` when it has no `caps:` list, so its `needs` set the ceiling) and its
+/// `test_caps`. Capabilities are written without the leading `.`.
+pub struct Manifest {
+    pub name: str,
+    pub deps: Vec<ManifestDep>,
+    pub test_deps: Vec<ManifestDep>,
+    pub has_ffi: bool,
+    pub caps: Option<Vec<str>>,
+    pub test_caps: Vec<str>,
+}
 
 @derive(Copy, Eq)
 priv enum Token.Kind { Word, Text, Mark }
@@ -16,20 +33,27 @@ priv enum Token.Kind { Word, Text, Mark }
 priv struct Token { priv kind: Token.Kind, priv text: str, priv at: u64 }
 
 /// Scans `text` as tokens, not as a grammar: it skips `//` comments and recognises `name:`,
-/// `Dep { ... }`, `source: .X`, `allow_ffi: true` and a top-level `ffi:` key. It fails on an
+/// `Dep { ... }` (in `deps` or `test_deps`), `source: .X`, `allow_ffi: true`, `allow_callbacks`,
+/// and the top-level `ffi:`, `caps: [...]` and `test_caps: [...]` keys. It fails on an
 /// unterminated string, a non-ASCII byte outside a string or comment, unbalanced braces or a
 /// missing package name; `at` is a byte offset.
 pub fn Manifest.scan(text: str) -> Manifest fails { std.Malformed } {
     let ts = tokens(text)?
     let name: Option<str> = .None
     let deps: Vec<ManifestDep> = []
+    let test_deps: Vec<ManifestDep> = []
+    // The last top-level key, so a `Dep` is known to sit in `deps` or `test_deps`.
+    let section = ""
     let has_ffi = false
+    let caps: Option<Vec<str>> = .None
+    let test_caps: Vec<str> = []
     let depth: u64 = 0
     // The brace depth inside the open `Dep { ... }`, or 0 outside one.
     let dep_depth: u64 = 0
     let dep_name = ""
     let dep_source = ""
     let dep_ffi = false
+    let dep_callbacks = false
     let k: u64 = 0
     while k < ts.len() {
         if is_mark(ts, k, "{") {
@@ -37,10 +61,12 @@ pub fn Manifest.scan(text: str) -> Manifest fails { std.Malformed } {
         } else if is_mark(ts, k, "}") {
             if depth == 0 { fail std.Malformed { at: ts[k].at } }
             if dep_depth != 0 && depth == dep_depth {
-                deps.push(ManifestDep { name: dep_name.clone(), source: dep_source.clone(), allow_ffi: dep_ffi })
+                let dep = ManifestDep { name: dep_name.clone(), source: dep_source.clone(), allow_ffi: dep_ffi, allow_callbacks: dep_callbacks }
+                if section == "test_deps" { test_deps.push(move dep) } else { deps.push(move dep) }
                 dep_name = ""
                 dep_source = ""
                 dep_ffi = false
+                dep_callbacks = false
                 dep_depth = 0
             }
             depth -= 1
@@ -53,19 +79,30 @@ pub fn Manifest.scan(text: str) -> Manifest fails { std.Malformed } {
                 dep_source = text_at(ts, k + 3)
             } else if is_key(ts, k, "allow_ffi") && is_word(ts, k + 2, "true") {
                 dep_ffi = true
+            } else if is_key(ts, k, "allow_callbacks") && !is_empty_list(ts, k + 2) {
+                dep_callbacks = true
             }
         } else if depth == 1 {
+            if kind_at(ts, k) == .Some(Token.Kind.Word) && is_mark(ts, k + 1, ":") { section = text_at(ts, k) }
             if is_key(ts, k, "name") && kind_at(ts, k + 2) == .Some(Token.Kind.Text) {
                 name = .Some(text_at(ts, k + 2))
             } else if is_key(ts, k, "ffi") {
                 has_ffi = true
+            } else if is_key(ts, k, "caps") && is_mark(ts, k + 2, "[") {
+                let (found, close) = words_from(ts, k + 2, text)?
+                caps = .Some(found)
+                k = close
+            } else if is_key(ts, k, "test_caps") && is_mark(ts, k + 2, "[") {
+                let (found, close) = words_from(ts, k + 2, text)?
+                test_caps = found
+                k = close
             }
         }
         k += 1
     }
     if depth != 0 { fail std.Malformed { at: text.len() } }
     let .Some(found) = name else { fail std.Malformed { at: text.len() } }
-    Manifest { name: found, deps: deps, has_ffi: has_ffi }
+    Manifest { name: found, deps: deps, test_deps: test_deps, has_ffi: has_ffi, caps: caps, test_caps: test_caps }
 }
 
 priv fn kind_at(ts: [Token], k: u64) -> Option<Token.Kind> {
@@ -128,30 +165,83 @@ priv fn tokens(text: str) -> Vec<Token> fails { std.Malformed } {
     out
 }
 
-/// The strings in a workspace's top-level `members: [...]` list, scanned like a manifest.
-priv fn members_of(text: str) -> Vec<str> fails { std.Malformed } {
-    let ts = tokens(text)?
+/// Whether the token at `k` opens a list that closes at once (`[]`).
+priv fn is_empty_list(ts: [Token], k: u64) -> bool {
+    is_mark(ts, k, "[") && is_mark(ts, k + 1, "]")
+}
+
+/// The strings of the `[...]` list opening at `k`, and the index of its closing `]`. Fails when
+/// the list never closes.
+priv fn strings_from(ts: [Token], k: u64, text: str) -> (Vec<str>, u64) fails { std.Malformed } {
     let out: Vec<str> = []
+    let i = k + 1
+    while i < ts.len() && !is_mark(ts, i, "]") {
+        if kind_at(ts, i) == .Some(Token.Kind.Text) { out.push(text_at(ts, i)) }
+        i += 1
+    }
+    if i >= ts.len() { fail std.Malformed { at: text.len() } }
+    (out, i)
+}
+
+/// The words of the `[...]` list opening at `k` (`[.Fs, .Net]` gives `Fs`, `Net`), and the index
+/// of its closing `]`. Fails when the list never closes.
+priv fn words_from(ts: [Token], k: u64, text: str) -> (Vec<str>, u64) fails { std.Malformed } {
+    let out: Vec<str> = []
+    let i = k + 1
+    while i < ts.len() && !is_mark(ts, i, "]") {
+        if kind_at(ts, i) == .Some(Token.Kind.Word) { out.push(text_at(ts, i)) }
+        i += 1
+    }
+    if i >= ts.len() { fail std.Malformed { at: text.len() } }
+    (out, i)
+}
+
+/// Scans a `workspace.blood` like a manifest: the top-level `members: [...]` strings, and each
+/// `Grant { ... }` with its `via` list, `allow_ffi: true` and `allow_callbacks: [...]`.
+pub fn Workspace.scan(text: str) -> Workspace fails { std.Malformed } {
+    let ts = tokens(text)?
+    let members: Vec<str> = []
+    let grants: Vec<Grant> = []
     let depth: u64 = 0
+    // The brace depth inside the open `Grant { ... }`, or 0 outside one.
+    let grant_depth: u64 = 0
+    let via: Vec<str> = []
+    let ffi = false
+    let callbacks = false
     let k: u64 = 0
     while k < ts.len() {
         if is_mark(ts, k, "{") {
             depth += 1
         } else if is_mark(ts, k, "}") {
             if depth == 0 { fail std.Malformed { at: ts[k].at } }
-            depth -= 1
-        } else if depth == 1 && is_key(ts, k, "members") && is_mark(ts, k + 2, "[") {
-            k += 3
-            while k < ts.len() && !is_mark(ts, k, "]") {
-                if kind_at(ts, k) == .Some(Token.Kind.Text) { out.push(text_at(ts, k)) }
-                k += 1
+            if grant_depth != 0 && depth == grant_depth {
+                grants.push(Grant { via: std.mem.take(mut via), allow_ffi: ffi, allow_callbacks: callbacks })
+                ffi = false
+                callbacks = false
+                grant_depth = 0
             }
-            if k >= ts.len() { fail std.Malformed { at: text.len() } }
+            depth -= 1
+        } else if grant_depth == 0 && is_word(ts, k, "Grant") && is_mark(ts, k + 1, "{") {
+            grant_depth = depth + 1
+        } else if grant_depth != 0 && depth == grant_depth {
+            if is_key(ts, k, "via") && is_mark(ts, k + 2, "[") {
+                let (found, close) = strings_from(ts, k + 2, text)?
+                via = found
+                k = close
+            } else if is_key(ts, k, "allow_ffi") && is_word(ts, k + 2, "true") {
+                ffi = true
+            } else if is_key(ts, k, "allow_callbacks") && !is_empty_list(ts, k + 2) {
+                callbacks = true
+            }
+        } else if depth == 1 && is_key(ts, k, "members") && is_mark(ts, k + 2, "[") {
+            let (found, close) = strings_from(ts, k + 2, text)?
+            members = found
+            k = close
         }
         k += 1
     }
     if depth != 0 { fail std.Malformed { at: text.len() } }
-    out
+    Workspace { members: members, grants: grants }
 }
 
 /// Whether a package folder matches a workspace `members` glob: `dir/*` is exactly one level
