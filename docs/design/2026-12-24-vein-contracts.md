@@ -1182,16 +1182,18 @@ any field.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages.
+packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+`tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
 |---|---|
-| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, `public`; `At`, `Request`, `RequestHead`, `Response` constructors, `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, the SSE writer, WebSocket frame codec; the client (S3 only) |
-| `sql` | `Db`, the `sql"..."` string, `Query` and clause helpers, `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and its bookkeeping table; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open` |
-| `config`, `toml` | `Loader`, `Snapshot`, `@derive(config.Config)` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli`, `time`, `compress` (gzip, zstd), `crypto` (HKDF, HMAC-SHA-256, AES-256-GCM, Argon2id, SHA-256, MD5, constant-time compare), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex` |
+| `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only) |
+| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open` |
+| `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named) |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex` |
 | `time` | `TimeZone`, `load_system` |
-| `cache`, `schedule`, `regex`, `md`, `yaml`, `image`, `decimal`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | As named in the owning package's section |
+| `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
+| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. The owning work package adds the symbols it calls to this table, to `symbols()` and to the inventory in the same commit. |
 
 ## 27. `vein.template`
 
@@ -1271,7 +1273,7 @@ pub struct Symbol { pub path: str, pub used_by: Vec<str> }
 pub fn facts() -> Vec<Fact>
 pub fn calls() -> Vec<Call>
 pub fn stand_ins() -> Vec<StandIn>
-pub fn symbols() -> Vec<Symbol>
+pub fn symbols() -> Vec<Symbol>            // `priv` until the `baseline` command calls it (lint `unwired_export`)
 
 @derive(std.Json)
 pub struct ProbeResult { pub probe: str, pub outcome: Outcome, pub diagnostic: str }
