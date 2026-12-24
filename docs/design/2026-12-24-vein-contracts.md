@@ -899,7 +899,7 @@ pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
 pub layer Manifest.Embedded(table: [Embedded]): Manifest                // only if spike S3 passes
 pub struct Table { priv ... }
-pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: [u8] }
+pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
 
 @derive(Copy) pub struct Built { pub files: u64, pub bytes: u64 }
