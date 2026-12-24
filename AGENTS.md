@@ -18,7 +18,7 @@ Vein is a Rails-like web framework written in Blood. Read this file first, then 
 - Inner loop: `blood test <path>` on the files you touch.
 - Once at the end: `blood check`, `blood lint`, `blood run vein_check.main`.
 - `blood lint` with no arguments also reports advice inside fetched first-party packages; our
-  own code must lint clean with `blood lint pkg apps tools`.
+  own code must lint clean with `blood lint pkg apps tools examples`.
 
 ## Invariants
 
