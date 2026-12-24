@@ -1,5 +1,7 @@
 # Spike S9: the dev loop (WP-04, Task 11)
 
+> Evidence for ruling S9 at Blood 0.0.22. Not run by the gates; may stop building as pkg/ and examples/ change. Not current guidance.
+
 ## Question
 
 How long does the dev loop take: notice a change by polling, rebuild with `blood build --dev`,
@@ -118,7 +120,13 @@ failed, so the fallback applies: `vein dev` keeps the old process serving until 
 is ready, and polls only `app/`, `config/` and `db/`. The loop measured here already keeps the
 old server up through the build, so the remaining gap is the ~0.3 s between kill and the new
 server's first answer. Closing that needs the new process to bind before the old one stops
-(port reuse or a hand-over), which WP-17 decides.
+(port reuse or a hand-over).
+
+S9 failed as measured; WP-38 implements the hand-over in `vein dev` and re-measures against the
+3 s target on an idle machine (P39).
+
+This spike's watcher polls every `.blood` file under `blog/`, while `vein dev` polls only
+`app/`, `config/` and `db/`, so the measured detection is slightly pessimistic.
 
 Side note: after a server is killed, `blog.db-shm` stays behind; deleting only `blog.db` and
 migrating again fails with `Error.Busy`. Remove all three files together.
