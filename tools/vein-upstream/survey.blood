@@ -237,7 +237,7 @@ priv fn class_name(class: Class) -> str {
 priv fn action(class: Class) -> str {
     match class {
         .Break => "Fix in the packages named; no ruling needed."
-        .Capability => "Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner)."
+        .Capability => "Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner). A workspace grant the new release asks for is the lead's (workspace.blood); one marked OWNER QUESTION asks for foreign code or callbacks and goes to the owner first (design 5)."
         .FactFlipped => "Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner."
         .StandInOvertaken => "Decide whether to retire the stand-in for the upstream name; record the call. Adding or swapping a dependency goes to the owner."
         .Convention => "Re-read the guide topic and bring code and docs in line; no ruling needed."
@@ -566,6 +566,16 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let found: Vec<Finding> = []
     let blocked: Vec<str> = []
     let update = run_tool(copy, ["pkg", "update"], env, true)
+    if !update.ok && update.text.contains(NEEDS_GRANTS) {
+        let pinned = repinned(workspace, toolchain)
+        for f in grant_findings(pinned, update.text) { found.push(copy_of(f)) }
+        let granted = try { std.sys.write_text(std.path.join(copy, "workspace.blood"), with_grants(pinned, grants_asked(update.text)))? }
+        if granted is .Err(e) {
+            temp.close_quiet()
+            fail e
+        }
+        update = run_tool(copy, ["pkg", "update"], env, true)
+    }
     if !update.ok {
         blocked.push("workspace under $toolchain: ${answer_or_blocked("pkg update", update)}")
         temp.close_quiet()
@@ -583,10 +593,91 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let tested = run_tool(copy, ["test"], env, true)
     let (test_outcome, _) = test_verdict(tested.text)
     temp.close_quiet()
-    if !check_ok { add_breaks(mut found, "check", check.text, packages, from) }
-    if !lint_ok { add_breaks(mut found, "lint", lint.text, packages, from) }
-    if !(test_outcome is .Passes) { add_breaks(mut found, "test", tested.text, packages, from) }
+    let runs = [
+        WorkspaceRun { name: "check", ran: check, passed: check_ok }
+        WorkspaceRun { name: "lint", ran: lint, passed: lint_ok }
+        WorkspaceRun { name: "test", ran: tested, passed: test_outcome is .Passes }
+    ]
+    let (breaks, unfinished) = workspace_findings(runs, packages, from, toolchain)
+    for f in breaks { found.push(copy_of(f)) }
+    for line in unfinished { blocked.push(line.clone()) }
     (found, blocked)
+}
+
+/// One of the `check`, `lint` and `test` runs on the workspace copy, and whether it passed.
+priv struct WorkspaceRun { name: str, ran: Ran, passed: bool }
+
+/// Pure: a `Break` for each package a failed run names (or one for the whole workspace when it
+/// names none), and a blocked line for each run that never finished, which is not a break.
+priv fn workspace_findings(runs: [WorkspaceRun], packages: [(str, str)], from: str, to: str) -> (Vec<Finding>, Vec<str>) {
+    let found: Vec<Finding> = []
+    let blocked: Vec<str> = []
+    for run in runs {
+        if !run.ran.unfinished.is_empty() {
+            blocked.push("workspace under $to: blood ${run.name}: ${run.ran.unfinished}")
+            continue
+        }
+        if !run.passed { add_breaks(mut found, run.name, run.ran.text, packages, from) }
+    }
+    (found, blocked)
+}
+
+/// Pure: a `Capability` finding for each grant a refused `blood pkg update` asks for, `before`
+/// being the workspace's grant on the same path ("" when it has none) and `after` the grant asked.
+/// A grant asking for foreign code (`allow_ffi`) or callbacks (`allow_callbacks`) is an owner
+/// question (design 5): its subject says so. The grants live in `workspace.blood`, which no Vein
+/// package owns, so the findings touch none and route to the lead.
+priv fn grant_findings(workspace: str, refusal: str) -> Vec<Finding> {
+    let found: Vec<Finding> = []
+    for grant in grants_asked(refusal) {
+        let via = grant_via(grant)
+        let before = ""
+        for raw in workspace.lines() {
+            let line = raw.trim()
+            if line.starts_with("Grant {") && grant_via(line) == via { before = line.clone() }
+        }
+        let foreign = grant.contains("allow_ffi: true") || grant.contains("allow_callbacks")
+        let subject = if foreign { "OWNER QUESTION (design 5, foreign code): workspace grant via $via" } else { "workspace grant via $via" }
+        found.push(Finding { class: .Capability, subject, before, after: grant.clone(), touches: [] })
+    }
+    found
+}
+
+/// Pure: the `via: [..]` list of a one-line `Grant { .. }`, or "" when it has none.
+priv fn grant_via(grant: str) -> str {
+    let parts = grant.split("via: [")
+    if parts.len() < 2 { return "" }
+    let list = parts[1].split("]")
+    if list.is_empty() { return "" }
+    "[${list[0]}]"
+}
+
+/// Pure: `workspace` with each of `grants` in its `grants: [` list, replacing a one-line grant on
+/// the same path, or in a new `grants` list before the last closing `}` when it has none.
+priv fn with_grants(workspace: str, grants: [str]) -> str {
+    let vias = [grant_via(g) for g in grants]
+    let lines: Vec<str> = []
+    let listed = false
+    for raw in workspace.lines() {
+        let line = raw.trim()
+        if line.starts_with("Grant {") && vias.contains(grant_via(line)) { continue }
+        lines.push(raw.clone())
+        if !listed && line == "grants: [" {
+            for g in grants { lines.push("        $g") }
+            listed = true
+        }
+    }
+    let out = ""
+    let last_close = (for i in 0..lines.len() { if lines[lines.len() - 1 - i].trim() == "}" { break lines.len() - 1 - i } } else { lines.len() })
+    for i in 0..lines.len() {
+        if !listed && i == last_close {
+            out.push("    grants: [\n")
+            for g in grants { out.push("        $g\n") }
+            out.push("    ]\n")
+        }
+        out.push("${lines[i]}\n")
+    }
+    out
 }
 
 priv fn add_breaks(mut found: Vec<Finding>, run: str, output: str, packages: [(str, str)], from: str) {

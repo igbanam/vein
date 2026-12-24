@@ -338,3 +338,55 @@ test "probes and baseline run under the toolchain named, else under the workspac
     assert toolchain_for(.None, ws) == .Some("0.0.22")
     assert toolchain_for(.None, "Workspace {\n    members: [\"pkg/**\"]\n}\n") is .None
 }
+
+/// What 0.0.22's `blood pkg update` printed for a member depending on `http.h3`, with the
+/// `sql.sqlite` grant line of a workspace whose `bsqlite` grant no longer suffices.
+priv fn refusal() -> str {
+    "pkg: authority approval required (no files modified)\n  transitive dependency 'bsqlite' (via sql.sqlite -> bsqlite) requires caps: [.Clock, .Fs, .Net, .Stdio]\n    grants:   Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Net, .Stdio] }\n  transitive dependency 'quic' (via http.h3 -> quic) requires caps: [.Clock, .Fs, .Net], allow_ffi: true (ffi (1 c_source, 4 libs))\n    grants:   Grant { via: [\"http.h3\", \"quic\"], caps: [.Clock, .Fs, .Net], allow_ffi: true }\n"
+}
+
+priv fn granted_workspace() -> str {
+    "Workspace {\n    members: [\"pkg/**\"]\n    toolchain: \"0.0.23\"\n    grants: [\n        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n    ]\n}\n"
+}
+
+test "each grant a refused update asks for is a capability finding carrying the grant, with the grant it replaces" {
+    let fs = grant_findings(granted_workspace(), refusal())
+    assert classes(fs) == [Class.Capability, Class.Capability]
+    assert fs[0].before == "Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }"
+    assert fs[0].after == "Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Net, .Stdio] }"
+    assert !fs[0].subject.contains("OWNER")
+    assert fs[1].before == ""
+    assert fs[1].after.contains("allow_ffi: true")
+}
+
+test "a grant asking for foreign code or callbacks is an owner question" {
+    let fs = grant_findings(granted_workspace(), refusal())
+    assert fs[1].subject.starts_with("OWNER QUESTION")
+    let callbacks = "    grants:   Grant { via: [\"ui\", \"objc\"], caps: [], allow_callbacks: [on_event] }\n"
+    assert grant_findings(granted_workspace(), callbacks)[0].subject.starts_with("OWNER QUESTION")
+}
+
+test "the asked grants replace those with the same path and join the others" {
+    let ws = with_grants(granted_workspace(), grants_asked(refusal()))
+    assert ws.contains("        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Net, .Stdio] }\n")
+    assert !ws.contains("caps: [.Clock, .Fs, .Stdio] }")
+    assert ws.contains("        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n")
+    assert ws.contains("        Grant { via: [\"http.h3\", \"quic\"], caps: [.Clock, .Fs, .Net], allow_ffi: true }\n")
+    assert pinned_toolchain(ws) == "0.0.23"
+    let bare = with_grants("Workspace {\n    members: [\"pkg/**\"]\n}\n", ["Grant { via: [\"a\", \"b\"], caps: [] }"])
+    assert bare == "Workspace {\n    members: [\"pkg/**\"]\n    grants: [\n        Grant { via: [\"a\", \"b\"], caps: [] }\n    ]\n}\n"
+}
+
+test "a workspace run that timed out or never started is blocked, not a break" {
+    let packages = [("pkg/good", "good")]
+    let runs = [
+        WorkspaceRun { name: "check", ran: Ran { ok: false, text: "", unfinished: "timed out after 15 minutes" }, passed: false }
+        WorkspaceRun { name: "lint", ran: Ran { ok: false, text: "could not start blood", unfinished: "could not start blood" }, passed: false }
+        WorkspaceRun { name: "test", ran: Ran { ok: false, text: "fail (pkg/good/good_tests.blood:3)" }, passed: false }
+    ]
+    let (found, blocked) = workspace_findings(runs, packages, "0.0.22", "0.0.23")
+    assert classes(found) == [Class.Break]
+    assert found[0].subject == "good (blood test)"
+    assert blocked.len() == 2
+    assert blocked[0].contains("blood check") && blocked[0].contains("timed out")
+}
