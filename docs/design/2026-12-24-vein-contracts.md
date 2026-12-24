@@ -481,6 +481,8 @@ pub fn Errors.is_empty(e: Errors) -> bool
 pub fn Errors.insert(mut e: Errors, field: str, kind: Kind)
 pub fn Errors.on(e: Errors, field: str) -> Vec<Kind>
 pub fn Errors.items(e: Errors) -> [Issue]
+/// Appends every issue of `from` under `field`, in order, keeping each kind (ruling W1-13).
+pub fn Errors.absorb(mut e: Errors, field: str, move from: Errors)
 
 // Checks; each appends at most one issue.
 pub fn Errors.presence(mut e: Errors, field: str, value: str)
@@ -496,11 +498,14 @@ pub struct ValidateAttrs {
     pub presence: bool = false
     pub min: i64 = -1
     pub max: i64 = -1
+    /// Compiled once in the deriver (a bad pattern refuses the derive) and again on every `validate` call.
     pub format: str = ""
     pub one_of: str = ""          // comma-separated
-    /// Path of a function `fn(value: FieldType, field: str, mut errors: Errors)` (ruling P60).
-    pub with: str = ""
 }
+// A custom check is the attribute key `validate: path.to.fn`, with `fn(value: FieldType, mut errors: Errors)`
+// (ruling W1-13, superseding P60). It is the trait function's name, so it is not a field of `ValidateAttrs`.
+// It runs last, on fresh `Errors`, and its issues are filed under the attributed field with `Errors.absorb`.
+// Not available on generic field types such as `Option<T>` (0.0.22 refuses the attribute).
 @deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }

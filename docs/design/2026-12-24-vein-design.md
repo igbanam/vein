@@ -761,7 +761,7 @@ loops between the calls and get the same escaping.
   Each kind has a message key. The view layer turns keys into text through `vein.i18n`;
   English strings are never stored in an error, and `vein.model` stays free of I/O.
 - `trait Validate { fn validate(x: Self, mut errors: Errors) }`. `@derive(vein.model.Validate)`
-  writes it from field attributes (`presence`, `min`, `max`, `format`, `one_of`, `with: "path.to.fn"`);
+  writes it from field attributes (`presence`, `min`, `max`, `format`, `one_of`, and `validate: path.to.fn`, a function `fn(value: FieldType, mut errors: Errors)` whose issues are reported against the field the attribute sits on; not on `Option` fields, ruling W1-13);
   a hand-written `impl` covers anything else. `vein.model.check(x)` fails with `Invalid`.
 - `trait Normalize { fn normalize(mut x: Self) }` for trimming and case folding before validation.
 - `@derive(vein.model.Fields)` gives form helpers the field names and a text form of each value.
