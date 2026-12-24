@@ -6,19 +6,48 @@ priv fn base(move sigs: Vec<(str, str)>, move probes: Vec<ProbeResult>) -> Basel
 priv fn one_symbol() -> Vec<Symbol> { [Symbol { path: "sql.sqlite.Memory", used_by: ["vein.testing"] }] }
 priv fn classes(fs: Vec<Finding>) -> Vec<Class> { [f.class for f in fs] }
 
+/// The findings `diff` answers, without its blocked lines.
+priv fn findings(before: Baseline, after: Baseline, new_symbols: [str], facts: [Fact], calls: [Call], stand_ins: [StandIn], symbols: [Symbol]) -> Vec<Finding> {
+    diff(before, after, new_symbols, facts, calls, stand_ins, symbols).findings
+}
+
 test "identical baselines produce no findings" {
     let b = base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], [])
-    assert diff(b, b, [], [], [], [], one_symbol()).is_empty()
+    assert findings(b, b, [], [], [], [], one_symbol()).is_empty()
 }
 
 test "a symbol missing from the newer baseline is a break naming its users" {
-    let fs = diff(base([("sql.sqlite.Memory", "x")], []), base([], []), [], [], [], [], one_symbol())
+    let fs = findings(base([("sql.sqlite.Memory", "x")], []), base([], []), [], [], [], [], one_symbol())
     assert classes(fs) == [Class.Break]
     assert fs[0].touches == ["vein.testing"]
 }
 
+test "a tracked symbol the older baseline never recorded is blocked with a reason, not skipped" {
+    let compared = diff(base([], []), base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], []), [], [], [], [], one_symbol())
+    assert compared.findings.is_empty()
+    assert compared.blocked.len() == 1
+    assert compared.blocked[0].contains("sql.sqlite.Memory")
+    assert compared.blocked[0].contains("re-record")
+}
+
+test "a symbol the older baseline recorded and the newer lacks is still a break, not blocked" {
+    let compared = diff(base([("sql.sqlite.Memory", "x")], []), base([], []), [], [], [], [], one_symbol())
+    assert classes(compared.findings) == [Class.Break]
+    assert compared.blocked.is_empty()
+}
+
+test "a kept probe the older baseline never recorded is blocked with a reason, not skipped" {
+    let facts = [Fact { id: "F17", probe: "static_file", stage: .Check, outcome: .Passes }]
+    let after = base([], [ProbeResult { probe: "static_file", outcome: .Passes, diagnostic: "" }])
+    let compared = diff(base([], []), after, [], facts, [], [], [])
+    assert compared.findings.is_empty()
+    assert compared.blocked.len() == 1
+    assert compared.blocked[0].contains("F17 static_file")
+    assert compared.blocked[0].contains("re-record")
+}
+
 test "a changed signature is a break carrying both texts" {
-    let fs = diff(base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], []),
+    let fs = findings(base([("sql.sqlite.Memory", "pub layer Memory: sql.Db")], []),
                   base([("sql.sqlite.Memory", "pub layer Memory: sql.Db needs { std.sys.Clock }")], []),
                   [], [], [], [], one_symbol())
     assert fs[0].before.contains("sql.Db")
@@ -30,7 +59,7 @@ test "a probe that changed outcome is a flipped fact touching the calls that res
     let calls = [Call { id: "C4", rests_on: ["F18"], packages: ["vein.record"] }]
     let before = base([], [ProbeResult { probe: "sealed_field_read", outcome: .Passes, diagnostic: "" }])
     let after = base([], [ProbeResult { probe: "sealed_field_read", outcome: .Refused, diagnostic: "sealed_field_read" }])
-    let fs = diff(before, after, [], facts, calls, [], [])
+    let fs = findings(before, after, [], facts, calls, [], [])
     assert classes(fs) == [Class.FactFlipped]
     assert fs[0].touches.contains("C4")
     assert fs[0].touches.contains("vein.record")
@@ -40,12 +69,12 @@ test "a blocked probe is never a flipped fact" {
     let facts = [Fact { id: "F18", probe: "p", stage: .Check, outcome: .Passes, diagnostic: "" }]
     let before = base([], [ProbeResult { probe: "p", outcome: .Passes, diagnostic: "" }])
     let after = base([], [ProbeResult { probe: "p", outcome: .Blocked, diagnostic: "" }])
-    assert diff(before, after, [], facts, [], [], []).is_empty()
+    assert findings(before, after, [], facts, [], [], []).is_empty()
 }
 
 test "a new upstream name matching a watch term overtakes the stand-in" {
     let stand = [StandIn { name: "static files", package: "vein.web", watch: ["serve_file"] }]
-    let fs = diff(base([], []), base([], []), ["http.serve_file"], [], [], stand, [])
+    let fs = findings(base([], []), base([], []), ["http.serve_file"], [], [], stand, [])
     assert classes(fs) == [Class.StandInOvertaken]
     assert fs[0].touches == ["vein.web"]
 }
@@ -53,28 +82,28 @@ test "a new upstream name matching a watch term overtakes the stand-in" {
 test "a guide whose text changed is a convention finding" {
     let before = Baseline { toolchain: "a", signatures: [], caps: [], probes: [], guides: [("naming", "aaa")] }
     let after = Baseline { toolchain: "b", signatures: [], caps: [], probes: [], guides: [("naming", "bbb")] }
-    assert classes(diff(before, after, [], [], [], [], [])) == [Class.Convention]
+    assert classes(findings(before, after, [], [], [], [], [])) == [Class.Convention]
 }
 
 test "a package asking for more capabilities is a capability finding" {
     let before = Baseline { toolchain: "a", signatures: [], caps: [("sql", "Clock")], probes: [], guides: [] }
     let after = Baseline { toolchain: "b", signatures: [], caps: [("sql", "Clock, Fs")], probes: [], guides: [] }
-    assert classes(diff(before, after, [], [], [], [], [])) == [Class.Capability]
+    assert classes(findings(before, after, [], [], [], [], [])) == [Class.Capability]
 }
 
 test "an entry that could not be captured on either side is never a finding" {
     let before = Baseline { toolchain: "a", signatures: [("sql.sqlite.Memory", "blocked: pkg update failed")], caps: [("sql", "Clock")], probes: [], guides: [("naming", "aaa")] }
     let after = Baseline { toolchain: "b", signatures: [("sql.sqlite.Memory", "pub layer Memory: sql.Db")], caps: [("sql", "blocked: pkg info failed")], probes: [], guides: [("naming", "blocked: guide failed")] }
-    assert diff(before, after, [], [], [], [], one_symbol()).is_empty()
+    assert findings(before, after, [], [], [], [], one_symbol()).is_empty()
     let gone = Baseline { toolchain: "b", signatures: [], caps: [], probes: [], guides: [] }
-    assert diff(after, gone, [], [], [], [], one_symbol()).len() == 1
+    assert findings(after, gone, [], [], [], [], one_symbol()).len() == 1
     let blocked_after = Baseline { toolchain: "b", signatures: [("sql.sqlite.Memory", "blocked: no answer")], caps: [], probes: [], guides: [] }
-    assert diff(after, blocked_after, [], [], [], [], one_symbol()).is_empty()
+    assert findings(after, blocked_after, [], [], [], [], one_symbol()).is_empty()
 }
 
 test "a new name that matches no watch term overtakes nothing" {
     let stand = [StandIn { name: "SMTP client", package: "vein.mail.smtp", watch: ["smtp"] }]
-    assert diff(base([], []), base([], []), ["http.serve_file"], [], [], stand, []).is_empty()
+    assert findings(base([], []), base([], []), ["http.serve_file"], [], [], stand, []).is_empty()
 }
 
 test "the report groups findings under one heading per class and says when there are none" {
@@ -134,7 +163,7 @@ test "a flipped fact names the fact and probe and spells out both outcomes" {
     let facts = [Fact { id: "F17", probe: "static_file", stage: .Check, outcome: .Passes, diagnostic: "" }]
     let before = base([], [ProbeResult { probe: "static_file", outcome: .Refused, diagnostic: "unbound_name" }])
     let after = base([], [ProbeResult { probe: "static_file", outcome: .Passes, diagnostic: "" }])
-    let fs = diff(before, after, [], facts, [], [], [])
+    let fs = findings(before, after, [], facts, [], [], [])
     assert fs[0].subject == "F17 static_file"
     assert fs[0].before == "Refused: unbound_name"
     assert fs[0].after == "Passes"
@@ -228,7 +257,7 @@ test "the static-file fact flipping touches the web package and the sealed-field
     let facts = [Fact { id: "F17", probe: "static_file", stage: .Check, outcome: .Passes }, Fact { id: "F18", probe: "sealed_field_read", stage: .Check, outcome: .Refused, diagnostic: "sealed_field_read" }]
     let before = base([], [ProbeResult { probe: "static_file", outcome: .Refused, diagnostic: "x" }, ProbeResult { probe: "sealed_field_read", outcome: .Passes, diagnostic: "" }])
     let after = base([], [ProbeResult { probe: "static_file", outcome: .Passes, diagnostic: "" }, ProbeResult { probe: "sealed_field_read", outcome: .Refused, diagnostic: "y" }])
-    let fs = diff(before, after, [], facts, calls(), [], [])
+    let fs = findings(before, after, [], facts, calls(), [], [])
     assert fs[0].touches.contains("vein.web")
     assert fs[1].touches.contains(ALL_PACKAGES)
 }
