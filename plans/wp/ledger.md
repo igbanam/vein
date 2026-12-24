@@ -280,3 +280,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Security review: no script-execution bypass found in about 60 probes. Fixed: parse cost grew with size times depth (implied-end stack scans; the tree builder now keeps a nearest-open map, O(1) per tag; a 240-deep, 600k-item input went from 21.8 s to 3.1 s dev, 0.29 s release).
 - Hand-off WP-25: a conformance test that `strip_tags` output goes through normal escaping, never `raw_trusted`. Accepted limits (documented): element-content-only safety; `//host` links kept; `<img src>` tracking pixels; no `rel` rewriting.
 - Gates: 80/80, four fuzz tests, 9 new mutations caught; gate 5 refuses tape tests.
+
+## WP-13 (wave 1 Task 5: vein.mime)
+
+- Rulings in `plans/wp/WP-13.md`, accepted: the boundary parameter is stripped on parse and written fresh on encode (a `Content-Type` is added if absent); a non-token multipart subtype is written as `mixed`; non-UTF-8 header bytes become U+FFFD; `encode_word` encodes ASCII containing `=?`; nesting is capped at 100 whatever `max_depth` says; `max_parts` counts across the tree; bodies over 4 GiB are `TooLarge`. The boundary search was made sub-quadratic for a part stuffed with candidates.
+- Security review (W1-18), fixed: a header whose name is not a token is not written; `decode_words` turns CR, LF and NUL into spaces; `sniff` skips a BOM, comments, DOCTYPE and an XML declaration and uses the WHATWG HTML tags, and is documented as a hint, never the XSS defence; a `--<boundary>` line inside a header block is `BadHeader`; a lone CR in a form header is `BadHeader`; a backslash before other bytes is kept in quoted strings.
+- Hand-offs: WP-24 and WP-31 serve uploads with an allow-listed stored type, `nosniff` and `attachment`; WP-28 dot-stuffs and limits line length for `7bit`/`8bit`/`binary` bodies and passes a fresh random boundary seed per message.
+- Deferred minors: a header named `--<boundary>x` in a form body is refused (prefix match fails closed); the MP3 sniff rule is loose; no fuzz covers `encode_into` (sha256 counts as a host effect on the fuzz engine).
+- Gates: 110/110, four fuzz tests, guards mutation-checked; gate 5 refuses tape tests.

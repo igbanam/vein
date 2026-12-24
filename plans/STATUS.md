@@ -16,7 +16,7 @@ test derives from it.
 | WP-10 | 1 | done | design | | | vein.inflect. Depends on WP-04. |
 | WP-11 | 1 | done | design | | | vein.crypto. Depends on WP-04. |
 | WP-12 | 1 | done | design | | | vein.html. Depends on WP-04. |
-| WP-13 | 1 | todo | design | | | vein.mime. Depends on WP-04. |
+| WP-13 | 1 | done | design | | | vein.mime. Depends on WP-04. |
 | WP-14a | 1 | done | design | | | vein.dom parser, selectors, serializer. Depends on WP-04. |
 | WP-14b | 1 | done | design | | | vein.dom sanitiser. Depends on WP-14a; second, security-focused reviewer (P62). |
 | WP-15 | 1 | done | design | | | vein.i18n. Depends on WP-04. |
