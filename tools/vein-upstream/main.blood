@@ -1,31 +1,70 @@
-/// Follows Blood releases: re-runs the kept probes and reports facts that changed.
+/// Follows Blood releases: re-runs the kept probes and reports facts that changed, and records
+/// what a release looks like in a baseline file.
 namespace vein_upstream
 
-priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]"
+priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]\n       blood run vein_upstream.main -- baseline [--toolchain VERSION] [--out FILE]"
 
-/// Runs the command named on the command line and returns the exit status: 0 when every probe
-/// matches its fact, 1 on a difference, 2 on a usage or I/O error, 3 when a probe is blocked
-/// and none differ.
+/// Runs the command named on the command line and returns the exit status: for `probes`, 0 when
+/// every probe matches its fact, 1 on a difference, 2 on a usage or I/O error, 3 when a probe is
+/// blocked and none differ; for `baseline`, 0 when the file is written and 2 on a usage or I/O error.
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    if args.is_empty() || args[0] != "probes" {
+    if args.is_empty() || (args[0] != "probes" && args[0] != "baseline") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     let toolchain: Option<str> = .None
-    if args.len() == 3 && args[1] == "--toolchain" {
-        toolchain = .Some(args[2].clone())
-    } else if args.len() != 1 {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
+    let out: Option<str> = .None
+    let at: u64 = 1
+    while at < args.len() {
+        if args[at] == "--toolchain" && at + 1 < args.len() {
+            toolchain = .Some(args[at + 1].clone())
+        } else if args[0] == "baseline" && args[at] == "--out" && at + 1 < args.len() {
+            out = .Some(args[at + 1].clone())
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        at = at + 2
     }
-    let status = try { probes(toolchain)? } catch {
+    let status = try { if args[0] == "probes" { probes(toolchain)? } else { baseline(toolchain, out)? } } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vein-upstream: could not run the probes: I/O error")
+            std.sys.Stdio.eprintln("vein-upstream: ${args[0]} failed: I/O error")
+            2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein-upstream: ${args[0]} failed: a file is not valid text")
             2
         }
     }
     status
+}
+
+/// Captures a baseline and writes it, by default to `plans/upstream/baseline-<version>.json`
+/// under the repository root. Prints one summary line.
+priv fn baseline(toolchain: Option<str>, out: Option<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let .Some(root) = find_root(std.sys.Fs.resolve(".")?) else {
+        std.sys.Stdio.eprintln("vein-upstream: no workspace.blood in this folder or any folder above it")
+        return 2
+    }
+    let captured = capture(root, toolchain)?
+    let known: u64 = 0
+    for pair in captured.signatures { if !pair.0.starts_with("derive:") { known = known + 1 } }
+    if known == 0 {
+        std.sys.Stdio.eprintln("vein-upstream: no symbol was found; the inventory did not resolve, so no baseline is written")
+        return 1
+    }
+    let path = match out {
+        .Some(p) => p.clone()
+        .None => std.path.join(root, "plans/upstream/baseline-${captured.toolchain}.json")
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, "${std.json.encode(captured)}\n")?
+    let asked = symbols().len()
+    let missing = asked - known
+    say("baseline ${captured.toolchain}: $asked symbols asked, $missing missing, ${captured.probes.len()} probes, ${captured.guides.len()} guides; tracking ${calls().len()} calls and ${stand_ins().len()} stand-ins")?
+    say("wrote $path")?
+    0
 }
 
 /// Runs every kept probe, prints one line per probe, the differences and the blocked probes,
