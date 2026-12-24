@@ -169,10 +169,11 @@ can start when the wave opens unless its row says otherwise.
 | WP-11 | `pkg/vein/crypto` | `Keys.Live`, `Keys.Fixed`; sign, verify, encrypt, decrypt, token; rotation; versioned formats; known-answer tests from the relevant RFCs; mutation checks on every verification branch. | Constant-time comparison; nonce reuse; purpose confusion; expiry at the boundary. |
 | WP-12 | `pkg/vein/html` | `Markup`, the escaper, the builder state machine, `Hole` impls, `audit`, combinators; a property test that no `str` hole can change the tag structure of the output; fuzz on literals. | Attribute contexts; raw-text elements; URL attributes; multi-byte text. |
 | WP-13 | `pkg/vein/mime` | Multipart parse and build, entity parse, encoded words, quoted-printable, disposition parameters, content sniffing; limits; fuzz. | Boundary edge cases; header injection; nested depth; huge part counts. |
-| WP-14 | `pkg/vein/dom` | Tokenizer, tree builder, selectors, serializer, sanitiser with `basic` and `strict` policies; fuzz; a sanitiser bypass corpus written by the team. | Mutation XSS; entity decoding; malformed nesting; selector grammar creep. |
+| WP-14a | `pkg/vein/dom` | Tokenizer, tree builder, selectors, serializer; fuzz. | Entity decoding; malformed nesting; selector grammar creep. |
+| WP-14b | `pkg/vein/dom` | The sanitiser with `basic` and `strict` policies; a sanitiser bypass corpus written by the team. Starts after WP-14a merges; gets a second, security-focused reviewer (ruling P62). | Mutation XSS; size and depth limits. |
 | WP-15 | `pkg/vein/i18n` | Tags, tables from locale files, lookup with fallbacks, interpolation, plural categories for the locales in the conformance table, date and time localisation, `negotiate`. | Plural rules; missing-key behaviour; key path collisions. |
 | WP-16 | `pkg/vein/zone` | `Zones.System` with a cache, `Zone` layers, `Period` arithmetic, day and month boundaries across daylight-saving gaps and folds. | Ambiguous and skipped local times; month-end arithmetic; missing database. |
-| WP-17 | `pkg/vein` (kernel files only) | `Env`, layered settings, `Secrets`, the credentials file format and functions, `Command` parsing. | Secret leakage in errors; precedence order; key file permissions. |
+| WP-17 | `pkg/vein` (kernel files only) | `Env`, layered settings, `Secrets`, the credentials file format and functions, `Command` parsing. Starts after WP-11 merges (ruling P64). | Secret leakage in errors; precedence order; key file permissions. |
 | WP-18 | `pkg/vein/model` | `Errors`, checks, `Validate`, `Fields` and `Named` derives, `Normalize`. The `Named` deriver calls `vein.inflect` at compile time, so that part starts after WP-10 merges. | Derive attribute validation; refined and optional field types. |
 | WP-19 | `pkg/vein/cache` (not `db/`, `redis/`) | `Store.Memory` over the `cache` package, `Store.Null`, typed `fetch`; atomic `increment`; expiry with a test clock. | Atomicity of increment; key namespacing; stampede on `fetch`. |
 | WP-1A | `pkg/vein/gen` (`plan/`) | `Plan`, `File`, `Edit`, `apply_edit`, `Field.parse`, naming helpers over `vein.inflect`. Starts after WP-10 merges. | Anchor idempotence; name validation; Blood reserved words. |
@@ -235,7 +236,8 @@ WP is live there, and it is reviewed package by package.
 ```text
 wave 0    WP-00 -> WP-01 -> WP-02 -> WP-03 -> WP-04 -> owner go-ahead
           WP-05 after WP-02, alongside WP-03 and WP-04
-wave 1    WP-10 .. WP-19 in parallel;  WP-18 (Named) and WP-1A after WP-10;  WP-1B after WP-12
+wave 1    WP-10 .. WP-19 in parallel, at most three at once;  WP-18 (Named) and WP-1A after WP-10;
+          WP-1B after WP-12;  WP-17 after WP-11;  WP-14b after WP-14a
 wave 2a   WP-20 WP-21 WP-22 WP-23 WP-24 WP-25 WP-26 WP-27 WP-28 WP-29 in parallel
           WP-2B after WP-22, WP-23;  WP-2C after WP-20, WP-23
 wave 2b   WP-2A after all of wave 2a

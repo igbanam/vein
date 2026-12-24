@@ -17,10 +17,11 @@ test derives from it.
 | WP-11 | 1 | todo | design | | | vein.crypto. Depends on WP-04. |
 | WP-12 | 1 | todo | design | | | vein.html. Depends on WP-04. |
 | WP-13 | 1 | todo | design | | | vein.mime. Depends on WP-04. |
-| WP-14 | 1 | todo | design | | | vein.dom. Depends on WP-04. |
+| WP-14a | 1 | todo | design | | | vein.dom parser, selectors, serializer. Depends on WP-04. |
+| WP-14b | 1 | todo | design | | | vein.dom sanitiser. Depends on WP-14a; second, security-focused reviewer (P62). |
 | WP-15 | 1 | todo | design | | | vein.i18n. Depends on WP-04. |
 | WP-16 | 1 | todo | design | | | vein.zone. Depends on WP-04. |
-| WP-17 | 1 | todo | design | | | vein kernel files. Depends on WP-04. |
+| WP-17 | 1 | todo | design | | | vein kernel files. Depends on WP-04 and WP-11 (P64). |
 | WP-18 | 1 | todo | design | | | vein.model. Depends on WP-04, WP-10. |
 | WP-19 | 1 | todo | design | | | vein.cache core. Depends on WP-04. |
 | WP-1A | 1 | todo | design | | | vein.gen plan. Depends on WP-04, WP-10. |
@@ -28,7 +29,7 @@ test derives from it.
 | WP-20 | 2a | todo | design | | | vein.record core. Depends on WP-02, WP-10, WP-11, WP-18. |
 | WP-21 | 2a | todo | design | | | vein.record schema and migrations. Depends on WP-02, WP-10, WP-11, WP-18. |
 | WP-22 | 2a | todo | design | | | vein.web visit, sessions, CSRF. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. |
-| WP-23 | 2a | todo | design | | | vein.web pipeline. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. Open item (P41): measure SO_REUSEPORT connection spread for `serve --workers` on Linux before documenting it as the scaling path. |
+| WP-23 | 2a | todo | design | | | vein.web pipeline. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. Hand-off (P57): `serve` logs the environment when it starts, at `Warn` when it is `Development` and the address is not loopback. Open item (P41): measure SO_REUSEPORT connection spread for `serve --workers` on Linux before documenting it as the scaling path. |
 | WP-24 | 2a | todo | design | | | vein.web params. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. |
 | WP-25 | 2a | todo | design | | | vein.view. Depends on WP-02, WP-10, WP-12, WP-14, WP-15, WP-16, WP-18, WP-19. |
 | WP-26 | 2a | todo | design | | | vein.assets. Depends on WP-02, WP-12. |
@@ -47,7 +48,7 @@ test derives from it.
 | WP-36 | 3 | todo | design | | | vein.cache db and redis adapters. Depends on WP-2A, WP-19. |
 | WP-37 | 3 | todo | design | | | vein.record extras. Depends on WP-2A, WP-20. |
 | WP-38 | 3 | todo | design | | | veincli dev loop and more generators. Depends on WP-2A. |
-| WP-39 | 3 | todo | design | | | Deploy generator templates. Depends on WP-38. |
+| WP-39 | 3 | todo | design | | | Deploy generator templates. Depends on WP-38. Hand-off (P57): the generated Dockerfile and Kamal config set `VEIN_ENV=production`. |
 | WP-40 | 4 | todo | design | | | vein.mailbox. Depends on WP-2A, WP-13, WP-27, WP-28, WP-31. |
 | WP-41 | 4 | todo | design | | | vein.richtext. Depends on WP-2A, WP-12, WP-14, WP-20, WP-31. |
 | WP-42 | 4 | todo | design | | | Guide, agent skill, package READMEs. Depends on WP-39. |

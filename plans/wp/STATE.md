@@ -9,15 +9,17 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-None. Wave 0 (WP-00 to WP-05) is complete and merged into `release`; the owner gave the go-ahead for wave 1 and confirmed the wave 0 design changes (D8). All wave 0 worktrees and branches are removed.
+Wave 1 trunk `wave-1` opened (Task 1, branch `w1/open`: seam amendments P55 to P64, `verify` test dependency, briefs).
+
+Before that: none. Wave 0 (WP-00 to WP-05) is complete and merged into `release`; the owner gave the go-ahead for wave 1 and confirmed the wave 0 design changes (D8). All wave 0 worktrees and branches are removed.
 
 ## 3. Briefs
 
-`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs are written after the owner's go-ahead.
+`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs: `plans/wp/briefs/WP-10-brief.md` to `WP-1B-brief.md` (WP-14 is `WP-14a` and `WP-14b`).
 
 ## 4. Order of work
 
-Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A after WP-10; WP-1B after WP-12. See section 7 of `docs/design/2026-12-24-vein-work-packages.md`.
+Next: wave 1 — at most three at once; WP-18 (the Named deriver) and WP-1A after WP-10; WP-1B after WP-12; WP-17 after WP-11; WP-14b after WP-14a. See section 7 of `docs/design/2026-12-24-vein-work-packages.md`.
 
 ## 5. Rules
 
