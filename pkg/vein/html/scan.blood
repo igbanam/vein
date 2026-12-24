@@ -1,0 +1,426 @@
+namespace vein.html
+
+// The one position scanner. `Builder.lit` and `audit` both advance it over a template's literal
+// text, so the builder and the audit cannot disagree. It follows the HTML tokenizer's states
+// closely enough that a browser and the scanner agree on where a hole sits: tag and attribute
+// states, double- and single-quoted and unquoted values, comments and bogus comments, the
+// raw-text elements (`script`, `style`, `xmp`, `iframe`, `noembed`, `noframes`, `noscript`,
+// `plaintext`), the escapable raw-text elements (`title`, `textarea`), and the escaped and
+// double-escaped states inside `script`. Time is linear in the literal text; memory is constant:
+// tag and attribute names are kept to their first 32 bytes, which is longer than any name the
+// scanner looks for.
+
+priv const NAME_LIMIT: u64 = 32
+
+@derive(Copy)
+priv enum Mode {
+    Data
+    Raw
+    Plaintext
+    TagOpen
+    EndTagOpen
+    TagName
+    BeforeAttrName
+    AttrName
+    AfterAttrName
+    BeforeAttrValue
+    AttrValueDouble
+    AttrValueSingle
+    AttrValueUnquoted
+    AfterAttrValue
+    SelfClosing
+    BangOpen
+    BangDash
+    Comment
+    BogusComment
+}
+
+// The element whose raw text the scanner is inside, in mode `Raw`.
+@derive(Copy)
+priv enum RawKind { Script, Style, Xmp, Iframe, Noembed, Noframes, Noscript, Title, Textarea }
+
+// The script data sub-states of the HTML tokenizer: after `<!--`, and after `<script` inside that.
+@derive(Copy)
+priv enum ScriptEscape { Normal, Escaped, Double }
+
+// What a double-quoted value holds, decided by its attribute's name.
+@derive(Copy)
+priv enum ValueKind { Plain, Url, Script }
+
+priv struct Scan {
+    priv mode: Mode
+    priv raw: RawKind
+    priv escape: ScriptEscape
+    priv window: u64
+    priv end_at: u64
+    priv end_tag: bool
+    priv name: std.bytes.Bytes
+    priv attr: std.bytes.Bytes
+    priv value: ValueKind
+    priv dashes: u64
+    priv bang: bool
+    priv fresh: bool
+    priv url: UrlScan
+}
+
+priv fn scan_new() -> Scan {
+    Scan {
+        mode: .Data
+        raw: .Script
+        escape: .Normal
+        window: 0
+        end_at: 0
+        end_tag: false
+        name: std.bytes.Bytes.new()
+        attr: std.bytes.Bytes.new()
+        value: .Plain
+        dashes: 0
+        bang: false
+        fresh: false
+        url: url_closed()
+    }
+}
+
+/// Where a hole placed now would sit.
+priv fn scan_position(s: Scan) -> Position {
+    match s.mode {
+        .Data => .Text
+        .Raw => match s.raw {
+            .Title => .Text
+            .Textarea => .Text
+            _ => .RawText
+        }
+        .Plaintext => .RawText
+        .Comment => .RawText
+        .BogusComment => .RawText
+        .AttrName => .AttrName
+        .BeforeAttrValue => .AttrUnquoted
+        .AttrValueSingle => .AttrUnquoted
+        .AttrValueUnquoted => .AttrUnquoted
+        .AttrValueDouble => match s.value {
+            .Plain => .AttrValue { url: false }
+            .Url => .AttrValue { url: true }
+            .Script => .RawText
+        }
+        _ => .Tag
+    }
+}
+
+/// Advances over literal text of the template.
+priv fn scan_advance(mut s: Scan, text: str) {
+    for i in 0..text.len() {
+        scan_step(mut s, text.byte(i))
+    }
+}
+
+priv fn scan_step(mut s: Scan, c: u8) {
+    match s.mode {
+        .Data => if c == '<' { s.mode = .TagOpen }
+        .Raw => scan_raw_byte(mut s, c)
+        .Plaintext => {}
+        .TagOpen => {
+            if is_alpha(c) {
+                scan_start_name(mut s, false, c)
+            } else if c == '!' {
+                s.mode = .BangOpen
+            } else if c == '/' {
+                s.mode = .EndTagOpen
+            } else if c == '?' {
+                s.mode = .BogusComment
+            } else {
+                s.mode = .Data
+                scan_step(mut s, c)
+            }
+        }
+        .EndTagOpen => {
+            if is_alpha(c) {
+                scan_start_name(mut s, true, c)
+            } else if c == '>' {
+                s.mode = .Data
+            } else {
+                s.mode = .BogusComment
+            }
+        }
+        .TagName => {
+            if is_space(c) {
+                s.mode = .BeforeAttrName
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else {
+                push_name(mut s.name, c)
+            }
+        }
+        .BeforeAttrName => {
+            if is_space(c) {
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else {
+                scan_start_attr(mut s, c)
+            }
+        }
+        .AttrName => {
+            if is_space(c) {
+                s.mode = .AfterAttrName
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else if c == '=' {
+                s.mode = .BeforeAttrValue
+            } else {
+                push_name(mut s.attr, c)
+            }
+        }
+        .AfterAttrName => {
+            if is_space(c) {
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else if c == '=' {
+                s.mode = .BeforeAttrValue
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else {
+                scan_start_attr(mut s, c)
+            }
+        }
+        .BeforeAttrValue => {
+            if is_space(c) {
+            } else if c == '"' {
+                scan_start_value(mut s)
+            } else if c == '\'' {
+                s.mode = .AttrValueSingle
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else {
+                s.mode = .AttrValueUnquoted
+            }
+        }
+        .AttrValueDouble => {
+            if c == '"' {
+                s.mode = .AfterAttrValue
+                s.url = url_closed()
+            } else {
+                let _ = url_feed(mut s.url, c)
+            }
+        }
+        .AttrValueSingle => if c == '\'' { s.mode = .AfterAttrValue }
+        .AttrValueUnquoted => {
+            if is_space(c) {
+                s.mode = .BeforeAttrName
+            } else if c == '>' {
+                scan_emit(mut s)
+            }
+        }
+        .AfterAttrValue => {
+            if is_space(c) {
+                s.mode = .BeforeAttrName
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else if c == '>' {
+                scan_emit(mut s)
+            } else {
+                s.mode = .BeforeAttrName
+                scan_step(mut s, c)
+            }
+        }
+        .SelfClosing => {
+            if c == '>' {
+                scan_emit(mut s)
+            } else {
+                s.mode = .BeforeAttrName
+                scan_step(mut s, c)
+            }
+        }
+        .BangOpen => {
+            if c == '-' {
+                s.mode = .BangDash
+            } else {
+                s.mode = .BogusComment
+                scan_step(mut s, c)
+            }
+        }
+        .BangDash => {
+            if c == '-' {
+                s.mode = .Comment
+                s.dashes = 0
+                s.bang = false
+                s.fresh = true
+            } else {
+                s.mode = .BogusComment
+                scan_step(mut s, c)
+            }
+        }
+        .Comment => scan_comment_byte(mut s, c)
+        .BogusComment => if c == '>' { s.mode = .Data }
+    }
+}
+
+priv fn scan_start_name(mut s: Scan, end_tag: bool, c: u8) {
+    s.mode = .TagName
+    s.end_tag = end_tag
+    s.name.clear()
+    push_name(mut s.name, c)
+}
+
+priv fn scan_start_attr(mut s: Scan, c: u8) {
+    s.mode = .AttrName
+    s.attr.clear()
+    push_name(mut s.attr, c)
+}
+
+priv fn scan_start_value(mut s: Scan) {
+    s.mode = .AttrValueDouble
+    let name = s.attr.view_of()
+    if is_script_attribute(name) {
+        s.value = .Script
+        s.url = url_closed()
+    } else if is_url_attribute(name) {
+        s.value = .Url
+        s.url = url_fresh()
+    } else {
+        s.value = .Plain
+        s.url = url_closed()
+    }
+}
+
+// The end of a tag: an end tag returns to element text; a start tag of a raw-text element
+// enters its raw text. A self-closing slash does not matter, as in a browser.
+priv fn scan_emit(mut s: Scan) {
+    s.mode = .Data
+    if s.end_tag { return }
+    let name = s.name.view_of()
+    if same(name, "script") {
+        scan_enter_raw(mut s, .Script)
+    } else if same(name, "style") {
+        scan_enter_raw(mut s, .Style)
+    } else if same(name, "xmp") {
+        scan_enter_raw(mut s, .Xmp)
+    } else if same(name, "iframe") {
+        scan_enter_raw(mut s, .Iframe)
+    } else if same(name, "noembed") {
+        scan_enter_raw(mut s, .Noembed)
+    } else if same(name, "noframes") {
+        scan_enter_raw(mut s, .Noframes)
+    } else if same(name, "noscript") {
+        scan_enter_raw(mut s, .Noscript)
+    } else if same(name, "title") {
+        scan_enter_raw(mut s, .Title)
+    } else if same(name, "textarea") {
+        scan_enter_raw(mut s, .Textarea)
+    } else if same(name, "plaintext") {
+        s.mode = .Plaintext
+    }
+}
+
+priv fn scan_enter_raw(mut s: Scan, kind: RawKind) {
+    s.mode = .Raw
+    s.raw = kind
+    s.escape = .Normal
+    s.window = 0
+    s.end_at = 0
+}
+
+priv fn end_tag_of(kind: RawKind) -> str {
+    match kind {
+        .Script => "</script"
+        .Style => "</style"
+        .Xmp => "</xmp"
+        .Iframe => "</iframe"
+        .Noembed => "</noembed"
+        .Noframes => "</noframes"
+        .Noscript => "</noscript"
+        .Title => "</title"
+        .Textarea => "</textarea"
+    }
+}
+
+// The last bytes seen, lower-cased, eight to a word: "<!-", "--" and "<script".
+priv const OPEN_COMMENT_START: u64 = 0x3C212D
+priv const TWO_DASHES: u64 = 0x2D2D
+priv const SCRIPT_START: u64 = 0x3C736372697074
+priv const LOW_2: u64 = 0xFFFF
+priv const LOW_3: u64 = 0xFF_FFFF
+priv const LOW_7: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+priv fn scan_raw_byte(mut s: Scan, c: u8) {
+    let lc = lower(c)
+    let target = end_tag_of(s.raw)
+    let script = s.raw is .Script
+    if s.end_at == target.len() && is_tag_end(c) {
+        if script && s.escape is .Double {
+            s.escape = .Escaped
+        } else {
+            s.end_tag = true
+            s.name.clear()
+            if c == '>' {
+                s.mode = .Data
+            } else if c == '/' {
+                s.mode = .SelfClosing
+            } else {
+                s.mode = .BeforeAttrName
+            }
+            return
+        }
+    }
+    if s.end_at < target.len() && lc == target.byte(s.end_at) {
+        s.end_at += 1
+    } else if c == '<' {
+        s.end_at = 1
+    } else {
+        s.end_at = 0
+    }
+    if !script { return }
+    let before = s.window
+    s.window = ((before & LOW_7) << 8) | lc.to_u64()
+    match s.escape {
+        .Normal => if c == '-' && (before & LOW_3) == OPEN_COMMENT_START { s.escape = .Escaped }
+        .Escaped => {
+            if c == '>' && (before & LOW_2) == TWO_DASHES {
+                s.escape = .Normal
+            } else if is_tag_end(c) && (before & LOW_7) == SCRIPT_START {
+                s.escape = .Double
+            }
+        }
+        .Double => if c == '>' && (before & LOW_2) == TWO_DASHES { s.escape = .Normal }
+    }
+}
+
+// A comment ends at `-->` or `--!>`; `<!-->` and `<!--->` close it at once.
+priv fn scan_comment_byte(mut s: Scan, c: u8) {
+    if c == '>' {
+        if s.fresh || s.dashes >= 2 || s.bang {
+            s.mode = .Data
+            return
+        }
+        s.dashes = 0
+        s.fresh = false
+    } else if c == '-' {
+        if s.bang {
+            s.bang = false
+            s.dashes = 1
+        } else if s.dashes < 2 {
+            s.dashes += 1
+        }
+    } else if c == '!' && s.dashes >= 2 && !s.bang {
+        s.bang = true
+        s.fresh = false
+    } else {
+        s.dashes = 0
+        s.bang = false
+        s.fresh = false
+    }
+}
+
+priv fn push_name(mut name: std.bytes.Bytes, c: u8) {
+    if name.len() < NAME_LIMIT { name.push_byte(lower(c)) }
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C }
+
+priv fn is_tag_end(c: u8) -> bool { is_space(c) || c == '/' || c == '>' }

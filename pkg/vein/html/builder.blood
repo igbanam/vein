@@ -1,6 +1,13 @@
 namespace vein.html
 
-/// Where a hole sits in the markup around it.
+/// Where a hole sits in the markup around it. `Text` is element text, including the content of
+/// `title` and `textarea`. `Tag` is inside a tag but outside any attribute name or value.
+/// `AttrName` is inside an attribute's name. `AttrValue` is inside a double-quoted value; `url`
+/// is true for `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, `background`,
+/// `ping`, `manifest` and `xlink:href`. `AttrUnquoted` is after `=` when the value is unquoted
+/// or single-quoted. `RawText` is inside `script`, `style`, the other raw-text elements
+/// (`xmp`, `iframe`, `noembed`, `noframes`, `noscript`, `plaintext`), a comment or a `<!...>`
+/// declaration, and inside the double-quoted value of an event handler (`on...`) or `srcdoc`.
 @derive(Copy, Eq, Show)
 pub enum Position { Text, Tag, AttrName, AttrValue { url: bool }, AttrUnquoted, RawText }
 
@@ -11,35 +18,85 @@ pub struct Issue {
     pub position: Position
 }
 
-/// The state of a `vein.html"..."` string while it is built.
+/// The state of a `vein.html"..."` string while it is built. It tracks the `Position` of the
+/// next hole and the number of holes it refused.
 pub struct Builder {
     priv out: std.bytes.Bytes
     priv state: Position
     priv refused: u32
+    priv scan: Scan
 }
 
-// partial: WP-12 adds positions
 @interpolator
 pub fn begin(holes: u64, static_bytes: u64) -> Builder {
-    Builder { out: std.bytes.Bytes.with_capacity(static_bytes), state: .Text, refused: 0 }
+    let capacity = static_bytes.saturating_add(holes.saturating_mul(8))
+    Builder { out: std.bytes.Bytes.with_capacity(capacity), state: .Text, refused: 0, scan: scan_new() }
 }
 
-// partial: WP-12 adds positions
-pub fn Builder.lit(mut b: Builder, s: str) { b.out.push_str(s) }
+/// Literal text of the template only: it is written without escaping (ruling P61). Generated
+/// views and Vein's own packages call it; `vein check` flags any other caller.
+pub fn Builder.lit(mut b: Builder, s: str) {
+    b.out.push_str(s)
+    scan_advance(mut b.scan, s)
+    b.state = scan_position(b.scan)
+}
 
-// partial: WP-12 adds positions
+/// Fills a hole. In `Text`, text and numbers are escaped and `Markup` is copied. In `AttrValue`
+/// everything is escaped, `Markup` included; in a URL attribute, a value that would open a
+/// scheme other than `http`, `https` or `mailto` (after leading white space and control bytes)
+/// is refused. Anywhere else the hole is refused. A refused hole writes nothing and adds one
+/// to the refused count.
 pub fn Builder.val<T: Hole>(mut b: Builder, x: T) { Hole.write_hole(x, mut b) }
 
-// partial: WP-12 adds positions
 pub fn Builder.finish(move b: Builder) -> Markup {
-    let Builder { out, state: _, refused: _ } = b
+    let Builder { out, state: _, refused: _, scan: _ } = b
     Markup { text: out.into_str_lossy() }
 }
 
+// The one place a hole's text reaches the output; every `Hole` impl ends here.
+priv fn put_hole(mut b: Builder, text: str, markup: bool) {
+    match b.state {
+        .Text => {
+            if markup { b.out.push_str(text) } else { push_escaped(mut b.out, text) }
+        }
+        .AttrValue { url } => {
+            if url && !url_accepts(mut b.scan.url, text) {
+                refuse_hole(mut b)
+                return
+            }
+            push_escaped(mut b.out, text)
+        }
+        _ => refuse_hole(mut b)
+    }
+}
+
+priv fn refuse_hole(mut b: Builder) { b.refused = b.refused.saturating_add(1) }
+
 /// The hole positions a template's literal chunks imply; any position other than `Text` or
-/// `AttrValue` is an issue. The run-time builder uses the same state machine.
-// pending: WP-12
+/// `AttrValue` is an issue. `chunks` holds the literal text around the holes, so
+/// `chunks.len()` is the number of holes plus one; `at` is the hole's byte offset in the chunks
+/// joined together. The run-time builder uses the same state machine.
 pub fn audit(chunks: [str]) -> Vec<Issue> {
-    assert false
-    []
+    let issues: Vec<Issue> = []
+    let scan = scan_new()
+    let at: u64 = 0
+    let first = true
+    for chunk in chunks {
+        if !first {
+            let position = scan_position(scan)
+            if !writable(position) { issues.push(Issue { at, position }) }
+        }
+        scan_advance(mut scan, chunk)
+        at = at.saturating_add(chunk.len())
+        first = false
+    }
+    issues
+}
+
+priv fn writable(p: Position) -> bool {
+    match p {
+        .Text => true
+        .AttrValue { url: _ } => true
+        _ => false
+    }
 }
