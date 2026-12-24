@@ -5,37 +5,166 @@ pub struct Header {
     pub value: str
 }
 
+/// One part of a form body: its headers and where its body lies in the caller's bytes.
 pub struct Part {
     pub headers: Vec<Header>
+    /// A span into the body given to `parse_multipart`; nothing is copied.
     pub body: std.bytes.Span
 }
 
+/// A part's `Content-Disposition`.
 pub struct Disposition {
+    /// The disposition type, lower-cased: `form-data`, `attachment`, `inline`, ...
     pub kind: str
+    /// The `name` parameter: the form field.
     pub name: Option<str>
+    /// The file name as the client sent it (`filename*=UTF-8''...` wins over `filename`).
+    /// Untrusted: it is any text the client chose, and never a path to use. Derive a stored name
+    /// yourself.
     pub filename: Option<str>
 }
 
-// pending: WP-13
+/// Where a delimiter line was found and what it was.
+@derive(Copy)
+priv enum Delimiter {
+    /// More parts follow; the next one starts at this offset.
+    Next(u64)
+    /// The closing delimiter.
+    Close
+    /// Not a delimiter line.
+    NotOne
+}
+
+@derive(Copy)
+priv struct Found {
+    /// Where the previous part's body ends: the line break before the delimiter.
+    priv body_end: u64
+    priv kind: Delimiter
+}
+
+/// The largest body a `Span` can address.
+priv const SPAN_MAX: u64 = 4_294_967_295
+
+/// The first header named `name` (compared without case), as sent after unfolding.
 pub fn Part.header(p: Part, name: str) -> Option<view str> {
-    assert false
+    for h in p.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value) }
+    }
     .None
 }
 
-// pending: WP-13
+/// The part's `Content-Disposition`: its kind and its `name` and `filename` parameters.
+/// Parameters may be tokens or quoted strings with `\"` and `\\`; `filename*=UTF-8''...` is
+/// percent-decoded and wins over `filename` when it decodes to UTF-8. RFC 2231 continuations
+/// (`filename*0=`) are not read. `None` when the header is absent or has no kind.
 pub fn Part.disposition(p: Part) -> Option<Disposition> {
-    assert false
-    .None
+    let .Some(value) = header_in(p.headers, "content-disposition") else { return .None }
+    disposition_of_value(value)
 }
 
-// pending: WP-13
+priv fn disposition_of_value(value: str) -> Option<Disposition> {
+    let kind = media_type_of(value)
+    if kind.is_empty() { return .None }
+    let params = params_of(value)
+    let name = param_in(params, "name")
+    let filename = param_in(params, "filename")
+    if param_in(params, "filename*") is .Some(ext) {
+        if extended_value_of(ext) is .Some(decoded) { filename = .Some(decoded) }
+    }
+    .Some(Disposition { kind, name, filename })
+}
+
+/// An RFC 5987 value `UTF-8'lang'percent-encoded`, decoded; `None` for another charset, a bad
+/// escape or bytes that are not UTF-8.
+priv fn extended_value_of(ext: str) -> Option<str> {
+    let bytes = std.bytes.of_str(ext)
+    let q1: u64 = 0
+    while q1 < bytes.len() && byte_at(bytes, q1) != '\'' { q1 += 1 }
+    if q1 >= bytes.len() { return .None }
+    let charset = text_of(range_of(bytes, 0, q1))
+    if !std.text.eq_ignore_ascii_case(charset, "utf-8") { return .None }
+    let q2 = q1 + 1
+    while q2 < bytes.len() && byte_at(bytes, q2) != '\'' { q2 += 1 }
+    if q2 >= bytes.len() { return .None }
+    let encoded = range_of(bytes, q2 + 1, bytes.len())
+    let decoded = std.enc.percent_decode_bytes(encoded) catch { std.Malformed { .. } => return .None }
+    let text = std.text.from_utf8(decoded) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// The `boundary` parameter of a `multipart/*` content type, quoted or not. `None` for another
+/// type, a missing parameter, or a boundary that is not 1 to 70 characters of the RFC 2046 set.
 pub fn boundary_of(content_type: str) -> Option<str> {
-    assert false
+    let media = media_type_of(content_type)
+    if !media.starts_with("multipart/") || media.len() <= 10 { return .None }
+    let .Some(b) = param_in(params_of(content_type), "boundary") else { return .None }
+    if !is_valid_boundary(b) { return .None }
+    .Some(b)
+}
+
+/// What follows `--boundary` written at `at`: more parts, the end, or not a delimiter line.
+/// Transport padding (spaces and tabs) may sit before the line end.
+priv fn delimiter_at(data: [u8], at: u64, delim: [u8], ends: LineEnds) -> Delimiter {
+    if !matches_at(data, at, delim) { return .NotOne }
+    let p = at + delim.len()
+    if byte_at(data, p) == '-' && byte_at(data, p + 1) == '-' && p + 1 < data.len() { return .Close }
+    while p < data.len() && is_wsp(byte_at(data, p)) { p += 1 }
+    if p + 1 < data.len() && byte_at(data, p) == '\r' && byte_at(data, p + 1) == '\n' { return .Next(p + 2) }
+    if ends is .Any && p < data.len() && byte_at(data, p) == '\n' { return .Next(p + 1) }
+    .NotOne
+}
+
+/// The first delimiter line at or after `from`: preceded by a line break (CRLF, or with
+/// `LineEnds.Any` a bare LF too) whose first byte is at or after `from`, or at `from` itself
+/// when `at_start`. Each candidate costs at most the delimiter's length plus its padding, and
+/// candidates do not overlap, so the search is linear.
+priv fn next_delimiter(data: [u8], from: u64, delim: [u8], ends: LineEnds, at_start: bool) -> Option<Found> {
+    if at_start {
+        let kind = delimiter_at(data, from, delim, ends)
+        if !(kind is .NotOne) { return .Some(Found { body_end: from, kind }) }
+    }
+    let i = from
+    while i < data.len() {
+        if byte_at(data, i) == '\n' {
+            let has_cr = i > from && byte_at(data, i - 1) == '\r'
+            if has_cr || ends is .Any {
+                let kind = delimiter_at(data, i + 1, delim, ends)
+                if !(kind is .NotOne) {
+                    let body_end = if has_cr { i - 1 } else { i }
+                    return .Some(Found { body_end, kind })
+                }
+            }
+        }
+        i += 1
+    }
     .None
 }
 
-// pending: WP-13
+/// The parts of a form body (`multipart/form-data` over HTTP), strictly.
+///
+/// Lines end in CRLF. The boundary is 1 to 70 characters of the RFC 2046 set, else
+/// `BadBoundary`. The preamble and the epilogue are ignored; a body without its closing delimiter
+/// is `Truncated`. Limits are checked before the bytes they guard are read: a body longer than
+/// `max_bytes` (or than 4 GiB, the most a `Span` addresses) is `TooLarge`, more than `max_parts`
+/// parts is `TooManyParts`, and a part's header block longer than `max_header_bytes` is
+/// `TooLarge`. Each `Part.body` is a span into `body`. Time is linear in the body.
 pub fn parse_multipart(body: [u8], boundary: str, limits: Limits = Limits {}) -> Vec<Part> fails { Error } {
-    assert false
-    []
+    if !is_valid_boundary(boundary) { fail .BadBoundary }
+    if body.len() > limits.max_bytes || body.len() > SPAN_MAX { fail .TooLarge }
+    let delim = std.bytes.Bytes.new()
+    delim.push_str("--")
+    delim.push_str(boundary)
+    let parts: Vec<Part> = []
+    let .Some(first) = next_delimiter(body, 0, delim.view_of(), .Crlf, true) else { fail .Truncated }
+    let next = first.kind
+    loop {
+        let .Next(start) = next else { return parts }
+        if parts.len() >= limits.max_parts { fail .TooManyParts }
+        let block = read_header_block(body, start, body.len(), .Crlf, limits.max_header_bytes, false)?
+        let .Some(found) = next_delimiter(body, block.blank_at, delim.view_of(), .Crlf, false) else { fail .Truncated }
+        let from = block.body_at
+        let to = if found.body_end > from { found.body_end } else { from }
+        parts.push(Part { headers: block.headers, body: std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() } })
+        next = found.kind
+    }
 }
