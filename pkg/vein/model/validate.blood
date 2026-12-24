@@ -5,31 +5,42 @@ pub struct ValidateAttrs {
     pub presence: bool = false
     pub min: i64 = -1
     pub max: i64 = -1
+    /// A `regex` pattern. It is compiled once inside the deriver, so a bad pattern refuses the
+    /// derive, and compiled again on every `validate` call, a per-call cost (a compiled `Matcher`
+    /// cannot be written into emitted code).
     pub format: str = ""
     /// Comma-separated.
     pub one_of: str = ""
-    /// The path of a function `fn(value: FieldType, field: str, mut errors: Errors)` (ruling P60).
-    /// On Blood 0.0.22 a deriver cannot call a function named by a string, so a non-empty `with`
-    /// refuses the derive; write such a check in a hand-written `impl Validate`.
-    pub with: str = ""
 }
 
 /// Checks a value, adding an issue to `errors` for each broken rule.
 ///
 /// `@derive(vein.model.Validate)` reads `@vein.model.Validate(...)` on each field, in declaration
-/// order, and emits that field's checks in the order `presence`, `min`/`max`, `format`, `one_of`.
+/// order, and emits that field's checks in the order `presence`, `min`/`max`, `format`, `one_of`, `validate`.
 /// On a `str` field `min` and `max` are lengths in characters; on an integer field they are an
 /// inclusive range, and an unset end is the type's limit. `format` and `one_of` are for `str`
 /// fields only. On an `Option` field `presence` adds `Blank` for `None`, and every other check is
 /// skipped for `None`. A `format` pattern is compiled once inside the deriver, so a pattern that
 /// does not compile refuses the derive with the compiler's reason; the emitted code compiles it
 /// again on each `validate` call.
+///
+/// A custom check is `@vein.model.Validate(validate: path.to.fn)` with
+/// `fn(value: FieldType, mut errors: Errors)` (ruling W1-13); the key is the trait function's
+/// name, so the compiler checks the function's arity and it is not a field of `ValidateAttrs`.
+/// The function gets fresh `Errors`, and every issue it adds is filed under the attributed
+/// field with `Errors.absorb`, whatever field the function named.
+/// On 0.0.22 the compiler refuses a function attribute on a field of generic type such as
+/// `Option<str>` ("generic attribute named type") before the deriver runs, so `validate:` is
+/// for non-generic fields.
 @deriver(
     vein.model.derive_validate,
     attrs: vein.model.ValidateAttrs,
     uses: [
         std.Option,
         vein.model.Kind,
+        vein.model.Errors,
+        vein.model.Errors.new,
+        vein.model.Errors.absorb,
         vein.model.Errors.insert,
         vein.model.Errors.presence,
         vein.model.Errors.length,
@@ -69,12 +80,16 @@ priv struct Rules {
     max: i64
     format: str
     one_of: Vec<str>
+    custom: Option<std.meta.Def>
 }
 
 /// The definitions the emitted code calls.
 priv struct Callees {
     opt: std.meta.Def
     kind: std.meta.Def
+    errors: std.meta.Def
+    new: std.meta.Def
+    absorb: std.meta.Def
     insert: std.meta.Def
     presence: std.meta.Def
     length: std.meta.Def
@@ -89,6 +104,9 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let c = Callees {
         opt: std.meta.declared_use(s, "std.Option")?,
         kind: std.meta.declared_use(s, "vein.model.Kind")?,
+        errors: std.meta.declared_use(s, "vein.model.Errors")?,
+        new: std.meta.declared_use(s, "vein.model.Errors.new")?,
+        absorb: std.meta.declared_use(s, "vein.model.Errors.absorb")?,
         insert: std.meta.declared_use(s, "vein.model.Errors.insert")?,
         presence: std.meta.declared_use(s, "vein.model.Errors.presence")?,
         length: std.meta.declared_use(s, "vein.model.Errors.length")?,
@@ -132,12 +150,6 @@ priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 /// The field's rules, or `None` when its attribute sets none.
 priv fn read_rules(s: std.meta.Schema, f: std.meta.Field) -> Option<Rules> fails { std.meta.Refused } {
     let a = f.attrs
-    if std.meta.attr_str(a, "with", "")? != "" {
-        fail refuse(f.name, "`with:` names a function by a string path, which a deriver cannot call on Blood 0.0.22 (it can call only the definitions its trait lists in `uses:`); write the check in a hand-written `impl Validate`")
-    }
-    if std.meta.has_attr(a, "validate")? {
-        fail refuse(f.name, "`validate:` is not a `vein.model.Validate` field attribute; write the check in a hand-written `impl Validate`")
-    }
     let one_of_text = std.meta.attr_str(a, "one_of", "")?
     let one_of: Vec<str> = []
     if std.meta.has_attr(a, "one_of")? {
@@ -155,8 +167,9 @@ priv fn read_rules(s: std.meta.Schema, f: std.meta.Field) -> Option<Rules> fails
         max: std.meta.attr_int(a, "max", -1)?,
         format: std.meta.attr_str(a, "format", "")?,
         one_of,
+        custom: std.meta.attr_fn(a, "validate")?,
     }
-    let any = rules.presence || rules.has_min || rules.has_max || rules.format != "" || rules.one_of.len() > 0
+    let any = rules.presence || rules.has_min || rules.has_max || rules.format != "" || rules.one_of.len() > 0 || rules.custom is .Some
     if any { .Some(rules) } else { .None }
 }
 
@@ -252,6 +265,9 @@ priv fn value_checks(mut b: std.meta.Builder, c: Callees, field: str, form: Form
         let allowed = std.meta.push_expr(mut b, std.meta.ExprNode.List { items, clause: .None })
         out.push(std.meta.fn_call(mut b, c.one_of, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(value), std.meta.read_arg(allowed)]))
     }
+    if rules.custom is .Some(f) {
+        out.push(custom_check(mut b, c, field, f, value))
+    }
     out
 }
 
@@ -265,4 +281,19 @@ priv fn add_kind(mut b: std.meta.Builder, c: Callees, field: str, variant: str) 
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused {
     std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// `{ let scratch: Errors = Errors.new(); f(value, mut scratch); errors.absorb(field, move scratch) }`.
+priv fn custom_check(mut b: std.meta.Builder, c: Callees, field: str, f: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
+    let scratch_name: str = "vein_model_scratch"
+    let errors_ty = std.meta.named_ty(mut b, c.errors)
+    let fresh = std.meta.fn_call(mut b, c.new, [])
+    let scratch = std.meta.local(mut b, scratch_name)
+    let run = std.meta.fn_call(mut b, f, [std.meta.read_arg(value), std.meta.inout_arg(scratch)])
+    let errors = std.meta.param(mut b, 1)
+    let name = std.meta.str_lit(mut b, field)
+    let moved = std.meta.local(mut b, scratch_name)
+    let file = std.meta.fn_call(mut b, c.absorb, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.CallArg { convention: .Move, value: moved }])
+    let body = std.meta.block_stmts(mut b, [run, file])
+    std.meta.let_expr(mut b, scratch_name, errors_ty, fresh, body)
 }
