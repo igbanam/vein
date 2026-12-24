@@ -527,8 +527,19 @@ pub enum Error {
     Database(sql.Error)
 }
 
+/// A UTC instant as a column value: nanoseconds since the epoch (ruling P47). `sql.Table`
+/// refuses a `std.time.Timestamp` field, and neither type is Vein's, so models use this.
+@derive(Copy, Eq, Show)
+pub struct Time { pub ns: i64 }
+pub fn Time.from_timestamp(t: std.time.Timestamp) -> Time
+pub fn Time.to_timestamp(t: Time) -> std.time.Timestamp
+pub fn Time.now() -> Time needs { std.sys.Clock }
+impl sql.ToVal for Time
+impl sql.FromVal for Time
+impl sql.Param for Time
+
 pub struct ModelAttrs {
-    pub timestamps: bool = true        // created_at, updated_at
+    pub timestamps: bool = true        // created_at, updated_at, both `Time`
     pub lock: bool = false             // lock_version
     pub unique: str = ""               // "index_name:field,index_name:field"
 }
