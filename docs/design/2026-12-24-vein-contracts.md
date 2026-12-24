@@ -599,9 +599,19 @@ pub fn Migration.down_sql(m: Migration, dialect: sql.Dialect) -> str fails { Err
 pub enum Column { Text, Integer, BigInt, Real, Decimal { precision: u8, scale: u8 }, Boolean, Timestamp, Date, Bytes, Json, Uuid }
 pub struct ColumnOptions { pub null: bool = true, pub default_expr: str = "", pub unique: bool = false }
 pub struct IndexOptions { pub unique: bool = false, pub name: str = "" }
+@derive(Copy)
 pub struct ReferenceOptions { pub null: bool = false, pub on_delete: OnDelete = .Restrict, pub index: bool = true }
 @derive(Copy, Eq, Show) pub enum OnDelete { Restrict, Cascade, SetNull }
-pub struct Table { priv ... }      // t.text(name, options), t.integer, t.boolean, t.timestamp, t.references, t.timestamps, t.lock_version
+/// The columns of a table being created, filled by `create_table`'s block.
+pub struct Table { priv ... }
+pub fn Table.column(mut t: Table, name: str, kind: Column, options: ColumnOptions = ColumnOptions {})
+pub fn Table.text(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.integer(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.boolean(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.timestamp(mut t: Table, name: str, options: ColumnOptions = ColumnOptions {})
+pub fn Table.references(mut t: Table, to: str, options: ReferenceOptions = ReferenceOptions {})
+pub fn Table.timestamps(mut t: Table)          // created_at, updated_at
+pub fn Table.lock_version(mut t: Table)
 
 pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error }
 pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fails { Error }

@@ -1,0 +1,285 @@
+namespace vein.record
+
+// Names a function without calling it: every function here is pending until WP-20, WP-21 or
+// WP-37.
+priv fn named<T: ?Discard>(f: () -> T fails E) {}
+
+// Names a deriver without running it.
+priv fn deriver(f: (std.meta.Schema) -> std.meta.DerivePlan) {}
+
+// Names a trait as a bound without needing to call anything that uses it.
+priv fn is_model<T: Model>() {}
+priv fn is_draft<T: Draft>() {}
+
+// A test-only model: a real `sql.Table` row with hand-written trait impls whose bodies trap.
+@derive(sql.Table)
+@sql.Table(name: "posts")
+priv struct Post {
+    priv id: i64
+    priv title: str
+    priv views: i64
+    priv lock_version: i64
+}
+
+priv struct PostDraft {
+    priv title: str
+}
+
+@derive(sql.Patch)
+priv struct PostPatch {
+    priv title: std.FieldPatch<str> = .Unchanged
+}
+
+// No `vein.crypto.Keys` layer exists before WP-11, so this test double only lets the names
+// below be checked. Every operation traps; the test never calls one.
+priv layer Keys.Unwired: vein.crypto.Keys {
+    fn mac(purpose: str, data: [u8]) -> [u8; 32] {
+        assert false
+        [0; 32]
+    }
+    fn mac_with(key: [u8], data: [u8]) -> [u8; 32] {
+        assert false
+        [0; 32]
+    }
+    fn seal(purpose: str, plain: [u8], aad: [u8]) -> Vec<u8> {
+        assert false
+        []
+    }
+    fn open(purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { vein.crypto.Error } {
+        assert false
+        []
+    }
+    fn password_hash(plain: [u8]) -> str {
+        assert false
+        ""
+    }
+    fn password_verify(plain: [u8], hash: str) -> bool {
+        assert false
+        false
+    }
+    fn random(n: u64) -> Vec<u8> {
+        assert false
+        []
+    }
+}
+
+test "the vein.record seam names exist" {
+    let errors: Vec<Error> = [
+        .NotFound,
+        .Stale,
+        .Irreversible { version: 1 },
+        .SchemaMismatch { table: "posts", detail: "" },
+        .Database(.Busy),
+    ]
+    assert errors.len() == 5
+    named { => Error.Invalid(vein.model.Errors.new()) }
+    let attrs = ModelAttrs {}
+    assert attrs.timestamps && !attrs.lock && attrs.unique == ""
+    deriver(derive_model)
+    deriver(derive_draft)
+    named { => is_model<Post>() }
+    named { => is_draft<PostDraft>() }
+    let columns: Vec<Column> = [
+        .Text,
+        .Integer,
+        .BigInt,
+        .Real,
+        .Decimal { precision: 10, scale: 2 },
+        .Boolean,
+        .Timestamp,
+        .Date,
+        .Bytes,
+        .Json,
+        .Uuid,
+    ]
+    assert columns.len() == 11
+    let column_options = ColumnOptions {}
+    assert column_options.null && column_options.default_expr == "" && !column_options.unique
+    let index_options = IndexOptions {}
+    assert !index_options.unique && index_options.name == ""
+    let reference_options = ReferenceOptions {}
+    assert !reference_options.null && reference_options.on_delete == .Restrict && reference_options.index
+    let deletes: Vec<OnDelete> = [.Restrict, .Cascade, .SetNull]
+    assert deletes.len() == 3
+    named { => try every_migration_builder() }
+    named { => try every_table_builder() }
+    provide { sql.Recorder(.Sqlite), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        named { => try every_write() }
+        named { => try every_relation_read() }
+        named { => try every_association() }
+        named { => try every_migrator() }
+    }
+    named { => every_relation_builder() }
+    provide { Keys.Unwired, sql.Recorder(.Sqlite), std.sys.Clock.Fixed } {
+        named { => try every_sealed() }
+        named { => try every_signed_id() }
+    }
+}
+
+// Calls every write once; the seam test names it without calling it.
+priv fn every_write() needs { sql.Db, std.sys.Clock } fails { Error } {
+    let post: Post = create<Post, PostDraft>(PostDraft { title: "a" })?
+    let changed: Post = patch<Post, PostPatch>(post, PostPatch { title: .Set("b") })?
+    destroy(changed)?
+    let found: Post = require<Post>(1)?
+    touch<Post>(found.id)?
+    increment<Post>(1, Post.c().views, 1)?
+}
+
+// Calls every relation builder once.
+priv fn every_relation_builder() -> sql.Query {
+    let r: Relation<Post> = all<Post>()
+        .filter(sql.frag("views > 0"))
+        .order(sql.frag("id"))
+        .limit(10)
+        .offset(5)
+        .joins(sql.frag(""))
+        .select_columns(sql.frag("id"))
+        .group(sql.frag("id"))
+        .distinct()
+        .lock()
+        .none()
+    r.to_query()
+}
+
+// Calls every relation read once.
+priv fn every_relation_read() needs { sql.Db } fails { Error } {
+    let r: Relation<Post> = all<Post>()
+    let _ = r.load()?
+    let _ = r.first()?
+    let _ = r.count()?
+    let _ = r.exists()?
+    let _ = r.ids()?
+    let _ = r.pluck(Post.c().title)?
+    let _ = r.sum(Post.c().views)?
+    let _ = r.min(Post.c().views)?
+    let _ = r.max(Post.c().views)?
+    let _ = r.average(Post.c().views)?
+    r.each_batch(100, |_rows| {})?
+    let _ = r.update_all(sql.frag("views = 0"))?
+    let _ = r.delete_all()?
+}
+
+// Calls every association helper once.
+priv fn every_association() needs { sql.Db, std.sys.Random } fails { Error } {
+    let parent: Post = belongs_to<Post>(1)?
+    let children: Relation<Post> = has_many<Post>(Post.c().views, parent.id)
+    let _ = children.to_query()
+    let one: Option<Post> = has_one<Post>(Post.c().views, 1)?
+    let _ = one
+    let loaded: std.SecureMap<i64, Vec<Post>> = preload<Post>(Post.c().views, [1, 2])?
+    let _ = loaded
+}
+
+// Calls every migration builder once.
+priv fn every_migration_builder() -> str fails { Error } {
+    let m = Migration.new(20261224000000, "create_posts")
+        .create_table("posts", |_t| {})
+        .drop_table("old_posts")
+        .add_column("posts", "body", .Text)
+        .remove_column("posts", "body", .Text)
+        .rename_column("posts", "title", "name")
+        .change_column_null("posts", "name", false)
+        .add_index("posts", ["name"])
+        .remove_index("posts", ["name"])
+        .add_reference("posts", "authors")
+        .execute("SELECT 1", "SELECT 2")
+    assert m.version == 20261224000000 && m.name == "create_posts"
+    let _ = m.up_sql(.Sqlite)?
+    m.down_sql(.Sqlite)?
+}
+
+// Calls every table builder once, as `create_table`'s block would.
+priv fn every_table_builder() -> str fails { Error } {
+    let m = Migration.new(1, "t").create_table("posts", |t| {
+        t.text("title")
+        t.integer("views")
+        t.boolean("published")
+        t.timestamp("published_at")
+        t.column("price", .Decimal { precision: 10, scale: 2 })
+        t.references("authors")
+        t.timestamps()
+        t.lock_version()
+    })
+    m.up_sql(.Sqlite)?
+}
+
+// Calls every migrator once.
+priv fn every_migrator() -> str needs { sql.Db } fails { Error } {
+    let migrations = [Migration.new(1, "first")]
+    let _ = migrate(migrations)?
+    let _ = rollback(migrations, 1)?
+    let _ = pending(migrations)?
+    check_schema<Post>()?
+    structure()?
+}
+
+// Calls every sealed-value operation once.
+priv fn every_sealed() -> Vec<u8> needs { vein.crypto.Keys } fails { vein.crypto.Error } {
+    let sealed = Sealed.seal("token", [1, 2])
+    sealed.open("token")?
+}
+
+// Calls every signed-id operation once.
+priv fn every_signed_id() -> str needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error } {
+    let post: Post = require_signed<Post>("x", "invite")?
+    signed_id(post, "invite")
+}
+
+// Test-only witnesses for the trait names; every body traps.
+impl Model for Post {
+    fn id(x: Post) -> i64 {
+        assert false
+        0
+    }
+    fn has_timestamps() -> bool {
+        assert false
+        false
+    }
+    fn has_lock() -> bool {
+        assert false
+        false
+    }
+    fn lock_version(x: Post) -> i64 {
+        assert false
+        0
+    }
+    fn unique_field(index: str) -> Option<str> {
+        assert false
+        .None
+    }
+}
+impl vein.model.Named for Post {
+    fn singular() -> str {
+        assert false
+        ""
+    }
+    fn plural() -> str {
+        assert false
+        ""
+    }
+    fn param_key() -> str {
+        assert false
+        ""
+    }
+    fn human() -> str {
+        assert false
+        ""
+    }
+}
+impl Draft for PostDraft {
+    fn columns() -> Vec<str> {
+        assert false
+        []
+    }
+    fn values(x: PostDraft) -> Vec<sql.Val> fails { sql.Error } {
+        assert false
+        []
+    }
+}
+impl vein.model.Validate for PostDraft {
+    fn validate(x: PostDraft, mut errors: vein.model.Errors) { assert false }
+}
+impl vein.model.Validate for PostPatch {
+    fn validate(x: PostPatch, mut errors: vein.model.Errors) { assert false }
+}
