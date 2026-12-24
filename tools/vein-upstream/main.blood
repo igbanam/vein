@@ -73,8 +73,8 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
         return 2
     }
     let status = try { run(command, o)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vein-upstream: $command failed: I/O error")
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(io_failure(command, std.sys.io(kind, path)))
             2
         }
         std.Malformed { .. } => {
@@ -230,6 +230,11 @@ priv fn impact_command(root: str, chosen: Option<str>) -> u8 needs { std.sys.Fs,
     0
 }
 
+/// Pure: the line printed when a command fails on a file, folder or program.
+priv fn io_failure(command: str, e: std.sys.IoError) -> str {
+    "vein-upstream: $command failed: I/O error: ${std.text.show(e)}"
+}
+
 /// Pure: the toolchain a command runs its children under: the one `--toolchain` names, else the
 /// workspace pin, else `.None` (whatever `blood` defaults to) when the workspace pins none.
 priv fn toolchain_for(given: Option<str>, workspace: str) -> Option<str> {
@@ -246,28 +251,72 @@ priv fn toolchain_line(toolchain: Option<str>) -> str {
     }
 }
 
+/// Pure: the two versions a survey folder `<from>-<to>` names. A version may carry a pre-release
+/// after its own `-` (`0.0.23-rc1`), so the folder is split at the one `-` followed by a dotted
+/// number (`0.0.23-rc1-0.0.23`); `.None` when no `-` or more than one qualifies.
+priv fn survey_ends(name: str) -> Option<(str, str)> {
+    let parts = name.split("-")
+    if parts.is_empty() || !starts_version(parts[0]) { return .None }
+    let at: Option<u64> = .None
+    for k in 1..parts.len() {
+        if !starts_version(parts[k]) { continue }
+        if at is .Some(_) { return .None }
+        at = .Some(k)
+    }
+    let .Some(k) = at else { return .None }
+    let from = [parts[i].clone() for i in 0..k]
+    let to = [parts[i].clone() for i in k..parts.len()]
+    .Some((joined(from, "-"), joined(to, "-")))
+}
+
+/// Pure: whether `part` begins like a dotted version: a digit first, and a `.` in it.
+priv fn starts_version(part: str) -> bool {
+    if part.is_empty() || !part.contains(".") { return false }
+    let b = std.text.byte(part, 0)
+    b >= 48 && b <= 57
+}
+
 /// Pure: the survey folder (`<from>-<to>`) with the highest `to` version, then the highest `from`.
 priv fn latest_survey(names: [str]) -> Option<str> {
     let best: Option<str> = .None
+    let best_ends: (str, str) = ("", "")
     for name in names {
-        let ends = name.split("-")
-        if ends.len() != 2 { continue }
-        let replace = match best {
-            .None => true
-            .Some(b) => {
-                let old = b.split("-")
-                let by_to = version_order(ends[1], old[1])
-                by_to > 0 || (by_to == 0 && version_order(ends[0], old[0]) > 0)
-            }
+        let .Some(ends) = survey_ends(name) else { continue }
+        let replace = if best is .None { true } else {
+            let by_to = version_order(ends.1, best_ends.1)
+            by_to > 0 || (by_to == 0 && version_order(ends.0, best_ends.0) > 0)
         }
-        if replace { best = .Some(name.clone()) }
+        if replace {
+            best = .Some(name.clone())
+            best_ends = (ends.0.clone(), ends.1.clone())
+        }
     }
     best
 }
 
-/// Pure: 1, 0 or -1 as dotted version `a` is above, equal to or below `b`; a part that is not a
-/// number counts as 0.
+/// Pure: 1, 0 or -1 as version `a` is above, equal to or below `b`. The dotted numbers before the
+/// first `-` are compared first (a part that is not a number counts as 0); when they are equal, a
+/// release is above its pre-releases, and two pre-releases (after the `-`) compare as text.
 priv fn version_order(a: str, b: str) -> i64 {
+    let (a_core, a_pre) = core_and_pre(a)
+    let (b_core, b_pre) = core_and_pre(b)
+    let by_core = core_order(a_core, b_core)
+    if by_core != 0 { return by_core }
+    if a_pre == b_pre { return 0 }
+    if a_pre.is_empty() { return 1 }
+    if b_pre.is_empty() { return -1 }
+    if a_pre > b_pre { 1 } else { -1 }
+}
+
+/// Pure: a version's dotted numbers and its pre-release ("" for a release).
+priv fn core_and_pre(version: str) -> (str, str) {
+    let parts = version.split("-")
+    if parts.is_empty() { return (version.clone(), "") }
+    let rest = [parts[i].clone() for i in 1..parts.len()]
+    (parts[0].clone(), joined(rest, "-"))
+}
+
+priv fn core_order(a: str, b: str) -> i64 {
     let x = a.split(".")
     let y = b.split(".")
     let n = if x.len() > y.len() { x.len() } else { y.len() }
