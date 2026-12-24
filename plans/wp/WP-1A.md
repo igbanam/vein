@@ -59,9 +59,57 @@ Each candidate was checked as `pub fn f(<word>: i64) {}` in a scratch package
 | `and` | ok | `or` | ok | `not` | ok |
 | `spec` | ok | `model` | ok | | |
 
-Kept (26, sorted by byte): `Self break const continue else enum ensures false fn for if let loop
+Kept (26, sorted by byte): `Self break const continue else ensures enum false fn for if let loop
 match move mut namespace priv region requires return self struct test true while`.
 
 ## Rulings
 
-(added as they are made)
+- Ruling: each private companion the Interfaces block names (`Names.of`, `Plan.empty`,
+  `Plan.merge`) is kept, delegating to a free private function of the same meaning
+  (`names_of`, `plan_empty`, `plan_merge`); tests and other files call the free function, and an
+  in-file check (`check_names_companion`, `companions_agree`) proves the companion agrees — on
+  0.0.22 a `priv fn Type.method` is callable only from its own file (probed: a sibling test file
+  gets `trait_impl`), so the brief's `Names.of(...)` test lines are written `names_of(...)` —
+  WP-2A calls the free functions from `generators/`; if the limit is lifted the free functions
+  can fold into the companions.
+- Ruling: the brief's multi-assert test blocks are split into one sentence per fact, with the
+  brief's names, inputs and expected values unchanged — COMMON.md "one `assert` per fact" — none.
+- Ruling: a model or controller name is at most 63 bytes (the field-name limit) — every parser
+  of untrusted input has an explicit limit and the brief named none for this one — a longer name
+  is `BadName`.
+- Ruling: `type_name` is `camelize(name)` and `singular` is `underscore(type_name)`, so
+  `HTMLParser` keeps its type name and gets `html_parser`, and a name with `__` collapses
+  (`a__b` gives `AB` and `ab`) — `camelize` leaves an already-camel name as given (Rails does the
+  same) and `singular` must name the same type the generator declares — a user who wanted
+  `a__b` kept gets `ab`.
+- Ruling: in `apply_edit`, one trailing LF of `edit.insert` adds no line, an empty insert returns
+  the text unchanged, a CR at the end of an insert line is dropped (the anchor line's ending is
+  used), and a blank insert line gets no indentation — generators write inserts with or without a
+  final newline and must not leave trailing blanks — an insert that wanted a blank last line
+  writes it as `"x\n\n"`.
+- Ruling: an insert holding a line whose trimmed text is the anchor is `Conflict { path }` —
+  after such an insert the file has two anchors and every later edit at that anchor fails, and
+  the twice-equals-once property cannot hold — none for the anchors in contracts 23.
+- Ruling: `Plan.merge` compares a file's contents and `executable`; the same path with another
+  mode is `Conflict`. It checks every file before changing anything, so a refused merge leaves
+  `into` as it was, and duplicates inside `other` are also kept once. Notes are never
+  de-duplicated — the brief says notes append — a caller that merges one plan twice gets its
+  notes twice.
+- Ruling: `?` is the last byte of a field and appears once (`title:str??`, `title:?` and
+  `title?:str` are `BadField`) — the brief's grammar is `name:kind?` — none.
+- Ruling: the reserved list is exactly the 26 words the compiler refuses as a parameter name;
+  words it accepts there (`type`, `try`, `pub`, `model`, `fail`, `in`, `is`, ...) are not
+  reserved, so `type:str` is a valid field — the brief takes the list from the compiler, not from
+  memory — a word accepted as a parameter but refused as a struct field or type name slips
+  through `Field.parse` or `names_of`; WP-2A's golden tests compile generated code and would
+  show it.
+- Ruling: `apply_edit` has no size limit — its text is the developer's own file, read by the
+  `vein` binary, never request data; the work is linear in the text and the fuzz test shows it
+  never traps — a huge file is edited slowly rather than refused.
+
+## Gate 5
+
+The `fuzz:` test cannot run under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release`
+(`allocator checks require native execution`: tape tests run on the VM). This is the friction
+WP-11 recorded in `plans/upstream.md` on the trunk; the other 57 tests run and pass under the
+allocator checks.
