@@ -20,6 +20,13 @@ Vein is a Rails-like web framework written in Blood. Read this file first, then 
 - `blood lint` with no arguments also reports advice inside fetched first-party packages; our
   own code must lint clean with `blood lint pkg apps tools examples`.
 
+## Branches
+
+- The base branch is `release`. Each wave has a trunk branch cut from `release`; a wave merges into
+  `release` (`--no-ff`) after its checkpoint. Versions are released as tags on `release`. There is no `main`.
+- Remove a worktree, and delete its branch, as soon as its work has been reviewed and accepted into
+  the release line; never keep vetted worktrees around.
+
 ## Invariants
 
 - Toolchain pin is exactly `0.0.22`. Check any upstream API with `blood show` or `blood map` inside a project pinned to it; the Blood checkout on this machine is on another commit and is not the reference.

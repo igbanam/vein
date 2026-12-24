@@ -21,3 +21,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
   - F3, gate: capability ceilings, workspace grants, keyed `std.hash`, mistyped scope exits 2, `verify` as a test dependency, OwnedTwice; COMMON.md upstream-symbol hand-off (P48).
 - Trunk green at `02f4aec`: 239/239, lint 0, vein-check 0, pending 289, probes match (toolchain 0.0.22).
 - Waiting for the owner's go-ahead for wave 1 (D8).
+
+## 2026-12-24 — wave 0 checkpoint passed
+
+- Owner: go-ahead for wave 1; wave 0 design changes confirmed.
+- Owner: the base branch is `release` (versions are tags); `main` dropped. Wave 0 merged into `release` at `5981ff9` (239/239, lint 0, vein-check 0).
+- Owner: worktrees are removed as soon as their work is accepted into the release line. All 24 wave 0 worktrees and their branches removed; `wave-0` deleted after merge.

@@ -4,12 +4,12 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 1. Trunk
 
-- `wave-0` head `02f4aec` (the state commit follows it); last verified green `02f4aec` (2026-12-24): `blood check` ok, `blood lint pkg apps tools examples` 0 findings, `blood test` 239/239, `vein_check` exit 0 with pending 289, `vein_upstream probes` exit 0 (every probe matches its fact).
+- Base branch `release` (owner, 2026-12-24: versions are tags; no `main`). Wave 0 merged into `release` at `5981ff9`; last verified green `5981ff9` (2026-12-24): `blood check` ok, `blood lint pkg apps tools examples` 0 findings, `blood test` 239/239, `vein_check` exit 0 with pending 289, `vein_upstream probes` exit 0 (every probe matches its fact).
 - Toolchain: Blood 0.0.22; `blood update` at wave 0 exit reported it current.
 
 ## 2. Live work
 
-None. Wave 0 (WP-00 to WP-05) is complete and waiting for the owner's go-ahead (decision D8).
+None. Wave 0 (WP-00 to WP-05) is complete and merged into `release`; the owner gave the go-ahead for wave 1 and confirmed the wave 0 design changes (D8). All wave 0 worktrees and branches are removed.
 
 ## 3. Briefs
 
@@ -32,7 +32,7 @@ Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A
 1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them).
 2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
 3. O7 — spend or time limit (none assumed).
-4. Wave 0 checkpoint — go-ahead for wave 1, and confirmation of the design changes wave 0 made (Exchange root, per-service request layers, timestamp column type for WP-20).
+4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 
 ## 7. Open items carried into later waves
 
