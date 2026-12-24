@@ -1,0 +1,345 @@
+namespace vein.mime
+
+// True when two entities hold the same headers and content.
+priv fn same_entity(a: Entity, b: Entity) -> bool {
+    if a.headers.len() != b.headers.len() { return false }
+    for i in 0..a.headers.len() {
+        if a.headers[i].name != b.headers[i].name || a.headers[i].value != b.headers[i].value { return false }
+    }
+    match a.content {
+        .Leaf { body } => {
+            let .Leaf { body: other } = b.content else { return false }
+            body == other
+        }
+        .Multipart { subtype, parts } => {
+            let .Multipart { subtype: other_subtype, parts: other_parts } = b.content else { return false }
+            if subtype != other_subtype || parts.len() != other_parts.len() { return false }
+            for i in 0..parts.len() {
+                if !same_entity(parts[i], other_parts[i]) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn encoded(e: Entity, seed: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    e.encode_into(std.bytes.of_str(seed), mut out)
+    out.into_vec()
+}
+
+priv fn encoded_text(e: Entity, seed: str) -> str {
+    std.text.from_utf8(encoded(e, seed)) ?? "<not utf-8>"
+}
+
+// The encoded text with every folded header line joined back.
+priv fn unfolded(e: Entity, seed: str) -> str {
+    encoded_text(e, seed).replace("\r\n ", " ")
+}
+
+priv fn entity_error(text: str, limits: Limits) -> Option<Error> {
+    let r = try parse_entity(std.bytes.of_str(text), limits)
+    r.err()
+}
+
+priv fn leaf(move headers: Vec<Header>, move body: Vec<u8>) -> Entity {
+    Entity { headers, content: .Leaf { body } }
+}
+
+priv fn h(move name: str, move value: str) -> Header {
+    Header { name, value }
+}
+
+priv fn mixed(move parts: Vec<Entity>) -> Entity {
+    Entity { headers: [h("Subject", "Hi"), h("Content-Type", "multipart/mixed")], content: .Multipart { subtype: "mixed", parts } }
+}
+
+priv fn some_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((i * 7 % 256).to_u8()) }
+    out
+}
+
+priv fn body_of(e: Entity) -> Vec<u8> {
+    match e.content {
+        .Leaf { body } => body.clone()
+        .Multipart { .. } => []
+    }
+}
+
+priv fn parts_of(e: Entity) -> u64 {
+    match e.content {
+        .Leaf { .. } => 0
+        .Multipart { parts, .. } => parts.len()
+    }
+}
+
+/// The boundary the encoder writes for `seed` at `level` on its `counter`th try.
+priv fn candidate(seed: str, level: u64, counter: u64) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_str(seed)
+    input.push_u64_be(level)
+    input.push_u64_be(counter)
+    let digest = std.crypto.sha256(input.view_of())
+    let text = "vein-"
+    std.enc.push_hex(mut text, digest, 16)
+    text
+}
+
+test "a header value cannot start a new header" {
+    let e = Entity { headers: [Header { name: "Subject", value: "hi\r\nBcc: x@y.example" }], content: .Leaf { body: [] } }
+    let out = std.bytes.Bytes.new()
+    e.encode_into(std.bytes.of_str("seed"), mut out)
+    assert !out.to_str()?.contains("\r\nBcc:")
+}
+
+test "carriage returns, line feeds and nuls in a header become spaces" {
+    let e = leaf([h("X-A\r\nBcc", "a\rb\nc\0d")], [])
+    assert encoded_text(e, "s") == "X-A  Bcc: a b c d\r\n\r\n"
+}
+
+test "a colon in a header name cannot start a new header" {
+    let e = leaf([h("Bcc: x@y.example\r\nX", "v")], [])
+    let text = encoded_text(e, "s")
+    assert !text.starts_with("Bcc:")
+    assert !text.contains("\r\nBcc:")
+}
+
+test "a leaf is written as its headers, a blank line and its body" {
+    let e = leaf([h("Subject", "Hi"), h("Content-Type", "text/plain")], std.bytes.of_str("Hello"))
+    assert encoded_text(e, "s") == "Subject: Hi\r\nContent-Type: text/plain\r\n\r\nHello"
+}
+
+test "a long header line is folded at its last space" {
+    let words: str = "word"
+    for _ in 0..30 { words.push(" word") }
+    let e = leaf([h("Subject", words.clone())], [])
+    let text = encoded_text(e, "s")
+    let lines = text.split("\r\n")
+    for line in lines {
+        assert line.len() <= 78
+    }
+    assert lines[1].starts_with(" word")
+    let back = parse_entity(std.bytes.of_str(text))?
+    assert back.headers[0].value == words
+}
+
+test "a long header line without a space is left whole" {
+    let long: str = ""
+    for _ in 0..100 { long.push("x") }
+    let e = leaf([h("X-Long", long.clone())], [])
+    assert encoded_text(e, "s") == "X-Long: $long\r\n\r\n"
+}
+
+test "a base64 leaf is written in lines of 76 characters" {
+    let e = leaf([h("Content-Transfer-Encoding", "base64")], some_bytes(200))
+    let text = encoded_text(e, "s")
+    let lines = text.split("\r\n")
+    assert lines[2].len() == 76
+    for line in lines {
+        assert line.len() <= 76
+    }
+}
+
+test "a quoted-printable leaf is written encoded" {
+    let e = leaf([h("Content-Transfer-Encoding", "Quoted-Printable")], std.bytes.of_str("a=b"))
+    assert encoded_text(e, "s") == "Content-Transfer-Encoding: Quoted-Printable\r\n\r\na=3Db"
+}
+
+test "an entity round-trips through its encoded form" {
+    let text_part = leaf([h("Content-Type", "text/plain; charset=utf-8")], std.bytes.of_str("Hello\r\n"))
+    let file_part = leaf([h("Content-Type", "application/octet-stream"), h("Content-Transfer-Encoding", "base64")], some_bytes(200))
+    let e = mixed([text_part, file_part])
+    let back = parse_entity(encoded(e, "seed"))?
+    assert same_entity(back, e)
+}
+
+test "a multipart entity is written with a generated boundary" {
+    let e = mixed([leaf([], std.bytes.of_str("x"))])
+    let b = candidate("seed", 0, 0)
+    let text = unfolded(e, "seed")
+    assert text == "Subject: Hi\r\nContent-Type: multipart/mixed; boundary=\"$b\"\r\n\r\n--$b\r\n\r\nx\r\n--$b--\r\n"
+}
+
+test "a multipart entity without a content type gets one" {
+    let e = Entity { headers: [], content: .Multipart { subtype: "alternative", parts: [] } }
+    let text = unfolded(e, "seed")
+    assert text.starts_with("Content-Type: multipart/alternative; boundary=\"vein-")
+}
+
+test "a multipart content type keeps its parameters and drops a stale boundary" {
+    let e = Entity { headers: [h("Content-Type", "multipart/related; boundary=old; type=\"text/html\"")], content: .Multipart { subtype: "related", parts: [] } }
+    let b = candidate("s", 0, 0)
+    assert unfolded(e, "s").starts_with("Content-Type: multipart/related; type=\"text/html\"; boundary=\"$b\"\r\n")
+}
+
+test "a subtype that is not a token is written as mixed" {
+    let e = Entity { headers: [], content: .Multipart { subtype: "x; boundary=evil", parts: [] } }
+    assert unfolded(e, "s").starts_with("Content-Type: multipart/mixed; boundary=\"vein-")
+}
+
+test "the first boundary is vein- and the hash of the seed, level and counter" {
+    let b = candidate("seed", 0, 0)
+    assert b.len() == 37
+    assert b.starts_with("vein-")
+}
+
+test "a boundary that appears in a part is not used" {
+    let first = candidate("seed", 0, 0)
+    let e = mixed([leaf([], std.bytes.of_str("--$first\r\n")), leaf([], std.bytes.of_str("two"))])
+    let text = encoded_text(e, "seed")
+    let second = candidate("seed", 0, 1)
+    assert unfolded(e, "seed").contains("boundary=\"$second\"")
+    let back = parse_entity(std.bytes.of_str(text))?
+    assert same_entity(back, e)
+}
+
+test "a nested multipart takes its own boundary" {
+    let inner = Entity { headers: [h("Content-Type", "multipart/alternative")], content: .Multipart { subtype: "alternative", parts: [leaf([], std.bytes.of_str("a")), leaf([], std.bytes.of_str("b"))] } }
+    let e = mixed([inner, leaf([], std.bytes.of_str("c"))])
+    let text = encoded_text(e, "seed")
+    assert text.contains(candidate("seed", 1, 0))
+    let back = parse_entity(std.bytes.of_str(text))?
+    assert same_entity(back, e)
+}
+
+test "a mail entity may end its lines in a bare line feed" {
+    let e = parse_entity(std.bytes.of_str("Subject: hi\nX-Folded: a\n b\n\nbody\n"))?
+    assert e.headers.len() == 2
+    assert e.headers[1].value == "a b"
+    assert body_of(e) == std.bytes.of_str("body\n")
+}
+
+test "a mail multipart may end its lines in a bare line feed" {
+    let text = "Content-Type: multipart/mixed; boundary=b\n\npreamble\n--b\nContent-Type: text/plain\n\none\n--b\n\ntwo\n--b--\n"
+    let e = parse_entity(std.bytes.of_str(text))?
+    assert parts_of(e) == 2
+}
+
+test "headers are kept as sent apart from the boundary parameter" {
+    let text = "Content-Type: multipart/mixed; boundary=\"b\"; charset=x\r\n\r\n--b\r\n\r\none\r\n--b--\r\n"
+    let e = parse_entity(std.bytes.of_str(text))?
+    assert e.headers[0].value == "multipart/mixed; charset=x"
+}
+
+test "a message without a body has an empty leaf" {
+    let e = parse_entity(std.bytes.of_str("Subject: hi"))?
+    assert e.headers.len() == 1
+    assert body_of(e).is_empty()
+}
+
+test "a leaf is decoded by its transfer encoding" {
+    let b64 = parse_entity(std.bytes.of_str("Content-Transfer-Encoding: base64\r\n\r\naGVs\r\nbG8=\r\n"))?
+    assert body_of(b64) == std.bytes.of_str("hello")
+    let q = parse_entity(std.bytes.of_str("Content-Transfer-Encoding: quoted-printable\r\n\r\na=3Db=\r\nc"))?
+    assert body_of(q) == std.bytes.of_str("a=bc")
+    let plain = parse_entity(std.bytes.of_str("Content-Transfer-Encoding: 8bit\r\n\r\n=3D"))?
+    assert body_of(plain) == std.bytes.of_str("=3D")
+}
+
+test "an unknown or broken transfer encoding is a bad encoding" {
+    assert entity_error("Content-Transfer-Encoding: x-uuencode\r\n\r\nabc", Limits {}) is .Some(.BadEncoding)
+    assert entity_error("Content-Transfer-Encoding: base64\r\n\r\n***", Limits {}) is .Some(.BadEncoding)
+    assert entity_error("Content-Transfer-Encoding: quoted-printable\r\n\r\n=ZZ", Limits {}) is .Some(.BadEncoding)
+}
+
+test "a multipart entity without a valid boundary is refused" {
+    assert entity_error("Content-Type: multipart/mixed\r\n\r\nx", Limits {}) is .Some(.BadBoundary)
+}
+
+test "a multipart entity without its closing delimiter is truncated" {
+    assert entity_error("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n", Limits {}) is .Some(.Truncated)
+}
+
+test "a bad header line in a mail entity is a bad header" {
+    assert entity_error("not a header\r\n\r\nx", Limits {}) is .Some(.BadHeader)
+}
+
+test "nesting deeper than the limit is refused" {
+    let text = "Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n--a--\r\n"
+    assert entity_error(text, Limits { max_depth: 1 }) is .Some(.TooDeep)
+    assert entity_error(text, Limits { max_depth: 2 }) is .None
+}
+
+test "limits stop a mail entity before it is read" {
+    let text = "Subject: hello\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n"
+    assert entity_error(text, Limits { max_bytes: 10 }) is .Some(.TooLarge)
+    assert entity_error(text, Limits { max_parts: 1 }) is .Some(.TooManyParts)
+    assert entity_error(text, Limits { max_header_bytes: 8 }) is .Some(.TooLarge)
+}
+
+test "the part limit counts parts at every depth" {
+    let text = "Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b\r\n\r\ny\r\n--b--\r\n--a--\r\n"
+    assert entity_error(text, Limits { max_parts: 2 }) is .Some(.TooManyParts)
+    assert entity_error(text, Limits { max_parts: 3 }) is .None
+}
+
+test "a hundred thousand mail parts over the limit are refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Content-Type: multipart/mixed; boundary=b\r\n\r\n")
+    for _ in 0..100_001 { b.push_str("--b\r\n\r\nx\r\n") }
+    b.push_str("--b--\r\n")
+    assert entity_error(b.to_str()?, Limits { max_parts: 100_000 }) is .Some(.TooManyParts)
+}
+
+test "a mail header block of a mebibyte is refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("X-Big: ")
+    for _ in 0..1_048_576 { b.push_byte('a') }
+    b.push_str("\r\n\r\nx")
+    assert entity_error(b.to_str()?, Limits {}) is .Some(.TooLarge)
+}
+
+priv fn draw_header(mut t: std.Tape) -> Header {
+    let names = ["Subject", "X-Note", "Comments", "X-A"]
+    let name = names[t.pick(names.len())].clone()
+    let value: str = ""
+    let words = t.uint_span(1, 30)
+    for i in 0..words {
+        if i > 0 { value.push(" ") }
+        let w = t.ascii(9)
+        let clean: str = ""
+        for j in 0..w.len() {
+            let c = w.byte(j)
+            if c > ' ' && c < 127 { std.text.push_ascii(mut clean, c) }
+        }
+        if clean.is_empty() { clean.push("w") }
+        value.push(clean)
+    }
+    Header { name, value }
+}
+
+priv fn draw_entity(mut t: std.Tape, depth: u64) -> Entity {
+    let headers: Vec<Header> = []
+    let n = t.uint_span(0, 3)
+    for _ in 0..n { headers.push(draw_header(mut t)) }
+    if depth < 3 && t.pick(3) == 0 {
+        let subtypes = ["mixed", "alternative", "related"]
+        let subtype = subtypes[t.pick(subtypes.len())].clone()
+        headers.push(Header { name: "Content-Type", value: "multipart/$subtype" })
+        let parts: Vec<Entity> = []
+        let count = t.uint_span(0, 3)
+        for _ in 0..count { parts.push(draw_entity(mut t, depth + 1)) }
+        return Entity { headers, content: .Multipart { subtype, parts } }
+    }
+    let encodings = ["", "base64", "quoted-printable", "binary"]
+    let encoding = encodings[t.pick(encodings.len())].clone()
+    if !encoding.is_empty() { headers.push(Header { name: "Content-Transfer-Encoding", value: encoding.clone() }) }
+    let body = t.bytes(120)
+    if encoding.is_empty() || encoding == "binary" {
+        // A body sent as is cannot end in a line break the delimiter would take.
+        while body.len() > 0 && (body[body.len() - 1] == '\r' || body[body.len() - 1] == '\n') { let _ = try body.pop() }
+    }
+    Entity { headers, content: .Leaf { body } }
+}
+
+test "any entity up to depth 3 round-trips through its encoded form" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let e = draw_entity(mut t, 0)
+        let seed = t.bytes(8)
+        let out = std.bytes.Bytes.new()
+        e.encode_into(seed, mut out)
+        let .Ok(back) = try parse_entity(out.view_of()) else { return false }
+        same_entity(back, e)
+    }
+}

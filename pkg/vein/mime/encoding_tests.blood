@@ -1,0 +1,177 @@
+namespace vein.mime
+
+priv fn qp(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    quoted_printable_encode_into(std.bytes.of_str(s), mut out)
+    out.to_str() ?? "<not utf-8>"
+}
+
+priv fn unqp(s: str) -> Option<Vec<u8>> {
+    let r = try quoted_printable_decode(std.bytes.of_str(s))
+    r.ok()
+}
+
+priv fn qp_error(s: str) -> Option<Error> {
+    let r = try quoted_printable_decode(std.bytes.of_str(s))
+    r.err()
+}
+
+priv fn longest_line(s: str) -> u64 {
+    let longest: u64 = 0
+    for line in s.split("\r\n") {
+        if line.len() > longest { longest = line.len() }
+    }
+    longest
+}
+
+test "ascii text needs no encoded word" {
+    assert encode_word("Hello") == "Hello"
+    assert encode_word("") == ""
+    assert encode_word("a b, c!") == "a b, c!"
+}
+
+test "a word round-trips through its encoded form" {
+    assert encode_word("Olá") == "=?UTF-8?B?T2zDoQ==?="
+    assert decode_words("=?UTF-8?B?T2zDoQ==?=") == "Olá"
+    assert decode_words("=?ISO-8859-1?Q?Ol=E1?=") == "Olá"
+    assert decode_words("=?UTF-8?B?T2w=?= =?UTF-8?B?w6E=?=") == "Olá"
+    assert decode_words("=?x-unknown?B?AAAA?=") == "=?x-unknown?B?AAAA?="
+}
+
+test "ascii text that looks like an encoded word is encoded" {
+    assert encode_word("=?UTF-8?B?QQ==?=") != "=?UTF-8?B?QQ==?="
+    assert decode_words(encode_word("=?UTF-8?B?QQ==?=")) == "=?UTF-8?B?QQ==?="
+}
+
+test "control characters are encoded" {
+    assert encode_word("a\tb") == "=?UTF-8?B?YQli?="
+}
+
+test "a long text becomes several words of at most 75 characters" {
+    let s: str = ""
+    for _ in 0..40 { s.push("é") }
+    let encoded = encode_word(s)
+    let words = encoded.split(" ")
+    assert words.len() > 1
+    for w in words {
+        assert w.len() <= 75
+    }
+    assert decode_words(encoded) == s
+}
+
+test "a word never splits a character" {
+    // 44 ASCII bytes then a four-byte character: the character starts the second word.
+    let s: str = ""
+    for _ in 0..44 { s.push("a") }
+    s.push("😀")
+    let words = encode_word(s).split(" ")
+    assert words.len() == 2
+    assert decode_words(words[1]) == "😀"
+}
+
+test "q words read underscores as spaces and either hex case" {
+    assert decode_words("=?utf-8?q?caf=c3=a9_au_lait?=") == "café au lait"
+    assert decode_words("=?US-ASCII?Q?Keith_Moore?=") == "Keith Moore"
+}
+
+test "white space between a word and plain text is kept" {
+    assert decode_words("Re: =?UTF-8?B?T2zDoQ==?= there") == "Re: Olá there"
+}
+
+test "white space between adjacent words is dropped even across a fold" {
+    assert decode_words("=?UTF-8?Q?a?=\r\n =?UTF-8?Q?b?=") == "ab"
+}
+
+test "an undecodable word is left as it was" {
+    assert decode_words("=?UTF-8?B?***?=") == "=?UTF-8?B?***?="
+    assert decode_words("=?UTF-8?X?abc?=") == "=?UTF-8?X?abc?="
+    assert decode_words("=?UTF-8?B?/w==?=") == "=?UTF-8?B?/w==?="
+    assert decode_words("=?US-ASCII?Q?=E1?=") == "=?US-ASCII?Q?=E1?="
+    assert decode_words("=?UTF-8?Q?unterminated") == "=?UTF-8?Q?unterminated"
+}
+
+test "white space next to an undecodable word is kept" {
+    assert decode_words("=?UTF-8?Q?a?= =?bad?Q?b?=") == "a =?bad?Q?b?="
+}
+
+test "a charset with a language suffix is read" {
+    assert decode_words("=?UTF-8*en?Q?hi?=") == "hi"
+}
+
+test "quoted-printable encodes what mail cannot carry" {
+    assert qp("a=b") == "a=3Db"
+    assert qp("é") == "=C3=A9"
+    assert qp("x ") == "x=20"
+    assert qp("x \r\ny") == "x=20\r\ny"
+    assert qp("x\ty") == "x\ty"
+    assert qp("a\nb") == "a=0Ab"
+}
+
+test "a long quoted-printable line is split with soft breaks" {
+    let s: str = ""
+    for _ in 0..100 { s.push("a") }
+    let encoded = qp(s)
+    assert encoded.contains("=\r\n")
+    assert longest_line(encoded) <= 76
+    assert unqp(encoded) == .Some(std.bytes.of_str(s))
+}
+
+test "an escape is never split by a soft break" {
+    let s: str = ""
+    for _ in 0..74 { s.push("a") }
+    s.push("=")
+    let encoded = qp(s)
+    assert longest_line(encoded) <= 76
+    assert unqp(encoded) == .Some(std.bytes.of_str(s))
+}
+
+test "quoted-printable decodes escapes, soft breaks and either hex case" {
+    assert unqp("a=3Db") == .Some(std.bytes.of_str("a=b"))
+    assert unqp("=c3=a9") == .Some(std.bytes.of_str("é"))
+    assert unqp("ab=\r\ncd") == .Some(std.bytes.of_str("abcd"))
+    assert unqp("ab=\ncd") == .Some(std.bytes.of_str("abcd"))
+    assert unqp("a\r\nb") == .Some(std.bytes.of_str("a\r\nb"))
+}
+
+test "trailing white space on a quoted-printable line is dropped" {
+    assert unqp("a  \r\nb\t") == .Some(std.bytes.of_str("a\r\nb"))
+}
+
+test "a bad escape is a bad encoding" {
+    assert qp_error("=ZZ") is .Some(.BadEncoding)
+    assert qp_error("=4") is .Some(.BadEncoding)
+    assert qp_error("abc=") is .Some(.BadEncoding)
+    assert qp_error("a= \r\nb") is .Some(.BadEncoding)
+}
+
+test "a mebibyte of escapes decodes in one pass" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..349_525 { b.push_str("=41") }
+    let decoded = quoted_printable_decode(b.view_of())?
+    assert decoded.len() == 349_525
+}
+
+test "a mebibyte of word openings is left as it was" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..262_144 { b.push_str("=?a?") }
+    let text = b.to_str()?
+    assert decode_words(text) == text
+}
+
+test "quoted-printable round-trips any bytes" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let data = t.bytes(300)
+        let out = std.bytes.Bytes.new()
+        quoted_printable_encode_into(data, mut out)
+        let .Ok(back) = try quoted_printable_decode(out.view_of()) else { return false }
+        back == data && longest_line(out.to_str() ?? "") <= 76
+    }
+}
+
+test "an encoded word round-trips any text" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let s = t.utf8(200)
+        let encoded = encode_word(s)
+        decode_words(encoded) == s
+    }
+}
