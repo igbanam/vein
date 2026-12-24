@@ -1,35 +1,177 @@
 namespace vein.i18n
 
-/// The text for `key` in the current locale. A missing key answers
-/// "translation missing: <locale>.<key>" and logs at `Warn`.
-// pending: WP-15
+/// The text for `key` in the current locale, else in each of its `Catalog.fallbacks` in turn.
+///
+/// A missing key answers "translation missing: <locale>.<key>", naming the current locale, and
+/// logs one record at `Warn` with target `vein.i18n.missing` and the fields `locale` and `key`.
 pub fn t(key: str) -> str needs { Catalog, Locale, std.Log } {
-    assert false
-    ""
+    let locale = Locale.current()
+    if find_text(locale, key) is .Some(text) {
+        return text
+    }
+    missing(locale, key)
 }
 
-/// As `t`, with each `%{name}` replaced by its value from `args`.
-// pending: WP-15
+/// As `t`, with each `%{name}` replaced by its value from `args` (the first pair with that name).
+///
+/// A name with no value stays as written, `%%{` writes `%{`, and any other `%` is kept. Values
+/// are written as given, neither escaped nor read for markers again: `t_with` answers `str`, and
+/// the markup builder escapes it. Runs in time linear in the text times the number of names.
 pub fn t_with(key: str, args: [(str, str)]) -> str needs { Catalog, Locale, std.Log } {
-    assert false
-    ""
+    let locale = Locale.current()
+    let .Some(text) = find_text(locale, key) else { return missing(locale, key) }
+    interpolate(text, args)
 }
 
-/// As `t`, choosing the plural form for `n` and replacing `%{count}`.
-// pending: WP-15
+/// As `t`, choosing the plural form for `n` and replacing `%{count}` with `n`.
+///
+/// For the current locale and then each fallback, looks up `<key>.<category>` for
+/// `Catalog.plural(current locale, n)` and then `<key>.other`; the first found answers. A miss
+/// answers and logs as `t` does, under `key`.
 pub fn t_count(key: str, n: i64) -> str needs { Catalog, Locale, std.Log } {
-    assert false
-    ""
+    let locale = Locale.current()
+    let form = join_key(key, plural_name(Catalog.plural(locale, n)))
+    let other = join_key(key, "other")
+    let found = find_count_text(locale, form, other)
+    let .Some(text) = found else { return missing(locale, key) }
+    let count = std.bytes.Bytes.with_capacity(20)
+    count.push_i64(n)
+    interpolate(text, [("count", count.into_str_lossy())])
 }
 
-// pending: WP-15
-pub fn l_date(d: std.time.Date, format: str = "default") -> str needs { Catalog, Locale } {
-    assert false
-    ""
+// The text for `key` in `locale`, then in each of its fallbacks.
+priv fn find_text(locale: Tag, key: str) -> Option<str> needs { Catalog } {
+    if Catalog.lookup(locale, key) is .Some(text) {
+        return .Some(text)
+    }
+    for fallback in Catalog.fallbacks(locale) {
+        if Catalog.lookup(fallback, key) is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
 }
 
-// pending: WP-15
-pub fn l_time(t: std.time.DateTime, format: str = "default") -> str needs { Catalog, Locale } {
-    assert false
-    ""
+// The first of `form`, then `other`, in `locale` and then in each fallback.
+priv fn find_count_text(locale: Tag, form: str, other: str) -> Option<str> needs { Catalog } {
+    if count_text_in(locale, form, other) is .Some(text) {
+        return .Some(text)
+    }
+    for fallback in Catalog.fallbacks(locale) {
+        if count_text_in(fallback, form, other) is .Some(text) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+priv fn count_text_in(locale: Tag, form: str, other: str) -> Option<str> needs { Catalog } {
+    if Catalog.lookup(locale, form) is .Some(text) {
+        return .Some(text)
+    }
+    Catalog.lookup(locale, other)
+}
+
+// The marker for a missing key, after logging it.
+priv fn missing(locale: Tag, key: str) -> str needs { std.Log } {
+    std.Log.log(.Warn, "vein.i18n.missing", "translation missing", [.Str("locale", locale.text), .Str("key", key)])
+    let out = std.bytes.Bytes.with_capacity(22 + locale.text.len() + key.len())
+    out.push_str("translation missing: ")
+    out.push_str(locale.text)
+    out.push_byte('.')
+    out.push_str(key)
+    out.into_str_lossy()
+}
+
+priv fn join_key(key: str, part: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 1 + part.len())
+    out.push_str(key)
+    out.push_byte('.')
+    out.push_str(part)
+    out.into_str_lossy()
+}
+
+// The CLDR keyword of a category, as locale files spell it.
+priv fn plural_name(p: Plural) -> str {
+    match p {
+        .Zero => "zero",
+        .One => "one",
+        .Two => "two",
+        .Few => "few",
+        .Many => "many",
+        .Other => "other",
+    }
+}
+
+// `text` with `%{name}` markers replaced from `args`. Every offset the scan stops at holds an
+// ASCII byte (`%`, `{`, `}`) or is an end, so every copied range lies on character boundaries.
+priv fn interpolate(text: str, args: [(str, str)]) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0, run: u64 = 0) {
+        if i >= n {
+            out.push_str_range(text, run, n - run)
+            break
+        }
+        if text.byte(i) != '%' {
+            continue(i + 1, run)
+        }
+        if i + 2 < n && text.byte(i + 1) == '%' && text.byte(i + 2) == '{' {
+            out.push_str_range(text, run, i - run)
+            out.push_str("%{")
+            continue(i + 3, i + 3)
+        }
+        if i + 1 < n && text.byte(i + 1) == '{' {
+            let .Some(end) = name_end(text, i + 2) else {
+                continue(i + 1, run)
+            }
+            if arg_value(text, i + 2, end, args) is .Some(value) {
+                out.push_str_range(text, run, i - run)
+                out.push_str(value)
+                continue(end + 1, end + 1)
+            }
+            continue(end + 1, run)
+        }
+        continue(i + 1, run)
+    }
+    out.into_str_lossy()
+}
+
+// The offset of the `}` closing a name that starts at `from`, or `None` when a `%` or the end
+// comes first. Stopping at `%` keeps the whole scan linear: the next marker starts there.
+priv fn name_end(text: str, from: u64) -> Option<u64> {
+    loop (k: u64 = from) {
+        if k >= text.len() {
+            break .None
+        }
+        let c = text.byte(k)
+        if c == '}' {
+            break .Some(k)
+        }
+        if c == '%' {
+            break .None
+        }
+        continue(k + 1)
+    }
+}
+
+// The value of the first pair whose name is `text[from..to]`.
+priv fn arg_value(text: str, from: u64, to: u64, args: [(str, str)]) -> Option<str> {
+    let len = to - from
+    for pair in args {
+        if pair.0.len() == len && same_range(text, from, pair.0) {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+// Whether `text` at `from` starts with all of `name`; callers check the length first.
+priv fn same_range(text: str, from: u64, name: str) -> bool {
+    for k in 0..name.len() {
+        if text.byte(from + k) != name.byte(k) {
+            return false
+        }
+    }
+    true
 }

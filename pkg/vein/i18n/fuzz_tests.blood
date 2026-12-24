@@ -1,0 +1,92 @@
+namespace vein.i18n
+
+// Text that is mostly YAML punctuation, locale-file words and tag pieces, so the parser and the
+// flattener see structure more often than random bytes give it.
+priv fn yaml_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "en", "pt-BR", "zh-Hant", "en_US", "x", ":", ": ", "\n", "  ", "    ", "- ", "[", "]", "{",
+        "}", ",", "~", "null", "\"", "'", "&a ", "*a", "#", "%{count}", "one", "other", "1", "é",
+        "\t", "|", ">", "---\n", "? ",
+    ]
+    let n = t.uint_span(0, 48)
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..n {
+        out.push_str(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "")
+    }
+    out.into_str_lossy()
+}
+
+// Text over the bytes `t_with` treats specially.
+priv fn marker_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = ["%", "{", "}", "%{", "%%{", "name", "a", "b", " ", "é", "%{name}", "%{a}"]
+    let n = t.uint_span(0, 40)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..n {
+        out.push_str(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "")
+    }
+    out.into_str_lossy()
+}
+
+test "fuzz: Tag.parse never traps" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(48) } else { tag_draw(mut t) }
+    let got = try Tag.parse(text)
+    if got is .Ok(tag) {
+        assert tag.as_str().len() <= TAG_MAX_BYTES
+    } else {
+        assert got.err() is .Some(.BadTag { .. })
+    }
+}
+
+test "fuzz: negotiate never traps and answers only an available tag" (seed: u64, mut t: std.Tape) {
+    let available: Vec<Tag> = [Tag.parse("en")?, Tag.parse("pt-BR")?, Tag.parse("fr")?]
+    let header = if t.bool() { t.utf8(1200) } else { accept_draw(mut t) }
+    let got = negotiate(header, available)
+    if got is .Some(tag) {
+        assert available.contains(tag)
+    } else {
+        assert got is .None
+    }
+}
+
+test "fuzz: t_with never traps on arbitrary text and arguments" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(64) } else { marker_draw(mut t) }
+    let args: Vec<(str, str)> = [(t.utf8(8), marker_draw(mut t)), ("name", t.utf8(8)), ("a", "")]
+    provide { Catalog.Memory([("en", "k", text.clone())]), Locale.Default, std.Log.Null } {
+        let out = t_with("k", args)
+        assert text.contains("%") || out == text
+    }
+}
+
+// Tape tests run on the VM engine, which refuses host effects such as `std.sys.MemFs`, so this
+// test drives the parser and flattener `load_dir` runs on each file's text; the test after it
+// takes fixed hostile texts through `std.sys.MemFs` and `load_dir` itself.
+test "fuzz: a locale file of arbitrary text loads or fails, never traps" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(256) } else { yaml_draw(mut t) }
+    let tables = empty_tables()
+    let got = try load_text(mut tables, "/l/en.yaml", text)
+    if got.is_ok() {
+        provide { Catalog.Live(move tables) } {
+            let _ = Catalog.lookup(Tag.parse("en")?, "a")
+            assert Catalog.fallbacks(Tag.parse("pt-BR")?) == [Tag.parse("pt")?]
+        }
+    } else {
+        assert got.err() is .Some(.BadLocaleFile { .. })
+    }
+}
+
+test "hostile locale files load or fail through the file system, never trap" {
+    let texts: Vec<str> = [
+        "", "~", "en", "en:", "en: ~", "en: x", "en: [a, [b, [c]]]", "en: {a: *x}", "&a en: *a",
+        "en: &a {b: *a}", "? [en]\n: x", "en:\n  ? [a]\n  : b", "\"en\":\n  'a.b': c",
+        "en:\n  a: 1\n  a: 2", "en:\n  \"\": x", "---\nen: a\n---\nfr: b", "\t", "en:\n\t- x",
+        "%YAML 1.2\n---\nen: x", "en: \"\\x\"", "en: |\n  multi\n  line\n", "é: x", "EN-us:\n  a: b",
+    ]
+    for text in texts {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/l")?
+            std.sys.write_text("/l/en.yaml", text)?
+            let got = try Tables.load_dir("/l")
+            assert got.is_ok() || got.err() is .Some(.BadLocaleFile { .. })
+        }
+    }
+}
