@@ -1,0 +1,129 @@
+/// Reads the parts of a `package.blood` that the rules look at.
+namespace vein_check
+
+/// One `Dep { ... }` entry. `source` is the variant written after `source: .` (`"Blood"`,
+/// `"Git"`, `"Path"`), or `""` when the entry names a workspace member.
+pub struct ManifestDep { pub name: str, pub source: str, pub allow_ffi: bool }
+
+/// What a manifest declares: its name, its dependencies and whether it has a top-level `ffi:`.
+pub struct Manifest { pub name: str, pub deps: Vec<ManifestDep>, pub has_ffi: bool }
+
+@derive(Copy, Eq)
+priv enum Token.Kind { Word, Text, Mark }
+
+/// A word, the inside of a string literal, or one ASCII punctuation byte, with the byte offset
+/// where it starts in the manifest.
+priv struct Token { priv kind: Token.Kind, priv text: str, priv at: u64 }
+
+/// Scans `text` as tokens, not as a grammar: it skips `//` comments and recognises `name:`,
+/// `Dep { ... }`, `source: .X`, `allow_ffi: true` and a top-level `ffi:` key. It fails on an
+/// unterminated string, a non-ASCII byte outside a string or comment, unbalanced braces or a
+/// missing package name; `at` is a byte offset.
+pub fn Manifest.scan(text: str) -> Manifest fails { std.Malformed } {
+    let ts = tokens(text)?
+    let name: Option<str> = .None
+    let deps: Vec<ManifestDep> = []
+    let has_ffi = false
+    let depth: u64 = 0
+    // The brace depth inside the open `Dep { ... }`, or 0 outside one.
+    let dep_depth: u64 = 0
+    let dep_name = ""
+    let dep_source = ""
+    let dep_ffi = false
+    let k: u64 = 0
+    while k < ts.len() {
+        if is_mark(ts, k, "{") {
+            depth += 1
+        } else if is_mark(ts, k, "}") {
+            if depth == 0 { fail std.Malformed { at: ts[k].at } }
+            if dep_depth != 0 && depth == dep_depth {
+                deps.push(ManifestDep { name: dep_name.clone(), source: dep_source.clone(), allow_ffi: dep_ffi })
+                dep_name = ""
+                dep_source = ""
+                dep_ffi = false
+                dep_depth = 0
+            }
+            depth -= 1
+        } else if dep_depth == 0 && is_word(ts, k, "Dep") && is_mark(ts, k + 1, "{") {
+            dep_depth = depth + 1
+        } else if dep_depth != 0 && depth == dep_depth {
+            if is_key(ts, k, "name") && kind_at(ts, k + 2) == .Some(Token.Kind.Text) {
+                dep_name = text_at(ts, k + 2)
+            } else if is_key(ts, k, "source") && is_mark(ts, k + 2, ".") {
+                dep_source = text_at(ts, k + 3)
+            } else if is_key(ts, k, "allow_ffi") && is_word(ts, k + 2, "true") {
+                dep_ffi = true
+            }
+        } else if depth == 1 {
+            if is_key(ts, k, "name") && kind_at(ts, k + 2) == .Some(Token.Kind.Text) {
+                name = .Some(text_at(ts, k + 2))
+            } else if is_key(ts, k, "ffi") {
+                has_ffi = true
+            }
+        }
+        k += 1
+    }
+    if depth != 0 { fail std.Malformed { at: text.len() } }
+    let .Some(found) = name else { fail std.Malformed { at: text.len() } }
+    Manifest { name: found, deps: deps, has_ffi: has_ffi }
+}
+
+priv fn kind_at(ts: [Token], k: u64) -> Option<Token.Kind> {
+    if k < ts.len() { .Some(ts[k].kind) } else { .None }
+}
+
+priv fn text_at(ts: [Token], k: u64) -> str {
+    if k < ts.len() { ts[k].text.clone() } else { "" }
+}
+
+priv fn is_word(ts: [Token], k: u64, word: str) -> bool {
+    kind_at(ts, k) == .Some(Token.Kind.Word) && ts[k].text == word
+}
+
+priv fn is_mark(ts: [Token], k: u64, mark: str) -> bool {
+    kind_at(ts, k) == .Some(Token.Kind.Mark) && ts[k].text == mark
+}
+
+/// A word followed by `:`.
+priv fn is_key(ts: [Token], k: u64, word: str) -> bool {
+    is_word(ts, k, word) && is_mark(ts, k + 1, ":")
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn tokens(text: str) -> Vec<Token> fails { std.Malformed } {
+    let out: Vec<Token> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            i += 1
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+        } else if c == '"' {
+            let j = i + 1
+            while j < n && text.byte(j) != '"' {
+                if text.byte(j) == '\\' { j += 1 }
+                j += 1
+            }
+            if j >= n { fail std.Malformed { at: i } }
+            out.push(Token { kind: .Text, text: text[i + 1..j].clone(), at: i })
+            i = j + 1
+        } else if is_word_byte(c) {
+            let j = i
+            while j < n && is_word_byte(text.byte(j)) { j += 1 }
+            out.push(Token { kind: .Word, text: text[i..j].clone(), at: i })
+            i = j
+        } else if c >= 0x80 {
+            // A manifest's syntax is ASCII; non-ASCII text belongs inside a string or a comment.
+            fail std.Malformed { at: i }
+        } else {
+            out.push(Token { kind: .Mark, text: text[i..i + 1].clone(), at: i })
+            i += 1
+        }
+    }
+    out
+}
