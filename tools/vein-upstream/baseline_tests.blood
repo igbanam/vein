@@ -1,5 +1,36 @@
 namespace vein_upstream
 
+/// Pure: what the pinned baseline lacks: each tracked symbol it records no signature for (or only
+/// a blocked one) and each kept probe it records no verdict for.
+priv fn unrecorded_in(b: Baseline, symbols: [Symbol], facts: [Fact]) -> Vec<str> {
+    let lacking: Vec<str> = []
+    for s in symbols {
+        let recorded = b.signatures.find({ p => p.0 == s.path && !is_blocked(p.1) }) is .Some(_)
+        if !recorded { lacking.push(s.path.clone()) }
+    }
+    for fact in facts {
+        if b.probes.find({ r => r.probe == fact.probe }) is .None { lacking.push("${fact.id} ${fact.probe}") }
+    }
+    lacking
+}
+
+test "the pinned toolchain's baseline records every tracked symbol and every fact" {
+    provide { std.sys.Host } {
+        let pin = pinned_toolchain(std.sys.Fs.read_text("workspace.blood")?)
+        assert !pin.is_empty()
+        let b = std.json.decode<Baseline>(std.sys.Fs.read_text("plans/upstream/baseline-$pin.json")?)?
+        assert b.toolchain == pin
+        assert unrecorded_in(b, symbols(), facts()) == []
+    }
+}
+
+test "a baseline lacking a tracked symbol or a fact is caught, and a blocked signature counts as lacking" {
+    let b = Baseline { toolchain: "x", signatures: [("a.One", "pub struct One"), ("a.Two", "blocked: show --sig: no")], caps: [], probes: [], guides: [] }
+    let table = [Symbol { path: "a.One", used_by: [] }, Symbol { path: "a.Two", used_by: [] }, Symbol { path: "a.Three", used_by: [] }]
+    let facts = [Fact { id: "F1", probe: "p", stage: .Check, outcome: .Passes }]
+    assert unrecorded_in(b, table, facts) == ["a.Two", "a.Three", "F1 p"]
+}
+
 test "signatures are paired with the symbols asked for and missing ones are left out" {
     let out = "pub fn dispatch(router: Router, mut req: Request) -> Response needs { App }\nerror: not found: definition `http.gone` — branch main has no such definition; did you mean: http.dispatch?\n"
     let pairs = parse_signatures(["http.dispatch", "http.gone"], out)
@@ -163,4 +194,22 @@ test "a tool run that failed is stored marked blocked, never as an ordinary valu
     assert answer_or_blocked("guide", Ran { ok: true, text: "text" }) == "text"
     let why = Ran { ok: false, text: "", err: "[load] rejected unbound_name: http.serve_file\n  --> inventory.blood:86:5\n" }
     assert answer_or_blocked("show --expanded", why) == "blocked: show --expanded: [load] rejected unbound_name: http.serve_file"
+}
+
+test "a symbol reported missing is never paired with a later signature that names its last segment" {
+    let out = "pub fn use_gone(g: Gone) -> Gone\nerror: not found: definition `http.Gone` — no such definition\n"
+    let pairs = parse_signatures(["http.Gone", "http.use_gone"], out)
+    assert pairs.len() == 1
+    assert pairs[0].0 == "http.use_gone"
+}
+
+test "a dependency written over several lines is read like a one-line one" {
+    let manifest = "    deps: [\n        Dep { name: \"http\", source: .Blood }\n        Dep {\n            name: \"sql.pg\"\n            source: .Blood\n        }\n        Dep {\n            source: .Blood, name: \"regex\"\n        }\n    ]\n"
+    assert dependency_names(manifest) == ["http", "sql.pg", "regex"]
+}
+
+test "a pkg info answer with no caps line is recorded blocked, never as an empty list" {
+    assert caps_value("regex", "regex 0.1.0\n  caps: []\n") == "[]"
+    assert caps_value("regex", "regex 0.1.0\n  deps: []\n").starts_with("blocked: ")
+    assert caps_value("regex", "blocked: pkg info regex: offline") == "blocked: pkg info regex: offline"
 }

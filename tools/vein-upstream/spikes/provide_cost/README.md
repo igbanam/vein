@@ -1,5 +1,7 @@
 # Spike S6b: the cost of providing layers per request
 
+> Evidence for ruling S6b at Blood 0.0.22. Not run by the gates; may stop building as pkg/ and examples/ change. Not current guidance.
+
 **Question.** Design 7 provides the controller layers inside `Site.Web.handle`, once per
 request. What does providing ten stateless layers and one layer over `Shared<Mutex<T>>` cost per
 request? Pass: under 2 µs added per iteration.

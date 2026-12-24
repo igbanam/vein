@@ -1,6 +1,6 @@
 # Vein: a convention-driven web framework for Blood
 
-Status: draft for owner approval
+Status: frozen at wave 0; the seams it names compile (contracts document)
 Date: 2026-12-24
 Feature reference: Ruby on Rails 8.1.4.1 on Ruby 4.0.10 (the stable releases on this date)
 Toolchain: the Blood 0.0.22 release (`anomalyco/blood`, tag `v0.0.22`), macOS arm64 and Linux.
@@ -93,7 +93,7 @@ this design names was also checked for presence in the 0.0.22 packages.
 | F4 | A helper function can `provide` a stateful layer for the duration of a call (probe 2 passed). | Request-scoped state is a request-scoped layer. |
 | F5 | Controllers written as `@derive(http.Api)` services, mounted under a root service, read and change per-request state supplied by a layer holding `Shared<Mutex<T>>`; the root reads that state back after the action (probe 5 passed, test called through `http.call` with no socket). | This is Vein's composition root. See section 7. |
 | F6 | First-party packages fetch into an outside workspace with `source: .Blood` and lock to the compiler's release tag (probe 4: "4 verified dependencies"). The app's root manifest must grant each transitive capability. | Vein lives in its own repository. `vein new` must write complete `deps` and `grants`. |
-| F7 | A layer can implement several services (`sql.sqlite.Memory: sql.Db, Sqlite`). A wrapping layer can override some operations and forward the rest with `..`. | One request layer serves narrow services. Controller filters are wrapping layers. |
+| F7 | A layer can implement several services (`sql.sqlite.Memory: sql.Db, Sqlite`). A wrapping layer can override some operations and forward the rest with `..`. | Services whose operation names differ can share a layer; the request services that share `get`, `set` and `remove` each get their own layer over the one visit (`Session.Live` ... `Current.Live`, ruling P31). Controller filters are wrapping layers. |
 | F8 | Service operations declare no `needs`; the layer does. Trait functions take no `needs`. | Anything that performs I/O is a function or a layer, never a trait method. |
 | F9 | There is no file-embedding feature. Constants and byte literals are the only way data enters a binary. | Assets and locale files are embedded by generating Blood source, or shipped beside the binary. |
 | F10 | `http.serve` runs one reactor. `sql.Db` is not `shareable`. Blocking work in a handler blocks the reactor unless offloaded. | The concurrency model is an explicit design item (section 10.4) with a spike. |
@@ -210,11 +210,15 @@ main()                                     app/main.blood, generated, ~60 lines
   parse command            serve | db ... | jobs ... | routes | credentials ...
   load config              config/app.toml + environment + decrypted credentials
   provide app-lifetime layers
-    std.sys.Host, log sink, vein.crypto.Keys.Live, one sql.Db layer,
-    vein.cache.Store.Live, vein.job.Queue.Db, vein.mail.Delivery.Live,
-    vein.storage.Blobs.Live, vein.i18n.Catalog.Live, vein.assets.Manifest.Live,
-    Site.Web                                the composition root layer
-  run the command
+    std.sys.Host, log sink, vein.crypto.Keys.Live(vein.key_ring(credentials)), one sql.Db layer,
+    vein.cache.Store.Memory (or .Db, .Redis), vein.job.Queue.Db,
+    vein.mail.Delivery.File (or .Smtp), vein.storage.Blobs.Disk (or .S3),
+    vein.i18n.Catalog.Live, vein.assets.Manifest.Live, vein.web.SessionStore.Cookie,
+    Site.Web                                the composition root layer (an http.App)
+    http.Exchange.FromApp, http.Ticker.None, http.SseHub.None
+                                            the process root (ruling S4); with live updates
+                                            Site.Root, Site.Tick, http.SseHub.Memory (section 7)
+  run the command                          serve: vein.web.serve over the root http.Exchange
 
 Site.Web.handle(request)                   app/site.blood, generated, ~40 lines
   before routing           host guard, force TLS, static files, method override
@@ -243,7 +247,7 @@ developer can read and edit. Nothing is registered at run time.
 | Active Model | `vein.model` | Errors, validation, normalisation, field access for forms, naming |
 | Active Record | `vein.record` | Model derive, create/patch/destroy, relations, migrations, schema checks |
 | Action Pack | `vein.web` | Visit (session, flash, cookies, CSRF), parameters, pipeline, redirects, formats |
-| Active Record's web integration | `vein.web.record` | The bridge: record failures to responses, the per-request query budget |
+| Active Record's web integration | `vein.web.record` | The bridge: record failures to responses. The per-request query budget is upstream's `sql.QueryBudget`, provided in `Site.Web` from `vein.web.Config.query_budget` |
 | Action View | `vein.html`, `vein.view` | Markup tagged string; tag, form, URL, text, number and date helpers |
 | Template files (ERB's role) | `vein.template` | The compiler from `.vein` template files to Blood view functions; used by the `vein` tool, never at run time |
 | Propshaft, Importmap | `vein.assets` | Digests, manifest, import map, embedding |
@@ -285,9 +289,9 @@ foundations stay at `caps: []` or close to it.
 vein/                              the Vein workspace (this folder, named blood-rails until D9's rename)
   workspace.blood                  members, toolchain pin "0.0.22", grants
   AGENTS.md                        rules for agents, 8 KiB limit like upstream
-  blood-lint.json                  {"lexicon": true}
+  blood-lint.json                  {"lexicon": true, "allow": ["unused_needs", "unused_fails"]}
   pkg/vein/                        package "vein"
-  pkg/vein/<child>/                package "vein.<child>", own package.blood, README.md
+  pkg/vein/<child>/                package "vein.<child>", own package.blood (README.md from WP-42)
   apps/vein/                       package "veincli", entry "veincli.main", binary "vein"
   tools/vein-check/                dependency, capability and convention checks, in Blood
   tools/vein-accept/               the end-to-end acceptance tool, in Blood
@@ -314,6 +318,7 @@ blog/
   app/
     site.blood             root service Site, its layer, the Site.Web composition root
     jobs.blood             enum Jobs and Jobs.run
+    test_layers.blood      the documented provide list tests copy (section 9.15)
     controllers/posts.blood
     models/post.blood
     views/layouts/application.html.vein
@@ -494,8 +499,9 @@ What each Rails idea became:
 | Integration tests | `provide { ...layers... } { http.call(.Get, "/posts") }`: no socket, no port. |
 
 Request state travels like this: `vein.web.Visit.open` decodes the cookies into a
-`Shared<Mutex<Visit.State>>`; the request layer hands controllers narrow services over that
-state; after the action, `vein.web.finish` reads the state back and writes `Set-Cookie`. An
+`Shared<Mutex<Visit.State>>`; the request layers (`Session.Live`, `Flash.Live`, `Cookies.Live`,
+`Csrf.Live`, `Current.Live`, each over `visit.share()`, ruling P31) hand controllers narrow
+services over that state; after the action, `vein.web.finish` reads the state back and writes `Set-Cookie`. An
 action that only reads the database never mentions the session, and its signature says so.
 
 Generators edit `app/site.blood` and `main.blood` at marked anchors (`// vein:mounts`,
@@ -518,8 +524,8 @@ pub struct Post {
     pub body: str
     pub published: bool
     pub lock_version: i64
-    pub created_at: std.time.Timestamp
-    pub updated_at: std.time.Timestamp
+    pub created_at: vein.record.Time
+    pub updated_at: vein.record.Time
 }
 
 @derive(vein.record.Draft, vein.model.Validate, vein.web.Params)
@@ -584,10 +590,12 @@ pub fn publish(id: i64) -> Post needs { sql.Db, std.sys.Clock, vein.job.Queue } 
 
 ```blood
 test "a published post appears on the index" {
-    provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(blog.test_db()), vein.crypto.Keys.Fixed,
-              vein.job.Queue.Memory, vein.mail.Delivery.Memory, blog.Site.Web(blog.test_config()) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.MemoryWith(blog.test_db()),
+              vein.crypto.Keys.Fixed, vein.job.Queue.Memory, vein.mail.Delivery.Memory,
+              blog.Site.Web(blog.test_config()) } {
         let _ = Post.create(Post.Draft { title: "Hello", published: true })?
-        let page = vein.testing.Browser.new().get("/posts")
+        let browser = vein.testing.Browser.new()?
+        let page = browser.get("/posts")
         assert page.status == 200
         assert vein.testing.select(page, "article h1").text() == "Hello"
     }
@@ -611,7 +619,10 @@ Seams and names are in the contracts document.
   the environment for settings. Invalid or missing keys are reported together, with secrets
   redacted, before the server binds.
 - Credentials are one TOML document sealed with AES-256-GCM through `vein.crypto`, stored as
-  `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`.
+  `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`. The
+  kernel opens the file with that key directly (`vein.crypto.MasterKey.open`), because the
+  `Keys` service is not running yet: its rotation list (`secret_key_base`, then
+  `secret_key_base_previous`) comes from the decrypted credentials through `vein.key_ring`.
   `vein credentials edit` opens the plaintext in `$EDITOR` from a private temporary file;
   `<app> credentials fetch KEY` prints one value for deploy scripts.
 - `vein.Command` parses the app binary's admin commands with `std.cli` derives.
@@ -642,7 +653,8 @@ comparison.
   name or a checksum) may use `std.crypto` or `std.hash` directly. `tools/vein-check` enforces
   the rule by a list of allowed `std.crypto` functions outside `vein.crypto`. Replacing the
   backend later means writing one new layer.
-- The package README and every generated app's README state that the primitives are unaudited.
+- The package README (written by WP-42) and every generated app's README state that the
+  primitives are unaudited.
 
 ### 9.4 `vein.html` and `vein.view`
 
@@ -650,7 +662,8 @@ comparison.
 `Markup` type, its own escaper, and a few combinators (`join` over a list, `empty`, `when`).
 `Markup` can only be built by the tagged string, the combinators, the helpers in Vein packages,
 or the explicit `Markup.raw_trusted`. `vein.web.html(status, markup)` turns it into a response
-at the edge; that is the only place upstream's `http.SafeHtml` appears.
+at the edge: it builds the `http.Response` directly, with the HTML content type and the markup's
+text as the body. Vein does not use upstream's `http.SafeHtml`.
 
 The builder tracks where it is in the literal text with a small state machine: element text,
 inside a tag, inside a double-quoted attribute value, inside `script` or `style`. Rules:
@@ -675,15 +688,18 @@ omission is the second line of defence.
   come from the derived `vein.model.Fields` trait, not reflection. Forms always include the CSRF
   token and the method-override field.
 - Text, numbers, dates: `simple_format`, `truncate`, `pluralize`, `number_to_currency`,
-  `number_to_human_size`, `time_ago_in_words`, `l` (localise).
+  `number_to_human_size`, `time_ago_in_words`, `l` (localise). `l` is not yet a seam: the
+  contracts have `vein.i18n.l_date` and `l_time`, and WP-25 adds the view helper over them
+  through the lead (ruling P52).
 - `vein.view.Page` is the explicit view context: title, flash messages, CSRF token, current
   path, CSP nonce, and named content slots a view fills for its layout.
 - Layouts and partials are functions. A collection is `vein.html.join(posts) { p => row(p) }`.
 - Fragment caching is `vein.view.cached(key, ttl) { => markup }` over `vein.cache.Store`.
 - `markdown(text)` renders through the `md` package into sanitised markup.
 
-Differences from Rails: no template files, no implicit rendering by action name, no instance
-variables shared with the view. A view receives exactly its parameters.
+Differences from Rails: templates are compiled into functions before the build and never read
+at run time, no implicit rendering by action name, no instance variables shared with the view.
+A view receives exactly its parameters.
 
 **Template files (`vein.template`).** The default way to write a view (D11). Blood cannot embed
 a file (F9), so the `vein` tool compiles each template into a Blood function under `gen/views/`
@@ -725,8 +741,10 @@ loops between the calls and get the same escaping.
 - `vein.zone` loads named zones from the OS database through the `time` package (D5), caches
   them, and falls back to UTC with a logged warning if the database is absent. It adds calendar
   periods (`months(1)`, `days(3)`) that are distinct from fixed `std.time.Duration`, and helpers
-  such as `beginning_of_day`, `end_of_month`, `ago`, `from_now`. A `Zone` service carries the
-  current zone the same way `Locale` carries the locale.
+  such as `beginning_of_day`, `end_of_day`, `beginning_of_month`, `end_of_month`, `ago`,
+  `from_now`. A `Zone` service carries the current zone the same way `Locale` carries the
+  locale. Not yet seams (ruling P52): `end_of_month`, and the `std.Log` that the warning needs
+  in `Zones.System`'s `needs`; WP-16 adds both through the lead.
 - Timestamps are stored in UTC. Zones apply only when formatting or parsing user input.
 
 ### 9.6 `vein.model`
@@ -750,7 +768,10 @@ Builds on `sql`; it adds lifecycle, relations and schema management.
 
 **Lifecycle.**
 `create<T, D>(draft)`: normalise, validate, insert with `created_at`/`updated_at`, return the
-row through `INSERT ... RETURNING`.
+row through `INSERT ... RETURNING`. Timestamp columns are `vein.record.Time` (UTC nanoseconds
+over `i64`, with conversions to and from `std.time.Timestamp`), because `sql.Table` refuses a
+`std.time.Timestamp` field and Vein cannot add the impl for a type it does not own (F16,
+ruling P47). `vein.storage.Blob` keeps a plain `i64`: storage does not depend on record.
 `patch<T, P>(row, changes)`: validate, write only changed columns, bump `updated_at`, and when
 the table has `lock_version`, add `WHERE lock_version = ?` and increment it; zero rows changed
 means `Error.Stale`.
@@ -805,6 +826,8 @@ Enums stored as text or integer (`@derive(vein.record.Enum)`); `Sealed` columns 
 ciphertext and are opened explicitly with `needs { vein.crypto.Keys }`; signed ids; bulk
 `insert_all` and `upsert_all` over `sql.insert_many`; pessimistic `lock()`; `touch`;
 per-call database selection for replicas by providing a different `sql.Db` layer around a call.
+The `Enum` derive, `insert_all` and `upsert_all` are not yet seams; WP-37 adds them to contracts
+section 11 through the lead (ruling P52).
 
 Differences from Rails: no lazy loading, no side-effect callbacks, no runtime schema reflection,
 no single-table inheritance (use an `enum` column), no polymorphic association magic (an `enum`
@@ -1114,7 +1137,9 @@ connection (F10). Version 1 behaviour:
 `std.Log` is the only logging and event interface. Development logs readable lines to stderr;
 production logs JSON lines. Stable targets: `vein.web.request`, `vein.record.query`,
 `vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
-`vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.error`. Every record
+`vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.i18n.missing`,
+`vein.error`; contracts section 24 lists each target's level and fields. `vein.record.slow` is
+not in that table yet: WP-20 adds its row when it wires `sql.SlowLog` (ruling P52). Every record
 within a request carries the request id through a span. Metrics and tracing exporters
 (`metrics`, `otel`) are extension points outside the approved list until those packages mature.
 

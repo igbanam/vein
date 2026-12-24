@@ -1,6 +1,6 @@
 # Vein: package contracts
 
-Status: draft for owner approval, companion to `2026-12-24-vein-design.md`
+Status: frozen at wave 0, compiling; companion to `2026-12-24-vein-design.md`
 Date: 2026-12-24
 
 This document lists the seams between packages: manifests, services, layers, core types, error
@@ -10,11 +10,10 @@ enums and derives. Parallel work packages code against these and nothing else.
 
 - **Names and shapes are normative.** Service names, operation names, layer names, type names,
   error variants and derive names are the contract.
-- **Signatures are the intended shape, not yet compiled.** Work package WP-02 lands every seam
-  here as compiling Blood with stub layers, before fan-out. If the compiler refuses a shape,
-  WP-02 records a ruling in `plans/wp/ledger.md` and updates this file in the same commit.
-  WP-04 may amend seams once more after the runtime spikes. After wave 0, this file changes
-  only by a lead ruling.
+- **Signatures compile.** WP-02 landed every seam here as compiling Blood with stub layers,
+  and WP-04 amended seams after the runtime spikes; where the compiler refused a shape, the
+  ruling is in `plans/wp/ledger.md`. The file is frozen at the end of wave 0 and changes only
+  by a lead ruling.
 - Everything follows the Blood style guide and Lexicon: `pub`/`priv` on every item, effects
   after the return type, `Service.Impl` layer names, one `Error` per package, `Options` for
   per-call choices and `Config` for long-lived settings, `mut out` last on sinks, no `get_`
@@ -126,6 +125,9 @@ pub layer Secrets.Memory(move pairs: Vec<(str, str)>): Secrets
 pub fn credentials_open(root: str, key: vein.crypto.MasterKey) -> str needs { std.sys.Fs } fails { Error }
 pub fn credentials_save(root: str, key: vein.crypto.MasterKey, plain: str) needs { std.sys.Fs, std.sys.Random } fails { Error }
 pub fn master_key(root: str) -> vein.crypto.MasterKey needs { std.sys.Fs, std.sys.Env } fails { Error }
+/// The rotation list for `vein.crypto.Keys.Live`, from the text `credentials_open` returns:
+/// `secret_key_base` first, then `secret_key_base_previous` in order (ruling P44).
+pub fn key_ring(credentials: str) -> Vec<vein.crypto.MasterKey> fails { Error }
 
 /// The admin commands every app binary answers.
 @derive(cli.Command)
@@ -152,6 +154,13 @@ pub enum CredentialsCommand { Show, Fetch(FetchArgs) }
 pub struct FetchArgs { @cli.Command(positional: true) pub key: str }
 pub fn Command.parse(args: [std.bytes.Bytes]) -> Command fails { cli.Usage }
 ```
+
+The kernel decrypts credentials with the key directly: `credentials_open` reads
+`config/credentials.enc` and opens it with `vein.crypto.MasterKey.open(key, "vein.credentials",
+...)`; `credentials_save` seals with `MasterKey.seal` under the same purpose. No `Keys` layer
+exists yet at that point, because `Keys.Live` takes its keys from the credentials: `main` reads
+the master key, opens the credentials, and passes `key_ring(credentials)` to `Keys.Live`
+(ruling P44).
 
 The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
 its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
@@ -202,6 +211,12 @@ pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
+/// A key from secret text of at least 32 bytes (`secret_key_base`): HKDF-SHA-256; shorter fails `WeakSecret`.
+pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
+/// Key-direct AEAD for the kernel's credentials file, before any `Keys` layer exists (ruling P44).
+/// Same format as `Keys.seal`; the key is borrowed, never moved.
+pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
+pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
@@ -392,8 +407,10 @@ namespace vein.i18n
 pub enum Error { BadLocaleFile { path: str, at: u64 }, BadTag { tag: str } }
 
 /// A validated BCP 47 language tag ("en", "pt-BR").
+@derive(Eq, Show)
 pub struct Tag { priv text: str }
 pub fn Tag.parse(text: str) -> Tag fails { Error }
+pub fn Tag.as_str(t: Tag) -> view str                                    // the hidden field's accessor (F18)
 
 @derive(Copy, Eq, Show)
 pub enum Plural { Zero, One, Two, Few, Many, Other }
@@ -509,8 +526,19 @@ pub enum Error {
     Database(sql.Error)
 }
 
+/// A UTC instant as a column value: nanoseconds since the epoch (ruling P47). `sql.Table`
+/// refuses a `std.time.Timestamp` field, and neither type is Vein's, so models use this.
+@derive(Copy, Eq, Show)
+pub struct Time { pub ns: i64 }
+pub fn Time.from_timestamp(t: std.time.Timestamp) -> Time
+pub fn Time.to_timestamp(t: Time) -> std.time.Timestamp
+pub fn Time.now() -> Time needs { std.sys.Clock }
+impl sql.ToVal for Time
+impl sql.FromVal for Time
+impl sql.Param for Time
+
 pub struct ModelAttrs {
-    pub timestamps: bool = true        // created_at, updated_at
+    pub timestamps: bool = true        // created_at, updated_at, both `Time`
     pub lock: bool = false             // lock_version
     pub unique: str = ""               // "index_name:field,index_name:field"
 }
@@ -639,6 +667,7 @@ namespace vein.web
 
 pub enum Error { BadParams { issues: Vec<str> }, Forbidden, TooLarge, CookieOverflow }
 impl http.Status for Error                           // 400, 403, 413, 500 in that order
+// A failed CSRF check is not an `Error`: `Visit.refusal` answers it with 422 (design 9.8).
 
 pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
@@ -658,6 +687,7 @@ pub struct Config {
     pub json_errors: bool = false                    // always answer errors as JSON (API-only apps)
     pub diagnostics: bool = false                    // detailed error pages (development)
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
+    pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
@@ -710,7 +740,7 @@ pub struct Visit.State { priv ... }
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
-/// A response to send instead of dispatching (failed CSRF check).
+/// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag
 // The live layers, one per service, each over the same `Visit.share()` handle.
@@ -747,6 +777,7 @@ pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> h
 
 // Parameters
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
+@derive(Copy)
 pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub max_bytes: u64 = 8_388_608 }
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }
@@ -1262,15 +1293,15 @@ packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upst
 | Package | Used |
 |---|---|
 | `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only); supporting types the inventory names to call the above: `Query`, `ServeOptions`, `WireRequest`, `Precondition`, `SseFrame`, `WsDecoded`, `OpenedResponse`, `ClientError`, `ClientRequest`, `CompletedBody`, `TickAction`, `BoundServer`, `WorkerLane`, `PipeLane`, `SseHubConfig`; `App`, `Body`, `CorsConfig`, `RouteConflict`; the server's root `Exchange`, `Exchange.FromApp`, `Ticker`, `RequestMeta`, `Outcome`, `BoundServer.run_on_signals`, `SseHub.Memory` (Task 12, ruling P40) |
-| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch`, `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
+| `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; the column-value traits `ToVal`, `FromVal`, `Param` (`vein.record.Time` implements all three); `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch` (`sql.FieldPatch<T>`, four states: `std.FieldPatch`'s three and `.Default`), `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
 | `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch`, `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `os.args`, `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
 | `time` | `TimeZone`, `load_system`, `TzError` (supporting) |
 | `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
-| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. The owning work package adds the symbols it calls to this table, to `symbols()` and to the inventory in the same commit. |
+| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
-The inventory and this table agree in both directions (ruling P43): every upstream name the inventory names is in `symbols()` and in a row above, and every `symbols()` path is named in the inventory. A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the owning work package when it first calls the symbol.
+The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
 
 ## 27. `vein.template`
 
@@ -1319,8 +1350,10 @@ holding only a `<% %>` or `<%# %>` tag emits no text. The generated function cal
 
 ## 26. `tools/vein-upstream` data
 
-Repository tooling, not a package apps depend on. Its three tables are data in Blood, kept
-beside the tool and changed in the same commit as the design text they mirror.
+Repository tooling, not a package apps depend on. Its four tables (facts, calls, stand-ins,
+symbols) are data in Blood, kept beside the tool and changed in the same commit as the design
+text they mirror. A change to the facts or the symbols also re-records the pinned baseline
+(section 25).
 
 ```blood
 namespace vein_upstream
@@ -1363,13 +1396,18 @@ pub struct Baseline {
     pub caps: Vec<(str, str)>              // first-party package, capabilities it asks for
     pub probes: Vec<ProbeResult>
     pub guides: Vec<(str, str)>            // topic, SHA-256 of its text
+    pub packages: Vec<(str, str)> = []     // Blood's own package, its description; empty when not recorded
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Class { Break, Capability, FactFlipped, StandInOvertaken, Convention }
 
 @derive(std.Json)
 pub struct Finding { pub class: Class, pub subject: str, pub before: str, pub after: str, pub touches: Vec<str> }
+
+/// What `diff` answers: the findings, and one line per thing it could not compare (a tracked
+/// symbol, fact or package list the older baseline never recorded).
+pub struct Compared { pub findings: Vec<Finding>, pub blocked: Vec<str> }
 ```
 
 Commands: `baseline`, `survey --to VERSION`, `impact`. Reports are written under
