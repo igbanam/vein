@@ -1,0 +1,76 @@
+namespace vein.job
+
+// Names a function without calling it, for the functions that are pending until WP-27 and WP-35.
+priv fn named<T>(f: () -> T fails E) {}
+
+@derive(Copy, std.Json)
+priv struct Ping {
+    priv n: u64
+}
+
+priv fn run_ping(move job: Ping, mut steps: Steps) {}
+
+priv fn step_body(mut c: Cursor) {}
+
+test "the vein.job seam names exist" {
+    let errors: Vec<Error> = [.Database(.Busy), .Encoding, .LeaseLost, .Timeout, .Failed { message: "boom" }]
+    assert errors.len() == 5
+    let options = Options {}
+    assert options.queue == "default"
+    assert options.priority == 0
+    assert options.run_at is .None
+    assert options.key is .None
+    assert options.max_attempts == 5
+    let claim = Claim { id: Id { raw: 1 }, token: 1 }
+    assert claim == Claim { id: Id { raw: 1 }, token: 1 }
+    let claimed = Claimed { claim, payload: "{}", attempt: 1, cursor: .None }
+    assert claimed.attempt == 1
+    let config = WorkerConfig {}
+    assert config.queues.len() == 1
+    assert config.lease == std.time.seconds(300)
+    assert config.poll == std.time.seconds(1)
+    assert config.shutdown == std.time.seconds(25)
+    let recurring = Recurring { name: "nightly", cron: "0 3 * * *", payload: "{}", options: Options {} }
+    let steps = Steps { claim, cursor: .None }
+    let cursor = Cursor { claim, step: "first", position: .None }
+    named { => schema_sql(.Sqlite) }
+    named { => cursor.position() }
+    provide { Queue.Null, std.sys.Clock.Fixed, std.sys.Signals.Test, std.Log.Null } {
+        named { => try Queue.push(Envelope { payload: "{}", options: Options {} }) }
+        named { => try Queue.claim(["default"], std.time.seconds(60)) }
+        named { => try Queue.complete(claim) }
+        named { => try Queue.retry(claim, std.time.seconds(1), "later") }
+        named { => try Queue.discard(claim, "gone") }
+        named { => try Queue.extend(claim, std.time.seconds(60)) }
+        named { => try Queue.checkpoint(claim, []) }
+        named { => try enqueue(Ping { n: 1 }) }
+        named { => try work(config, run_ping) }
+        named { => try steps.run("first", step_body) }
+        named { => try cursor.advance(1) }
+        named { => try schedule([recurring.clone()]) }
+    }
+}
+
+test "the null queue accepts and holds nothing" {
+    provide { vein.job.Queue.Null } {
+        assert vein.job.Queue.push(vein.job.Envelope { payload: "{}", options: vein.job.Options {} })? is .None
+    }
+}
+
+test "the null queue has no job to claim" {
+    provide { Queue.Null } {
+        Queue.push(Envelope { payload: "{}", options: Options {} })?
+        assert Queue.claim(["default"], std.time.seconds(60))? is .None
+    }
+}
+
+test "the null queue refuses a claim it never gave" {
+    provide { Queue.Null } {
+        let claim = Claim { id: Id { raw: 1 }, token: 1 }
+        assert (try Queue.complete(claim)) is .Err(.LeaseLost)
+        assert (try Queue.retry(claim, std.time.seconds(1), "later")) is .Err(.LeaseLost)
+        assert (try Queue.discard(claim, "gone")) is .Err(.LeaseLost)
+        assert (try Queue.extend(claim, std.time.seconds(60))) is .Err(.LeaseLost)
+        assert (try Queue.checkpoint(claim, [])) is .Err(.LeaseLost)
+    }
+}

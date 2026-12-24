@@ -857,11 +857,11 @@ pub struct Table { priv ... }
 pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: [u8] }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
 
-pub struct Built { pub files: u64, pub bytes: u64 }
+@derive(Copy) pub struct Built { pub files: u64, pub bytes: u64 }
 pub fn build(source_dir: str, public_dir: str, importmap_path: str) -> Built needs { std.sys.Fs } fails { Error }
 pub fn clean(public_dir: str, keep: u64) needs { std.sys.Fs } fails { Error }
 /// Blood source declaring an `[Embedded]` table for `Manifest.Embedded`.
-pub fn embed_source(public_dir: str, namespace: str) -> str needs { std.sys.Fs } fails { Error }
+pub fn embed_source(public_dir: str, r#namespace: str) -> str needs { std.sys.Fs } fails { Error }
 ```
 
 File digests are plain SHA-256, which the crypto rule allows outside `vein.crypto`.
@@ -891,7 +891,7 @@ namespace vein.mail
 
 pub enum Error { BadAddress { text: str }, Rejected { code: u16 }, Transport, Timeout, TooLarge }
 
-pub struct Address { pub email: str, pub name: str = "" }
+@derive(std.Json) pub struct Address { pub email: str, pub name: str = "" }
 pub fn Address.parse(text: str) -> Address fails { Error }
 
 @derive(std.Json)
@@ -905,9 +905,10 @@ pub struct Message {
     pub text: Option<str> = .None
     pub html: Option<str> = .None                 // rendered markup, from `Markup.into_str`
     pub attachments: Vec<Attachment> = []
-    pub headers: Vec<(str, str)> = []
+    pub headers: Vec<Header> = []
 }
-pub struct Attachment { pub filename: str, pub content_type: str, pub bytes: Vec<u8>, pub inline: bool = false }
+@derive(std.Json) pub struct Header { pub name: str, pub value: str }
+@derive(std.Json) pub struct Attachment { pub filename: str, pub content_type: str, pub bytes: Vec<u8>, pub inline: bool = false }
 pub fn Message.with_html(move m: Message, move body: vein.html.Markup) -> Message
 pub fn Message.encode(m: Message, message_id: str, date: std.time.Timestamp) -> Vec<u8> fails { Error }
 
@@ -930,7 +931,7 @@ namespace vein.job
 
 pub enum Error { Database(sql.Error), Encoding, LeaseLost, Timeout, Failed { message: str } }
 
-@derive(Copy, Eq, Hash, Show) pub struct JobId { priv raw: i64 }
+@derive(Copy, Eq, Hash, Show) pub struct Id { priv raw: i64 }
 
 pub struct Options {
     pub queue: str = "default"
@@ -944,11 +945,11 @@ pub struct Options {
 pub struct Envelope { pub payload: str, pub options: Options }
 
 /// Proof of a live claim. `token` is the fencing token.
-@derive(Copy, Eq, Show) pub struct Claim { pub id: JobId, pub token: i64 }
+@derive(Copy, Eq, Show) pub struct Claim { pub id: Id, pub token: i64 }
 pub struct Claimed { pub claim: Claim, pub payload: str, pub attempt: u32, pub cursor: Option<Vec<u8>> }
 
 pub service Queue {
-    fn push(move job: Envelope) -> Option<JobId> fails { Error }        // None when `key` already queued
+    fn push(move job: Envelope) -> Option<Id> fails { Error }           // None when `key` already queued
     /// Atomically claim the next ready job on `queues`, leased for `lease`.
     fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error }
     fn complete(claim: Claim) fails { Error }                           // LeaseLost on a stale token
@@ -959,20 +960,20 @@ pub service Queue {
 }
 pub layer Queue.Db: Queue needs { sql.Db }
 pub layer Queue.Memory: Queue, Queue.MemoryControl
-pub layer Queue.Null: Queue
+pub layer Queue.Null: Queue      // push and claim answer None; operations on a claim fail LeaseLost
 pub service Queue.MemoryControl { fn pending() -> Vec<Envelope>; fn clear() }
 
-pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<JobId> needs { Queue, std.Log } fails { Error }
+pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id> needs { Queue, std.Log } fails { Error }
 
 pub struct WorkerConfig {
     pub queues: Vec<str> = ["default"]
-    pub lease: std.time.Duration                  // default 5 minutes
-    pub poll: std.time.Duration                   // default 1 second
-    pub shutdown: std.time.Duration               // default 25 seconds
+    pub lease: std.time.Duration = std.time.seconds(300)
+    pub poll: std.time.Duration = std.time.seconds(1)
+    pub shutdown: std.time.Duration = std.time.seconds(25)
 }
 /// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`.
 pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
-    needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
+    needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
 /// Resumable steps inside one job (continuations).
 pub struct Steps { priv ... }
