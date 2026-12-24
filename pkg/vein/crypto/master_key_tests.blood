@@ -1,0 +1,108 @@
+namespace vein.crypto
+
+priv const KEY_HEX: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+/// What `MasterKey.from_hex` answers for `hex`: its error, or `.None` for a key (then wiped).
+priv fn hex_error(hex: str) -> Option<Error> {
+    let k = MasterKey.from_hex(hex) catch { e => return .Some(e) }
+    k.wipe()
+    .None
+}
+
+/// What `MasterKey.from_secret` answers for `secret`: its error, or `.None` for a key.
+priv fn secret_error(secret: [u8]) -> Option<Error> {
+    let k = MasterKey.from_secret(secret) catch { e => return .Some(e) }
+    k.wipe()
+    .None
+}
+
+/// A key from a secret the test wrote itself; anything else is a broken test and traps.
+priv fn secret_key(secret: [u8]) -> MasterKey {
+    MasterKey.from_secret(secret) catch {
+        e => {
+            assert false
+            MasterKey { bytes: std.crypto.Secret.new([0; 32]) }
+        }
+    }
+}
+
+test "a master key reads from 64 hex digits and nothing else" {
+    assert hex_error(KEY_HEX).is_none()
+    assert hex_error(KEY_HEX.replace("a", "A")).is_none()
+    assert hex_error(KEY_HEX.replace("1f", "1")) is .Some(.Malformed)
+    let long = KEY_HEX.clone()
+    long.push("0")
+    assert hex_error(long) is .Some(.Malformed)
+    assert hex_error(KEY_HEX.replace("00", "zz")) is .Some(.Malformed)
+    assert hex_error(KEY_HEX.replace("00", " 0")) is .Some(.Malformed)
+    assert hex_error("") is .Some(.Malformed)
+}
+
+test "a secret shorter than 32 bytes is too weak to be a key" {
+    let weak: Vec<u8> = []
+    for i in 0..31 { weak.push(7) }
+    assert secret_error(weak) is .Some(.WeakSecret)
+    weak.push(7)
+    assert secret_error(weak).is_none()
+}
+
+test "a key seals and opens the credentials without a Keys layer" {
+    let k = key(KEY_HEX)
+    let sealed = provide { std.sys.Random.Live } { k.seal("credentials", std.bytes.of_str("db: secret")) }
+    assert (k.open("credentials", sealed) ?? []) == std.bytes.of_str("db: secret")
+    assert (try k.open("other", sealed)).err() is .Some(.BadSignature)
+    k.wipe()
+    let other = key(KEY_HEX.replace("1f", "1e"))
+    assert (try other.open("credentials", sealed)).err() is .Some(.BadSignature)
+    assert (try other.open("credentials", [1, 2, 3])).err() is .Some(.Malformed)
+    other.wipe()
+}
+
+test "a key seals in the format the live keys open" {
+    let k = key(KEY_HEX)
+    let sealed = provide { std.sys.Random.Live } { k.seal("credentials", std.bytes.of_str("x")) }
+    k.wipe()
+    provide { Keys.Live(ring_of([KEY_HEX])), std.sys.Random.Live } {
+        assert Keys.open("credentials", sealed, [])? == std.bytes.of_str("x")
+    }
+}
+
+test "the fixed keys seal under the master key of 32 bytes 0x2a" {
+    let sealed = provide { Keys.Fixed } { Keys.seal("p", std.bytes.of_str("x"), []) }
+    let k = key(FIXED_KEY)
+    assert (k.open("p", sealed) ?? []) == std.bytes.of_str("x")
+    k.wipe()
+}
+
+test "a key from a secret is stable" {
+    let secret = std.bytes.of_str("a secret_key_base of at least thirty-two bytes")
+    let a = secret_key(secret)
+    let b = secret_key(secret)
+    let sealed = provide { std.sys.Random.Live } { a.seal("p", std.bytes.of_str("x")) }
+    assert (b.open("p", sealed) ?? []) == std.bytes.of_str("x")
+    a.wipe()
+    b.wipe()
+}
+
+test "generated keys differ" {
+    provide { std.sys.Random.Live } {
+        let a = MasterKey.generate()
+        let b = MasterKey.generate()
+        let sealed = a.seal("p", std.bytes.of_str("x"))
+        assert (try b.open("p", sealed)).err() is .Some(.BadSignature)
+        assert (a.open("p", sealed) ?? []) == std.bytes.of_str("x")
+        a.wipe()
+        b.wipe()
+    }
+}
+
+test "a key's seal binds its version byte into the associated data" {
+    let k = key(KEY_HEX)
+    let sealing = subkey(prk_of(k), "seal/", "credentials")
+    let plain = std.bytes.of_str("db: secret")
+    let good = sealed_with_gcm_aad(sealing, plain, [1])
+    let unbound = sealed_with_gcm_aad(sealing, plain, [])
+    assert (k.open("credentials", good) ?? []) == plain
+    assert (try k.open("credentials", unbound)).err() is .Some(.BadSignature)
+    k.wipe()
+}
