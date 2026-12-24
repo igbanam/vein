@@ -61,10 +61,32 @@ The white-space guard first survived: the scheme check fails closed, so without 
   ("allocator checks require native execution"), as recorded for WP-14a in `plans/upstream.md`.
   The other 60 tests run and pass.
 
-## Left for later
+## Fix round 1
 
-- The never-kept lists are the brief's. A policy that lists `frame`, `frameset`, `applet` or
-  `portal`, or the browser raw-text elements `xmp`, `plaintext`, `noembed`, `noframes`, gets them;
-  text and attributes stay escaped, so this is no markup injection, but `plaintext` swallows the
-  rest of a page. `srcset` and `ping` are not URL attributes in the brief's list; a policy listing
-  them keeps any value. Raised with the lead in the report.
+Lead rulings applied: W1-14 (the CDATA row's value `]]&gt;ok` is accepted), W1-15 (`frame
+frameset applet portal xmp plaintext noembed noframes` join the never-kept elements; `srcset` and
+`ping` join the never-kept attributes), W1-16 (`class` leaves `Policy.basic()`), W1-17
+(`javascript`, `vbscript` and `data` are refused whatever a policy lists; `URL_ATTRS` gains
+`xlink:href longdesc usemap lowsrc dynsrc manifest codebase formaction imagesrcset`).
+
+Ruling: the open-element stack keeps a map from a name to the position of its innermost open element, and for each position the position of the next open element below it with the same name; an implied end or an end tag looks up its name and the stop names (at most eight) instead of walking the stack — the security review measured `sanitize` at over 30 s on 2.4 MB of `<li>` under 240 open elements, because every `<li>`, `<p>`, `<dd>`, `<dt>` and every end tag walked the stack — a map lookup per tag costs O(name length); the trees table, its new `dl`-inside-`dt` row and every parser test give the same trees.
+
+Ruling: markup the parser refuses comes back as one text node, written with only `& < >` escaped (the way `write_allowed` writes text), not as `vein.html.escape(html)` as the task brief said — `escape` also writes `&quot;` and `&#39;`, which a second `sanitize` turns back into raw quotes, so the fallback was not idempotent (task review) — none for safety: quotes are harmless in element content, and the output is only safe in element content anyway (see the `///` comment).
+
+Hand-off to WP-25 (`vein.view.sanitize`, `vein.view` text helpers): add a conformance test that `vein.dom.strip_tags` output goes through normal escaping (a `vein.html` hole or `vein.html.escape`), never `Markup.raw_trusted` — `strip_tags("&lt;script&gt;")` is `<script>`.
+
+The two-pass guarantee rests on `parse(write(T)) == T` for markup the writer wrote. It is pinned by WP-14a's trees table and property test on `Document.to_html`, and now by the test "the sanitiser's two passes rest on writing then reading its own output giving the same tree", which reads back every expected output of the bypass table.
+
+### Fix round 1 mutation checks
+
+| Guard removed | Tests that fail |
+|---|---|
+| stop check in `close_named` | both trees table tests; both bypass table tests; both deep-list sanitise tests |
+| stop check for `dt`/`dd` | both trees table tests (after the new `dl`-inside-`dt` row; it survived before) |
+| `nearest` reset on pop | both trees table tests; "selectors find elements in document order" |
+| fallback as text (back to `escape`) | markup too deep to read comes back as the whole input written as text; …is unchanged when sanitised again |
+| `class` back in `Policy.basic()` | class is not in the basic policy; the basic policy lists its attributes; the bypass table |
+| the eight new never-kept elements | a policy cannot allow frames, applets, portals or the raw-text elements |
+| `srcset`, `ping` | a policy cannot allow srcset or ping |
+| never-allowed schemes | a policy cannot allow the javascript, vbscript or data schemes |
+| the nine new URL attributes | the further url attributes are checked |
