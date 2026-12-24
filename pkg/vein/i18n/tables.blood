@@ -1,0 +1,277 @@
+namespace vein.i18n
+
+/// The largest locale file `Tables.load_dir` reads, in bytes (1 MiB).
+pub const LOCALE_FILE_MAX_BYTES: u64 = 1048576
+
+/// The deepest nesting of maps and sequences under a locale in a locale file.
+pub const LOCALE_DEPTH_MAX: u64 = 32
+
+/// The longest dotted key, locale included, a locale file may define, in bytes.
+pub const LOCALE_KEY_MAX_BYTES: u64 = 1024
+
+/// The most nodes, aliases expanded, that one locale file may flatten to.
+pub const LOCALE_NODES_MAX: u64 = 100000
+
+/// Loaded translation tables, for `Catalog.Live`.
+///
+/// Texts are keyed by locale and dotted key. The tables are built from a developer's locale
+/// files or generated code, not from request data; lookups are hashed without a secret seed.
+pub struct Tables {
+    // "<tag>.<dotted key>" to text.
+    priv texts: Map<str, str>
+    // Every proper prefix of a key in `texts`, so a key is never both text and a parent.
+    priv parents: Set<str>
+}
+
+/// Reads every `*.yaml` and `*.yml` file directly in `dir` (not below it), in name order.
+///
+/// A file's top-level keys must be language tags; nested maps flatten to dotted keys
+/// (`en.posts.edit`) and sequences to their index (`en.date.month_names.1`). A null item (`~`)
+/// defines nothing, so a Rails-style `[~, January, ...]` starts at 1. A later file replaces a text
+/// an earlier one set. Fails `BadLocaleFile` with the file's path and `at`, the 1-based line where
+/// it is known and 0 otherwise, when the folder cannot be listed, a file cannot be read, is larger
+/// than 1 MiB, is not UTF-8 or not YAML, a top-level key is not a tag, a key is text in one place
+/// and a parent in another, a dotted key passes 1,024 bytes, nesting passes 32 levels or one file
+/// passes 100,000 nodes.
+pub fn Tables.load_dir(dir: str) -> Tables needs { std.sys.Fs } fails { Error } {
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listed else {
+        fail .BadLocaleFile { path: dir.clone(), at: 0 }
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind != .Dir && (entry.name.ends_with(".yaml") || entry.name.ends_with(".yml")) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let tables = empty_tables()
+    for name in names {
+        let path = join_path(dir, name)
+        load_file(mut tables, path)?
+    }
+    tables
+}
+
+/// For generated tables: `(locale, key, text)` triples, a later triple replacing an earlier one.
+/// The locale is taken as written; nothing is checked.
+pub fn Tables.from_entries(entries: [(str, str, str)]) -> Tables {
+    let tables = empty_tables()
+    for entry in entries {
+        let full = std.bytes.Bytes.with_capacity(entry.0.len() + 1 + entry.1.len())
+        full.push_str(entry.0)
+        full.push_byte('.')
+        full.push_str(entry.1)
+        tables.texts.insert(full.into_str_lossy(), entry.2.clone())
+    }
+    tables
+}
+
+priv fn empty_tables() -> Tables {
+    Tables { texts: Map.new(), parents: Set.new() }
+}
+
+// The text at `key` for the canonical tag text `tag`.
+priv fn tables_lookup(tables: Tables, tag: str, key: str) -> Option<str> {
+    let full = std.bytes.Bytes.with_capacity(tag.len() + 1 + key.len())
+    full.push_str(tag)
+    full.push_byte('.')
+    full.push_str(key)
+    tables.texts.lookup(full.into_str_lossy())
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1 + name.len())
+    out.push_str(dir)
+    if !dir.ends_with("/") {
+        out.push_byte('/')
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn bad_file(path: str, at: u64) -> Error {
+    .BadLocaleFile { path: path.clone(), at }
+}
+
+// Reads one locale file into `tables`.
+priv fn load_file(mut tables: Tables, path: str) needs { std.sys.Fs } fails { Error } {
+    let stat = try std.sys.Fs.stat(path)
+    let .Ok(st) = stat else { fail bad_file(path, 0) }
+    if st.len > LOCALE_FILE_MAX_BYTES {
+        fail bad_file(path, 0)
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { fail bad_file(path, 0) }
+    if text.len() > LOCALE_FILE_MAX_BYTES {
+        fail bad_file(path, 0)
+    }
+    load_text(mut tables, path, text)?
+}
+
+// Flattens the YAML `text` of the file at `path` into `tables`.
+priv fn load_text(mut tables: Tables, path: str, text: str) fails { Error } {
+    let parsed = try yaml.parse(text)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(e) => fail bad_file(path, e.line),
+    }
+    let .Some(root) = doc.root_id() else { return }
+    if doc.kind(root) is .Scalar && is_null_scalar(doc, root) {
+        return
+    }
+    if !(doc.kind(root) is .Map) {
+        fail bad_file(path, 0)
+    }
+    let nodes: u64 = 0
+    let .Some(first) = doc.first_child(root) else { return }
+    loop (key_node: NodeIdBox = NodeIdBox { id: first }) {
+        let .Some(value) = doc.next_child(root, key_node.id) else { fail bad_file(path, 0) }
+        let key_text = scalar_key(doc, key_node.id) ?? ""
+        let tag = (try Tag.parse(key_text)).ok()
+        let .Some(tag) = tag else { fail bad_file(path, top_key_line(text, key_text)) }
+        flatten(doc, value, tag.text, 0, mut nodes, mut tables, path)?
+        let .Some(next) = doc.next_child(root, value) else { break }
+        continue(NodeIdBox { id: next })
+    }
+}
+
+// A `yaml.NodeId` carried through a `loop` binding.
+priv struct NodeIdBox {
+    id: yaml.NodeId
+}
+
+// The text of a scalar map key, aliases resolved, or `None` for any other key.
+priv fn scalar_key(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let .Some(target) = doc.resolve(id) else { return .None }
+    if !(doc.kind(target) is .Scalar) {
+        return .None
+    }
+    doc.as_str(target)
+}
+
+// Whether a scalar is YAML's null: plain `~`, `null`, `Null`, `NULL` or empty.
+priv fn is_null_scalar(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if !(doc.scalar_style(id) is .Plain) {
+        return false
+    }
+    let .Some(s) = doc.as_str(id) else { return true }
+    s.is_empty() || s == "~" || s == "null" || s == "Null" || s == "NULL"
+}
+
+// Writes the texts under `node` into `tables`, with `key` the dotted key of `node`.
+priv fn flatten(doc: yaml.Doc, node: yaml.NodeId, key: str, depth: u64, mut nodes: u64, mut tables: Tables, path: str) fails { Error } {
+    nodes += 1
+    if nodes > LOCALE_NODES_MAX || depth > LOCALE_DEPTH_MAX || key.len() > LOCALE_KEY_MAX_BYTES {
+        fail bad_file(path, 0)
+    }
+    let .Some(target) = doc.resolve(node) else { fail bad_file(path, 0) }
+    let kind = doc.kind(target)
+    if kind is .Scalar {
+        if is_null_scalar(doc, target) {
+            return
+        }
+        let text = doc.as_str(target) ?? ""
+        insert_text(mut tables, key, text, path)?
+        return
+    }
+    if kind is .Alias {
+        fail bad_file(path, 0)
+    }
+    let .Some(first) = doc.first_child(target) else { return }
+    if kind is .Map {
+        loop (key_node: NodeIdBox = NodeIdBox { id: first }) {
+            let .Some(value) = doc.next_child(target, key_node.id) else { fail bad_file(path, 0) }
+            let .Some(part) = scalar_key(doc, key_node.id) else { fail bad_file(path, 0) }
+            flatten(doc, value, child_key(key, part), depth + 1, mut nodes, mut tables, path)?
+            let .Some(next) = doc.next_child(target, value) else { break }
+            continue(NodeIdBox { id: next })
+        }
+    } else {
+        loop (item: NodeIdBox = NodeIdBox { id: first }, index: u64 = 0) {
+            let part = std.bytes.Bytes.with_capacity(20)
+            part.push_u64(index)
+            flatten(doc, item.id, child_key(key, part.into_str_lossy()), depth + 1, mut nodes, mut tables, path)?
+            let .Some(next) = doc.next_child(target, item.id) else { break }
+            continue(NodeIdBox { id: next }, index + 1)
+        }
+    }
+}
+
+priv fn child_key(key: str, part: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 1 + part.len())
+    out.push_str(key)
+    out.push_byte('.')
+    out.push_str(part)
+    out.into_str_lossy()
+}
+
+// Sets `key` to `text`, refusing a key that is a parent of another or has a text as a parent.
+priv fn insert_text(mut tables: Tables, key: str, text: str, path: str) fails { Error } {
+    if tables.parents.contains(key) {
+        fail bad_file(path, 0)
+    }
+    for k in 0..key.len() {
+        if key.byte(k) == '.' {
+            let prefix = std.bytes.Bytes.with_capacity(k)
+            prefix.push_str_range(key, 0, k)
+            let p = prefix.into_str_lossy()
+            if tables.texts.contains(p) {
+                fail bad_file(path, 0)
+            }
+            tables.parents.insert(p)
+        }
+    }
+    tables.texts.insert(key.clone(), text.clone())
+}
+
+// The 1-based line of the first top-level key written `key` (plain or quoted) in `text`, or 0.
+priv fn top_key_line(text: str, key: str) -> u64 {
+    if key.is_empty() {
+        return 0
+    }
+    loop (at: u64 = 0, line: u64 = 1) {
+        if at >= text.len() {
+            break 0
+        }
+        if key_at(text, at, key) {
+            break line
+        }
+        let next = (try text.find_from("\n", at)).ok()
+        let .Some(nl) = next else { break 0 }
+        continue(nl + 1, line + 1)
+    }
+}
+
+// Whether a line starting at `at` begins with `key`, bare or quoted, then `:`.
+priv fn key_at(text: str, at: u64, key: str) -> bool {
+    let c = text.byte(at)
+    let quoted = c == '"' || c == '\''
+    let start = if quoted { at + 1 } else { at }
+    if text.len() - start < key.len() {
+        return false
+    }
+    for k in 0..key.len() {
+        if text.byte(start + k) != key.byte(k) {
+            return false
+        }
+    }
+    let after = start + key.len()
+    let close = if quoted { after + 1 } else { after }
+    if quoted && (after >= text.len() || text.byte(after) != c) {
+        return false
+    }
+    loop (k: u64 = close) {
+        if k >= text.len() {
+            break false
+        }
+        let b = text.byte(k)
+        if b == ':' {
+            break true
+        }
+        if b != ' ' && b != '\t' {
+            break false
+        }
+        continue(k + 1)
+    }
+}
