@@ -16,6 +16,9 @@ pub struct Finding { pub class: Class, pub subject: str, pub before: str, pub af
 @derive(std.Json)
 pub struct Survey { pub from: str, pub to: str, pub findings: Vec<Finding>, pub blocked: Vec<str> }
 
+/// The touch that stands for every Vein package (each package folder under `pkg/vein`).
+pub const ALL_PACKAGES: str = "all Vein packages"
+
 /// What an absent symbol's `after` text says.
 priv const ABSENT: str = "(absent)"
 
@@ -89,6 +92,10 @@ priv fn flipped(probe: str, old: ProbeResult, now: ProbeResult, facts: [Fact], c
         if !rests { continue }
         if !touches.contains(call.id) { touches.push(call.id.clone()) }
         for p in call.packages { if !touches.contains(p) { touches.push(p.clone()) } }
+    }
+    for row in fact_reach() {
+        if !ids.contains(row.0) { continue }
+        for p in row.1 { if !touches.contains(p) { touches.push(p.clone()) } }
     }
     let subject = if ids.is_empty() { probe.clone() } else { "${joined(ids, ", ")} $probe" }
     Finding { class: .FactFlipped, subject, before: outcome_text(old), after: outcome_text(now), touches }
@@ -218,6 +225,94 @@ pub fn impact(findings: [Finding]) -> Vec<(str, Vec<str>)> {
         lines.push((p.clone(), subjects))
     }
     lines
+}
+
+/// One upgrade work item: a Vein package, its folder, the work package owning that folder in
+/// `plans/wp_map.yml` ("" when none does), and the subjects of the findings touching it.
+pub struct WorkItem { pub package: str, pub folder: str, pub owner: str, pub subjects: Vec<str> }
+
+/// Pure: one work item per Vein package the findings touch, in name order. `packages` is the
+/// `(folder, name)` table of the workspace; a touch of `ALL_PACKAGES` reaches every package under
+/// `pkg/vein`; call ids are left out.
+pub fn work_items(findings: [Finding], packages: [(str, str)], owners: [(str, str)]) -> Vec<WorkItem> {
+    let expanded = [Finding { class: f.class, subject: f.subject.clone(), before: "", after: "", touches: reached(f, packages) } for f in findings]
+    let items: Vec<WorkItem> = []
+    for (name, subjects) in impact(expanded) {
+        let folder = folder_of(name, packages)
+        items.push(WorkItem { package: name.clone(), folder: folder.clone(), owner: owner_of(folder, owners), subjects: subjects.clone() })
+    }
+    items
+}
+
+/// Pure: the Vein packages one finding reaches.
+priv fn reached(f: Finding, packages: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in f.touches {
+        if is_call_id(t) { continue }
+        if t == ALL_PACKAGES {
+            for (dir, name) in packages {
+                if (dir == "pkg/vein" || dir.starts_with("pkg/vein/")) && !out.contains(name) { out.push(name.clone()) }
+            }
+            continue
+        }
+        if !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Pure: the subjects of findings that reach no package (no touch, or only call ids). They are
+/// the lead's.
+pub fn unrouted(findings: [Finding]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in findings {
+        let routed = false
+        for t in f.touches { if !is_call_id(t) { routed = true } }
+        if !routed { out.push(f.subject.clone()) }
+    }
+    out
+}
+
+/// Pure: `(path, entry id)` for every path in a `paths: [a, b]` line of `plans/wp_map.yml`, under
+/// the top-level `ID:` line above it.
+pub fn owners_of(map: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let id = ""
+    for raw in map.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !raw.starts_with(" ") && line.ends_with(":") {
+            id = line.replace(":", "")
+            continue
+        }
+        if !line.starts_with("paths:") { continue }
+        let list = line.replace("paths:", "").trim().replace("[", "").replace("]", "")
+        for p in list.split(",") {
+            let path = p.trim()
+            if !path.is_empty() { out.push((path.clone(), id.clone())) }
+        }
+    }
+    out
+}
+
+/// Pure: the entry owning `folder`: the one listing the longest path equal to it or above it at a
+/// `/` boundary; "" when none does.
+pub fn owner_of(folder: str, owners: [(str, str)]) -> str {
+    let best = ""
+    let best_len: u64 = 0
+    for (path, id) in owners {
+        if (folder == path || folder.starts_with("$path/")) && path.len() > best_len {
+            best = id.clone()
+            best_len = path.len()
+        }
+    }
+    best
+}
+
+/// Pure: a package's folder from the `(folder, name)` table, else by convention `pkg/` and its
+/// dotted name as a path.
+pub fn folder_of(name: str, packages: [(str, str)]) -> str {
+    for (dir, n) in packages { if n == name { return dir.clone() } }
+    "pkg/${name.replace(".", "/")}"
 }
 
 priv fn is_call_id(t: str) -> bool {
@@ -369,6 +464,10 @@ pub fn names_under(root: str, toolchain: str) -> Result<Vec<str>, str>
     .Ok(names)
 }
 
+/// The workspace folders `blood lint` covers, as the gates run it; a folder the workspace lacks is
+/// left out.
+priv const LINTED: [str; 4] = ["pkg", "apps", "tools", "examples"]
+
 /// The two toolchains of an upgrade.
 pub struct Upgrade { pub from: str, pub to: str }
 
@@ -406,7 +505,12 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     }
     let check = run_tool(copy, ["check"], env, true)
     let check_ok = check.ok && check.text.contains("ok: check")
-    let lint = run_tool(copy, ["lint", "pkg", "apps", "tools", "examples"], env, true)
+    let lint_args: Vec<str> = ["lint"]
+    for folder in LINTED {
+        let present = try { std.sys.Fs.exists(std.path.join(copy, folder))? }
+        if present is .Ok(true) { lint_args.push(folder.clone()) }
+    }
+    let lint = run_tool(copy, lint_args, env, true)
     let lint_ok = lint.text.contains("ok: 0 lint findings")
     let tested = run_tool(copy, ["test"], env, true)
     let (test_outcome, _) = test_verdict(tested.text)

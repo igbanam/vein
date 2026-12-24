@@ -120,3 +120,8 @@ Each spike is a kept probe under `tools/vein-upstream/probes/` with a row in `fa
 - Finding (lead): F17 and F18 rest under no call in `calls()` (C4 lists none since Task 13), so their FactFlipped findings touch nothing and `impact` lists no package for them; add a call link if F18 should route to `vein.record`.
 - Finding (lead): `impact` prints package → subjects; design 10.8 also asks for work-package owners, which needs a package-to-WP table the tool does not have (`plans/wp_map.yml` is YAML).
 - Gates: `blood test tools/vein-upstream/` 53 passed; `blood check` ok; `blood lint pkg apps tools examples` 0 findings; `vein_check` exit 0 (pending 275); `probes` exit 0.
+
+### Task 14 fix round (review findings 1 to 3)
+
+- Ruling: a flip of F18 (another package's `priv` field read is refused) touches all Vein packages, through a new `fact_reach()` table in `calls.blood` (`F18 → all Vein packages`), not a new call row — design 3 says every Vein type that hides a field offers a public accessor, a convention across every package rather than one of the C1 to C23 calls — cost if wrong: an F18 flip opens a work item for every package, most of which need no change. F17 (static files in `http`) reaches `vein.web` through the same table.
+- `impact` now names each package's owning work package from `plans/wp_map.yml` (longest listed path wins: `pkg/vein/web/record` is WP-2C, not WP-22) and always ends with an `Unrouted (n) LEAD:` line for findings that reach no package.

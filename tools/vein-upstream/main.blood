@@ -3,7 +3,7 @@
 /// Vein packages each change touches. The procedure is docs/upgrading-blood.md.
 namespace vein_upstream
 
-priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]\n       blood run vein_upstream.main -- baseline [--toolchain VERSION] [--out FILE] [--symbols FILE]\n       blood run vein_upstream.main -- survey --to VERSION [--from FILE] [--symbols FILE] [--stand-ins FILE]\n       blood run vein_upstream.main -- impact"
+priv const USAGE: str = "usage: blood run vein_upstream.main -- probes [--toolchain VERSION]\n       blood run vein_upstream.main -- baseline [--toolchain VERSION] [--out FILE] [--symbols FILE]\n       blood run vein_upstream.main -- survey --to VERSION [--from FILE] [--symbols FILE] [--stand-ins FILE]\n       blood run vein_upstream.main -- impact [--survey DIR]"
 
 /// The options a command line may carry; each command reads the ones it accepts.
 priv struct Options {
@@ -13,12 +13,13 @@ priv struct Options {
     from: Option<str>
     symbols: Option<str>
     stand_ins: Option<str>
+    survey: Option<str>
 }
 
 /// Pure: the options after the command word, or `.None` when one is unknown to `command`, lacks
 /// its value, or a required one is missing.
 priv fn parse_options(command: str, args: [str]) -> Option<Options> {
-    let o = Options { toolchain: .None, out: .None, to: .None, from: .None, symbols: .None, stand_ins: .None }
+    let o = Options { toolchain: .None, out: .None, to: .None, from: .None, symbols: .None, stand_ins: .None, survey: .None }
     let at: u64 = 1
     while at < args.len() {
         if at + 1 >= args.len() { return .None }
@@ -36,6 +37,8 @@ priv fn parse_options(command: str, args: [str]) -> Option<Options> {
             o.from = value
         } else if flag == "--stand-ins" && command == "survey" {
             o.stand_ins = value
+        } else if flag == "--survey" && command == "impact" {
+            o.survey = value
         } else {
             return .None
         }
@@ -54,7 +57,7 @@ priv fn parse_options(command: str, args: [str]) -> Option<Options> {
 ///   blocked, and nothing is written.
 /// - `survey`: 0 with no findings and nothing blocked, 1 with findings, 3 with no findings but
 ///   something blocked; `survey.json` and `survey.md` are written in every case.
-/// - `impact`: 0 when a survey was read.
+/// - `impact`: 0 when a survey was read; 2 when there is none (or `--survey` names none).
 ///
 /// Every command answers 2 on a usage or I/O error.
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -94,7 +97,7 @@ priv fn run(command: str, o: Options) -> u8 needs { std.sys.Process, std.sys.Fs,
     if command == "probes" { return probes(root, o.toolchain)? }
     if command == "baseline" { return baseline(root, o)? }
     if command == "survey" { return survey(root, o)? }
-    impact_command(root)?
+    impact_command(root, o.survey)?
 }
 
 /// Captures a baseline and writes it, pretty-printed, by default to
@@ -188,8 +191,11 @@ priv fn survey(root: str, o: Options) -> u8 needs { std.sys.Process, std.sys.Fs,
     0
 }
 
-/// Reads the latest survey under `plans/upstream` and prints one line per package it touches.
-priv fn impact_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+/// Reads the latest survey under `plans/upstream` and prints one work item per package it touches,
+/// with the work package owning the package's folder in `plans/wp_map.yml`, then the findings that
+/// reach no package (Unrouted), which are the lead's. `--survey DIR` names a folder under
+/// `plans/upstream` instead of the latest.
+priv fn impact_command(root: str, chosen: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let base = std.path.join(root, "plans/upstream")
     let surveys: Vec<str> = []
     for entry in std.sys.Fs.list(base)? {
@@ -197,13 +203,25 @@ priv fn impact_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
             surveys.push(entry.name.clone())
         }
     }
-    let .Some(latest) = latest_survey(surveys) else {
+    let picked: Option<str> = match chosen {
+        .Some(name) => if surveys.contains(name) { .Some(name.clone()) } else { .None }
+        .None => latest_survey(surveys)
+    }
+    let .Some(latest) = picked else {
         std.sys.Stdio.eprintln("vein-upstream: no survey under plans/upstream; run the survey command first")
         return 2
     }
     let read = std.json.decode<Survey>(std.sys.Fs.read_text(std.path.join(std.path.join(base, latest), "survey.json"))?)?
+    let owners = owners_of(std.sys.Fs.read_text(std.path.join(root, "plans/wp_map.yml"))?)
+    let packages = package_folders(root, "")?
     say("impact of plans/upstream/$latest (${read.findings.len()} findings, ${read.blocked.len()} blocked)")?
-    for (package, subjects) in impact(read.findings) { say("$package: ${joined(subjects, "; ")}")? }
+    say("one upgrade work item per package: package (folder) owner: subjects")?
+    for item in work_items(read.findings, packages, owners) {
+        let owner = if item.owner.is_empty() { "unowned" } else { item.owner }
+        say("${item.package} (${item.folder}) $owner: ${joined(item.subjects, "; ")}")?
+    }
+    let rest = unrouted(read.findings)
+    say("Unrouted (${rest.len()}) LEAD: ${joined(rest, "; ")}")?
     0
 }
 

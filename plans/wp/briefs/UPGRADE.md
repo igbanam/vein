@@ -8,7 +8,8 @@ this brief's lead rulings win.
 ## Header
 
 - Upgrade: Blood `<old>` to `<new>`. Survey: `plans/upstream/<old>-<new>/survey.md`.
-- Package: `<vein.package>`, folder `<pkg/vein/...>`. Owning WP: `<WP-nn>`.
+- Package: `<vein.package>`, folder `<pkg/vein/...>`. Owning WP: `<WP-nn>` (the owner `impact`
+  prints for this package's line, from `plans/wp_map.yml`).
 - Branch and worktree: `upgrade-<new>/<package>`, `../blood-rails-upgrade-<package>`.
 - Toolchain for this work: `<new>`. Branch from the lead's upgrade branch, where `workspace.blood`
   already pins `<new>` and `blood pkg update` has run; the trunk stays on `<old>` until step 6.
@@ -25,7 +26,8 @@ this brief's lead rulings win.
 
 ## Findings assigned to this package
 
-Copy each finding from `survey.md` whose `touches` names this package, with the lead's decision.
+Copy each finding `impact` lists on this package's line, with the lead's decision. Findings on the
+`Unrouted` line belong to no package until the lead assigns one here.
 
 | # | Class | Subject | Before | After | Decision |
 |---|---|---|---|---|---|
@@ -72,7 +74,9 @@ findings and any ruling to `plans/wp/ledger.md` under `## Upgrade <new>: <packag
 
 ## Lead's checklist for this package
 
-- [ ] Every finding in `survey.md` touching this package is in the table above with a decision.
+- [ ] Every finding on this package's `impact` line is in the table above with a decision.
+- [ ] Every finding on the `Unrouted` line is assigned to a package's brief, ruled in the ledger,
+      or recorded as needing no change.
 - [ ] Every C-numbered ruling is written in the ledger before the brief goes out.
 - [ ] No D-numbered or dependency-list question is open for this package.
 - [ ] Step 4 is merged, so the implementer reads the updated design and tables.

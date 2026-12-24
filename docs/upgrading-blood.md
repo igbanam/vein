@@ -49,9 +49,13 @@ Run every command from the repository root (or any folder under it), with
    the network for `blood pkg update`. Exit status: 0 no findings, 1 findings, 3 nothing found
    but something blocked, 2 usage or I/O error.
 
-   `impact` reads the latest survey (the one reaching the highest version) and prints one line
-   per Vein package: the package, then the subjects of the findings that touch it. Each line is
-   a candidate upgrade work package.
+   `impact` reads the latest survey (the one reaching the highest version; `--survey <old>-<new>`
+   names another) and prints one upgrade work item per Vein package: the package, its folder,
+   the work package that owns the folder in `plans/wp_map.yml` (the entry listing the longest
+   path above it), then the subjects of the findings that touch it. It always ends with an
+   `Unrouted` line: findings that reach no package (a flipped fact no call or reach row routes,
+   a Convention finding, a workspace-wide break). Unrouted findings are the lead's (`LEAD` in
+   `plans/wp_map.yml`) to classify and assign by hand.
 
    Then read upstream's release notes for every version in between, quoting each "Breaking
    changes" entry; the tool cannot read prose.
@@ -93,7 +97,7 @@ that has any, in this order, each opening with what to do:
 |---|---|---|---|
 | `Break` | A symbol removed or re-signed, a derive that emits something else, or a package that no longer checks, lints or tests clean under the new toolchain. | The old signature; the new one, or `(absent)`. For a workspace run: "passed", then the first line naming the package. | The Vein packages that use the symbol, or the failing package. |
 | `Capability` | A first-party package asks for other capabilities. | The two `caps:` lists. | The Vein packages using any of its symbols. Check the ceilings of contracts 1. |
-| `FactFlipped` | A kept probe changed outcome. | Outcome and diagnostic, before and after. | The C-numbered calls resting on the fact, then the packages those calls shape. |
+| `FactFlipped` | A kept probe changed outcome. | Outcome and diagnostic, before and after. | The C-numbered calls resting on the fact, the packages those calls shape, and the packages `fact_reach()` (in `calls.blood`) names for the fact; `all Vein packages` reaches every package under `pkg/vein`. |
 | `StandInOvertaken` | A public name new in the target matches a stand-in's watch word. | The matching names. | The package holding the stand-in. A match is a lead to read, not proof. |
 | `Convention` | A guide topic or `blood --help-all` text changed. | The two SHA-256 digests. | Nothing; read the topic with `blood guide <topic>`. |
 

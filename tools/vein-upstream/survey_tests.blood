@@ -161,6 +161,74 @@ test "only a command's own options are accepted, and survey needs a target versi
     assert parse_options("survey", ["survey", "--to", "0.0.22", "--stand-ins", "s.json"]) is .Some(_)
     assert parse_options("survey", ["survey", "--from", "b.json"]) is .None
     assert parse_options("probes", ["probes", "--out", "x"]) is .None
+    assert parse_options("impact", ["impact", "--survey", "0.0.19-0.0.22"]) is .Some(_)
+    assert parse_options("survey", ["survey", "--to", "0.0.22", "--survey", "x"]) is .None
     assert parse_options("baseline", ["baseline", "--symbols"]) is .None
     assert parse_options("baseline", ["baseline", "--symbols", "s.json", "--toolchain", "0.0.19"]) is .Some(_)
+}
+
+priv fn map_text() -> str {
+    "# comment\nLEAD:\n  title: lead\n  paths: [workspace.blood, plans]\nWP-17:\n  title: vein\n  paths: [pkg/vein]\nWP-22:\n  paths: [pkg/vein/web]\n  depends_on: [WP-02]\nWP-2C:\n  paths: [pkg/vein/web/record]\nWP-38:\n  paths: []\n"
+}
+
+test "the ownership map pairs each listed path with the entry that lists it" {
+    let owners = owners_of(map_text())
+    assert owners.len() == 5
+    assert owners[0] == ("workspace.blood", "LEAD")
+    assert owners[4] == ("pkg/vein/web/record", "WP-2C")
+}
+
+test "a folder belongs to the entry listing the longest path above it" {
+    let owners = owners_of(map_text())
+    assert owner_of("pkg/vein/web/record", owners) == "WP-2C"
+    assert owner_of("pkg/vein/web", owners) == "WP-22"
+    assert owner_of("pkg/vein/web/views", owners) == "WP-22"
+    assert owner_of("pkg/vein/webx", owners) == "WP-17"
+    assert owner_of("apps/vein", owners) == ""
+}
+
+test "a package's folder comes from the package table, else from its dotted name" {
+    let packages = [("pkg/vein", "vein"), ("apps/vein", "veincli")]
+    assert folder_of("veincli", packages) == "apps/vein"
+    assert folder_of("vein.web.record", packages) == "pkg/vein/web/record"
+}
+
+priv fn table() -> Vec<(str, str)> { [("pkg/vein/web", "vein.web"), ("pkg/vein/web/record", "vein.web.record"), ("pkg/vein/inflect", "vein.inflect")] }
+
+test "each touched package becomes one work item naming its owning work package" {
+    let fs = [
+        Finding { class: .Break, subject: "std.sync.Mutex.with_try", before: "", after: "", touches: ["vein.web.record", "vein.web"] }
+        Finding { class: .Break, subject: "http.Status", before: "", after: "", touches: ["C4", "vein.web"] }
+    ]
+    let items = work_items(fs, table(), owners_of(map_text()))
+    assert items.len() == 2
+    assert items[0].package == "vein.web" && items[0].owner == "WP-22"
+    assert items[0].subjects == ["std.sync.Mutex.with_try", "http.Status"]
+    assert items[1].package == "vein.web.record" && items[1].owner == "WP-2C"
+}
+
+test "a finding touching all Vein packages becomes a work item for every package under pkg/vein" {
+    let fs = [Finding { class: .FactFlipped, subject: "F18 sealed_field_read", before: "", after: "", touches: [ALL_PACKAGES] }]
+    let items = work_items(fs, table(), owners_of(map_text()))
+    assert items.len() == 3
+    assert items[1].package == "vein.web"
+}
+
+test "findings that touch no package are listed as unrouted, and only those" {
+    let fs = [
+        Finding { class: .Convention, subject: "naming", before: "", after: "", touches: [] }
+        Finding { class: .FactFlipped, subject: "F99 p", before: "", after: "", touches: ["C9"] }
+        Finding { class: .Break, subject: "x", before: "", after: "", touches: ["vein.web"] }
+        Finding { class: .FactFlipped, subject: "F18 q", before: "", after: "", touches: [ALL_PACKAGES] }
+    ]
+    assert unrouted(fs) == ["naming", "F99 p"]
+}
+
+test "the static-file fact flipping touches the web package and the sealed-field fact touches every package" {
+    let facts = [Fact { id: "F17", probe: "static_file", stage: .Check, outcome: .Passes }, Fact { id: "F18", probe: "sealed_field_read", stage: .Check, outcome: .Refused, diagnostic: "sealed_field_read" }]
+    let before = base([], [ProbeResult { probe: "static_file", outcome: .Refused, diagnostic: "x" }, ProbeResult { probe: "sealed_field_read", outcome: .Passes, diagnostic: "" }])
+    let after = base([], [ProbeResult { probe: "static_file", outcome: .Passes, diagnostic: "" }, ProbeResult { probe: "sealed_field_read", outcome: .Refused, diagnostic: "y" }])
+    let fs = diff(before, after, [], facts, calls(), [], [])
+    assert fs[0].touches.contains("vein.web")
+    assert fs[1].touches.contains(ALL_PACKAGES)
 }
