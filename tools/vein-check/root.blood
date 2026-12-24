@@ -25,7 +25,9 @@ priv fn is_within(path: str, scope: str) -> bool {
 
 /// Walks the scanned folders under `root`, or only the part of them inside `only`. Folders whose
 /// names start with `.` (such as `.blood`) are skipped, and nothing outside the scope is opened.
-priv fn walk(root: str, only: Option<str>) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Only workspace members count: a package folder the `members` globs do not match is left out,
+/// and so is every file whose nearest package is not a member (or that has no package).
+priv fn walk(root: str, only: Option<str>, members: [str]) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
     let pending: Vec<str> = []
     for top in SCANNED {
         if only is .Some(scope) {
@@ -50,9 +52,28 @@ priv fn walk(root: str, only: Option<str>) -> Tree needs { std.sys.Fs } fails { 
             }
         }
     }
-    files.sort()
-    packages.sort()
-    Tree { files: files, packages: packages }
+    let member_files = [f.clone() for f in files if is_member_file(f, packages, members)]
+    let member_packages = [p.clone() for p in packages if is_member(p, members)]
+    member_files.sort()
+    member_packages.sort()
+    Tree { files: member_files, packages: member_packages }
+}
+
+/// Whether the nearest folder at or above `file` that holds a `package.blood` is a member.
+priv fn is_member_file(file: str, packages: [str], members: [str]) -> bool {
+    let owner: Option<str> = .None
+    for p in packages {
+        if file.starts_with("$p/") {
+            let longer = if owner is .Some(o) { p.len() > o.len() } else { true }
+            if longer { owner = .Some(p.clone()) }
+        }
+    }
+    if owner is .Some(o) { is_member(o, members) } else { false }
+}
+
+/// The `members` globs of the root `workspace.blood`.
+priv fn workspace_members(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    members_of(read_lossy(std.path.join(root, "workspace.blood"))?)?
 }
 
 priv fn is_test(path: str) -> bool { path.ends_with("_tests.blood") }
@@ -60,8 +81,15 @@ priv fn is_test(path: str) -> bool { path.ends_with("_tests.blood") }
 /// Runs every rule over `root`. With `only`, a root-relative folder, it scans only inside it and
 /// checks the vendored files and the ownership map only for what lies inside it.
 pub fn run(root: str, only: Option<str>) -> Vec<Finding> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let tree = walk(root, only)?
     let out: Vec<Finding> = []
+    let members = workspace_members(root) catch {
+        std.Malformed { at } => {
+            out.push(Finding { rule: .UndeclaredDep, path: "workspace.blood", detail: "workspace is malformed at byte $at" })
+            return out
+        },
+        _ => ?,
+    }
+    let tree = walk(root, only, members)?
     let table = allowed()
     for path in tree.files {
         let text = read_lossy(std.path.join(root, path))?
@@ -109,10 +137,10 @@ priv fn vendor_findings(root: str, vendor: str) -> Vec<Finding> needs { std.sys.
     out
 }
 
-/// The `// pending: WP-nn` markers in the non-test files `run` would scan.
-priv fn pending_in(root: str, only: Option<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The `// pending: WP-nn` markers in the non-test member files `run` would scan.
+priv fn pending_in(root: str, only: Option<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let n: u64 = 0
-    for path in walk(root, only)?.files {
+    for path in walk(root, only, workspace_members(root)?)?.files {
         if !is_test(path) {
             n += count_pending(read_lossy(std.path.join(root, path))?)
         }
