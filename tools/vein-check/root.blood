@@ -1,0 +1,126 @@
+/// Finding the repository root and walking it.
+namespace vein_check
+
+/// The folders `run` scans for packages and source, relative to the root.
+priv const SCANNED: [str; 4] = ["pkg", "apps", "tools", "examples"]
+
+/// The nearest folder at or above `start` that holds a `workspace.blood`.
+pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(start)
+    while !dir.is_empty() {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood")) ?? false { return .Some(dir) }
+        dir = std.path.parent(dir) ?? ""
+    }
+    .None
+}
+
+/// What a walk found, as root-relative paths: every `.blood` file, and every folder holding a
+/// `package.blood`.
+priv struct Tree { priv files: Vec<str>, priv packages: Vec<str> }
+
+/// Whether `path` is `scope` or inside it.
+priv fn is_within(path: str, scope: str) -> bool {
+    path == scope || path.starts_with("$scope/")
+}
+
+/// Walks the scanned folders under `root`, or only the part of them inside `only`. Folders whose
+/// names start with `.` (such as `.blood`) are skipped, and nothing outside the scope is opened.
+priv fn walk(root: str, only: Option<str>) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = []
+    for top in SCANNED {
+        if only is .Some(scope) {
+            if is_within(scope, top) { pending.push(scope.clone()) } else if is_within(top, scope) { pending.push(top.clone()) }
+        } else {
+            pending.push(top.clone())
+        }
+    }
+    let files: Vec<str> = []
+    let packages: Vec<str> = []
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? ""
+        let full = std.path.join(root, dir)
+        if !(std.sys.Fs.exists(full)?) { continue }
+        for entry in std.sys.Fs.list(full)? {
+            let rel = std.path.join(dir, entry.name)
+            if entry.kind is .Dir {
+                if !entry.name.starts_with(".") { pending.push(rel) }
+            } else if entry.kind is .File && entry.name.ends_with(".blood") {
+                if entry.name == "package.blood" { packages.push(dir.clone()) }
+                files.push(rel)
+            }
+        }
+    }
+    files.sort()
+    packages.sort()
+    Tree { files: files, packages: packages }
+}
+
+priv fn is_test(path: str) -> bool { path.ends_with("_tests.blood") }
+
+/// Runs every rule over `root`. With `only`, a root-relative folder, it scans only inside it and
+/// checks the vendored files and the ownership map only for what lies inside it.
+pub fn run(root: str, only: Option<str>) -> Vec<Finding> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tree = walk(root, only)?
+    let out: Vec<Finding> = []
+    let table = allowed()
+    for path in tree.files {
+        let text = read_lossy(std.path.join(root, path))?
+        if path.ends_with("/package.blood") || path == "package.blood" {
+            let manifest = Manifest.scan(text) catch {
+                std.Malformed { at } => {
+                    out.push(Finding { rule: .UndeclaredDep, path: path.clone(), detail: "manifest is malformed at byte $at" })
+                    continue
+                },
+            }
+            for f in move check_manifest(path, manifest, table) { out.push(move f) }
+        } else if !is_test(path) && (path.starts_with("pkg/") || path.starts_with("apps/")) {
+            for f in move check_source(path, text) { out.push(move f) }
+        }
+    }
+    let vendor = "vendor/hotwire"
+    let wants_vendor = if only is .Some(scope) { is_within(vendor, scope) } else { true }
+    if wants_vendor && std.sys.Fs.exists(std.path.join(root, vendor))? {
+        for f in move vendor_findings(root, vendor)? { out.push(move f) }
+    }
+    let map = std.path.join(root, "plans/wp_map.yml")
+    if std.sys.Fs.exists(map)? {
+        let text = read_lossy(map)?
+        for f in move check_ownership(text, tree.packages) { out.push(move f) }
+    }
+    out
+}
+
+/// Checks the files in the vendored folder against its `SHA256SUMS`; findings name files by their
+/// root-relative path.
+priv fn vendor_findings(root: str, vendor: str) -> Vec<Finding> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, vendor)
+    let sums_path = std.path.join(dir, "SHA256SUMS")
+    let sums = if std.sys.Fs.exists(sums_path)? { read_lossy(sums_path)? } else { "" }
+    let files: Vec<(str, Vec<u8>)> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind is .File && entry.name != "SHA256SUMS" {
+            files.push((entry.name.clone(), std.sys.Fs.read(std.path.join(dir, entry.name))?))
+        }
+    }
+    let out: Vec<Finding> = []
+    for f in move check_sums(sums, files) {
+        out.push(Finding { rule: f.rule, path: std.path.join(vendor, f.path), detail: f.detail.clone() })
+    }
+    out
+}
+
+/// The `// pending: WP-nn` markers in the non-test files `run` would scan.
+priv fn pending_in(root: str, only: Option<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for path in walk(root, only)?.files {
+        if !is_test(path) {
+            n += count_pending(read_lossy(std.path.join(root, path))?)
+        }
+    }
+    n
+}
+
+/// A file's text, with any byte that is not UTF-8 read as U+FFFD so the rules still see the rest.
+priv fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}

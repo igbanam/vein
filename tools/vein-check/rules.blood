@@ -1,0 +1,187 @@
+/// The rules: each one reads text the caller has loaded and answers findings.
+namespace vein_check
+
+/// Which rule a finding breaks.
+@derive(Copy, Eq, Show)
+pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned }
+
+/// One broken rule, at a repository-relative `path`.
+pub struct Finding { pub rule: Rule, pub path: str, pub detail: str }
+
+priv fn finding(rule: Rule, path: str, detail: str) -> Finding {
+    Finding { rule: rule, path: path.clone(), detail: detail.clone() }
+}
+
+/// `vein` and `vein.*` are workspace packages; every other name is first-party or foreign.
+priv fn is_vein(name: str) -> bool {
+    name == "vein" || name.starts_with("vein.")
+}
+
+/// The folder holding `path`, or `""` for a file at the root.
+priv fn folder_of(path: str) -> str {
+    let .Some(cut) = last_slash(path) else { return "" }
+    path[0..cut].clone()
+}
+
+priv fn last_slash(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { found = .Some(i) }
+    }
+    found
+}
+
+/// Checks one manifest against its row in `table` and the approved list. A manifest under `pkg/`
+/// or `apps/` must have a row; one elsewhere (a tool) is held only to the approved list.
+pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let name = manifest.name.clone()
+    if manifest.has_ffi {
+        out.push(finding(.Ffi, path, "package $name has an ffi block"))
+    }
+    let row: Option<Allowed> = .None
+    for r in table {
+        if r.name == name { row = .Some(Allowed { name: r.name.clone(), folder: r.folder.clone(), vein_deps: r.vein_deps.clone(), first_party: r.first_party.clone() }) }
+    }
+    let folder = folder_of(path)
+    if row is .Some(r) {
+        if r.folder != folder {
+            out.push(finding(.UndeclaredDep, path, "package $name belongs in ${r.folder}, contracts 1"))
+        }
+    } else if path.starts_with("pkg/") || path.starts_with("apps/") {
+        out.push(finding(.UndeclaredDep, path, "package $name has no row in contracts 1"))
+    }
+    let approved = approved_first_party()
+    for dep in manifest.deps {
+        let dep_name = dep.name.clone()
+        if dep.allow_ffi {
+            out.push(finding(.Ffi, path, "dependency $dep_name sets allow_ffi"))
+        }
+        if dep.source == "Git" {
+            out.push(finding(.GitSource, path, "dependency $dep_name has a Git source"))
+        } else if dep.source == "Blood" {
+            if !approved.contains(dep_name.clone()) {
+                out.push(finding(.UnapprovedPackage, path, "$dep_name is not on the approved list, design 5"))
+            }
+        } else if !is_vein(dep_name) {
+            out.push(finding(.UnapprovedPackage, path, "$dep_name is neither a Vein package nor first-party"))
+        }
+        if row is .Some(r) {
+            let listed = if is_vein(dep_name) { r.vein_deps.contains(dep_name.clone()) } else { r.first_party.contains(dep_name.clone()) }
+            if !listed {
+                out.push(finding(.UndeclaredDep, path, "$name may not depend on $dep_name, contracts 1"))
+            }
+        }
+    }
+    out
+}
+
+/// Reports every `std.crypto.<name>(` call whose name takes a key, secret, nonce, salt or password,
+/// unless the file is inside `pkg/vein/crypto/`. Comment lines are skipped.
+pub fn check_source(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if path.starts_with("pkg/vein/crypto/") { return out }
+    let unkeyed = unkeyed_crypto()
+    let prefix = "std.crypto."
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        if line.trim().starts_with("//") { continue }
+        let from: u64 = 0
+        while true {
+            let at = std.text.find_from(line, prefix, from) ?? line.len()
+            if at >= line.len() { break }
+            let start = at + prefix.len()
+            let end = start
+            while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
+            if end < line.len() && line.byte(end) == '(' && end > start {
+                let called = line[start..end].clone()
+                if !unkeyed.contains(called.clone()) {
+                    out.push(finding(.KeyedCrypto, path, "line $line_no calls std.crypto.$called; keyed crypto belongs in vein.crypto"))
+                }
+            }
+            from = end
+        }
+    }
+    out
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+/// Counts lines whose text, after indentation, starts `// pending: WP-`.
+pub fn count_pending(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.trim().starts_with("// pending: WP-") { n += 1 }
+    }
+    n
+}
+
+/// Compares each file's SHA-256 with its line in `sums` (`<hex>  <name>`, as `sha256sum` writes).
+/// A file with no line, a line with no file, and a differing digest are each reported.
+pub fn check_sums(sums: str, files: [(str, Vec<u8>)]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let listed: Vec<(str, str)> = []
+    for line in sums.lines() {
+        let entry = line.trim()
+        if entry.is_empty() { continue }
+        let gap = std.text.find(entry, "  ") ?? entry.len()
+        if gap >= entry.len() { continue }
+        listed.push((entry[0..gap].clone(), entry[gap + 2..entry.len()].trim()))
+    }
+    for file in files {
+        let name = file.0.clone()
+        let actual = std.enc.hex_32(std.crypto.sha256(file.1))
+        let expected: Option<str> = .None
+        for pair in listed {
+            if pair.1 == name { expected = .Some(pair.0.clone()) }
+        }
+        if expected is .Some(want) {
+            if want != actual {
+                out.push(finding(.Checksum, name, "SHA-256 is $actual, SHA256SUMS says $want"))
+            }
+        } else {
+            out.push(finding(.Checksum, name, "not listed in SHA256SUMS"))
+        }
+    }
+    for pair in listed {
+        let present = (for file in files { if file.0 == pair.1 { break true } } else { false })
+        if !present {
+            out.push(finding(.Checksum, pair.1, "listed in SHA256SUMS but missing"))
+        }
+    }
+    out
+}
+
+/// Reports each folder that no entry of the ownership map owns. An entry owns a folder when one
+/// of its `paths` equals the folder or is an ancestor of it at a `/` boundary.
+pub fn check_ownership(map: str, folders: [str]) -> Vec<Finding> {
+    let owned = owned_paths(map)
+    let out: Vec<Finding> = []
+    for folder in folders {
+        let found = (for p in owned { if folder == p || folder.starts_with("$p/") { break true } } else { false })
+        if !found {
+            out.push(finding(.Unowned, folder, "no entry in plans/wp_map.yml owns this folder"))
+        }
+    }
+    out
+}
+
+/// Every path listed in a `paths: [a, b]` line of the map, whichever entry holds it.
+priv fn owned_paths(map: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in map.lines() {
+        let entry = line.trim()
+        if !entry.starts_with("paths:") { continue }
+        let list = entry[6..entry.len()].trim()
+        if !list.starts_with("[") || !list.ends_with("]") || list.len() < 2 { continue }
+        let inner = list[1..list.len() - 1].clone()
+        for p in inner.split(",") {
+            let path = p.trim()
+            if !path.is_empty() { out.push(path) }
+        }
+    }
+    out
+}
