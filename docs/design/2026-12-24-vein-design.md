@@ -1,0 +1,1281 @@
+# Vein: a convention-driven web framework for Blood
+
+Status: draft for owner approval
+Date: 2026-12-24
+Feature reference: Ruby on Rails 8.1.4.1 on Ruby 4.0.10 (the stable releases on this date)
+Toolchain: the Blood 0.0.22 release (`anomalyco/blood`, tag `v0.0.22`), macOS arm64 and Linux.
+First-party packages resolve to that tag. The local Blood checkout is on a different commit and
+is reading material only: an API counts as available only when it exists in the release. The
+design was first checked on 0.0.19 and re-checked on 0.0.22 the same day; section 10.8 says how
+Vein follows Blood from here on.
+
+Companion documents, in the same folder:
+
+- `2026-12-24-vein-contracts.md`: the package seams that parallel agents code against.
+- `2026-12-24-vein-work-packages.md`: work packages, waves, gates, spikes and the delivery protocol.
+
+This document is the authority. Where a companion disagrees with it, this document wins and the
+companion is corrected.
+
+---
+
+## 1. Intent
+
+Blood has an HTTP server, a SQL interface, and many small libraries, but nothing that ties them
+into a full-stack, convention-driven way to build a web application. Vein is that framework. It
+takes the architecture and conventions that Rails 8.1 proved (model, view, controller, migrations,
+jobs, mail, storage, real-time updates, generators, one command to start) and expresses them the
+way Blood wants code written.
+
+Two binaries come out of it:
+
+1. `vein`, the project tool. It creates apps, generates code, runs the dev loop and builds.
+2. The app itself. Every app Vein generates compiles to one native binary that serves HTTP and
+   is also its own admin tool (`blog serve`, `blog db migrate`, `blog jobs work`).
+
+Vein is original work under its own name. Rails is the feature reference: we match what it does,
+not how its source is written, and we write our own code, tests and documentation.
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+
+| # | Goal |
+|---|---|
+| G1 | `vein` is a compiled binary with no runtime other than the Blood toolchain it drives. It ships with a small read-only data folder beside it (the vendored scripts and static page templates), the way `blood` ships with its `std-store`. |
+| G2 | A generated app is a single compiled binary: web server, job worker and admin commands. |
+| G3 | Cover the Rails 8.1 component set (section 9 and the parity matrix in section 12), phased. |
+| G4 | Blood conventions win: the style guide, the Lexicon, effects in signatures, zero `unsafe`. |
+| G5 | No dependency outside the approved list in section 5. Any new one stops work and goes to the owner. |
+| G6 | Buildable in parallel: frozen seams, one owner per package, no shared mutable files. |
+| G7 | Maintainable by agents and people: small packages, one concept per type, tests as sentences. |
+| G8 | Safe by default: escaping, CSRF, signed and encrypted cookies, parameter allowlists, no traps on request data. |
+
+### Non-goals for version 1
+
+| Non-goal | What exists instead |
+|---|---|
+| Running Ruby code, gems or existing Rails apps | Apps are written in Blood. |
+| An interactive console (REPL) | `blood run script.blood` for one-off scripts, `<app> db console` for SQL. |
+| MySQL or MariaDB | SQLite (default) and PostgreSQL. The adapter seam is `sql.Db`; a MySQL client is a later package. |
+| Browser-driven system tests | Request tests through the loopback caller, plus HTML assertions. Extension point documented. |
+| YAML fixtures | Typed fixture functions written in Blood. |
+| Template files read or interpreted at run time | Template files are compiled into Blood view functions before the build (D11). |
+| A bundled rich-text editor, Action Cable client JS, direct-upload JS, `importmap pin` downloads | Server sides are built; each client script is a future owner decision (section 14). |
+| Importing bcrypt password hashes | Argon2id from `std.crypto`. |
+| Windows | Blood marks Windows experimental. Revisit when upstream does. |
+| Google Cloud Storage and Azure native clients | Disk and S3-compatible storage. Rails 8.1 itself removed its Azure service. |
+
+### Anti-goals
+
+These would make Vein a failure even if every feature worked:
+
+- Hidden I/O: lazy-loaded associations, implicit queries in views, callbacks that send mail.
+- Runtime registries or reflection to imitate Ruby's dynamism.
+- Global mutable state. Every ambient capability is a service named in `needs`.
+- A trap reachable from request data. A trap kills the whole server process.
+- Check-then-act where the database can enforce the rule (uniqueness, counters, claims).
+- Forking or patching upstream Blood packages.
+- Copying Rails source, tests or guide text.
+
+## 3. Constraints we verified
+
+Facts confirmed by eight throwaway probes, run on toolchain 0.0.19 and run again on 0.0.22
+with the same results. Each probe was a small package outside the Blood repository, using
+first-party packages fetched at the release tag, checked with `blood test`. Every upstream API
+this design names was also checked for presence in the 0.0.22 packages.
+
+| # | Fact | Consequence |
+|---|---|---|
+| F1 | Blood has no reflection, inheritance, stored closures, imports or REPL. Closures are passed, never stored. | Rails' runtime discovery becomes compile-time composition. |
+| F2 | A third-party package can define a `@deriver` with its own attribute struct (probe 3 passed). A deriver can emit `impl`, `fn`, `struct`, `enum`, `layer` and `const` items, but emitted functions cannot be generic. | Class macros become derives where the compiler can see everything, and generated source where it cannot. |
+| F3 | A third-party package can define a tagged string with `@interpolator`, and holes are typed by a trait (probe 1 passed). | Views are Blood functions using an auto-escaping `vein.html"..."` string. |
+| F4 | A helper function can `provide` a stateful layer for the duration of a call (probe 2 passed). | Request-scoped state is a request-scoped layer. |
+| F5 | Controllers written as `@derive(http.Api)` services, mounted under a root service, read and change per-request state supplied by a layer holding `Shared<Mutex<T>>`; the root reads that state back after the action (probe 5 passed, test called through `http.call` with no socket). | This is Vein's composition root. See section 7. |
+| F6 | First-party packages fetch into an outside workspace with `source: .Blood` and lock to the compiler's release tag (probe 4: "4 verified dependencies"). The app's root manifest must grant each transitive capability. | Vein lives in its own repository. `vein new` must write complete `deps` and `grants`. |
+| F7 | A layer can implement several services (`sql.sqlite.Memory: sql.Db, Sqlite`). A wrapping layer can override some operations and forward the rest with `..`. | One request layer serves narrow services. Controller filters are wrapping layers. |
+| F8 | Service operations declare no `needs`; the layer does. Trait functions take no `needs`. | Anything that performs I/O is a function or a layer, never a trait method. |
+| F9 | There is no file-embedding feature. Constants and byte literals are the only way data enters a binary. | Assets and locale files are embedded by generating Blood source, or shipped beside the binary. |
+| F10 | `http.serve` runs one reactor. `sql.Db` is not `shareable`. Blocking work in a handler blocks the reactor unless offloaded. | The concurrency model is an explicit design item (section 10.4) with a spike. |
+| F11 | A root layer can register catch-all routes with the server, hold its own compiled `http.Router` as layer state, change `req.head.method` in place, answer some paths itself, and send the rest through `http.dispatch(router, mut req)`; unmatched paths and methods still answer 404 and 405 (probe 6 passed). | Vein runs code before routing: method override, static files, host checks. |
+| F12 | Upstream is pre-alpha with zero backward compatibility, takes no outside pull requests, and labels `std.crypto` and `tls` unaudited. | Pin the toolchain. Wrap, never fork. Crypto sits behind one seam. |
+| F13 | `@derive(sql.Table)` already emits `find`, `insert`, `update`, `delete`, typed columns and `CREATE TABLE` text. `sql` has forward-only migrations, transactions, savepoints, batching and a recorder test double. | The record layer builds on `sql`; it does not replace it. |
+| F14 | `pkg/watch` and `pkg/walk` use C FFI. | The dev loop uses a polling watcher written against `std.sys.Fs`. No FFI anywhere in Vein. |
+| F15 | A package's capability ceiling must cover every capability of everything it depends on, directly or not. A package with `caps: []` that depends on `http` is refused (probe 7). `http` needs `.Clock, .Fs, .Net, .Process, .Random, .Scheduler`; `config` needs `.Env, .Fs`. | Leaf packages do not depend on `http` or `config`. Markup has its own type; packages take plain `Config` values and the app loads them. |
+| F16 | An `impl` is refused unless its package defines the trait or the type (probe 8: `orphan_impl`). | `vein.record` cannot be given an `http.Status` impl from outside, and must not depend on `http`. Record failures reach HTTP through a bridge function. |
+| F17 | Every upstream API named here exists in 0.0.22, including `http.serve_file` and `http.check_conditions`, which were missing from 0.0.19. | Vein uses upstream's static-file serving, ranges and conditional requests. The three days between 0.0.19 and 0.0.22 already changed this fact once, which is why section 10.8 exists. |
+| F18 | From 0.0.22 a package cannot read another package's `priv` struct fields (`sealed_field_read`). | Every Vein type that hides a field offers a public accessor for what other packages may read. |
+| F19 | A package listed in `deps` cannot also receive a `Grant`; its authority is the `caps` on its `Dep` (found while locking a probe manifest). | `vein new` writes capabilities on the `Dep` for direct dependencies and grants only for indirect ones. |
+
+## 4. Approaches considered
+
+**1. Idiomatic Blood framework with Rails' architecture (chosen by the owner).** Apps are Blood
+code. Class macros become derives or generated source, globals become services, views are
+type-checked functions. It follows Blood conventions and compiles to one binary. The cost is
+that app code does not look like Ruby, and some Rails conveniences become explicit lines.
+
+**2. A Ruby-syntax front end that translates to Blood.** It would look most like Rails. It means
+designing and maintaining a second language, and Ruby's dynamic features (open classes,
+`method_missing`, runtime `define_method`) cannot be translated faithfully to a language with no
+reflection. Rejected: it works against the instruction to follow Blood conventions.
+
+**3. A Ruby interpreter written in Blood, running real Rails.** Highest fidelity and by far the
+most work. The result is an interpreter plus scripts, which is not "compiled like Go or Crystal".
+Rejected.
+
+## 5. Decisions
+
+### Owner decisions (2026-12-24)
+
+| # | Decision |
+|---|---|
+| D1 | Approach 1: idiomatic Blood. |
+| D2 | Cryptography and TLS are pure Blood (`std.crypto`, `tls`), behind one swappable seam, shipped with a clear "unaudited" notice. Production HTTPS is expected to terminate at a reverse proxy the operator runs. |
+| D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code. |
+| D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
+| D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
+| D6 | The toolchain is Blood 0.0.22. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
+| D7 | Development includes a part that, on a trigger, looks through what changed in Blood and adjusts Vein accordingly. It is repository tooling, not part of the framework apps use (section 10.8). |
+| D8 | There is an owner checkpoint after every wave. |
+| D9 | Vein is unpublished for now. This folder is renamed from `blood-rails` to `vein` once design and planning are finished, and a GitHub repository is created later; the owner will say when. Until then apps reach Vein through `--vein-path`. |
+| D11 | Views are template files by default: `app/views/<folder>/<name>.html.vein`, compiled by `vein` into view functions before the build. Writing a view directly as a Blood function stays allowed. Both forms use the same escaping engine. |
+| D12 | `vein new --api` produces an API-only app meant to sit behind a separate frontend (section 9.18). |
+| D10 | The defaults proposed for the other open items stand: no Rails install as a test oracle; MIT licence; at most three strong implementers at once; the first work package downloads the Turbo and Stimulus builds and shows the owner version, source and checksum before committing; no real PostgreSQL, SMTP or S3 endpoint is assumed for gates. |
+
+### The approved dependency list
+
+Anything not on this list is a decision point: stop and ask the owner.
+
+| Kind | Allowed |
+|---|---|
+| Blood standard library | all of `std` |
+| First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, and `verify` as a test dependency |
+| Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256 |
+| Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
+| Generated text | Dockerfile, Kamal `deploy.yml`, CI config |
+| Forbidden without a new decision | any `.Git` dependency other than Vein itself, any `ffi` block or `allow_ffi`, any C source, any other JavaScript, any network download during build or generation |
+
+A tool in the repository (`tools/vein-check`, written in Blood) reads every `package.blood` and
+fails the build on anything outside this list. It runs in every work package's gate.
+
+### Designer's calls
+
+These are my choices. Each is cheap to reverse now; tell me which to change.
+
+| # | Call | Reason |
+|---|---|---|
+| C1 | One family root package `vein` with dotted children (`vein.web`, `vein.record`, ...). | Blood allows a child package exactly at a capability or optional-dependency boundary (`sql.pg`, `ui.desktop`). Each Rails component is one. A family root also avoids colliding with upstream nouns such as `cache`, `log`, `time`. |
+| C2 | Controllers are `@derive(http.Api)` services. Vein writes no router derive of its own. | Upstream's derive already emits routes, typed reverse URLs, a typed client and loopback testing. Probe 5 shows it composes with request state. |
+| C3 | A view is a function returning `vein.html.Markup`. By default it is generated from a template file (D11); it can also be written by hand with a `vein.html"..."` tagged string. `vein.web.html` turns markup into a response. | Escaping by default, type-checked, no build step. Vein owns the markup type because a pure package cannot depend on `http` (F15); mailers and the sanitiser need markup without a web server. |
+| C4 | A model has three shapes: the row (`Post`), the insert shape (`Post.Draft`) and the change shape (`Post.Patch`). | No "new or persisted?" flag and no nullable id. The change shape gives partial updates and strong parameters by type. |
+| C5 | Lifecycle hooks are pure only (normalise, validate). Side effects are written in the operation that causes them. | Trait functions cannot do I/O (F8), and callbacks that send mail are the anti-goal. |
+| C6 | Associations are explicit accessor functions plus explicit preloading. No lazy proxies. | No hidden I/O; N+1 is visible in the code. |
+| C7 | Uniqueness is enforced by a unique index and reported as a validation error. No pre-check is authoritative. | Check-then-insert is a race. |
+| C8 | What a derive cannot produce, the generator writes as ordinary visible source, with a drift test. | Honest and robust against deriver limits. Nothing is hidden. |
+| C9 | The app binary is its own admin tool. `vein db migrate` builds the app and runs `<app> db migrate`. | The `vein` binary cannot load app code; migrations and jobs are compiled into the app. |
+| C10 | One database adapter per app, chosen at `vein new`. | `provide` lists are static. Switching adapters is a two-line edit in `main.blood`. |
+| C11 | Passwords use Argon2id. | It is in `std.crypto`. Writing our own bcrypt would be new unaudited crypto. |
+| C12 | Structured events are `std.Log` records with a documented target per event. No second event bus. | One canonical thing. `log` sinks and filters are the subscribers. |
+| C13 | Background jobs are a closed `enum` in the app with a generated `match`, stored as JSON rows. | A closed sum type is the Blood way to dispatch; it needs no registry. |
+| C14 | The job queue and broadcast bus default to the app's SQL database. | Same default as Rails 8. It also gives transactional enqueue for free. |
+| C15 | Turbo Stream broadcasts ride Turbo's built-in stream source over Server-Sent Events. | No extra client script is needed. |
+| C16 | The dev loop is watch (polling), rebuild, restart. | No FFI watcher (F14). Blood builds incrementally in seconds. |
+| C17 | Vein follows Blood's pre-1.0 rule: zero backward compatibility, no shims, delete the old path. | One canonical thing while the design is still moving. |
+| C18 | Tooling is written in Blood: no shell, Python or heavy YAML in the repository. | Same invariant as upstream. |
+| C19 | Agents never push, publish or post. Upstream friction goes in a ledger for the owner to file. | Outward-facing actions are the owner's. |
+| C20 | Fixtures are typed Blood functions. | Compile-checked; no YAML decoding of app types. |
+| C21 | Vein packages take plain `Config` values. The app owns one `Settings` struct, loads it with the `config` package, and builds each package's `Config` from it in generated code. | Keeps `.Env` and `.Fs` out of every package's capability ceiling (F15). |
+| C22 | Record failures reach HTTP through one bridge function, `vein.web.record.reply`, in a small bridge package. Actions wrap their body in `try { ... }` and pass the result to it. | The orphan rule (F16). It also lets the bridge log the failure with the request id, which a pure status mapping could not. |
+| C23 | Version 1 runs one reactor per process and one job at a time per worker process. More throughput means more processes on the same socket or queue. | `sql.Db` is not `shareable` (F10). Processes need no shared-state design. Spike S4 measures the alternatives. |
+
+## 6. Architecture
+
+### 6.1 Five translation rules
+
+Every Rails mechanism maps through one of these. A work package that needs a sixth rule stops
+and asks.
+
+| Rails mechanism | Vein mechanism | Example |
+|---|---|---|
+| Class macro (`has_many`, `validates`) | A derive with attributes, or generated visible source | `@derive(vein.model.Validate)` |
+| Global or thread-local (`Rails.cache`, `I18n.locale`) | A service in `needs`, a layer in `provide` | `needs { vein.cache.Store }` |
+| Inheritance and mixins | Composition: wrapping layers and traits | `layer Posts.Guard: Posts needs { Posts }` |
+| Runtime discovery (autoload, descendants) | A compile-time table: an `enum`, a service, a generated list | `enum Jobs { Welcome(Welcome), ... }` |
+| Implicit behaviour | Explicit in the signature | `fn create(...) needs { sql.Db } fails { vein.record.Error }` |
+
+### 6.2 Shape of a running app
+
+```text
+main()                                     app/main.blood, generated, ~60 lines
+  parse command            serve | db ... | jobs ... | routes | credentials ...
+  load config              config/app.toml + environment + decrypted credentials
+  provide app-lifetime layers
+    std.sys.Host, log sink, vein.crypto.Keys.Live, one sql.Db layer,
+    vein.cache.Store.Live, vein.job.Queue.Db, vein.mail.Delivery.Live,
+    vein.storage.Blobs.Live, vein.i18n.Catalog.Live, vein.assets.Manifest.Live,
+    Site.Web                                the composition root layer
+  run the command
+
+Site.Web.handle(request)                   app/site.blood, generated, ~40 lines
+  before routing           host guard, force TLS, static files, method override
+  open the visit           session, flash, cookies, CSRF check, request id, locale
+  provide request-lifetime layers
+    vein.web.Visit.Live, vein.i18n.Locale.Fixed, a query budget in development and test,
+    every controller layer, Site.Live (the routes' own layer), Site.App (the derived adapter)
+  http.dispatch            route, decode parameters, call the action
+  finish                   cookies, security headers, error pages, ETag, log line
+```
+
+The two `provide` blocks are the whole wiring of an app, and both are plain generated source the
+developer can read and edit. Nothing is registered at run time.
+
+### 6.3 Package map
+
+| Rails piece | Vein package | Holds |
+|---|---|---|
+| Railties (core) | `vein` | Environment, settings loading, encrypted credentials, admin command parsing, boot helpers |
+| Active Support inflector | `vein.inflect` | Plural, singular, camel, snake, parameterise, ordinal, transliterate |
+| Active Support keys and messages | `vein.crypto` | The `Keys` seam: derive, sign, seal, password hash, tokens |
+| Active Support time | `vein.zone` | Named time zones, calendar periods, time arithmetic helpers |
+| Active Support cache, Solid Cache | `vein.cache`, `vein.cache.db`, `vein.cache.redis` | The `Store` seam and its layers |
+| I18n | `vein.i18n` | Locale catalogue, lookup, plural rules, date and number localisation |
+| Active Model | `vein.model` | Errors, validation, normalisation, field access for forms, naming |
+| Active Record | `vein.record` | Model derive, create/patch/destroy, relations, migrations, schema checks |
+| Action Pack | `vein.web` | Visit (session, flash, cookies, CSRF), parameters, pipeline, redirects, formats |
+| Active Record's web integration | `vein.web.record` | The bridge: record failures to responses, the per-request query budget |
+| Action View | `vein.html`, `vein.view` | Markup tagged string; tag, form, URL, text, number and date helpers |
+| Template files (ERB's role) | `vein.template` | The compiler from `.vein` template files to Blood view functions; used by the `vein` tool, never at run time |
+| Propshaft, Importmap | `vein.assets` | Digests, manifest, import map, embedding |
+| Turbo and Stimulus integration | `vein.turbo` | Frames, streams, broadcasts, vendored scripts |
+| Action Mailer | `vein.mail`, `vein.mail.smtp` | Message, `Delivery` seam, SMTP client |
+| Action Mailbox | `vein.mailbox` | Inbound parsing, routing, ingress endpoints |
+| Active Job, Solid Queue | `vein.job` | Queue seam, SQL queue, worker, recurring jobs, continuations |
+| Action Cable, Solid Cable | `vein.cable`, `vein.cable.pg`, `vein.cable.redis` | `PubSub` seam, WebSocket and SSE endpoints, channels |
+| Active Storage | `vein.storage`, `vein.storage.s3` | `Blobs` seam, attachments, variants, previews |
+| Action Text | `vein.richtext` | Sanitised rich content model |
+| HTML sanitiser, DOM testing | `vein.dom` | HTML tokenizer and tree, selectors, sanitiser |
+| MIME and multipart handling | `vein.mime` | MIME entities, multipart parse and build, encoded words |
+| Test helpers | `vein.testing` | Browser-like request session, HTML assertions, job and mail assertions |
+| Generators | `vein.gen` | Pure functions from a spec to a list of files and edits |
+| `rails` command | `apps/vein` (package `veincli`) | The `vein` binary |
+
+The allowed dependency graph is exactly the table in section 1 of the contracts document: a
+package may depend on the Vein packages its row lists and no others, and the graph has no
+cycles. `tools/vein-check` holds the same table as data and fails on any undeclared edge. As a
+picture, roughly bottom to top:
+
+```text
+pure foundations    vein.inflect  vein.crypto  vein.html  vein.mime  vein.dom  vein.zone
+core                vein  vein.i18n  vein.model  vein.cache  vein.assets  vein.job  vein.mail
+data and web        vein.record  vein.web
+on top of web       vein.web.record  vein.view  vein.cable  vein.turbo  vein.storage  vein.testing
+adapters            vein.cache.db  vein.cache.redis  vein.cable.pg  vein.cable.redis
+                    vein.storage.s3  vein.mail.smtp
+last                vein.mailbox  vein.richtext
+tooling             vein.gen  veincli (the vein binary)  examples/blog
+```
+
+Only packages from "data and web" upward that use `http` carry its capabilities (F15). The
+foundations stay at `caps: []` or close to it.
+
+### 6.4 Repository layout
+
+```text
+vein/                              the Vein workspace (this folder, named blood-rails until D9's rename)
+  workspace.blood                  members, toolchain pin "0.0.22", grants
+  AGENTS.md                        rules for agents, 8 KiB limit like upstream
+  blood-lint.json                  {"lexicon": true}
+  pkg/vein/                        package "vein"
+  pkg/vein/<child>/                package "vein.<child>", own package.blood, README.md
+  apps/vein/                       package "veincli", entry "veincli.main", binary "vein"
+  tools/vein-check/                dependency, capability and convention checks, in Blood
+  tools/vein-accept/               the end-to-end acceptance tool, in Blood
+  tools/vein-upstream/             follows Blood releases: baseline, survey, impact (section 10.8)
+  examples/blog/                   the reference app; the acceptance target
+  vendor/hotwire/                  pinned Turbo and Stimulus builds with SHA256SUMS
+  conformance/                     behaviour tables as data files (section 11.3)
+  docs/guide/                      user documentation, original text
+  docs/design/                     this design
+  skills/vein/SKILL.md             how an agent writes a Vein app
+  plans/                           delivery state (work-packages document, section 2)
+```
+
+Inside a package, follow upstream rules: plain subfolders for internal splits, a facade file
+beside the folder, `*_tests.blood` beside the source in a `"tests"` batch, about fifteen source
+files per folder, no `util` or `helpers` folders, `pub` or `priv` on every item.
+
+### 6.5 Layout of a generated app
+
+```text
+blog/
+  package.blood            name "blog", entry "blog.main", every Dep and Grant written out
+  main.blood               composition root for the process
+  app/
+    site.blood             root service Site, its layer, the Site.Web composition root
+    jobs.blood             enum Jobs and Jobs.run
+    controllers/posts.blood
+    models/post.blood
+    views/layouts/application.html.vein
+    views/posts/index.html.vein  show.html.vein  form.html.vein
+    views/posts/badge.blood          a hand-written view function, when a template is too much
+    mailers/  channels/
+  config/
+    app.toml               settings with [default], [development], [test], [production]
+    credentials.enc        encrypted secrets
+    locales/en.yaml
+    importmap.toml
+    recurring.toml
+    ci.toml
+  db/
+    migrate/20261224120000_create_posts.blood
+    migrations.blood       the list of migrations compiled into the binary
+    seeds.blood
+    structure.sql          generated schema snapshot, sorted
+  assets/                  stylesheets, scripts, images (sources)
+  public/                  404.html, 422.html, 500.html, robots.txt, built assets
+  gen/                     generated Blood source (view functions, asset table, locale table); not committed
+  Dockerfile  config/deploy.yml  AGENTS.md
+```
+
+Namespaces: models, controllers and jobs live in `namespace blog`; views live in
+`namespace blog.views.<resource>` so a view `show` and an action `show` never collide. Tests sit
+beside their source as `*_tests.blood`.
+
+## 7. The composition root
+
+This is the centre of the design. Probes 5 and 6 exercised its mechanics: controllers behind a
+mounted root service with request state read back after the action, and a root layer that runs
+before routing and dispatches through its own router.
+
+```blood
+namespace blog
+
+@derive(http.Api)
+pub service Posts {
+    @http.get(path: "/")
+    fn index() -> http.Response
+
+    @http.get(path: "/{id}")
+    fn show(id: i64) -> http.Response
+
+    @http.post(path: "/")
+    @http.request(req)
+    fn create(req: http.Request) -> http.Response fails { http.Answered }
+}
+
+pub layer Posts.Live: Posts
+    needs { sql.Db, std.sys.Clock, std.Log, vein.web.Flash, vein.web.Csrf, vein.web.Current,
+            vein.i18n.Catalog, vein.i18n.Locale }
+{
+    fn show(id: i64) -> http.Response {
+        vein.web.record.reply(try {
+            let post = Post.require(id)?
+            let page = vein.view.Page.current()
+            vein.web.html(200, views.layouts.application(page, views.posts.show(post)))
+        })
+    }
+    // index and create omitted here
+}
+
+@derive(http.Api)
+pub service Site {
+    @http.get(path: "/up", public: true)
+    fn up() -> http.Response
+
+    @http.mount(path: "/posts")
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response
+}
+
+pub layer Site.Live: Site needs { Posts } {
+    fn up() -> http.Response { http.Response.text(200, "ok\n") }
+    fn posts(mut r: http.At<Posts.Routes>) -> http.Response { Posts.handle(mut r) }
+}
+```
+
+The root layer, also in `app/site.blood`. The structure (catch-all routes, a router held as
+layer state, in-place method rewrite, a request-scoped `provide`, `http.dispatch`) is exactly
+what probes 5 and 6 ran; the `vein.web` calls are the seams from the contracts document:
+
+```blood
+pub fn site_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let _ = Site.Routes.register(mut b, 0)?
+    b.compile()?
+}
+
+pub layer Site.Web(config: vein.web.Config): http.App
+    needs { vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
+            sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log }
+    fails { http.RouteConflict }
+{
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        vein.web.catch_all(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if vein.web.before_routing(mut req, config) is .Some(early) { return early }
+        let visit = vein.web.Visit.open(req, config)
+        if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
+        let reply = provide {
+            vein.web.Visit.Live(visit.share()),
+            vein.i18n.Locale.Fixed(visit.locale()),
+            sql.QueryBudget(config.query_budget),
+            // vein:controllers
+            Posts.Live,
+            Site.Live,
+            Site.App,
+        } {
+            http.dispatch(router, mut req)
+        }
+        vein.web.finish(move visit, move reply, config)
+    }
+}
+```
+
+What each Rails idea became:
+
+| Rails | Vein |
+|---|---|
+| `config/routes.rb` | The `Site` service: each mount or operation is a route, checked at compile time. |
+| `posts_path`, `post_path(id)` | The derived `Posts.Url` companion: reverse URLs that fail to compile when a route changes. |
+| A controller class | A service (`Posts`) and its layer (`Posts.Live`). The layer's `needs` lists exactly what the controller touches. |
+| A controller instance per request | Controller layers are provided per request, inside `Site.Web.handle`. |
+| `before_action :authenticate` for some actions | A wrapping layer that overrides those operations and forwards the rest with `..`. |
+| A filter for a whole controller | One line in the mount operation, before `Posts.handle(mut r)`. |
+| A filter that redirects | A function that fails with `http.Answered` carrying the redirect; the derived handler sends it. |
+| `rescue_from` | The action's `try { ... }` handed to `vein.web.record.reply`, which picks the response for each failure and logs it; or a wrapping layer for controller-specific handling. |
+| Rack middleware | Wrapping layers on `http.App`, or steps in `Site.Web.handle`. |
+| `session`, `flash`, `cookies` | Services (`vein.web.Session`, `Flash`, `Cookies`, `Csrf`, `Current`), all implemented by the one request layer `vein.web.Visit.Live`. |
+| Strong parameters | A struct that derives its decoder. Fields the struct does not declare are never read. |
+| Integration tests | `provide { ...layers... } { http.call(.Get, "/posts") }`: no socket, no port. |
+
+Request state travels like this: `vein.web.Visit.open` decodes the cookies into a
+`Shared<Mutex<Visit.State>>`; the request layer hands controllers narrow services over that
+state; after the action, `vein.web.finish` reads the state back and writes `Set-Cookie`. An
+action that only reads the database never mentions the session, and its signature says so.
+
+Generators edit `app/site.blood` and `main.blood` at marked anchors (`// vein:mounts`,
+`// vein:controllers`, `// vein:layers`). The anchors are ordinary comments; a developer may edit
+around them freely.
+
+## 8. How an app is written
+
+A short tour, so a builder can picture the result. Signatures here are illustrative; the
+contracts document is normative for names.
+
+**A model.** The row, the insert shape and the change shape:
+
+```blood
+@derive(sql.Table, vein.record.Model, std.Json, Eq, Show)
+@sql.Table(name: "posts")
+pub struct Post {
+    pub id: i64
+    pub title: str
+    pub body: str
+    pub published: bool
+    pub lock_version: i64
+    pub created_at: std.time.Timestamp
+    pub updated_at: std.time.Timestamp
+}
+
+@derive(vein.record.Draft, vein.model.Validate, vein.web.Params)
+pub struct Post.Draft {
+    @vein.model.Validate(presence: true, max: 120)
+    pub title: str
+    pub body: str = ""
+    pub published: bool = false
+}
+
+pub fn Post.create(move draft: Post.Draft) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.create<Post, Post.Draft>(move draft)?
+}
+
+pub fn Post.published() -> vein.record.Relation<Post> {
+    Post.all().filter(sql.eq(Post.c().published, true)).order(sql.desc(Post.c().created_at))
+}
+```
+
+**A view.** By default a template file, `app/views/posts/show.html.vein`. The header declares
+the variables; `<%= %>` escapes unless the value is already markup; `<% %>` is plain Blood:
+
+```text
+<%@ params(post: blog.Post) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<article id="post_<%= post.id %>">
+  <h1><%= post.title %></h1>
+  <%= vein.view.simple_format(post.body) %>
+  <a href="<%= blog.Posts.Url.edit(post.id) %>"><%= vein.i18n.t("posts.edit") %></a>
+</article>
+```
+
+`vein` compiles that file into the function `blog.views.posts.show(post)`. The same view written
+by hand, which stays allowed:
+
+```blood
+namespace blog.views.posts
+
+pub fn show(post: blog.Post) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale } {
+    vein.html"""
+    <article id="post_${post.id}">
+      <h1>${post.title}</h1>
+      ${vein.view.simple_format(post.body)}
+      <a href="${blog.Posts.Url.edit(post.id)}">${vein.i18n.t("posts.edit")}</a>
+    </article>
+    """
+}
+```
+
+**An operation with a side effect.** The job row is written in the same transaction as the
+post, so it exists if and only if the post does:
+
+```blood
+pub fn publish(id: i64) -> Post needs { sql.Db, std.sys.Clock, vein.job.Queue } fails { vein.record.Error, vein.job.Error } {
+    sql.tx_write({ mut tx =>
+        provide { sql.InTx(tx.id()) } { publish_in_tx(id) }
+    })?
+}
+```
+
+**A test.** A sentence, wired with in-memory layers:
+
+```blood
+test "a published post appears on the index" {
+    provide { blog.TestStack } {
+        let _ = Post.create(Post.Draft { title: "Hello", published: true })?
+        let page = vein.testing.Browser.new().get("/posts")
+        assert page.status == 200
+        assert vein.testing.select(page, "article h1").text() == "Hello"
+    }
+}
+```
+
+## 9. Component designs
+
+Each subsection gives purpose, the main design choices, and deliberate differences from Rails.
+Seams and names are in the contracts document.
+
+### 9.1 `vein`: the kernel
+
+- `vein.Env` is an `enum` (`Development`, `Test`, `Production`), read from `VEIN_ENV`. A release
+  build defaults to `Production`, a `--dev` build to `Development`.
+- Settings load through the upstream `config` package in a fixed order: built-in defaults,
+  `config/app.toml` `[default]`, the section for the environment, `.env` in development only,
+  process environment variables with the app's prefix, then decrypted credentials. The app owns
+  one generated `Settings` struct with `@derive(config.Config)` and a function per package that
+  builds that package's plain `Config` value from it (C21). Vein packages never read files or
+  the environment for settings. Invalid or missing keys are reported together, with secrets
+  redacted, before the server binds.
+- Credentials are one TOML document sealed with AES-256-GCM through `vein.crypto`, stored as
+  `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`.
+  `vein credentials edit` opens the plaintext in `$EDITOR` from a private temporary file;
+  `<app> credentials fetch KEY` prints one value for deploy scripts.
+- `vein.Command` parses the app binary's admin commands with `std.cli` derives.
+- Errors a request cannot recover from are logged once with the request id and reported through
+  `std.Log` at `Error` level with target `vein.error`.
+
+### 9.2 `vein.inflect`
+
+Pure functions over a `const` rule table: `pluralize`, `singularize`, `camelize`, `underscore`,
+`dasherize`, `humanize`, `titleize`, `tableize`, `classify`, `parameterize`, `ordinalize`,
+`foreign_key`, `transliterate`. English rules ship built in; an app adds irregular words through
+a `Rules` value. Because Blood has no reflection, inflection is used mostly at generation time
+(by `vein.gen`) and in view helpers, never to find a class at run time.
+
+### 9.3 `vein.crypto`
+
+The single seam for decision D2. `service Keys` exposes a small set of operations: MAC under
+an app subkey, MAC under a caller-supplied key (for request signing such as S3), authenticated
+seal and open, password hash and verify, random tokens. `Keys.Live` implements them with
+`std.crypto` (HKDF-SHA-256 subkeys per purpose, HMAC-SHA-256, AES-256-GCM, Argon2id). On top
+sit helpers: signed messages with purpose and expiry, encrypted messages, signed ids, secure
+comparison.
+
+- Every output carries a format version prefix so algorithms can change.
+- `Keys.Live` takes a list of secrets: the first signs, all verify. That is key rotation.
+- The rule, stated once: anything that uses a key or a secret, or produces security-relevant
+  randomness, goes through `vein.crypto`. Unkeyed digests (a SHA-256 of a file for an asset
+  name or a checksum) may use `std.crypto` or `std.hash` directly. `tools/vein-check` enforces
+  the rule by a list of allowed `std.crypto` functions outside `vein.crypto`. Replacing the
+  backend later means writing one new layer.
+- The package README and every generated app's README state that the primitives are unaudited.
+
+### 9.4 `vein.html` and `vein.view`
+
+`vein.html` is small and pure (`caps: []`, no dependencies). It provides the tagged string, the
+`Markup` type, its own escaper, and a few combinators (`join` over a list, `empty`, `when`).
+`Markup` can only be built by the tagged string, the combinators, the helpers in Vein packages,
+or the explicit `Markup.raw_trusted`. `vein.web.html(status, markup)` turns it into a response
+at the edge; that is the only place upstream's `http.SafeHtml` appears.
+
+The builder tracks where it is in the literal text with a small state machine: element text,
+inside a tag, inside a double-quoted attribute value, inside `script` or `style`. Rules:
+
+| Hole position | Behaviour |
+|---|---|
+| Element text | `str` and numbers are entity-escaped. `Markup` is inserted as is. |
+| Double-quoted attribute value | Entity-escaped. In a URL attribute (`href`, `src`, `action`, ...) the value must be relative or use `http`, `https` or `mailto`. |
+| Anywhere else (unquoted attribute, tag name, attribute name, `script`, `style`) | Refused: nothing is written for the hole. |
+
+A refusal is a template bug, not a data condition, because hole positions are fixed by the
+literal text. The same state machine is exposed as a pure audit function, and `vein check` runs
+it over every `vein.html` literal in an app and fails the build on any refused position. Run-time
+omission is the second line of defence.
+
+`vein.view` holds helpers, each a function returning `vein.html.Markup` or `str`:
+
+- Tags and links: `tag`, `link_to`, `button_to`, `image_tag`, `stylesheet_link_tag`,
+  `javascript_importmap_tags`, `csrf_meta_tags`, `dom_id`.
+- Forms: a `Form` value built from a model and its errors; `label`, `text_field`, `text_area`,
+  `check_box`, `select`, `hidden_field`, `file_field`, `submit`, `error_messages`. Field values
+  come from the derived `vein.model.Fields` trait, not reflection. Forms always include the CSRF
+  token and the method-override field.
+- Text, numbers, dates: `simple_format`, `truncate`, `pluralize`, `number_to_currency`,
+  `number_to_human_size`, `time_ago_in_words`, `l` (localise).
+- `vein.view.Page` is the explicit view context: title, flash messages, CSRF token, current
+  path, CSP nonce, and named content slots a view fills for its layout.
+- Layouts and partials are functions. A collection is `vein.html.join(posts) { p => row(p) }`.
+- Fragment caching is `vein.view.cached(key, ttl) { => markup }` over `vein.cache.Store`.
+- `markdown(text)` renders through the `md` package into sanitised markup.
+
+Differences from Rails: no template files, no implicit rendering by action name, no instance
+variables shared with the view. A view receives exactly its parameters.
+
+**Template files (`vein.template`).** The default way to write a view (D11). Blood cannot embed
+a file (F9), so the `vein` tool compiles each template into a Blood function under `gen/views/`
+before the build. A probe confirmed a function can call the builder directly with ordinary
+loops between the calls and get the same escaping.
+
+| In a template | Meaning |
+|---|---|
+| `<%@ params(post: blog.Post, page: vein.view.Page) %>` | The function's parameters. Required, first in the file. |
+| `<%@ needs { ... } %>`, `<%@ fails { ... } %>` | The function's `needs` and `fails`. Optional. |
+| `<%= expr %>` | A hole: any value with a `vein.html.Hole` impl. Text is escaped; markup passes through. There is no "raw" tag; trust is a property of the type. |
+| `<% statements %>` | Blood statements, copied as written: `for`, `if`, `let`, `match`. |
+| `<%# note %>` | A comment, left out of the output. |
+| everything else | Literal text. A line holding only a `<% %>` or `<%# %>` tag leaves no blank line behind. |
+
+- The file name decides the kind and the function: `posts/show.html.vein` becomes
+  `<app>.views.posts.show` returning `vein.html.Markup`; `mailers/welcome.text.vein` becomes
+  `<app>.views.mailers.welcome_text` returning `str` with no escaping.
+- Layouts and partials are templates like any other. A layout takes `body: vein.html.Markup`.
+- Hole positions are known when the file is compiled, so a hole in an unsafe position is
+  refused then, with the template's path and line. The run-time builder stays as a second check.
+- Each generated file carries the digest of its template. A generated test in the app fails
+  when a digest is stale, so running `blood test` directly on out-of-date views fails loudly
+  instead of testing old markup.
+- `vein check` maps a compiler diagnostic in generated source back to the template's line,
+  using a line map written beside the generated file.
+- `vein.template` is pure (`caps: []`) and used only by the `vein` tool.
+
+### 9.5 `vein.i18n` and `vein.zone`
+
+- `service Catalog` answers lookups; `Catalog.Live` holds tables parsed from
+  `config/locales/*.yaml` with the `yaml` package. `vein build` can turn those files into a
+  generated Blood table so the binary needs no locale files at run time.
+- `service Locale` answers the current locale. The pipeline provides `Locale.Fixed(tag)` per
+  request (from a path prefix, a parameter, a cookie or `Accept-Language`, in the order the app
+  configures); jobs and mailers provide it explicitly.
+- `t(key)`, `t_with(key, args)` with `%{name}` interpolation, `t_count(key, n)` with CLDR plural
+  categories, fallback chains, and a visible "translation missing" marker plus a log record.
+- `vein.zone` loads named zones from the OS database through the `time` package (D5), caches
+  them, and falls back to UTC with a logged warning if the database is absent. It adds calendar
+  periods (`months(1)`, `days(3)`) that are distinct from fixed `std.time.Duration`, and helpers
+  such as `beginning_of_day`, `end_of_month`, `ago`, `from_now`. A `Zone` service carries the
+  current zone the same way `Locale` carries the locale.
+- Timestamps are stored in UTC. Zones apply only when formatting or parsing user input.
+
+### 9.6 `vein.model`
+
+- `Errors` is a list of `(field, kind, detail)` where `kind` is a closed `enum` (`Blank`,
+  `TooLong`, `TooShort`, `Invalid`, `Taken`, `NotInList`, `OutOfRange`, `Mismatch`, `Custom`).
+  Each kind has a message key. The view layer turns keys into text through `vein.i18n`;
+  English strings are never stored in an error, and `vein.model` stays free of I/O.
+- `trait Validate { fn validate(x: Self, mut errors: Errors) }`. `@derive(vein.model.Validate)`
+  writes it from field attributes (`presence`, `min`, `max`, `format`, `one_of`, `with: some_fn`);
+  a hand-written `impl` covers anything else. `vein.model.check(x)` fails with `Invalid`.
+- `trait Normalize { fn normalize(mut x: Self) }` for trimming and case folding before validation.
+- `@derive(vein.model.Fields)` gives form helpers the field names and a text form of each value.
+- `@derive(vein.model.Named)` computes the singular, plural, parameter key and human name at
+  compile time by calling `vein.inflect` inside the deriver.
+- Usable without a database: a search form or a settings object validates the same way.
+
+### 9.7 `vein.record`
+
+Builds on `sql`; it adds lifecycle, relations and schema management.
+
+**Lifecycle.**
+`create<T, D>(draft)`: normalise, validate, insert with `created_at`/`updated_at`, return the
+row through `INSERT ... RETURNING`.
+`patch<T, P>(row, changes)`: validate, write only changed columns, bump `updated_at`, and when
+the table has `lock_version`, add `WHERE lock_version = ?` and increment it; zero rows changed
+means `Error.Stale`.
+`destroy<T>(row)`: delete, honouring the same lock.
+A unique-index violation is translated into `Errors` with kind `Taken` on the field the model
+names for that index.
+
+**Reading.**
+`T.find(id)` (from `sql.Table`) returns `Option<T>`. `T.require(id)` fails with
+`Error.NotFound`, which the bridge answers with 404. `T.all()` returns a `Relation<T>`: an immutable description
+of a query with `filter`, `order`, `limit`, `offset`, `joins`, `select_columns`, `group`,
+`distinct`, `lock`, `none`. Terminal operations run it: `load`, `first`, `count`, `exists`,
+`pluck`, `ids`, `sum`, `min`, `max`, `average`, `each_batch`, `update_all`, `delete_all`. Scopes
+are functions that return a `Relation`. The method is named `filter` because `where` is a Blood
+keyword. Calling `first` without an order is refused at build time in debug builds and logged in
+release, matching the Rails 8.1 deprecation.
+
+**Associations.**
+One-line accessor functions, written by the generator, over three generic helpers:
+`belongs_to<T>(id)`, `has_many<C>(fk_column, id)` (a `Relation<C>`) and `has_one<C>(...)`.
+Collections for a page of parents load through `preload`, which wraps `sql.load_many_with_key`
+with a random key so request-chosen ids cannot degrade the map. Referential rules
+(`ON DELETE CASCADE`, `RESTRICT`) are declared in migrations and enforced by the database.
+Counter caches are atomic `UPDATE ... SET n = n + 1`. In development and test the generated root
+layer provides `sql.QueryBudget` with a small limit for each request, so an N+1 page fails
+loudly; this is Vein's strict loading. Production sets the limit high.
+An accessor can be marked deprecated with Blood's ordinary deprecation facility once it exists;
+until then the Rails 8.1 "deprecated associations" feature maps to a lint in `vein check`.
+
+**Transactions.** Use `sql.tx`, `sql.tx_write` and `sql.InTx` directly. Vein adds no wrapper.
+
+**Migrations.**
+A migration is a function returning a `Migration` value built with a schema DSL:
+`create_table(name) { mut t => t.text("title") ... }`, `add_column`, `add_index`,
+`add_reference`, `rename_column`, `change_column_null`, `drop_table`, and `execute(up, down)`.
+Each operation renders dialect SQL for `up` and knows its inverse for `down`; an operation with
+no inverse requires an explicit one or makes the migration irreversible. `db/migrations.blood`
+lists the migrations compiled into the binary; a test fails if a file in `db/migrate/` is missing
+from the list. Applying uses the bookkeeping table upstream `sql.migrate` defines (version,
+name, SHA-256 checksum), so an edited applied migration is refused. Rollback is Vein's own
+transaction: run `down`, delete the row. One migrator runs at a time, guarded by a database
+advisory lock on PostgreSQL and the write lock on SQLite.
+
+**Schema truth.**
+The struct declares the columns; the database must agree. `<app> db check` compares
+`T.column_defs()` for every model against the live schema and lists differences. It runs
+automatically at boot in development and test, and in `vein ci`. `db/structure.sql` is a sorted
+snapshot written after each migration for review and for fast test-database setup.
+
+**Also in this package.**
+Enums stored as text or integer (`@derive(vein.record.Enum)`); `Sealed` columns that hold
+ciphertext and are opened explicitly with `needs { vein.crypto.Keys }`; signed ids; bulk
+`insert_all` and `upsert_all` over `sql.insert_many`; pessimistic `lock()`; `touch`;
+per-call database selection for replicas by providing a different `sql.Db` layer around a call.
+
+Differences from Rails: no lazy loading, no side-effect callbacks, no runtime schema reflection,
+no single-table inheritance (use an `enum` column), no polymorphic association magic (an `enum`
+of owners with two columns, wave 3).
+
+### 9.8 `vein.web`
+
+**Before routing.** `Site.Web` registers catch-all routes with the server and keeps its own
+compiled `http.Router` for the `Site` table. For each request it runs, in order: host
+authorisation, HTTPS redirect and HSTS when `force_tls` is set, static files from `public/` and
+the asset table, and method override (`_method` on a form POST becomes `PUT`, `PATCH` or
+`DELETE`). Then it dispatches through its router. Static serving, including byte ranges,
+`ETag` and `If-Modified-Since`, uses upstream's `http.serve_file` (F17); Vein adds only the
+choice of root, the asset table lookup and cache headers.
+
+**The visit.** `Visit.open` reads the request id (or makes one), the client address (trusting
+proxy headers only from configured proxies), the session, the flash and the CSRF state.
+
+- Sessions default to an encrypted cookie. `service SessionStore` allows a cache or database
+  store instead. A cookie session that exceeds the browser limit answers 500 and logs the size;
+  it is never silently truncated.
+- Cookies default to `HttpOnly; Secure; SameSite=Lax; Path=/` as upstream does. Signed and
+  encrypted jars go through `vein.crypto`.
+- CSRF: every unsafe method must carry a valid token (form field or `X-CSRF-Token` header) tied
+  to the session, or come from a configured exempt path prefix (for token-authenticated APIs and
+  webhooks). Failure answers 422 before dispatch. Tokens are masked per response.
+- Flash values written in one request are readable in the next and then removed.
+
+**Parameters.** Query strings, URL-encoded bodies and multipart bodies are parsed once per
+request into a tree using the bracket convention (`post[title]`, `tags[]`,
+`comments[0][body]`), with limits on depth, key count and total size.
+`@derive(vein.web.Params)` decodes a typed struct from that tree: scalars, `Option<T>`,
+`Vec<T>`, nested structs and `vein.web.Upload`. Undeclared keys are ignored; a wrong type fails
+with `http.Answered` carrying 400. Flat forms can keep using upstream's `@derive(http.Query)`
+with `@http.form`. Maps keyed by request data use `std.SecureMap`.
+
+**Responses.** Actions return `http.Response` using upstream constructors. Vein adds only what
+is missing: `html` (markup to a response), `redirect` (303 by default, refusing off-site
+targets unless the host is allowed), `Format` negotiation (`Html`, `Json`, `TurboStream`,
+`Markdown`, `Text`) from the path extension and `Accept`, conditional-GET helpers, `send_file`,
+and rate limiting over `vein.cache.Store.increment`.
+
+**Finishing.** Writes session and flash cookies, security headers (a default
+`Content-Security-Policy` with a per-request nonce, `X-Content-Type-Options`, `Referrer-Policy`,
+`X-Frame-Options`), replaces bare 404, 422 and 500 bodies with the app's static pages for HTML
+requests, adds weak ETags, compresses with gzip or zstd from `std.compress` when the client
+accepts it, and emits one structured log record per request with sensitive parameters filtered.
+
+**Errors.** `vein.web.record.reply` takes the `Result` of an action's `try` block. On failure it
+logs the error with the request id and answers `NotFound` with 404, `Invalid` with 422, `Stale`
+with 409 and anything else with 500. In development the answer is a diagnostic page with the
+error value, the route and the request; in production, the app's static page. `vein.web.Error`
+belongs to `vein.web`, so it implements `http.Status` directly. An action that wants to show
+validation errors in a form matches on `Invalid` itself before the bridge sees it.
+
+### 9.9 `vein.assets` and `vein.turbo`
+
+- `vein assets build` reads `assets/`, computes a SHA-256 digest per file, writes
+  `public/assets/<name>-<digest>.<ext>` and a manifest, and rewrites `url(...)` references in
+  stylesheets. Digested files are served with a one-year immutable cache header.
+- `service Manifest` maps a logical name to a path. `Manifest.Dev` serves sources with no
+  digest and no caching; `Manifest.Live` reads the manifest; `Manifest.Embedded` reads a
+  generated Blood table so the binary carries its assets (subject to spike S3; shipping
+  `public/` beside the binary is the fallback and always works).
+- The import map is `config/importmap.toml`: logical module name to asset. Vein renders the
+  `importmap` script and preload links. Pins are local files; nothing is downloaded.
+- `vendor/hotwire/` holds the Turbo and Stimulus builds with their versions and checksums.
+  `vein new` copies them into the app's `assets/vendor/` and pins them.
+- `vein.turbo` renders frames and the stream actions (`append`, `prepend`, `replace`, `update`,
+  `remove`, `before`, `after`, `refresh`), answers with the Turbo Stream content type, and
+  broadcasts streams over `vein.cable.PubSub`. A page subscribes with Turbo's built-in stream
+  source element pointing at a signed SSE URL served by Vein. No Vein-authored JavaScript.
+
+### 9.10 `vein.job`
+
+- A job is a struct deriving `std.Json` with a `perform` function. The app's `enum Jobs` lists
+  every job; `Jobs.run` is a generated `match`. A row stores `{"job": name, "args": {...}}`.
+- `service Queue` has `push`, `claim`, `complete`, `retry`, `discard`, `extend`, `checkpoint`.
+- `Queue.Db` claims with one atomic statement (`UPDATE ... WHERE id = (SELECT ... LIMIT 1)
+  RETURNING`, with `FOR UPDATE SKIP LOCKED` on PostgreSQL). Each claim increments a fencing
+  token; `complete`, `retry` and `checkpoint` succeed only with the current token, so a paused
+  worker whose lease expired cannot overwrite a newer claim. Lease times use the database clock.
+- Delivery is at-least-once. Jobs must be idempotent; `Options.key` adds enqueue-time
+  de-duplication through a unique index.
+- Enqueuing inside `sql.InTx` commits or rolls back with the surrounding transaction when the
+  queue shares the app database (the default). With a separate queue database, `enqueue` writes
+  to an outbox table in the app database and a relay moves rows across.
+- Retries are bounded, with capped exponential back-off and jitter from the `schedule` package.
+  A job that exhausts its attempts moves to a failed set, inspectable with `<app> jobs failed`.
+- The worker runs as `<app> jobs work`. One worker process runs one job at a time; `--workers N`
+  starts N processes (C23). On `SIGTERM` a worker stops claiming, lets the running job reach a
+  step boundary, and releases its lease.
+- Recurring jobs come from `config/recurring.toml`, scheduled with `schedule` cron expressions
+  and de-duplicated across processes by a unique key per task and fire time.
+- Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
+  progress; an interrupted job resumes at the saved step.
+- Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
+
+### 9.11 `vein.mail` and `vein.mailbox`
+
+- A mailer is a function that returns a `Message` (addresses, subject, text part, HTML part,
+  attachments). `Message.encode` writes RFC 5322 with MIME through `vein.mime`.
+- `service Delivery` sends one message. Layers: `Delivery.Smtp` (in `vein.mail.smtp`: SMTP with
+  STARTTLS or implicit TLS through `tls.io`, `AUTH PLAIN` and `LOGIN`), `Delivery.File` (writes
+  `.eml` files, the development default), `Delivery.Log`, `Delivery.Memory` (tests).
+  Interceptors are wrapping layers.
+- Sending later is the job `Jobs.Mail(message)`. Send after the transaction commits, by
+  enqueuing in the transaction rather than calling SMTP inside it.
+- Previews in development: a generated table of preview functions served under `/vein/mail`.
+- `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
+  `vein.storage`, routes it with a generated `match` over recipient patterns, and exposes a
+  relay ingress endpoint. Provider-specific webhooks are later packages.
+
+### 9.12 `vein.storage`
+
+- `service Blobs` stores bytes by key: `put`, `get`, `get_range`, `remove`, `exists`, `url`.
+  Layers: `Blobs.Disk`, `Blobs.Memory`, and `Blobs.S3` (in `vein.storage.s3`: Signature V4 over
+  the `http` client with `vein.crypto`). Mirroring to a second backend is not in version 1.
+- Tables: blobs, attachments, variant records. Attaching links a blob to a record by name;
+  accessors are generated one-liners (`Post.cover(post)`).
+- Files are addressed by signed, expiring URLs served through redirect or proxy endpoints.
+- Image variants (resize, crop, format) use the `image` package and are stored on first request.
+- `service Previewer` produces a still image for video and PDF. `Previewer.Tools` runs
+  `ffmpeg` or `pdftoppm` with an argument array (never a shell string), a time limit and an
+  output size limit; `Previewer.None` answers unavailable. Analysis of video uses `ffprobe`.
+- Upload content types are detected from bytes, not trusted from the client.
+
+### 9.13 `vein.cable`
+
+- `service PubSub` publishes, and reads messages after a cursor without waiting. Layers:
+  `PubSub.Memory` (one process), `PubSub.Db` (a table with trimming, the default), `PubSub.Pg`
+  (`LISTEN`/`NOTIFY`), `PubSub.Redis`.
+- The SSE endpoint serves signed stream names for Turbo (section 9.9). Nothing blocks the
+  reactor: the server's periodic tick reads new messages for the topics that have listeners
+  and hands them to upstream's SSE hub. Spike S4 confirms the root layer can reach the hub.
+- The WebSocket endpoint and channels (an app `enum Channels` with a generated `match`) follow
+  in wave 3 once spike S4 settles how the root layer reaches upstream's upgrade path.
+- No client script is bundled; the wire format is documented JSON.
+
+### 9.14 `vein.dom`, `vein.mime`, `vein.richtext`
+
+- `vein.dom`: an HTML tokenizer and tree builder for fragments and documents, a selector
+  subset (type, id, class, attribute, descendant and child), a serializer, and an allowlist
+  sanitiser. It backs `vein.view.sanitize`, rich text storage and test assertions. Input size
+  and depth are bounded; every parser entry point has a fuzz test.
+- `vein.mime`: header folding and unfolding, encoded words, quoted-printable, content
+  disposition parameters, multipart parsing with boundary and part-count limits, and multipart
+  building. Shared by uploads, mail and inbound mail.
+- `vein.richtext` (wave 4): stores sanitised HTML per record and name, embeds attachments by
+  signed id, renders safely, and converts to plain text. The editor is a later decision.
+
+### 9.15 `vein.testing`
+
+- `Browser`: a request session over `http.call` that keeps cookies, follows redirects and
+  submits forms, so a test reads like a visit.
+- `select(page, css)` and assertions over `vein.dom`.
+- Controls for `Queue.Memory` and `Delivery.Memory`: what was enqueued, what was sent, run the
+  queue now.
+- Database per test: in-memory SQLite with the app's migrations applied and typed fixtures
+  loaded. Time travel is upstream's `std.sys.Clock.Test`.
+- Each app defines one `TestStack` so a test needs a single `provide`.
+
+### 9.16 `vein.gen` and the `vein` command
+
+`vein.gen` is pure: a spec in, a list of files and anchored edits out. That makes every
+generator a table of golden tests. The command applies the plan, refusing to overwrite a changed
+file without `--force`.
+
+| Command | Does |
+|---|---|
+| `vein new NAME [--database sqlite\|postgresql] [--api] [--vein-path DIR]` | Writes a complete app that builds and passes its tests. |
+| `vein generate model\|controller\|scaffold\|resource\|migration\|job\|mailer\|channel\|authentication ...` | Writes source and edits anchors. Field syntax is `name:type` with Blood type names. |
+| `vein dev` | Polls sources and templates, regenerates views, rebuilds with `blood build --dev`, restarts the app, rebuilds assets. |
+| `vein build [--embed]` | Generates `gen/` (views first), builds assets, runs `blood build` for a release binary. |
+| `vein check` | Regenerates views, then `blood check`, `blood lint`, the view audit, the schema check and the anchor check. Diagnostics in generated views are reported at the template's line. |
+| `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
+| `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
+| `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
+| `vein routes`, `vein about` | Prints the route table from `Site.contract()`; prints versions. |
+| `vein assets build\|clean` | Section 9.9. |
+| `vein credentials edit\|show` | Section 9.1. |
+| `vein ci` | Runs the steps in `config/ci.toml` in order and reports each (Rails 8.1 local CI). |
+
+`vein generate authentication` writes a sessions controller, a user model with an Argon2id
+password, a password-reset mailer with signed expiring tokens, and rate limiting on sign-in.
+
+The central acceptance test is a Blood tool, `tools/vein-accept`. In a temporary folder it runs
+`vein new blog --vein-path <workspace>`, `vein generate scaffold Post title:str body:str`,
+`vein db migrate`, `vein check`, `vein test` and `vein build`, then starts the built binary on
+an ephemeral loopback port, requests `GET /posts`, and stops it. It uses the local package
+cache with `--offline`, so it needs no network once WP-00 has fetched the first-party packages.
+The trunk verifier runs it after every merge from the end of wave 2. It is the one place a real
+(loopback) port is opened.
+
+Until Vein is published (decision D9), apps reach it through `--vein-path`, which writes
+local path dependencies. The vendored scripts and static page templates are read from the data
+folder beside the `vein` binary, or from the workspace when run from source.
+
+### 9.17 Deployment
+
+`vein new` writes a multi-stage Dockerfile (build with the pinned Blood toolchain and Clang; run
+on a small glibc base image with the binary, `public/`, and `tzdata`), a Kamal `deploy.yml`, and
+a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
+The generated config assumes a proxy terminates TLS (D2) and sets `force_tls` and trusted proxy
+addresses accordingly. The server compresses and caches static assets itself, so no accelerator
+proxy is required.
+
+### 9.18 API-only apps
+
+`vein new NAME --api` writes an app meant to be paired with a separate frontend (D12).
+
+| Area | Full app | `--api` app |
+|---|---|---|
+| Views, layouts, templates, assets, import map, Turbo | Generated | Not generated; `vein.view`, `vein.assets` and `vein.turbo` are not dependencies |
+| Controllers | Return markup or JSON by format | Return JSON from `@derive(std.Json)` types; scaffolds generate JSON actions only |
+| Errors | Static HTML pages, or JSON by format | Always JSON, with a stable shape: `status`, `code`, `message`, and `errors` by field for 422 |
+| Sessions, flash, CSRF | On | Off. The request layer still provides `Current` and `Cookies`. Token authentication is expected; the authentication generator writes bearer-token sessions. |
+| Cross-origin requests | Off | On, configured by `cors` in settings (allowed origins, methods, headers, credentials), using upstream's `http.CorsConfig`, `cors_preflight` and `apply_cors` |
+| API description | `vein routes` | `vein routes --openapi` prints the OpenAPI document from the root service's contract, and the app serves it at `/openapi.json` in development, so a frontend can generate its client |
+| Rate limiting, host checks, request log, security headers | On | On |
+
+Cross-origin handling is a pipeline step available to any app; `--api` only turns it on.
+Because controllers are `@derive(http.Api)` services, a typed Blood client for the same routes
+exists for free, for service-to-service calls and for tests.
+
+## 10. Cross-cutting rules
+
+### 10.1 Security
+
+- Escaping is the default in views; raw markup requires `vein.html.Markup.raw_trusted` and is
+  flagged by `vein check` outside `vein.*` packages unless annotated.
+- SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
+  non-literal input are flagged.
+- Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.
+- Every parser of untrusted input (parameters, multipart, MIME, cookies, HTML, locale tags,
+  ranges) has explicit size limits, a property test and a fuzz test.
+- No indexing (`v[i]`), unchecked arithmetic or `requires` contract on values derived from a
+  request. Use the fallible forms. Reviewers check this on every web-facing package.
+- Redirect targets, host headers and proxy headers are validated against configuration.
+- Tool invocations (`ffmpeg`, `pdftoppm`, `$EDITOR`, `blood`) use argument arrays.
+
+### 10.2 Data integrity
+
+These apply the owner's standing data rules to the framework.
+
+| Rule | Where it bites in Vein |
+|---|---|
+| Prefer atomic database operations | Counter caches, rate-limit counters, job claims, optimistic locking, `upsert_all`. |
+| No check-then-act | Uniqueness by index; `find_or_create` retries on the unique violation. |
+| No ordering by wall clock across nodes | Jobs order by sequence id; leases compare against the database clock. |
+| Fence every lease | Job claims carry a token the queue checks on every write. |
+| No dual writes | Jobs and broadcasts are rows in the same transaction as the change, or go through an outbox. |
+| Idempotent, order-tolerant consumers | Jobs are at-least-once with an optional de-duplication key. |
+| Bounded retries with back-off | Job retry policy; SMTP and S3 clients retry only transient failures. |
+| Validate before irreversible actions | Mail and external calls happen after commit, from a job. |
+| State the exact guarantee | Each seam's README states delivery, ordering and consistency in plain terms. |
+
+### 10.3 Personal data
+
+Generated apps start from minimisation: the session holds an id and a CSRF secret, request logs
+filter parameters matching a configurable list (`password`, `token`, `secret`, `key`, `email`
+by default), failed-job rows and cable messages are trimmed after a configured retention period,
+and `Sealed` columns exist for fields that must be encrypted at rest. Each store that can hold
+personal data documents its retention setting and its deletion path.
+
+### 10.4 Concurrency and process model
+
+Upstream's server runs one reactor, and a handler that blocks on PostgreSQL blocks every
+connection (F10). Version 1 behaviour:
+
+- The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
+  queries are in-process calls.
+- `<app> serve --workers N` starts N processes sharing the listening socket. This is the
+  scaling path that needs no shared-state changes and no `shareable` seams.
+- A job worker process runs one job at a time; `<app> jobs work --workers N` starts N
+  processes. The queue's fenced claims make that safe.
+- Live updates do not hold the reactor: the SSE endpoint is fed from the server tick
+  (section 9.13).
+- A seam is declared `shareable` only when every layer planned for it can be. Seams with a
+  database-backed layer (`Queue`, `PubSub`, `Store`, `Blobs`, `SessionStore`) are not, because
+  `sql.Db` is not. Seams over immutable state (`Keys`, `Catalog`, `Zones`, `Manifest`,
+  `Secrets`) are.
+- Spike S4 measures the alternatives for web, jobs and live updates together (upstream's worker
+  lanes, a database layer per task) and records a ruling. If it finds a better model, the
+  affected seams change in wave 0, before fan-out.
+
+### 10.5 Observability
+
+`std.Log` is the only logging and event interface. Development logs readable lines to stderr;
+production logs JSON lines. Stable targets: `vein.web.request`, `vein.record.query`,
+`vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
+`vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.error`. Every record
+within a request carries the request id through a span. Metrics and tracing exporters
+(`metrics`, `otel`) are extension points outside the approved list until those packages mature.
+
+### 10.6 Error design
+
+Each package has one closed `Error` enum whose variants name conditions. Functions declare
+`fails`. Catch what you expect and re-raise the rest (`_ => ?`). No `Other` variant, no
+stringly errors, no sentinel values. Errors that cross into HTTP implement `http.Status`.
+
+### 10.7 Performance
+
+Measure first, as upstream requires. Work package WP-43 records baselines with `blood bench`
+for a plain route, a database-backed page, a 50-row index view and a job round trip, and those
+become regression gates. No optimisation lands without a profile.
+
+### 10.8 Keeping up with Blood
+
+Blood has no backward compatibility and released three versions in the three days this design
+was written. Vein therefore carries a part whose only job is to follow Blood (decision D7). It
+is repository tooling plus a written procedure; apps never see it.
+
+**What makes it possible: traceability kept as data.** Three tables live beside the tool and
+are checked in:
+
+| Table | Each row says |
+|---|---|
+| Facts | A fact from section 3 (F1 to F19), the kept probe that demonstrates it, and the outcome expected today: passes, or is refused with a named diagnostic. |
+| Calls | A design call (C1 to C23) and the facts it rests on. For example C3 and C21 rest on F15; C22 rests on F16. |
+| Stand-ins | Something Vein wrote only because Blood lacked it (the template compiler, which exists because Blood cannot embed a file; multipart parsing, SMTP, the inflector, the HTML parser, the polling watcher, asset embedding as source), with search terms that would reveal an upstream equivalent. |
+
+Together with the inventory of upstream symbols (contracts section 25), these let a change in
+Blood be traced to the calls, seams and packages it touches.
+
+**The tool, `tools/vein-upstream`, written in Blood.**
+
+| Command | Does |
+|---|---|
+| `baseline` | Records, at the pinned toolchain: the signature of every inventoried upstream symbol; what each upstream derive Vein builds on emits for a fixed sample type; the capabilities each first-party package asks for; the outcome of every kept probe; the text of `blood guide` topics and `blood --help-all`. |
+| `survey --to VERSION` | Captures the same under the target toolchain and compares. Then builds, checks, lints and tests the whole workspace under the target. Writes a report with findings in five classes (below). |
+| `impact` | Maps each finding to the packages and work-package owners it touches, using the dependency table and the calls table, and proposes one upgrade work item per affected package. |
+
+| Class of finding | Example from 0.0.19 to 0.0.22 |
+|---|---|
+| Break: a symbol removed, renamed or re-signed; a compile, lint or test failure | `std.sync.Mutex.with_try` removed; `sql.sqlite.Memory` now needs `std.sys.Clock` |
+| Capability: a dependency asks for more or less | (none) |
+| Fact flipped: a kept probe changed outcome | Reading another package's `priv` field became a refusal (F18) |
+| Stand-in overtaken: upstream now ships what Vein wrote | Static-file serving arrived in `http` (F17) |
+| Convention: guide text, naming rules or lints changed | (to be read by the lead) |
+
+**The procedure.** The trigger is the end of a wave (D6) or the owner asking.
+
+1. Run `blood update`. If the version did not change, stop.
+2. On a branch, run `survey` to the new version and `impact`. Read upstream's release notes
+   for every version in between; the tool cannot read prose.
+3. The lead classifies each finding and decides by this rule:
+   - A break, capability change or convention change is fixed without asking.
+   - A finding that overturns a designer's call (C-numbered) is the lead's ruling, written in
+     the ledger and reported at the checkpoint.
+   - A finding that touches an owner decision (D-numbered) or the approved dependency list
+     goes to the owner before anything changes.
+4. Documents lead code: update this design (facts, calls), the contracts, the three tables and
+   the probes first. Then one upgrade work package per affected package, with the normal gates.
+5. When upstream now ships something Vein wrote, Vein's version is deleted in the same upgrade.
+   Keeping both would break "one canonical thing". If Vein's differs in a way the design
+   needs, the lead records why it stays.
+6. Move the pin, run `blood pkg update`, run the trunk gates and the acceptance tool, record a
+   new `baseline`, and include "what changed in Blood and what Vein changed in response" in the
+   checkpoint report.
+
+A rehearsal is the tool's own acceptance test: a baseline captured under 0.0.19 and surveyed to
+0.0.22 must report the four differences in the table above. Both toolchains are installed on
+the development machine.
+
+Out of scope for now: a matching tool for apps built on Vein, to follow changes in Vein itself.
+
+## 11. Testing strategy
+
+### 11.1 Kinds of test
+
+| Kind | Used for |
+|---|---|
+| Sentence tests beside the source | Every public behaviour. |
+| Property tests (`verify.property`, seeded) | Round trips and invariants: inflection pairs, escaping, parameter encoding, MIME encoding, cookie signing, relation SQL. |
+| Model checking (`verify` models) | The job claim and lease protocol, session store behaviour, flash lifetime. |
+| Fuzzing (`blood test --fuzz`) | Every parser of untrusted input. |
+| Recorder tests (`sql.Recorder`) | The exact SQL each relation and migration emits, per dialect, with no database. |
+| Golden tests | Generator output; rendered views in the example app. |
+| End-to-end | The acceptance tool in section 9.16, run by the trunk verifier after every merge from the end of wave 2. |
+| Mutation checks | Guards that protect security or integrity: remove the guard, the test must fail. |
+
+### 11.2 Definition of done for a package
+
+Tests pass with `blood test`; `blood check` and `blood lint` are clean with the Lexicon rules
+on; `tools/vein-check` passes; every public item whose contract is not obvious has a `///` doc;
+the README states purpose, seams, guarantees and limits; the example app still builds and
+passes. Gates that cannot run in the environment (a real PostgreSQL, a real SMTP server, a real
+S3 endpoint) are recorded as blocked, never faked.
+
+### 11.3 Behaviour reference
+
+Vein does not port Rails' tests, because the API is different by design. Instead each package
+keeps a behaviour table in `conformance/`: inputs and expected outputs for behaviour that should
+match (inflection word lists, bracket parameter parsing, plural categories, MIME encodings,
+cookie attributes, range requests). Tables are written from RFCs, CLDR and observed behaviour.
+Whether to also generate tables by running a real Rails install as an oracle is an open owner
+decision (section 14); the default is no.
+
+## 12. Parity matrix
+
+Status: **1** to **4** is the delivery wave, **X** an extension point for a later decision,
+**N** a non-goal.
+
+| Rails 8.1 area | Feature | Status | Vein form |
+|---|---|---|---|
+| Core | Environments, layered settings | 1 | `vein.Env`, `config` loader |
+| | Encrypted credentials, `credentials:fetch` | 1 | `config/credentials.enc`, `<app> credentials fetch` |
+| | Initialisers, engines, plugins | 2 | Explicit wiring in `main.blood`; a plugin is a package with layers |
+| | Console | N | Scripts and `db console` |
+| | Local CI (`bin/ci`) | 3 | `vein ci`, `config/ci.toml` |
+| | Structured event reporting | 1 | `std.Log` targets |
+| Active Support | Inflector, transliteration | 1 | `vein.inflect` |
+| | Message verifier, encryptor, key rotation | 1 | `vein.crypto` |
+| | Time zones, durations, time helpers | 1 | `vein.zone` |
+| | Cache stores, `fetch`, counters | 1 (memory), 3 (database, Redis) | `vein.cache` |
+| | Core extensions on built-in classes | N | Plain functions where needed |
+| Active Model | Validations, errors, naming, normalisation | 1 | `vein.model` |
+| | Secure password | 2 | Argon2id through `vein.crypto` |
+| | Dirty tracking | 2 | The `Patch` shape |
+| Active Record | Models, create, update, destroy | 2 | `vein.record` |
+| | Query interface, scopes, batches, calculations | 2 | `Relation<T>` |
+| | Migrations with rollback, schema snapshot | 2 | Migration DSL, `structure.sql` |
+| | Associations, preloading, counter cache | 2 (basic), 3 (through, polymorphic) | Accessors and `preload` |
+| | Transactions, savepoints | 2 | `sql` directly |
+| | Optimistic locking | 2 | `lock_version` |
+| | Pessimistic locking | 3 | `lock()` |
+| | Enums, encryption, signed ids, bulk upsert | 3 | `Enum` derive, `Sealed`, helpers |
+| | Multiple databases, replicas | 3 | Scoped `provide` |
+| | Deprecated associations | 3 | Lint in `vein check` |
+| | Callbacks with side effects, STI, lazy loading | N | Explicit operations |
+| | MySQL | X | Later adapter |
+| Action Pack | Routing, reverse URLs, mounts | 2 | `@derive(http.Api)` |
+| | Sessions, cookies, flash, CSRF | 2 | `vein.web.Visit` |
+| | Parameters, uploads | 2 | `Params` derive, multipart |
+| | Filters, rescue | 2 | Wrapping layers, `http.Answered` |
+| | Redirects, formats, conditional GET, streaming, `send_file` | 2 | `vein.web` helpers over `http` |
+| | Rate limiting, host authorisation, force TLS, security headers, CSP | 2 | Pipeline steps |
+| | Markdown responses | 2 | `Format.Markdown` |
+| | API-only mode, CORS, OpenAPI description | 2 | `vein new --api` (section 9.18) |
+| Action View | Template files, layouts, partials | 2 | `.html.vein` files compiled by `vein.template`; hand-written functions allowed |
+| | Helpers, forms | 2 | `vein.html`, `vein.view` |
+| | Fragment caching | 2 | `vein.view.cached` |
+| | HTML sanitiser | 1 | `vein.dom` |
+| Assets | Digests, manifest, import map | 2 | `vein.assets` |
+| | CSS and JS bundlers, Tailwind | X | Outside the approved list |
+| Hotwire | Turbo frames, streams, broadcasts; Stimulus | 3 | `vein.turbo`, vendored scripts |
+| Action Mailer | Mailers, multipart, attachments, deliver later | 2 | `vein.mail` |
+| | Previews in development | 3 | A generated table of preview functions |
+| | SMTP | 2 | `vein.mail.smtp` |
+| Active Job | Jobs, queues, retries, priorities, scheduling | 2 | `vein.job` |
+| | Recurring jobs, continuations, concurrency limits | 3 | `vein.job` |
+| | Other queue backends | N | The seam allows them |
+| Active Storage | Disk, attachments, signed URLs | 3 | `vein.storage` |
+| | S3-compatible storage | 3 | `vein.storage.s3` |
+| | Mirroring to a second backend | X | Later |
+| | Image variants; video and PDF previews | 3 | `image`; `Previewer.Tools` |
+| | Direct uploads | X | Needs a client script |
+| Action Cable | Broadcast to pages | 3 | SSE through Turbo |
+| | WebSocket channels | 3 | `vein.cable` |
+| | Client library | X | Needs a client script |
+| Action Mailbox | Inbound mail, relay ingress | 4 | `vein.mailbox` |
+| | Provider webhooks | X | Later packages |
+| Action Text | Rich content model, sanitising, attachments | 4 | `vein.richtext` |
+| | Editor | X | Needs a client script |
+| Testing | Unit, request and integration tests | 2 | Blood tests, `vein.testing` |
+| | Fixtures | 2 | Typed functions |
+| | System tests | X | Extension point |
+| Tooling | New app, generators, authentication generator | 2 (core), 3 (rest) | `vein` |
+| | Dev server with reload | 3 | `vein dev` |
+| | Docker, Kamal config | 3 | Generated files |
+
+## 13. Risks
+
+| # | Risk | Likelihood | Mitigation |
+|---|---|---|---|
+| R1 | Upstream breaks an API Vein uses (pre-alpha, no compatibility), or a brief cites an API that exists only in the newer checkout. | High | Pin the 0.0.22 release. Check every upstream API against the pinned release, never the checkout. WP-02 writes an inventory test that names each upstream symbol Vein relies on. `tools/vein-upstream` and the procedure in section 10.8 turn each new Blood release into classified findings and upgrade work packages; it runs at the end of every wave, never during one. |
+| R2 | A derive or language limit blocks a planned shape. | Medium | Rule C8: fall back to generated visible source. Spikes S5 to S7 run before fan-out. |
+| R3 | Unaudited crypto and TLS reach production users. | Certain if deployed | One seam; loud notices; proxy-terminated TLS in generated deploy config; the audited-backend path is one layer. |
+| R4 | Single-reactor server limits throughput with PostgreSQL. | Medium | Multi-process serving in version 1; spike S4; `shareable` seams kept open. |
+| R5 | Embedding assets as source strains the compiler. | Medium | Spike S3; shipping `public/` is the standing fallback. |
+| R6 | Per-request layer provision costs too much. | Low | Bench in spike S6; controller layers are stateless. |
+| R7 | The scope is very large and parity drifts. | High | Waves with a usable product at the end of each; the parity matrix is audited in WP-43. |
+| R8 | First-party packages marked "early" (`yaml`, `redis`, `cache`, `ratelimit`, `decimal`) misbehave. | Medium | Each sits behind a Vein seam with an in-house memory layer; the ledger records upstream bugs for the owner to file. |
+| R9 | Agents hand-edit generator anchors or shared files and collide. | Medium | One owner per package; shared files belong to the lead; anchor edits are pure functions with tests. |
+| R10 | Vendored scripts go stale or a checksum is wrong. | Low | `vein-check` verifies checksums; updates are an owner-approved change. |
+
+## 14. Open for the owner
+
+The owner settled the earlier open items on 2026-12-24; they are recorded as decisions D6 to
+D10 in section 5. Three things remain open, and none blocks the first two waves.
+
+| # | Question | Until answered |
+|---|---|---|
+| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Left out. The lead raises it when wave 3 reaches those features. |
+| O6 | The Git remote and tag apps fetch Vein from. | Apps use `--vein-path`. The generated Dockerfile copies a binary built outside the image, because a Docker build cannot see a local path dependency. The owner will say when the repository exists. |
+| O7 | A spend or time limit for the run. | None is assumed. The per-wave checkpoint (D8) is where the owner can stop or redirect. |
+
+Approving this design approves calls C1 to C23 as written, unless you name ones to change.
+
+## 15. What is left to the builder
+
+Within the rules above, implementers decide without asking:
+
+- Internal file and function structure of a package.
+- Private data structures and algorithms.
+- Exact helper signatures inside a package, as long as the seams in the contracts document hold.
+- Whether a derive emits a companion or the generator writes it (rule C8), recorded in the ledger.
+- Additional tests, limits tighter than specified, and log fields.
+
+Implementers must stop and ask the lead when:
+
+- A seam in the contracts document cannot compile as written or needs a new operation.
+- A dependency outside section 5 seems necessary.
+- A sixth translation rule seems necessary (section 6.1).
+- A gate cannot run in their environment.
+- Rails behaviour is ambiguous and the choice is visible to app developers.

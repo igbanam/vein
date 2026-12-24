@@ -1,0 +1,294 @@
+# Vein: work packages and delivery
+
+Status: draft for owner approval, companion to `2026-12-24-vein-design.md`
+Date: 2026-12-24
+
+This document cuts the design into work packages (WPs) that separate agents can build at the
+same time, and states how the run is led, gated, reviewed and merged. It follows the
+lead-orchestrated delivery method: one lead plans, dispatches, reviews and merges and writes no
+product code; each implementer owns one WP in its own worktree; a WP is done when evidence says
+so.
+
+## 1. Principles
+
+1. **Seams first.** Wave 0 lands every seam in the contracts document as compiling Blood. After
+   that, WPs depend on seams, not on each other's code.
+2. **One owner per path.** `plans/wp_map.yml` maps every folder and file to exactly one WP.
+   Usually a WP owns a whole package folder. Where two or three WPs build one package, each
+   owns a named plain subfolder, and the first-listed WP also owns the package's
+   `package.blood`, facade file and README; the others ask the lead for edits there. Shared
+   files (`workspace.blood`, `AGENTS.md`, `plans/`, `vendor/`, `examples/`, the specs) belong
+   to the lead.
+3. **A usable product at the end of every wave.** The example app grows with each wave and is
+   always green on the trunk.
+4. **Evidence over reports.** Gates the implementer runs, a reviewer who reads the diff against
+   the contract, and a trunk verification after every merge.
+5. **Stop on a decision point.** A new dependency, a seam change or a sixth translation rule
+   goes to the lead, and from the lead to the owner when it touches the approved list.
+6. **Agents never push, publish or post.** The owner does.
+7. **The release is the reference.** Check an upstream API with `blood show` or `blood map` in
+   a project pinned to 0.0.22. The Blood checkout is on another commit and may show APIs that do not exist
+   in the release.
+
+## 2. Day-0 files
+
+The lead creates these in WP-00. Templates come from the lead-orchestrated-delivery skill.
+
+| File | Holds |
+|---|---|
+| `AGENTS.md` | Routes to the specs, the model table, the concurrency cap, the rules in section 3. Under 8 KiB. |
+| `plans/wp_map.yml` | Every path mapped to exactly one WP, with `depends_on`. |
+| `plans/STATUS.md` | One line per WP: status, branch, owner session, hand-offs. |
+| `plans/wp/briefs/COMMON.md` | Everything identical for every WP: isolation, gates, reporting shape. |
+| `plans/wp/briefs/<WP>-brief.md` | What is specific: read-first list, scope, paths owned, named risks, lead rulings. |
+| `plans/wp/ledger.md` | Rulings: what, why, cost if wrong. Spike results, deriver fallbacks and seam changes land here. |
+| `plans/wp/STATE.md` | Resume map: trunk head, live WPs, next step each, items open for the owner. |
+| `plans/wp/HANDOVER.md` | Append-only dated log of merges, decisions, incidents. |
+| `plans/upstream.md` | Friction found in Blood or its packages, written as ready-to-file reports for the owner. |
+| `script/reviewer_prompt.md` | The reviewer's brief and reply format. |
+
+Briefs for a wave are written when the wave before it has shipped and the owner has given the go-ahead (decision D8).
+
+## 3. Rules every WP follows
+
+- Read first, in order: the design, the contracts section for your package, `COMMON.md`, your
+  brief, the Blood skill, the Blood style guide and Lexicon.
+- Work only in your worktree and the paths you own. Use your own Blood store
+  (`--db <worktree>/.blood/store`) so builds do not contend.
+- Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems.
+  No package test opens a port, a shared database or the network.
+- Write the test first and watch it fail. Tests are sentences. One `assert` per fact.
+- No dependency outside design section 5. No `ffi`. No `unsafe`. No shell or Python tooling.
+- No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
+- Do not change a seam. If it cannot work, stop and report.
+- Do not edit a path you do not own. If you need something from it, write a seam that fails
+  loudly naming the owning WP, add a pending test naming it, and report the hand-off.
+- Record upstream friction in `plans/upstream.md` instead of working around it silently.
+- Never push. Never print secrets.
+
+### Gates (run before reporting)
+
+| # | Gate | Command |
+|---|---|---|
+| 1 | Package tests | `blood test pkg/vein/<pkg>/` |
+| 2 | Types, ownership, lints | `blood check pkg/vein/<pkg>/ && blood lint pkg/vein/<pkg>/` |
+| 3 | Dependency graph, capability, crypto and checksum rules | `blood run vein_check.main -- pkg/vein/<pkg>` |
+| 4 | Parsers of untrusted input | `blood test --fuzz 60s -k fuzz pkg/vein/<pkg>/` |
+| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/` |
+| 6 | Example app still builds and passes | `blood test examples/blog/` |
+| 7 | Guards that protect security or integrity are mutation-checked | Remove the guard, the named test fails; restore it. |
+| 8 | Acceptance (trunk verifier only, from the end of wave 2) | `blood run vein_accept.main` |
+
+A gate that cannot run (real PostgreSQL, SMTP, S3, `ffmpeg` absent, an empty package cache) is
+reported as blocked with the reason. It is never faked or silently skipped.
+
+### Report shape
+
+`status, head commit, gate results (1-7), seams implemented (n/m), hand-offs opened and closed,
+upstream friction recorded, open concerns`.
+
+## 4. Models, concurrency, review
+
+| Role | Model |
+|---|---|
+| Implementer, and any fix round that changes product code | strong |
+| Reviewer, re-reviewer, trunk verifier, brief writer, bookkeeping | cheap |
+
+- Always pass the model explicitly.
+- At most three strong agents thinking at once (decision D10).
+- Review: the lead builds a review package (commit list, stat, the diff against the trunk) and
+  gives a reviewer the contract section plus three to eight named risks. Large diffs split by
+  area. Security-sensitive packages (`vein.crypto`, `vein.web`, `vein.mime`, `vein.dom`,
+  `vein.storage`) get a second, focused reviewer. One fix round, then a scoped re-review of the
+  fix commits, then merge.
+- Merge with `--no-ff`. After the merge commit exists, a trunk verifier runs gates 1, 2, 3 and 6
+  across the whole workspace on that head, plus gate 8 from the end of wave 2. A red trunk
+  stops merging.
+- After each wave the lead runs the upgrade procedure in section 9, then reports what shipped and what changed in Blood, and waits for the owner's go-ahead (decisions D6 and D8).
+
+## 5. Spikes
+
+Each spike answers one question with a throwaway package and ends in a ledger ruling. The first
+block was run while writing the design. WP-01 re-creates those as kept tests so an upstream
+change that breaks one is noticed.
+
+### Already answered
+
+| # | Question | Answer |
+|---|---|---|
+| S0 | Can a third-party package define derives with attributes, tagged strings with typed holes and their own result type, and request-scoped stateful layers? | Yes (probes 1 to 3). |
+| S1 | Do `@derive(http.Api)` controllers under a mounted root compose with per-request state behind `Shared<Mutex<T>>`, read back after the action? | Yes (probe 5). |
+| S2 | Can the root layer register catch-all routes, rewrite a request's method, answer some paths itself, and dispatch the rest through its own compiled router? | Yes (probe 6). Reading `_method` from a form body remains for WP-23. |
+| Sa | Can a package with a narrow capability ceiling depend on `http` for its types? | No (probe 7). The ceiling must cover every dependency. |
+| Sb | Can a package implement an upstream trait for another package's type? | No (probe 8, `orphan_impl`). |
+
+### Language spikes (WP-01, before the contract freeze)
+
+| # | Question | Pass | Fallback |
+|---|---|---|---|
+| S5 | Deriver limits: can an emitted struct carry derives; can a deriver call `vein.inflect` at compile time; can it emit a non-generic function with `needs`? | Each answered with a minimal example. | Design rule C8: the generator writes the source. |
+| S6a | Can a `bundle` include layers that take parameters? | Recorded. | Tests and `main` list layers explicitly. |
+| S7 | Do traits allow default method bodies? Confirm trait functions cannot declare `needs`. | Recorded. | Hooks become free functions the generator calls. |
+| S8 | Does bundled SQLite support every statement shape the record and job layers need (`RETURNING` on insert, update and delete; `ON CONFLICT`; a subselect in `UPDATE ... WHERE id = (SELECT ...)`)? Can Vein read and delete rows of upstream's migration bookkeeping table for rollback? | Each shape runs on `sql.sqlite.Memory`. | A per-dialect alternative recorded per shape (for example select-then-update under the write lock on SQLite). |
+| S10 | Does the `yaml` package parse nested locale files with the keys and scalars Vein needs? | The example locale file loads. | Locale files in TOML. |
+| S11 | What exactly does `shareable` require of a service and its layers, and which planned seams can carry it? | The markings in the contracts document compile, or are corrected. | Drop the marking; it is not needed for the version 1 process model. |
+
+### Runtime spikes (WP-04, on the walking skeleton)
+
+| # | Question | Pass | Fallback |
+|---|---|---|---|
+| S3 | Can generated Blood source embed about 2 MiB of assets as byte constants with acceptable build time and memory? | A release build of the skeleton with embedded Turbo, Stimulus and a stylesheet stays within twice the plain build time. | Ship `public/` beside the binary. `Manifest.Embedded` stays out of version 1. |
+| S4 | Process model for web, jobs and live updates together. Measure: inline on one reactor; N processes on one socket; upstream worker lanes; a database layer per task. Can the root layer reach upstream's SSE hub and the server tick? Can it reach the WebSocket upgrade path? | A measured comparison with SQLite and with a simulated slow database; one SSE stream fed from the tick; a ruling on WebSocket. | Design call C23 as written. Serve SSE and WebSocket from a second listener in the same process if the root cannot reach them. |
+| S6b | What does providing ten stateless layers per request cost? | Under 2 microseconds on the dev machine, measured with `blood bench`. | Controller layers move to the app-lifetime `provide` and take request services through one re-exported layer. |
+| S9 | How long is the dev loop: detect a change by polling, rebuild with `blood build --dev`, restart? | Under three seconds for a one-line edit in the skeleton. | Keep the old process serving until the new one is ready; narrow the poll set. |
+
+If a runtime spike changes a seam, WP-04 updates the contracts document and the stubs before
+fan-out.
+
+## 6. Work packages
+
+Size: one implementer round each. Dependencies are on seams from wave 0, so every WP in a wave
+can start when the wave opens unless its row says otherwise.
+
+### Wave 0: foundation (serial)
+
+| WP | Title | Scope | Done when |
+|---|---|---|---|
+| WP-00 | Workspace bootstrap | Initialise the repository. `workspace.blood` with the toolchain pin and grants. `blood-lint.json`. Empty package folders with manifests from contracts section 1, capability lists confirmed with `blood pkg add --dry-run`. `blood pkg fetch` so the package cache is filled. `tools/vein-check`: the dependency table, the approved list, no `ffi`, the crypto rule, vendored checksums. The day-0 files. `vendor/hotwire/` with the Turbo and Stimulus builds, their versions, source URLs and `SHA256SUMS` (decision D10: the lead shows the owner these before the commit). | `blood check` passes on the empty workspace. `vein-check` passes, and fails correctly on three seeded violations. |
+| WP-01 | Language spikes | S5, S6a, S7, S8, S10, S11, and the already-answered probes re-created as kept probes under `tools/vein-upstream/probes/`, each with its expected outcome. | Every spike has a ledger ruling. The contracts document is updated where a ruling changes a shape. |
+| WP-02 | Contract freeze | Every service, layer name, core type, error enum and derive trait in the contracts document, as compiling Blood. Layers are stubs: `.Null`, `.Memory` where trivial, otherwise a body that fails naming the owning WP. The upstream inventory test (contracts section 25). | The whole workspace checks. A reviewer confirms the contracts document matches the code. |
+| WP-03 | Walking skeleton | `examples/blog` written by hand against the stubs plus real SQLite: one model, one controller, one view, one layout, one migration, `main.blood`, `app/site.blood`, tests through `http.call`. Temporary in-app code stands in where a Vein package is still a stub, each piece marked with the WP that replaces it. | `blood test examples/blog/` passes. The binary serves `/posts`. The layout matches design section 6.5. |
+| WP-04 | Runtime spikes | S3, S4, S6b, S9 on the skeleton. Seam amendments that follow. | Every spike has a ruling. Contracts, stubs and skeleton agree. The owner has approved fan-out. |
+| WP-05 | Upstream tracking | `tools/vein-upstream` (design section 10.8, contracts section 26): the facts, calls, stand-ins and symbols tables as data; `baseline`, `survey --to VERSION` and `impact`; the kept probes run with their expected outcomes; `docs/upgrading-blood.md` and the lead's upgrade brief. Starts after WP-02; runs alongside WP-03 and WP-04. | A baseline captured under 0.0.19 and surveyed to 0.0.22 reports the four known differences (static-file serving arrived in `http`; `Mutex.with_try` removed; `sql.sqlite.Memory` needs the clock; cross-package `priv` reads refused). A survey from 0.0.22 to 0.0.22 reports nothing. If 0.0.19 is not installed, the rehearsal is recorded as blocked. |
+
+### Wave 1: foundations and core (parallel)
+
+| WP | Paths | Scope | Named risks |
+|---|---|---|---|
+| WP-10 | `pkg/vein/inflect` | All functions in contracts section 3; the English rule table; a conformance table of word pairs; a property test for the round trip. | Irregular plurals; acronyms; non-ASCII input. |
+| WP-11 | `pkg/vein/crypto` | `Keys.Live`, `Keys.Fixed`; sign, verify, encrypt, decrypt, token; rotation; versioned formats; known-answer tests from the relevant RFCs; mutation checks on every verification branch. | Constant-time comparison; nonce reuse; purpose confusion; expiry at the boundary. |
+| WP-12 | `pkg/vein/html` | `Markup`, the escaper, the builder state machine, `Hole` impls, `audit`, combinators; a property test that no `str` hole can change the tag structure of the output; fuzz on literals. | Attribute contexts; raw-text elements; URL attributes; multi-byte text. |
+| WP-13 | `pkg/vein/mime` | Multipart parse and build, entity parse, encoded words, quoted-printable, disposition parameters, content sniffing; limits; fuzz. | Boundary edge cases; header injection; nested depth; huge part counts. |
+| WP-14 | `pkg/vein/dom` | Tokenizer, tree builder, selectors, serializer, sanitiser with `basic` and `strict` policies; fuzz; a sanitiser bypass corpus written by the team. | Mutation XSS; entity decoding; malformed nesting; selector grammar creep. |
+| WP-15 | `pkg/vein/i18n` | Tags, tables from locale files, lookup with fallbacks, interpolation, plural categories for the locales in the conformance table, date and time localisation, `negotiate`. | Plural rules; missing-key behaviour; key path collisions. |
+| WP-16 | `pkg/vein/zone` | `Zones.System` with a cache, `Zone` layers, `Period` arithmetic, day and month boundaries across daylight-saving gaps and folds. | Ambiguous and skipped local times; month-end arithmetic; missing database. |
+| WP-17 | `pkg/vein` (kernel files only) | `Env`, layered settings, `Secrets`, the credentials file format and functions, `Command` parsing. | Secret leakage in errors; precedence order; key file permissions. |
+| WP-18 | `pkg/vein/model` | `Errors`, checks, `Validate`, `Fields` and `Named` derives, `Normalize`. The `Named` deriver calls `vein.inflect` at compile time, so that part starts after WP-10 merges. | Derive attribute validation; refined and optional field types. |
+| WP-19 | `pkg/vein/cache` (not `db/`, `redis/`) | `Store.Memory` over the `cache` package, `Store.Null`, typed `fetch`; atomic `increment`; expiry with a test clock. | Atomicity of increment; key namespacing; stampede on `fetch`. |
+| WP-1A | `pkg/vein/gen` (`plan/`) | `Plan`, `File`, `Edit`, `apply_edit`, `Field.parse`, naming helpers over `vein.inflect`. Starts after WP-10 merges. | Anchor idempotence; name validation; Blood reserved words. |
+| WP-1B | `pkg/vein/template` | The template compiler (contracts section 27): the header, the three tags, standalone-tag whitespace, one unit per views folder, the hole-position check at compile time with path and line, the line map and `locate`, digests. Golden tests of generated source; a property test that compiling then rendering any template with text holes never changes the tag structure; fuzz on template text. Starts after WP-12 merges. | Blood statements split across tags; quotes and `%>` inside strings; unsafe hole positions; line numbers off by one. |
+
+### Wave 2a: the web stack (parallel)
+
+| WP | Paths | Scope | Named risks |
+|---|---|---|---|
+| WP-20 | `pkg/vein/record` (`model/`, `relation/`, facade, manifest) | `Model` and `Draft` derives; `create`, `patch` with optimistic locking, `destroy`, `require`, `touch`, `increment`; unique-violation mapping; timestamps; `Relation` with all builders and terminals; `belongs_to`, `has_many`, `has_one`, `preload`. Recorder tests for emitted SQL on both dialects. | SQL injection through relation fragments; ordering of `first`; the lock-version race (mutation-checked). |
+| WP-21 | `pkg/vein/record/schema/` | Migration DSL, `up_sql` and `down_sql` per dialect, `migrate`, `rollback`, `pending`, the migrator lock, `structure`, `check_schema`. | Irreversible operations; partial failure mid-migration; dialect type mapping. |
+| WP-22 | `pkg/vein/web` (`visit/`, facade, manifest) | `Visit.open`, `Visit.Live`, `Visit.Memory`, sessions with `SessionStore.Cookie` and `.Cache`, flash lifetime, cookie jars, CSRF tokens and check. A model check for flash and session behaviour. | Session fixation; token masking; cookie overflow; key rotation. |
+| WP-23 | `pkg/vein/web/pipeline/` | `catch_all`; `before_routing` (host guard, TLS redirect, cross-origin preflight, static files through upstream's `http.serve_file`, method override); `finish` (cookies, headers, error pages, ETag, compression, the log record); `html`, `redirect`, `Format`, `fresh`, `rate_limit`, `send_file`; `serve` with signals and worker processes. | Open redirects; host header attacks; path traversal; header injection; proxy trust. |
+| WP-24 | `pkg/vein/web/params/` | The bracket parser with limits, `ParamTree`, the `Params` derive, uploads through `vein.mime`, 400 answers. Fuzz and a conformance table. | Hash flooding; deep nesting; scalar-versus-nested key confusion. |
+| WP-25 | `pkg/vein/view` | `Page`, tag and link helpers, `Form`, `error_messages`, text, number and date helpers, `sanitize`, `markdown`, `cached`. Golden tests of rendered markup. | Escaping in every helper; the CSRF field always present; locale-dependent formats. |
+| WP-26 | `pkg/vein/assets` | `build`, `clean`, digests, stylesheet URL rewriting, `Manifest.Dev` and `.Live`, the import map, preload tags; `embed_source` and `Manifest.Embedded` only if S3 passed. | Cache headers; path traversal; digest stability. |
+| WP-27 | `pkg/vein/job` (core files) | `Queue.Db`, `Queue.Memory`, `Queue.Null`, `enqueue`, `work`, retries with back-off, the failed set, graceful shutdown, `schema_sql`. A model check for the claim and lease protocol; a mutation check on the fencing token. | Double execution; lost jobs on crash; lease expiry versus slow jobs; the clock source. |
+| WP-28 | `pkg/vein/mail` (not `smtp/`) | `Message`, `encode`, `Delivery.File`, `.Log`, `.Null`, `.Memory`, `deliver`. | Header injection; address parsing; attachment encoding. |
+| WP-29 | `pkg/vein/mail/smtp` | The SMTP client: greeting, `EHLO`, STARTTLS and implicit TLS, `AUTH PLAIN` and `LOGIN`, dot-stuffing, timeouts, transient versus permanent errors. Tested against an in-process scripted server over the simulated network. | Downgrade on a failed STARTTLS; credential logging; line length limits. |
+| WP-2B | `pkg/vein/testing` | `Browser`, `select`, job and mail helpers. Starts after WP-22 and WP-23 merge. | Cookie handling that differs from the real pipeline; redirect loops. |
+| WP-2C | `pkg/vein/web/record` | `reply`: the status for each record failure, HTML and JSON answers, the diagnostic page, the log record. Starts after WP-20 and WP-23 merge. | Leaking error detail in production; wrong status for a failure. |
+
+### Wave 2b: generators and acceptance (after every wave 2a package has merged)
+
+| WP | Paths | Scope | Named risks |
+|---|---|---|---|
+| WP-2A | `pkg/vein/gen` (`generators/`), `apps/vein`, `tools/vein-accept`, `examples/blog` (handed over by the lead) | `vein.gen`: `app`, `model`, `controller`, `resource`, `scaffold`, `migration`. `veincli`: `new` (full and `--api`), `generate`, `views build`, `build`, `check` (regenerating views, mapping diagnostics to template lines, the view audit and anchor check), `test`, `db`, `routes` (with `--openapi`), `about`. Scaffolds write `.html.vein` templates; `--api` scaffolds write JSON actions and no views. The generated freshness test for view digests. App-binary commands wired through `vein.Command`. Golden tests. The acceptance tool of design section 9.16. The example app regenerated with `vein new` and `vein generate scaffold`, replacing the hand-written skeleton. | Generated code that fails lint; anchors; capability grants in generated manifests. |
+
+### Wave 3: the rest of the default stack (parallel)
+
+| WP | Paths | Scope |
+|---|---|---|
+| WP-30 | `pkg/vein/turbo` | Frames, stream actions, `respond`, signed stream names, `stream_from`, `broadcast`. Starts after WP-34's SSE endpoint merges. |
+| WP-31 | `pkg/vein/storage` (core files, facade, manifest) | `Blobs.Disk`, `.Memory`, `store`, `attach`, `attached`, `detach`, `purge`, signed paths, the `Files` service, `schema_sql`, content sniffing. |
+| WP-32 | `pkg/vein/storage/media/` | `variant` through `image`; `Previewer.Tools` and `.None`; analysis through `ffprobe`; time and size limits; blocked-gate reporting when tools are absent. |
+| WP-33 | `pkg/vein/storage/s3` | Signature V4, put, get, range, remove, presigned URLs; tested against recorded exchanges with the stub HTTP client. |
+| WP-34 | `pkg/vein/cable` and its adapters | `PubSub.Memory`, `.Db` with trimming, the SSE endpoint and `pump` per the S4 ruling, signed streams; the WebSocket endpoint and channels if S4 allows; then `vein.cable.pg` and `vein.cable.redis`. |
+| WP-35 | `pkg/vein/job` (`recurring/`, `steps/`, `outbox/`) | Recurring tasks, continuations (`Steps`, `Cursor`), concurrency limits across processes, the outbox relay for a separate queue database, `<app> jobs failed`, `retry` and `discard`. |
+| WP-36 | `pkg/vein/cache/db`, `pkg/vein/cache/redis` | The two cache adapters. |
+| WP-37 | `pkg/vein/record/extras/` | `Enum` derive, `Sealed`, signed ids, `lock()`, bulk insert and upsert, scoped database selection, through and polymorphic association helpers, the deprecated-accessor lint. |
+| WP-38 | `apps/vein`, `pkg/vein/gen/generators/` | `vein dev` (polling watcher, rebuild, restart, asset rebuild), `credentials`, `assets`, `ci`; generators for job, mailer (with the preview table and its development route), channel and authentication; `vein new` copies the vendored scripts and pins them. |
+| WP-39 | Generator templates under `pkg/vein/gen/generators/deploy/` | The generated Dockerfile (copying a prebuilt binary until the owner publishes Vein, open item O6), Kamal config, the health route, drain on `SIGTERM`, trusted-proxy defaults, the "unaudited crypto" notice in generated READMEs. Starts after WP-38 merges. |
+
+### Wave 4: remaining components and hardening
+
+| WP | Paths | Scope |
+|---|---|---|
+| WP-40 | `pkg/vein/mailbox` | Inbound parsing, raw storage, the routing `match`, relay ingress with a shared secret, the clean-up job. |
+| WP-41 | `pkg/vein/richtext` | The content model, sanitise on write, attachment embeds by signed id, rendering, plain-text conversion. |
+| WP-42 | `docs/guide`, `skills/vein`, package READMEs (by hand-off) | The guide (getting started, each component, deployment, security, how Vein differs from Rails) in original words; `skills/vein/SKILL.md` for agents. A drift test compiles every code sample. |
+| WP-3A | Sweep | The PostgreSQL pass: every recorder test for the PostgreSQL dialect; dialect-specific paths (advisory lock, `SKIP LOCKED`, `LISTEN`/`NOTIFY`); an integration run when a server is available (decision D10 assumes none), otherwise recorded as blocked. |
+| WP-43 | Sweep | Hardening: longer fuzz campaigns; `blood bench` baselines as regression gates; a security review against design section 10.1; the parity matrix audited row by row; retention settings checked for every store that can hold personal data. |
+| WP-44 | `tools/release` | Build and package the `vein` binary with its data folder for macOS arm64 and Linux; version stamping. |
+
+A sweep WP touches many packages. The lead runs it alone on the folders it needs, when no other
+WP is live there, and it is reviewed package by package.
+
+## 7. Dependency graph
+
+```text
+wave 0    WP-00 -> WP-01 -> WP-02 -> WP-03 -> WP-04 -> owner go-ahead
+          WP-05 after WP-02, alongside WP-03 and WP-04
+wave 1    WP-10 .. WP-19 in parallel;  WP-18 (Named) and WP-1A after WP-10;  WP-1B after WP-12
+wave 2a   WP-20 WP-21 WP-22 WP-23 WP-24 WP-25 WP-26 WP-27 WP-28 WP-29 in parallel
+          WP-2B after WP-22, WP-23;  WP-2C after WP-20, WP-23
+wave 2b   WP-2A after all of wave 2a
+wave 3    WP-31 .. WP-38 in parallel;  WP-30 after WP-34;  WP-39 after WP-38
+wave 4    WP-40 WP-41 WP-42 in parallel;  then WP-3A, WP-43, WP-44 one at a time
+```
+
+Because wave 0 freezes the seams, a later WP may start early against stubs when capacity
+allows. The lead decides, and the brief names which stubs are still stubs.
+
+## 8. What each wave delivers
+
+| After | A developer can |
+|---|---|
+| Wave 0 | Build and run a hand-written one-resource app as a single binary. |
+| Wave 1 | Use the foundation libraries on their own: inflection, signing, safe markup, MIME, HTML sanitising, translation, time zones, validation, caching. |
+| Wave 2 | Run `vein new` and `vein generate scaffold`, migrate, and ship a database-backed HTML and JSON app with sessions, CSRF protection, mail and background jobs. |
+| Wave 3 | Add live page updates, file uploads with image variants and previews, recurring and resumable jobs, authentication, a watch-and-rebuild dev loop, and deploy with Docker or Kamal. |
+| Wave 4 | Receive mail, store rich text, read complete documentation, and rely on measured performance and a reviewed security posture. |
+
+## 9. Toolchain upgrades
+
+The workspace pins the Blood `0.0.22` release. Upgrades happen between waves, never during
+one, and follow design section 10.8. The trigger is the end of a wave, or the owner asking.
+
+| Step | Who | What |
+|---|---|---|
+| 1 | Lead | Run `blood update`. If the version did not change, write "no new Blood release" in the checkpoint report and stop. |
+| 2 | Cheap agent | On a branch: `blood run vein_upstream.main -- survey --to <new>` then `impact`. Summarise upstream's release notes for every version in between, quoting each "Breaking changes" entry. |
+| 3 | Lead | Classify every finding: break, capability, fact flipped, stand-in overtaken, convention. Decide by the rule in design section 10.8: fix breaks, capability and convention changes without asking; rule on anything that overturns a C-numbered call and record it; take anything touching a D-numbered decision or the approved dependency list to the owner first. |
+| 4 | Lead | Update the design (facts, calls), the contracts, the tool's tables and the probes. Documents lead code. |
+| 5 | Implementers | One upgrade WP per affected package, owned by path as usual, with the normal gates. A stand-in that upstream now covers is deleted in this WP, not kept beside the upstream version. |
+| 6 | Lead, then trunk verifier | Move the pin in `workspace.blood`, run `blood pkg update`, merge the upgrade WPs, run the trunk gates and the acceptance tool. |
+| 7 | Lead | Record a new `baseline`. Add a dated HANDOVER entry. Put "what changed in Blood, what Vein changed in response, what was ruled" in the checkpoint report. |
+
+Until WP-05 has merged, steps 2 and 3 are done by reading release notes and running the gates
+under the new toolchain. If upstream removes something Vein relies on with no replacement, the
+lead stops and brings the owner the options.
+
+## 10. Stop conditions
+
+An implementer stops and reports instead of proceeding when:
+
+- a seam cannot compile or needs a new operation;
+- a dependency outside the approved list seems necessary;
+- a gate cannot run;
+- a security-relevant behaviour is ambiguous;
+- the WP is growing past one round (split it by dependency and report the proposed cut).
+
+The lead stops and asks the owner when:
+
+- the approved dependency list would change;
+- a spike fails and its fallback changes what app developers see;
+- an open item in design section 14 becomes blocking;
+- a wave has shipped (the checkpoint);
+- upstream changes force a redesign.
