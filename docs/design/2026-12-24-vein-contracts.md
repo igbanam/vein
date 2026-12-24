@@ -173,10 +173,12 @@ conformance table, `singularize(pluralize(w)) == w`.
 ```blood
 namespace vein.crypto
 
+@derive(Copy)
 pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 
-/// 32 bytes of key material. Not `Show`; wiped on drop.
-pub struct MasterKey { priv bytes: std.crypto.Secret }
+/// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder must
+/// consume it (WP-11 adds the consuming call that wipes it).
+pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
 
@@ -200,6 +202,7 @@ pub layer Keys.Live(move secrets: Vec<MasterKey>): Keys needs { std.sys.Random }
 /// Deterministic keys and nonces for tests.
 pub layer Keys.Fixed: Keys
 
+@derive(Copy)
 pub struct SignOptions { pub expires_at: Option<std.time.Timestamp> = .None }
 
 /// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`.
@@ -235,7 +238,8 @@ pub fn escape(text: str) -> Markup
 pub trait Hole {
     fn write_hole(x: Self, mut b: Builder)
 }
-// impls: str, view str, bool, u8..u64, i8..i64, f64, Markup, Option<T: Hole>, Vec<Markup>
+// impls: str (also takes `view str` holes), bool, u8..u64, i8..i64, f64, Markup,
+// Option<T: Hole>, Vec<Markup>
 
 pub struct Builder { priv out: std.bytes.Bytes, priv state: Position, priv refused: u32 }
 
@@ -248,6 +252,7 @@ pub fn Builder.finish(move b: Builder) -> Markup
 @derive(Copy, Eq, Show)
 pub enum Position { Text, Tag, AttrName, AttrValue { url: bool }, AttrUnquoted, RawText }
 
+@derive(Copy)
 pub struct Issue { pub at: u64, pub position: Position }
 
 /// The hole positions a template's literal chunks imply; any position other than `Text` or
@@ -265,8 +270,10 @@ pub fn concat(parts: [Markup]) -> Markup
 ```blood
 namespace vein.mime
 
+@derive(Copy)
 pub enum Error { TooLarge, TooManyParts, TooDeep, BadBoundary, BadHeader, BadEncoding, Truncated }
 
+@derive(Copy)
 pub struct Limits {
     pub max_bytes: u64 = 16_777_216
     pub max_parts: u64 = 256
@@ -300,8 +307,10 @@ pub fn sniff(bytes: [u8]) -> Option<str>             // content type from leadin
 ```blood
 namespace vein.dom
 
+@derive(Copy)
 pub enum Error { TooLarge, TooDeep, BadSelector }
 
+@derive(Copy)
 pub struct Limits { pub max_bytes: u64 = 4_194_304, pub max_depth: u64 = 256 }
 
 pub struct Document { priv ... }
@@ -335,7 +344,7 @@ pub layer Zone.Fixed(move zone: time.TimeZone): Zone
 
 pub shareable service Zones { fn load(name: str) -> time.TimeZone fails { Error } }
 pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached
-pub layer Zones.UtcOnly: Zones
+pub layer Zones.UtcOnly: Zones                            // answers "UTC", refuses every other name
 
 /// A calendar length: months and days are not fixed durations.
 @derive(Copy, Eq, Show)
