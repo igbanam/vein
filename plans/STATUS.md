@@ -13,7 +13,7 @@ test derives from it.
 | WP-03 | 0 | done | design | | | Walking skeleton. Depends on WP-02. |
 | WP-04 | 0 | done | design | | | Runtime spikes. Depends on WP-03. |
 | WP-05 | 0 | done | design | | | Upstream tracking. Depends on WP-02. |
-| WP-10 | 1 | todo | design | | | vein.inflect. Depends on WP-04. |
+| WP-10 | 1 | done | design | | | vein.inflect. Depends on WP-04. |
 | WP-11 | 1 | todo | design | | | vein.crypto. Depends on WP-04. |
 | WP-12 | 1 | todo | design | | | vein.html. Depends on WP-04. |
 | WP-13 | 1 | todo | design | | | vein.mime. Depends on WP-04. |
