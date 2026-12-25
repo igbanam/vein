@@ -324,3 +324,10 @@ Each spike is a standalone package with a README holding the method and every ra
 - Hand-offs: WP-20b/WP-21/WP-2A — `@derive(sql.Table)` types a `Time` field `TEXT` unless it carries `@sql.Table(sql_type: "BIGINT")`. WP-3A — grouped `count`/`each_batch` select the key under `GROUP BY` (PostgreSQL rejects).
 - Deferred minors: SQLite behaviour tests not seen RED first (mutations stand in); property omits joins/group/select_columns; `EachBatch` note abbreviates `<columns>`; PostgreSQL texts unrun (WP-3A).
 - Review: task review approved; security review one Important (limit/offset digits) fixed in round 1 (sonnet); re-review clean. Gates: record 61/61, blog 6/6, pending 164.
+
+## WP-21 (wave 2a Task 4: vein.record schema and migrations)
+
+- Rulings in `plans/wp/WP-21.md`, accepted: `migrate` wraps the whole upstream `sql.migrate` call in one `tx_write` (a failure undoes the whole call — lead ruling W2-8); the key column `id` is written bare; `rollback` runs inverse statements one at a time (a multi-statement `down` fails loudly — W2-8); SQLite `check_schema` reads `PRAGMA table_info` built with `sql.ident` (the engine refuses `pragma_table_info(?)`); `structure()` leaves out `sqlite_` objects; PostgreSQL `structure()` rebuilds `CREATE TABLE` from `information_schema`; `check_schema` also reports undeclared live columns.
+- Limits documented: SQLite `add_reference` with `null: false` on an existing table; generated index names over 63 bytes need `options.name`.
+- Deferred minors: `interval`/`point` test asserts `!= "integer"` (weak); `int4range` still classes integer; `script`'s `else { continue }` silent on an unreachable path; PostgreSQL statements unrun (WP-3A).
+- Review: one Important (test name collision with WP-20a) and three minors fixed in round 1 (sonnet); re-review clean. Upstream symbols to add at the wave exit: `sql.exec`, `sql.column`, `sql.frag`, `sql.ident`, `sql.ColumnDef`. Gates: record 60/60, blog 6/6.
