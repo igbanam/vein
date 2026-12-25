@@ -9,7 +9,7 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-Wave 2a is open (2026-12-25): trunk `wave-2a`, cut from `release`; Task 1 (rulings P65 to P83, test dependencies, briefs for Tasks 2 to 17) is on `w2/open`. Wave 1 (WP-10 to WP-1B, WP-14 in two parts) is merged into `release`; `wave-1` is deleted. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
+Wave 2a (trunk `wave-2a`, cut from `release`): all 17 tasks are merged into `wave-2a`. The final whole-branch review is done: four parts (A web edge, B data, C output, D app/tools/docs), each "With fixes", no Critical. The final fix wave is in progress (rulings W2-31 to W2-38 in the ledger): four fixers on `w2/fix-fa` to `w2/fix-fd`, merged into `wave-2a` when each passes its gates. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
 ## 3. Briefs
 
@@ -17,7 +17,7 @@ Wave 2a is open (2026-12-25): trunk `wave-2a`, cut from `release`; Task 1 (rulin
 
 ## 4. Order of work
 
-Next: wave 2a, Tasks 2 to 17 in the plan's schedule (three slots; work-packages section 7), then the wave exit (Task 18). Hand-offs are on the STATUS rows.
+Next: finish the fix wave and merge the four fix branches into `wave-2a`; then the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`) and start wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -41,9 +41,10 @@ Next: wave 2a, Tasks 2 to 17 in the plan's schedule (three slots; work-packages 
 
 - P41 (WP-23b): measure connection spread across `serve --workers N` processes on Linux before documenting it as the scaling path.
 - P39 (WP-38): re-measure the dev loop on an idle machine.
-- P32/P47 (WP-20a): `sql.Table` refuses `std.time.Timestamp`; `vein.record.Time` (contracts 11) is the column type, bodies pending WP-20 (Task 2, WP-20a).
+- P32/P47 (WP-20a): `sql.Table` refuses `std.time.Timestamp`; `vein.record.Time` (contracts 11) is the column type and needs `@sql.Table(sql_type: "BIGINT")` (W2-34; the generator owns it).
 - P35 (WP-40, WP-41): contracts sections for vein.mailbox and vein.richtext.
-- Task 7a: `jobs retry` / `discard` take no job id, and `vein.job.Id` has no public constructor or accessor (decide in the WP-17 brief; WP-35).
+- Task 7a: `jobs retry` / `discard` take a job id through `vein.job.Id.parse` (P68, closed); recurring jobs are WP-35.
+- Wave 2b acceptance (WP-2A): first run of the real SMTP transport and `Wire.Tcp`; PostgreSQL statements never ran (WP-3A).
 - WP-11 brief: `MasterKey.from_secret` derivation (HKDF-SHA-256 planned, P54); `MasterKey` wipe-on-drop comment.
 - WP-12 brief: `Builder.lit` is public and unescaped — add a `vein check` flag outside `gen/`, as for `raw_trusted`.
 - WP-18 brief: `ValidateAttrs` `with:` (design 9.6 promises it; only a comment today).
