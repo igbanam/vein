@@ -86,18 +86,44 @@ tag outside a quoted value or in a url attribute" and "the show template is the 
 - Ruling: the tests of a scaffold whose model has a reference run `sql.exec_script("PRAGMA foreign_keys = OFF")?` after `ready()?`, with a comment naming the referenced tables — they store rows whose referenced rows do not exist and the generator cannot build those (probed: every test that stores a book with `author_id: 1` failed `Database`); this is what Rails fixtures do; every app's tests run on SQLite — cost if wrong: the tests do not catch a broken reference; a user who wants that creates the referenced row and removes the line.
 - Ruling: the generated tests reuse `ready`, `test_config` and `NOT_FOUND_MARKER` (or `Problem` in an API app) from `app/app_tests.blood`; the token test checks 422 and that nothing was written, not a copy of `public/422.html` — WP-03b hand-off (no duplicated error-page constants) — cost if wrong: none.
 - Ruling: the `vein.html.audit` and `vein.template.compile` tests of the scaffold's templates live in `apps/vein/scaffold_views_tests.blood`, outside this task's file list — `vein.gen` may depend only on `vein.inflect` (contracts 1, test dependencies `verify` only), and `veincli` is the one package that sees `vein.gen`, `vein.template` and `vein.html`; `vein.gen` keeps its own pure hole check (`sc_unsafe_holes`) beside the goldens — cost if wrong: one test file to move.
+- Ruling W2B-4 (lead, binding): `gen/views/digests.blood` declares `priv fn template_digests()`; the freshness tests read it from `<app>.views` — a `pub` one drew `unwired_export` in every full app — cost if wrong: nothing outside `<app>.views` can read the table.
+- Ruling W2B-5 (lead, binding): `vein generate controller` in an API app is refused before any generator runs (exit 1, pointing to `generate resource`) — `controller` writes views — cost if wrong: an API app gets no plain controller generator until a JSON variant exists.
 - Ruling (P88 hand-off): the freshness tests are `app/views_fresh_tests.blood` in `namespace <app>.views` (beside `template_digests`), written by Task 3's `app_area_files` for full apps only; they find the views at `.` or `examples/<app>` (the working directory is the app under `vein test`, the workspace root under `blood test examples/<app>/`; Task 3's ruling on the working directory); the digest is `std.enc.hex_32(std.crypto.sha256(bytes))`, `vein.template.digest`'s formula, since an app does not depend on `vein.template`; they provide `std.sys.SystemFs`; template paths are relative to `app/views`, as Task 8 writes them — cost if wrong: an app outside both places fails "root != \"\"" when its tests run from elsewhere; a change to `vein.template.digest` must change this text too.
+
+## Fix round 1
+
+- `controller` also refuses (`BadName { name }`) a name whose singular or plural is in
+  `generated_value_names` (`Views`, `View`, `Http`, `Vein`, `Std`, `Sql`, ...), which would shadow
+  the `views` namespace or a package in the generated code.
+- The generated HTML create, update and token tests send a valid value for every non-nullable
+  field with a form control (`form_sample`: text, `{}` for `json`, `1` for whole numbers and
+  references, `1.5`, `0` for a time, `1` for a checked box; `bytes` has no control); nullable
+  fields stay as the form has them. The update test now sends the same set with the label
+  `After` (golden updated).
+- Lead ruling W2B-4 (applied): `apps/vein/views_cmd.blood`'s `digests_source` writes `priv fn
+  template_digests()` (its one caller is `app/views_fresh_tests.blood`, in `<app>.views`); its test
+  updated, a test pins that it is not `pub`.
+- Lead ruling W2B-5 (applied): `vein generate controller` in an app whose `package.blood` has no
+  `vein.view` fails before any generator runs, exit 1, "generate controller writes views; an --api
+  app has none: use generate resource", nothing written (three tests in
+  `apps/vein/generate_cmd_tests.blood`).
+- Audit tests: an unquoted `href` hole is flagged; a quoted `href` hole is not (the audit sees only
+  literal text; the URL scheme rule runs in the builder), so a test pins that no scaffold or
+  controller template has a hole in `href`/`src`/`action`/`formaction`; the audit reports nothing
+  over the templates of an every-kind model.
+- Proof with the real tool only (`vein new <app> [--api] --vein-path <worktree>` in `examples/`,
+  `Workspace` source; `vein generate scaffold Post title:str body:str`, `scaffold Author name:str`,
+  `scaffold Gadget name:str note:str? count:i64 small:i32 ok:bool ratio:f64 at:time meta:json
+  blob:bytes author:references`, `resource Widget name:str rank:i32?`, `controller Pages index
+  about`; `vein views build`; `blood pkg lock` at the root). Full: 19 templates; check ok; lint 0
+  (workspace and empty allow lists); test 29 passed. API: `controller` exit 1 and no file;
+  `problems.blood` reported `same` by the second and third JSON controllers; check ok; lint 0
+  (both); test 28 passed. `vein test` from `examples/zzapp` passed every app test; it runs the
+  whole workspace there, where four `vein_upstream` tests fail on the working directory (not
+  this task's; a note for Task 8/10). Scratch apps deleted, `package.lock` restored.
 
 ## Hand-offs
 
-- Task 8's owner / lead (blocks lint 0 on every full app): `digests_source` writes `pub fn
-  template_digests()`; `blood lint` reports `unwired_export` on it (public, reached only by the
-  freshness test). Write it `priv fn template_digests()` (and update its test in
-  `views_cmd_tests.blood`); the freshness tests already sit in `<app>.views`, so they compile with
-  either. Proven: with `priv`, the full scratch app lints with 0 findings and its tests pass.
-- Task 7 (`vein generate controller`): `controller` writes views and calls the layout, so it does
-  not compile in an API app; refuse `controller` there (the manifest has no `vein.view`) until a
-  JSON controller variant exists.
 - Task 10 (`examples/blog`): the regenerated app gets `app/views_fresh_tests.blood` reading from
   `examples/blog`; `gen/views/digests.blood` must be committed with `gen/` (P88).
 - `vein.web.record`'s owner: `reply` writes `errors` by field only for a `Json` format; if it also
