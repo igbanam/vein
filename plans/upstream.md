@@ -148,3 +148,9 @@ Ready to file.
   here`. The signature declares `key_of: |T| -> K from { key_of } fails E`.
 - Vein: `preload`'s `key_of` cannot fail; an undecodable key files the row under `std.i64.MIN`
   (`plans/wp/WP-20b.md`).
+
+## `http.ServerConfig.addr` is an IPv4 `u32`; no IPv6 bind (WP-23b)
+
+- Blood 0.0.22.
+- `http.ServerConfig { addr: u32, ... }` and `BoundServer.bind` take an IPv4 address only, so a server cannot listen on `::1` or any IPv6 address.
+- Vein: `vein.web.serve` binds an IPv4 address or `localhost`; any other address logs at `Error` and fails `IoError` `Invalid`.

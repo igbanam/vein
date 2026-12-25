@@ -1380,7 +1380,8 @@ all file I/O.
 | `vein.storage` | Info | `op`, `key`, `bytes` |
 | `vein.cable` | Debug | `op`, `topic`, `count` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
-| `vein.error` | Error | `request_id`, `error`, `route` |
+| `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
+| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |
 
 Recipient addresses, parameter values matching the filter list, and secrets never appear in
 any field.

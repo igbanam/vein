@@ -408,3 +408,12 @@ Each spike is a standalone package with a README holding the method and every ra
 - Hand-off WP-14a (`vein.dom`): the parser keeps the line feed right after `<textarea>`; the HTML spec drops it.
 - Deferred minors (wave exit): `Form.close` writes `</form>` after a refused `open` (fails safe: detaches later fields); `Form` keeps every listed field's text, so `hidden_field("password")` would write it (document on `hidden_field`/`text_field`).
 - Review: task review approved; security review approved; no fix round. Gates: view 125/125, 8 mutations caught.
+
+## WP-23b (wave 2a Task 7: vein.web finish and serve)
+
+- Rulings in `plans/wp/WP-23b.md`, accepted: an overflowing session writes one `vein.error` record with `size` and the reply becomes `Response.status(500)` (filled with the 500 page; the removal line and other queued cookies still sent); "bare" includes upstream's `Response.status(n)` text, so the CSRF 422 gets the app's page; `serve` logs on `vein.web.serve`; `serve` binds IPv4 or `localhost` only (upstream `ServerConfig.addr` is a `u32`; recorded in `plans/upstream.md`); the signal watcher opens before the bind; workers run in their own process groups.
+- Lead W2-23: `finish` fills a bare 409. Contracts 24 amended at merge (`size` on `vein.error`; `vein.web.serve` target).
+- Lead fix at merge: the test helper `drawn_query` collided with WP-24's (same namespace); renamed `drawn_log_query`.
+- P41 (Linux SO_REUSEPORT spread) stays open: unmeasurable on this macOS machine; the worker parent is first run by hand in WP-03b.
+- Follow-up minors on a separate branch (W2-29): `Signals.wait` error spin in `supervise`; 304 without `Vary: Accept-Encoding`; `gzip;q=0, *`; signalling reaped children; bare query fields logged in full; compression size cap; docs (path not filtered, SIGKILL leaves workers, BREACH residual, cookies on the overflow 500).
+- Review: task review approved; security review approved. Gates: web 146/146, 10 mutations caught.
