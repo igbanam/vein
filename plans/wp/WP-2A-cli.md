@@ -53,6 +53,24 @@ Ruling: `manifest.blood` reads `package.blood` line by line, in the shape `vein 
 
 Ruling: three files beyond the task's list: `errors.blood` (the package's one `Error`), `planner.blood` (the seam), `manifest.blood` (shared by `generate` and `about`) — cost if wrong: none.
 
+### Fix round 1 (reviews of Task 7)
+
+Ruling: the secret files get their own checks before anything is written: the "no symbolic link under the root" walk runs on `config/master.key`, `config/credentials.enc` and `config/credentials.enc.tmp` (so `config` itself is checked even when the plan writes nothing under it); a symbolic link at the app folder `NAME` itself is refused (`lstat`, a dangling link counts), `--force` or not; and when the credentials are to be written, any `config/credentials.enc.tmp` (of any kind) is refused, because `vein.credentials_save` writes that name with `Fs.write`, which follows a link — security review — cost if wrong: a leftover `.tmp` from a crashed save needs removing by hand.
+
+Ruling: `config/credentials.enc` without `config/master.key` is refused ("config/credentials.enc exists without config/master.key; restore the key or remove the credentials file yourself"); a new key is never generated to orphan existing credentials, and neither file is replaced (L1) — task review — cost if wrong: none.
+
+Ruling: an existing `config/master.key` whose mode grants anything to group or others is kept (L1) with one warning line on stderr naming the path and the expected mode 0600, never its contents — cost if wrong: none.
+
+Ruling: `--vein-path DIR` is resolved with `std.sys.Fs.resolve` (symbolic links, e.g. macOS `/tmp` → `/private/tmp`) before the membership check, and the target is resolved through its nearest existing parent; `Local { dir }` is the resolved folder. A DIR that cannot be resolved is a usage error — cost if wrong: an app's manifest names the real folder, not the link the user typed.
+
+Ruling: `vein generate` refuses a `package.blood` whose package name is not an app name (`is_app_name`) before any generator runs; `package_name` skips `//` lines as `read_manifest` does; `refused_value` blames NAME first when `vein.gen` refuses the app name; the `Local` line prints DIR and the commit through `printable`.
+
+## Hand-offs
+
+- Task 3 (`app` generator): the generated `package.blood` must keep one `Dep` per line (`apps/vein/manifest.blood` reads it line by line; `manifest_tests.blood` pins the shape with `GENERATED_APP`).
+- Task 8 (build pipeline): `Children.run` (in `source.blood`) returns only stdout and takes no environment or stdio options beyond `allow_local`; Task 8 replaces it with `blood_child.blood` and widens it (environment per P86, streamed output, timeout). Task 8 also replaces the six "arrives with WP-2A Task 8" answers in `main.blood` `dispatch`.
+- `vein` kernel owner (`pkg/vein/credentials.blood`, not changed here): `credentials_save` writes `config/credentials.enc.tmp` with `Fs.write`, which follows a planted symbolic link. It should create the temporary file new (`open_mode_os(.., .CreateNew, 0o600)`, refusing anything already there) before renaming. `veincli` works around it by refusing any existing `.tmp`.
+
 ## Left out
 
 - Applying a plan is all or nothing up to the writes: every check happens first, but an I/O failure in the middle of writing stops at that file and leaves the files before it (no rollback; the tool never deletes).
