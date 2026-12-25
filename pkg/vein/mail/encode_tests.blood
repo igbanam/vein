@@ -95,6 +95,8 @@ priv fn parsed(m: Message) -> vein.mime.Entity fails { Error, vein.mime.Error } 
 test "a subject cannot start a header" {
     let bytes = message_of("Hi\r\nBcc: spy@evil.example", .Some("Hi there")).encode("<id@b.example>", date())?
     assert !text_of(bytes).contains("\r\nBcc:")
+    let found = lines_of(bytes).any { l => l.starts_with("Subject:") && l.contains("=?UTF-8?") }
+    assert found
 }
 
 test "a hand-built address with a line break is refused" {
@@ -165,6 +167,23 @@ test "a custom header that would replace one encode writes is skipped" {
     assert !text.contains("2.0")
 }
 
+test "Resent- headers and more envelope headers are skipped" {
+    let m = message()
+    m.headers = [
+        Header { name: "Resent-Bcc", value: "spy@c.example" }
+        Header { name: "resent-to", value: "spy@c.example" }
+        Header { name: "Return-Path", value: "spy@c.example" }
+        Header { name: "Sender", value: "spy@c.example" }
+        Header { name: "Received", value: "spy@c.example" }
+        Header { name: "Delivered-To", value: "spy@c.example" }
+        Header { name: "X-Original-To", value: "spy@c.example" }
+        Header { name: "X-Fine", value: "ok" }
+    ]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("spy@c.example")
+    assert text.contains("X-Fine: ok")
+}
+
 test "a custom header with a line break in its value is skipped" {
     let m = message()
     m.headers = [Header { name: "X-Note", value: "a\r\nBcc: spy@c.example" }]
@@ -197,7 +216,7 @@ test "the message id is written as given" {
 
 test "a message id that is not one angle-bracketed token is refused" {
     for bad in ["", "id@b.example", "<id@b.example", "<id@b.example>\r\nBcc: x@y", "<a b@c>", "<>"] {
-        assert (try message().encode(bad, date())).err() is .Some(.BadAddress { .. })
+        assert (try message().encode(bad, date())).err() is .Some(.BadAddress { text: "" })
     }
 }
 
@@ -282,6 +301,20 @@ test "an attachment with an unreadable content type is sent as octet-stream" {
     assert header_of(parts_of(parsed(m)?)[1], "Content-Type").starts_with("application/octet-stream")
 }
 
+test "an attachment's content type is written without parameters" {
+    let m = message()
+    m.attachments = [Attachment { filename: "n.txt", content_type: "text/plain; charset=utf-8; x=\"y\"", bytes: [1] }]
+    assert header_of(parts_of(parsed(m)?)[1], "Content-Type") == "text/plain; name=\"n.txt\""
+}
+
+test "a leaf attachment cannot claim a multipart or message type" {
+    for ct in ["multipart/mixed; boundary=zz", "message/rfc822", "Multipart/Related"] {
+        let m = message()
+        m.attachments = [Attachment { filename: "n.bin", content_type: ct.clone(), bytes: [1] }]
+        assert header_of(parts_of(parsed(m)?)[1], "Content-Type") == "application/octet-stream; name=\"n.bin\""
+    }
+}
+
 test "a non-ascii or quoted filename is encoded and cannot break its header" {
     let m = message()
     m.attachments = [Attachment { filename: "a\"\r\nBcc: spy@c.example", content_type: "text/plain", bytes: [1] }]
@@ -302,6 +335,17 @@ test "inline attachments wrap the html as related, each with a content id" {
     assert header_of(parts[0], "Content-Type").starts_with("text/html")
     assert header_of(parts[1], "Content-ID") == "<logo.png>"
     assert header_of(parts[1], "Content-Disposition") == "inline; filename=\"logo.png\""
+}
+
+test "two inline attachments of one name get distinct content ids" {
+    let m = message().with_html(vein.html.escape("logo"))
+    m.attachments = [
+        Attachment { filename: "logo.png", content_type: "image/png", bytes: [1], inline: true }
+        Attachment { filename: "logo.png", content_type: "image/png", bytes: [2], inline: true }
+    ]
+    let parts = parts_of(parts_of(parsed(m)?)[1])
+    assert parts.len() == 3
+    assert header_of(parts[1], "Content-ID") != header_of(parts[2], "Content-ID")
 }
 
 test "inline and other attachments nest related inside mixed" {
@@ -346,10 +390,10 @@ test "a body that starts with dots still reads back the same" {
     assert body_of(e) == ".\r\n.."
 }
 
-test "a long body line is broken, and no line passes 78 characters" {
+test "a long body line is broken, and no line passes 76 characters" {
     let m = message_of("Hello", .Some("y".repeat(5000)))
     for line in lines_of(m.encode("<id@b.example>", date())?) {
-        assert line.len() <= 78
+        assert line.len() <= 76
     }
 }
 
@@ -497,5 +541,18 @@ test "any subject, names and text body read back, and no header appears unasked"
 test "a text body that grows past the size limit when encoded is refused" {
     // 10 MB of two-byte characters is 30 MB of quoted-printable.
     let m = message_of("Hello", .Some("é".repeat(5_000_000)))
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "custom headers alone past the size limit are refused before encoding" {
+    let m = message()
+    let value = "v".repeat(990)
+    m.headers = std.Vec.filled(28_000, Header { name: "X-Pad", value })
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "an html body is estimated at three bytes a byte" {
+    // 9 MB of plain letters encodes to about 9 MB, but could grow to 27 MB.
+    let m = message_of("Hello", .None).with_html(vein.html.escape("h".repeat(9_000_000)))
     assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
 }

@@ -79,6 +79,19 @@ test "fuzz: Address.parse never traps" (seed: u64, mut t: std.Tape) {
 }
 
 /// A message whose every field is drawn from the tape.
+priv fn draw_header_name(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(4)
+        if k == 0 { out.push("-") }
+        else if k == 1 { out.push("Bcc") }
+        else if k == 2 { out.push("X") }
+        else { out.push("a1") }
+    }
+    out
+}
+
 priv fn draw_message(mut t: std.Tape) -> Message {
     let m = Message {
         from: draw_address(mut t)
@@ -89,7 +102,7 @@ priv fn draw_message(mut t: std.Tape) -> Message {
         text: if t.bool() { .Some(draw_field(mut t)) } else { .None }
         html: if t.bool() { .Some(draw_field(mut t)) } else { .None }
         attachments: t.vec(2) { mut t => Attachment { filename: draw_field(mut t), content_type: draw_field(mut t), bytes: t.bytes(40), inline: t.bool() } }
-        headers: t.vec(3) { mut t => Header { name: draw_field(mut t), value: draw_field(mut t) } }
+        headers: t.vec(3) { mut t => Header { name: draw_header_name(mut t), value: draw_field(mut t) } }
     }
     if t.bool() { m.reply_to = .Some(draw_address(mut t)) }
     m
@@ -100,14 +113,21 @@ priv fn made_valid(a: Address) -> Address {
     Address { email: "ada@b.example", name: without_controls(a.name) }
 }
 
-/// True when `bytes` are ASCII, CRLF-only, and no line is over 998 bytes or starts with `.`.
+/// True when `bytes` are ASCII, CRLF-only, no line is over 998 bytes or starts with `.`, no
+/// header line is named `Bcc`, and no quoted-printable body line passes 76 characters.
 priv fn is_sendable(bytes: [u8]) -> bool {
     if !has_only_crlf(bytes) { return false }
     for b in bytes {
         if b >= 128 { return false }
     }
+    // Header lines may be long; a body line (base64 or quoted-printable) holds at most 76.
+    let in_header = true
     for line in lines_of(bytes) {
+        if line.is_empty() { in_header = false }
+        else if line.starts_with("--") { in_header = true }
+        else if !in_header && line.len() > 76 { return false }
         if line.len() > 998 || line.starts_with(".") { return false }
+        if in_header && std.text.ascii_lower_str(line).starts_with("bcc:") { return false }
     }
     true
 }
@@ -131,6 +151,7 @@ test "fuzz: the header and body builders never trap" (seed: u64, mut t: std.Tape
 }
 
 test "encode never traps on arbitrary field text and never writes a bare CR or LF in a header" {
+    let ok: u64 = 0
     verify.property(seed: 28, trials: 3000) { mut t =>
         let m = draw_message(mut t)
         // Most draws keep the addresses valid, so the rest of the message reaches the encoder.
@@ -143,8 +164,12 @@ test "encode never traps on arbitrary field text and never writes a bare CR or L
         }
         let id = if t.pick(4) != 0 { "<seed@b.example>" } else { draw_field(mut t) }
         match try m.encode(id, date()) {
-            .Ok(bytes) => is_sendable(bytes)
+            .Ok(bytes) => {
+                ok += 1
+                is_sendable(bytes)
+            }
             .Err(_) => true
         }
     }
+    assert ok * 2 > 3000
 }
