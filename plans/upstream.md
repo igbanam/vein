@@ -114,3 +114,26 @@ Ready to file.
 - Vein: `vein.mime.Entity.encode_into` picks boundaries with `push_hex`, so no tape test can call
   it (`vein.mail`'s `Message.encode` among them). `vein.mail` fuzzes its own builders and drives
   the whole encoder through a native 3000-trial `verify.property` instead.
+
+## A `priv` layer can be provided only in the file that declares it (WP-29)
+
+- Blood 0.0.22.
+- Reproduction: `priv layer Wire.Tcp(config: Config): Wire ...` in `wire.blood`; in `layer.blood`
+  of the same package, `provide { Wire.Tcp(config) } { ... }`: refused, `privacy_violation:
+  vein.mail.smtp.Wire.Tcp is a file-private companion: provide it in the file that declares it
+  or mark it pub`. The private service `Wire` itself is usable from every file of the package.
+- Vein: `vein.mail.smtp` provides `Wire.Tcp` in a free function in `wire.blood`
+  (`deliver_over_tcp`), which `Delivery.Smtp` calls.
+
+## A tape-taking test cannot provide a layer that holds state (WP-29)
+
+- Blood 0.0.22.
+- Reproduction: `priv service P { fn get() -> u64 }`, `priv layer P.A(n: u64): P { let s:
+  Shared<Mutex<u64>> = make(n) fn get() -> u64 { s.with_mutex { x => x + 1 } } }` with
+  `priv fn make(n: u64) -> Shared<Mutex<u64>> { Shared.new_mutex(n) }`; then
+  `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { P.A(t.uint_span(0, 3)) } { assert P.get() >= 1 } }`:
+  refused, "host effects require native execution". A stateless layer provided the same way
+  runs, and so does a tape test that builds, uses and releases a `Shared.new_mutex` value
+  without a layer.
+- Vein: `vein.mail.smtp`'s scripted servers hold state, so the conversation is driven by two
+  native properties over `std.tape.fresh(seed)` tapes; the reply parser keeps its `fuzz:` test.
