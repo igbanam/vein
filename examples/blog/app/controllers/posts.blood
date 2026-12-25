@@ -7,33 +7,63 @@ pub service Posts {
     @http.get(path: "/")
     fn index() -> http.Response
 
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
     @http.get(path: "/{id}")
     fn show(id: i64) -> http.Response
 
     @http.post(path: "/")
-    @http.form(draft)
-    fn create(draft: Post.Draft) -> http.Response
+    @http.request(req)
+    fn create(req: http.Request) -> http.Response fails { http.Answered }
 }
 
-pub layer Posts.Live: Posts needs { sql.Db } {
+pub layer Posts.Live: Posts
+    needs {
+        sql.Db, std.sys.Clock, std.Log, vein.web.Flash, vein.web.Csrf, vein.web.Current,
+        vein.i18n.Catalog, vein.i18n.Locale,
+    }
+{
     fn index() -> http.Response {
-        reply(try {
-            let posts = Post.all()?
-            vein.web.html(200, views.layouts.application("Posts", views.posts.index(posts)))
+        vein.web.record.reply(try {
+            let posts = Post.all()
+            let etag = "posts-${posts.count()?}-${posts.max(Post.c().id)? ?? 0}"
+            if vein.web.fresh(etag, .None) is .Some(unchanged) { return unchanged }
+            let newest = posts.order(sql.frag("created_at DESC, id DESC")).load()?
+            let page = vein.view.Page.current()
+            vein.web.html(200, views.layouts.application(page, "Posts", views.posts.index(newest)))
+                .with_header("ETag", "\"${etag}\"")
         })
+    }
+
+    fn new() -> http.Response {
+        let page = vein.view.Page.current()
+        let draft = PostDraft { title: "", body: "" }
+        let form = views.posts.form(page, draft, vein.model.Errors.new())
+        vein.web.html(200, views.layouts.application(page, "New post", form))
     }
 
     fn show(id: i64) -> http.Response {
-        reply(try {
+        vein.web.record.reply(try {
             let post = Post.require(id)?
-            vein.web.html(200, views.layouts.application(post.title, views.posts.show(post)))
+            let page = vein.view.Page.current()
+            vein.web.html(200, views.layouts.application(page, post.title, views.posts.show(post)))
         })
     }
 
-    fn create(draft: Post.Draft) -> http.Response {
-        reply(try {
-            let post = Post.create(draft.clone())?
-            http.Response.empty(303).with_header("Location", "/posts/${post.id}")
-        })
+    fn create(req: http.Request) -> http.Response fails { http.Answered } {
+        let draft = vein.web.params_at<PostDraft>(req, "post")?
+        match try Post.create(draft.clone()) {
+            .Ok(post) => {
+                vein.web.Flash.set("notice", "Post created.")
+                vein.web.redirect("/posts/${post.id}")
+            },
+            .Err(.Invalid(errors)) => {
+                let page = vein.view.Page.current()
+                let form = views.posts.form(page, draft, errors)
+                vein.web.html(422, views.layouts.application(page, "New post", form))
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
     }
 }
