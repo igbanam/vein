@@ -28,9 +28,74 @@ pub fn derive_params(s: std.meta.Schema) -> std.meta.DerivePlan {
     std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-24" }
 }
 
-/// A request's parameters (query, URL-encoded and multipart) under the bracket convention.
-pub struct ParamTree {
-    priv pairs: Vec<(str, str)>
+/// The issue when a request has more pairs than `max_keys`.
+priv const TOO_MANY_KEYS: str = "params: more keys than allowed"
+/// The issue when a key nests deeper than `max_depth`.
+priv const TOO_DEEP: str = "params: nested deeper than allowed"
+
+/// The tree of a query string alone, within `limits`.
+priv fn query_tree(query: [u8], limits: ParamLimits) -> ParamTree fails { Error } {
+    let pairs: Vec<Pair> = []
+    collect_form(query, mut pairs, limits)?
+    build_tree(pairs)
+}
+
+/// Adds the pairs of URL-encoded `data` to `pairs`. Fails `BadParams` when the pairs would
+/// number more than `limits.max_keys` (counted before any is decoded) or a key nests deeper than
+/// `limits.max_depth`. `+` is a space, `%XX` its byte, bytes that are not UTF-8 become U+FFFD; a
+/// pair with an empty key is skipped, and a pair without `=` has the value `""`.
+priv fn collect_form(data: [u8], mut pairs: Vec<Pair>, limits: ParamLimits) fails { Error } {
+    if form_pair_count(data) > limits.max_keys - std.num.min(pairs.len(), limits.max_keys) {
+        fail .BadParams { issues: [TOO_MANY_KEYS] }
+    }
+    let text = std.text.from_utf8_lossy(data)
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = at
+        while end < n && text.byte(end) != '&' {
+            end += 1
+        }
+        let eq = at
+        while eq < end && text.byte(eq) != '=' {
+            eq += 1
+        }
+        let key = form_decode(text, at, eq)
+        if !key.is_empty() {
+            let value = if eq < end { form_decode(text, eq + 1, end) } else { "" }
+            add_pair(mut pairs, key, .Text(value), limits)?
+        }
+        at = end + 1
+    }
+}
+
+/// The number of non-empty `&`-separated pieces of `data`.
+priv fn form_pair_count(data: [u8]) -> u64 {
+    let count: u64 = 0
+    let piece_len: u64 = 0
+    for b in data {
+        if b == '&' {
+            if piece_len > 0 {
+                count += 1
+            }
+            piece_len = 0
+        } else {
+            piece_len += 1
+        }
+    }
+    if piece_len > 0 {
+        count += 1
+    }
+    count
+}
+
+/// Adds one pair, refusing a key deeper than `limits.max_depth`.
+priv fn add_pair(mut pairs: Vec<Pair>, key: str, move leaf: Leaf, limits: ParamLimits) fails { Error } {
+    let steps = key_steps(key)
+    if steps.len() - 1 > limits.max_depth {
+        fail .BadParams { issues: [TOO_DEEP] }
+    }
+    pairs.push(Pair { steps, leaf })
 }
 
 /// The request's parameters as `T`; answers 400 when there are issues.

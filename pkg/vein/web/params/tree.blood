@@ -1,0 +1,269 @@
+namespace vein.web
+
+// The parameter tree. Pairs are collected first, limits are checked on them, and the tree is
+// built by sorting and grouping, never through a hash map: a flood of chosen keys costs
+// `n log n` comparisons, and no choice of keys does worse.
+//
+// The tree is flat: each value sits under its canonical path, its steps joined by `.`, where a
+// name step is percent-encoded outside `[A-Za-z0-9_-]` (so a `.` inside a name never reads as a
+// step) and a list element is its position, `0`, `1`, ..., in order of first appearance. The
+// entries are sorted by that path, so a value is found by binary search and the values under a
+// group lie next to each other.
+
+/// A value in the tree: text, or a file from a multipart body.
+priv enum Leaf {
+    Text(str)
+    File(Upload)
+}
+
+/// A key's steps and its value, as collected from the request.
+priv struct Pair {
+    priv steps: Vec<Step>
+    priv leaf: Leaf
+}
+
+/// A value under its canonical path.
+priv struct Entry {
+    priv key: str
+    priv leaf: Leaf
+}
+
+/// A member's step text at one depth, for sorting.
+priv struct Keyed {
+    priv text: str
+    priv member: u64
+}
+
+/// The members of one child: the pairs that continue through it, in request order.
+priv struct Child {
+    priv first: u64
+    priv members: Vec<u64>
+}
+
+/// A request's parameters (query, URL-encoded and multipart) under the bracket convention.
+/// `Params.decode` reads it by path: `post.title`, `post.tags.0`. It also holds the structural
+/// issues found while building it (`a: both a value and a group`).
+pub struct ParamTree {
+    priv entries: Vec<Entry>
+    priv issues: Vec<str>
+}
+
+/// The tree of `pairs`, which must already be within the limits. A repeated path keeps its last
+/// value; a path used both as a value and as a group, or as a list and as a group, is left out
+/// with one issue naming it.
+priv fn build_tree(pairs: [Pair]) -> ParamTree {
+    let entries: Vec<Entry> = []
+    let issues: Vec<str> = []
+    let all: Vec<u64> = []
+    for i in 0..pairs.len() {
+        all.push(i)
+    }
+    named_children(pairs, all, 0, "", mut entries, mut issues)
+    entries.sort_by { a, b => text_order(a.key, b.key) }
+    ParamTree { entries, issues }
+}
+
+/// Builds the node at `key`: the `members` share their first `depth` steps.
+priv fn build_node(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+    let last_end: Option<u64> = .None
+    let names: u64 = 0
+    let items: u64 = 0
+    for m in members {
+        let steps = pairs[m].steps
+        if steps.len() <= depth {
+            last_end = .Some(m)
+        } else if steps[depth] is .Name(_) {
+            names += 1
+        } else {
+            items += 1
+        }
+    }
+    if (last_end is .Some(_) && names + items > 0) || (names > 0 && items > 0) {
+        issues.push("${key}: both a value and a group")
+        return
+    }
+    if last_end is .Some(m) {
+        entries.push(Entry { key: key.clone(), leaf: pairs[m].leaf.clone() })
+        return
+    }
+    if names > 0 {
+        named_children(pairs, members, depth, key, mut entries, mut issues)
+    } else {
+        listed_children(pairs, members, depth, key, mut entries, mut issues)
+    }
+}
+
+/// Groups `members` by their name step at `depth` and builds each group.
+priv fn named_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+    let keyed: Vec<Keyed> = []
+    for m in members {
+        let steps = pairs[m].steps
+        if steps.len() > depth && steps[depth] is .Name(text) {
+            keyed.push(Keyed { text: text.clone(), member: m })
+        }
+    }
+    keyed.sort_by { a, b => keyed_order(a, b) }
+    let at: u64 = 0
+    while at < keyed.len() {
+        let end = at + 1
+        while end < keyed.len() && keyed[end].text == keyed[at].text {
+            end += 1
+        }
+        let group: Vec<u64> = []
+        for i in at..end {
+            group.push(keyed[i].member)
+        }
+        build_node(pairs, group, depth + 1, child_key(key, key_part(keyed[at].text)), mut entries, mut issues)
+        at = end
+    }
+}
+
+/// Groups `members` by their list step at `depth` (an index text, or a fresh element for each
+/// `[]`), numbers the groups in order of first appearance and builds each.
+priv fn listed_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+    let keyed: Vec<Keyed> = []
+    let children: Vec<Child> = []
+    for m in members {
+        let steps = pairs[m].steps
+        if steps.len() <= depth {
+            continue
+        }
+        match steps[depth] {
+            .Index(text) => keyed.push(Keyed { text: text.clone(), member: m })
+            .Append => children.push(Child { first: m, members: [m] })
+            .Name(_) => {}
+        }
+    }
+    keyed.sort_by { a, b => keyed_order(a, b) }
+    let at: u64 = 0
+    while at < keyed.len() {
+        let end = at + 1
+        while end < keyed.len() && keyed[end].text == keyed[at].text {
+            end += 1
+        }
+        let group: Vec<u64> = []
+        for i in at..end {
+            group.push(keyed[i].member)
+        }
+        children.push(Child { first: keyed[at].member, members: group })
+        at = end
+    }
+    children.sort_by { a, b => number_order(a.first, b.first) }
+    let position: u64 = 0
+    for c in children {
+        build_node(pairs, c.members.clone(), depth + 1, child_key(key, "$position"), mut entries, mut issues)
+        position += 1
+    }
+}
+
+priv fn keyed_order(a: Keyed, b: Keyed) -> Ordering {
+    let by_text = text_order(a.text, b.text)
+    if by_text is .Equal { number_order(a.member, b.member) } else { by_text }
+}
+
+priv fn text_order(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a == b { .Equal } else { .Greater }
+}
+
+priv fn number_order(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a == b { .Equal } else { .Greater }
+}
+
+/// `key` and one more encoded step.
+priv fn child_key(key: str, part: str) -> str {
+    if key.is_empty() {
+        return part.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(key.len() + 1 + part.len())
+    out.push_str(key)
+    out.push_byte('.')
+    out.push_str(part)
+    out.into_str_lossy()
+}
+
+/// A name step as it appears in a path: bytes outside `[A-Za-z0-9_-]` as `%XX`.
+priv fn key_part(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_alnum(c) || c == '_' || c == '-' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The canonical key of a dotted `path` (`post.title`, `post.tags.0`): its steps split on `.`,
+/// empty steps skipped, each encoded as `key_part` does.
+priv fn path_key(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let at: u64 = 0
+    let n = path.len()
+    while at < n {
+        let end = at
+        while end < n && path.byte(end) != '.' {
+            end += 1
+        }
+        if end > at {
+            if !out.is_empty() {
+                out.push_byte('.')
+            }
+            out.push_str(key_part(piece(path, at, end)))
+        }
+        at = end + 1
+    }
+    out.into_str_lossy()
+}
+
+/// The first entry whose key is not less than `key`.
+priv fn lower_bound(t: ParamTree, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = t.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t.entries[mid].key < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// The position of the value at exactly `key`.
+priv fn entry_at(t: ParamTree, key: str) -> Option<u64> {
+    let at = lower_bound(t, key)
+    if at < t.entries.len() && t.entries[at].key == key { .Some(at) } else { .None }
+}
+
+/// Whether any value lies under the group at `key`.
+priv fn has_group(t: ParamTree, key: str) -> bool {
+    let prefix = child_key(key, "")
+    if key.is_empty() {
+        return !t.entries.is_empty()
+    }
+    let at = lower_bound(t, prefix)
+    at < t.entries.len() && t.entries[at].key.starts_with(prefix)
+}
+
+/// The tree as sorted `path=value` lines, each path step decoded; a file shows its name. For
+/// tests and the behaviour table.
+priv fn tree_lines(t: ParamTree) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in t.entries {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(std.enc.percent_decode_bytes(std.bytes.of_str(e.key)) ?? std.bytes.of_str(e.key))
+        line.push_byte('=')
+        match e.leaf {
+            .Text(text) => line.push_str(text)
+            .File(upload) => line.push_str("<file ${upload.filename}>")
+        }
+        lines.push(line.into_str_lossy())
+    }
+    lines.sort()
+    lines
+}
