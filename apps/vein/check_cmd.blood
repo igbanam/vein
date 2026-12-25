@@ -1,5 +1,62 @@
 namespace veincli
 
+/// How long `vein check` lets the app's `db check` run.
+priv const DB_CHECK_BUDGET_MINUTES: u64 = 5
+
+/// Warnings for orphaned units: each `gen/views/**/<x>.blood` (not `digests.blood`) that starts
+/// with vein's marker and whose folder `app/views/<x>` holds no template any more. One line per
+/// file, naming it and suggesting removal; nothing is removed. A file without the marker is not
+/// vein's and is not named. A listing that fails is `Io`; a file that cannot be read is skipped.
+priv fn orphan_warnings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<str> = []
+    let gen = std.path.join(root, "gen/views")
+    let present = std.sys.Fs.exists(gen) catch { e => fail io_error("gen/views", e) }
+    if !present {
+        return out
+    }
+    let folders: Vec<str> = []
+    let views = std.path.join(root, VIEWS_DIR)
+    let has_views = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
+    if has_views {
+        for source in collect_templates(root)? {
+            let folder = bytes_between(source.path, 0, last_slash(source.path))
+            if !folders.contains(folder) {
+                folders.push(folder)
+            }
+        }
+    }
+    let units: Vec<str> = []
+    walk_files(gen, "", 0, mut units)?
+    units.sort_by { a, b => std.text.cmp(a, b) }
+    for rel in units {
+        if rel == "digests.blood" {
+            continue
+        }
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(gen, rel))
+        let .Some(t) = text else { continue }
+        if !is_generated_text(t) {
+            continue
+        }
+        let unit = bytes_between(rel, 0, rel.len().saturating_sub(".blood".len()))
+        if !folders.contains(unit) {
+            let shown = printable(unit)
+            out.push("vein: warning: gen/views/$shown.blood has no templates in app/views/$shown any more; remove it and gen/views/$shown.map if they are not needed")
+        }
+    }
+    out
+}
+
+/// The offset of the last `/` in `path`, or 0.
+priv fn last_slash(path: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            at = i
+        }
+    }
+    at
+}
+
 /// `vein check` in the app at `root`. Runs every step, even after one fails, then answers 0 when
 /// all passed and 1 otherwise:
 ///
@@ -42,6 +99,17 @@ priv fn check_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Childr
     if !db_check_step(app) {
         failed.push("db check")
     }
+    let orphans = try orphan_warnings(app.root)
+    match orphans {
+        .Ok(lines) => {
+            for line in lines {
+                std.sys.Stdio.eprintln(line)
+            }
+        },
+        .Err(e) => {
+            report_error(e)
+        },
+    }
     if failed.is_empty() {
         say("check: ok")
         return 0
@@ -53,7 +121,7 @@ priv fn check_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Childr
 /// `blood <verb>` in the app, its output rewritten (`rewrite_text`) and printed; true when it
 /// exited 0 and, for `lint`, printed no finding.
 priv fn blood_step(app: App, verb: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
-    let child = blood_child([verb.clone()], app.root, app.manifest.has_file_source, .KeepBoth)
+    let child = keyless_blood_child([verb.clone()], app.root, app.manifest.has_file_source, .KeepBoth)
     let ran = try Children.run(child)
     let .Ok(finished) = ran else {
         if ran is .Err(e) {
@@ -100,14 +168,19 @@ priv fn db_check_step(app: App) -> bool needs { std.sys.Fs, std.sys.Stdio, Child
         return true
     }
     let file = "db/${app.name}.db"
-    let present = std.sys.Fs.exists(std.path.join(app.root, file)) ?? false
+    let present = std.sys.Fs.exists(std.path.join(app.root, file)) catch {
+        e => {
+            report_error(io_error(file, e))
+            return false
+        }
+    }
     if !present {
         return true
     }
     if !ensure_built(app) {
         return false
     }
-    let finished = Children.run(app_child(app, ["db", "check"], .Through)) catch {
+    let finished = Children.run(app_child(app, ["db", "check"], .Through, DB_CHECK_BUDGET_MINUTES)) catch {
         e => {
             report_error(e)
             return false

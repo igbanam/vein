@@ -5,11 +5,17 @@ priv struct RecordedState {
     answers: Vec<Finished>
     at: u64
     calls: Vec<str>
+    /// Per child: whether it was asked to run without `*_MASTER_KEY` variables.
+    keyless: Vec<bool>
+    /// Per child: its budget in minutes.
+    budgets: Vec<u64>
 }
 
 /// The control surface of `Children.Recorded` and `Children.Replying`.
 pub service Children.RecordedControl {
     fn calls() -> Vec<str>
+    fn keyless() -> Vec<bool>
+    fn budgets() -> Vec<u64>
 }
 
 /// A runner that runs nothing: each child gets the next answer (`.Some(stdout)`: exit status 0
@@ -26,6 +32,14 @@ pub layer Children.Recorded(move answers: Vec<Option<str>>): Children, Children.
     fn calls() -> Vec<str> {
         state.with_mutex { s => s.calls.clone() }
     }
+
+    fn keyless() -> Vec<bool> {
+        state.with_mutex { s => s.keyless.clone() }
+    }
+
+    fn budgets() -> Vec<u64> {
+        state.with_mutex { s => s.budgets.clone() }
+    }
 }
 
 /// `Children.Recorded` with whole answers: an exit status and both streams.
@@ -38,6 +52,14 @@ pub layer Children.Replying(move answers: Vec<Finished>): Children, Children.Rec
 
     fn calls() -> Vec<str> {
         state.with_mutex { s => s.calls.clone() }
+    }
+
+    fn keyless() -> Vec<bool> {
+        state.with_mutex { s => s.keyless.clone() }
+    }
+
+    fn budgets() -> Vec<u64> {
+        state.with_mutex { s => s.budgets.clone() }
     }
 }
 
@@ -57,7 +79,7 @@ priv fn recorded_stdout_state(move answers: Vec<Option<str>>) -> Shared<Mutex<Re
 }
 
 priv fn recorded_state(move answers: Vec<Finished>) -> Shared<Mutex<RecordedState>> {
-    Shared.new_mutex(RecordedState { answers: answers, at: 0, calls: [] })
+    Shared.new_mutex(RecordedState { answers: answers, at: 0, calls: [], keyless: [], budgets: [] })
 }
 
 priv fn recorded_run(mut s: RecordedState, child: Child) -> Finished {
@@ -72,6 +94,8 @@ priv fn recorded_run(mut s: RecordedState, child: Child) -> Finished {
         line.push(" +local")
     }
     s.calls.push(line)
+    s.keyless.push(child.drop_master_keys)
+    s.budgets.push(child.budget_minutes)
     let answer = s.answers.get_cloned(s.at) ?? exited(1, "", "")
     s.at += 1
     answer
@@ -96,11 +120,59 @@ priv const FILE_APP: str = "Package {\n    name: \"blog\"\n    deps: [\n        
 priv const NAMED_ONLY_APP: str = "Package {\n    name: \"blog\"\n    deps: [\n        Dep { name: \"vein\", caps: [.Env] }\n    ]\n}\n"
 
 priv fn parent_env() -> std.sys.EnvMap {
-    std.sys.EnvMap.from([("HOME", PARENT_HOME), ("VEIN_MASTER_KEY", "s3cret"), ("BLOOD_PKG_ALLOW_LOCAL", "0")]) ?? std.sys.EnvMap.empty()
+    std.sys.EnvMap.from([("HOME", PARENT_HOME), ("VEIN_MASTER_KEY", "s3cret"), ("SHOP_MASTER_KEY", "other"), ("BLOOD_PKG_ALLOW_LOCAL", "0")]) ?? std.sys.EnvMap.empty()
 }
 
 priv fn environment_of(manifest: str) -> Option<Vec<str>> needs { std.sys.Env } {
-    child_environment(read_manifest(manifest).has_file_source)
+    child_environment(read_manifest(manifest).has_file_source, false)
+}
+
+priv fn keyless_environment_of(manifest: str) -> Vec<str> needs { std.sys.Env } {
+    child_environment(read_manifest(manifest).has_file_source, true) ?? []
+}
+
+test "a keyless blood child gets no VEIN_MASTER_KEY" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert count_of(keyless_environment_of(HTTPS_APP), "VEIN_MASTER_KEY=") == 0
+    }
+}
+
+test "a keyless blood child gets no other master key" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert count_of(keyless_environment_of(HTTPS_APP), "SHOP_MASTER_KEY=") == 0
+    }
+}
+
+test "a keyless blood child keeps the parent's other variables" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert keyless_environment_of(HTTPS_APP).contains("HOME=$PARENT_HOME")
+    }
+}
+
+test "a keyless blood child of an https app keeps the parent's BLOOD_PKG_ALLOW_LOCAL" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert keyless_environment_of(HTTPS_APP).contains("BLOOD_PKG_ALLOW_LOCAL=0")
+    }
+}
+
+test "a keyless blood child of a file app gets BLOOD_PKG_ALLOW_LOCAL=1" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert keyless_environment_of(FILE_APP).contains("BLOOD_PKG_ALLOW_LOCAL=1")
+    }
+}
+
+test "a keyless blood child of a file app gets no master key" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert count_of(keyless_environment_of(FILE_APP), "VEIN_MASTER_KEY=") == 0
+    }
+}
+
+test "a master key variable is named by its ending" {
+    assert is_master_key_name("APP_MASTER_KEY")
+}
+
+test "a variable that only mentions a master key is kept" {
+    assert !is_master_key_name("VEIN_MASTER_KEY_FILE")
 }
 
 priv fn count_of(entries: Vec<str>, prefix: str) -> u64 {
