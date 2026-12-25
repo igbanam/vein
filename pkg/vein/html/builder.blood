@@ -55,8 +55,8 @@ pub fn begin(holes: u64, static_bytes: u64) -> Builder {
 
 /// Writes `s` to the output unescaped, byte for byte. Only the literal text of a template may
 /// reach it (ruling P61): generated views and Vein's own packages call it, and `vein check`
-/// flags any other caller. An `impl Hole` must never pass it data; a hole goes through
-/// `Builder.val`.
+/// flags any other caller. It never passes data; a hole goes through `Builder.val`. Literal text
+/// never reaches upstream's interpolator (ruling H5).
 ///
 /// When this literal text closes a disallowed scheme in a URL value that holes have written
 /// into (`href="${a}:..."`), the holes' bytes in that value are removed (its literal bytes
@@ -90,44 +90,125 @@ pub fn Builder.lit(mut b: Builder, s: str) {
     b.state = scan_position(b.scan)
 }
 
-/// Fills a hole. In `Text`, text and numbers are escaped and `Markup` is copied. In `AttrValue`
-/// everything is escaped, `Markup` included. In a URL attribute, while the value's scheme is
-/// undecided, the value must not come to open a scheme other than `http`, `https` or `mailto`
-/// (after leading white space and control bytes): a hole that would is refused, and so is a
-/// later `:` in the literal text, which removes every hole byte of that value. Anywhere else the
-/// hole is refused. A refused hole writes nothing and adds one to the refused count.
+/// Fills a hole with any `html.Render` value. A position other than `Text` or `AttrValue` refuses
+/// it. Otherwise upstream's interpolator renders the value alone, as one hole, and the gate
+/// checks the result before writing it (rulings H5, H5a):
+/// - Element text: rendered in data context (`str` escaped, `html.Html` copied). The result must
+///   leave the position in `Text` (`audit` finds nothing), so markup that opens a tag, a value, a
+///   comment or an element such as `script` without closing it is refused.
+/// - Inside `title` or `textarea`: rendered inside `<textarea>`, where upstream escapes every
+///   value, `html.Html` included; the result must hold no `<`.
+/// - `AttrValue`: rendered inside a double-quoted plain attribute, attribute-escaped; the result
+///   must hold no `"`, `<` or `>`. In a URL attribute, while the value's scheme is undecided, the
+///   value as a browser decodes it must not come to open a scheme other than `http`, `https` or
+///   `mailto` (after leading white space and control bytes): a hole that would is refused, and so
+///   is a later `:` in the literal text, which removes every hole byte of that value.
+///
+/// A value upstream refuses (`Attr`, `Attrs`, and `Js` in an attribute) is refused here too. A
+/// refused hole writes nothing and adds one to the refused count. A borrowed `view str` is not a
+/// `Render`; pass `.to_owned()`.
 ///
 /// Accepted limits:
-/// - A `Markup` hole in `Text` is copied without scanning. It must be balanced: a `Markup` that
-///   leaves a tag, a value or an element such as `script` open is not tracked, and the holes
-///   after it are placed as if it had closed.
 /// - Protocol-relative and backslash URLs (`//host`, `\\host`) have no scheme, so they pass the
 ///   URL rule: an open redirect through `href` is possible.
 /// - A relative URL whose first segment holds a `:` before any `/`, `?` or `#` (`page:2`) reads
 ///   as a scheme and is refused; write `./page:2`.
 /// - `style` holes are only escaped and `srcset` holes are not URL-checked (see `Position`).
-pub fn Builder.val<T: Hole>(mut b: Builder, x: T) { Hole.write_hole(x, mut b) }
-
-pub fn Builder.finish(move b: Builder) -> Markup {
-    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _ } = b
-    Markup { text: out.into_str_lossy() }
-}
-
-// The one place a hole's text reaches the output; every `Hole` impl ends here.
-priv fn put_hole(mut b: Builder, text: str, markup: bool) {
+pub fn Builder.val<T: html.Render>(mut b: Builder, x: T) {
     match b.state {
         .Text => {
-            if markup { b.out.push_str(text) } else { push_escaped(mut b.out, text) }
-        }
-        .AttrValue { url } => {
-            if url && !url_hole_allowed(mut b, text) {
+            let rendered = if in_escapable_text(b.scan) { render_escapable(x) } else { render_element_text(x) }
+            let .Some(text) = rendered else {
                 refuse_hole(mut b)
                 return
             }
-            push_escaped(mut b.out, text)
+            b.out.push_str(text)
+        }
+        .AttrValue { url } => {
+            let .Some(text) = render_quoted(x) else {
+                refuse_hole(mut b)
+                return
+            }
+            if url && !url_hole_allowed(mut b, html.decode_entities_in(text, .Attribute)) {
+                refuse_hole(mut b)
+                return
+            }
+            b.out.push_str(text)
         }
         _ => refuse_hole(mut b)
     }
+}
+
+/// The written bytes, sealed as `html.Html`.
+pub fn Builder.finish(move b: Builder) -> html.Html {
+    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _ } = b
+    html.Html.raw_trusted(out.into_str_lossy())
+}
+
+// True inside the text of `title` or `textarea` outside `svg` and `math` (escapable raw text).
+// Inside foreign content those elements are ambiguous, and the scanner refuses their holes.
+priv fn in_escapable_text(s: Scan) -> bool {
+    s.mode is .Raw && (s.raw.kind is .Title || s.raw.kind is .Textarea)
+}
+
+// The value as upstream renders it alone in data context, if that leaves element text as
+// element text.
+priv fn render_element_text<T: html.Render>(x: T) -> Option<str> {
+    let i = html.begin(1, 0)
+    i.val(x)
+    // Any upstream error refuses the hole (H5a).
+    let .Some(out) = (try i.finish_strict()).ok() else { return .None }
+    let text = out.into_str()
+    if audit([text.clone()]).is_empty() { .Some(text) } else { .None }
+}
+
+priv const TEXTAREA_OPEN: str = "<textarea>"
+priv const TEXTAREA_CLOSE: str = "</textarea>"
+
+// The value as upstream renders it inside a `textarea`, if it holds no `<`.
+priv fn render_escapable<T: html.Render>(x: T) -> Option<str> {
+    let i = html.begin(1, 21)
+    i.lit(TEXTAREA_OPEN)
+    i.val(x)
+    i.lit(TEXTAREA_CLOSE)
+    let .Some(out) = (try i.finish_strict()).ok() else { return .None }
+    let .Some(middle) = between(out.into_str(), TEXTAREA_OPEN, TEXTAREA_CLOSE) else { return .None }
+    if holds_any(middle, "<") { .None } else { .Some(middle) }
+}
+
+priv const QUOTED_OPEN: str = "<p title=\""
+priv const QUOTED_CLOSE: str = "\">"
+
+// The value as upstream renders it inside a double-quoted plain attribute value, if it holds no
+// `"`, `<` or `>`.
+priv fn render_quoted<T: html.Render>(x: T) -> Option<str> {
+    let i = html.begin(1, 12)
+    i.lit(QUOTED_OPEN)
+    i.val(x)
+    i.lit(QUOTED_CLOSE)
+    let .Some(out) = (try i.finish_strict()).ok() else { return .None }
+    let .Some(middle) = between(out.into_str(), QUOTED_OPEN, QUOTED_CLOSE) else { return .None }
+    if holds_any(middle, "\"<>") { .None } else { .Some(middle) }
+}
+
+// The bytes of `s` between `prefix` and `suffix`, when `s` starts with exactly `prefix` and ends
+// with exactly `suffix`, copied once.
+priv fn between(s: str, prefix: str, suffix: str) -> Option<str> {
+    let outer = prefix.len().saturating_add(suffix.len())
+    if s.len() < outer || !s.starts_with(prefix) || !s.ends_with(suffix) { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() - outer)
+    push_range(mut out, s, prefix.len(), s.len() - suffix.len())
+    .Some(out.into_str_lossy())
+}
+
+priv fn holds_any(s: str, bytes: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        for j in 0..bytes.len() {
+            if c == bytes.byte(j) { return true }
+        }
+    }
+    false
 }
 
 // The URL rule for a hole about to be written into the current URL value.
