@@ -49,3 +49,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 ## 2026-12-25 — repository folder renamed
 
 - The owner moved the repository to `../vein` (design D9). `blood check` and `vein_check` pass there (pending 186). AGENTS.md, COMMON.md and STATE say so. Wave 2a stays on hold until the owner says.
+
+## 2026-12-25 — wave 2a plan written
+
+- The owner asked for the wave 2a plan. It is at `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked): eighteen tasks, lead rulings P65 to P81, WP-20, WP-23 and WP-25 each in two parts, and the example app moved onto the real packages by hand as the wave's acceptance (WP-03b).
+- Probed before writing: `sql.sqlite` resolves as a test dependency of `vein.record` and an in-memory database runs there (P66); upstream gives an app no peer address (P78); `serve` can read neither its arguments nor the environment (P81).
+- Nothing is executed. Execution waits for the owner's review of the plan.
