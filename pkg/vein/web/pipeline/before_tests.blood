@@ -1,0 +1,259 @@
+namespace vein.web
+
+/// One digested asset, `/assets/app-1a2b.css`, held by the layer itself.
+priv layer Manifest.OneAsset: vein.assets.Manifest {
+    fn path(logical: str) -> Option<str> {
+        if logical == "app.css" { .Some("/assets/app-1a2b.css") } else { .None }
+    }
+    fn bytes(served: str) -> Option<(Vec<u8>, str)> {
+        if served == "/assets/app-1a2b.css" {
+            return .Some((std.bytes.of_str("body{}"), "text/css"))
+        }
+        .None
+    }
+    fn importmap_json() -> str { "{}" }
+    fn preloads() -> Vec<str> { [] }
+}
+
+priv const URLENCODED: str = "Content-Type: application/x-www-form-urlencoded\r\n"
+
+/// `/app/public/robots.txt`, `/app/public/.env`, `/app/public/sub/index.html` and, beside the
+/// public folder, `/app/secret.txt`.
+priv fn write_site() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/public/sub")?
+    std.sys.Fs.write("/app/public/robots.txt", std.bytes.of_str("User-agent: *"))?
+    std.sys.Fs.write("/app/public/.env", std.bytes.of_str("SECRET=1"))?
+    std.sys.Fs.write("/app/public/sub/index.html", std.bytes.of_str("<p>sub</p>"))?
+    std.sys.Fs.write("/app/secret.txt", std.bytes.of_str("secret"))?
+}
+
+/// The status `before_routing` answers for `req` under `config`, or 0 when it passes the request on.
+priv fn early_status(move request: http.Request, config: Config) -> u16
+    needs { std.sys.Fs, std.sys.Clock, vein.assets.Manifest }
+{
+    let req = move request
+    if before_routing(mut req, config) is .Some(r) {
+        return r.status
+    }
+    0
+}
+
+test "a host that is not listed is refused" {
+    let config = Config { hosts: ["blog.example", ".blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/", "Host: blog.example\r\n", ""), config) == 0
+        assert early_status(request_of("GET", "/", "Host: www.blog.example\r\n", ""), config) == 0
+        assert early_status(request_of("GET", "/", "Host: Blog.Example:8080\r\n", ""), config) == 0
+        assert early_status(request_of("GET", "/", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/", "Host: blog.example.evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/", "Host: xblog.example\r\n", ""), config) == 403
+    }
+}
+
+test "a host guard runs before static files" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/assets/app-1a2b.css", "Host: evil.example\r\n", ""), config) == 403
+    }
+}
+
+test "any host passes when none is listed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/", "Host: anything.example\r\n", ""), Config {}) == 0
+    }
+}
+
+test "plain http is redirected to https when tls is forced" {
+    let config = Config { force_tls: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("GET", "/p?q=1", "Host: blog.example\r\n", "")
+        let r = before_routing(mut req, config)
+        assert (r ?? http.Response.status(0)).status == 301
+        assert (r ?? http.Response.status(0)).header("Location") == .Some("https://blog.example/p?q=1")
+        assert early_status(request_of("HEAD", "/p", "Host: blog.example\r\n", ""), config) == 301
+        assert early_status(request_of("POST", "/p", "Host: blog.example\r\n", "a=1"), config) == 307
+        assert early_status(request_of("GET", "/p", "Host: bad_host\r\n", ""), config) == 400
+    }
+}
+
+test "a request a trusted proxy marks secure is not redirected" {
+    let config = Config { force_tls: true, trusted_proxies: ["10.0.0.1"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/p", "Host: blog.example\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.1\r\n", ""), config) == 0
+    }
+}
+
+test "a forwarded scheme is ignored unless proxies are configured" {
+    let config = Config { force_tls: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/p", "Host: blog.example\r\nX-Forwarded-Proto: https\r\n", ""), config) == 301
+    }
+}
+
+test "a digested asset is served for a year" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("GET", "/assets/app-1a2b.css", "", "")
+        let r = before_routing(mut req, Config {}) ?? http.Response.status(0)
+        assert r.status == 200
+        assert (r.header("Cache-Control") ?? "").contains("immutable")
+        assert r.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.content_type == "text/css"
+        assert r.body == http.Body.Bytes(std.bytes.of_str("body{}"))
+        assert early_status(request_of("HEAD", "/assets/app-1a2b.css", "", ""), Config {}) == 200
+    }
+}
+
+test "a public file is served and revalidated" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        write_site()?
+        let req = request_of("GET", "/robots.txt", "", "")
+        let r = before_routing(mut req, config) ?? http.Response.status(0)
+        assert r.status == 200
+        assert r.header("Cache-Control") == .Some("no-cache")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.body == http.Body.Bytes(std.bytes.of_str("User-agent: *"))
+    }
+}
+
+test "a static file answers only get and head" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        write_site()?
+        assert early_status(request_of("HEAD", "/robots.txt", "", ""), config) == 200
+        assert early_status(request_of("POST", "/robots.txt", "", "a=1"), config) == 0
+        assert early_status(request_of("DELETE", "/assets/app-1a2b.css", "", ""), config) == 0
+    }
+}
+
+test "a static request never leaves the public folder" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        write_site()?
+        for target in ["/../secret.txt", "/%2e%2e/secret.txt", "/.env", "/%2e%2e%2fsecret.txt", "/%252e%252e/secret.txt", "/sub/..%2f..%2fsecret.txt", "/sub", "/sub/", "/missing.txt"] {
+            let req = request_of("GET", target, "", "")
+            assert before_routing(mut req, config) is .None
+        }
+    }
+}
+
+test "a post that names another method becomes that method" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let patch = request_of("POST", "/posts/1", URLENCODED, "title=x&_method=patch")
+        assert before_routing(mut patch, Config {}) is .None
+        assert patch.method() == .Patch
+        let delete = request_of("POST", "/posts/1", URLENCODED, "_method=DELETE")
+        let _ = before_routing(mut delete, Config {})
+        assert delete.method() == .Delete
+        let body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nx\r\n--XyZ\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nput\r\n--XyZ--\r\n"
+        let put = request_of("POST", "/posts/1", "Content-Type: multipart/form-data; boundary=XyZ\r\n", body)
+        let _ = before_routing(mut put, Config {})
+        assert put.method() == .Put
+        let get = request_of("POST", "/posts/1", URLENCODED, "_method=get")
+        let _ = before_routing(mut get, Config {})
+        assert get.method() == .Post
+        let plain = request_of("GET", "/posts/1?_method=delete", URLENCODED, "_method=delete")
+        let _ = before_routing(mut plain, Config {})
+        assert plain.method() == .Get
+    }
+}
+
+test "a method override is read only from a form body within the limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let query = request_of("POST", "/posts/1?_method=delete", URLENCODED, "a=1")
+        let _ = before_routing(mut query, Config {})
+        assert query.method() == .Post
+        let json = request_of("POST", "/posts/1", "Content-Type: application/json\r\n", "_method=delete")
+        let _ = before_routing(mut json, Config {})
+        assert json.method() == .Post
+        let large = request_of("POST", "/posts/1", URLENCODED, "_method=delete&padding=xxxxxxxxxxxxxxxx")
+        let _ = before_routing(mut large, Config { params: ParamLimits { max_bytes: 16 } })
+        assert large.method() == .Post
+        let other = request_of("POST", "/posts/1", URLENCODED, "_method=connect")
+        let _ = before_routing(mut other, Config {})
+        assert other.method() == .Post
+        let upload = "--XyZ\r\nContent-Disposition: form-data; name=\"_method\"; filename=\"m.txt\"\r\n\r\ndelete\r\n--XyZ--\r\n"
+        let file = request_of("POST", "/posts/1", "Content-Type: multipart/form-data; boundary=XyZ\r\n", upload)
+        let _ = before_routing(mut file, Config {})
+        assert file.method() == .Post
+    }
+}
+
+test "a large form body is read for its method in one pass" {
+    let body = std.bytes.Bytes.new()
+    for i in 0..100_000 {
+        body.push_str("field=value&")
+    }
+    body.push_str("_method=delete")
+    let text = body.into_str_lossy()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("POST", "/posts/1", URLENCODED, text)
+        let _ = before_routing(mut req, Config {})
+        assert req.method() == .Delete
+    }
+}
+
+test "a preflight is answered when cross-origin rules are set" {
+    let config = Config { cors: .Some(http.CorsConfig { allow_origins: ["https://app.example"] }) }
+    let headers = "Origin: https://app.example\r\nAccess-Control-Request-Method: POST\r\n"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("OPTIONS", "/api/posts", headers, "")
+        let r = before_routing(mut req, config)
+        assert r is .Some(_)
+        assert (r ?? http.Response.status(0)).header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        let without = request_of("OPTIONS", "/api/posts", headers, "")
+        assert before_routing(mut without, Config {}) is .None
+    }
+}
+
+test "an ordinary request passes through" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("GET", "/posts", "", "")
+        assert before_routing(mut req, Config {}) is .None
+        assert req.method() == .Get
+        let post = request_of("POST", "/posts", URLENCODED, "title=x")
+        assert before_routing(mut post, Config {}) is .None
+        assert post.method() == .Post
+    }
+}
+
+test "a public file named by its digest under assets is cached for a year" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        write_site()?
+        std.sys.Fs.make_dir_all("/app/public/assets")?
+        for name in ["app-0123456789abcdef.css", "app-0123456789ABCDEF.css", "app-0123.css"] {
+            std.sys.Fs.write("/app/public/assets/${name}", std.bytes.of_str("a{}"))?
+        }
+        std.sys.Fs.write("/app/public/app-0123456789abcdef.css", std.bytes.of_str("a{}"))?
+        let immutable = "public, max-age=31536000, immutable"
+        let digested = request_of("GET", "/assets/app-0123456789abcdef.css", "", "")
+        let r = before_routing(mut digested, config) ?? http.Response.status(0)
+        assert r.status == 200
+        assert r.header("Cache-Control") == .Some(immutable)
+        for target in ["/assets/app-0123456789ABCDEF.css", "/assets/app-0123.css", "/app-0123456789abcdef.css", "/robots.txt"] {
+            let req = request_of("GET", target, "", "")
+            let other = before_routing(mut req, config) ?? http.Response.status(0)
+            assert other.status == 200
+            assert other.header("Cache-Control") == .Some("no-cache")
+        }
+    }
+}
+
+test "a target that is not a path is not redirected to a location" {
+    let config = Config { force_tls: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let star = request_of("OPTIONS", "*", "Host: blog.example\r\n", "")
+        let s = before_routing(mut star, config) ?? http.Response.status(0)
+        assert s.status == 400
+        assert s.header("Location") is .None
+    }
+}
+
+test "a dotted suffix entry does not list an empty label" {
+    assert host_listed("a.example.com", [".example.com"])
+    assert host_listed("example.com", [".example.com"])
+    assert !host_listed("..example.com", [".example.com"])
+    assert !host_listed("a..example.com", [".example.com"])
+}

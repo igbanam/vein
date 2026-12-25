@@ -1,0 +1,216 @@
+namespace vein.web
+
+/// One digested asset, `/assets/app.css` (a `priv layer` is seen only in its own file).
+priv layer Manifest.Drawn: vein.assets.Manifest {
+    fn path(logical: str) -> Option<str> { .None }
+    fn bytes(served: str) -> Option<(Vec<u8>, str)> {
+        if served == "/assets/app.css" {
+            return .Some((std.bytes.of_str("body{}"), "text/css"))
+        }
+        .None
+    }
+    fn importmap_json() -> str { "{}" }
+    fn preloads() -> Vec<str> { [] }
+}
+
+/// A path built from pieces that matter to the static rule: separators, dots, escapes of dots,
+/// slashes, backslashes and control bytes, and plain or arbitrary text.
+priv fn drawn_path(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 24)
+    for i in 0..pieces {
+        let p = match t.uint_span(0, 13) {
+            0 => "/"
+            1 => "."
+            2 => ".."
+            3 => "%2e"
+            4 => "%2E"
+            5 => "%2f"
+            6 => "%5c"
+            7 => "\\"
+            8 => "%00"
+            9 => "%"
+            10 => "%252e"
+            11 => t.ascii(6)
+            12 => t.utf8(6)
+            _ => "a"
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// A redirect target built from pieces that matter to the site rule.
+priv fn drawn_target(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 12)
+    for i in 0..pieces {
+        let p = match t.uint_span(0, 13) {
+            0 => "/"
+            1 => "\\"
+            2 => "http://"
+            3 => "https://"
+            4 => "localhost"
+            5 => "evil.example"
+            6 => "@"
+            7 => ":3000"
+            8 => "\r\n"
+            9 => "\t"
+            10 => "?"
+            11 => "#"
+            12 => t.ascii(8)
+            _ => t.utf8(8)
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Whether `location` stays on the site whose host is `localhost`.
+priv fn stays_on_site(location: str) -> bool {
+    if has_control(location) {
+        return false
+    }
+    if location.starts_with("//") || location.starts_with("/\\") {
+        return false
+    }
+    if location.starts_with("/") {
+        return true
+    }
+    url_host(location) == .Some("localhost")
+}
+
+test "fuzz: static_path never traps and never answers a path with a dot-dot segment" (seed: u64, mut t: std.Tape) {
+    let path = if t.bool() { drawn_path(mut t) } else { t.utf8(512) }
+    // Whatever comes before it, a path that ends by climbing is refused.
+    assert static_path(std.bytes.of_str("${path}/..")) is .None
+    if static_path(std.bytes.of_str(path)) is .Some(rel) {
+        assert !rel.is_empty()
+        for segment in rel.split("/") {
+            assert segment != ".."
+            assert !segment.starts_with(".")
+            assert !segment.is_empty()
+        }
+        assert !rel.contains("\\")
+        assert !has_control(rel)
+    }
+    let raw = t.bytes(256)
+    if static_path(raw) is .Some(rel) {
+        for segment in rel.split("/") {
+            assert segment != ".."
+            assert !segment.starts_with(".")
+        }
+    }
+}
+
+test "fuzz: redirect never writes a Location outside this site" (seed: u64, mut t: std.Tape) {
+    let to = if t.bool() { drawn_target(mut t) } else { t.utf8(256) }
+    provide { Current.Memory } {
+        let reply = redirect(to, t.uint_span(0, 999).to_u16())
+        let location = reply.header("Location") ?? ""
+        assert stays_on_site(location)
+        assert reply.status == 301 || reply.status == 302 || reply.status == 303 || reply.status == 307 || reply.status == 308
+    }
+    let other = try redirect_to_host(to, ["pay.example"])
+    if other is .Ok(r) {
+        assert url_host(r.header("Location") ?? "") == .Some("pay.example")
+    }
+}
+
+/// The parts of a request: a method, a target, header lines and a body that reach each step.
+priv fn drawn_request(mut t: std.Tape) -> (str, str, str, str) {
+    let methods: Vec<str> = ["GET", "HEAD", "POST", "PUT", "OPTIONS", "DELETE"]
+    let method = methods.get_cloned(t.uint_span(0, 5)) ?? "GET"
+    let target = if t.bool() { "/assets/app.css" } else { "/${drawn_path(mut t)}" }
+    let headers = ""
+    let lines = t.uint_span(0, 6)
+    for i in 0..lines {
+        let line = match t.uint_span(0, 7) {
+            0 => "Host: ${t.ascii(24)}"
+            1 => "Content-Type: application/x-www-form-urlencoded"
+            2 => "Content-Type: multipart/form-data; boundary=${t.ascii(12)}"
+            3 => "Origin: ${t.ascii(24)}"
+            4 => "Access-Control-Request-Method: ${t.ascii(8)}"
+            5 => "X-Forwarded-Proto: ${t.ascii(8)}"
+            6 => "X-Forwarded-For: ${t.ascii(24)}"
+            _ => "${t.ascii(12)}: ${t.utf8(24)}"
+        }
+        headers.push("$line\r\n")
+    }
+    let body = match t.uint_span(0, 2) {
+        0 => "_method=${t.ascii(8)}&${t.utf8(64)}"
+        1 => "--${t.ascii(4)}\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\n${t.ascii(8)}\r\n--${t.ascii(4)}--\r\n"
+        _ => t.utf8(256)
+    }
+    (method, target, headers, body)
+}
+
+priv fn drawn_config(mut t: std.Tape) -> Config {
+    // Half the draws list no host and force no TLS, so the file step is reached.
+    let listed = t.bool()
+    Config {
+        hosts: if listed { [t.ascii(16), ".example.com"] } else { [] }
+        force_tls: listed && t.bool()
+        trusted_proxies: if t.bool() { ["10.0.0.1"] } else { [] }
+        cors: if t.bool() { .Some(http.CorsConfig { allow_origins: ["https://app.example"] }) } else { .None }
+        public_dir: "/app/public"
+        params: ParamLimits { max_bytes: t.uint_span(0, 512) }
+    }
+}
+
+/// Whether a request's method after `before_routing` is what the rules allow: unchanged, or a
+/// `POST` turned into `PUT`, `PATCH` or `DELETE`.
+priv fn method_allowed(before: http.Method, after: http.Method) -> bool {
+    if before != .Post {
+        return after == before
+    }
+    after == .Post || after == .Put || after == .Patch || after == .Delete
+}
+
+// The tape VM refuses `http.serve_file` (a host effect, `plans/upstream.md`), so this test drives
+// every step of `before_routing` but the public file read: the guards, the static path rule, the
+// manifest and the method override. The property test below runs `before_routing` itself, files
+// included, under `std.sys.MemFs`.
+
+test "fuzz: before_routing never traps on arbitrary heads and bodies" (seed: u64, mut t: std.Tape) {
+    let (method, target, headers, body) = drawn_request(mut t)
+    let config = drawn_config(mut t)
+    // A request with no usable host is never listed, whatever the configuration.
+    assert !host_listed("", config.hosts)
+    provide { Manifest.Drawn } {
+        if parsed_request(method, target, headers, body) is .Some(req) {
+            let before = req.method()
+            if guard_reply(req, config) is .Some(r) {
+                assert !has_control(r.header("Location") ?? "")
+            } else if before == .Get || before == .Head {
+                if static_path(req.path()) is .Some(rel) {
+                    let _ = asset_reply(rel)
+                }
+            } else {
+                override_method(mut req, config.params)
+                assert method_allowed(before, req.method())
+            }
+        }
+    }
+}
+
+test "arbitrary heads and bodies never trap before routing, files included" {
+    verify.property(verify.TrialOptions { seed: 23, trials: 300 }) { mut t =>
+        let (method, target, headers, body) = drawn_request(mut t)
+        let config = drawn_config(mut t)
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.Drawn } {
+            let _ = try std.sys.Fs.make_dir_all("/app/public/sub")
+            let _ = try std.sys.Fs.write("/app/public/robots.txt", std.bytes.of_str("robots"))
+            let _ = try std.sys.Fs.write("/app/secret.txt", std.bytes.of_str("secret"))
+            let .Some(req) = parsed_request(method, target, headers, body) else { return true }
+            let before = req.method()
+            let answer = before_routing(mut req, config)
+            let safe = if answer is .Some(r) {
+                !has_control(r.header("Location") ?? "") && r.body != http.Body.Bytes(std.bytes.of_str("secret"))
+            } else {
+                true
+            }
+            safe && method_allowed(before, req.method())
+        }
+    }
+}

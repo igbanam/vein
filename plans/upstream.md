@@ -114,3 +114,16 @@ Ready to file.
 - Vein: `vein.mime.Entity.encode_into` picks boundaries with `push_hex`, so no tape test can call
   it (`vein.mail`'s `Message.encode` among them). `vein.mail` fuzzes its own builders and drives
   the whole encoder through a native 3000-trial `verify.property` instead.
+
+## A tape-taking test cannot call `http.serve_file` or `std.url.encode_component` (WP-23a)
+
+- Blood 0.0.22.
+- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { std.sys.Fs.Empty } {
+  ... http.serve_file(std.path.OsPath.from_str("/p"), "/a", req, http.FileOptions {}) } }`, then
+  `blood test <dir>`: refused, "host effects require native execution". The same for a tape test
+  that reaches `std.url.encode_component`. `Request.cors_preflight`, `vein.mime.parse_multipart`
+  and `http.next_request_with_limits` run on the tape.
+- Vein: `vein.web` percent-encodes static paths with its own linear encoder (`encoded_path`), and
+  `before_routing` is cut into steps (`guard_reply`, `asset_reply`, `public_reply`,
+  `override_method`): the tape test drives every step but the public file read, and a
+  `verify.property` test runs `before_routing` itself, files included, under `std.sys.MemFs`.
