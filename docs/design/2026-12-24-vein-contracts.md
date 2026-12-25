@@ -841,9 +841,9 @@ pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> h
 /// headers (nosniff, Referrer-Policy, X-Frame-Options, X-Request-Id, HSTS when secure and
 /// `force_tls`, a CSP for HTML with the nonce source removed) and one `vein.web.request` log
 /// record. No cookies, no session, no error page.
-/// Needs `std.sys.Clock` and `std.Log` (plus `std.sys.Random` if the fixer needed it; the merge reconciles).
+/// `std.sys.Random` draws a fresh request id when the client sent none that passes the rule.
 pub fn finish_early(req: http.Request, move reply: http.Response, config: Config) -> http.Response
-    needs { std.sys.Clock, std.Log }
+    needs { std.sys.Clock, std.sys.Random, std.Log }
 // Rulings from the wave 2a final review:
 // - W2-23: `finish` also fills a bare 409 (the bridge answers `Stale` with an empty HTML body): JSON
 //   code `conflict`, else `<public_dir>/409.html`, else the built-in page.
