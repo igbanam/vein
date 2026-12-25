@@ -45,6 +45,10 @@ Ruling: the 0.0.22 statements were re-checked on 0.0.23 and re-dated, except whe
 
 Ruling: `pkg/vein/dom/tree_tests.blood`'s colliding names are marked "not re-checked on 0.0.23" — whether they still collide under 0.0.23's `std.Map` hash was not measured; the test passes but may no longer be adversarial — cost if wrong: a weaker DoS test (follow-up for the `vein.dom` owner).
 
+Fix round 1 (review): the colliding names were checked by the reviewer and still share one `std.Hash.hash` value on 0.0.23; the comment says so, and a new test asserts one distinct value over all 4,000 names (mutation: one changed byte fails it; restored), so the flooding test cannot go vacuous silently. This supersedes the "not re-checked" ruling above.
+
+Lead ruling U13 (fix round 1): `COMMON.md`'s layer-and-other-file rule stays, marked "(0.0.22; not reproduced on 0.0.23 — keep following it until a probe pins the new behaviour)" — no kept probe pins the 0.0.23 behaviour — cost if wrong: free functions where a method would do. Also recorded in the ledger's Wave 2c section.
+
 Ruling: the README gains one sentence on `BLOOD_TOOLCHAIN_AUTO=1` for scripts and CI (U12: it helps a v0.2.0 user, since 0.0.23's `blood` asks before downloading a toolchain and fails without a terminal); nothing about v0.1.0 apps — cost if wrong: one sentence.
 
 Ruling: the 0.0.23 baseline is recorded in this task (gate R of the port brief) — the pinned toolchain's baseline test fails until it exists; `baseline 0.0.23: 508 symbols asked, 0 missing, 0 blocked, 26 probes, 16 guides` — cost if wrong: the lead re-records at merge.
@@ -53,5 +57,6 @@ Ruling: the 0.0.23 baseline is recorded in this task (gate R of the port brief) 
 
 - The old-path rule prints exactly the two allowed lines (design F5's parenthesis, contracts 12's note).
 - `tools/vein-upstream/spikes/**`, `rehearsal/**`, the historical design lines, the ledger and `plans/`.
-- `COMMON.md` line 46 ("A layer's `let` step or op cannot call a method defined in another file") did not reproduce on 0.0.23 with a `pub` method; COMMON.md is the lead's outside its pin lines.
+- `COMMON.md` line 46: marked per U13 (fix round 1), not deleted.
+- The `toolchain: "0.0.22"` parse fixtures in `apps/vein/manifest_tests.blood` and `source_tests.blood` (they test parsing).
 - `apps/vein` needs no store handling: its child runner passes `BLOOD_DB` through.

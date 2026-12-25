@@ -43,7 +43,7 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
 - Every builder over untrusted input is linear: grow one `std.bytes.Bytes`; never re-copy a growing string per token; add one large-input test per parser (two DoS fixes in wave 1 came from this).
 - A `priv fn Type.method` companion is callable only from its own file; use free `priv fn`s for helpers other files call.
-- A layer's `let` step or op cannot call a method defined in another file.
+- A layer's `let` step or op cannot call a method defined in another file (0.0.22; not reproduced on 0.0.23 — keep following it until a probe pins the new behaviour).
 - Tape-taking tests (`fuzz:`) are refused under gate 5 and cannot `provide { std.sys.MemFs }`; report gate 5 for them as blocked.
 - Do not change a seam. If it cannot work, stop and report.
 - Do not edit a path you do not own. If you need something from it, write a seam that fails

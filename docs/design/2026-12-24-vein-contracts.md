@@ -1383,10 +1383,11 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.1.0"
+pub const VEIN_VERSION: str = "0.2.0"
+pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
-pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.1.0" } }
+pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.2.0" } }
 priv fn check_source(source: Source) fails { Error }   // app() calls it first
 
 // Ruling P87: the contracts 1 graph and the grants derived from it.
