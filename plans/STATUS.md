@@ -26,8 +26,8 @@ test derives from it.
 | WP-19 | 1 | done | design | | | vein.cache core. Depends on WP-04. |
 | WP-1A | 1 | done | design | | | vein.gen plan. Depends on WP-04, WP-10. |
 | WP-1B | 1 | done | design | | | vein.template. Depends on WP-04, WP-12. |
-| WP-20a | 2a | todo | design | | | vein.record relations. Depends on WP-02, WP-10, WP-11, WP-18. Built in two parts (P72); `plans/wp_map.yml` keeps one `WP-20` entry for WP-20a and WP-20b. |
-| WP-20b | 2a | todo | design | | | vein.record models and writes. Depends on WP-20a. Rulings P66 (`sql.sqlite` test dependency), P74 (unique violation), P75 (`first` orders by the primary key), P76 (probe the `Model` outputs first). `plans/wp_map.yml` keeps one `WP-20` entry for WP-20a and WP-20b. |
+| WP-20a | 2a | done | design | w2/wp-20a-relations (merged b031c33) | | vein.record relations. Depends on WP-02, WP-10, WP-11, WP-18. Built in two parts (P72); `plans/wp_map.yml` keeps one `WP-20` entry for WP-20a and WP-20b. |
+| WP-20b | 2a | todo | design | | | vein.record models and writes. Depends on WP-20a. Rulings P66 (`sql.sqlite` test dependency), P74 (unique violation), P75 (`first` orders by the primary key), P76 (probe the `Model` outputs first). `plans/wp_map.yml` keeps one `WP-20` entry for WP-20a and WP-20b. Hand-off from WP-20a: `@derive(sql.Table)` types a `Time` field `TEXT` unless it carries `@sql.Table(sql_type: "BIGINT")`; models with timestamps need it. |
 | WP-21 | 2a | todo | design | | | vein.record schema and migrations. Depends on WP-02, WP-10, WP-11, WP-18. |
 | WP-22 | 2a | todo | design | | | vein.web visit, sessions, CSRF. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. |
 | WP-23a | 2a | todo | design | | | vein.web before routing. Depends on WP-22. Built in two parts (P72); `plans/wp_map.yml` keeps one `WP-23` entry for WP-23a and WP-23b. Rulings P67 (`origin_of`), P77 (`_method` from the body), P78 (proxy trust), P80. Open item (P41): measure SO_REUSEPORT connection spread for `serve --workers` on Linux before documenting it as the scaling path (WP-23b). |

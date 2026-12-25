@@ -316,3 +316,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - FB: `vein.zone.add` with only hours or nanoseconds adds a fixed length (the fold hour returned the same instant); `Zones.System` answers `UTC` without a file; a scalar under a locale tag is refused on its own file; `*` honours `q=0`; the template keyword list is the 26 words 0.0.22 refuses; `apply_edit` stays idempotent across interleaved edits at one anchor; `try`, `is`, `provide`, `recur` reserved; the settings snapshot no longer holds `secret_key_base*`; the key-file tests run under a 022 umask and skip the refusal under 077 (0.0.22 has no chmod).
 - FC: COMMON.md carries the wave's four lessons; every open hand-off is on its receiving STATUS row; contracts 2, 4, 14, 25 updated; vein-check skips block and raw strings and extends the reserved-purpose rule to the message helpers and `MasterKey.seal`/`open`.
 - W1-21 (for WP-2A): `resource`/`scaffold` refuse a name whose plural equals its singular; `controller` uses the name given.
+
+## WP-20a (wave 2a Task 2: vein.record relations and reads)
+
+- Rulings in `plans/wp/WP-20a.md`, accepted: `to_query` writes an offset with no limit as `LIMIT <i64 max>`; aggregates run over the relation as a subquery keeping order, limit and offset; `sum` and `average` cast to `BIGINT` and `DOUBLE PRECISION` (PostgreSQL answers `NUMERIC` otherwise).
+- Ruling W2-6 (lead): `limit` and `offset` are bound parameters; the global constraint outranks the plan's parameter-count wording.
+- Hand-offs: WP-20b/WP-21/WP-2A — `@derive(sql.Table)` types a `Time` field `TEXT` unless it carries `@sql.Table(sql_type: "BIGINT")`. WP-3A — grouped `count`/`each_batch` select the key under `GROUP BY` (PostgreSQL rejects).
+- Deferred minors: SQLite behaviour tests not seen RED first (mutations stand in); property omits joins/group/select_columns; `EachBatch` note abbreviates `<columns>`; PostgreSQL texts unrun (WP-3A).
+- Review: task review approved; security review one Important (limit/offset digits) fixed in round 1 (sonnet); re-review clean. Gates: record 61/61, blog 6/6, pending 164.
