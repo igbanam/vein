@@ -101,7 +101,7 @@ Each guard removed alone; the named tests failed; the guard restored (tree clean
 
 ## Fix round 1
 
-- W2-24: `button_to` fails closed. An action `vein.html.is_safe_url` refuses answers empty markup for every method; the CSRF token field is written only for a same-site action (one leading `/`, not `//` or `/\`, or a relative address with no scheme or authority). Other actions get no token field and still the `_method` field.
+- W2-24: `button_to` fails closed. An action `vein.html.is_safe_url` refuses answers empty markup for every method; the CSRF token field is written only for a same-site action (one leading `/`, not `//` or `/\`, or a relative address with no scheme or authority). Other actions get no token field and still the `_method` field. Round 2: an action with a control byte (below 0x20 or 0x7F) anywhere is refused (empty markup); one with a leading space is not same-site (no token).
 - W2-25: `_method` values are lowercase (`put`, `patch`, `delete`); the pipeline accepts any case.
 - Change 1: `button_to` empty for `javascript:`; no token for `https://evil.example/x` and `//evil.example/x`; token and `delete` for `/posts/1`.
 - Change 2: tests that pinned `DELETE`, `PUT`, `PATCH` now pin lower case (unit and golden table).
