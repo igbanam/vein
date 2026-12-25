@@ -1,0 +1,263 @@
+namespace vein.record
+
+// The SQL text of a query rendered for a dialect, or "" when it does not build.
+priv fn text_of(q: sql.Query, dialect: sql.Dialect) -> str {
+    let (text, _params) = q.build(dialect) ?? ("", [])
+    text
+}
+
+test "a relation that matches nothing never reaches the database" {
+    provide { sql.Recorder(.Sqlite) } {
+        assert all<Post>().none().load()?.is_empty()
+        assert all<Post>().none().first()?.is_none()
+        assert all<Post>().none().count()? == 0
+        assert all<Post>().none().exists()? == false
+        assert all<Post>().none().ids()?.is_empty()
+        assert all<Post>().none().update_all(sql"title = ${"x"}")? == 0
+        assert all<Post>().none().delete_all()? == 0
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "aggregates over a relation that matches nothing never reach the database" {
+    let views = sql.Col.new<i64>("posts", "views")?
+    provide { sql.Recorder(.Sqlite) } {
+        assert all<Post>().none().pluck(views)?.is_empty()
+        assert all<Post>().none().sum(views)? == 0
+        assert all<Post>().none().min(views)?.is_none()
+        assert all<Post>().none().max(views)?.is_none()
+        assert all<Post>().none().average(views)?.is_none()
+        all<Post>().none().each_batch(10, |_rows| { assert false })?
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "a relation that matches nothing renders an always-false condition" {
+    let q = all<Post>().filter(sql.frag("views > 0")).none().to_query()
+    assert text_of(q, .Sqlite) == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (1 = 0)"
+}
+
+test "an update over a joined relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a limited relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().limit(1).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over an offset relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().offset(1).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a grouped relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().group(sql.frag("title")).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a distinct relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().distinct().update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a joined relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a limited relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().limit(1).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over an offset relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().offset(1).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a grouped relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().group(sql.frag("title")).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a distinct relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().distinct().delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a refused write never reaches the database" {
+    provide { sql.Recorder(.Sqlite) } {
+        let _ = try all<Post>().limit(1).delete_all()
+        let _ = try all<Post>().limit(1).update_all(sql.frag("views = 0"))
+        let writes = sql.RecorderCtrl.calls().filter { c => c is .Exec { .. } }
+        assert writes.is_empty()
+    }
+}
+
+// The bound values of a query rendered for a dialect, or none when it does not build.
+priv fn params_of(q: sql.Query, dialect: sql.Dialect) -> Vec<sql.Val> {
+    let (_text, params) = q.build(dialect) ?? ("", [])
+    params
+}
+
+test "the last limit wins" {
+    let q = all<Post>().limit(5).limit(2).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT ?")
+    assert params_of(q, .Sqlite) == [sql.Val.Int(2)]
+}
+
+test "the last offset wins" {
+    let q = all<Post>().limit(5).offset(10).offset(3).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT ? OFFSET ?")
+    assert params_of(q, .Sqlite) == [sql.Val.Int(5), sql.Val.Int(3)]
+}
+
+test "the last column list wins" {
+    let q = all<Post>().select_columns(sql.frag("views")).select_columns(sql.frag("title")).to_query()
+    assert text_of(q, .Sqlite) == "SELECT title FROM \"posts\""
+}
+
+test "conditions are joined in call order, each in parentheses" {
+    let q = all<Post>().filter(sql.frag("a = 1")).filter(sql.frag("b = 2 OR c = 3")).to_query()
+    assert text_of(q, .Sqlite).ends_with(" WHERE (a = 1) AND (b = 2 OR c = 3)")
+}
+
+test "a query without a dialect writes an offset with the largest limit" {
+    let q = all<Post>().offset(10).to_query()
+    assert text_of(q, .Postgres).ends_with(" LIMIT 9223372036854775807 OFFSET $$1")
+    assert params_of(q, .Postgres) == [sql.Val.Int(10)]
+}
+
+test "a limit beyond the largest signed integer is the largest signed integer" {
+    let q = all<Post>().limit(std.u64.MAX).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT ?")
+    assert params_of(q, .Sqlite) == [sql.Val.Int(9223372036854775807)]
+}
+
+test "a dialect other than SQLite or PostgreSQL is refused" {
+    provide { sql.Recorder(.Mysql) } {
+        let r = try all<Post>().load()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a database failure is a database error" {
+    provide { sql.Recorder(.Sqlite) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let r = try all<Post>().load()
+        assert r.err() is .Some(.Database(.Busy))
+    }
+}
+
+// The SQL text and parameter count of the statement a relation's `load` sends on a dialect.
+priv fn loaded_statement(r: Relation<Post>, dialect: sql.Dialect) -> (str, u64) {
+    provide { sql.Recorder(dialect) } {
+        let _: Option<Vec<Post>> = try r.load()
+        let found: (str, u64) = ("", 0)
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                found = (sql.clone(), params.len())
+            }
+        }
+        found
+    }
+}
+
+// Where `keyword` starts in `text`, if it occurs.
+priv fn position_of(text: str, keyword: str) -> Option<u64> {
+    let at = try text.find(keyword)
+    at.ok()
+}
+
+// Whether the clauses of a rendered SELECT are present exactly as asked and in the fixed order.
+priv fn clauses_in_order(text: str, distinct: bool, filters: u64, orders: u64, limited: bool, offset: bool, dialect: sql.Dialect) -> bool {
+    let select_ok = if distinct { text.starts_with("SELECT DISTINCT ") } else { text.starts_with("SELECT \"posts\".") }
+    let marks: Vec<Option<u64>> = [
+        position_of(text, " FROM "),
+        position_of(text, " WHERE "),
+        position_of(text, " ORDER BY "),
+        position_of(text, " LIMIT "),
+        position_of(text, " OFFSET "),
+    ]
+    let wants_limit = limited || (offset && dialect == .Sqlite)
+    let wanted: Vec<bool> = [true, filters > 0, orders > 0, wants_limit, offset]
+    let last: u64 = 0
+    let ok = select_ok
+    for i in 0..5 {
+        let mark = marks.get_cloned(i) ?? .None
+        let want = wanted.get_cloned(i) ?? false
+        if mark is .Some(at) {
+            ok = ok && want && at >= last
+            last = at
+        } else {
+            ok = ok && !want
+        }
+    }
+    ok
+}
+
+test "any builder sequence renders its clauses in the fixed order with one parameter per filter, limit and offset" {
+    verify.property(seed: 20, trials: 300) { mut t =>
+        let title = sql.Col.new<str>("posts", "title") ?? assert false
+        let r = all<Post>()
+        let filters: u64 = 0
+        let orders: u64 = 0
+        let limited = false
+        let offset = false
+        let distinct = false
+        let steps = t.uint_span(0, 8)
+        for _ in 0..steps {
+            match t.uint_span(0, 4) {
+                0 => {
+                    r = r.filter(sql.eq(title, t.ascii(12)))
+                    filters += 1
+                },
+                1 => {
+                    r = r.order(sql.asc(title))
+                    orders += 1
+                },
+                2 => {
+                    r = r.limit(t.uint_span(0, 100))
+                    limited = true
+                },
+                3 => {
+                    r = r.offset(t.uint_span(0, 100))
+                    offset = true
+                },
+                _ => {
+                    r = r.distinct()
+                    distinct = true
+                },
+            }
+        }
+        let expected = filters + (if limited { 1 } else { 0 }) + (if offset { 1 } else { 0 })
+        let (lite, lite_params) = loaded_statement(r, .Sqlite)
+        let (pg, pg_params) = loaded_statement(r, .Postgres)
+        clauses_in_order(lite, distinct, filters, orders, limited, offset, .Sqlite)
+            && clauses_in_order(pg, distinct, filters, orders, limited, offset, .Postgres)
+            && lite_params == expected
+            && pg_params == expected
+    }
+}

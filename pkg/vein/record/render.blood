@@ -1,0 +1,232 @@
+namespace vein.record
+
+// The one place `vein.record` assembles relation SQL text. Clause order is fixed:
+// SELECT [DISTINCT] <columns> FROM <table> <joins> [WHERE (c1) AND (c2)] [GROUP BY g1, g2]
+// [ORDER BY o1, o2] [LIMIT n] [OFFSET m]. Values only travel as bound parameters inside the
+// caller's fragments; identifiers go through `sql.ident` (`push_ident`); limit and offset are
+// bound parameters too (ruling W2-6). Only compile-time constants are written as text.
+
+// The largest limit or offset bound; larger values are clamped to it.
+priv const LARGEST: u64 = 9223372036854775807
+
+// How an offset with no limit is written.
+@derive(Copy)
+priv enum OffsetForm {
+    // SQLite: `LIMIT -1 OFFSET ?`.
+    NegativeLimit
+    // PostgreSQL: `OFFSET ?`.
+    Bare
+    // No dialect known (`to_query`): `LIMIT 9223372036854775807 OFFSET ?`.
+    LargestLimit
+}
+
+// The offset form of the running database; a dialect other than SQLite or PostgreSQL is
+// refused.
+priv fn offset_form() -> OffsetForm needs { sql.Db } fails { Error } {
+    match sql.Db.dialect() {
+        .Sqlite => OffsetForm.NegativeLimit,
+        .Postgres => OffsetForm.Bare,
+        _ => fail Error.Database(sql.Error.Usage),
+    }
+}
+
+// The select list `T`'s rows decode from: the relation's own, else every column of `T`
+// qualified by its table.
+priv fn default_columns<T: sql.Table>(r: Relation<T>) -> sql.Query {
+    if r.columns is .Some(c) {
+        c.clone()
+    } else {
+        T.cols_as(r.table)
+    }
+}
+
+// The select list `1`.
+priv fn one_column() -> sql.Query {
+    let b = sql.begin(0, 1)
+    b.lit("1")
+    b.finish()
+}
+
+// `"table"."pk"`.
+priv fn pk_of<T: sql.Table>() -> sql.Query {
+    let b = sql.begin(0, 8)
+    b.push_ident(T.table_name())
+    b.lit(".")
+    b.push_ident(T.pk_column())
+    b.finish()
+}
+
+// `"table"."pk" ASC`.
+priv fn pk_ascending<T: sql.Table>() -> sql.Query {
+    let b = sql.begin(0, 8)
+    b.push_query(pk_of<T>())
+    b.lit(" ASC")
+    b.finish()
+}
+
+// `"table"."pk" > last`, with `last` bound.
+priv fn pk_after<T: sql.Table>(last: i64) -> sql.Query {
+    let b = sql.begin(1, 8)
+    b.push_query(pk_of<T>())
+    b.lit(" > ")
+    b.val(last)
+    b.finish()
+}
+
+// `"table"."pk" <= high`, with `high` bound.
+priv fn pk_up_to<T: sql.Table>(high: i64) -> sql.Query {
+    let b = sql.begin(1, 8)
+    b.push_query(pk_of<T>())
+    b.lit(" <= ")
+    b.val(high)
+    b.finish()
+}
+
+// A column qualified by its own table: `"table"."name"`.
+priv fn column_of<C>(column: sql.Col<C>) -> sql.Query {
+    column.of(column.table())
+}
+
+// The relation's SELECT with `columns` as its select list.
+priv fn render_select<T: sql.Table>(r: Relation<T>, columns: sql.Query, form: OffsetForm) -> sql.Query {
+    let b = sql.begin(0, 64)
+    b.lit("SELECT ")
+    if r.distinct {
+        b.lit("DISTINCT ")
+    }
+    b.push_query(columns)
+    b.lit(" FROM ")
+    b.push_ident(r.table)
+    for clause in r.joins {
+        b.lit(" ")
+        b.push_query(clause)
+    }
+    write_where(mut b, r)
+    write_list(mut b, " GROUP BY ", r.groups)
+    write_list(mut b, " ORDER BY ", r.orders)
+    write_limit(mut b, r.limit, r.offset, form)
+    b.finish()
+}
+
+// `SELECT COUNT(*) FROM (<the relation, unordered, selecting the primary key>) AS vein_sub`.
+priv fn render_count<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
+    let inner = relation_copy(r)
+    inner.orders = []
+    let b = sql.begin(0, 32)
+    b.lit("SELECT COUNT(*) FROM (")
+    b.push_query(render_select(inner, pk_of<T>(), form))
+    b.lit(") AS vein_sub")
+    b.finish()
+}
+
+// The relation, unordered, limited to one row, selecting `1`.
+priv fn render_exists<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
+    let inner = relation_copy(r)
+    inner.orders = []
+    inner.limit = if r.limit is .Some(0) { .Some(0) } else { .Some(1) }
+    render_select(inner, one_column(), form)
+}
+
+// The relation limited to one row, ordered by the primary key when it has no order.
+priv fn render_first<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
+    let inner = relation_copy(r)
+    inner.limit = .Some(1)
+    if inner.orders.is_empty() {
+        inner.orders.push(pk_ascending<T>())
+    }
+    render_select(inner, default_columns(r), form)
+}
+
+// `SELECT <aggregate> FROM (<the relation selecting column AS vein_v>) AS vein_sub`, where
+// `aggregate` is written over `vein_v`.
+priv fn render_aggregate<T: sql.Table>(r: Relation<T>, column: sql.Query, aggregate: str, form: OffsetForm) -> sql.Query {
+    let b = sql.begin(0, 32)
+    b.push_query(column)
+    b.lit(" AS vein_v")
+    let picked = b.finish()
+    let outer = sql.begin(0, 64)
+    outer.lit("SELECT ")
+    outer.lit(aggregate)
+    outer.lit(" FROM (")
+    outer.push_query(render_select(r, picked, form))
+    outer.lit(") AS vein_sub")
+    outer.finish()
+}
+
+// `UPDATE "table" SET <set> [WHERE ...]`.
+priv fn render_update<T>(r: Relation<T>, set: sql.Query) -> sql.Query {
+    let b = sql.begin(0, 32)
+    b.lit("UPDATE ")
+    b.push_ident(r.table)
+    b.lit(" SET ")
+    b.push_query(set)
+    write_where(mut b, r)
+    b.finish()
+}
+
+// `DELETE FROM "table" [WHERE ...]`.
+priv fn render_delete<T>(r: Relation<T>) -> sql.Query {
+    let b = sql.begin(0, 32)
+    b.lit("DELETE FROM ")
+    b.push_ident(r.table)
+    write_where(mut b, r)
+    b.finish()
+}
+
+// ` WHERE (c1) AND (c2)`; ` WHERE (1 = 0)` for a relation that matches nothing; nothing when
+// there are no conditions.
+priv fn write_where<T>(mut b: sql.QueryBuilder, r: Relation<T>) {
+    if r.none {
+        b.lit(" WHERE (1 = 0)")
+        return
+    }
+    if r.conditions.is_empty() {
+        return
+    }
+    b.lit(" WHERE ")
+    let first = true
+    for condition in r.conditions {
+        if !first {
+            b.lit(" AND ")
+        }
+        first = false
+        b.lit("(")
+        b.push_query(condition)
+        b.lit(")")
+    }
+}
+
+// `<keyword>p1, p2` when `parts` is not empty.
+priv fn write_list(mut b: sql.QueryBuilder, keyword: str, parts: [sql.Query]) {
+    if parts.is_empty() {
+        return
+    }
+    b.lit(keyword)
+    let first = true
+    for part in parts {
+        if !first {
+            b.lit(", ")
+        }
+        first = false
+        b.push_query(part)
+    }
+}
+
+// ` LIMIT ?`, ` OFFSET ?` with the clamped values bound, and the dialect's form for an offset
+// with no limit.
+priv fn write_limit(mut b: sql.QueryBuilder, limit: Option<u64>, offset: Option<u64>, form: OffsetForm) {
+    if limit is .Some(n) {
+        b.lit(" LIMIT ")
+        b.val(std.num.min(n, LARGEST).to_i64())
+    } else if offset is .Some(_) {
+        match form {
+            .NegativeLimit => b.lit(" LIMIT -1"),
+            .Bare => {},
+            .LargestLimit => b.lit(" LIMIT 9223372036854775807"),
+        }
+    }
+    if offset is .Some(m) {
+        b.lit(" OFFSET ")
+        b.val(std.num.min(m, LARGEST).to_i64())
+    }
+}
