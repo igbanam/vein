@@ -4,9 +4,9 @@
 // one h1, a .preview callout, then h2/h3 with ids. Empty slots that this module fills:
 // <nav id="docs-sidebar">, <nav id="docs-toc">, <nav id="docs-pager">. Missing slots are skipped.
 import { DOCS, flatPages, neighbours, hrefFor } from '../data/docs-nav.js';
-import { search } from './search.js';
+import { search, navEntry, mergeIndex } from './search.js';
 
-const INDEX_KEY = 'vein-docs-index-v1';
+const INDEX_KEY = 'vein-docs-index-v2';
 let started = false;
 
 // ---------- Small DOM helper ----------
@@ -115,34 +115,43 @@ function buildToc(nav, main) {
   const panel = h('div', { class: 'docs-toc__panel' }, h('p', { class: 'docs-toc__title', 'aria-hidden': 'true', text: 'On this page' }), list);
   nav.replaceChildren(disclosure(nav, panel, 'On this page'), panel);
 
-  // Highlight the last heading scrolled past the header line (the first one at the top, the
-  // last one at the very bottom of the page).
+  // Highlight the heading in view without layout reads on scroll. An IntersectionObserver's root
+  // runs from just under the sticky header to far below the page, so a heading is fully inside it
+  // until it scrolls up past the header line; any jump across that line fires a callback. The
+  // current heading is the last one that has passed the line (the first while none has). A second
+  // observer on a sentinel after the footer makes the last heading current at the page bottom.
+  const headerLine = Math.round(parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 76) + 8;
+  const last = headings[headings.length - 1];
+  const passed = new Set();
   let active = null;
-  const offset = () => (parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 80) + 8;
-  const update = () => {
-    const line = offset();
-    let pick = headings[0];
-    for (const el of headings) {
-      if (el.getBoundingClientRect().top <= line) pick = el;
-      else break;
-    }
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) {
-      pick = headings[headings.length - 1];
-    }
-    if (pick === active) return;
+  let atBottom = false;
+  const setActive = (el) => {
+    if (el === active) return;
     if (active) links.get(active).removeAttribute('aria-current');
-    active = pick;
+    active = el;
     links.get(active).setAttribute('aria-current', 'location');
   };
-  let queued = false;
-  const onScroll = () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => { queued = false; update(); });
+  const choose = () => {
+    if (atBottom) return setActive(last);
+    let pick = headings[0];
+    for (const el of headings) if (passed.has(el)) pick = el;
+    setActive(pick);
   };
-  window.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('resize', onScroll, { passive: true });
-  update();
+  setActive(headings[0]);
+  const line = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.intersectionRatio < 1) passed.add(e.target);
+      else passed.delete(e.target);
+    }
+    choose();
+  }, { rootMargin: `-${headerLine}px 0px 100000px 0px`, threshold: [0, 1] });
+  headings.forEach((el) => line.observe(el));
+  const end = h('div', { class: 'docs-end', 'aria-hidden': 'true' });
+  document.body.append(end);
+  new IntersectionObserver(([e]) => {
+    atBottom = e.isIntersecting;
+    choose();
+  }).observe(end);
 }
 
 // ---------- Previous and next ----------
@@ -194,32 +203,37 @@ function readPage(page, html) {
 }
 
 function navEntries() {
-  return flatPages().map((p) => ({ slug: p.slug, hash: '', group: p.group, title: p.title, text: p.summary, blurb: p.summary }));
+  return flatPages().map(navEntry);
 }
 
 function loadCachedIndex() {
   try {
     const raw = sessionStorage.getItem(INDEX_KEY);
     const parsed = raw ? JSON.parse(raw) : null;
-    return Array.isArray(parsed) ? parsed : null;
+    return Array.isArray(parsed) && parsed.length ? parsed : null;
   } catch {
     return null;
   }
 }
 
+// Fetches every docs page; a page that fails keeps its nav entry (mergeIndex). The result is
+// cached for the session only when at least one page loaded, so a fully failed crawl is retried
+// on the next page and never replaces nav-only search.
 async function crawl(fromIndex) {
   const pages = flatPages();
-  const results = await Promise.all(pages.map(async (page) => {
+  const crawled = await Promise.all(pages.map(async (page) => {
     try {
       const res = await fetch(new URL(hrefFor(page.slug, fromIndex), location.href));
-      if (!res.ok) return [];
+      if (!res.ok) return null;
       return readPage(page, await res.text());
     } catch {
-      return [];
+      return null;
     }
   }));
-  const entries = results.flat();
-  try { sessionStorage.setItem(INDEX_KEY, JSON.stringify(entries)); } catch { /* storage full or off */ }
+  const entries = mergeIndex(pages, crawled);
+  if (crawled.some((got) => got && got.length)) {
+    try { sessionStorage.setItem(INDEX_KEY, JSON.stringify(entries)); } catch { /* storage full or off */ }
+  }
   return entries;
 }
 

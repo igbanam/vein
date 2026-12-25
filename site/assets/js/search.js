@@ -53,3 +53,20 @@ export function search(query, entries, limit = 8) {
     .slice(0, limit)
     .map((r) => r.entry);
 }
+
+/** A page-level entry from the nav data alone: { slug, title, summary, group } → search entry. */
+export function navEntry(page) {
+  return { slug: page.slug, hash: '', group: page.group, title: page.title, text: page.summary, blurb: page.summary };
+}
+
+/**
+ * The search index from the nav pages and what crawling them gave: `crawled[i]` is the entries
+ * read from pages[i], or null (or empty) when that page failed to load. A failed page keeps its
+ * nav entry, so the index is never worse than nav-only search.
+ */
+export function mergeIndex(pages, crawled) {
+  return pages.flatMap((page, i) => {
+    const got = crawled[i];
+    return Array.isArray(got) && got.length ? got : [navEntry(page)];
+  });
+}
