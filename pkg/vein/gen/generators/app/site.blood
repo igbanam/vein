@@ -1,0 +1,289 @@
+namespace vein.gen
+
+/// The Blood files and templates under `app/` and `db/` of the full app `app`: the root service
+/// and `Site.Web` (design 7, with `finish_early` and the four anchors of contracts 23), the home
+/// controller and its views, the jobs, the test provide list and tests, the migrations and seeds.
+priv fn app_area_files(app: str) -> Vec<File> {
+    [
+        File { path: "app/site.blood", contents: with_app_name(SITE_TEXT, app) },
+        File { path: "app/controllers/home.blood", contents: with_app_name(HOME_TEXT, app) },
+        File { path: "app/jobs.blood", contents: with_app_name(JOBS_TEXT, app) },
+        File { path: "app/test_layers.blood", contents: with_app_name(TEST_LAYERS_TEXT, app) },
+        File { path: "app/app_tests.blood", contents: with_app_name(APP_TESTS_TEXT.replace("__NOT_FOUND__", NOT_FOUND_SENTENCE), app) },
+        File { path: "app/views/layouts/application.html.vein", contents: LAYOUT_TEXT },
+        File { path: "app/views/home/index.html.vein", contents: with_app_name(HOME_INDEX_TEXT, app) },
+        File { path: "db/migrations.blood", contents: with_app_name(MIGRATIONS_TEXT, app) },
+        File { path: "db/seeds.blood", contents: with_app_name(SEEDS_TEXT, app) },
+    ]
+}
+
+priv const SITE_TEXT: str = r#"// The root service and the composition root of the request path (design 7).
+namespace __APP__
+
+/// Every route of the app.
+@derive(http.Api)
+pub service Site {
+    /// The health check: `ok`, with no session.
+    @http.get(path: "/up", public: true)
+    fn up() -> http.Response
+
+    @http.mount(path: "/")
+    fn home(mut r: http.At<Home.Routes>) -> http.Response
+
+    // vein:mounts
+}
+
+pub layer Site.Live: Site
+    needs {
+        Home,
+        // vein:site-needs
+    }
+{
+    fn up() -> http.Response { http.Response.text(200, "ok\n") }
+    fn home(mut r: http.At<Home.Routes>) -> http.Response { Home.handle(mut r) }
+
+    // vein:mount-impls
+}
+
+/// The compiled router of `Site`.
+pub fn site_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    let _ = Site.Routes.register(mut b, 0)?
+    b.compile()?
+}
+
+/// The root layer: answers what needs no routing (`before_routing`, finished by `finish_early`:
+/// security headers and the request log), opens the visit, provides the request layers and the
+/// controllers for this one request, dispatches through `site_router`, and finishes the reply
+/// (cookies, security headers, error pages, the log).
+pub layer Site.Web(config: vein.web.Config): http.App
+    needs {
+        vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
+        sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+    }
+    fails { http.RouteConflict }
+{
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        vein.web.catch_all(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if vein.web.before_routing(mut req, config) is .Some(early) { return vein.web.finish_early(req, early, config) }
+        let visit = vein.web.Visit.open(req, config)
+        if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
+        let reply = provide {
+            vein.web.Session.Live(visit.share()),
+            vein.web.Flash.Live(visit.share()),
+            vein.web.Cookies.Live(visit.share()),
+            vein.web.Csrf.Live(visit.share()),
+            vein.web.Current.Live(visit.share()),
+            vein.i18n.Locale.Fixed(visit.locale()),
+            sql.QueryBudget(config.query_budget),
+            // vein:controllers
+            Home.Live,
+            Site.Live,
+            Site.App,
+        } {
+            http.dispatch(router, mut req)
+        }
+        vein.web.finish(move visit, move reply, config)
+    }
+}
+"#
+
+priv const HOME_TEXT: str = r#"// The home page, mounted at `/`.
+namespace __APP__
+
+/// The pages of the home controller.
+@derive(http.Api)
+pub service Home {
+    @http.get(path: "/")
+    fn index() -> http.Response
+}
+
+pub layer Home.Live: Home needs { vein.web.Csrf, vein.web.Flash, vein.web.Current, vein.assets.Manifest } {
+    fn index() -> http.Response {
+        let page = vein.view.Page.current()
+        vein.web.html(200, views.layouts.application(page, "__APP__", views.home.index()))
+    }
+}
+"#
+
+priv const JOBS_TEXT: str = r#"// The app's background jobs (design 9.10). `vein generate job` adds a variant and its arm.
+namespace __APP__
+
+/// Every job of the app, stored as JSON on the queue. (`Copy` while every job is plain data; a job
+/// that holds text drops it.)
+@derive(Copy, std.Json)
+pub enum Jobs {
+    /// Does nothing: enqueue it to see that `__APP__ jobs work` runs jobs.
+    Ping
+    // vein:jobs
+}
+
+/// Performs one job; `vein.job.work` calls it for each job it claims.
+pub fn run_job(move job: Jobs, mut steps: vein.job.Steps) {
+    match job {
+        .Ping => {},
+        // vein:job-arms
+    }
+}
+"#
+
+priv const TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides (design 9.15).
+//
+// A Blood bundle cannot hold a layer that takes parameters (ruling S6a), so there is no one name
+// for this list: each test copies it. Every service `Site.Web` needs is answered without the
+// network, a shared database or the real file system:
+//
+//     provide {
+//         std.sys.Clock.Fixed,                  // or std.sys.Clock.Test to move time
+//         std.sys.Random.Fixed,
+//         std.sys.MemFs(),                      // `ready()` writes public/404.html here
+//         std.Log.Null,                         // or a recording log
+//         vein.crypto.Keys.Fixed,
+//         vein.web.SessionStore.Cookie,
+//         vein.assets.Manifest.Embedded([]),
+//         vein.cache.Store.Null,
+//         vein.i18n.Catalog.Memory([]),
+//         sql.sqlite.Memory,                    // `ready()` applies migrations()
+//         Site.Web(test_config()),
+//     } {
+//         ready()?
+//         let b = vein.testing.Browser.new()?
+//         ...
+//     }
+//
+// The request layers (`Session.Live` and the rest), `Locale.Fixed`, `sql.QueryBudget` and the
+// controllers are provided by `Site.Web` itself, per request. `test_config()` and `ready()` are in
+// `app/app_tests.blood`.
+namespace __APP__
+"#
+
+// A block string, not a raw one: it names the test-only `Keys.Fixed`, and `tools/vein-check`
+// reads `"""` and `r"..."` strings as text but not `r#"..."#` ones.
+priv const APP_TESTS_TEXT: str = """
+    namespace __APP__
+
+    // The app's own tests: each runs under the provide list `app/test_layers.blood` documents, with
+    // an in-memory database, the migrations applied and the not-found page in an in-memory file system.
+
+    /// A sentence of `public/404.html`. The tests cannot read the app's own file (the working
+    /// directory is wherever `blood test` was typed), so `ready` writes a page holding this sentence
+    /// and a test checks that the not-found answer is that page.
+    priv const NOT_FOUND_MARKER: str = "__NOT_FOUND__"
+
+    /// The web settings under test: the defaults with `localhost` (the host the test browser and
+    /// `http.call` send) as the only host and a small query budget, so a page that runs away with
+    /// queries fails its test. `force_tls` stays off: the test browser speaks plain `http://`.
+    priv fn test_config() -> vein.web.Config {
+        let c = web_config(Settings {}, config.Snapshot.new())
+        c.hosts = ["localhost"]
+        c.force_tls = false
+        c.query_budget = 100
+        c
+    }
+
+    /// Applies the migrations and writes the not-found page; every test starts here.
+    priv fn ready() needs { sql.Db, std.sys.Fs } fails { vein.record.Error, std.sys.IoError } {
+        let _ = vein.record.migrate(migrations())?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.Fs.write("public/404.html", std.bytes.of_str("<!doctype html>\\n<h1>$$NOT_FOUND_MARKER</h1>\\n"))?
+    }
+
+    test "the health route answers ok" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let up = http.call(.Get, "/up")
+            assert up.status == 200
+        }
+    }
+
+    test "the home page answers with the layout's csrf meta tag" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let home = b.get("/")
+            assert home.status == 200
+            assert vein.testing.select(home, "meta[name=csrf-token]").count() == 1
+        }
+    }
+
+    test "a missing path answers the app's not-found page" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let missing = b.get("/nowhere")
+            assert missing.status == 404
+            assert missing.body.contains(NOT_FOUND_MARKER)
+        }
+    }
+
+    """
+
+priv const LAYOUT_TEXT: str = r#"<%@ params(page: vein.view.Page, title: str, content: vein.html.Markup) %>
+<%@ needs { vein.assets.Manifest } %>
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= title %></title>
+<%= vein.view.csrf_meta_tags(page) %>
+<%= vein.view.stylesheet_link_tag("application.css") %>
+<%= vein.view.javascript_importmap_tags(page) %>
+</head>
+<body>
+<% for note in page.flash { %>
+<p class="flash" data-kind="<%= note.0 %>"><%= note.1 %></p>
+<% } %>
+<%= content %>
+</body>
+</html>
+"#
+
+priv const HOME_INDEX_TEXT: str = r#"<%@ params() %>
+<main>
+<h1>__APP__</h1>
+<p>Your Vein app is running. Generate a resource with <code>vein generate scaffold Post title:str body:str</code>.</p>
+</main>
+"#
+
+priv const MIGRATIONS_TEXT: str = r#"// The migrations compiled into the binary.
+namespace __APP__
+
+/// Every migration, oldest first. The first creates the job queue's table in the open database's
+/// dialect (`vein.job.schema_sql`).
+pub fn migrations() -> Vec<vein.record.Migration> needs { sql.Db } {
+    [
+        vein.record.Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(sql.Db.dialect()), "DROP TABLE vein_jobs"),
+        // vein:migrations
+    ]
+}
+"#
+
+priv const SEEDS_TEXT: str = r#"// The data `__APP__ db seed` loads (and `db reset`, after migrating). Make it safe to run twice.
+// When it creates records, give it `needs { sql.Db, std.sys.Clock } fails { vein.record.Error }`
+// and write `seed()?` where `main.blood` calls it.
+namespace __APP__
+
+/// Loads the seed data; a new app has none.
+pub fn seed() {}
+"#
