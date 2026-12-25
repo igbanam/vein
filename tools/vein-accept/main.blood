@@ -18,6 +18,10 @@ priv const APP_ENV_PREFIXES: [str; 2] = ["BLOG_", "BLOGAPI_"]
 /// The variable `blood` needs to read a `file://` package source.
 priv const ALLOW_LOCAL: str = "BLOOD_PKG_ALLOW_LOCAL"
 
+/// The variable naming the store every `blood` command uses (`--db` for the commands that take
+/// it; `blood pkg` reads only this).
+priv const STORE_VAR: str = "BLOOD_DB"
+
 /// Runs the acceptance flow on this process's arguments and answers its exit status.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -217,12 +221,15 @@ priv fn sweep_temps(base: str, now: std.time.Timestamp) needs { std.sys.Fs, std.
 
 /// This process's environment for a child (UTF-8 entries only): without any variable whose name
 /// ends `_MASTER_KEY` (`VEIN_MASTER_KEY` included), without `BLOOD_PKG_ALLOW_LOCAL`, and without
-/// the apps' settings (`APP_ENV_PREFIXES`), so the run does not depend on the shell it starts in;
-/// `BLOOD_PKG_ALLOW_LOCAL=1` ends the list when `allow_local`.
-priv fn child_environment(allow_local: bool) -> Vec<str> needs { std.sys.Env } {
+/// the apps' settings (`APP_ENV_PREFIXES`), and without `BLOOD_DB`, so the run does not depend on
+/// the shell it starts in; `BLOOD_PKG_ALLOW_LOCAL=1` follows when `allow_local`, and
+/// `BLOOD_DB=<store>` ends the list when a `store` is given (ruling U3: from Blood 0.0.23 a store
+/// left to its default lives under the user's cache and outlives the temporary folder; every
+/// `blood` the child starts, `vein`'s own included, inherits the entry).
+priv fn child_environment(allow_local: bool, store: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
-        if key.is_empty() || key == ALLOW_LOCAL || key.ends_with("_MASTER_KEY") || has_app_prefix(key) {
+        if key.is_empty() || key == ALLOW_LOCAL || key == STORE_VAR || key.ends_with("_MASTER_KEY") || has_app_prefix(key) {
             continue
         }
         let line = key.clone()
@@ -232,6 +239,9 @@ priv fn child_environment(allow_local: bool) -> Vec<str> needs { std.sys.Env } {
     }
     if allow_local {
         out.push("$ALLOW_LOCAL=1")
+    }
+    if store is .Some(dir) {
+        out.push("$STORE_VAR=$dir")
     }
     out
 }
@@ -320,13 +330,14 @@ priv layer Perform.Live: Perform needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     }
 }
 
-/// See `Perform.Live`. Every child gets `child_environment` and `STEP_BUDGET_NS`.
+/// See `Perform.Live`. Every child gets `child_environment` and `STEP_BUDGET_NS`; `blood` and
+/// `vein` children get their step's store.
 priv fn perform_live(step: Step) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     match step.action {
         .WriteHost { dir, url, pin } => write_host(dir, url, pin),
-        .Blood { cwd, args, allow_local } => run_child("blood", args, cwd, allow_local),
-        .Vein { vein, cwd, args } => run_child(vein, args, cwd, false),
-        .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes, child_environment(false)),
+        .Blood { cwd, args, allow_local, store } => run_child("blood", args, cwd, allow_local, store),
+        .Vein { vein, cwd, args, store } => run_child(vein, args, cwd, false, store),
+        .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes, child_environment(false, .None)),
     }
 }
 
@@ -343,15 +354,15 @@ priv fn write_host(dir: str, url: str, pin: Pin) -> Outcome needs { std.sys.Fs }
     Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood" }
 }
 
-/// Runs `program args...` in `cwd` with `child_environment(allow_local)`, both streams kept,
-/// stopped after `STEP_BUDGET_NS`; passes on exit status 0. The output is its standard output then
-/// its standard error.
-priv fn run_child(program: str, args: Vec<str>, cwd: str, allow_local: bool) -> Outcome needs { std.sys.Env, std.sys.Process } {
+/// Runs `program args...` in `cwd` with `child_environment(allow_local, store)`, both streams
+/// kept, stopped after `STEP_BUDGET_NS`; passes on exit status 0. The output is its standard
+/// output then its standard error.
+priv fn run_child(program: str, args: Vec<str>, cwd: str, allow_local: bool, store: str) -> Outcome needs { std.sys.Env, std.sys.Process } {
     let budget_ns = STEP_BUDGET_NS
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
-    cmd.env = .Some(child_environment(allow_local))
+    cmd.env = .Some(child_environment(allow_local, .Some(store.clone())))
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = budget_ns
