@@ -36,7 +36,7 @@ contracts 11, 10 and 1, the task-2 brief of the wave plan.
 
 Ruling: `to_query` knows no dialect, so an offset with no limit is written `LIMIT 9223372036854775807 OFFSET m`, which SQLite and PostgreSQL both accept; terminals write `LIMIT -1 OFFSET m` (SQLite) and `OFFSET m` (PostgreSQL) — `to_query` takes no dialect and `sql.Query` has no dialect-conditional fragment — cost if wrong: one branch in `write_limit`.
 
-Ruling: limit and offset are integers written as digits, not bound parameters, and values above `std.i64.MAX` are clamped to it — the property test fixes "as many parameters as the filters bound", and an integer cannot carry SQL — cost if wrong: two parameters per paged query.
+Ruling W2-6 (lead) applied: `limit` and `offset` are bound parameters (`LIMIT ?` / `OFFSET ?`, `$n` on PostgreSQL), clamped to `std.i64.MAX`; the plan's "no Vein package formats a value into SQL text" wins over the property test's old wording, which now counts `filters + limit + offset`. Only the compile-time texts `LIMIT -1` and `LIMIT 9223372036854775807` are written. `first` and `exists` bind their `1` too.
 
 Ruling: `sum`, `min`, `max` and `average` run over the relation as a subquery, `SELECT <agg>(vein_v) FROM (SELECT <col> AS vein_v FROM ... [ORDER BY] [LIMIT] [OFFSET]) AS vein_sub`, keeping order, limit and offset — so `limit(5).sum(...)` sums five rows, like `count` honours the limit — cost if wrong: one subquery per aggregate.
 
@@ -52,6 +52,7 @@ Ruling: `sum` is `CAST(COALESCE(SUM(vein_v), 0) AS BIGINT)` and `average` is `CA
   migrations that create `BIGINT`, with `check_schema` comparing against `column_defs`, which
   will say `TEXT` without it). The test-only `Note` in `contract_tests.blood` lacks it;
   `reads_tests.blood` creates its table by hand.
+- WP-3A: a grouped relation's `count` and `each_batch` select the primary key under `GROUP BY`, which PostgreSQL rejects (SQLite answers arbitrary rows); count or batch a grouped relation through a subquery.
 
 ## Recorded SQL
 
@@ -72,11 +73,11 @@ TwoOrdersLoad
   S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST, "id" DESC NULLS LAST
   P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST, "id" DESC NULLS LAST
 LimitOffsetLoad
-  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT 5 OFFSET 10
-  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT 5 OFFSET 10
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT ? OFFSET ? [5, 10]
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT $1 OFFSET $2 [5, 10]
 OffsetLoad
-  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT -1 OFFSET 10
-  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" OFFSET 10
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT -1 OFFSET ? [10]
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" OFFSET $1 [10]
 DistinctColumnsLoad
   S: SELECT DISTINCT "title" FROM "posts"
   P: SELECT DISTINCT "title" FROM "posts"
@@ -84,20 +85,23 @@ JoinsGroupLoad
   S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" JOIN tags ON tags.post_id = posts.id GROUP BY "title"
   P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" JOIN tags ON tags.post_id = posts.id GROUP BY "title"
 First
-  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT 1
-  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT 1
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT ? [1]
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT $1 [1]
 OrderedFirst
-  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT 1
-  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT 1
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT ? [1]
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT $1 [1]
 Count
   S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts") AS vein_sub
   P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts") AS vein_sub
 LimitedCount
-  S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT 5) AS vein_sub
-  P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT 5) AS vein_sub
+  S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT ?) AS vein_sub [5]
+  P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT $1) AS vein_sub [5]
+GroupCount
+  S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" GROUP BY "title") AS vein_sub
+  P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" GROUP BY "title") AS vein_sub
 Exists
-  S: SELECT 1 FROM "posts" LIMIT 1
-  P: SELECT 1 FROM "posts" LIMIT 1
+  S: SELECT 1 FROM "posts" LIMIT ? [1]
+  P: SELECT 1 FROM "posts" LIMIT $1 [1]
 Pluck
   S: SELECT "posts"."title" FROM "posts"
   P: SELECT "posts"."title" FROM "posts"
@@ -119,4 +123,8 @@ UpdateAll
 DeleteAll
   S: DELETE FROM "posts" WHERE ("title" = ?)
   P: DELETE FROM "posts" WHERE ("title" = $1)
+EachBatch (size 2, first batch)
+  S: SELECT "posts"."id" FROM "posts" ORDER BY "posts"."id" ASC LIMIT ? [2]
+  S: <columns> FROM "posts" WHERE ("posts"."id" <= ?) ORDER BY "posts"."id" ASC [2]
+  P: the same with $1
 ```
