@@ -1,0 +1,279 @@
+namespace vein.assets
+
+priv const APP_CSS: str = "body { background: url(\"img/bg.png\") }\n"
+priv const APP_JS: str = "import \"@hotwired/turbo\"\n"
+priv const IMPORTMAP: str = "preload = [\"application\"]\n\n[imports]\napplication = \"application.js\"\n"
+
+// The app of the Task 11 brief: a stylesheet pointing at an image, a script and an import map.
+priv fn write_app() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/assets/img")?
+    std.sys.Fs.make_dir_all("/app/config")?
+    std.sys.write_text("/app/assets/app.css", APP_CSS)?
+    std.sys.Fs.write("/app/assets/img/bg.png", [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x24u8])?
+    std.sys.write_text("/app/assets/application.js", APP_JS)?
+    std.sys.write_text("/app/config/importmap.toml", IMPORTMAP)?
+}
+
+// Whether `served` is `prefix`, sixteen lower-case hex digits, then `suffix`.
+priv fn is_digested(served: str, prefix: str, suffix: str) -> bool {
+    if !served.starts_with(prefix) || !served.ends_with(suffix) { return false }
+    if served.len() != prefix.len() + 16 + suffix.len() { return false }
+    for i in prefix.len()..(prefix.len() + 16) {
+        let b = served.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !hex { return false }
+    }
+    true
+}
+
+test "each file is written under a name that carries its digest" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        let built = build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        assert built.files == 3
+        let table = Table.load("/app/public")?
+        provide { Manifest.Live(move table) } {
+            let served = Manifest.path("img/bg.png") ?? ""
+            assert is_digested(served, "/assets/img/bg-", ".png")
+        }
+    }
+}
+
+test "the digest is the first sixteen hex digits of the SHA-256 of the bytes" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            assert Manifest.path("application.js") == .Some("/assets/application-${hex_digest(std.bytes.of_str(APP_JS))}.js")
+        }
+    }
+}
+
+test "the written file holds the source bytes" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let served = provide { Manifest.Live(Table.load("/app/public")?) } { Manifest.path("img/bg.png") ?? "" }
+        assert std.sys.Fs.read("/app/public$served")? == [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x24u8]
+    }
+}
+
+test "a build counts the bytes it wrote" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        let built = build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let css_path = served_of("/app/public", "app.css")?
+        let css = std.sys.Fs.read_text("/app/public$css_path")?
+        assert built.bytes == css.len() + 6 + APP_JS.len()
+    }
+}
+
+test "a stylesheet points at the digested image" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let image = served_of("/app/public", "img/bg.png")?
+        let css_path = served_of("/app/public", "app.css")?
+        let css = std.sys.Fs.read_text("/app/public$css_path")?
+        assert css.contains("url(\"$image\")")
+        assert !css.contains("img/bg.png\"")
+    }
+}
+
+test "a stylesheet's digest is taken after rewriting" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let served = served_of("/app/public", "app.css")?
+        let written = std.sys.Fs.read("/app/public$served")?
+        assert served == "/assets/app-${hex_digest(written)}.css"
+    }
+}
+
+test "building twice writes the same names" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let first = std.sys.Fs.read("/app/public/assets/.manifest.json")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        assert std.sys.Fs.read("/app/public/assets/.manifest.json")? == first
+    }
+}
+
+test "the manifest lists files, the import map and preloads with sorted keys" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let text = std.sys.Fs.read_text("/app/public/assets/.manifest.json")?
+        let app_css = served_of("/app/public", "app.css")?
+        let app_js = served_of("/app/public", "application.js")?
+        let bg = served_of("/app/public", "img/bg.png")?
+        assert text == "{\"files\":{\"app.css\":\"$app_css\",\"application.js\":\"$app_js\",\"img/bg.png\":\"$bg\"},\"importmap\":{\"imports\":{\"application\":\"$app_js\"}},\"preloads\":[\"$app_js\"]}\n"
+    }
+}
+
+test "a changed file gets a new name and clean removes the old one" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let old = served_of("/app/public", "application.js")?
+        std.sys.write_text("/app/assets/application.js", "console.log(1)\n")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let new = served_of("/app/public", "application.js")?
+        assert new != old
+        assert std.sys.Fs.exists("/app/public$old")?
+        clean("/app/public", 0)?
+        assert !std.sys.Fs.exists("/app/public$old")?
+        assert std.sys.Fs.exists("/app/public$new")?
+    }
+}
+
+test "clean keeps the newest older files it is asked to keep" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let first = served_of("/app/public", "application.js")?
+        std.sys.Fs.set_times("/app/public$first", .Omit, .At { value: std.time.Timestamp { ns: 1 } })?
+        std.sys.write_text("/app/assets/application.js", "console.log(1)\n")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let second = served_of("/app/public", "application.js")?
+        std.sys.Fs.set_times("/app/public$second", .Omit, .At { value: std.time.Timestamp { ns: 2 } })?
+        std.sys.write_text("/app/assets/application.js", "console.log(2)\n")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        clean("/app/public", 1)?
+        assert std.sys.Fs.exists("/app/public$second")?
+        assert !std.sys.Fs.exists("/app/public$first")?
+    }
+}
+
+test "clean leaves files it did not digest" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        std.sys.write_text("/app/public/assets/robots.txt", "x")?
+        clean("/app/public", 0)?
+        assert std.sys.Fs.exists("/app/public/assets/robots.txt")?
+    }
+}
+
+test "dotfiles and links are not assets" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.write_text("/app/assets/.secret", "x")?
+        std.sys.Fs.make_dir_all("/app/assets/.git")?
+        std.sys.write_text("/app/assets/.git/config", "x")?
+        std.sys.Fs.symlink("/app/config/importmap.toml", "/app/assets/link.js")?
+        let built = build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        assert built.files == 3
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            assert Manifest.path(".secret") is .None
+            assert Manifest.path(".git/config") is .None
+            assert Manifest.path("link.js") is .None
+        }
+    }
+}
+
+test "an import that names no asset is a bad import map with its line" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.write_text("/app/config/importmap.toml", "[imports]\napplication = \"application.js\"\nmissing = \"missing.js\"\n")?
+        let got = try build("/app/assets", "/app/public", "/app/config/importmap.toml")
+        assert got.err() is .Some(.BadImportmap { at: 3 })
+    }
+}
+
+test "a bad import map writes nothing" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.write_text("/app/config/importmap.toml", "[imports]\nmissing = \"missing.js\"\n")?
+        let got = try build("/app/assets", "/app/public", "/app/config/importmap.toml")
+        assert got.is_err()
+        assert !std.sys.Fs.exists("/app/public/assets")?
+    }
+}
+
+test "the import map lists served paths" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            assert Manifest.importmap_json().contains("\"application\":\"/assets/application-")
+        }
+    }
+}
+
+test "preloads are the served paths of the preloaded modules" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let app_js = served_of("/app/public", "application.js")?
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            assert Manifest.preloads() == [app_js]
+        }
+    }
+}
+
+test "an app with no import map file builds an empty one" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.Fs.remove("/app/config/importmap.toml")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            assert Manifest.importmap_json() == "{\"imports\":{}}"
+        }
+    }
+}
+
+test "stylesheets that point at each other in a cycle are a bad manifest" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.write_text("/app/assets/a.css", "@import url(\"b.css\");\n")?
+        std.sys.write_text("/app/assets/b.css", "@import url(\"a.css\");\n")?
+        let got = try build("/app/assets", "/app/public", "/app/config/importmap.toml")
+        assert got.err() is .Some(.BadManifest)
+    }
+}
+
+test "a stylesheet that imports another points at its digested name" {
+    provide { std.sys.MemFs } {
+        write_app()?
+        std.sys.write_text("/app/assets/a.css", "@import url(\"b.css\");\n")?
+        std.sys.write_text("/app/assets/b.css", "p { color: red }\n")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let b = served_of("/app/public", "b.css")?
+        let a_path = served_of("/app/public", "a.css")?
+        let a = std.sys.Fs.read_text("/app/public$a_path")?
+        assert a == "@import url(\"$b\");\n"
+    }
+}
+
+test "a missing manifest is a bad manifest" {
+    provide { std.sys.MemFs } {
+        let got = try Table.load("/nowhere")
+        assert got.err() is .Some(.BadManifest)
+    }
+}
+
+test "a malformed manifest is a bad manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/assets")?
+        std.sys.write_text("/p/assets/.manifest.json", "{\"files\": [")?
+        let got = try Table.load("/p")
+        assert got.err() is .Some(.BadManifest)
+    }
+}
+
+test "a manifest whose served path is outside /assets/ is a bad manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/assets")?
+        std.sys.write_text("/p/assets/.manifest.json", "{\"files\":{\"a.js\":\"/config/a.js\"},\"importmap\":{\"imports\":{}},\"preloads\":[]}")?
+        let got = try Table.load("/p")
+        assert got.err() is .Some(.BadManifest)
+    }
+}
+
+// The served path the manifest under `public_dir` gives `logical`.
+priv fn served_of(public_dir: str, logical: str) -> str needs { std.sys.Fs } fails { Error } {
+    let table = Table.load(public_dir)?
+    provide { Manifest.Live(move table) } { Manifest.path(logical) ?? "" }
+}
