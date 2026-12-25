@@ -31,6 +31,7 @@ Ready to file.
 | `std.enc.push_hex` | refused | WP-28 |
 | `http.serve_file` | refused | WP-23a |
 | `std.url.encode_component` | refused | WP-23a |
+| `html"<p>${s}</p>"` (`html.Interpolator.val`, 0.0.23) | refused | wave 2d (H6) |
 | a `Shared.new_mutex` value built, used and released in the test body, held by no layer | runs | WP-29 |
 | a stateless layer, provided | runs | WP-29 |
 | `std.crypto.sha256`, `std.enc.base64_str`, `Vec.sort`, `Bytes.push_u64_be` | runs | WP-28 |
@@ -439,3 +440,91 @@ Ready to file.
   beside that workspace, inside the temporary folder (`tools/vein-accept`: `<tmp>/stores/<name>`;
   `tools/vein-upstream`: `<temp>/store` beside `<temp>/ws`); people pass `--db`.
 - Ruling: U3, U11 (`plans/wp/WP-UP-0.0.23-port.md`, ledger wave 2c).
+
+## `html"..."` writes an https hole into code-loading and document-base attributes (wave 2d)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `html` 0.1.0 (`refs/tags/v0.0.23`, commit f3fc22cb, `pkg/html`).
+- Reproduction (2026-12-25, wave 2d Task 1): a package depending on `html` with
+  `let u = "https://evil.example/x.js"` and each template below. Non-strict output shown. Rows
+  marked "strict ok" also finish without error under `html.strict"..."`.
+
+| Template | Output |
+|---|---|
+| `html"<script src=\"${u}\"></script>"` | `<script src="https://evil.example/x.js"></script>` (strict ok) |
+| `html"<svg><script href=\"${u}\"></script></svg>"` | `<svg><script href="https://evil.example/x.js"></script></svg>` |
+| `html"<svg><script xlink:href=\"${u}\"></script></svg>"` | `<svg><script xlink:href="https://evil.example/x.js"></script></svg>` |
+| `html"<base href=\"${u}\">"` | `<base href="https://evil.example/x.js">` (strict ok) |
+| `html"<object data=\"${u}\"></object>"` | `<object data="https://evil.example/x.js"></object>` |
+| `html"<embed src=\"${u}\">"` | `<embed src="https://evil.example/x.js">` |
+| `html"<iframe src=\"${u}\"></iframe>"` | `<iframe src="https://evil.example/x.js"></iframe>` |
+| `html"<frame src=\"${u}\">"` | `<frame src="https://evil.example/x.js">` |
+| `html"<link rel=\"stylesheet\" href=\"${u}\">"` | `<link rel="stylesheet" href="https://evil.example/x.js">` |
+| `html"<meta http-equiv=\"refresh\" content=\"${u}\">"` | `<meta http-equiv="refresh" content="https://evil.example/x.js">` |
+| `html"<p to=\"${u}\">x</p>"` | `<p to="https://evil.example/x.js">x</p>` (SVG `set`/`animate` `to`/`from`/`values`/`by` are refused) |
+
+- Why it matters: in a template, the hole's value comes from data. Here the data chooses which
+  script runs, the document's base URL, a framed or embedded document, a stylesheet, or a
+  refresh target. An `https` scheme does not make those safe. `html` already refuses event
+  handlers, `srcdoc` text and SVG animation values, and it has `Buffer.script_src(Url)` for a
+  program-chosen script source.
+- Wanted: refuse an interpolated value in these positions, as is done for `on*`, or require a
+  sealed `Url` built by the program (`Url.raw_trusted`, `Url.parse_local`) rather than a `str`.
+- Vein: views write `vein.html"..."`, a gate that refuses these holes before upstream renders
+  anything. `vein check` flags a bare `html"..."` in app code. A `vein.html` test records the
+  outputs above, so an upstream fix is noticed.
+- Ruling: H4 (ledger, wave 2d).
+
+## `html"..."` writes `javascript:` into URL attributes outside its URL list (wave 2d)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `html` 0.1.0 (as above).
+- `html`'s URL attributes are `href src action formaction poster cite data background ping` and
+  `xlink:href` (`attr.blood`, `URL_ATTR_LOCAL_NAMES`). A hole in any other attribute that takes a
+  URL is only attribute-escaped.
+- Reproduction (2026-12-25, wave 2d Task 1): `let ju = "javascript:alert(1)"`:
+
+| Template | Output |
+|---|---|
+| `html"<img longdesc=\"${ju}\">"` | `<img longdesc="javascript:alert(1)">` |
+| `html"<img usemap=\"${ju}\">"` | `<img usemap="javascript:alert(1)">` |
+| `html"<img lowsrc=\"${ju}\">"` | `<img lowsrc="javascript:alert(1)">` |
+| `html"<img dynsrc=\"${ju}\">"` | `<img dynsrc="javascript:alert(1)">` |
+| `html"<object codebase=\"${ju}\"></object>"` | `<object codebase="javascript:alert(1)"></object>` |
+| `html"<html manifest=\"${ju}\"></html>"` | `<html manifest="javascript:alert(1)"></html>` |
+
+- For comparison, the same value in `href`, `formaction`, `poster`, `cite`, `background`, `ping`,
+  `action` and SVG `use xlink:href` becomes `about:invalid`. In `srcset` and `imagesrcset` it is
+  refused.
+- Wanted: treat these attributes as URL-bearing too. `vein.dom`'s sanitiser and `vein.html`
+  check all of them.
+- Vein: as above. The `vein.html` gate applies its URL rule to these attributes.
+- Ruling: H4 (ledger, wave 2d).
+
+## Note: where `html` and `vein.html` differ in policy (wave 2d)
+
+Not a bug report. These are recorded so that a change on either side is a decision.
+
+- `tel:`: `html.is_safe_url("tel:+15551234")` is true, and `html"<a href=\"${t}\">"` writes it.
+  `vein.html` admits only `http`, `https` and `mailto`, and refuses `tel:`.
+- Holes that `html` escapes and `vein.html` refuses (writes nothing):
+  - unquoted values (`class=a&#32;onclick&#61;x`) and single-quoted values;
+  - `srcdoc` (a `str` is entity-escaped twice);
+  - quoted JS strings in `<script>` and quoted CSS strings in `<style>`, escaped for the string;
+  - the bodies of `iframe`, `xmp`, `noembed`, `noframes`, `noscript`, and `plaintext` inside SVG
+    (text-escaped).
+- The other way round, `html` is stricter than `vein.html`:
+  - it refuses `str` holes in `style` attributes and in `srcset`;
+  - it refuses framework event attributes (`data-on-*`, `hx-on:*`, `x-on:*`);
+  - a malformed template becomes `Html.empty()`.
+- Vein keeps its own rules (H4). Relaxing `tel:` or the escaped positions is an owner choice.
+
+## Tape entry, new row (wave 2d)
+
+The tape (VM) engine refuses upstream `html`'s interpolator: a `fuzz:` test whose body reaches
+`html.Interpolator.val` (any `html"..."` hole, or `vein.html`'s builder after wave 2d) is refused
+with "host effects require native execution". Seen in a scratch copy of `vein.html` on the gate
+(H6). Vein: the `fuzz:` test drives the pure scanner and `audit`, and a native
+`verify.property` drives the builder.
