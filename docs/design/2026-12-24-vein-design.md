@@ -3,7 +3,7 @@
 Status: frozen at wave 0; the seams it names compile (contracts document)
 Date: 2026-12-24
 Feature reference: Ruby on Rails 8.1.4.1 on Ruby 4.0.10 (the stable releases on this date)
-Toolchain: the Blood 0.0.22 release (`anomalyco/blood`, tag `v0.0.22`), macOS arm64 and Linux.
+Toolchain: the Blood 0.0.23 release (`anomalyco/blood`, tag `v0.0.23`), macOS arm64 and Linux.
 First-party packages resolve to that tag. The local Blood checkout is on a different commit and
 is reading material only: an API counts as available only when it exists in the release. The
 design was first checked on 0.0.19 and re-checked on 0.0.22 the same day; section 10.8 says how
@@ -87,11 +87,11 @@ this design names was also checked for presence in the 0.0.22 packages.
 
 | # | Fact | Consequence |
 |---|---|---|
-| F1 | Blood has no reflection, inheritance, stored closures, imports or REPL. Closures are passed, never stored. | Rails' runtime discovery becomes compile-time composition. |
+| F1 | Blood has no reflection, inheritance, imports or REPL. A closure that captures is passed straight into a call, never stored. From 0.0.23 a function or a closure that captures nothing can be stored or returned as a `fn(T) -> R` value (ruling U5). | Rails' runtime discovery becomes compile-time composition. |
 | F2 | A third-party package can define a `@deriver` with its own attribute struct (probe 3 passed). A deriver can emit `impl`, `fn`, `struct`, `enum`, `layer` and `const` items, but emitted functions cannot be generic. | Class macros become derives where the compiler can see everything, and generated source where it cannot. |
 | F3 | A third-party package can define a tagged string with `@interpolator`, and holes are typed by a trait (probe 1 passed). | Views are Blood functions using an auto-escaping `vein.html"..."` string. |
 | F4 | A helper function can `provide` a stateful layer for the duration of a call (probe 2 passed). | Request-scoped state is a request-scoped layer. |
-| F5 | Controllers written as `@derive(http.Api)` services, mounted under a root service, read and change per-request state supplied by a layer holding `Shared<Mutex<T>>`; the root reads that state back after the action (probe 5 passed, test called through `http.call` with no socket). | This is Vein's composition root. See section 7. |
+| F5 | Controllers written as `@derive(http.Api)` services, mounted under a root service, read and change per-request state supplied by a layer holding `Shared<Mutex<T>>`; the root reads that state back after the action (probe 5 passed, test called through `http.call` with no socket). From 0.0.23 the derive puts everything it emits under `<Service>.Http`: the adapter layer `Site.Http.App`, `Posts.Http.Routes`, `Posts.Http.Url`, `Posts.Http.handle`, `Site.Http.contract()` (`Site.App`, `Posts.Routes`, `Posts.Url`, `Posts.handle`, `Site.contract()` on 0.0.22, the released v0.1.0) (ruling U4). | This is Vein's composition root. See section 7. |
 | F6 | First-party packages fetch into an outside workspace with `source: .Blood` and lock to the compiler's release tag (probe 4: "4 verified dependencies"). The app's root manifest must grant each transitive capability. | Vein lives in its own repository. `vein new` must write complete `deps` and `grants`. |
 | F7 | A layer can implement several services (`sql.sqlite.Memory: sql.Db, Sqlite`). A wrapping layer can override some operations and forward the rest with `..`. | Services whose operation names differ can share a layer; the request services that share `get`, `set` and `remove` each get their own layer over the one visit (`Session.Live` ... `Current.Live`, ruling P31). Controller filters are wrapping layers. |
 | F8 | Service operations declare no `needs`; the layer does. Trait functions take no `needs`. | Anything that performs I/O is a function or a layer, never a trait method. |
@@ -134,7 +134,7 @@ Rejected.
 | D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code. |
 | D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
 | D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
-| D6 | The toolchain is Blood 0.0.22. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
+| D6 | The toolchain is Blood 0.0.23. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
 | D7 | Development includes a part that, on a trigger, looks through what changed in Blood and adjusts Vein accordingly. It is repository tooling, not part of the framework apps use (section 10.8). |
 | D8 | There is an owner checkpoint after every wave. |
 | D9 | Vein is published at https://github.com/igbanam/vein (owner, 2026-12-25; the folder was renamed from `blood-rails` to `vein` the same day). Apps fetch it by tag or commit as `.Git` dependencies, so an app developer needs no checkout of Vein or Blood. `--vein-path` is a contributor option (ruling P85). The owner pushes `release` and tags; agents never push. |
@@ -227,7 +227,7 @@ Site.Web.handle(request)                   app/site.blood, generated, ~40 lines
   provide request-lifetime layers
     vein.web.Session.Live, Flash.Live, Cookies.Live, Csrf.Live, Current.Live (one shared visit),
     vein.i18n.Locale.Fixed, a query budget in development and test,
-    every controller layer, Site.Live (the routes' own layer), Site.App (the derived adapter)
+    every controller layer, Site.Live (the routes' own layer), Site.Http.App (the derived adapter)
   http.dispatch            route, decode parameters, call the action
   finish                   cookies, security headers, error pages, ETag, log line
 ```
@@ -288,7 +288,7 @@ foundations stay at `caps: []` or close to it.
 
 ```text
 vein/                              the Vein workspace (this folder, named blood-rails until D9's rename)
-  workspace.blood                  members, toolchain pin "0.0.22", grants
+  workspace.blood                  members, toolchain pin "0.0.23", grants
   AGENTS.md                        rules for agents, 8 KiB limit like upstream
   blood-lint.json                  {"lexicon": true, "allow": ["unused_needs", "unused_fails"]}
   pkg/vein/                        package "vein"
@@ -395,12 +395,12 @@ pub service Site {
     fn up() -> http.Response
 
     @http.mount(path: "/posts")
-    fn posts(mut r: http.At<Posts.Routes>) -> http.Response
+    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response
 }
 
 pub layer Site.Live: Site needs { Posts } {
     fn up() -> http.Response { http.Response.text(200, "ok\n") }
-    fn posts(mut r: http.At<Posts.Routes>) -> http.Response { Posts.handle(mut r) }
+    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response { Posts.Http.handle(mut r) }
 }
 ```
 
@@ -411,7 +411,7 @@ what probes 5 and 6 ran; the `vein.web` calls are the seams from the contracts d
 ```blood
 pub fn site_router() -> http.Router fails { http.RouteConflict } {
     let b = http.RouterBuilder.new()
-    let _ = Site.Routes.register(mut b, 0)?
+    let _ = Site.Http.Routes.register(mut b, 0)?
     b.compile()?
 }
 
@@ -441,7 +441,7 @@ pub layer Site.Web(config: vein.web.Config): http.App
             // vein:controllers
             Posts.Live,
             Site.Live,
-            Site.App,
+            Site.Http.App,
         } {
             http.dispatch(router, mut req)
         }
@@ -492,11 +492,11 @@ What each Rails idea became:
 | Rails | Vein |
 |---|---|
 | `config/routes.rb` | The `Site` service: each mount or operation is a route, checked at compile time. |
-| `posts_path`, `post_path(id)` | The derived `Posts.Url` companion: reverse URLs that fail to compile when a route changes. |
+| `posts_path`, `post_path(id)` | The derived `Posts.Http.Url` companion: reverse URLs that fail to compile when a route changes. |
 | A controller class | A service (`Posts`) and its layer (`Posts.Live`). The layer's `needs` lists exactly what the controller touches. |
 | A controller instance per request | Controller layers are provided per request, inside `Site.Web.handle`. |
 | `before_action :authenticate` for some actions | A wrapping layer that overrides those operations and forwards the rest with `..`. |
-| A filter for a whole controller | One line in the mount operation, before `Posts.handle(mut r)`. |
+| A filter for a whole controller | One line in the mount operation, before `Posts.Http.handle(mut r)`. |
 | A filter that redirects | A function that fails with `http.Answered` carrying the redirect; the derived handler sends it. |
 | `rescue_from` | The action's `try { ... }` handed to `vein.web.record.reply`, which picks the response for each failure and logs it; or a wrapping layer for controller-specific handling. |
 | Rack middleware | Wrapping layers on `http.App`, or steps in `Site.Web.handle`. |
@@ -560,7 +560,7 @@ the variables; `<%= %>` escapes unless the value is already markup; `<% %>` is p
 <article id="post_<%= post.id %>">
   <h1><%= post.title %></h1>
   <%= vein.view.simple_format(post.body) %>
-  <a href="<%= blog.Posts.Url.edit(post.id) %>"><%= vein.i18n.t("posts.edit") %></a>
+  <a href="<%= blog.Posts.Http.Url.edit(post.id) %>"><%= vein.i18n.t("posts.edit") %></a>
 </article>
 ```
 
@@ -575,7 +575,7 @@ pub fn show(post: blog.Post) -> vein.html.Markup needs { vein.i18n.Catalog, vein
     <article id="post_${post.id}">
       <h1>${post.title}</h1>
       ${vein.view.simple_format(post.body)}
-      <a href="${blog.Posts.Url.edit(post.id)}">${vein.i18n.t("posts.edit")}</a>
+      <a href="${blog.Posts.Http.Url.edit(post.id)}">${vein.i18n.t("posts.edit")}</a>
     </article>
     """
 }
@@ -800,7 +800,7 @@ of a query with `filter`, `order`, `limit`, `offset`, `joins`, `select_columns`,
 `pluck`, `ids`, `sum`, `min`, `max`, `average`, `each_batch`, `update_all`, `delete_all`. Scopes
 are functions that return a `Relation`. The method is named `filter` because `where` is a Blood
 keyword. Calling `first` without an order orders by the primary key ascending, the Rails default
-(ruling P75: Blood 0.0.22 gives code no way to read the build mode).
+(ruling P75: Blood 0.0.22 and 0.0.23 give code no way to read the build mode).
 
 **Associations.**
 One-line accessor functions, written by the generator, over three generic helpers:
@@ -1034,7 +1034,7 @@ file without `--force`.
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
 | `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
-| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
+| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
 | `vein assets build\|clean` | Section 9.9. |
 | `vein credentials edit\|show` | Section 9.1. |
 | `vein ci` | Runs the steps in `config/ci.toml` in order and reports each (Rails 8.1 local CI). |
@@ -1083,10 +1083,10 @@ Package {
     name: "veinhost"
     entry: "veinhost.main"
     src: "."
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.1.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.2.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1111,7 +1111,7 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.1.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.2.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
@@ -1263,7 +1263,7 @@ are checked in:
 |---|---|
 | Facts | A fact from section 3 (F1 to F19), the kept probe that demonstrates it, and the outcome expected today: passes, or is refused with a named diagnostic. |
 | Calls | A design call (C1 to C23) and the facts it rests on. For example C3 and C21 rest on F15; C22 rests on F16. |
-| Stand-ins | Something Vein wrote only because Blood lacked it (the template compiler, which exists because Blood cannot embed a file; multipart parsing, SMTP, the inflector, the HTML parser, the polling watcher, asset embedding as source), with search terms that would reveal an upstream equivalent. |
+| Stand-ins | Something Vein wrote only because Blood lacked it (the template compiler, which exists because Blood cannot embed a file; multipart parsing, SMTP, the inflector, the HTML parser, the polling watcher, asset embedding as source; also HTML escaping, watched only to surface an upstream package for the owner while `vein.html` stays under C3), with search terms that would reveal an upstream equivalent. |
 
 Together with the inventory of upstream symbols (contracts section 25), these let a change in
 Blood be traced to the calls, seams and packages it touches.
@@ -1419,7 +1419,7 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 
 | # | Risk | Likelihood | Mitigation |
 |---|---|---|---|
-| R1 | Upstream breaks an API Vein uses (pre-alpha, no compatibility), or a brief cites an API that exists only in the newer checkout. | High | Pin the 0.0.22 release. Check every upstream API against the pinned release, never the checkout. WP-02 writes an inventory test that names each upstream symbol Vein relies on. `tools/vein-upstream` and the procedure in section 10.8 turn each new Blood release into classified findings and upgrade work packages; it runs at the end of every wave, never during one. |
+| R1 | Upstream breaks an API Vein uses (pre-alpha, no compatibility), or a brief cites an API that exists only in the newer checkout. | High | Pin one release (0.0.22 until wave 2c, 0.0.23 since; `workspace.blood` holds the pin). Check every upstream API against the pinned release, never the checkout. WP-02 writes an inventory test that names each upstream symbol Vein relies on. `tools/vein-upstream` and the procedure in section 10.8 turn each new Blood release into classified findings and upgrade work packages; it runs at the end of every wave, never during one. |
 | R2 | A derive or language limit blocks a planned shape. | Medium | Rule C8: fall back to generated visible source. Spikes S5 to S7 run before fan-out. |
 | R3 | Unaudited crypto and TLS reach production users. | Certain if deployed | One seam; loud notices; proxy-terminated TLS in generated deploy config; the audited-backend path is one layer. |
 | R4 | Single-reactor server limits throughput with PostgreSQL. | Medium | Multi-process serving in version 1; spike S4; `shareable` seams kept open. |

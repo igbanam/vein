@@ -29,7 +29,7 @@ Vein is a Rails-like web framework written in Blood. Read this file first, then 
 
 ## Invariants
 
-- Toolchain pin is exactly `0.0.22`. Check any upstream API with `blood show` or `blood map` inside a project pinned to it; the Blood checkout on this machine is on another commit and is not the reference.
+- Toolchain pin is exactly `0.0.23`. Check any upstream API with `blood show` or `blood map` inside a project pinned to it; the Blood checkout on this machine is on another commit and is not the reference.
 - Dependencies: only `std`, the approved first-party packages in design 5, and the vendored Turbo and Stimulus builds. No `.Git` source, no `ffi`, no `allow_ffi`, no `unsafe`.
 - Every item is `pub` or `priv`. Layers are named `Service.Impl`. One `Error` enum per package. No `util`, `helpers` or `misc` folders. Tests are sentences in `*_tests.blood` beside the source.
 - The dependency graph and capability ceilings are exactly the table in contracts 1.

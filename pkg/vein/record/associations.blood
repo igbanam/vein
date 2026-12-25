@@ -41,30 +41,43 @@ pub fn preload<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, parent_ids: [i
     if parent_ids.is_empty() {
         return out
     }
-    let loaded = sql.load_many_chunked_with_key<Keyed<C>, i64>(table, column, parent_ids, PRELOAD_IDS, key, |k| keyed_parent(k, at)) catch {
+    // The loader groups by a key that captures nothing (one group), and `preload` files each row
+    // under its parent itself: from Blood 0.0.23 a closure capturing `at` makes the loaded rows
+    // borrow it, so they could not be returned.
+    let loaded = sql.load_many_chunked_with_key<Keyed<C>, i64>(table, column, parent_ids, PRELOAD_IDS, key, |k| one_group(k)) catch {
         e => fail Error.Database(e)
     }
     let asked_min = false
     for id in parent_ids {
         if id == i64.MIN { asked_min = true }
     }
-    for parent in loaded.keys() {
-        if parent == i64.MIN && !asked_min {
-            continue
-        }
-        if loaded.remove(parent) is .Some(group) {
-            let children: Vec<C> = []
-            loop {
-                match group.try_pop() {
-                    .Some(kept) => children.push(kept.row),
-                    .None => break,
+    let group = loaded.remove(0) ?? []
+    group.reverse()
+    let slots = std.SecureMap.with_key_and_capacity<i64, u64>(key, reserve)
+    loop {
+        match group.try_pop() {
+            .Some(kept) => {
+                let parent = keyed_parent(kept, at)
+                if parent == i64.MIN && !asked_min {
+                    continue
+                }
+                match slots.get_cloned(parent) {
+                    .Some(i) => out.push_at(i, kept.row),
+                    .None => {
+                        let i = out.put(parent, [kept.row])
+                        slots.insert(parent, i)
+                    }
                 }
             }
-            children.reverse()
-            out.insert(parent, children)
+            .None => break,
         }
     }
     out
+}
+
+// The one group `preload` asks the loader for: every child row under `0`.
+priv fn one_group<C>(_k: Keyed<C>) -> i64 {
+    0
 }
 
 // A child row with its column values, in `C.columns()` order, so `preload` can read the foreign
@@ -93,8 +106,7 @@ impl<C: sql.Row> sql.Row for Keyed<C> {
 
 // The parent id a kept child points at: its value in column `at`. A value that is not an
 // integer (the database matched it against an integer id, so this does not happen on SQLite or
-// PostgreSQL) files the child under `std.i64.MIN`, dropped unless that id was asked for. The
-// closure cannot fail: the compiler refuses a failing callback into the inlined loader on 0.0.22.
+// PostgreSQL) files the child under `std.i64.MIN`, dropped unless that id was asked for.
 priv fn keyed_parent<C>(k: Keyed<C>, at: u64) -> i64 {
     if k.values.get_view(at) is .Some(v) {
         if v.as_i64() is .Some(id) {

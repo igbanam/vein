@@ -388,3 +388,54 @@ Ready to file.
 - Wanted: title and version parameters (or an `info` argument).
 - Vein: `vein.web.routes_openapi` parses upstream's JSON, rewrites the two `info` members and
   re-encodes with `std.json.encode` (ruling in `plans/wp/WP-2A-routes.md`).
+
+## A program started by `blood run` cannot run `blood` under another toolchain (wave 2c)
+
+Ready to file.
+
+- Blood 0.0.23 as the default toolchain (`~/.blood/bin/blood` → `default/blood`, 0.0.23), with a
+  workspace pinned to 0.0.22 and run as `BLOOD_TOOLCHAIN=0.0.22 blood run ...`.
+- What happens: the 0.0.23 dispatcher switches to the 0.0.22 binary and puts
+  `BLOOD_TOOLCHAIN_ACTIVE` in the program's environment. A `blood` the program starts inherits it
+  and then never switches: it runs as the binary found on `PATH` (the 0.0.23 default), whatever
+  `BLOOD_TOOLCHAIN` says and whatever the folder pins.
+- Reproduction (2026-12-25, wave 2c Task 1): a package pinned `toolchain: "0.0.22"` whose `main`
+  runs `blood --version` in its own folder, started with `BLOOD_TOOLCHAIN=0.0.22 blood run`:
+  - inherited environment (`BLOOD_TOOLCHAIN=0.0.22` is set): `blood 0.0.23`;
+  - `BLOOD_TOOLCHAIN` replaced by `0.0.19`, `BLOOD_TOOLCHAIN_ACTIVE` kept: `blood 0.0.23`;
+  - `BLOOD_TOOLCHAIN_ACTIVE` removed: `blood 0.0.22`.
+- `blood guide packages` (0.0.23) documents `BLOOD_TOOLCHAIN` and `BLOOD_TOOLCHAIN_AUTO`, not
+  `BLOOD_TOOLCHAIN_ACTIVE`, and says nothing about programs that run `blood`.
+- Seen by the lead: `BLOOD_TOOLCHAIN=0.0.22 blood run vein_accept.main` built a 0.0.22-pinned app
+  with 0.0.23's `@derive(http.Api)` (`unknown layer blog.Site.App`), although `tools/vein-accept`
+  and `apps/vein` pass `BLOOD_TOOLCHAIN` through unchanged. Running the built `vein` binary directly
+  with `BLOOD_TOOLCHAIN=0.0.22` exported works end to end (v0.1.0 from GitHub:
+  new/scaffold/migrate/test, 15/15).
+- Wanted: a `blood` started under `BLOOD_TOOLCHAIN_ACTIVE` should still honour `BLOOD_TOOLCHAIN`
+  (or the folder's pin) when it names another version, or the dispatcher should not leak the
+  variable into the programs that `blood run` and `blood test` start.
+- Vein: no code change. Wave 2c Task 1 ran the 0.0.22 gates and the survey with
+  `~/.blood/toolchains/v0.0.22` first on `PATH`, so that the outer `blood` is the 0.0.22 binary
+  and sets no `BLOOD_TOOLCHAIN_ACTIVE`. Once the pin is 0.0.23 and the default is 0.0.23, gate 8
+  is not affected. It is affected again when the default moves ahead of the pin.
+- Ruling: U8 (ledger, wave 2c).
+
+## `BLOOD_DB` inside the workspace is refused, `--db` with the same path is accepted (wave 2c)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (2026-12-25, wave 2c exit fix wave): a folder `ws` holding a one-file package
+  (`package.blood` pinned `toolchain: "0.0.23"`, `main.blood` whose `main` returns 0); no git.
+  - `BLOOD_DB=ws/.store blood check` (run in `ws`, absolute path): refused with
+    `error: cache directory "<abs>/ws/.store" is inside checkout "<abs>/ws"; choose a directory outside the checkout`;
+  - `blood check --db <abs>/ws/.store` (same path, same folder): `ok: check`;
+  - `BLOOD_DB=<abs>/store blood check` (a folder beside `ws`): `ok: check`.
+- The variable and the flag name the same setting but disagree on which paths are allowed. The
+  message says "checkout" although the folder is no git checkout: it means the workspace root.
+- Wanted: one rule for both (either both refuse a store inside the workspace, or both accept it),
+  and the message naming the workspace root.
+- Vein: tools that start `blood` in a temporary workspace give it `BLOOD_DB` pointing at a folder
+  beside that workspace, inside the temporary folder (`tools/vein-accept`: `<tmp>/stores/<name>`;
+  `tools/vein-upstream`: `<temp>/store` beside `<temp>/ws`); people pass `--db`.
+- Ruling: U3, U11 (`plans/wp/WP-UP-0.0.23-port.md`, ledger wave 2c).

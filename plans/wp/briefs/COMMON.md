@@ -14,9 +14,9 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
   for you.
 - Your WP note `plans/wp/<WP>.md` is your own spec: what you read, every decision you took, and
   anything you deliberately left out and why.
-- Toolchain: Blood 0.0.22 (pinned in `workspace.blood`).
+- Toolchain: Blood 0.0.23 (pinned in `workspace.blood`).
 - **The release is the reference.** Check an upstream API with `blood show` or `blood map` in a
-  project pinned to 0.0.22. The Blood checkout is on another commit and may show APIs that do
+  project pinned to 0.0.23. The Blood checkout is on another commit and may show APIs that do
   not exist in the release.
 
 ## Isolation (your own of everything)
@@ -31,6 +31,13 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Blood store: every `blood` command takes `--db <worktree>/.blood/store` right after the verb
   (`blood test --db <worktree>/.blood/store pkg/vein/<pkg>/`), so builds do not contend. Never
   run two builds on one store at once.
+- Temporary workspaces (rulings U3, U11): a tool or test that starts `blood` in a temporary folder
+  passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
+  (`<tmp>/stores/<name>` beside `<tmp>/apps/<name>`). Never a folder inside the checkout or the
+  workspace it builds (0.0.23 refuses `BLOOD_DB` there), never the default store: on 0.0.23
+  default stores under `~/.cache/blood/v1/ws/` are never freed. A scratch app you make by hand
+  gets its own store the same way and is deleted after. `ls ~/.cache/blood/v1/ws | wc -l` must
+  not grow over a gate run.
 - Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems. No
   package test opens a port, a shared database or the network.
 
@@ -43,7 +50,7 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
 - Every builder over untrusted input is linear: grow one `std.bytes.Bytes`; never re-copy a growing string per token; add one large-input test per parser (two DoS fixes in wave 1 came from this).
 - A `priv fn Type.method` companion is callable only from its own file; use free `priv fn`s for helpers other files call.
-- A layer's `let` step or op cannot call a method defined in another file.
+- A layer's `let` step or op cannot call a method defined in another file (0.0.22; not reproduced on 0.0.23 — keep following it until a probe pins the new behaviour).
 - Tape-taking tests (`fuzz:`) are refused under gate 5 and cannot `provide { std.sys.MemFs }`; report gate 5 for them as blocked.
 - Do not change a seam. If it cannot work, stop and report.
 - Do not edit a path you do not own. If you need something from it, write a seam that fails
@@ -52,7 +59,7 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Upstream symbols: contracts 25, `vein_upstream.symbols()`, `tools/vein-inventory` and the
   baseline are not yours. If your code names an upstream symbol that
   `tools/vein-upstream/symbols.blood` does not list, name it under **Upstream symbols** in your
-  report: its path, its signature from `blood show --sig <path>` at 0.0.22, and the Vein package
+  report: its path, its signature from `blood show --sig <path>` at 0.0.23, and the Vein package
   that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
   baseline at merge (ruling P48).
 - Report only symbols of the first-party packages and of the std areas contracts 25 names (services, crypto, time, compress, json, sync, cli, bind, path, os). Everyday `std.text`, `std.bytes`, numeric helpers, `std.Tape` and `verify` test utilities are not tracked (ruling W1-4).
