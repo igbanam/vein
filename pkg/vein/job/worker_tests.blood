@@ -242,6 +242,7 @@ test "a payload that does not decode is discarded, not retried" {
         assert Queue.MemoryControl.pending().is_empty()
         assert Queue.claim(["default"], std.time.seconds(300))? is .None
         let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Warn
         assert field(rec, "outcome") == "discarded"
         assert field(rec, "job") == "greet"
     }
@@ -298,5 +299,72 @@ test "enqueue takes a payload of exactly a mebibyte" {
         let fits = greet("x".repeat((1 << 20) - overhead))
         assert std.json.encode(fits).len() == 1 << 20
         assert enqueue(fits)? is .Some(_)
+    }
+}
+
+test "a job name with control bytes is logged with spaces" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        Queue.push(Envelope { payload: "{\"job\":\"a\\u0001b\\nc\",\"name\":\"x\"}", options: Options {} })?
+        perform_next(["default"], std.time.seconds(300), run_ok)?
+        assert field(only(logged("vein.job.perform"))?, "job") == "a b c"
+    }
+}
+
+// A queue that hands out one job and cannot record its retry.
+priv layer StuckQueue: Queue {
+    fn push(move job: Envelope) -> Option<Id> fails { Error } { .None }
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } {
+        .Some(Claimed { claim: Claim { id: Id { raw: 9 }, token: 1 }, payload: std.json.encode(greet("ada")), attempt: 1, cursor: .None })
+    }
+    fn complete(claim: Claim) fails { Error } {}
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } { fail .Timeout }
+    fn discard(claim: Claim, reason: str) fails { Error } {}
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {}
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {}
+}
+
+test "a retry that cannot be written is logged once at Warn, and the job's failure still passes" {
+    provide { StuckQueue, std.sys.Clock.Fixed, RecLog } {
+        let failed: bool = false
+        let _ = perform_next(["default"], std.time.seconds(300), run_boom) catch {
+            Boom.Boom => {
+                failed = true
+                false
+            },
+            _ => ?,
+        }
+        assert failed
+        let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Warn
+        assert field(rec, "outcome") == "retry_failed"
+        assert field(rec, "id") == "9"
+    }
+}
+
+test "enqueue refuses a queue name past 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        let err = (try enqueue(greet("x"), Options { queue: "q".repeat(256) })).err()
+        assert err is .Some(.Failed { message: "queue name too long" })
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "enqueue takes a queue name of 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        assert enqueue(greet("x"), Options { queue: "q".repeat(255) })? is .Some(_)
+    }
+}
+
+test "enqueue refuses a key past 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        let err = (try enqueue(greet("x"), Options { key: .Some("k".repeat(256)) })).err()
+        assert err is .Some(.Failed { message: "job key too long" })
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "enqueue takes a key of 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        assert enqueue(greet("x"), Options { key: .Some("k".repeat(255)) })? is .Some(_)
     }
 }

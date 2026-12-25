@@ -239,6 +239,79 @@ test "an extension keeps a lapsed lease from being claimed" {
     }
 }
 
+priv fn lease_ahead() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT lease_until - $DB_NOW FROM vein_jobs", [])?
+}
+
+test "a lease of zero is stored as at least a second" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(0))?
+        assert lease_ahead()? >= 1000000000
+    }
+}
+
+test "a negative lease is stored as at least a second" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(-50))?
+        assert lease_ahead()? >= 1000000000
+    }
+}
+
+test "a lease of a thousand hours is stored as a day" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(3600000))?
+        assert lease_ahead()? == 86400000000000
+    }
+}
+
+test "an extension is bounded the same way" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.extend(got.claim, std.time.seconds(0))?
+        assert lease_ahead()? >= 1000000000
+        Queue.extend(got.claim, std.time.seconds(3600000))?
+        assert lease_ahead()? == 86400000000000
+    }
+}
+
+test "a discarded job frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k") }))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.discard(got.claim, "gone")?
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
+test "a job that exhausts its attempts frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k"), max_attempts: 1 }))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(got.claim, std.time.seconds(0), "boom")?
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
+test "a job failed by a lapsed lease frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k"), max_attempts: 1 }))?
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'claimed', attempts = 1, token = 1, lease_until = $DB_NOW - 1000000000", [])?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
 test "schema_sql makes the table for both dialects" {
     assert schema_sql(.Sqlite).contains("CREATE TABLE vein_jobs")
     assert schema_sql(.Postgres).contains("CREATE TABLE vein_jobs")

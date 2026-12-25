@@ -7,7 +7,9 @@ namespace vein.job
 /// `FOR UPDATE SKIP LOCKED` on PostgreSQL); each claim adds one to the job's fencing token, and
 /// every write on a claim names the token it holds, so a worker whose lease lapsed and was
 /// claimed again gets `LeaseLost` instead of overwriting the new holder. A finished job's row is
-/// deleted (its key is free again); a failed job's row stays, with its reason, and keeps its key.
+/// deleted (its key is free again); a failed job's row stays, with its reason, and frees its key (the same statement clears it).
+/// A lease is held between one second and 24 hours (SQLite compares times at one-second
+/// resolution); a zero or negative lease is one second.
 /// SQLite and PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
 pub layer Queue.Db: Queue needs { sql.Db } {
     fn push(move job: Envelope) -> Option<Id> fails { Error } {
@@ -37,6 +39,25 @@ pub layer Queue.Db: Queue needs { sql.Db } {
     fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {
         db_fenced(checkpoint_sql(sql.Db.dialect(), claim, cursor))?
     }
+}
+
+/// The shortest lease a claim or extension stores, in nanoseconds: one second, since SQLite
+/// compares times at one-second resolution.
+priv const MIN_LEASE_NS: i64 = 1000000000
+
+/// The longest lease a claim or extension stores, in nanoseconds: 24 hours.
+priv const MAX_LEASE_NS: i64 = 86400000000000
+
+/// `lease` in nanoseconds, held between one second and 24 hours (a zero or negative lease is one
+/// second).
+priv fn lease_ns_of(lease: std.time.Duration) -> i64 {
+    if lease.ns < MIN_LEASE_NS {
+        return MIN_LEASE_NS
+    }
+    if lease.ns > MAX_LEASE_NS {
+        return MAX_LEASE_NS
+    }
+    lease.ns
 }
 
 /// The longest reason a failed job keeps, in characters.
@@ -130,6 +151,8 @@ priv fn cut_reason(reason: str) -> str {
     let end: u64 = 0
     for c in reason.chars() {
         if count == REASON_CHARS {
+            // `end` is the byte length of the first REASON_CHARS characters, summed from their
+            // UTF-8 lengths, so it is a character boundary within `reason`.
             return reason[0..end]
         }
         count += 1
@@ -175,7 +198,7 @@ priv fn push_sql(dialect: sql.Dialect, job: Envelope) -> sql.Query {
 priv fn claim_sql(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> sql.Query {
     let now = now_sql(dialect)
     let names = sql.list(queues)
-    let lease_ns = lease.ns
+    let lease_ns = lease_ns_of(lease)
     let lock = match dialect {
         .Postgres => sql.frag(" FOR UPDATE SKIP LOCKED"),
         _ => sql.frag(""),
@@ -195,7 +218,7 @@ priv fn retry_sql(dialect: sql.Dialect, claim: Claim, after: std.time.Duration, 
     let why = cut_reason(reason)
     let id = claim.id.raw
     let token = claim.token
-    sql"UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = $now + $after_ns, lease_until = NULL, last_error = $why, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE $now END WHERE id = $id AND token = $token AND state = 'claimed'"
+    sql"UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = $now + $after_ns, lease_until = NULL, last_error = $why, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE $now END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = $id AND token = $token AND state = 'claimed'"
 }
 
 priv fn discard_sql(dialect: sql.Dialect, claim: Claim, reason: str) -> sql.Query {
@@ -203,12 +226,12 @@ priv fn discard_sql(dialect: sql.Dialect, claim: Claim, reason: str) -> sql.Quer
     let why = cut_reason(reason)
     let id = claim.id.raw
     let token = claim.token
-    sql"UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $why, failed_at = $now WHERE id = $id AND token = $token AND state = 'claimed'"
+    sql"UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $why, failed_at = $now, dedup_key = NULL WHERE id = $id AND token = $token AND state = 'claimed'"
 }
 
 priv fn extend_sql(dialect: sql.Dialect, claim: Claim, lease: std.time.Duration) -> sql.Query {
     let now = now_sql(dialect)
-    let lease_ns = lease.ns
+    let lease_ns = lease_ns_of(lease)
     let id = claim.id.raw
     let token = claim.token
     sql"UPDATE vein_jobs SET lease_until = $now + $lease_ns WHERE id = $id AND token = $token AND state = 'claimed'"

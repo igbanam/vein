@@ -2,7 +2,8 @@ namespace vein.job
 
 pub struct WorkerConfig {
     pub queues: Vec<str> = ["default"]
-    /// How long a claim holds a job. A job that runs longer than its lease may be claimed again
+    /// How long a claim holds a job, held between one second and 24 hours (SQLite compares times
+    /// at one-second resolution; a zero or negative lease is one second). A job that runs longer than its lease may be claimed again
     /// by another worker and run twice: delivery is at least once, so jobs must be idempotent.
     /// The first worker's writes on its claim then fail `LeaseLost` (the fencing token). Extending
     /// a lease from inside a job arrives with `Steps` (WP-35).
@@ -96,7 +97,10 @@ priv fn perform_one<J: std.Json>(queues: [str], lease: std.time.Duration, run: (
     // On 0.0.22 an open callback row cannot be caught, only forwarded: the retry is recorded on
     // the way out instead. `run` is the only thing below that can fail.
     errdefer {
-        let _ = given_back(seen, started, try Queue.retry(got.claim, backoff(got.claim.id, got.attempt), RUN_FAILED), "retried")
+        match given_back(seen, started, try Queue.retry(got.claim, backoff(got.claim.id, got.attempt), RUN_FAILED), "retried") {
+            .Broken(_) => log_perform(seen, started, "retry_failed"),
+            _ => {},
+        }
     }
     run(move job, mut steps)?
     given_back(seen, started, try Queue.complete(got.claim), "ok")
@@ -128,7 +132,7 @@ priv struct Seen {
 
 priv fn log_perform(seen: Seen, started: u64, outcome: str) needs { std.sys.Clock, std.Log } {
     let elapsed_ms = std.sys.Clock.now().saturating_sub(started) / 1000000
-    let level: std.log.Level = if outcome == "lease lost" { .Warn } else { .Info }
+    let level: std.log.Level = if outcome == "lease lost" || outcome == "retry_failed" || outcome == "discarded" { .Warn } else { .Info }
     std.Log.log(level, "vein.job.perform", "job performed", [
         .Str("job", seen.name),
         .Str("queue", seen.queue),
@@ -142,15 +146,29 @@ priv fn log_perform(seen: Seen, started: u64, outcome: str) needs { std.sys.Cloc
 /// The longest job name a log record keeps, in bytes.
 priv const MAX_NAME_BYTES: u64 = 128
 
-/// The payload's `job` field when it has one, else `""`; cut to `MAX_NAME_BYTES`.
+/// The payload's `job` field when it has one, else `""`; cut to `MAX_NAME_BYTES` bytes, control
+/// characters shown as spaces.
 priv fn job_name(payload: str) -> str {
     let c = std.json.Cursor.new(std.bytes.of_str(payload))
     let name = match try c.opt_str("job") {
         .Ok(.Some(n)) => n,
         _ => "",
     }
-    if name.len() <= MAX_NAME_BYTES {
-        return name
+    // `floor_char_boundary` answers a character boundary within `name`, so the slice is valid.
+    let kept = if name.len() <= MAX_NAME_BYTES { name.clone() } else { name[0..name.floor_char_boundary(MAX_NAME_BYTES)].clone() }
+    plain(kept)
+}
+
+/// `text` with each control character (below U+0020, or U+007F) replaced by a space, so that a
+/// payload cannot forge or split a log line.
+priv fn plain(text: str) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    for c in text.chars() {
+        if c < 0x20 || c == 0x7f {
+            out.push_byte(' ')
+        } else {
+            let _ = out.push_scalar(c)
+        }
     }
-    name[0..name.floor_char_boundary(MAX_NAME_BYTES)].clone()
+    out.finish()
 }
