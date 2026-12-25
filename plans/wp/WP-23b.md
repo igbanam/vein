@@ -128,3 +128,4 @@ Each guard removed alone, `blood test pkg/vein/web/pipeline/`, then restored (tr
 - Compression cap: a body above 8 MiB is sent uncompressed (still `Vary`).
 - Docs: `Config.filter_parameters` (paths are not filtered), `Config.compress` (BREACH), `ServeOptions.workers` (SIGKILL of the parent leaves workers), `finish` (overflow 500 keeps other cookies).
 - Mutations (each restored): `q=0` precedence dropped fails the gzip tests; bare-field filter dropped fails the `passwordX` test.
+- `first_exit` records a child as reaped only when `try_wait` read its exit (`reaped_pid`, tested); a failed poll still ends supervision but the child is signalled.
