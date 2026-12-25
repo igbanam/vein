@@ -1,0 +1,56 @@
+// The docs navigation: groups, pages, order. Pure data and helpers (no DOM).
+// The sidebar, the pager, the search crawl and the docs index cards all follow this order.
+// A page lives at docs/<slug>/index.html.
+
+export const DOCS = [
+  {
+    group: 'Start',
+    pages: [
+      { slug: 'introduction', title: 'Introduction', summary: 'What Vein is, who it is for, and what it is not trying to be.' },
+      { slug: 'status', title: 'Status and roadmap', summary: 'What is built, what is being built, and what comes later.' },
+      { slug: 'installation', title: 'Installation', summary: 'Getting the Blood toolchain and the vein command onto your machine.' },
+      { slug: 'first-pulse', title: 'First Pulse', summary: 'A preview of the tutorial: a small blog, from new app to first request.' },
+    ],
+  },
+  {
+    group: 'Concepts',
+    pages: [
+      { slug: 'the-app', title: 'The app', summary: 'The folder layout, the one binary, configuration and credentials.' },
+      { slug: 'routing', title: 'Routing and controllers', summary: 'Services as controllers, routes as annotations, and the composition root.' },
+      { slug: 'models', title: 'Models and records', summary: 'Validations that need no database, records over SQL, and migrations.' },
+      { slug: 'views', title: 'Views and templates', summary: 'Tagged HTML strings that escape by default, layouts and view helpers.' },
+      { slug: 'pipeline', title: 'The request pipeline', summary: 'What happens to a request before and after your action runs.' },
+      { slug: 'jobs', title: 'Jobs', summary: 'Work that runs outside the request: queued, retried and resumable.' },
+      { slug: 'mail', title: 'Mail', summary: 'Mailers, templates and delivery.' },
+      { slug: 'testing', title: 'Testing', summary: 'Browser-style request tests, a database per test and typed fixtures.' },
+      { slug: 'security', title: 'Security', summary: 'Sessions, CSRF, credentials, and what is still unaudited.' },
+    ],
+  },
+  {
+    group: 'Reference',
+    pages: [
+      { slug: 'cli', title: 'The vein command', summary: 'Generators, the server, migrations and the other subcommands.' },
+      { slug: 'philosophy', title: 'Philosophy', summary: 'Convention over configuration, explicit capabilities, and the trade-offs.' },
+      { slug: 'rails-to-vein', title: 'Rails to Vein', summary: 'A map from Rails ideas to their Vein counterparts.' },
+      { slug: 'design', title: 'Design documents', summary: 'The design, the package contracts and the work packages on GitHub.' },
+    ],
+  },
+];
+
+/** Every page in reading order, each with its group name. */
+export function flatPages() {
+  return DOCS.flatMap((g) => g.pages.map((p) => ({ ...p, group: g.group })));
+}
+
+/** The pages before and after `slug` in reading order (null at either end or for an unknown slug). */
+export function neighbours(slug) {
+  const pages = flatPages();
+  const i = pages.findIndex((p) => p.slug === slug);
+  if (i < 0) return { prev: null, next: null };
+  return { prev: i > 0 ? pages[i - 1] : null, next: i < pages.length - 1 ? pages[i + 1] : null };
+}
+
+/** A relative link to a docs page: from the docs index (`fromIndex`) or from another docs page. */
+export function hrefFor(slug, fromIndex) {
+  return fromIndex ? `${slug}/` : `../${slug}/`;
+}
