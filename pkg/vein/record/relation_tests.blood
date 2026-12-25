@@ -160,3 +160,93 @@ test "a database failure is a database error" {
         assert r.err() is .Some(.Database(.Busy))
     }
 }
+
+// The SQL text and parameter count of the statement a relation's `load` sends on a dialect.
+priv fn loaded_statement(r: Relation<Post>, dialect: sql.Dialect) -> (str, u64) {
+    provide { sql.Recorder(dialect) } {
+        let _: Option<Vec<Post>> = try r.load()
+        let found: (str, u64) = ("", 0)
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                found = (sql.clone(), params.len())
+            }
+        }
+        found
+    }
+}
+
+// Where `keyword` starts in `text`, if it occurs.
+priv fn position_of(text: str, keyword: str) -> Option<u64> {
+    let at = try text.find(keyword)
+    at.ok()
+}
+
+// Whether the clauses of a rendered SELECT are present exactly as asked and in the fixed order.
+priv fn clauses_in_order(text: str, distinct: bool, filters: u64, orders: u64, limited: bool, offset: bool, dialect: sql.Dialect) -> bool {
+    let select_ok = if distinct { text.starts_with("SELECT DISTINCT ") } else { text.starts_with("SELECT \"posts\".") }
+    let marks: Vec<Option<u64>> = [
+        position_of(text, " FROM "),
+        position_of(text, " WHERE "),
+        position_of(text, " ORDER BY "),
+        position_of(text, " LIMIT "),
+        position_of(text, " OFFSET "),
+    ]
+    let wants_limit = limited || (offset && dialect == .Sqlite)
+    let wanted: Vec<bool> = [true, filters > 0, orders > 0, wants_limit, offset]
+    let last: u64 = 0
+    let ok = select_ok
+    for i in 0..5 {
+        let mark = marks.get_cloned(i) ?? .None
+        let want = wanted.get_cloned(i) ?? false
+        if mark is .Some(at) {
+            ok = ok && want && at >= last
+            last = at
+        } else {
+            ok = ok && !want
+        }
+    }
+    ok
+}
+
+test "any builder sequence renders its clauses in the fixed order with one parameter per filter" {
+    verify.property(seed: 20, trials: 300) { mut t =>
+        let title = sql.Col.new<str>("posts", "title") ?? assert false
+        let r = all<Post>()
+        let filters: u64 = 0
+        let orders: u64 = 0
+        let limited = false
+        let offset = false
+        let distinct = false
+        let steps = t.uint_span(0, 8)
+        for _ in 0..steps {
+            match t.uint_span(0, 4) {
+                0 => {
+                    r = r.filter(sql.eq(title, t.ascii(12)))
+                    filters += 1
+                },
+                1 => {
+                    r = r.order(sql.asc(title))
+                    orders += 1
+                },
+                2 => {
+                    r = r.limit(t.uint_span(0, 100))
+                    limited = true
+                },
+                3 => {
+                    r = r.offset(t.uint_span(0, 100))
+                    offset = true
+                },
+                _ => {
+                    r = r.distinct()
+                    distinct = true
+                },
+            }
+        }
+        let (lite, lite_params) = loaded_statement(r, .Sqlite)
+        let (pg, pg_params) = loaded_statement(r, .Postgres)
+        clauses_in_order(lite, distinct, filters, orders, limited, offset, .Sqlite)
+            && clauses_in_order(pg, distinct, filters, orders, limited, offset, .Postgres)
+            && lite_params == filters
+            && pg_params == filters
+    }
+}
