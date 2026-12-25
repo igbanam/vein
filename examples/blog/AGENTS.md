@@ -17,7 +17,7 @@ A Vein app (a Rails-like framework written in Blood). Read this first.
 - `app/site.blood`: the root service `Site` (every route) and `Site.Web`, the request path.
 - `app/controllers/`: one service and its `.Live` layer per controller.
 - `app/models/`: records. `db/migrate/`: one migration per file, listed in `db/migrations.blood`.
-- `app/views/`: `.html.vein` templates, compiled into `gen/` (not committed) by `vein views build`.
+- `app/views/`: `.html.vein` templates, compiled into `gen/` by `vein views build`.
 - `app/jobs.blood`: the jobs. `app/test_layers.blood`: the provide list every test copies.
 - `config/app.toml`: settings per environment. `config/credentials.enc`: secrets, opened with
   `config/master.key` or `VEIN_MASTER_KEY`; never commit the key or print it.
