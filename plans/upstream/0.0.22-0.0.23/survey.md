@@ -1,6 +1,6 @@
 # Blood upgrade survey: 0.0.22 to 0.0.23
 
-26 findings.
+25 findings.
 
 ## Break (7)
 
@@ -28,26 +28,22 @@ Fix in the packages named; no ruling needed.
   - before: `blood test passed at 0.0.22`
   - after: `refused request: [load] rejected unbound_name: unknown layer `blog.Site.App` in `provide`; did you mean http.App or blog.Home.Http.App or blog.Posts.Http.App? (examples/blog/app/site.blood) at examples/blog/app/site.blood:75:13`
 
-## FactFlipped (3)
+## FactFlipped (1)
 
 Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner.
 
-- **F5 controller_state**: touches C2, vein.web
-  - before: `Passes`
-  - after: `Refused: refused request: [load] rejected unbound_name: unknown layer `controller_state.Site.App` in `provide`; did you mean http.App or controller_state.Posts.Http.App or controller_state.Site.Http.App? (probe.blood) at probe.blood:62:83`
-- **F11 pre_routing**
-  - before: `Passes`
-  - after: `Refused: refused request: [load] rejected unbound_name: unknown layer `pre_routing.Site.App` in `provide`; did you mean http.App or pre_routing.Posts.Http.App or pre_routing.Site.Http.App? (probe.blood) at probe.blood:49:42`
 - **F1 stored_closure**: touches C13, vein.job
   - before: `Refused: [check] unsupported closure: a closure is second-class: pass a closure literal directly as a call argument (such as `{ x => my_fn(x) }` or `{ (a) -> u64 => a + 1 }`) rather than storing a closure or passing a generic/effectful/fallible named `fn` directly; inside `fork { ... }`, move inline closure calls (such as `Shared.with` or `Shared.with_mutex`) into a named `fn` (stored_closure.hook) at probe.blood:9:17 (expr 1)`
-  - after: `Refused: [contract] unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing: `let f: fn(u64) -> u64 = { x => x + 1 }`. A closure that captures goes straight into a call whose parameter is written `f: T -> R`, without `move` or `mut`. If it moves a captured value, let it move a `.clone()`, or move the value outside the closure. Wrap a generic function: `{ x => my_fn(x) }` (Hook) (in probe.blood:4:1)`
+  - after: `Refused: [check] unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing: `let f: fn(u64) -> u64 = { x => x + 1 }`. A closure that captures goes straight into a call whose parameter is written `f: T -> R`, without `move` or `mut`. If it moves a captured value, let it move a `.clone()`, or move the value outside the closure. Wrap a generic function: `{ x => my_fn(x) }` (stored_closure.hook) at probe.blood:11:24 (expr 2)`
 
-## StandInOvertaken (1)
+## StandInOvertaken (2)
 
 Decide whether to retire the stand-in for the upstream name; record the call. Adding or swapping a dependency goes to the owner.
 
 - **sessions and CSRF**: touches vein.web
   - after: `tls.Session.peer_closed`
+- **HTML escaping**: touches vein.html
+  - after: `package html (entities and escaping)`
 
 ## Convention (15)
 

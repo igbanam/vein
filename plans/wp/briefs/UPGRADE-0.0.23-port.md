@@ -7,11 +7,17 @@ this brief's lead rulings (ledger `## Wave 2c (Blood 0.0.23 upgrade, lead)`, U1 
 ## Header
 
 - Upgrade: Blood `0.0.22` to `0.0.23`. Survey: `plans/upstream/0.0.22-0.0.23/survey.md`,
-  re-run at 7497266 (U2): 26 findings, 0 blocked.
-- Packages: every package `impact` lists (blog, vein.cable, vein.job, vein.mail, vein.mailbox,
-  vein.storage, vein.testing, vein.web, veincli), the `Unrouted` line (LEAD), and the U10 breaks in
-  `vein.record`, `vein.web` tests and `tools/vein-inventory`. Owning WPs as `impact` prints them:
-  WP-03 (blog), WP-34, WP-27, WP-28, WP-40, WP-31, WP-2B, WP-22, WP-2A, LEAD.
+  as committed after Task 1's fix round 2: **25 findings, 0 blocked** (Break 7, Capability 0,
+  FactFlipped 1, StandInOvertaken 2, Convention 15). It was run against the tables and probes
+  after step 4, so F5 and F11 no longer flip: their probes already use the 0.0.23 names and pass.
+  The new "HTML escaping" stand-in row adds one StandInOvertaken. The U2 re-run before step 4
+  (bf89816, 26 findings: FactFlipped 3, StandInOvertaken 1) is the record of the F5/F11 flips;
+  rows 8 and 9 below keep them.
+- Packages: every package `impact` lists (blog, vein.cable, vein.html, vein.job, vein.mail,
+  vein.mailbox, vein.storage, vein.testing, vein.web, veincli), the `Unrouted` line (LEAD, 15), and
+  the U10 breaks in `vein.record`, `vein.web` tests and `tools/vein-inventory`. Owning WPs as
+  `impact` prints them: WP-03 (blog), WP-34, WP-12 (vein.html), WP-27, WP-28, WP-40, WP-31, WP-2B,
+  WP-22, WP-2A, LEAD.
 - Branch and worktree: `w2c/<slug>` in `../vein.worktrees/<slug>`, from trunk `wave-2c` after
   Task 1 has merged. This task moves the pin (procedure step 6) on its own branch. The trunk
   moves when the task merges.
@@ -55,10 +61,11 @@ the ruling exactly; if it cannot work, stop and report.
 | 3 | Break | `derive:http.Api` (vein.web, vein.cable, vein.storage, vein.mailbox) | items at `<Service>.X` | items at `<Service>.Http.X` | Ruling U4. Rename every use: `Site.App` → `Site.Http.App`, `X.Routes` → `X.Http.Routes`, `X.handle` → `X.Http.handle`, `X.contract()` → `X.Http.contract()`, `X.Url`/`X.Client`/`X.Route` → `X.Http.…`. Sites: `pkg/vein/gen/generators/app/site.blood` (lines 33, 45, 53, 92), `app/api.blood` (157, 172), `app/main_file.blood` (421, 423), `pkg/vein/gen/generators/controller.blood:63-64` (the mount edits write `${service}.Routes` and `${service}.handle`) and its tests (`controller_tests`, `scaffold_tests`, `conformance/app_files_tests`), `pkg/vein/testing/browser_tests.blood` (`Demo.App`), `pkg/vein/web/routes_tests.blood` (37 `RoutedSite`, 43 `RoutedNotes.Routes`, 59 `RoutedSite.contract()`), `pkg/vein/web/routes.blood` (doc comment), `tools/vein-inventory/inventory.blood:40` (`Samples.Routes`; 0.0.23 reports the refusal at the service, line 37). Finish with the grep rule under "Old derived paths". Re-probe `derived_operation_names()` (`pkg/vein/gen/generators/controller.blood:15`: `handle`, `contract`, `of`). Under 0.0.23, find which action names still clash with what the derive emits, and pin the answer with a test. |
 | 4 | Break | `derive:std.Json` (vein.mail, vein.job, vein.web, vein.testing) | inline parser | calls `std.json_derive_*` | Internal to std. No code change (the copy's tests pass under 0.0.23). Re-record in step 7. |
 | 5–7 | Break | `blog (blood check|lint|test)` | passed | `unknown layer blog.Site.App` | U4. Regenerate `examples/blog` with the new `vein` exactly as WP-2A-blog did (`vein new blog --vein-path <workspace> --force`, `vein generate scaffold Post title:str body:str`, `vein views build`). Keep `blog_extra_tests.blood`, its names moved. |
-| 8 | FactFlipped | F5 `controller_state` (C2, vein.web) | Passes | Refused: unknown layer `Site.App` | U4: C2 stands. Probe, fact and design updated in Task 1. Nothing more. |
-| 9 | FactFlipped | F11 `pre_routing` (Unrouted) | Passes | Refused: unknown layer `Site.App` | U4: as 8. |
+| 8 | FactFlipped (bf89816 only) | F5 `controller_state` (C2, vein.web) | Passes | Refused: unknown layer `Site.App` | U4: C2 stands. Probe, fact and design updated in Task 1. Nothing more. |
+| 9 | FactFlipped (bf89816 only) | F11 `pre_routing` (Unrouted) | Passes | Refused: unknown layer `Site.App` | U4: as 8. |
 | 10 | FactFlipped | F1 `stored_closure` (C13, vein.job) | Refused (second-class) | Refused (only `fn(T) -> R`, capture-free) | U5: C13 stands; no `vein.job` change. Probe, fact and design updated in Task 1. |
 | 11 | StandInOvertaken | sessions and CSRF (vein.web) | | `tls.Session.peer_closed` | U6: false match; keep `vein.web`'s sessions and CSRF. |
+| 11b | StandInOvertaken | HTML escaping (vein.html) | | `package html (entities and escaping)` | U6: keep `vein.html` under C3; no code change. Adopting upstream's `html` is an owner decision on the dependency list (STATE §6 item 9). The watch words matched only this package, not noisily. |
 | 12–26 | Convention | guide topics overview, std, language, ownership, effects, bytes, packages, concurrency, testing, ui, perf, ffi, naming, traps; `help-all` | | | U7: the list under Conventions below. |
 | U10a | Break (hidden by 5–7) | `pkg/vein/web/routes_tests.blood` (37, 43, 59), `tools/vein-inventory/inventory.blood:40` | checks | `unsupported construct: variant_type` | U4 names: `http.At<X.Http.Routes>`. |
 | U10b | Break (hidden by 5–7) | `vein.record.preload` (`pkg/vein/record/associations.blood:44`) | checks | `view_escapes`: `kept`, `children`, `out` borrow local `at` | `sql.load_many_chunked_with_key` returns `from { key_of }`. The closure `\|k\| keyed_parent(k, at)` captures `at`, so the map borrows it. Fix inside `preload` without changing its signature (contracts 9); `kept.row.clone()` alone does not work (`C` has no `std.Clone` bound). If nothing works, stop and report: that is a seam question for the lead, and an upstream report candidate (a `u64` capture making a view). `associations_tests` must pass unchanged. |
@@ -155,13 +162,30 @@ approved dependency list, or a seam another package depends on: stop and report 
 
 ## Old derived paths (the last step before the gates)
 
-Grep `site/`, `pkg`, `apps`, `tools`, `examples` and `docs` for
-`\.Url\b|\.Routes\b|\.contract\(|\.App\b|\.handle\(`. Every hit naming a path the derive emitted
-before 0.0.23 (`X.Url`, `X.Routes`, `X.contract()`, `X.App`, `X.handle(`, for an
-`@derive(http.Api)` service `X`) moves to `X.Http.…`. Re-grep until no such hit is left, except
-text deliberately describing 0.0.22 or v0.1.0 (design F5's parenthesis, the ledger, `plans/upstream/`,
-the spikes, the rehearsal). `http.App`, `http.Exchange.handle`, `http.App.handle`, `Site.Web.handle`
-and `Site.Root` are not derived paths and stay. List what you left and why in the task note.
+The rule matches only the paths the derive emitted before 0.0.23: a capitalised service name, or
+the generator's `${service}`, followed directly by `.Url`, `.Routes`, `.Route`, `.Client`, `.App`,
+`.contract(` or `.handle(`. The names before the dot are never `Http`, `Web`, `Exchange`, `App`,
+`Root` or `Tick`. So it does not match the new names (`Site.Http.App`, `Posts.Http.Routes`,
+`Posts.Http.Url.edit`, `Site.Http.contract()`, `Posts.Http.handle(`) nor the names that stay
+(`http.App`, `http.App.handle(`, `http.Exchange.handle(`, `Site.Web.handle(`). Checked with
+`rg -P -c` on those nine strings: 0 hits.
+
+```sh
+rg -P -n -g '!tools/vein-upstream/spikes/**' \
+  '(\b(?!(?:Http|Web|Exchange|App|Root|Tick)\b)[A-Z][A-Za-z0-9_]*|\$\{service\})\.(?:(?:Url|Routes|Route|Client|App)\b|(?:contract|handle)\()' \
+  site pkg apps tools examples docs
+```
+
+Today (72d1528) this prints 73 lines (79 with the spikes). Two are allowed text describing
+0.0.22 or v0.1.0: design F5's parenthesis (`docs/design/2026-12-24-vein-design.md:94`) and
+contracts 12's "(`Site.contract()` before Blood 0.0.23, ruling U4)"
+(`docs/design/2026-12-24-vein-contracts.md:913`). The other 71 move to `X.Http.…`. Re-run until
+it prints exactly those two lines.
+
+Allow-list: `http.App`, `http.App.handle`, `http.Exchange.handle`, `Site.Web.handle`, `Site.Root`
+and `Site.Tick` (the rule does not match them), the two lines above, and, outside the searched
+folders or excluded, `tools/vein-upstream/spikes/**` (pinned 0.0.22), the ledger, `plans/` and
+`plans/upstream/`. List anything else you leave, and why, in the task note.
 
 ## Paths owned
 
@@ -196,7 +220,7 @@ cost if wrong`.
 ## Lead's checklist
 
 - [x] Every finding on each `impact` line is in the table above with a decision.
-- [x] Every finding on the `Unrouted` line (F11, 14 guide topics, `help-all`) is assigned above.
+- [x] Every finding on the `Unrouted` line (14 guide topics, `help-all`; F11 at bf89816) is assigned above.
 - [x] Every C-numbered ruling is in the ledger before the brief goes out (U4 C2, U5 C13).
 - [x] No D-numbered or dependency-list question is open (U6 notes upstream `html` for the owner if it is ever wanted).
 - [ ] Step 4 is merged (Task 1), so the implementer reads the updated design and tables.
