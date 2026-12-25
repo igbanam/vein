@@ -909,6 +909,14 @@ pub fn serve(options: ServeOptions, config: Config)
     needs { http.Exchange, http.Ticker, http.SseHub,
             std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
     fails { std.sys.IoError, http.RouteConflict }
+
+// `vein routes [--openapi]` (WP-2A, Task 2); the generated `main` calls them with `Site.contract()`.
+/// One line per endpoint, `METHOD  PATH  operation`, columns padded and separated by two spaces,
+/// sorted by path then method name (bytes). The operation is its own name: upstream drops a
+/// mounted service's name when it flattens the contract (WP-2A-routes note).
+pub fn routes_text(contract: http.ApiContract) -> str
+/// `http.ApiContract.openapi`'s JSON with `info.title` and `info.version` set.
+pub fn routes_openapi(contract: http.ApiContract, title: str, version: str) -> str
 ```
 
 `serve` cannot see the environment (`vein.web` does not depend on the kernel; ruling P70). It logs
