@@ -1,0 +1,93 @@
+namespace vein.testing
+
+// A job that enqueues `left` more after itself.
+@derive(Copy, std.Json)
+priv struct Chain {
+    pub left: i64
+}
+
+// A job that always enqueues another.
+@derive(Copy, std.Json)
+priv struct Echo {
+    pub n: i64
+}
+
+test "running the queue runs what the jobs enqueue too" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Chain { left: 1 })?
+        let ran = run_jobs { move job: Chain, mut _steps =>
+            if job.left > 0 {
+                let _ = vein.job.enqueue(Chain { left: job.left - 1 })?
+            }
+        }?
+        assert ran == 2
+    }
+}
+
+test "running the queue reads every queue a pending job names" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Chain { left: 0 })?
+        vein.job.enqueue(Chain { left: 0 }, vein.job.Options { queue: "mailers" })?
+        let ran = run_jobs { move _job: Chain, mut _steps => {} }?
+        assert ran == 2
+        assert vein.job.Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "an empty queue runs nothing" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        let ran = run_jobs { move _job: Chain, mut _steps => {} }?
+        assert ran == 0
+    }
+}
+
+test "jobs that enqueue for ever are stopped" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Echo { n: 1 })?
+        let stopped: Option<vein.job.Error> = .None
+        let _: u64 = run_jobs { move job: Echo, mut _steps =>
+            let _ = vein.job.enqueue(Echo { n: job.n })?
+        } catch {
+            e => {
+                stopped = .Some(e)
+                0u64
+            },
+        }
+        assert stopped is .Some(.Failed { .. })
+    }
+}
+
+test "sent mail is what the memory delivery kept" {
+    provide { vein.mail.Delivery.Memory } {
+        let m = vein.mail.Message {
+            from: vein.mail.Address { email: "app@example.com" }
+            to: [vein.mail.Address { email: "ada@example.com", name: "Ada" }]
+            subject: "Welcome"
+        }
+        vein.mail.Delivery.deliver(m)?
+        let got = sent()
+        assert got.len() == 1
+    }
+}
+
+// Records what a job saw.
+priv service Probe.Seen {
+    fn mark(text: str)
+    fn marks() -> Vec<str>
+}
+priv layer Probe.Keep: Probe.Seen {
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn mark(text: str) { state.with(|mut v: Vec<str>| -> () { v.push(text.clone()) }) }
+    fn marks() -> Vec<str> { state.with(|mut v: Vec<str>| -> Vec<str> { v.clone() }) }
+}
+
+test "a job reads the caller's clock, not the one its run is timed with" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Test, std.Log.Null, Probe.Keep } {
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let _ = vein.job.enqueue(Chain { left: 0 })?
+        let _ = run_jobs { move _job: Chain, mut _steps =>
+            Probe.Seen.mark("${std.sys.Clock.now()}")
+        }?
+        assert Probe.Seen.marks() == ["5000000000"]
+    }
+}
