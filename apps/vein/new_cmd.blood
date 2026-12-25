@@ -24,13 +24,14 @@ priv struct NewRequest {
 /// 2. A folder `NAME` that exists and is not empty is refused, unless `--force` (ruling L1).
 /// 3. The source (`choose_source`); then `Planner.app`. A `BadName` there is a usage error naming
 ///    the flag whose value it refused.
-/// 4. A plan that would write `config/master.key` or `config/credentials.enc` is refused.
+/// 4. A plan that would write `config/master.key` or `config/credentials.enc` is refused, and so is
+///    a folder `ensure_secrets` would refuse (`check_secrets`), so its refusal writes nothing.
 /// 5. The plan is applied all or nothing (`apply_plan`; `--force` replaces files that differ).
 /// 6. `config/master.key` and `config/credentials.enc`, each only when absent (`ensure_secrets`;
 ///    never replaced, ruling L1).
-/// 7. `blood pkg lock` in the app (ruling P94), with `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source
-///    (P86) and not at all for `Workspace`. A failing lock leaves the files, prints how to retry,
-///    and exits 1.
+/// 7. `blood pkg lock` in the app (ruling P94), without the master keys, with
+///    `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source (P86) and not at all for `Workspace`. A
+///    failing lock leaves the files, prints how to finish (`lock_new`), and exits 1.
 ///
 /// Nothing is written before step 5. No line printed names a secret.
 priv fn new_app(request: NewRequest, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Children, Planner } {
@@ -69,7 +70,7 @@ priv fn prepare_new(request: NewRequest, cwd: str) -> vein.gen.Source needs { st
         fail .Failed { message: "${request.name} is a symbolic link; vein new writes only into a real folder; nothing was written" }
     }
     if !request.force && !is_empty_or_missing(target, request.name)? {
-        fail .Failed { message: "${request.name} exists and is not empty; nothing was written (--force writes into it, keeping config/master.key and config/credentials.enc)" }
+        fail .Failed { message: "${request.name} exists and is not empty; nothing was written (--force writes into it and replaces generated files you have edited; it keeps config/master.key and config/credentials.enc)" }
     }
     choose_source(request.flags, target)?
 }
@@ -85,14 +86,15 @@ priv fn write_new(request: NewRequest, target: str, source: vein.gen.Source) nee
     }
     for f in plan.files {
         if is_secret_path(f.path) {
-            fail .UnsafePath { path: f.path.clone() }
+            fail .UnsafePath { path: f.path.clone(), link: "" }
         }
     }
     for e in plan.edits {
         if is_secret_path(e.path) {
-            fail .UnsafePath { path: e.path.clone() }
+            fail .UnsafePath { path: e.path.clone(), link: "" }
         }
     }
+    check_secrets(target)?
     let applied = apply_plan(target, plan, request.force)?
     report_applied(applied)
     for note in plan.notes {
@@ -114,8 +116,10 @@ priv fn write_new(request: NewRequest, target: str, source: vein.gen.Source) nee
     }
 }
 
-/// Step 7 of `new_app`: `blood pkg lock` in `target`. False when it failed (and the user was told
-/// how to retry).
+/// Step 7 of `new_app`: `blood pkg lock` in `target`, without the master keys (it runs no app
+/// code). False when it failed, and the user was told how to finish: a `blood` the OS does not
+/// find is named with where to install it; the hint to pin a commit instead of a tag is given only
+/// when `blood` ran and exited nonzero.
 priv fn lock_new(request: NewRequest, target: str, source: vein.gen.Source) -> bool needs { std.sys.Stdio, Children } {
     let local = source is .Local { .. }
     if source is .Workspace {
@@ -124,15 +128,29 @@ priv fn lock_new(request: NewRequest, target: str, source: vein.gen.Source) -> b
     if local {
         say("Setting BLOOD_PKG_ALLOW_LOCAL=1 for blood: the app reads Vein from a file:// source.")
     }
-    let locked = try run_ok(blood_child(["pkg", "lock"], target, local, .Through))
-    let .Err(e) = locked else {
+    let retry = if local { "BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock" } else { "blood pkg lock" }
+    let finish = "cd ${request.name} && $retry"
+    let child = keyless_blood_child(["pkg", "lock"], target, local, .Through)
+    let ran = try Children.run(child)
+    let finished = match ran {
+        .Ok(f) => f,
+        .Err(.ProgramMissing { program, .. }) => {
+            report_error(.ProgramMissing { program: program.clone(), retry: finish })
+            return false
+        },
+        .Err(e) => {
+            report_error(e)
+            std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: $finish")
+            return false
+        },
+    }
+    if succeeded(finished) {
         return true
     }
-    report_error(e)
-    let retry = if local { "BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock" } else { "blood pkg lock" }
-    std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: cd ${request.name} && $retry")
+    std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(finished.status)}")
+    std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: $finish")
     if source is .Git { pin: .Tag { name }, .. } {
-        std.sys.Stdio.eprintln("vein: if the tag $name is not published yet, --vein-rev SHA pins a commit instead")
+        std.sys.Stdio.eprintln("vein: if the tag $name is not published yet, pin a commit instead: vein new ${request.name} --vein-rev <SHA> --force")
     }
     false
 }
