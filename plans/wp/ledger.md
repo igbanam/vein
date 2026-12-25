@@ -392,3 +392,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Lead W2-18: `tools/vein-check` allows exactly `std.crypto.SipKey.random`. W2-19: unique violations attributed only when a lookup confirms it; `patch` recovers its set columns from its own rendered `SET` (values from bound parameters) and excludes its own row; best-effort documented. W2-20: `increment` guards the range in the statement and answers `Database(.Constraint)` when the row would overflow.
 - Deferred minors: `patched_taken` depends on `sql.Update.build` rendering `"col" = ?` (tests assert `Invalid`, so a format change is caught); LIKE match on `CREATE UNIQUE INDEX` is whitespace-sensitive (safe fallback); three fix-round tests passed before the fix (regression pins).
 - Review: task review approved; security review two Important (row-poisoning increment, unconfirmed attribution) fixed in round 1 (sonnet); security re-review clean. Gates: record 169/169, vein-check 86/86, 12 mutations caught.
+
+## WP-24 (wave 2a Task 8: vein.web parameters)
+
+- Rulings in `plans/wp/WP-24.md`, accepted: extra issue texts (`not a value`, `not a list`, `not a file`, limit and malformed-body messages); `max_depth` capped at 64 (recursive build); a key that is both a value and a group is reported only where a declared field reads (so undeclared keys never fail a request); `[]` keys in query and body both append; public `Params` impls on std types (an app impl for a std type would be an orphan anyway).
+- Lead W2-27: the query string is bounded by `max_bytes` (414 before decoding).
+- Fix round 1 (security review): query bound; `key_steps` stops past the depth limit before building the step vector; numeric text capped (32 bytes, 64 for `f64`) and non-finite `f64` refused; no per-level step-vector copies.
+- Deferred minors (wave exit): upload bytes copied up to 3–5× (bounded by `max_bytes`); derive untried from another namespace until WP-03b; Step 5 tests not RED first.
+- Review: task review approved; security review two Important fixed in round 1 (sonnet); security re-review clean. Gates: web 97/97, fuzz 60 s (27k cases), gate 5 tape blocked, 14 mutations caught; 1,000 keys parse in ~40 ms (linear).
