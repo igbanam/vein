@@ -1,0 +1,246 @@
+namespace vein_accept
+
+/// What `Perform.Scripted` was asked.
+priv struct ScriptedState {
+    fail_at: u64
+    performed: Vec<str>
+}
+
+/// The control surface of `Perform.Scripted`.
+pub service Perform.ScriptedControl {
+    fn performed() -> Vec<str>
+}
+
+/// A performer that runs nothing: step `fail_at` (1-based; 0 for none) fails, every other passes;
+/// each step's output is `output of step N`. The titles it was asked are recorded.
+pub layer Perform.Scripted(fail_at: u64): Perform, Perform.ScriptedControl {
+    let state: Shared<Mutex<ScriptedState>> = scripted_state(fail_at)
+
+    fn step(step: Step) -> Outcome {
+        state.with_mutex { s => scripted_step(mut s, step) }
+    }
+
+    fn performed() -> Vec<str> {
+        state.with_mutex { s => s.performed.clone() }
+    }
+}
+
+priv fn scripted_state(fail_at: u64) -> Shared<Mutex<ScriptedState>> {
+    Shared.new_mutex(ScriptedState { fail_at: fail_at, performed: [] })
+}
+
+priv fn scripted_step(mut s: ScriptedState, step: Step) -> Outcome {
+    s.performed.push(step.title.clone())
+    let n = s.performed.len()
+    Outcome { passed: n != s.fail_at, output: "output of step $n" }
+}
+
+/// The default mode's step titles for a workspace at `/w` and a temporary folder at `/t`.
+priv fn local_titles() -> Vec<str> {
+    [
+        "vein: blood build veincli.main -o /t/bin/vein",
+        "blog: vein new blog --vein-path /w",
+        "blog: vein generate scaffold Post title:str body:str",
+        "blog: vein db migrate",
+        "blog: vein check",
+        "blog: vein test",
+        "blog: vein build",
+        "blog: serve --addr 127.0.0.1 --port 0; GET /posts, GET /up; SIGTERM",
+        "blogapi: vein new blogapi --api --vein-path /w",
+        "blogapi: vein generate scaffold Post title:str body:str",
+        "blogapi: vein db migrate",
+        "blogapi: vein check",
+        "blogapi: vein test",
+        "blogapi: vein build",
+        "blogapi: serve --addr 127.0.0.1 --port 0; GET /up; SIGTERM",
+    ]
+}
+
+priv fn titles(steps: Vec<Step>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        out.push(s.title.clone())
+    }
+    out
+}
+
+priv fn options_of(args: Vec<str>) -> Options fails { Error } {
+    parse_args(args)?
+}
+
+priv fn usage_error(args: Vec<str>) -> bool {
+    let parsed = try parse_args(args)
+    parsed is .Err(.Usage { .. })
+}
+
+// Arguments
+
+test "no arguments choose the default mode" {
+    assert options_of([])?.pin == .None
+}
+
+test "--plan asks for a dry run" {
+    assert options_of(["--plan"])?.dry_run
+}
+
+test "--published with --vein-rev pins that commit" {
+    assert options_of(["--published", "--vein-rev", "68154dea0b671fd1c9325bdb0dcc3d06de7a5901"])?.pin == .Some(.Rev { id: "68154dea0b671fd1c9325bdb0dcc3d06de7a5901" })
+}
+
+test "--published with --vein-tag pins that tag" {
+    assert options_of(["--vein-tag", "v0.1.0", "--published"])?.pin == .Some(.Tag { name: "v0.1.0" })
+}
+
+test "--published without --vein-rev or --vein-tag is a usage error" {
+    assert usage_error(["--published"])
+}
+
+test "--vein-rev without --published is a usage error" {
+    assert usage_error(["--vein-rev", "68154dea0b671fd1c9325bdb0dcc3d06de7a5901"])
+}
+
+test "--vein-rev and --vein-tag together are a usage error" {
+    assert usage_error(["--published", "--vein-rev", "68154dea0b671fd1c9325bdb0dcc3d06de7a5901", "--vein-tag", "v0.1.0"])
+}
+
+test "--vein-rev without its value is a usage error" {
+    assert usage_error(["--published", "--vein-rev"])
+}
+
+test "a value that looks like a flag is a usage error" {
+    assert usage_error(["--published", "--vein-tag", "--plan"])
+}
+
+test "an unknown argument is a usage error" {
+    assert usage_error(["--fast"])
+}
+
+test "--db passes a store to the vein build" {
+    assert options_of(["--db", "/s"])?.db == .Some("/s")
+}
+
+test "--verbose asks for every step's output" {
+    assert options_of(["--verbose"])?.verbose
+}
+
+// The plan
+
+test "the default mode's steps are the design 9.16 flow with --vein-path" {
+    assert titles(plan(.None, "/w", "/t", .None)) == local_titles()
+}
+
+test "--published --vein-rev runs the same flow with --vein-rev" {
+    let expected: Vec<str> = []
+    for t in local_titles() {
+        expected.push(t.replace("--vein-path /w", "--vein-rev abc"))
+    }
+    assert titles(plan(.Some(.Rev { id: "abc" }), "/w", "/t", .None)) == expected
+}
+
+test "--published --vein-tag runs the same flow with --vein-tag" {
+    let expected: Vec<str> = []
+    for t in local_titles() {
+        expected.push(t.replace("--vein-path /w", "--vein-tag v0.1.0"))
+    }
+    assert titles(plan(.Some(.Tag { name: "v0.1.0" }), "/w", "/t", .None)) == expected
+}
+
+test "vein new runs in the apps folder" {
+    assert plan(.None, "/w", "/t", .None)[1].action == .Vein { vein: "/t/bin/vein", cwd: "/t/apps", args: ["new", "blog", "--vein-path", "/w"] }
+}
+
+test "the scaffold runs in the new app" {
+    assert plan(.None, "/w", "/t", .None)[2].action == .Vein { vein: "/t/bin/vein", cwd: "/t/apps/blog", args: ["generate", "scaffold", "Post", "title:str", "body:str"] }
+}
+
+test "the vein build takes the store it is given" {
+    assert plan(.None, "/w", "/t", .Some("/s"))[0].action == .BuildVein { workspace: "/w", out: "/t/bin/vein", db: .Some("/s") }
+}
+
+test "the full app's server answers the posts index and /up" {
+    assert plan(.None, "/w", "/t", .None)[7].action == .Serve { app_dir: "/t/apps/blog", app: "blog", probes: [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }] }
+}
+
+test "the api app's server answers /up" {
+    assert plan(.None, "/w", "/t", .None)[14].action == .Serve { app_dir: "/t/apps/blogapi", app: "blogapi", probes: [Probe { path: "/up", body_has: "ok" }] }
+}
+
+// Running the steps
+
+test "every step passing exits 0" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        assert run_steps(plan(.None, "/w", "/t", .None), false) == 0
+    }
+}
+
+test "every step passing performs every step" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(plan(.None, "/w", "/t", .None), false)
+        assert Perform.ScriptedControl.performed().len() == 15
+    }
+}
+
+test "a failing step 3 exits 1" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(3) } {
+        assert run_steps(plan(.None, "/w", "/t", .None), false) == 1
+    }
+}
+
+test "a failing step 3 stops the run" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(3) } {
+        run_steps(plan(.None, "/w", "/t", .None), false)
+        assert Perform.ScriptedControl.performed().len() == 3
+    }
+}
+
+test "a failing step prints its output" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(3) } {
+        run_steps(plan(.None, "/w", "/t", .None), false)
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("step 3 failed")
+    }
+}
+
+test "each step prints one line with its title" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(plan(.None, "/w", "/t", .None), false)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("ok    5/15  blog: vein check")
+    }
+}
+
+test "a passing step's output is not printed without --verbose" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(plan(.None, "/w", "/t", .None), false)
+        assert !(std.sys.Stdio.Capture.stdout_text() ?? "").contains("output of step")
+    }
+}
+
+test "a passing step's output is printed with --verbose" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(plan(.None, "/w", "/t", .None), true)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("output of step 5")
+    }
+}
+
+test "the dry run lists every step" {
+    provide { std.sys.Stdio.Capture } {
+        print_plan(plan(.None, "/w", "/t", .None))
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").split("\n").len() == 16
+    }
+}
+
+test "the dry run names the last step" {
+    provide { std.sys.Stdio.Capture } {
+        print_plan(plan(.None, "/w", "/t", .None))
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("15/15  blogapi: serve --addr 127.0.0.1 --port 0; GET /up; SIGTERM")
+    }
+}
+
+// Durations
+
+test "a duration under a second is shown in milliseconds" {
+    assert duration_text(250_000_000) == "250 ms"
+}
+
+test "a longer duration is shown in seconds with one decimal" {
+    assert duration_text(12_345_000_000) == "12.3 s"
+}

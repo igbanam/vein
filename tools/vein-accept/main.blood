@@ -1,0 +1,169 @@
+/// The end-to-end acceptance tool (design 9.16, ruling P95; gate 8).
+namespace vein_accept
+
+/// How long `blood build` of `vein` may run: 30 minutes.
+priv const BUILD_BUDGET_NS: u64 = 1_800_000_000_000
+
+/// How long one `vein` command may run (`vein new` locks and `vein test` builds): 60 minutes.
+priv const VEIN_BUDGET_NS: u64 = 3_600_000_000_000
+
+/// Runs the acceptance flow on this process's arguments and answers its exit status.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        accept(std.os.args())
+    }
+}
+
+/// Parses `args` (without the program name), then prints the plan (`--plan`) or runs it in a new
+/// temporary folder outside the workspace: 0 when every step passed, 1 when one failed or the run
+/// could not be prepared, 2 for a usage error. The folder is removed after a passing run and kept,
+/// and named, after a failing one.
+priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let options = parse_args(args) catch {
+        e => return report(e)
+    }
+    let workspace = find_workspace() catch {
+        e => return report(e)
+    }
+    if options.dry_run {
+        print_plan(plan(options.pin, workspace, "<tmp>", options.db))
+        return 0
+    }
+    let tmp = make_temp(workspace) catch {
+        e => return report(e)
+    }
+    say("vein_accept: temporary folder $tmp")
+    say(mode_line(options.pin, workspace))
+    let status = provide { Perform.Live } {
+        run_steps(plan(options.pin, workspace, tmp, options.db), options.verbose)
+    }
+    if status != 0 {
+        say("vein_accept: failed; the temporary folder $tmp is kept for inspection (remove it when done)")
+        return status
+    }
+    let removed = try { std.sys.Fs.remove_tree(tmp)? }
+    if removed is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("vein_accept: could not remove $tmp: ${kind.message()}")
+    }
+    say("vein_accept: every step passed")
+    0
+}
+
+/// The line naming where the apps find Vein.
+priv fn mode_line(pin: Option<Pin>, workspace: str) -> str {
+    match pin {
+        .None => "vein_accept: default mode: the apps use --vein-path $workspace (a Local source at its committed HEAD)",
+        .Some(.Rev { id }) => "vein_accept: published mode: the apps use https://github.com/igbanam/vein.git at commit ${printable(id)}",
+        .Some(.Tag { name }) => "vein_accept: published mode: the apps use https://github.com/igbanam/vein.git at tag ${printable(name)}",
+    }
+}
+
+/// Prints `e` on standard error and answers its exit status (2 for usage, 1 otherwise).
+priv fn report(e: Error) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Usage { message } => {
+            std.sys.Stdio.eprintln("vein_accept: $message")
+            2
+        },
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("vein_accept: $message")
+            1
+        },
+    }
+}
+
+/// The Vein workspace: the nearest folder at or above this process's folder holding
+/// `workspace.blood` (`blood run` starts the tool inside the workspace).
+priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
+    let dir = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "this folder cannot be resolved: ${kind.message()}" }
+    }
+    for _ in 0..64 {
+        let found = std.sys.Fs.exists(std.path.join(dir, "workspace.blood")) ?? false
+        if found {
+            return dir
+        }
+        let up = std.path.parent(dir) ?? dir
+        if up == dir || up.is_empty() {
+            break
+        }
+        dir = up
+    }
+    fail .Failed { message: "no workspace.blood at or above this folder; run the tool from inside the Vein workspace" }
+}
+
+/// A new folder `vein-accept-<pid>-<clock>` (mode 0700) in the system's temporary folder, with
+/// `bin` and `apps` inside; refused when it would be inside `workspace`.
+priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
+    }
+    let inside = workspace.clone()
+    inside.push("/")
+    if base == workspace || base.starts_with(inside) {
+        fail .Failed { message: "the temporary folder $base is inside the workspace" }
+    }
+    let tmp = std.path.join(base, "vein-accept-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    for dir in [tmp.clone(), std.path.join(tmp, "bin"), std.path.join(tmp, "apps")] {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            std.sys.IoError { kind, .. } => fail .Failed { message: "could not create $dir: ${kind.message()}" }
+        }
+    }
+    tmp
+}
+
+/// Performs steps for real.
+priv layer Perform.Live: Perform needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    fn step(step: Step) -> Outcome {
+        perform_live(step)
+    }
+}
+
+/// See `Perform.Live`.
+priv fn perform_live(step: Step) -> Outcome needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    match step.action {
+        .BuildVein { workspace, out, db } => {
+            let args: Vec<str> = ["build"]
+            if db is .Some(d) {
+                args.push("--db")
+                args.push(d.clone())
+            }
+            args.push("veincli.main")
+            args.push("-o")
+            args.push(out.clone())
+            run_child("blood", args, workspace, BUILD_BUDGET_NS)
+        },
+        .Vein { vein, cwd, args } => run_child(vein, args, cwd, VEIN_BUDGET_NS),
+        .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes),
+    }
+}
+
+/// Runs `program args...` in `cwd` with this process's environment, both streams kept, stopped
+/// after `budget_ns`; passes on exit status 0. The output is its standard output then its
+/// standard error.
+priv fn run_child(program: str, args: Vec<str>, cwd: str, budget_ns: u64) -> Outcome needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = budget_ns
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else {
+        if ran is .Err(std.sys.IoError { kind, .. }) {
+            return Outcome { passed: false, output: "`${printable(program)}` could not run: ${kind.message()}" }
+        }
+        return Outcome { passed: false, output: "`${printable(program)}` could not run" }
+    }
+    let text = output.stdout.clone()
+    text.push(output.stderr)
+    if output.timed_out {
+        text.push("\n(stopped after ${budget_ns / NS_PER_SECOND} s)")
+        return Outcome { passed: false, output: text }
+    }
+    if !exited_zero(output.status) {
+        text.push("\n(ended with ${exit_text(output.status)})")
+        return Outcome { passed: false, output: text }
+    }
+    Outcome { passed: true, output: text }
+}
