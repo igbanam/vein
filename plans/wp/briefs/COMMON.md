@@ -31,6 +31,13 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Blood store: every `blood` command takes `--db <worktree>/.blood/store` right after the verb
   (`blood test --db <worktree>/.blood/store pkg/vein/<pkg>/`), so builds do not contend. Never
   run two builds on one store at once.
+- Temporary workspaces (rulings U3, U11): a tool or test that starts `blood` in a temporary folder
+  passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
+  (`<tmp>/stores/<name>` beside `<tmp>/apps/<name>`). Never a folder inside the checkout or the
+  workspace it builds (0.0.23 refuses `BLOOD_DB` there), never the default store: on 0.0.23
+  default stores under `~/.cache/blood/v1/ws/` are never freed. A scratch app you make by hand
+  gets its own store the same way and is deleted after. `ls ~/.cache/blood/v1/ws | wc -l` must
+  not grow over a gate run.
 - Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems. No
   package test opens a port, a shared database or the network.
 

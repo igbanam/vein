@@ -60,3 +60,21 @@ Ruling: the 0.0.23 baseline is recorded in this task (gate R of the port brief) 
 - `COMMON.md` line 46: marked per U13 (fix round 1), not deleted.
 - The `toolchain: "0.0.22"` parse fixtures in `apps/vein/manifest_tests.blood` and `source_tests.blood` (they test parsing).
 - `apps/vein` needs no store handling: its child runner passes `BLOOD_DB` through.
+
+## Exit fix wave
+
+Branch `w2c/up-fix` from `wave-2c` (2fe5422). Every `blood` run used the 0.0.23 binary first on
+`PATH` (`~/.blood/toolchains/v0.0.23`, the lead's notice: the default went back to 0.0.22) and
+`--db <worktree>/.blood/store`, or a store inside a scratch folder deleted after.
+
+Ruling: the generated Dockerfile asks Blood's installer for the pinned version, `sh /tmp/install.sh --version __TOOLCHAIN__`, and keeps `blood toolchain install __TOOLCHAIN__` — with no version the installer installs the latest release, so a future Blood that refuses older pins would break every app's `docker build`; the flag name is from the v0.0.23 installer (`--version VER  Install exact X.Y.Z version`). Conformance fact and a generator test added first (failed, then passed); `examples/blog/Dockerfile` is the real tool's output (`vein new blog --vein-path <worktree>` in a scratch folder), and only that blog file changed — cost if wrong: one installer argument.
+
+Ruling (lead U14, binding; also in the ledger): the install page gives the README's recipe and try-it commands; the rest of `site/` was swept for claims wave 2b made false: the wave lists (`progress.js` `WAVES`, landing page, status page) mark wave 2b built on 2026-12-25 (merge 7497266); three parity rows of wave 2b become built (initialisers, API-only mode, template files; the tooling row "2b · 3" stays building); the changelog entry becomes built with its merge; status words, "Building (wave 2b)" lists and future tense for what shipped become built and present. What wave 2b did not ship is said so rather than marked built: the `sql.unsafe_raw`/`sql.frag` check in `vein check`, association accessors and the migration-list test from generators, `jobs failed`/`retry`/`discard` (generated binaries say "not available"), the first real SMTP run. Wave 3 stays planned (no wave 3 work has started; the status page's heading says "Next: wave 3"). The First Pulse code samples were not re-synced with the regenerated blog; the page now says they come from the hand-written app and may differ — cost if wrong: a status word wrong on a public page.
+
+Ruling: upstream report "`BLOOD_DB` inside the workspace is refused, `--db` with the same path is accepted" added to `plans/upstream.md` as ready to file, reproduced again on 0.0.23 with a one-file package (the message quoted there) — cost if wrong: none.
+
+Ruling: the store rule from U3/U11 is written as durable in `COMMON.md` (Isolation) and `docs/upgrading-blood.md` (step 6): a tool or test that starts `blood` in a temporary folder passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder; never inside the checkout or the workspace, never the default store (0.0.23 never frees default stores) — cost if wrong: none.
+
+Ruling: present-tense 0.0.22 statements re-dated: design R1 ("Pin one release (0.0.22 until wave 2c, 0.0.23 since …)"), P75 ("0.0.22 and 0.0.23 give code no way to read the build mode" — 0.0.23's skill references and `blood map std` show no build-mode query; `dbg` stripping in release builds is no value code can read), contracts 25's presence check (again in 0.0.23, baseline 0 missing) and the two `FieldPatch` types (`blood show --sig` at 0.0.23: both `pub enum FieldPatch<T>`), `reserved.blood`'s header — cost if wrong: a stale sentence.
+
+Ruling: `tools/vein-accept`'s `HOST_TOOLCHAIN` stays a constant, pinned by a test that it equals `workspace.blood`'s `toolchain:` (`steps_tests.blood`, with a parser test) — deriving it from `vein.gen.VEIN_TOOLCHAIN` would give `vein_accept` a dependency on `vein.gen`, an edge contracts 1 does not have. Mutation: the constant set to 0.0.22 fails the new test; restored — cost if wrong: none.

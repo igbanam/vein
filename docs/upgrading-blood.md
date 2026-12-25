@@ -116,6 +116,14 @@ Run every command from the repository root (or any folder under it), with
    delete the old worktrees' entries by hand when disk is short. Done for 0.0.23 (wave 2c,
    2026-12-25): the pin moved, the output `vein check` parses is unchanged, and `VALUE_FLAGS`
    gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`.
+
+   Stores (rulings U3, U11; durable): a tool or test that starts `blood` in a temporary folder
+   passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
+   (for example `<tmp>/stores/<name>` beside `<tmp>/apps/<name>`), so removing the temporary
+   folder frees it. Never a folder inside the checkout or inside the workspace it builds (0.0.23
+   refuses `BLOOD_DB` there, though `--db` is accepted), and never the default store: on 0.0.23
+   default stores under `<cache>/v1/ws/` are never freed. Check `ls ~/.cache/blood/v1/ws | wc -l`
+   before and after a gate run; it must not grow.
 7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
    `plans/upstream/baseline-<new>.json` (the command runs under the workspace pin unless
    `--toolchain` names another, and prints the toolchain it used). Add a dated HANDOVER entry, and put "what changed in

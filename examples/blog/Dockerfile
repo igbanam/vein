@@ -9,9 +9,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl clang git \
  && rm -rf /var/lib/apt/lists/*
 # Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
-# pins.
+# pins, asked for that version (with no version it installs the latest release).
 RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o /tmp/install.sh \
- && sh /tmp/install.sh \
+ && sh /tmp/install.sh --version 0.0.23 \
  && /root/.blood/bin/blood toolchain install 0.0.23
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /app

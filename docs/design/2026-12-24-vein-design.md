@@ -800,7 +800,7 @@ of a query with `filter`, `order`, `limit`, `offset`, `joins`, `select_columns`,
 `pluck`, `ids`, `sum`, `min`, `max`, `average`, `each_batch`, `update_all`, `delete_all`. Scopes
 are functions that return a `Relation`. The method is named `filter` because `where` is a Blood
 keyword. Calling `first` without an order orders by the primary key ascending, the Rails default
-(ruling P75: Blood 0.0.22 gives code no way to read the build mode).
+(ruling P75: Blood 0.0.22 and 0.0.23 give code no way to read the build mode).
 
 **Associations.**
 One-line accessor functions, written by the generator, over three generic helpers:
@@ -1419,7 +1419,7 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 
 | # | Risk | Likelihood | Mitigation |
 |---|---|---|---|
-| R1 | Upstream breaks an API Vein uses (pre-alpha, no compatibility), or a brief cites an API that exists only in the newer checkout. | High | Pin the 0.0.22 release. Check every upstream API against the pinned release, never the checkout. WP-02 writes an inventory test that names each upstream symbol Vein relies on. `tools/vein-upstream` and the procedure in section 10.8 turn each new Blood release into classified findings and upgrade work packages; it runs at the end of every wave, never during one. |
+| R1 | Upstream breaks an API Vein uses (pre-alpha, no compatibility), or a brief cites an API that exists only in the newer checkout. | High | Pin one release (0.0.22 until wave 2c, 0.0.23 since; `workspace.blood` holds the pin). Check every upstream API against the pinned release, never the checkout. WP-02 writes an inventory test that names each upstream symbol Vein relies on. `tools/vein-upstream` and the procedure in section 10.8 turn each new Blood release into classified findings and upgrade work packages; it runs at the end of every wave, never during one. |
 | R2 | A derive or language limit blocks a planned shape. | Medium | Rule C8: fall back to generated visible source. Spikes S5 to S7 run before fan-out. |
 | R3 | Unaudited crypto and TLS reach production users. | Certain if deployed | One seam; loud notices; proxy-terminated TLS in generated deploy config; the audited-backend path is one layer. |
 | R4 | Single-reactor server limits throughput with PostgreSQL. | Medium | Multi-process serving in version 1; spike S4; `shareable` seams kept open. |
