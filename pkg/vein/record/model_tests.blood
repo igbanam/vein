@@ -1,0 +1,103 @@
+namespace vein.record
+
+// The model the write and association tests share. Its `Time` fields carry
+// `sql_type: "BIGINT"` so `create_table_sql` stores them as integers (WP-20a hand-off).
+@derive(sql.Table, Eq, Show, vein.record.Model, vein.model.Named)
+@sql.Table(name: "articles")
+@vein.record.Model(timestamps: true, lock: true, unique: "index_articles_on_slug:slug")
+priv struct Article {
+    pub id: i64
+    pub title: str
+    pub slug: str
+    pub views: i64
+    @sql.Table(sql_type: "BIGINT")
+    pub created_at: Time
+    @sql.Table(sql_type: "BIGINT")
+    pub updated_at: Time
+    pub lock_version: i64
+}
+
+@derive(vein.record.Draft, vein.model.Validate)
+priv struct ArticleDraft {
+    @vein.model.Validate(presence: true)
+    pub title: str
+    pub slug: str
+    pub views: i64
+}
+
+@derive(sql.Patch)
+priv struct ArticlePatch {
+    pub title: std.FieldPatch<str> = .Unchanged
+}
+
+// `vein.model.Validate` does not look through `std.FieldPatch` on 0.0.22 (hand-off to the
+// owner of `vein.model`), so the patch's one rule is written by hand: a title set to "" is blank.
+impl vein.model.Validate for ArticlePatch {
+    fn validate(x: ArticlePatch, mut errors: vein.model.Errors) {
+        if x.title is .Set(title) { errors.presence("title", title) }
+    }
+}
+
+// A model with neither timestamps nor a lock, and two unique indexes.
+@derive(sql.Table, vein.record.Model)
+@sql.Table(name: "handles")
+@vein.record.Model(timestamps: false, unique: "index_handles_on_name:name, index_handles_on_email:email")
+priv struct Handle {
+    pub id: i64
+    pub name: str
+    pub email: str
+    pub lock_version: i64
+}
+
+@derive(vein.record.Draft, vein.model.Validate)
+priv struct HandleDraft {
+    pub name: str
+    pub email: str
+}
+
+test "a model knows its lock, its timestamps and its unique fields" {
+    assert Model.has_timestamps<Article>()
+    assert Model.has_lock<Article>()
+    assert Model.unique_field<Article>("index_articles_on_slug") == .Some("slug")
+    assert Model.unique_field<Article>("nope") is .None
+}
+
+test "a model without a lock answers version zero" {
+    let h = Handle { id: 7, name: "ada", email: "ada@example.com", lock_version: 9 }
+    assert !Model.has_lock<Handle>()
+    assert !Model.has_timestamps<Handle>()
+    assert Model.lock_version(h) == 0
+    assert Model.id(h) == 7
+}
+
+test "a model reads every unique entry, trimmed" {
+    assert Model.unique_field<Handle>("index_handles_on_name") == .Some("name")
+    assert Model.unique_field<Handle>("index_handles_on_email") == .Some("email")
+}
+
+test "a model with a lock answers its row's version" {
+    let a = Article { id: 3, title: "t", slug: "s", views: 0, created_at: Time { ns: 0 }, updated_at: Time { ns: 0 }, lock_version: 4 }
+    assert Model.lock_version(a) == 4
+    assert Model.id(a) == 3
+}
+
+test "the model derive writes all and require" {
+    let r: Relation<Article> = Article.all()
+    assert r.to_query().param_count() == 0
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(Article.create_table_sql(.Sqlite))?
+        assert (try Article.require(1)).err() is .Some(.NotFound)
+    }
+}
+
+test "a draft lists its columns in field order" {
+    assert Draft.columns<ArticleDraft>() == ["title", "slug", "views"]
+}
+
+test "a draft's values are its fields in order" {
+    let values = Draft.values(ArticleDraft { title: "Hello", slug: "hello", views: 3 })?
+    assert values.len() == 3
+    assert values[0].as_str() == .Some("Hello")
+    assert values[1].as_str() == .Some("hello")
+    assert values[2].as_i64() == .Some(3)
+}

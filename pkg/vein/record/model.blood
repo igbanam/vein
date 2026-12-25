@@ -11,8 +11,23 @@ pub struct ModelAttrs {
 }
 
 /// Row metadata beyond `sql.Table`. Requires `Self: sql.Table + sql.Row`.
+///
+/// `@derive(vein.record.Model)` reads `@vein.record.Model(timestamps:, lock:, unique:)` on the
+/// type (`timestamps` defaults to `true`). It refuses, naming what is missing: a type with no
+/// `id: i64` field; `timestamps: true` without `created_at` and `updated_at` of type
+/// `vein.record.Time`; `lock: true` without `lock_version: i64`; a `unique` entry that is not
+/// `index:field`, or that names a field the type lacks. `lock_version(x)` is 0 for a model
+/// without a lock. Entries of `unique` are separated by commas and trimmed.
+///
+/// It also writes `T.all()` (`vein.record.all<T>()`) and `T.require(id)`
+/// (`vein.record.require<T>(id)`).
+///
+/// A `Time` field needs `@sql.Table(sql_type: "BIGINT")` for `T.create_table_sql` and
+/// `check_schema` to agree with the `BIGINT` columns migrations create; this deriver cannot see
+/// another trait's field attributes on 0.0.22, so it does not check.
 @deriver(vein.record.derive_model, attrs: vein.record.ModelAttrs,
-         outputs: ["default", "fn {T}.all", "fn {T}.require"])
+         outputs: ["default", "fn {T}.all", "fn {T}.require"],
+         uses: [vein.record.Relation, vein.record.all, vein.record.require, vein.record.Time, sql.Db, std.Option])
 pub trait Model {
     fn id(x: Self) -> i64
     fn has_timestamps() -> bool
@@ -21,23 +36,220 @@ pub trait Model {
     fn unique_field(index: str) -> Option<str>
 }
 
-// pending: WP-20
+/// The deriver of `Model`.
 @budget(max_steps: 500000)
 pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
-    assert false
-    std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-20" }
+    try {
+        build_model(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// One `unique` entry: the index name and the field it guards.
+priv struct UniqueEntry {
+    index: str
+    field: str
+}
+
+priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = record_fields(s, "vein.record.Model")?
+    let attrs = std.meta.def_attrs(s, s.target)
+    let timestamps = if std.meta.has_attr(attrs, "timestamps")? { std.meta.attr_bool(attrs, "timestamps")? } else { true }
+    let lock = std.meta.attr_bool(attrs, "lock")?
+    let unique_text = std.meta.attr_str(attrs, "unique", "")?
+    let relation = std.meta.declared_use(s, "vein.record.Relation")?
+    let all_fn = std.meta.declared_use(s, "vein.record.all")?
+    let require_fn = std.meta.declared_use(s, "vein.record.require")?
+    let time = std.meta.declared_use(s, "vein.record.Time")?
+    let db = std.meta.declared_use(s, "sql.Db")?
+    let opt = std.meta.declared_use(s, "std.Option")?
+
+    if !has_i64_field(s, fields, "id") {
+        fail record_refusal("id", "vein.record.Model needs an `id: i64` field")
+    }
+    if timestamps {
+        for name in ["created_at", "updated_at"] {
+            if !has_named_field(s, fields, name, time) {
+                fail record_refusal(name, "vein.record.Model with `timestamps: true` needs `created_at: vein.record.Time` and `updated_at: vein.record.Time`; add them or set `timestamps: false`")
+            }
+        }
+    }
+    if lock && !has_i64_field(s, fields, "lock_version") {
+        fail record_refusal("lock_version", "vein.record.Model with `lock: true` needs a `lock_version: i64` field")
+    }
+    let entries = unique_entries(unique_text, fields)?
+
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let relation_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: relation, args: [target_ty] })
+    let i64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 })
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let db_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: db, args: [] })
+
+    let row = std.meta.param(mut b, 0)
+    let id_body = std.meta.field_expr(mut b, row, "id")
+    let timestamps_body = std.meta.bool_lit(mut b, timestamps)
+    let lock_body = std.meta.bool_lit(mut b, lock)
+    let version_body = if lock {
+        let versioned = std.meta.param(mut b, 0)
+        std.meta.field_expr(mut b, versioned, "lock_version")
+    } else {
+        std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: 0 })
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for e in entries {
+        let pat = std.meta.str_pat(mut b, e.index)
+        let name = std.meta.str_lit(mut b, e.field)
+        let some = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [str_ty], variant: "Some", fields: [std.meta.FieldInit { name: "value", value: name }] })
+        arms.push(std.meta.arm(mut b, pat, some))
+    }
+    let none = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [str_ty], variant: "None", fields: [] })
+    let wild = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, wild, none))
+    let index = std.meta.param(mut b, 0)
+    let unique_body = std.meta.match_expr(mut b, index, arms)
+
+    let all_body: std.meta.Expr = quote { $all_fn::<$(target_ty)>() }
+    let id_param = std.meta.param(mut b, 0)
+    let require_call: std.meta.Expr = quote { $require_fn::<$(target_ty)>($id_param) }
+    let require_body: std.meta.Expr = quote { $require_call? }
+
+    std.meta.items(b, [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def,
+            self_type: target_ty,
+            fns: [
+                std.meta.ImplFn { name: "id", overflow: std.meta.OverflowMode.Default, body: id_body },
+                std.meta.ImplFn { name: "has_timestamps", overflow: std.meta.OverflowMode.Default, body: timestamps_body },
+                std.meta.ImplFn { name: "has_lock", overflow: std.meta.OverflowMode.Default, body: lock_body },
+                std.meta.ImplFn { name: "lock_version", overflow: std.meta.OverflowMode.Default, body: version_body },
+                std.meta.ImplFn { name: "unique_field", overflow: std.meta.OverflowMode.Default, body: unique_body },
+            ],
+        },
+        std.meta.Item.Fn {
+            name: "${info.name}.all",
+            params: [],
+            return_type: relation_ty,
+            needs: [],
+            overflow: std.meta.OverflowMode.Default,
+            body: all_body,
+        },
+        std.meta.Item.Fn {
+            name: "${info.name}.require",
+            params: [std.meta.ParamSig { name: "id", ty: i64_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None }],
+            return_type: target_ty,
+            needs: [db_ty],
+            overflow: std.meta.OverflowMode.Default,
+            body: require_body,
+        },
+    ])
+}
+
+/// The `unique` attribute's entries, each `index:field` naming a field of the type.
+priv fn unique_entries(text: str, fields: [std.meta.Field]) -> Vec<UniqueEntry> fails { std.meta.Refused } {
+    let out: Vec<UniqueEntry> = []
+    if std.text.trim(text) == "" { return out }
+    for raw in std.text.split(text, ",") {
+        let entry = std.text.trim(raw)
+        let parts = std.text.split(entry, ":")
+        if parts.len() != 2 {
+            fail record_refusal("", "vein.record.Model `unique` entry `${entry}` is not `index:field`")
+        }
+        let index = std.text.trim(parts[0])
+        let field = std.text.trim(parts[1])
+        if index == "" || field == "" {
+            fail record_refusal("", "vein.record.Model `unique` entry `${entry}` is not `index:field`")
+        }
+        let known = false
+        for f in fields {
+            if f.name == field { known = true }
+        }
+        if !known {
+            fail record_refusal(field, "vein.record.Model `unique` entry `${entry}` names `${field}`, which the type does not have")
+        }
+        out.push(UniqueEntry { index, field })
+    }
+    out
+}
+
+/// Whether the struct has a field `name` of type `i64`.
+priv fn has_i64_field(s: std.meta.Schema, fields: [std.meta.Field], name: str) -> bool {
+    for f in fields {
+        if f.name == name {
+            return std.meta.ty_node(s, f.ty) is .Scalar { kind: .I64 }
+        }
+    }
+    false
+}
+
+/// Whether the struct has a field `name` of the named type `def`.
+priv fn has_named_field(s: std.meta.Schema, fields: [std.meta.Field], name: str, def: std.meta.Def) -> bool {
+    for f in fields {
+        if f.name == name {
+            return match std.meta.ty_node(s, f.ty) {
+                .Named { def: d, args } => d.id == def.id && args.len() == 0
+                _ => false
+            }
+        }
+    }
+    false
+}
+
+/// The fields of the deriving struct; refuses any other target.
+priv fn record_fields(s: std.meta.Schema, derive: str) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        std.meta.DefShape.Struct { fields, .. } => fields
+        _ => fail record_refusal("", "${derive} needs a struct")
+    }
+}
+
+priv fn record_refusal(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
 }
 
 /// The insert shape of a model: column names and values.
-@deriver(vein.record.derive_draft)
+///
+/// `@derive(vein.record.Draft)` goes on the insert struct: `columns()` are its field names in
+/// declaration order; `values(x)` are its fields, in the same order, through `sql.ToVal`. A field
+/// whose type has no `sql.ToVal` is refused by the compiler.
+@deriver(vein.record.derive_draft, uses: [sql.ToVal])
 pub trait Draft {
     fn columns() -> Vec<str>
     fn values(x: Self) -> Vec<sql.Val> fails { sql.Error }
 }
 
-// pending: WP-20
+/// The deriver of `Draft`.
 @budget(max_steps: 500000)
 pub fn derive_draft(s: std.meta.Schema) -> std.meta.DerivePlan {
-    assert false
-    std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-20" }
+    try {
+        build_draft(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_draft(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = record_fields(s, "vein.record.Draft")?
+    let to_val = std.meta.declared_use(s, "sql.ToVal")?
+    let b = std.meta.builder(s)
+    let names: Vec<std.meta.ListItem> = []
+    let values: Vec<std.meta.ListItem> = []
+    for f in fields {
+        let name = std.meta.str_lit(mut b, f.name)
+        names.push(std.meta.ListItem.Value { expr: name })
+        let x = std.meta.param(mut b, 0)
+        let field = std.meta.field_expr(mut b, x, f.name)
+        let converted = std.meta.trait_call(mut b, to_val, "to_val", [std.meta.read_arg(field)])
+        let value = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: converted })
+        values.push(std.meta.ListItem.Value { expr: value })
+    }
+    let columns_body = std.meta.push_expr(mut b, std.meta.ExprNode.List { items: names, clause: .None })
+    let values_body = std.meta.push_expr(mut b, std.meta.ExprNode.List { items: values, clause: .None })
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "columns", overflow: std.meta.OverflowMode.Default, body: columns_body },
+        std.meta.ImplFn { name: "values", overflow: std.meta.OverflowMode.Default, body: values_body },
+    ])
 }

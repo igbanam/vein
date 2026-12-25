@@ -1,0 +1,432 @@
+namespace vein.record
+
+// `articles` from `create_table_sql`, plus its declared unique index.
+priv fn writes_articles() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(Article.create_table_sql(.Sqlite))?
+    sql.exec_script("CREATE UNIQUE INDEX index_articles_on_slug ON articles(slug)")?
+}
+
+// `handles` with its two declared unique indexes and one the model does not declare. Written by
+// hand: the model has no lock, so `lock_version` needs the default `create_table_sql` omits.
+priv fn writes_handles() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE handles (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, lock_version INTEGER NOT NULL DEFAULT 0)")?
+    sql.exec_script("CREATE UNIQUE INDEX index_handles_on_name ON handles(name)")?
+    sql.exec_script("CREATE UNIQUE INDEX index_handles_on_email ON handles(email)")?
+    sql.exec_script("CREATE UNIQUE INDEX index_handles_on_lock_version ON handles(lock_version)")?
+}
+
+priv fn writes_only_taken(kinds: [vein.model.Kind]) -> bool {
+    kinds.len() == 1 && kinds[0] is .Taken
+}
+
+priv fn writes_only_blank(kinds: [vein.model.Kind]) -> bool {
+    kinds.len() == 1 && kinds[0] is .Blank
+}
+
+priv fn hello_draft() -> ArticleDraft {
+    ArticleDraft { title: "Hello", slug: "hello", views: 5 }
+}
+
+priv fn retitle(title: str) -> ArticlePatch {
+    ArticlePatch { title: .Set(title.clone()) }
+}
+
+priv fn writes_views() -> sql.Col<i64> fails { sql.Error } {
+    sql.Col.new<i64>("articles", "views")?
+}
+
+// A draft that lists the primary key.
+@derive(vein.record.Draft, vein.model.Validate)
+priv struct ArticleIdDraft {
+    pub id: i64
+    pub title: str
+    pub slug: str
+    pub views: i64
+}
+
+// A patch that writes the lock column.
+@derive(Copy, sql.Patch, vein.model.Validate)
+priv struct ArticleVersionPatch {
+    pub lock_version: std.FieldPatch<i64> = .Unchanged
+}
+
+// A patch of a model without a lock.
+@derive(sql.Patch, vein.model.Validate)
+priv struct HandlePatch {
+    pub name: std.FieldPatch<str> = .Unchanged
+}
+
+test "create inserts the draft and stamps both times" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let a: Article = create(ArticleDraft { title: "Hello", slug: "hello", views: 0 })?
+        assert a.id == 1
+        assert a.created_at == a.updated_at
+        assert a.created_at.ns == 100_000_000_000
+        assert a.lock_version == 0
+        assert a.title == "Hello"
+    }
+}
+
+test "an invalid draft writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let failed = (try create<Article, ArticleDraft>(ArticleDraft { title: "", slug: "x", views: 0 })).err()
+        assert failed is .Some(.Invalid(errors)) && writes_only_blank(errors.on("title"))
+        assert all<Article>().count()? == 0
+    }
+}
+
+test "a draft that lists a managed column is a usage error and writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let failed = (try create<Article, ArticleIdDraft>(ArticleIdDraft { id: 9, title: "t", slug: "s", views: 0 })).err()
+        assert failed is .Some(.Database(.Usage))
+        assert all<Article>().count()? == 0
+    }
+}
+
+test "a taken slug is an invalid slug, not a database error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _: Article = create(hello_draft())?
+        let failed = (try create<Article, ArticleDraft>(ArticleDraft { title: "Again", slug: "hello", views: 0 })).err()
+        assert failed is .Some(.Invalid(errors)) && writes_only_taken(errors.on("slug"))
+        assert all<Article>().count()? == 1
+    }
+}
+
+test "with several unique indexes only the taken field is blamed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let _: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        sql.exec_script("DROP INDEX index_handles_on_lock_version")?
+        let failed = (try create<Handle, HandleDraft>(HandleDraft { name: "ada", email: "other@example.com" })).err()
+        assert failed is .Some(.Invalid(errors)) && errors.items().len() == 1 && writes_only_taken(errors.on("name"))
+    }
+}
+
+test "with several unique indexes every taken field is blamed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let _: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        let failed = (try create<Handle, HandleDraft>(HandleDraft { name: "ada", email: "ada@example.com" })).err()
+        assert failed is .Some(.Invalid(errors)) && writes_only_taken(errors.on("name")) && writes_only_taken(errors.on("email"))
+    }
+}
+
+test "a violation of an undeclared unique index stays a database error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let _: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        let failed = (try create<Handle, HandleDraft>(HandleDraft { name: "bob", email: "bob@example.com" })).err()
+        assert failed is .Some(.Database(.UniqueViolation))
+    }
+}
+
+test "patch writes only what changed and bumps the version" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let b: Article = patch(a, retitle("Changed"))?
+        assert b.title == "Changed"
+        assert b.views == 5
+        assert b.slug == "hello"
+        assert b.lock_version == 1
+        assert b.created_at == a.created_at
+        assert b.updated_at.ns > a.updated_at.ns
+        assert require<Article>(a.id)? == b
+    }
+}
+
+test "a second patch from the same version is stale and writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        let first: Article = patch(a, retitle("One"))?
+        assert first.lock_version == 1
+        assert (try patch<Article, ArticlePatch>(a, retitle("Two"))).err() is .Some(.Stale)
+        assert require<Article>(a.id)?.title == "One"
+        assert require<Article>(a.id)?.lock_version == 1
+    }
+}
+
+test "an invalid patch writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        let failed = (try patch<Article, ArticlePatch>(a, retitle(""))).err()
+        assert failed is .Some(.Invalid(errors)) && writes_only_blank(errors.on("title"))
+        assert require<Article>(a.id)? == a
+    }
+}
+
+test "an empty patch writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let b: Article = patch(a, ArticlePatch {})?
+        assert b == a
+    }
+    provide { sql.Recorder(.Sqlite), std.sys.Clock.Fixed } {
+        let _ = (try patch<Article, ArticlePatch>(writes_row(), ArticlePatch {})).err()
+        let updates = writes_statements().filter(|s| s.starts_with("UPDATE"))
+        assert updates.len() == 0
+    }
+}
+
+test "a patch that writes a managed column is a usage error and writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        let failed = (try patch<Article, ArticleVersionPatch>(a, ArticleVersionPatch { lock_version: .Set(0) })).err()
+        assert failed is .Some(.Database(.Usage))
+        assert require<Article>(a.id)? == a
+    }
+}
+
+test "a patch to a taken slug is an invalid slug" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _: Article = create(hello_draft())?
+        let other: Article = create(ArticleDraft { title: "Other", slug: "other", views: 0 })?
+        let failed = (try patch<Article, ArticleSlugPatch>(other, ArticleSlugPatch { slug: .Set("hello") })).err()
+        assert failed is .Some(.Invalid(errors)) && writes_only_taken(errors.on("slug"))
+    }
+}
+
+test "patching a missing row without a lock is not found" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let h: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        destroy(h)?
+        let failed = (try patch<Handle, HandlePatch>(h, HandlePatch { name: .Set("bob") })).err()
+        assert failed is .Some(.NotFound)
+    }
+}
+
+test "destroy honours the version" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        let fresh: Article = patch(a, retitle("Fresh"))?
+        assert (try destroy(a)).err() is .Some(.Stale)
+        assert all<Article>().count()? == 1
+        destroy(fresh)?
+        assert all<Article>().count()? == 0
+        assert (try destroy(fresh)).err() is .Some(.Stale)
+    }
+}
+
+test "destroying a missing row without a lock is not found" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let h: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        destroy(h)?
+        assert (try destroy(h)).err() is .Some(.NotFound)
+    }
+}
+
+test "a destroy the database refuses for a reference passes the refusal through" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("PRAGMA foreign_keys = ON")?
+        writes_articles()?
+        sql.exec_script("CREATE TABLE pins (id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE RESTRICT)")?
+        let a: Article = create(hello_draft())?
+        sql.exec_script("INSERT INTO pins (article_id) VALUES (1)")?
+        assert (try destroy(a)).err() is .Some(.Database(.ForeignKeyViolation))
+        assert all<Article>().count()? == 1
+    }
+}
+
+test "require, touch and increment answer not found for a missing row" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let views = writes_views()?
+        assert (try require<Article>(99)).err() is .Some(.NotFound)
+        assert (try touch<Article>(99)).err() is .Some(.NotFound)
+        assert (try increment<Article>(99, views, 1)).err() is .Some(.NotFound)
+    }
+}
+
+test "touch moves updated_at and nothing else" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        touch<Article>(a.id)?
+        let b = require<Article>(a.id)?
+        assert b.updated_at.ns > a.updated_at.ns
+        assert b.created_at == a.created_at
+        assert b.lock_version == a.lock_version
+    }
+}
+
+test "touching a model without timestamps is a usage error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_handles()?
+        let h: Handle = create(HandleDraft { name: "ada", email: "ada@example.com" })?
+        assert (try touch<Handle>(h.id)).err() is .Some(.Database(.Usage))
+    }
+}
+
+test "increment adds in the database" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(ArticleDraft { title: "Hello", slug: "hello", views: 0 })?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        increment<Article>(a.id, writes_views()?, 2)?
+        increment<Article>(a.id, writes_views()?, 2)?
+        let b = require<Article>(a.id)?
+        assert b.views == 4
+        assert b.lock_version == 0
+        assert b.updated_at == a.updated_at
+    }
+}
+
+test "increment refuses a column of another table or a managed column" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let a: Article = create(hello_draft())?
+        let foreign = sql.Col.new<i64>("handles", "views")?
+        let version = sql.Col.new<i64>("articles", "lock_version")?
+        assert (try increment<Article>(a.id, foreign, 1)).err() is .Some(.Database(.Usage))
+        assert (try increment<Article>(a.id, version, 1)).err() is .Some(.Database(.Usage))
+        assert require<Article>(a.id)? == a
+    }
+}
+
+// A patch of the slug, for the unique-violation path of `patch`.
+@derive(sql.Patch, vein.model.Validate)
+priv struct ArticleSlugPatch {
+    pub slug: std.FieldPatch<str> = .Unchanged
+}
+
+// The SQL text of every recorded statement, in order.
+priv fn writes_statements() -> Vec<str> needs { sql.RecorderCtrl } {
+    let out: Vec<str> = []
+    for (text, _) in writes_recorded() {
+        out.push(text.clone())
+    }
+    out
+}
+
+// Every recorded statement, in order, as text and parameters.
+priv fn writes_recorded() -> Vec<(str, Vec<sql.Val>)> needs { sql.RecorderCtrl } {
+    let out: Vec<(str, Vec<sql.Val>)> = []
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Query { sql, params } => { out.push((sql.clone(), params.clone())) },
+            .Exec { sql, params } => { out.push((sql.clone(), params.clone())) },
+            .Returning { sql, params } => { out.push((sql.clone(), params.clone())) },
+            _ => {},
+        }
+    }
+    out
+}
+
+// The row the recorded write tests start from: id 1 at version 3.
+priv fn writes_row() -> Article {
+    Article { id: 1, title: "t", slug: "s", views: 0, created_at: Time { ns: 0 }, updated_at: Time { ns: 0 }, lock_version: 3 }
+}
+
+// Which write a recorded test runs.
+@derive(Copy)
+priv enum WritesCase {
+    Create
+    Patch
+    Destroy
+    Touch
+    Increment
+}
+
+// The statements one write sends on a dialect, under a recorder that answers nothing.
+priv fn writes_sent(case: WritesCase, dialect: sql.Dialect) -> Vec<(str, Vec<sql.Val>)> {
+    provide { sql.Recorder(dialect), std.sys.Clock.Fixed } {
+        match case {
+            .Create => { let _ = (try create<Article, ArticleDraft>(hello_draft())).err() },
+            .Patch => { let _ = (try patch<Article, ArticlePatch>(writes_row(), retitle("x"))).err() },
+            .Destroy => { let _ = (try destroy(writes_row())).err() },
+            .Touch => { let _ = (try touch<Article>(1)).err() },
+            .Increment => {
+                if (try sql.Col.new<i64>("articles", "views")) is .Ok(views) {
+                    let _ = (try increment<Article>(1, views, 2)).err()
+                }
+            },
+        }
+        writes_recorded()
+    }
+}
+
+// Each `?` of a SQLite statement written as PostgreSQL's `$n`.
+priv fn writes_numbered(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for part in std.text.split(text, "?") {
+        if n > 0 { out = out.concat("$").concat("${n}") }
+        out = out.concat(part)
+        n = n + 1
+    }
+    out
+}
+
+priv const WRITES_COLUMNS: str = "\"id\", \"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\""
+
+test "create sends one insert with every value bound" {
+    let text = "INSERT INTO \"articles\" (\"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\") VALUES (?, ?, ?, ?, ?, ?) RETURNING ${WRITES_COLUMNS}"
+    let sqlite = writes_sent(.Create, .Sqlite)
+    assert sqlite.len() == 1
+    assert sqlite[0].0 == text
+    assert sqlite[0].1.len() == 6
+    assert sqlite[0].1[0].as_str() == .Some("Hello")
+    assert sqlite[0].1[5].as_i64() == .Some(0)
+    let postgres = writes_sent(.Create, .Postgres)
+    assert postgres.len() == 1
+    assert postgres[0].0 == writes_numbered(text)
+}
+
+test "patch sends one update guarded by the row's version" {
+    let text = "UPDATE \"articles\" SET \"title\" = ?, \"updated_at\" = ?, \"lock_version\" = ? WHERE \"id\" = ? AND \"lock_version\" = ? RETURNING ${WRITES_COLUMNS}"
+    let sqlite = writes_sent(.Patch, .Sqlite)
+    assert sqlite.len() == 1
+    assert sqlite[0].0 == text
+    assert sqlite[0].1.len() == 5
+    assert sqlite[0].1[0].as_str() == .Some("x")
+    assert sqlite[0].1[2].as_i64() == .Some(4)
+    assert sqlite[0].1[3].as_i64() == .Some(1)
+    assert sqlite[0].1[4].as_i64() == .Some(3)
+    let postgres = writes_sent(.Patch, .Postgres)
+    assert postgres.len() == 1
+    assert postgres[0].0 == writes_numbered(text)
+}
+
+test "destroy sends one delete guarded by the row's version" {
+    let text = "DELETE FROM \"articles\" WHERE \"id\" = ? AND \"lock_version\" = ?"
+    let sqlite = writes_sent(.Destroy, .Sqlite)
+    assert sqlite.len() == 1
+    assert sqlite[0].0 == text
+    assert sqlite[0].1.len() == 2
+    assert sqlite[0].1[1].as_i64() == .Some(3)
+    assert writes_sent(.Destroy, .Postgres)[0].0 == writes_numbered(text)
+}
+
+test "touch sends one update of updated_at" {
+    let text = "UPDATE \"articles\" SET \"updated_at\" = ? WHERE \"id\" = ?"
+    let sqlite = writes_sent(.Touch, .Sqlite)
+    assert sqlite.len() == 1
+    assert sqlite[0].0 == text
+    assert writes_sent(.Touch, .Postgres)[0].0 == writes_numbered(text)
+}
+
+test "increment sends one update that adds in the database" {
+    let text = "UPDATE \"articles\" SET \"views\" = \"views\" + ? WHERE \"id\" = ?"
+    let sqlite = writes_sent(.Increment, .Sqlite)
+    assert sqlite.len() == 1
+    assert sqlite[0].0 == text
+    assert sqlite[0].1.len() == 2
+    assert sqlite[0].1[0].as_i64() == .Some(2)
+    assert writes_sent(.Increment, .Postgres)[0].0 == writes_numbered(text)
+}

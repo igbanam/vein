@@ -1,37 +1,325 @@
 namespace vein.record
 
-// pending: WP-20
+// The write lifecycle. Every statement is one round trip; values travel only as bound
+// parameters, identifiers through `push_ident` or `sql.Update`'s validation. Every `sql.Error`
+// becomes `Error.Database(e)` unless a function's doc names another mapping.
+
+/// Validates `draft` and inserts it with one `INSERT ... RETURNING`, answering the stored row.
+///
+/// An invalid draft is `Invalid(errors)` and nothing is written. A draft that lists `id`,
+/// `created_at`, `updated_at` or `lock_version` is `Database(.Usage)`: those columns are written
+/// here. When the model has timestamps, `created_at` and `updated_at` are both one `Time.now()`;
+/// when it has a lock, `lock_version` is 0.
+///
+/// A unique violation becomes `Invalid` with `Taken` (ruling P74): with one declared unique
+/// index, on its field; with several, on each declared field whose value, as the draft gives it,
+/// already exists (one indexed lookup per field); with none found, `Database(.UniqueViolation)`.
+/// The declared indexes are the table's unique indexes (read from the database on this failure
+/// path) that `Model.unique_field` names. If those reads fail, for example inside a PostgreSQL
+/// transaction the violation aborted, the answer is `Database(.UniqueViolation)`.
+///
+/// `create` does not call `vein.model.Normalize` (the bound has none); the generated `T.create`
+/// normalises before it calls this.
 pub fn create<T: Model + sql.Table + sql.Row, D: Draft + vein.model.Validate>(move draft: D) -> T
     needs { sql.Db, std.sys.Clock } fails { Error } {
-    assert false
-    fail .NotFound
+    validated(draft)?
+    let columns: Vec<str> = Draft.columns<D>()
+    for c in columns {
+        if is_managed(c) {
+            fail Error.Database(sql.Error.Usage)
+        }
+    }
+    let values: Vec<sql.Val> = db_value(try Draft.values(draft))?
+    if Model.has_timestamps<T>() {
+        let now = Time.now()
+        columns.push("created_at")
+        values.push(sql.Val.Int(now.ns))
+        columns.push("updated_at")
+        values.push(sql.Val.Int(now.ns))
+    }
+    if Model.has_lock<T>() {
+        columns.push("lock_version")
+        values.push(sql.Val.Int(0))
+    }
+    let q = render_insert<T>(columns, values)
+    q.returning_one<T>() catch {
+        sql.Error.UniqueViolation => fail taken<T>(columns, values),
+        e => fail Error.Database(e),
+    }
 }
 
-// pending: WP-20
+/// Validates `changes` and writes only the columns they change, with one `UPDATE ... RETURNING`,
+/// answering the stored row.
+///
+/// An invalid patch is `Invalid(errors)` and nothing is written. A patch that writes `id`,
+/// `created_at`, `updated_at` or `lock_version` is `Database(.Usage)`. An empty patch writes
+/// nothing and answers `require(id)`. Otherwise `updated_at` is set to `Time.now()` when the
+/// model has timestamps, and with a lock the statement sets `lock_version` to the row's version
+/// plus one under `WHERE id = ? AND lock_version = ?` (the row's version), so of two patches
+/// from the same version only the first writes. No row back is `Stale` for a model with a lock
+/// (the row changed or went away since it was read) and `NotFound` without. A row at version
+/// `std.i64.MAX` cannot be patched: `Database(.Constraint)`.
+///
+/// A unique violation follows P74 as in `create`, but `patch` has no column list: with one
+/// declared unique index it is `Invalid` with `Taken` on that field; with several it is
+/// `Database(.UniqueViolation)`.
 pub fn patch<T: Model + sql.Table + sql.Row, P: sql.Patch + vein.model.Validate>(row: T, move changes: P) -> T
     needs { sql.Db, std.sys.Clock } fails { Error } {
-    assert false
-    fail .NotFound
+    validated(changes)?
+    let table = sql.Table.table_name<T>()
+    refuse_managed_patch(changes, table)?
+    let u = db_value(try sql.Update.new(table))?
+    db_value(try sql.Patch.apply(changes, mut u))?
+    let id = Model.id(row)
+    if u.set_count() == 0 {
+        return require<T>(id)?
+    }
+    if Model.has_timestamps<T>() {
+        db_value(try u.set("updated_at", sql.Val.Int(Time.now().ns)))?
+    }
+    let lock = Model.has_lock<T>()
+    let version = Model.lock_version(row)
+    if lock {
+        let next = std.i64.checked_add(version, 1) catch { _ => fail Error.Database(sql.Error.Constraint) }
+        db_value(try u.set("lock_version", sql.Val.Int(next)))?
+    }
+    db_value(try u.where_eq(sql.Table.pk_column<T>(), sql.Val.Int(id)))?
+    if lock {
+        db_value(try u.where_eq("lock_version", sql.Val.Int(version)))?
+    }
+    let stored: Option<T> = u.returning_opt<T>() catch {
+        sql.Error.UniqueViolation => fail taken<T>([], []),
+        e => fail Error.Database(e),
+    }
+    match move stored {
+        .Some(found) => found,
+        .None => fail missing_row(lock),
+    }
 }
 
-// pending: WP-20
+/// Deletes the row with one `DELETE ... WHERE id = ?`, plus `AND lock_version = ?` (the row's
+/// version) for a model with a lock. No row deleted is `Stale` with a lock and `NotFound`
+/// without. A foreign key that refuses the delete passes through as
+/// `Database(.ForeignKeyViolation)`.
 pub fn destroy<T: Model + sql.Table>(row: T) needs { sql.Db } fails { Error } {
-    assert false
+    let lock = Model.has_lock<T>()
+    let version: Option<i64> = if lock { .Some(Model.lock_version(row)) } else { .None }
+    let deleted = db_value(try render_delete_row<T>(Model.id(row), version).exec())?
+    if deleted == 0 {
+        fail missing_row(lock)
+    }
 }
 
-// pending: WP-20
+/// The row whose primary key is `id`, or `NotFound`.
 pub fn require<T: Model + sql.Table + sql.Row>(id: i64) -> T needs { sql.Db } fails { Error } {
-    assert false
-    fail .NotFound
+    match all<T>().filter(pk_equals<T>(id)).first()? {
+        .Some(found) => found,
+        .None => fail Error.NotFound,
+    }
 }
 
-// pending: WP-20
+/// Sets `updated_at` to `Time.now()` on the row whose primary key is `id`, and nothing else. A
+/// model without timestamps is `Database(.Usage)`; no such row is `NotFound`.
 pub fn touch<T: Model + sql.Table>(id: i64) needs { sql.Db, std.sys.Clock } fails { Error } {
-    assert false
+    if !Model.has_timestamps<T>() {
+        fail Error.Database(sql.Error.Usage)
+    }
+    let u = db_value(try sql.Update.new(sql.Table.table_name<T>()))?
+    db_value(try u.set("updated_at", sql.Val.Int(Time.now().ns)))?
+    db_value(try u.where_eq(sql.Table.pk_column<T>(), sql.Val.Int(id)))?
+    let changed = db_value(try u.exec())?
+    if changed == 0 {
+        fail Error.NotFound
+    }
 }
 
 /// Atomic `SET column = column + by`.
-// pending: WP-20
+///
+/// One `UPDATE ... SET "column" = "column" + ? WHERE id = ?`; it changes neither `updated_at`
+/// nor `lock_version`. A column of another table, the primary key or a managed column
+/// (`created_at`, `updated_at`, `lock_version`) is `Database(.Usage)`; no such row is
+/// `NotFound`. The sum is the database's: past the 64-bit range PostgreSQL refuses it and
+/// SQLite stores a real, which then reads back as `Database(.Decode)`.
 pub fn increment<T: Model + sql.Table>(id: i64, column: sql.Col<i64>, by: i64) needs { sql.Db } fails { Error } {
-    assert false
+    let name = column.name()
+    if column.table() != sql.Table.table_name<T>() || is_managed(name) || name == sql.Table.pk_column<T>() {
+        fail Error.Database(sql.Error.Usage)
+    }
+    let changed = db_value(try render_increment<T>(id, name, by).exec())?
+    if changed == 0 {
+        fail Error.NotFound
+    }
+}
+
+// `Invalid(errors)` when `x` breaks a rule.
+priv fn validated<V: vein.model.Validate>(x: V) fails { Error } {
+    vein.model.check(x) catch {
+        vein.model.Invalid { errors } => fail Error.Invalid(errors)
+    }
+}
+
+// The columns `vein.record` writes itself.
+priv fn is_managed(column: str) -> bool {
+    column == "id" || column == "created_at" || column == "updated_at" || column == "lock_version"
+}
+
+// No row matched a keyed write: `Stale` under a lock, `NotFound` without.
+priv fn missing_row(lock: bool) -> Error {
+    if lock { Error.Stale } else { Error.NotFound }
+}
+
+// `Database(.Usage)` when the patch writes a managed column: an `Update` that already sets
+// each managed column refuses a second assignment to it.
+priv fn refuse_managed_patch<P: sql.Patch>(changes: P, table: str) fails { Error } {
+    let probe = db_value(try sql.Update.new(table))?
+    for column in ["id", "created_at", "updated_at", "lock_version"] {
+        db_value(try probe.set(column, sql.Val.Null))?
+    }
+    db_value(try sql.Patch.apply(changes, mut probe))?
+}
+
+// The error a unique violation becomes (ruling P74). `columns` and `values` are the insert's,
+// empty for a patch.
+priv fn taken<T: Model + sql.Table>(columns: [str], values: [sql.Val]) -> Error needs { sql.Db } {
+    let violation = Error.Database(sql.Error.UniqueViolation)
+    let fields = match try declared_unique_fields<T>() {
+        .Ok(found) => found,
+        .Err(_) => return violation,
+    }
+    if fields.len() == 1 {
+        let errors = vein.model.Errors.new()
+        for field in fields {
+            errors.insert(field, .Taken)
+        }
+        return Error.Invalid(errors)
+    }
+    let errors = vein.model.Errors.new()
+    let at: u64 = 0
+    for column in columns {
+        if at < values.len() && fields.contains(column) {
+            match try value_exists<T>(column, values[at]) {
+                .Ok(true) => errors.insert(column, .Taken),
+                .Ok(false) => {},
+                .Err(_) => return violation,
+            }
+        }
+        at = at + 1
+    }
+    if errors.is_empty() { violation } else { Error.Invalid(errors) }
+}
+
+// The fields of the table's unique indexes that the model declares, each once.
+priv fn declared_unique_fields<T: Model + sql.Table>() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let fields: Vec<str> = []
+    for index in sql.column<str>(render_unique_indexes(sql.Table.table_name<T>())?)? {
+        if Model.unique_field<T>(index) is .Some(field) {
+            if !fields.contains(field) {
+                fields.push(field)
+            }
+        }
+    }
+    fields
+}
+
+// The names of a table's unique indexes, for the running dialect; another dialect is `Usage`.
+// SQLite answers the indexes written with `CREATE UNIQUE INDEX` (`sql.sqlite` refuses
+// `pragma_index_list`); the unnamed indexes of inline `UNIQUE` constraints are never declared.
+priv fn render_unique_indexes(table: str) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let b = sql.begin(1, 128)
+    match sql.Db.dialect() {
+        .Sqlite => b.lit("SELECT name FROM sqlite_master WHERE type = 'index' AND sql LIKE 'CREATE UNIQUE INDEX%' AND tbl_name = ")
+        .Postgres => b.lit("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexdef LIKE 'CREATE UNIQUE INDEX%' AND tablename = ")
+        _ => fail sql.Error.Usage
+    }
+    b.val(table)
+    b.finish()
+}
+
+// Whether some row of `T` has `value` in `column`: `SELECT 1 FROM t WHERE "column" = ? LIMIT ?`.
+priv fn value_exists<T: sql.Table>(column: str, value: sql.Val) -> bool needs { sql.Db } fails { sql.Error } {
+    let b = sql.begin(2, 48)
+    b.lit("SELECT 1 FROM ")
+    b.push_ident(sql.Table.table_name<T>())
+    b.lit(" WHERE ")
+    b.push_ident(column)
+    b.lit(" = ")
+    b.push_val(value.clone())
+    b.lit(" LIMIT ")
+    b.val(1i64)
+    b.finish().scalar_opt<i64>()? is .Some
+}
+
+// `"table"."pk" = ?`.
+priv fn pk_equals<T: sql.Table>(id: i64) -> sql.Query {
+    let b = sql.begin(1, 8)
+    b.push_query(pk_of<T>())
+    b.lit(" = ")
+    b.val(id)
+    b.finish()
+}
+
+// `INSERT INTO "t" ("c1", ...) VALUES (?, ...) RETURNING <T's columns>`, or `DEFAULT VALUES`
+// when there are no columns.
+priv fn render_insert<T: sql.Table>(columns: [str], values: [sql.Val]) -> sql.Query {
+    let b = sql.begin(values.len(), 64)
+    b.lit("INSERT INTO ")
+    b.push_ident(sql.Table.table_name<T>())
+    if columns.is_empty() {
+        b.lit(" DEFAULT VALUES")
+    } else {
+        b.lit(" (")
+        let first = true
+        for c in columns {
+            if !first { b.lit(", ") }
+            b.push_ident(c)
+            first = false
+        }
+        b.lit(") VALUES (")
+        first = true
+        for v in values {
+            if !first { b.lit(", ") }
+            b.push_val(v.clone())
+            first = false
+        }
+        b.lit(")")
+    }
+    b.lit(" RETURNING ")
+    b.push_query(sql.Table.cols<T>())
+    b.finish()
+}
+
+// `DELETE FROM "t" WHERE "pk" = ?`, plus `AND "lock_version" = ?` when `version` is given.
+priv fn render_delete_row<T: sql.Table>(id: i64, version: Option<i64>) -> sql.Query {
+    let b = sql.begin(2, 48)
+    b.lit("DELETE FROM ")
+    b.push_ident(sql.Table.table_name<T>())
+    b.lit(" WHERE ")
+    b.push_ident(sql.Table.pk_column<T>())
+    b.lit(" = ")
+    b.val(id)
+    if version is .Some(v) {
+        b.lit(" AND ")
+        b.push_ident("lock_version")
+        b.lit(" = ")
+        b.val(v)
+    }
+    b.finish()
+}
+
+// `UPDATE "t" SET "c" = "c" + ? WHERE "pk" = ?`.
+priv fn render_increment<T: sql.Table>(id: i64, column: str, by: i64) -> sql.Query {
+    let b = sql.begin(2, 48)
+    b.lit("UPDATE ")
+    b.push_ident(sql.Table.table_name<T>())
+    b.lit(" SET ")
+    b.push_ident(column)
+    b.lit(" = ")
+    b.push_ident(column)
+    b.lit(" + ")
+    b.val(by)
+    b.lit(" WHERE ")
+    b.push_ident(sql.Table.pk_column<T>())
+    b.lit(" = ")
+    b.val(id)
+    b.finish()
 }
