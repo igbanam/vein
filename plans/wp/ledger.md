@@ -338,3 +338,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1 (security review): CSRF exemption by whole path segment; signed/encrypted cookies under one constant purpose `vein.web.cookie` with the length-prefixed name in the payload (lead W2-11); signed cookies expire from `max_age`; overflow queues a session-cookie removal.
 - Deferred minors (wave exit): `expiry_of` multiplies an app-set `max_age` unchecked (huge values trap); stale purpose doc at `services.blood:33`; fuzz never reaches sealing (upstream.md); bundled multi-fact tests.
 - Review: task review approved; security review two Important fixed in round 1 (sonnet); security re-review clean. Gates: web 63/63, blog 6/6, fuzz 60 s, 11 mutations caught.
+
+## WP-27 (wave 2a Task 12: vein.job queues, fenced claims and the worker)
+
+- Rulings in `plans/wp/WP-27.md`, accepted (see the note for the full list): the `ON CONFLICT` target names the partial index predicate; `max_attempts` returned by the claim; `Id.parse` refuses a leading zero and more than 19 bytes; queue failure paths never mask the job's own failure.
+- Lead W2-15: Blood 0.0.22 cannot catch a callback's open `fails E` in a generic function, so `work` records the retry and returns `E`; callers (the generated `jobs work`, WP-2A; the example app, WP-03b) restart it. Lead W2-16: a job failed for good frees its dedup key.
+- Fix round 1 (minors from two approving reviews): leases clamped to [1 s, 24 h]; queue/key over 255 bytes refused in `enqueue`; control bytes stripped from logged job names; failed retry writes logged at Warn; memory claim applies `max_attempts`.
+- Deferred minors: PostgreSQL statements unrun (WP-3A); SQLite one-second lease resolution (documented); `queue` log field names the claimed-from list; 255-byte caps only in `enqueue` (not `Queue.push`); 17 upstream symbols for the exit.
+- Review: task review approved; integrity review approved; minors round re-reviewed clean. Gates: job 89/89, fuzz 60 s, gate 5 tape blocked, 6 mutations + model mutant caught.
