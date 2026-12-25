@@ -117,7 +117,9 @@ function escaping(stage, article) {
   const code = article.querySelector('[data-template]');
   const lines = code.textContent.split('\n');
 
-  const update = () => {
+  const update = ({ quiet = false } = {}) => {
+    // The first paint is silent: a live region speaks only after the visitor acts.
+    const tell = (t) => { if (!quiet) say(status, t); };
     const pos = radios.find((r) => r.checked)?.value ?? 'text';
     const { line, model } = POSITIONS[pos];
     const value = input.value;
@@ -132,7 +134,7 @@ function escaping(stage, article) {
       outHtml.textContent = 'nothing: the template does not compile';
       outHtml.parentElement.classList.add('is-void');
       errorText.textContent = `${TEMPLATE_PATH}:3: ${r.reason}`;
-      say(status, 'Refused when the template compiles: a hole in an onclick attribute would run code.');
+      tell('Refused when the template compiles: a hole in an onclick attribute would run code.');
       return;
     }
     outHtml.parentElement.classList.remove('is-void');
@@ -141,24 +143,24 @@ function escaping(stage, article) {
     const shown = value === '' ? '(empty)' : value;
     if (pos === 'text') {
       render.replaceChildren(el('p', { class: 'preview__h1', text: shown }));
-      say(status, 'Element text: escaped, so the title shows exactly as typed and nothing runs.');
+      tell('Element text: escaped, so the title shows exactly as typed and nothing runs.');
     } else if (pos === 'title') {
       const h = el('p', { class: 'preview__h1', text: 'Post' });
       h.setAttribute('title', value);
       render.replaceChildren(h, el('p', { class: 'preview__meta' }, 'hover text: ', el('code', { text: shown })));
-      say(status, 'Attribute: escaped, so the value cannot close its quote or open a tag.');
+      tell('Attribute: escaped, so the value cannot close its quote or open a tag.');
     } else {
       const target = r.dropped ? null : value;
       render.replaceChildren(
         el('p', { class: 'preview__link', text: 'Read' }),
         el('p', { class: 'preview__meta' }, target === null ? 'links nowhere: the value was dropped' : 'links to: ', target === null ? null : el('code', { text: target || '(this page)' })),
       );
-      say(status, r.dropped ? `URL: ${r.reason}.` : 'URL: escaped, and relative, http, https and mailto links pass.');
+      tell(r.dropped ? `URL: ${r.reason}.` : 'URL: escaped, and relative, http, https and mailto links pass.');
     }
   };
   input.addEventListener('input', update);
   for (const r of radios) r.addEventListener('change', update);
-  update();
+  update({ quiet: true });
 }
 
 // ---------- 2. Routes that cannot rot ----------
@@ -175,7 +177,7 @@ function routes(stage, article) {
   let lastParams = ['id'];
   const announce = debounce((t) => say(status, t), 350);
 
-  const update = () => {
+  const update = ({ quiet = false } = {}) => {
     const path = input.value;
     const deleted = del.getAttribute('aria-pressed') === 'true';
     const info = routeInfo(path);
@@ -212,11 +214,11 @@ function routes(stage, article) {
     if (problem) {
       errorText.textContent = problem;
       url.textContent = 'does not compile';
-      announce(`Compile error: ${problem}`);
+      if (!quiet) announce(`Compile error: ${problem}`);
     } else {
       const answer = routeUrl('/posts', path, { [params[0]]: 42 });
       url.textContent = answer;
-      announce(`Posts.Url.edit(post.id) answers ${answer}`);
+      if (!quiet) announce(`Posts.Url.edit(post.id) answers ${answer}`);
     }
   };
   input.addEventListener('input', update);
@@ -225,7 +227,7 @@ function routes(stage, article) {
     input.disabled = del.getAttribute('aria-pressed') === 'true';
     update();
   });
-  update();
+  update({ quiet: true });
 }
 
 // ---------- 3. Three shapes of a model ----------
@@ -243,7 +245,7 @@ function shapes(stage) {
   const status = stage.querySelector('[data-status]');
   const announce = debounce((t) => say(status, t), 350);
 
-  const update = () => {
+  const update = ({ quiet = false } = {}) => {
     const pairs = [['post[title]', title.value], ['post[body]', body.value]];
     if (smuggle.checked) pairs.push(['post[admin]', 'true']);
     const encoded = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v).replace(/%20/g, '+')}`).join('&');
@@ -265,11 +267,11 @@ function shapes(stage) {
     }
     ignoredBox.classList.toggle('has-keys', ignored.length > 0);
     const decoded = ignored.length ? `Decoded title and body; ${ignored.join(', ')} was never read.` : 'Decoded title and body.';
-    announce(problem ? `${decoded} The title is ${problem === 'Blank' ? 'blank' : 'over 120 characters'}, so the draft is invalid.` : decoded);
+    if (!quiet) announce(problem ? `${decoded} The title is ${problem === 'Blank' ? 'blank' : 'over 120 characters'}, so the draft is invalid.` : decoded);
   };
   for (const c of [title, body]) c.addEventListener('input', update);
   smuggle.addEventListener('change', update);
-  update();
+  update({ quiet: true });
 }
 
 // ---------- 4. Effects you can read ----------
@@ -494,7 +496,7 @@ function budget(stage, article) {
     meter.dataset.state = failed ? 'over' : n ? 'ok' : 'idle';
     count.textContent = `${Math.min(n, BUDGET + 1)} / ${BUDGET}`;
   };
-  const finish = (mode) => {
+  const finish = (mode, quiet = false) => {
     const n = queryCount(mode, ROWS);
     const res = budgetResult(n, BUDGET);
     fill(Math.min(n, BUDGET + 1), !res.ok);
@@ -502,13 +504,13 @@ function budget(stage, article) {
     ok.hidden = !res.ok;
     if (res.ok) {
       ok.textContent = `200 · ${res.message}`;
-      say(status, `Preload: the page answers with ${res.message}.`);
+      if (!quiet) say(status, `Preload: the page answers with ${res.message}.`);
     } else {
       errorText.textContent = `GET /posts: ${res.message}; one post at a time would have sent ${n}`;
-      say(status, `One post at a time: ${res.message}. The request fails.`);
+      if (!quiet) say(status, `One post at a time: ${res.message}. The request fails.`);
     }
   };
-  const run = async (animate) => {
+  const run = async (animate, quiet = false) => {
     const id = ++runId;
     const mode = radios.find((r) => r.checked)?.value ?? 'each';
     paint(mode);
@@ -522,11 +524,11 @@ function budget(stage, article) {
         await wait(45);
       }
     }
-    if (id === runId) finish(mode);
+    if (id === runId) finish(mode, quiet);
   };
   for (const r of radios) r.addEventListener('change', () => run(true));
   stage.querySelector('[data-run]').addEventListener('click', () => run(true));
-  run(false);
+  run(false, true);
 }
 
 // ---------- 7. Tests read like a visit ----------
