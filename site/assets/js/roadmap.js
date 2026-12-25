@@ -163,8 +163,9 @@ export function renderParity(host) {
           el('th', { scope: 'row', class: 'parity-row__feature' },
             r.feature, r.note ? el('span', { class: 'parity-row__note', text: r.note }) : null),
           el('td', { class: 'parity-row__vein' }, el('code', { text: r.vein })),
-          el('td', { class: 'parity-row__wave' },
-            el('span', { class: 'parity-row__label', 'aria-hidden': 'true', text: 'Wave ' }), r.wave),
+          el('td', { class: /^\d/.test(r.wave) ? 'parity-row__wave' : 'parity-row__wave is-none' },
+            /^\d/.test(r.wave) ? el('span', { class: 'parity-row__label', 'aria-hidden': 'true', text: 'Wave ' }) : null,
+            r.wave),
           el('td', { class: 'parity-row__status' }, badge(r.status)))))));
     body.replaceChildren(table);
   }
