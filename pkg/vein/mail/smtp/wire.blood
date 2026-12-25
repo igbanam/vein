@@ -1,0 +1,63 @@
+namespace vein.mail.smtp
+
+/// The connection to one SMTP server, as the conversation sees it (ruling P71). Tests provide a
+/// scripted layer; `Wire.Tcp` is the real one.
+priv service Wire {
+    /// Sends `bytes` as they are.
+    fn send(bytes: [u8]) fails { vein.mail.Error }
+    /// One reply line without its line end; `Timeout` or `Transport`.
+    fn line() -> str fails { vein.mail.Error }
+    /// Upgrades this connection to TLS, verifying the server's certificate against `host`.
+    fn secure(host: str) fails { vein.mail.Error }
+    /// True once `secure` succeeded.
+    fn is_secure() -> bool
+}
+
+/// The longest line the inbox holds before refusing it: a reply line and its CRLF.
+priv const INBOX_LINE_MAX: u64 = 4098
+
+/// Bytes read from the server and not yet taken as lines. Lines are taken from `start`; the
+/// buffer is compacted once the taken part passes half of it, so reading is linear.
+priv struct Inbox {
+    priv bytes: Vec<u8>
+    priv start: u64
+}
+
+/// An empty inbox.
+priv fn inbox_new() -> Inbox {
+    Inbox { bytes: [], start: 0 }
+}
+
+/// Adds bytes read from the server.
+priv fn inbox_push(mut i: Inbox, bytes: [u8]) {
+    for b in bytes { i.bytes.push(b) }
+}
+
+/// True when no byte is waiting.
+priv fn inbox_is_empty(i: Inbox) -> bool {
+    i.start >= i.bytes.len()
+}
+
+/// The next whole line without its line end (LF, or CRLF), or `.None` when its end has not
+/// arrived. A line over 4,098 bytes, ended or not, or one that is not UTF-8, is `Transport`.
+priv fn inbox_next_line(mut i: Inbox) -> Option<str> fails { vein.mail.Error } {
+    let n = i.bytes.len()
+    let at = i.start
+    let end: Option<u64> = loop (k: u64 = at) {
+        if k >= n || k - at > INBOX_LINE_MAX { break .None }
+        if i.bytes.get_cloned(k) == .Some(10) { break .Some(k) }
+        continue(k + 1)
+    }
+    let .Some(lf) = end else {
+        if n - at > INBOX_LINE_MAX { fail .Transport }
+        return .None
+    }
+    let stop = if lf > at && i.bytes.get_cloned(lf - 1) == .Some(13) { lf - 1 } else { lf }
+    let line = try { std.text.from_utf8_slice(i.bytes[at..stop])? } catch { std.Malformed { .. } => fail .Transport }
+    i.start = lf + 1
+    if i.start * 2 > n {
+        i.bytes = i.bytes.slice(i.start, n)
+        i.start = 0
+    }
+    .Some(line)
+}

@@ -1,0 +1,129 @@
+namespace vein.mail.smtp
+
+// Server replies (RFC 5321 4.2): one or more lines `NNN-text` ending with `NNN text`. Nothing a
+// server says is kept beyond its code and, for `EHLO`, the extensions it names; no server text
+// reaches an error or a log.
+
+/// The longest reply line read, without its line end.
+priv const REPLY_LINE_MAX: u64 = 4096
+
+/// The most lines one reply may have.
+priv const REPLY_LINES_MAX: u64 = 100
+
+/// One server reply: its code and the text of each line after the code and separator.
+priv struct Reply {
+    priv code: u16
+    priv lines: Vec<str>
+}
+
+/// What a server offered in its `EHLO` reply. `size` 0 means no limit was given.
+priv struct Extensions {
+    priv starttls: bool
+    priv auth_plain: bool
+    priv auth_login: bool
+    priv size: u64
+}
+
+/// One reply line, read: its code, whether it ends the reply, and its text.
+priv struct ReplyLine {
+    priv code: u16
+    priv last: bool
+    priv text: str
+}
+
+/// Reads one line of a reply. A line over 4,096 bytes, a code that is not three digits starting
+/// 1 to 5, or a code followed by anything but a space, a hyphen or the line end is `Transport`.
+priv fn read_reply_line(line: str) -> ReplyLine fails { vein.mail.Error } {
+    let n = line.len()
+    if n > REPLY_LINE_MAX || n < 3 { fail .Transport }
+    let d0 = line.byte(0)
+    let d1 = line.byte(1)
+    let d2 = line.byte(2)
+    if d0 < '1' || d0 > '5' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { fail .Transport }
+    let code: u16 = (d0 - '0').to_u16() * 100 + (d1 - '0').to_u16() * 10 + (d2 - '0').to_u16()
+    if n == 3 { return ReplyLine { code, last: true, text: "" } }
+    let sep = line.byte(3)
+    if sep != ' ' && sep != '-' { fail .Transport }
+    let data = std.bytes.of_str(line)
+    let text = std.text.from_utf8_slice(data[4..n]) ?? ""
+    ReplyLine { code, last: sep == ' ', text }
+}
+
+/// Adds `line` to the reply being read in `r`; true when the reply is complete. More than 100
+/// lines, or lines with different codes, is `Transport`.
+priv fn add_reply_line(mut r: Reply, line: str) -> bool fails { vein.mail.Error } {
+    if r.lines.len() >= REPLY_LINES_MAX { fail .Transport }
+    let l = read_reply_line(line)?
+    if !r.lines.is_empty() && l.code != r.code { fail .Transport }
+    r.code = l.code
+    r.lines.push(l.text)
+    l.last
+}
+
+/// Reads one reply from `Wire`.
+priv fn read_reply() -> Reply needs { Wire } fails { vein.mail.Error } {
+    let r = Reply { code: 0, lines: [] }
+    while !add_reply_line(mut r, Wire.line()?)? {}
+    r
+}
+
+/// Reads one whole reply from `bytes` (each line ended by CRLF); bytes after it are `Transport`.
+/// The pure twin of `read_reply`, for tests and fuzzing.
+priv fn parse_reply(bytes: [u8]) -> Reply fails { vein.mail.Error } {
+    let r = Reply { code: 0, lines: [] }
+    let n = bytes.len()
+    let start: u64 = 0
+    let done = false
+    let i: u64 = 0
+    while i + 1 < n {
+        if byte_at(bytes, i) == 13 && byte_at(bytes, i + 1) == 10 {
+            if done { fail .Transport }
+            if i - start > REPLY_LINE_MAX { fail .Transport }
+            let line = try { std.text.from_utf8_slice(bytes[start..i])? } catch { std.Malformed { .. } => fail .Transport }
+            done = add_reply_line(mut r, line)?
+            start = i + 2
+            i = start
+        } else {
+            if i - start > REPLY_LINE_MAX { fail .Transport }
+            i += 1
+        }
+    }
+    if !done || start != n { fail .Transport }
+    r
+}
+
+/// The extensions named in an `EHLO` reply. The first line greets and names none; names are
+/// read in any case; `AUTH=` is read as `AUTH`; a `SIZE` without a number that fits is no limit.
+priv fn extensions_of(r: Reply) -> Extensions {
+    let e = Extensions { starttls: false, auth_plain: false, auth_login: false, size: 0 }
+    let first = true
+    for line in r.lines {
+        if first {
+            first = false
+            continue
+        }
+        let words = std.text.ascii_upper_str(line).replace("=", " ").split(" ")
+        let name = words.get_cloned(0) ?? ""
+        if name == "STARTTLS" {
+            e.starttls = true
+        } else if name == "AUTH" {
+            for w in words {
+                if w == "PLAIN" { e.auth_plain = true }
+                if w == "LOGIN" { e.auth_login = true }
+            }
+        } else if name == "SIZE" {
+            e.size = std.num.parse_u64(words.get_cloned(1) ?? "") ?? 0
+        }
+    }
+    e
+}
+
+/// True for a success code (2xx).
+priv fn is_success(code: u16) -> bool {
+    code >= 200 && code < 300
+}
+
+/// The byte of `b` at `i`, or 0 past its end.
+priv fn byte_at(b: [u8], i: u64) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
