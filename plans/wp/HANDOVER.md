@@ -40,3 +40,8 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 
 - Owner: merge `wave-1` into `release`. Merged at `f7da17c`; gates on `release`: 983/983, lint 0, vein-check 0 (pending 186), probes match. `wave-1` deleted.
 - Still open for the owner: go-ahead for wave 2a and confirmation of W1-16, W1-21, W1-22 and the zone symlink limit (STATE item 5).
+
+## 2026-12-25 — wave 1 choices confirmed; wave 2a on hold
+
+- Owner confirmed W1-16, W1-21, W1-22 and the zone symlink limit.
+- Owner: hold wave 2a; the repository folder is being renamed (design D9). Nothing in the repository depends on the folder name; no worktrees exist.

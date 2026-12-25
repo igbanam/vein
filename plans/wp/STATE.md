@@ -34,7 +34,8 @@ Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C
 2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
 3. O7 — spend or time limit (none assumed).
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
-5. Wave 1 checkpoint — merged into `release` on the owner's instruction (2026-12-25). Still open: go-ahead for wave 2a; confirm W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse uncountable names; a `NewsIndex`-style service is an owner call for WP-38), W1-22 (`sign`/`encrypt` fail above 1 MiB), and the zone symlink limit (alias zones such as `UTC` on Linux).
+5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
+6. Wave 2a — on hold at the owner's request (2026-12-25) while the repository folder is renamed (D9: `blood-rails` → `vein`). Resume with the wave 2a plan.
 
 ## 7. Open items carried into later waves
 
