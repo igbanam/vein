@@ -36,6 +36,7 @@ Next: the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`)
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
 6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
+7. DONE — wave 2a checkpoint (2026-12-25): the owner said "merge the wave"; W2-34 kept for now, its concerns recorded as a TODO in section 7.
 
 ## 7. Open items carried into later waves
 
@@ -51,3 +52,4 @@ Next: the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`)
 - LEAD before wave 2: naming consistency (`vein.job.WorkerConfig` vs `Config`; three wrapped-error styles); keyed-crypto rule does not follow `use` aliases; vein-check and vein-upstream parsers duplicated (P51); baseline capture cannot record non-`pub` service operations.
 - LEAD at the wave 1 upgrade: a rehearsal against an old toolchain shows "predates it; re-record" for symbols that toolchain never had; grant findings are Unrouted (LEAD routes them).
 - Wave 2a parked minors (W2-40; wave 2b): `vein.assets.build` leaves a `.tmp` when `close` fails, and its doc says an existing file keeps its mode (rename replaces it with 0644); `finish_early` doc says a request id up to 200 characters (64); the out-of-order migration check runs before the migrator lock; the 413 measures only a buffered body. Other wave 2a deferred minors are in `plans/wp/ledger.md` per WP.
+- TODO (owner, 2026-12-25; W2-34 revisit): `Time.from_val` reads a canonical decimal `.Text`, so a `Time` column created as TEXT (from `T.create_table_sql()` without `@sql.Table(sql_type: "BIGINT")`) stays readable — but text sorts lexically (18- vs 19-digit and negative values order wrongly) and SQLite compares the bound integer as text, so `ORDER BY`/range queries on such a column are silently wrong. Planned fix: make `from_val` strict again; add a Model-aware schema check that reports a timestamp column that is not integer-class; the WP-2A generator always emits the `BIGINT` attribute; file an upstream request for a way for a custom type to declare its SQL column type (`sql` has no hook; `sql.Val` has no timestamp variant, so native `timestamptz` also needs upstream work).
