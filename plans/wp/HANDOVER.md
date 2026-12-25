@@ -27,3 +27,11 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Owner: go-ahead for wave 1; wave 0 design changes confirmed.
 - Owner: the base branch is `release` (versions are tags); `main` dropped. Wave 0 merged into `release` at `5981ff9` (239/239, lint 0, vein-check 0).
 - Owner: worktrees are removed as soon as their work is accepted into the release line. All 24 wave 0 worktrees and their branches removed; `wave-0` deleted after merge.
+
+## 2026-12-25 — wave 1 complete
+
+- Merged on `wave-1`: vein.inflect, vein.crypto, vein.html, vein.mime, vein.dom (parser and sanitiser), vein.i18n, vein.zone, the kernel, vein.model, vein.cache, vein.gen plans, vein.template; vein-check rules for `Keys.Fixed` and reserved purposes; 175 upstream symbols tracked and the 0.0.22 baseline re-recorded.
+- Security reviews found and fixed: a URL scheme closed by a literal colon after a hole, code-loading attributes accepting holes, a reserved-purpose oracle, two parser DoS paths (quadratic text join; size × depth implied ends) and a hash-flooding path, header-name injection, decoded words carrying CR/LF, sniff evasion, part swallowing with a ':' boundary, `class` UI redress.
+- Seam changes this wave (lead rulings, contracts updated): P55 mac_matches, P56 MasterKey.wipe, P58 JobRef, P59 end_of_month/load_or_utc, W1-13 validate:/Errors.absorb (P60 superseded), W1-22 sign/encrypt fail above 1 MiB.
+- Trunk green at `ccddec6`: 983/983, lint 0, vein-check 0, pending 186, probes match. `blood update`: 0.0.22 current.
+- Waiting for the owner's go-ahead for wave 2a (D8); then `wave-1` merges into `release`.
