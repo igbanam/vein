@@ -365,3 +365,26 @@ Ready to file.
   until a Vein value type (like `vein.record.Time`) or upstream support exists (recorded in
   `plans/wp/WP-2A-open.md` for Task 5).
 - Ruling: WP-2A-open note.
+
+## `http.ApiContract` drops a mounted service's name (WP-2A-routes)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `blood show --sig http.EndpointContract` — `operation` is the bare operation name;
+  `http.internal.mount_endpoints` folds a mounted child service's endpoints into the root's
+  `ApiContract` without the child's name, and `ApiContract.name` is only the root's.
+- Wanted: the owning service's name on each `EndpointContract` (or the mount path), so a route
+  table can print `posts.show` as Rails does.
+- Vein: `vein.web.routes_text` prints the bare operation name (ruling in `plans/wp/WP-2A-routes.md`).
+
+## `http.openapi` takes no title or version (WP-2A-routes)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `http.openapi` / `http.ApiContract.openapi` always write `info.title = "API"` and
+  `info.version = "1.0.0"`.
+- Wanted: title and version parameters (or an `info` argument).
+- Vein: `vein.web.routes_openapi` parses upstream's JSON, rewrites the two `info` members and
+  re-encodes with `std.json.encode` (ruling in `plans/wp/WP-2A-routes.md`).
