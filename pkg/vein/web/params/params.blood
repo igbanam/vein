@@ -21,7 +21,8 @@ pub struct ParamLimits {
     pub max_depth: u64 = 8
     /// The most pairs, query and body together (a multipart part is a pair); more answers 400.
     pub max_keys: u64 = 1_000
-    /// The longest body, in bytes; longer answers 413.
+    /// The longest body, in bytes; longer answers 413. It bounds the query string too,
+    /// separately: a query longer than this answers 414.
     pub max_bytes: u64 = 8_388_608
 }
 
@@ -99,8 +100,8 @@ priv fn form_pair_count(data: [u8]) -> u64 {
 
 /// Adds one pair, refusing a key deeper than `limits.max_depth`.
 priv fn add_pair(mut pairs: Vec<Pair>, key: str, move leaf: Leaf, limits: ParamLimits) fails { Error } {
-    let steps = key_steps(key)
-    if steps.len() - 1 > std.num.min(limits.max_depth, DEPTH_CEILING) {
+    let depth = std.num.min(limits.max_depth, DEPTH_CEILING)
+    let .Some(steps) = key_steps(key, depth) else {
         fail .BadParams { issues: [TOO_DEEP] }
     }
     pairs.push(Pair { steps, leaf })
@@ -111,7 +112,7 @@ priv fn add_pair(mut pairs: Vec<Pair>, key: str, move leaf: Leaf, limits: ParamL
 /// nothing). A body value replaces a query value at the same path.
 ///
 /// Limits come from `Current.param_limits()` and are checked before the tree is built: a body
-/// longer than `max_bytes` answers 413; more than `max_keys` pairs (query and body together) or a
+/// longer than `max_bytes` answers 413, a query longer than that 414; more than `max_keys` pairs (query and body together) or a
 /// key nested deeper than `max_depth` answers 400. Any issue answers 400: for a JSON request
 /// `{"status": 400, "code": "bad_params", "errors": [...]}`, otherwise the issues as text lines.
 /// Issues name paths, never values. Each call parses the request again: call it once per action.
@@ -123,7 +124,11 @@ pub fn params<T: Params>(req: http.Request) -> T needs { Current } fails { http.
 /// a `.` in `root` separates steps).
 pub fn params_at<T: Params>(req: http.Request, root: str) -> T needs { Current } fails { http.Answered } {
     let json = Current.format() is .Json
-    let tree = match try request_tree(req, Current.param_limits()) {
+    let limits = Current.param_limits()
+    if params_query_len(req) > limits.max_bytes {
+        fail http.Answered { answer: query_refusal(json) }
+    }
+    let tree = match try request_tree(req, limits) {
         .Ok(t) => t
         .Err(e) => fail http.Answered { answer: refusal(e, json) }
     }
@@ -133,6 +138,22 @@ pub fn params_at<T: Params>(req: http.Request, root: str) -> T needs { Current }
         fail http.Answered { answer: refusal(.BadParams { issues }, json) }
     }
     value
+}
+
+/// The length of the query string, in bytes.
+priv fn params_query_len(req: http.Request) -> u64 {
+    req.query().len()
+}
+
+/// The issue of a query longer than `max_bytes`.
+priv const QUERY_TOO_LONG: str = "query: longer than allowed"
+
+/// The 414 answer for a query longer than `max_bytes`; it never holds the query.
+priv fn query_refusal(json: bool) -> http.Response {
+    if json {
+        return http.Response.json(414, Refusal { status: 414, code: "uri_too_long", errors: [QUERY_TOO_LONG] })
+    }
+    http.Response.text(414, "$QUERY_TOO_LONG\n")
 }
 
 /// The body of a refusal for a JSON request.

@@ -373,3 +373,106 @@ test "an undeclared key never fails a request, even one both a value and a group
         assert p.title == "Hi"
     }
 }
+
+test "a query past the size limit answers 414 without its value" {
+    let small = ParamLimits { max_bytes: 16 }
+    provide { Current.Limited(small, .Html) } {
+        let got = try params_at<PostParams>(param_request("GET", "/posts?post[title]=secretsecretsecret", "", std.bytes.of_str("")), "post")
+        assert refusal_status(got) == 414
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert !answer_text(e.answer).contains("secret")
+    }
+    let exact = ParamLimits { max_bytes: 27 }
+    provide { Current.Limited(exact, .Html) } {
+        let ok = try params_at<PostParams>(param_request("GET", "/posts?post[title]=a&post[views]=1", "", std.bytes.of_str("")), "post")
+        assert refusal_status(ok) == 0
+    }
+}
+
+test "a two megabyte key of empty groups answers 400" {
+    let big = ParamLimits { max_bytes: 4_194_304 }
+    provide { Current.Limited(big, .Html) } {
+        let key = std.bytes.Bytes.new()
+        key.push_str("a")
+        for i in 0..1_048_576 {
+            key.push_str("[]")
+        }
+        key.push_str("=1")
+        let req = param_request("POST", "/posts", "Content-Type: application/x-www-form-urlencoded\r\n", key.view_of())
+        assert refusal_status(try params<Scalars>(req)) == 400
+    }
+}
+
+test "a key at exactly the depth limit still parses" {
+    let lim = ParamLimits { max_depth: 3 }
+    provide { Current.Limited(lim, .Html) } {
+        let got = try params_at<PostParams>(form("post[comments][0][body]=x&post[title]=a&post[views]=1"), "post")
+        assert refusal_status(got) == 0
+    }
+}
+
+test "a depth limit of u64 max still stops at the ceiling of 64" {
+    let lim = ParamLimits { max_depth: 18_446_744_073_709_551_615 }
+    provide { Current.Limited(lim, .Html) } {
+        let key = std.bytes.Bytes.new()
+        key.push_str("a")
+        for i in 0..100 {
+            key.push_str("[b]")
+        }
+        key.push_str("=1")
+        assert refusal_status(try params<Scalars>(form(key.into_str_lossy()))) == 400
+    }
+}
+
+
+@derive(Copy, vein.web.Params) priv struct Signed { pub n: i64 }
+@derive(Copy, vein.web.Params) priv struct Unsigned { pub n: u64 }
+@derive(Copy, vein.web.Params) priv struct Real { pub n: f64 }
+
+test "numbers out of range, too long or not finite are not a number, and never trap" {
+    provide { Current.Limited(ParamLimits {}, .Html) } {
+        for text in ["9223372036854775808", "-9223372036854775809"] {
+            let got = try params<Signed>(form("n=$text"))
+            let .Err(e) = got else {
+            assert false
+            return
+        }
+            assert answer_text(e.answer).contains("n: not a number")
+        }
+        let got = try params<Unsigned>(form("n=18446744073709551616"))
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert answer_text(e.answer).contains("n: not a number")
+        for text in ["1e999", "-1e999"] {
+            let got = try params<Real>(form("n=$text"))
+            let .Err(e) = got else {
+            assert false
+            return
+        }
+            assert e.answer.status == 400
+            assert answer_text(e.answer).contains("n: not a number")
+        }
+        let digits = std.bytes.Bytes.new()
+        for i in 0..1_000_000 {
+            digits.push_byte('7')
+        }
+        let long = digits.into_str_lossy()
+        let a = try params<Signed>(form("n=$long"))
+        let .Err(ea) = a else {
+            assert false
+            return
+        }
+        assert answer_text(ea.answer).contains("n: not a number")
+        let b = try params<Real>(form("n=$long"))
+        let .Err(eb) = b else {
+            assert false
+            return
+        }
+        assert answer_text(eb.answer).contains("n: not a number")
+    }
+}
