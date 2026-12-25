@@ -2,7 +2,7 @@
 
 Filled from `UPGRADE.md`. The pin is workspace-wide, so this one brief covers every package
 (plan: one port task on one branch). `COMMON.md` holds the shared mechanics. Where they differ,
-this brief's lead rulings (ledger `## Wave 2c (Blood 0.0.23 upgrade, lead)`, U1 to U11) win.
+this brief's lead rulings (ledger `## Wave 2c (Blood 0.0.23 upgrade, lead)`, U1 to U12) win.
 
 ## Header
 
@@ -25,7 +25,7 @@ this brief's lead rulings (ledger `## Wave 2c (Blood 0.0.23 upgrade, lead)`, U1 
    changes", quoted below and in `.superpowers/sdd/2026-12-25-vein-wave-2b/upgrade-survey-report.md`).
 3. The design and contracts sections the lead updated in Task 1 (step 4): design 3 (F1, F5), 6.2,
    7, 8, 9.16 (`vein routes`), contracts 12 (`Site.Http.contract()`).
-4. Ledger rulings U1 to U11.
+4. Ledger rulings U1 to U12.
 5. `COMMON.md`, the Blood skill, and `blood guide` topics `language`, `packages`, `testing`,
    `effects` and `bytes` under 0.0.23.
 
@@ -50,9 +50,9 @@ the ruling exactly; if it cannot work, stop and report.
 
 | # | Class | Subject | Before | After | Decision |
 |---|---|---|---|---|---|
-| 1 | Break | `http.SseHub` (vein.cable) | `claim_reactor(_reactor_id: u64) -> bool` | adds `fn is_active() -> bool`; `claim_reactor(_reactor_id: u64, move wake: OffloadWake) -> bool` | Vein implements no `SseHub` layer (the copy checks clean under 0.0.23). No code change. Confirm that `vein.cable` and the generated `Site.Root`/`Site.Tick` still check, and that contracts 26's `symbols()` row is unchanged until step 7 re-records it. |
+| 1 | Break | `http.SseHub` (vein.cable) | `claim_reactor(_reactor_id: u64) -> bool` | adds `fn is_active() -> bool`; `claim_reactor(_reactor_id: u64, move wake: OffloadWake) -> bool` | Vein implements no `SseHub` layer (the copy checks clean under 0.0.23). No code change. Confirm that `vein.cable`, `vein.web` (`pipeline/serve.blood`, `contract_tests.blood`) and the generated `Site.Root`/`Site.Tick` still check, and that contracts 26's `symbols()` row is unchanged until step 7 re-records it. |
 | 2 | Break | `std.sys.Stdio` (vein.testing, veincli) | 8 operations | adds `write_out_no_sigpipe(bytes) fails { IoError }` | No Vein layer implements `Stdio` (checks clean). No code change. Re-record in step 7. |
-| 3 | Break | `derive:http.Api` (vein.web, vein.cable, vein.storage, vein.mailbox) | items at `<Service>.X` | items at `<Service>.Http.X` | Ruling U4. Rename every use: `Site.App` → `Site.Http.App`, `X.Routes` → `X.Http.Routes`, `X.handle` → `X.Http.handle`, `X.contract()` → `X.Http.contract()`, `X.Url`/`X.Client`/`X.Route` → `X.Http.…`. Sites: `pkg/vein/gen/generators/app/site.blood` (lines 33, 45, 53, 92), `app/api.blood` (157, 172), `app/main_file.blood` (421, 423), the scaffold/controller mount edits and their tests (`controller_tests`, `scaffold_tests`, `conformance/app_files_tests`), `pkg/vein/testing/browser_tests.blood` (`Demo.App`), `pkg/vein/web/routes_tests.blood`, `pkg/vein/web/routes.blood` (doc comment), `tools/vein-inventory/inventory.blood` (40). Re-probe `derived_operation_names()` (`pkg/vein/gen/generators/controller.blood:15`: `handle`, `contract`, `of`). Under 0.0.23, find which action names still clash with what the derive emits, and pin the answer with a test. |
+| 3 | Break | `derive:http.Api` (vein.web, vein.cable, vein.storage, vein.mailbox) | items at `<Service>.X` | items at `<Service>.Http.X` | Ruling U4. Rename every use: `Site.App` → `Site.Http.App`, `X.Routes` → `X.Http.Routes`, `X.handle` → `X.Http.handle`, `X.contract()` → `X.Http.contract()`, `X.Url`/`X.Client`/`X.Route` → `X.Http.…`. Sites: `pkg/vein/gen/generators/app/site.blood` (lines 33, 45, 53, 92), `app/api.blood` (157, 172), `app/main_file.blood` (421, 423), `pkg/vein/gen/generators/controller.blood:63-64` (the mount edits write `${service}.Routes` and `${service}.handle`) and its tests (`controller_tests`, `scaffold_tests`, `conformance/app_files_tests`), `pkg/vein/testing/browser_tests.blood` (`Demo.App`), `pkg/vein/web/routes_tests.blood` (37 `RoutedSite`, 43 `RoutedNotes.Routes`, 59 `RoutedSite.contract()`), `pkg/vein/web/routes.blood` (doc comment), `tools/vein-inventory/inventory.blood:40` (`Samples.Routes`; 0.0.23 reports the refusal at the service, line 37). Finish with the grep rule under "Old derived paths". Re-probe `derived_operation_names()` (`pkg/vein/gen/generators/controller.blood:15`: `handle`, `contract`, `of`). Under 0.0.23, find which action names still clash with what the derive emits, and pin the answer with a test. |
 | 4 | Break | `derive:std.Json` (vein.mail, vein.job, vein.web, vein.testing) | inline parser | calls `std.json_derive_*` | Internal to std. No code change (the copy's tests pass under 0.0.23). Re-record in step 7. |
 | 5–7 | Break | `blog (blood check|lint|test)` | passed | `unknown layer blog.Site.App` | U4. Regenerate `examples/blog` with the new `vein` exactly as WP-2A-blog did (`vein new blog --vein-path <workspace> --force`, `vein generate scaffold Post title:str body:str`, `vein views build`). Keep `blog_extra_tests.blood`, its names moved. |
 | 8 | FactFlipped | F5 `controller_state` (C2, vein.web) | Passes | Refused: unknown layer `Site.App` | U4: C2 stands. Probe, fact and design updated in Task 1. Nothing more. |
@@ -60,7 +60,7 @@ the ruling exactly; if it cannot work, stop and report.
 | 10 | FactFlipped | F1 `stored_closure` (C13, vein.job) | Refused (second-class) | Refused (only `fn(T) -> R`, capture-free) | U5: C13 stands; no `vein.job` change. Probe, fact and design updated in Task 1. |
 | 11 | StandInOvertaken | sessions and CSRF (vein.web) | | `tls.Session.peer_closed` | U6: false match; keep `vein.web`'s sessions and CSRF. |
 | 12–26 | Convention | guide topics overview, std, language, ownership, effects, bytes, packages, concurrency, testing, ui, perf, ffi, naming, traps; `help-all` | | | U7: the list under Conventions below. |
-| U10a | Break (hidden by 5–7) | `pkg/vein/web/routes_tests.blood:37`, `tools/vein-inventory/inventory.blood:37` | checks | `unsupported construct: variant_type` | U4 names: `http.At<X.Http.Routes>`. |
+| U10a | Break (hidden by 5–7) | `pkg/vein/web/routes_tests.blood` (37, 43, 59), `tools/vein-inventory/inventory.blood:40` | checks | `unsupported construct: variant_type` | U4 names: `http.At<X.Http.Routes>`. |
 | U10b | Break (hidden by 5–7) | `vein.record.preload` (`pkg/vein/record/associations.blood:44`) | checks | `view_escapes`: `kept`, `children`, `out` borrow local `at` | `sql.load_many_chunked_with_key` returns `from { key_of }`. The closure `\|k\| keyed_parent(k, at)` captures `at`, so the map borrows it. Fix inside `preload` without changing its signature (contracts 9); `kept.row.clone()` alone does not work (`C` has no `std.Clone` bound). If nothing works, stop and report: that is a seam question for the lead, and an upstream report candidate (a `u64` capture making a view). `associations_tests` must pass unchanged. |
 
 Rules for the implementer: as `UPGRADE.md`. Anything that would change a D-numbered decision, the
@@ -77,7 +77,8 @@ approved dependency list, or a seam another package depends on: stop and report 
    generators for `"${...}"` of a derived-`Show` enum in text users or generated files see
    (messages, `vein about`, `vein routes`), and pin any you find with a test.
 3. README install recipe: 0.0.23's `blood` asks before downloading a missing toolchain and fails
-   without a terminal unless `BLOOD_TOOLCHAIN_AUTO=1`. Add one sentence. The generated Dockerfile
+   without a terminal unless `BLOOD_TOOLCHAIN_AUTO=1`. Add one sentence for a v0.2.0 user who
+   builds `vein` in a script or CI (U12: only if it helps a v0.2.0 user). The generated Dockerfile
    already runs `blood toolchain install __TOOLCHAIN__` and needs no change (the installer URL
    `.../v0.0.23/tools/install/install.sh` answers 200, checked).
 4. Generated Dockerfile comment: from 0.0.23 a native build targets `x86-64-v3` (AVX2) on x86-64
@@ -98,8 +99,8 @@ approved dependency list, or a seam another package depends on: stop and report 
 | Item | Vein | Task 2 |
 |---|---|---|
 | Workspace cache moved to `<cache>/v1/ws/<key>/f36/`; `rm -rf .blood` and `git worktree remove` do not free it. | Every worktree and every temporary folder `blood` runs in leaves an entry. | U3: `tools/vein-accept` sets `BLOOD_DB=<temp>/store` in the environment of every child it starts (host `blood pkg lock`/`build`, and `vein`, whose own `blood` children inherit it; `vein` needs no change because its child runner passes the environment through). U11: the same for `tools/vein-upstream` (`run_probe`, `workspace_breaks`, `names_under`/`prepare`). Test that the environment carries the entry. After gate 8, `v1/ws/` has no new entry (Review Focus 3). `.gitignore`'s `.blood/` stays. |
-| Minimum checkout pin is 0.0.23. | A fresh Blood refuses apps made by `vein` v0.1.0 (pinned 0.0.22) unless `BLOOD_TOOLCHAIN=0.0.22` is set. `vein`'s child runner passes `BLOOD_TOOLCHAIN` through unchanged (`apps/vein/blood_child.blood:129`, checked). The 0.0.22 rehearsal and spikes are left as they are (the tool sets `BLOOD_TOOLCHAIN` for its children). | Nothing beyond the pin move (below) and U1: the v0.2.0 README recipe pins 0.0.23. Add one README line: apps made by v0.1.0 need `BLOOD_TOOLCHAIN=0.0.22` or a pin move with v0.2.0. |
-| Git deps: receipt domains bumped, `replace` refs disabled; run `blood pkg fetch` once. | The Vein workspace has no `.Git` source. Generated apps outside it do, and lock fresh. | None in code. The README line above also says `blood pkg fetch` once for an existing app. |
+| Minimum checkout pin is 0.0.23. | A fresh Blood refuses apps made by `vein` v0.1.0 (pinned 0.0.22) unless `BLOOD_TOOLCHAIN=0.0.22` is set. `vein`'s child runner passes `BLOOD_TOOLCHAIN` through unchanged (`apps/vein/blood_child.blood:129`, checked). The 0.0.22 rehearsal and spikes are left as they are (the tool sets `BLOOD_TOOLCHAIN` for its children). | Nothing beyond the pin move (below) and U1: the v0.2.0 README recipe pins 0.0.23. U12: the README says nothing about v0.1.0 apps (owner: v0.2.0 makes it unnecessary; recorded in STATE §6 item 9). |
+| Git deps: receipt domains bumped, `replace` refs disabled; run `blood pkg fetch` once. | The Vein workspace has no `.Git` source. Generated apps outside it do, and lock fresh. | None. A new v0.2.0 app locks fresh, so no README line is needed (U12). |
 | Uncaught `main` errors print only the type name. | Every Vein `main` returns `u8` and prints its own errors (`apps/vein`, `tools/*`, generated `main`, `examples/blog`). | None. |
 | Linker `rpath`: relative rpaths refused. | No FFI. | None. |
 | External namespaces: add `namespace <pkg>` where a file omits it. | Every `.blood` file has a `namespace` line (checked). | None. |
@@ -114,6 +115,10 @@ approved dependency list, or a seam another package depends on: stop and report 
 - `pkg/vein/gen/new_app.blood`: `VEIN_TOOLCHAIN = "0.0.23"` (read by generated manifests, the
   Dockerfile installer tag, `vein about`); `VEIN_VERSION = "0.2.0"` (U1), so `Source.default()`
   pins `v0.2.0`. Update the tests that pin either value.
+- The other U1 sites: `pkg/vein/gen/new_app.blood:45` (doc comment `v0.1.0`),
+  `new_app_tests.blood:24, 32` (and the test name at 31), `generators/app_tests.blood:100, 170`
+  (and the doc comment at 104 and the expected line at 181), `contract_tests.blood:23`. Leave
+  `new_app_tests.blood:68` (`v0.1.0-rc_1` is a tag-syntax case, not the version).
 - `tools/vein-check/graph_tests.blood` "the generator's toolchain is the workspace's pin": no
   edit; it must pass.
 - `tools/vein-accept/steps.blood`: `HOST_TOOLCHAIN = "0.0.23"`, its comment ("on Blood 0.0.22") and
@@ -125,14 +130,38 @@ approved dependency list, or a seam another package depends on: stop and report 
   "0.0.23"`, `tag: "v0.2.0"`), and D6's number ("The toolchain is Blood 0.0.23"; the rule
   itself is unchanged, as D6 prescribes). The historical lines (9, 83 to 86, F17, F18, 803,
   1279, 1308, 1422) stay as they are.
-- `README.md` lines 12 and 34 and the recipe's `tag: "v0.1.0"` → `"v0.2.0"`.
+- `README.md` lines 12 and 34 and the recipe's `tag: "v0.1.0"` → `"v0.2.0"` (line 37); lines 67-68
+  and 82 ("Until the tag `v0.1.0` is published …") → the `v0.2.0` wording.
+- Present-tense 0.0.22 statements: recheck each under 0.0.23 and re-date it ("on 0.0.22 and
+  0.0.23"), or correct it if 0.0.23 behaves otherwise. Do not replace them blindly.
+  - Contracts ~105 (first-party manifests), ~197, ~541 (generic field attribute), ~1077 (W2-21,
+    slice as shareable layer state), ~1425 (P87 grant wording).
+  - `pkg/vein/gen/graph.blood:25, 109` and `pkg/vein/gen/graph_tests.blood:4`, with the test
+    names at 83 and 87 ("http's/log's row is its 0.0.22 manifest"), after comparing the rows with
+    `blood pkg info` under 0.0.23.
+  - The "Callable only from this file on 0.0.22" comments in `pkg/vein/gen/names.blood:16` and
+    `plan.blood:191, 197`; 0.0.23's `priv` rule says a `priv fn T.f` is still file-only.
+  - Other "on 0.0.22" comments that a grep for `0\.0\.22` in `pkg`, `apps`, `tools` (outside
+    `spikes/`, `rehearsal/`) turns up, such as `vein.crypto/ring.blood:27` and the
+    `vein.record`/`vein.mail` notes.
 - `docs/upgrading-blood.md` step 6: note done for 0.0.23 (the cache note stays).
-- The website (`site/docs/installation`, `site/docs/status`: Blood 0.0.22; `site/docs/routing`,
-  `pipeline`, `rails-to-vein`, `views`, `first-pulse` and `site/assets/js/demos.js`: `Site.App`,
+- The website (`site/docs/installation`, `site/docs/status`: Blood 0.0.22; `site/index.html`
+  (6 old-name hits, `Posts.Url.edit` at ~420-483), `site/docs/routing`, `pipeline`,
+  `rails-to-vein`, `views`, `first-pulse` and `site/assets/js/demos.js`: `Site.App`,
   `Posts.Routes`, `Posts.Url`, `Posts.handle`, `Site.contract`) with the U4 names.
 - `pkg/vein/gen/graph.blood` first-party rows: compare with what `blood pkg add <name>` prints
   under 0.0.23 (procedure "What the tool knows").
 - Not moved: `tools/vein-upstream/spikes/*` and `rehearsal/*` (measured on their toolchains).
+
+## Old derived paths (the last step before the gates)
+
+Grep `site/`, `pkg`, `apps`, `tools`, `examples` and `docs` for
+`\.Url\b|\.Routes\b|\.contract\(|\.App\b|\.handle\(`. Every hit naming a path the derive emitted
+before 0.0.23 (`X.Url`, `X.Routes`, `X.contract()`, `X.App`, `X.handle(`, for an
+`@derive(http.Api)` service `X`) moves to `X.Http.…`. Re-grep until no such hit is left, except
+text deliberately describing 0.0.22 or v0.1.0 (design F5's parenthesis, the ledger, `plans/upstream/`,
+the spikes, the rehearsal). `http.App`, `http.Exchange.handle`, `http.App.handle`, `Site.Web.handle`
+and `Site.Root` are not derived paths and stay. List what you left and why in the task note.
 
 ## Paths owned
 
@@ -160,7 +189,7 @@ A gate that cannot run is reported blocked with the reason, never skipped.
 ## Report shape
 
 `status, head commit, gate results (1, 2, 3, 6, 8, P, U, R), findings fixed (n/m) with one line
-each, stand-ins deleted (none expected), rulings applied (U1, U3, U4, U5, U7, U10, U11), anything
+each, stand-ins deleted (none expected), rulings applied (U1, U3, U4, U5, U7, U10, U11, U12), anything
 stopped on and why, open concerns`. Rulings of the task go in its note as `Ruling: what — why —
 cost if wrong`.
 

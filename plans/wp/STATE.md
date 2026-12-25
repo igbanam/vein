@@ -40,6 +40,7 @@ Next: (1) the owner checkpoint of wave 2b (section 6, item 8); (2) the Blood 0.0
 6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
 7. DONE — wave 2a checkpoint (2026-12-25): the owner said "merge the wave"; W2-34 kept for now, its concerns recorded as a TODO in section 7.
 8. Wave 2b checkpoint (P95), owner steps in this order: merge `wave-2b` into `release` (`--no-ff`); tag `v0.1.0` ON THAT MERGE COMMIT; push `release` and the tag (agents never push); run `blood run vein_accept.main -- --published --vein-tag v0.1.0`; build `vein` once from the README recipe (design 9.16). Until the tag exists, `vein new --vein-rev <commit>` pins a commit.
+9. Wave 2c (Blood 0.0.23), for the record; no action now (ledger, wave 2c owner items). (a) Blood 0.0.23 ships a first-party `html` package (entities and escaping). `vein.html` stays (C3); adopting upstream's is an owner decision on the dependency list. (b) Apps made by v0.1.0 pin 0.0.22, which a fresh Blood refuses unless `BLOOD_TOOLCHAIN=0.0.22` is set, until v0.2.0 is tagged. The owner chose no README note (U12); v0.2.0 fixes it.
 
 ## 7. Open items carried into later waves
 
