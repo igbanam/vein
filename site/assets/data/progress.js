@@ -1,0 +1,113 @@
+// Vein progress: the waves and the Rails parity map (design section 12).
+//
+// To record progress, edit this file only; the landing page and the docs status page read it.
+// - A feature landed: change that row's `status` (for example 'building' → 'built').
+// - A wave finished: set its `status` to 'built' and give it a `date` ('YYYY-MM-DD').
+//   Then set the next wave's `status` to 'building'. Only finished waves carry a date.
+// - Status words: 'built' (merged into release, not yet released), 'building', 'planned',
+//   'later' (an extension point for a later decision), 'not-planned' (a non-goal).
+// - `wave` is free text shown as is: '1', '2 · 3' for a row split across waves, 'later', '—'.
+// - `note` is optional: one short line under the feature, for rows split across waves.
+// Rows follow the order of design section 12; keep each Rails area together.
+
+export const STATUSES = ['built', 'building', 'planned', 'later', 'not-planned'];
+
+export const STATUS_LABELS = {
+  built: 'Built',
+  building: 'Building',
+  planned: 'Planned',
+  later: 'Later',
+  'not-planned': 'Not planned',
+};
+
+export const WAVES = [
+  { id: '0', title: 'Groundwork', status: 'built', date: '2026-12-24', summary: 'workspace, spikes, contracts, walking skeleton' },
+  { id: '1', title: 'Foundation', status: 'built', date: '2026-12-25', summary: 'foundation and core packages' },
+  { id: '2a', title: 'The web stack', status: 'built', date: '2026-12-25', summary: 'the web stack' },
+  { id: '2b', title: 'Generators', status: 'building', summary: 'generators, the `vein` command, acceptance' },
+  { id: '3', title: 'Hotwire and storage', status: 'planned', summary: 'Hotwire, storage, cable, dev loop, deploy' },
+  { id: '4', title: 'Breadth and release', status: 'planned', summary: 'mailbox, rich text, guide, PostgreSQL and hardening sweeps, release tooling' },
+];
+
+export const PARITY = [
+  { area: 'Core', feature: 'Environments, layered settings', vein: 'vein.Env, config loader', wave: '1', status: 'built' },
+  { area: 'Core', feature: 'Encrypted credentials, credentials:fetch', vein: 'config/credentials.enc, <app> credentials fetch', wave: '1', status: 'built' },
+  { area: 'Core', feature: 'Initialisers, engines, plugins', vein: 'Explicit wiring in main.blood; a plugin is a package with layers', wave: '2', status: 'building' },
+  { area: 'Core', feature: 'Console', vein: 'Scripts and db console', wave: '—', status: 'not-planned' },
+  { area: 'Core', feature: 'Local CI (bin/ci)', vein: 'vein ci, config/ci.toml', wave: '3', status: 'planned' },
+  { area: 'Core', feature: 'Structured event reporting', vein: 'std.Log targets', wave: '1', status: 'built' },
+
+  { area: 'Active Support', feature: 'Inflector, transliteration', vein: 'vein.inflect', wave: '1', status: 'built' },
+  { area: 'Active Support', feature: 'Message verifier, encryptor, key rotation', vein: 'vein.crypto', wave: '1', status: 'built' },
+  { area: 'Active Support', feature: 'Time zones, durations, time helpers', vein: 'vein.zone', wave: '1', status: 'built' },
+  { area: 'Active Support', feature: 'Cache stores, fetch, counters', vein: 'vein.cache', wave: '1 · 3', status: 'built', note: 'Memory store in wave 1; database and Redis stores in wave 3.' },
+  { area: 'Active Support', feature: 'Core extensions on built-in classes', vein: 'Plain functions where needed', wave: '—', status: 'not-planned' },
+
+  { area: 'Active Model', feature: 'Validations, errors, naming, normalisation', vein: 'vein.model', wave: '1', status: 'built' },
+  { area: 'Active Model', feature: 'Secure password', vein: 'Argon2id through vein.crypto', wave: '2', status: 'built' },
+  { area: 'Active Model', feature: 'Dirty tracking', vein: 'The Patch shape', wave: '2', status: 'built' },
+
+  { area: 'Active Record', feature: 'Models, create, update, destroy', vein: 'vein.record', wave: '2', status: 'built' },
+  { area: 'Active Record', feature: 'Query interface, scopes, batches, calculations', vein: 'Relation<T>', wave: '2', status: 'built' },
+  { area: 'Active Record', feature: 'Migrations with rollback, schema snapshot', vein: 'Migration DSL, structure.sql', wave: '2', status: 'built' },
+  { area: 'Active Record', feature: 'Associations, preloading, counter cache', vein: 'Accessors and preload', wave: '2 · 3', status: 'built', note: 'Basic in wave 2; through and polymorphic in wave 3.' },
+  { area: 'Active Record', feature: 'Transactions, savepoints', vein: 'sql directly', wave: '2', status: 'built' },
+  { area: 'Active Record', feature: 'Optimistic locking', vein: 'lock_version', wave: '2', status: 'built' },
+  { area: 'Active Record', feature: 'Pessimistic locking', vein: 'lock()', wave: '3', status: 'planned' },
+  { area: 'Active Record', feature: 'Enums, encryption, signed ids, bulk upsert', vein: 'Enum derive, Sealed, helpers', wave: '3', status: 'planned' },
+  { area: 'Active Record', feature: 'Multiple databases, replicas', vein: 'Scoped provide', wave: '3', status: 'planned' },
+  { area: 'Active Record', feature: 'Deprecated associations', vein: 'Lint in vein check', wave: '3', status: 'planned' },
+  { area: 'Active Record', feature: 'Callbacks with side effects, STI, lazy loading', vein: 'Explicit operations', wave: '—', status: 'not-planned' },
+  { area: 'Active Record', feature: 'MySQL', vein: 'Later adapter', wave: 'later', status: 'later' },
+
+  { area: 'Action Pack', feature: 'Routing, reverse URLs, mounts', vein: '@derive(http.Api)', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Sessions, cookies, flash, CSRF', vein: 'vein.web.Visit', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Parameters, uploads', vein: 'Params derive, multipart', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Filters, rescue', vein: 'Wrapping layers, http.Answered', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Redirects, formats, conditional GET, streaming, send_file', vein: 'vein.web helpers over http', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Rate limiting, host authorisation, force TLS, security headers, CSP', vein: 'Pipeline steps', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'Markdown responses', vein: 'Format.Markdown', wave: '2', status: 'built' },
+  { area: 'Action Pack', feature: 'API-only mode, CORS, OpenAPI description', vein: 'vein new --api', wave: '2', status: 'building' },
+
+  { area: 'Action View', feature: 'Template files, layouts, partials', vein: '.html.vein files compiled by vein.template; hand-written functions allowed', wave: '2', status: 'building' },
+  { area: 'Action View', feature: 'Helpers, forms', vein: 'vein.html, vein.view', wave: '2', status: 'built' },
+  { area: 'Action View', feature: 'Fragment caching', vein: 'vein.view.cached', wave: '2', status: 'built' },
+  { area: 'Action View', feature: 'HTML sanitiser', vein: 'vein.dom', wave: '1', status: 'built' },
+
+  { area: 'Assets', feature: 'Digests, manifest, import map', vein: 'vein.assets', wave: '2', status: 'built' },
+  { area: 'Assets', feature: 'CSS and JS bundlers, Tailwind', vein: 'Outside the approved list', wave: 'later', status: 'later' },
+
+  { area: 'Hotwire', feature: 'Turbo frames, streams, broadcasts; Stimulus', vein: 'vein.turbo, vendored scripts', wave: '3', status: 'planned' },
+
+  { area: 'Action Mailer', feature: 'Mailers, multipart, attachments, deliver later', vein: 'vein.mail', wave: '2', status: 'built' },
+  { area: 'Action Mailer', feature: 'Previews in development', vein: 'A generated table of preview functions', wave: '3', status: 'planned' },
+  { area: 'Action Mailer', feature: 'SMTP', vein: 'vein.mail.smtp', wave: '2', status: 'built' },
+
+  { area: 'Active Job', feature: 'Jobs, queues, retries, priorities, scheduling', vein: 'vein.job', wave: '2', status: 'built' },
+  { area: 'Active Job', feature: 'Recurring jobs, continuations, concurrency limits', vein: 'vein.job', wave: '3', status: 'planned' },
+  { area: 'Active Job', feature: 'Other queue backends', vein: 'The seam allows them', wave: '—', status: 'not-planned' },
+
+  { area: 'Active Storage', feature: 'Disk, attachments, signed URLs', vein: 'vein.storage', wave: '3', status: 'planned' },
+  { area: 'Active Storage', feature: 'S3-compatible storage', vein: 'vein.storage.s3', wave: '3', status: 'planned' },
+  { area: 'Active Storage', feature: 'Mirroring to a second backend', vein: 'Later', wave: 'later', status: 'later' },
+  { area: 'Active Storage', feature: 'Image variants; video and PDF previews', vein: 'image; Previewer.Tools', wave: '3', status: 'planned' },
+  { area: 'Active Storage', feature: 'Direct uploads', vein: 'Needs a client script', wave: 'later', status: 'later' },
+
+  { area: 'Action Cable', feature: 'Broadcast to pages', vein: 'SSE through Turbo', wave: '3', status: 'planned' },
+  { area: 'Action Cable', feature: 'WebSocket channels', vein: 'vein.cable', wave: '3', status: 'planned' },
+  { area: 'Action Cable', feature: 'Client library', vein: 'Needs a client script', wave: 'later', status: 'later' },
+
+  { area: 'Action Mailbox', feature: 'Inbound mail, relay ingress', vein: 'vein.mailbox', wave: '4', status: 'planned' },
+  { area: 'Action Mailbox', feature: 'Provider webhooks', vein: 'Later packages', wave: 'later', status: 'later' },
+
+  { area: 'Action Text', feature: 'Rich content model, sanitising, attachments', vein: 'vein.richtext', wave: '4', status: 'planned' },
+  { area: 'Action Text', feature: 'Editor', vein: 'Needs a client script', wave: 'later', status: 'later' },
+
+  { area: 'Testing', feature: 'Unit, request and integration tests', vein: 'Blood tests, vein.testing', wave: '2', status: 'built' },
+  { area: 'Testing', feature: 'Fixtures', vein: 'Typed functions', wave: '2', status: 'built' },
+  { area: 'Testing', feature: 'System tests', vein: 'Extension point', wave: 'later', status: 'later' },
+
+  { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2 · 3', status: 'building', note: 'Core in wave 2; the rest in wave 3.' },
+  { area: 'Tooling', feature: 'Dev server with reload', vein: 'vein dev', wave: '3', status: 'planned' },
+  { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'planned' },
+];
