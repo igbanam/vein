@@ -400,3 +400,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1 (security review): query bound; `key_steps` stops past the depth limit before building the step vector; numeric text capped (32 bytes, 64 for `f64`) and non-finite `f64` refused; no per-level step-vector copies.
 - Deferred minors (wave exit): upload bytes copied up to 3–5× (bounded by `max_bytes`); derive untried from another namespace until WP-03b; Step 5 tests not RED first.
 - Review: task review approved; security review two Important fixed in round 1 (sonnet); security re-review clean. Gates: web 97/97, fuzz 60 s (27k cases), gate 5 tape blocked, 14 mutations caught; 1,000 keys parse in ~40 ms (linear).
+
+## WP-25b (wave 2a Task 10: vein.view forms and error messages)
+
+- Rulings in `plans/wp/WP-25b.md`, accepted: labels fall back through `attributes.<field>` between `attributes.<param_key>.<field>` and `humanize` (so `error_messages`, which has no model, reads it); `password_field` also drops a `value` given in `attrs`; the test-only `Post` in `contract_tests.blood` replaced (name clash with the brief's).
+- Lead W2-24/W2-25 applied to `Form.open` through the same helpers as `button_to` (no divergence).
+- Hand-off WP-14a (`vein.dom`): the parser keeps the line feed right after `<textarea>`; the HTML spec drops it.
+- Deferred minors (wave exit): `Form.close` writes `</form>` after a refused `open` (fails safe: detaches later fields); `Form` keeps every listed field's text, so `hidden_field("password")` would write it (document on `hidden_field`/`text_field`).
+- Review: task review approved; security review approved; no fix round. Gates: view 125/125, 8 mutations caught.
