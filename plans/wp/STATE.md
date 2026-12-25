@@ -17,7 +17,7 @@ Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner check
 
 ## 4. Order of work
 
-Next: wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
+Next: wave 2b (WP-2A, generators and acceptance). The plan is written (`docs/superpowers/plans/2026-12-25-vein-wave-2b.md`, untracked; rulings P84 to P91) and waits for the owner's review; P85 changes design 9.16 and needs confirmation. Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 

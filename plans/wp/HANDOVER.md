@@ -75,3 +75,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - O7 closed: no spend limit (the three-strong-agent cap, D10, still holds).
 - O6: keep versions local for now (tags on `release`, no remote, nothing pushed).
 - O4: the rich-text editor may be an existing JavaScript library, vendored; the lead proposes candidates with a recommendation when WP-41 starts. WebSocket and direct-upload scripts still open.
+
+## 2026-12-25 — wave 2b plan written
+
+- The owner said "you may also begin wave 2b". The plan is at `docs/superpowers/plans/2026-12-25-vein-wave-2b.md` (untracked): eleven tasks, lead rulings P84 to P91.
+- Probed before writing: a generated app outside the Vein workspace cannot use a `.Path` dependency on 0.0.22; a `file://` Git source works with `BLOOD_PKG_ALLOW_LOCAL=1` and one `Grant` per indirect path (P85, P86, P87) — this changes design 9.16's `--vein-path` mechanism and needs the owner's confirmation.
+- Nothing is executed. Execution waits for the owner's review of the plan.
