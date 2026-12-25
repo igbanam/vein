@@ -16,8 +16,8 @@ pub fn main() -> u8 {
 
 /// Parses `args` (without the program name), then prints the plan (`--plan`) or runs it in a new
 /// temporary folder outside the workspace: 0 when every step passed, 1 when one failed or the run
-/// could not be prepared, 2 for a usage error. The folder is removed after a passing run and kept,
-/// and named, after a failing one.
+/// could not be prepared, 2 for a usage error. The folder is named first and removed after the
+/// run, passing or failing, unless `--keep` (`cleanup`, lead ruling W2B-7).
 priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     let options = parse_args(args) catch {
         e => return report(e)
@@ -37,16 +37,48 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     let status = provide { Perform.Live } {
         run_steps(plan(options.pin, workspace, tmp, options.db), options.verbose)
     }
-    if status != 0 {
-        say("vein_accept: failed; the temporary folder $tmp is kept for inspection (remove it when done)")
-        return status
+    match cleanup(status == 0, options.keep) {
+        .Keep => say("vein_accept: --keep: the temporary folder $tmp is kept (remove it when done)"),
+        .Remove => {
+            remove_folder(tmp)
+            say("vein_accept: removed the temporary folder $tmp")
+        },
     }
-    let removed = try { std.sys.Fs.remove_tree(tmp)? }
-    if removed is .Err(std.sys.IoError { kind, .. }) {
-        std.sys.Stdio.eprintln("vein_accept: could not remove $tmp: ${kind.message()}")
+    if status != 0 {
+        return status
     }
     say("vein_accept: every step passed")
     0
+}
+
+/// What happens to the temporary folder after a run.
+@derive(Copy, Eq)
+priv enum Cleanup {
+    Keep
+    Remove
+}
+
+/// The temporary folder is removed after every run, passing (`passed`) or not, unless `--keep`
+/// was given (lead ruling W2B-7): disk space is limited, and a failing step's output, the
+/// server's log and the folder's path are already printed.
+priv fn cleanup(passed: bool, keep: bool) -> Cleanup {
+    let _ = passed
+    if keep { .Keep } else { .Remove }
+}
+
+/// Removes `dir` and everything in it; a failure is reported on standard error.
+priv fn remove_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let removed = try { std.sys.Fs.remove_tree(dir)? }
+    if removed is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("vein_accept: could not remove $dir: ${kind.message()}")
+    }
+}
+
+/// `dir` is `workspace` or inside it.
+priv fn inside_workspace(dir: str, workspace: str) -> bool {
+    let prefix = workspace.clone()
+    prefix.push("/")
+    dir == workspace || dir.starts_with(prefix)
 }
 
 /// The line naming where the apps find Vein.
@@ -93,20 +125,25 @@ priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
 }
 
 /// A new folder `vein-accept-<pid>-<clock>` (mode 0700) in the system's temporary folder, with
-/// `bin` and `apps` inside; refused when it would be inside `workspace`.
+/// `bin` and `apps` inside; refused when it would be inside `workspace`. A folder made only in
+/// part is removed before failing.
 priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
         std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
     }
-    let inside = workspace.clone()
-    inside.push("/")
-    if base == workspace || base.starts_with(inside) {
+    if inside_workspace(base, workspace) {
         fail .Failed { message: "the temporary folder $base is inside the workspace" }
     }
     let tmp = std.path.join(base, "vein-accept-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
-    for dir in [tmp.clone(), std.path.join(tmp, "bin"), std.path.join(tmp, "apps")] {
-        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
-            std.sys.IoError { kind, .. } => fail .Failed { message: "could not create $dir: ${kind.message()}" }
+    std.sys.Fs.create_dir_mode(tmp, 0o700) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "could not create $tmp: ${kind.message()}" }
+    }
+    for dir in [std.path.join(tmp, "bin"), std.path.join(tmp, "apps")] {
+        let made = try { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        if made is .Err(std.sys.IoError { kind, .. }) {
+            let removed = try { std.sys.Fs.remove_tree(tmp)? }
+            let left = if removed is .Err(_) { "; $tmp could not be removed" } else { "" }
+            fail .Failed { message: "could not create $dir: ${kind.message()}$left" }
         }
     }
     tmp

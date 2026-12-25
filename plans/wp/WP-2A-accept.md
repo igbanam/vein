@@ -24,8 +24,9 @@ blood run vein_accept.main [-- [--plan] [--verbose] [--db DIR] [--published (--v
   error. `--published` without a pin, `--vein-rev`/`--vein-tag` without `--published`, both pins,
   a missing value or one starting with `-`, and any other word are usage errors.
 - The temporary folder is `<system temp>/vein-accept-<pid>-<clock>` (0700, refused when inside the
-  workspace), with `bin/vein` and `apps/<app>`; it is printed first, removed after a passing run,
-  and kept (and named) after a failing one.
+  workspace), with `bin/vein` and `apps/<app>`; it is printed first and removed after every run,
+  passing or failing, unless `--keep` (then kept and its path printed) — lead ruling W2B-7, fix
+  round 1. A folder made only in part is removed before `make_temp` fails.
 - One line per step, `ok|FAIL  N/M  title  (duration)`; a failing step's captured output goes to
   standard error, followed by `vein_accept: step N failed: title`; the run stops there.
   `--verbose` prints every step's output (used for the record below).
@@ -117,5 +118,11 @@ Ruling: the server's start, its requests and `SIGTERM` are one step (`Serve`), i
 Ruling: port 0, the bound port read from the `vein.web.serve` `listening` record (`port=N`, or `"port":N` for JSON), which `serve` reports (contracts 24, `run_server`) — no bind-and-close race — cost if wrong: a change to the record's text breaks the step (it fails, never passes wrongly).
 
 Ruling: `--db DIR` is passed only to the tool's own `blood build veincli.main` (so it shares the worktree's store); the `vein` children and their `blood` children use each app's own default store — `vein` takes no store flag, and a user's app has none — cost if wrong: each app compiles its dependencies once per run (about 15 s each here).
+
+Ruling: W2B-7 (lead, fix round 1) — the temporary folder is removed after a failing run as well as a passing one, after the failing step's output, the server's log and the folder's path are printed, unless `--keep` is given (then it is kept and its path printed); a folder `make_temp` made only in part is removed before it fails. The decision is the pure `cleanup(passed, keep)`, tested for all four cases — disk space is limited and a failing gate run left gigabytes of app stores behind — cost if wrong: inspecting a failure means re-running with `--keep`.
+
+Ruling: fix round 1 — the server's standard error is drained before each probe (`drain_stderr`: zero-wait reads, at most 64, kept up to 1 MiB and dropped after), so a server that logs a lot cannot block on a full pipe while a probe waits for it — review (minor) — cost if wrong: none. Not unit-tested: it needs a live child process; the real run exercises it.
+
+Ruling: fix round 1 — `make_temp`'s refusal of a folder inside the workspace is the pure `inside_workspace(dir, workspace)`, tested (inside, equal, beside, a sibling whose name starts like the workspace's); `make_temp` itself is not unit-tested, because it reads the real system temporary folder (`std.sys.temp_dir`, `Fs.resolve`) — cost if wrong: none.
 
 Ruling: `--verbose` prints every step's output (the record in this note was made with it); without it only a failing step's output is printed — risk 4: nothing but the children's own output is printed, never the environment — cost if wrong: none.
