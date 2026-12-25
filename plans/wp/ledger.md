@@ -425,3 +425,10 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix rounds 1/1b (minors from two approving reviews): per-reply deadline (`Wire.begin_reply`); NUL/CR/LF in credentials refused before anything is sent; AUTH LOGIN byte buffers wiped; every scripted `Transport` test asserts no unexpected line.
 - Deferred to the wave exit and 2b acceptance: `Wire.Tcp` (sockets, TLS handshake, the STARTTLS buffered-plaintext guard) type-checked, never run; `str` copies of secrets and `Config.password` cannot be wiped on 0.0.22; bare LF accepted as a reply line end.
 - Review: task review approved; security review approved (STARTTLS stripping fails closed, buffered-plaintext guard correct, certificate verified with SNI). Gates: smtp 69/69, reply fuzz 167k cases, 15 mutations caught; real-transport gate blocked.
+
+## WP-2B (wave 2a Task 16: vein.testing)
+
+- Rulings in `plans/wp/WP-2B.md`, accepted: off-site detection conservative (`//host`, `/\host`, schemes, `localhost.evil`, `@` read as another site); refused bodies and selectors match nothing; the last `selected` option wins (browser rule); duplicate `submit` field names are all sent (first value to each existing control, extras after).
+- Lead W2-30 (seam change): contracts 21 `run_jobs` gains `needs { std.sys.Clock, std.Log }` and calls `vein.job.perform_next` directly (the earlier zero-clock/`Log.Null` workaround dropped job log records).
+- Deferred minors: `vein.web.METHOD_FIELD` unused (a form's hidden `_method` goes out with the other fields); the two `is_https` single-flag mutants are argued equivalent, not proven; untested branches (disabled controls, radio buttons, textarea leading newline).
+- Review: one review (Imp: first `selected` won; failure pass-through untested) fixed in round 1 (opus, resumed implementer); re-review clean. Gates: testing 34/34.

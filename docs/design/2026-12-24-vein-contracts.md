@@ -1308,7 +1308,7 @@ pub fn Selection.text(s: Selection) -> str
 pub fn Selection.attr(s: Selection, name: str) -> Option<str>
 
 pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
-    needs { vein.job.Queue, vein.job.Queue.MemoryControl } fails { vein.job.Error, E }
+    needs { vein.job.Queue, vein.job.Queue.MemoryControl, std.sys.Clock, std.Log } fails { vein.job.Error, E }   // W2-30
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
 
