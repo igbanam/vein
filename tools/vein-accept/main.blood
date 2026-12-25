@@ -1,11 +1,22 @@
 /// The end-to-end acceptance tool (design 9.16, ruling P95; gate 8).
 namespace vein_accept
 
-/// How long `blood build` of `vein` may run: 30 minutes.
-priv const BUILD_BUDGET_NS: u64 = 1_800_000_000_000
+/// How long one step's child (`blood` for the host package, or one `vein` command) may run: 10
+/// minutes.
+priv const STEP_BUDGET_NS: u64 = 600_000_000_000
 
-/// How long one `vein` command may run (`vein new` locks and `vein test` builds): 60 minutes.
-priv const VEIN_BUDGET_NS: u64 = 3_600_000_000_000
+/// How old a leftover temporary folder of this tool must be before a run removes it: one day.
+priv const SWEEP_AGE_NS: i64 = 86_400_000_000_000
+
+/// The name every temporary folder of this tool starts with (`vein-accept-<pid>-<clock>`).
+priv const TEMP_PREFIX: str = "vein-accept-"
+
+/// The variables the apps `blog` and `blogapi` read their settings from start with these
+/// (`<APP>_`); a child gets none of them from this process.
+priv const APP_ENV_PREFIXES: [str; 2] = ["BLOG_", "BLOGAPI_"]
+
+/// The variable `blood` needs to read a `file://` package source.
+priv const ALLOW_LOCAL: str = "BLOOD_PKG_ALLOW_LOCAL"
 
 /// Runs the acceptance flow on this process's arguments and answers its exit status.
 pub fn main() -> u8 {
@@ -16,8 +27,10 @@ pub fn main() -> u8 {
 
 /// Parses `args` (without the program name), then prints the plan (`--plan`) or runs it in a new
 /// temporary folder outside the workspace: 0 when every step passed, 1 when one failed or the run
-/// could not be prepared, 2 for a usage error. The folder is named first and removed after the
-/// run, passing or failing, unless `--keep` (`cleanup`, lead ruling W2B-7).
+/// could not be prepared, 2 for a usage error. In the default mode the workspace's committed HEAD
+/// is read first (`head_commit`). Before the folder is made, this tool's own folders older than a
+/// day in the system's temporary folder are removed (`sweep_temps`). The folder is named first
+/// and removed after the run, passing or failing, unless `--keep` (`cleanup`, lead ruling W2B-7).
 priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     let options = parse_args(args) catch {
         e => return report(e)
@@ -25,17 +38,31 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     let workspace = find_workspace() catch {
         e => return report(e)
     }
+    let head = if options.pin.is_none() {
+        head_commit(workspace) catch {
+            e => return report(e)
+        }
+    } else {
+        ""
+    }
+    if db_note(options.db) is .Some(note) {
+        say(note)
+    }
     if options.dry_run {
-        print_plan(plan(options.pin, workspace, "<tmp>", options.db))
+        print_plan(plan(options.pin, workspace, "<tmp>", head))
         return 0
     }
-    let tmp = make_temp(workspace) catch {
+    let base = temp_base(workspace) catch {
+        e => return report(e)
+    }
+    sweep_temps(base, std.sys.Clock.wall())
+    let tmp = make_temp(base) catch {
         e => return report(e)
     }
     say("vein_accept: temporary folder $tmp")
-    say(mode_line(options.pin, workspace))
+    say(mode_line(options.pin, workspace, head))
     let status = provide { Perform.Live } {
-        run_steps(plan(options.pin, workspace, tmp, options.db), options.verbose)
+        run_steps(plan(options.pin, workspace, tmp, head), options.verbose)
     }
     let removed = match cleanup(options.keep) {
         .Keep => {
@@ -99,13 +126,124 @@ priv fn inside_workspace(dir: str, workspace: str) -> bool {
     dir == workspace || dir.starts_with(prefix)
 }
 
-/// The line naming where the apps find Vein.
-priv fn mode_line(pin: Option<Pin>, workspace: str) -> str {
+/// The line naming where `vein` and the apps find Vein.
+priv fn mode_line(pin: Option<Pin>, workspace: str, head: str) -> str {
     match pin {
-        .None => "vein_accept: default mode: the apps use --vein-path $workspace (a Local source at its committed HEAD)",
-        .Some(.Rev { id }) => "vein_accept: published mode: the apps use https://github.com/igbanam/vein.git at commit ${printable(id)}",
-        .Some(.Tag { name }) => "vein_accept: published mode: the apps use https://github.com/igbanam/vein.git at tag ${printable(name)}",
+        .None => "vein_accept: default mode: vein is built from file://$workspace at commit $head, and the apps use --vein-path $workspace (a Local source at its committed HEAD); uncommitted changes are not included",
+        .Some(.Rev { id }) => "vein_accept: published mode: vein and the apps use $VEIN_URL at commit ${printable(id)}",
+        .Some(.Tag { name }) => "vein_accept: published mode: vein and the apps use $VEIN_URL at tag ${printable(name)}",
     }
+}
+
+/// `git -C workspace rev-parse HEAD`: the commit the default mode builds against; `Failed` when
+/// git cannot run or answers anything but 40 lower-case hex digits.
+priv fn head_commit(workspace: str) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", workspace.clone(), "rev-parse", "HEAD"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60_000_000_000
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "`git -C $workspace rev-parse HEAD` could not run: ${kind.message()}" }
+    }
+    let id = output.stdout.trim()
+    if !exited_zero(output.status) || !is_commit_id(id) {
+        fail .Failed { message: "`git -C $workspace rev-parse HEAD` did not answer a commit id" }
+    }
+    id.clone()
+}
+
+/// Exactly 40 lower-case hex digits.
+priv fn is_commit_id(text: str) -> bool {
+    if text.len() != 40 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `name` is this tool's own temporary folder name (`vein-accept-<digits>-<digits>`) and
+/// `modified` is more than a day before `now`.
+priv fn is_stale_temp(name: str, modified: std.time.Timestamp, now: std.time.Timestamp) -> bool {
+    if !name.starts_with(TEMP_PREFIX) {
+        return false
+    }
+    let parts = name.split("-")
+    if parts.len() != 4 {
+        return false
+    }
+    for i in 2..4 {
+        let part = parts.get_cloned(i) ?? ""
+        if part.is_empty() {
+            return false
+        }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    now.ns.saturating_sub(modified.ns) > SWEEP_AGE_NS
+}
+
+/// Removes each folder directly in `base` (the system's temporary folder) that
+/// `is_stale_temp` names, saying so; never anything else, and never through a symbolic link (the
+/// listing's kind is the entry's own). A folder that cannot be read or removed is reported and
+/// left.
+priv fn sweep_temps(base: str, now: std.time.Timestamp) needs { std.sys.Fs, std.sys.Stdio } {
+    let listed = try { std.sys.Fs.list(base)? }
+    let .Ok(entries) = listed else { return }
+    for entry in entries {
+        if entry.kind != .Dir || !entry.name.starts_with(TEMP_PREFIX) {
+            continue
+        }
+        let dir = std.path.join(base, entry.name)
+        let stat = try { std.sys.Fs.stat(dir)? }
+        let .Ok(st) = stat else { continue }
+        if !is_stale_temp(entry.name, st.modified, now) {
+            continue
+        }
+        if remove_folder(dir) {
+            say("vein_accept: removed $dir, left by a run more than a day ago")
+        }
+    }
+}
+
+/// This process's environment for a child (UTF-8 entries only): without any variable whose name
+/// ends `_MASTER_KEY` (`VEIN_MASTER_KEY` included), without `BLOOD_PKG_ALLOW_LOCAL`, and without
+/// the apps' settings (`APP_ENV_PREFIXES`), so the run does not depend on the shell it starts in;
+/// `BLOOD_PKG_ALLOW_LOCAL=1` ends the list when `allow_local`.
+priv fn child_environment(allow_local: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key.is_empty() || key == ALLOW_LOCAL || key.ends_with("_MASTER_KEY") || has_app_prefix(key) {
+            continue
+        }
+        let line = key.clone()
+        line.push("=")
+        line.push(value)
+        out.push(line)
+    }
+    if allow_local {
+        out.push("$ALLOW_LOCAL=1")
+    }
+    out
+}
+
+/// `key` starts with one of `APP_ENV_PREFIXES`.
+priv fn has_app_prefix(key: str) -> bool {
+    for p in APP_ENV_PREFIXES {
+        if key.starts_with(p) {
+            return true
+        }
+    }
+    false
 }
 
 /// Prints `e` on standard error and answers its exit status (2 for usage, 1 otherwise).
@@ -142,11 +280,9 @@ priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
     fail .Failed { message: "no workspace.blood at or above this folder; run the tool from inside the Vein workspace" }
 }
 
-/// A new folder `vein-accept-<pid>-<clock>` (mode 0700) in the system's temporary folder, with
-/// `bin` and `apps` inside; refused when it would be inside `workspace`, both paths resolved
-/// (`Fs.resolve`, symbolic links followed) before they are compared. A folder made only in part is
-/// removed before failing.
-priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+/// The system's temporary folder, resolved (`Fs.resolve`, symbolic links followed); refused when
+/// it is inside `workspace`, resolved the same way.
+priv fn temp_base(workspace: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
         std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
     }
@@ -156,7 +292,13 @@ priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sy
     if inside_workspace(base, real_workspace) {
         fail .Failed { message: "the temporary folder $base is inside the workspace" }
     }
-    let tmp = std.path.join(base, "vein-accept-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    base
+}
+
+/// A new folder `vein-accept-<pid>-<clock>` (mode 0700) in `base` (`temp_base`), with `bin` and
+/// `apps` inside. A folder made only in part is removed before failing.
+priv fn make_temp(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let tmp = std.path.join(base, "$TEMP_PREFIX${std.sys.Process.pid()}-${std.sys.Clock.now()}")
     std.sys.Fs.create_dir_mode(tmp, 0o700) catch {
         std.sys.IoError { kind, .. } => fail .Failed { message: "could not create $tmp: ${kind.message()}" }
     }
@@ -172,38 +314,44 @@ priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 /// Performs steps for real.
-priv layer Perform.Live: Perform needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+priv layer Perform.Live: Perform needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     fn step(step: Step) -> Outcome {
         perform_live(step)
     }
 }
 
-/// See `Perform.Live`.
-priv fn perform_live(step: Step) -> Outcome needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+/// See `Perform.Live`. Every child gets `child_environment` and `STEP_BUDGET_NS`.
+priv fn perform_live(step: Step) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     match step.action {
-        .BuildVein { workspace, out, db } => {
-            let args: Vec<str> = ["build"]
-            if db is .Some(d) {
-                args.push("--db")
-                args.push(d.clone())
-            }
-            args.push("veincli.main")
-            args.push("-o")
-            args.push(out.clone())
-            run_child("blood", args, workspace, BUILD_BUDGET_NS)
-        },
-        .Vein { vein, cwd, args } => run_child(vein, args, cwd, VEIN_BUDGET_NS),
-        .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes),
+        .WriteHost { dir, url, pin } => write_host(dir, url, pin),
+        .Blood { cwd, args, allow_local } => run_child("blood", args, cwd, allow_local),
+        .Vein { vein, cwd, args } => run_child(vein, args, cwd, false),
+        .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes, child_environment(false)),
     }
 }
 
-/// Runs `program args...` in `cwd` with this process's environment, both streams kept, stopped
-/// after `budget_ns`; passes on exit status 0. The output is its standard output then its
-/// standard error.
-priv fn run_child(program: str, args: Vec<str>, cwd: str, budget_ns: u64) -> Outcome needs { std.sys.Process } {
+/// Writes `dir/package.blood` (`host_manifest`) and `dir/main.blood` (`HOST_MAIN`), making `dir`.
+priv fn write_host(dir: str, url: str, pin: Pin) -> Outcome needs { std.sys.Fs } {
+    let written = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "package.blood"), host_manifest(url, pin))?
+        std.sys.write_text(std.path.join(dir, "main.blood"), HOST_MAIN)?
+    }
+    if written is .Err(std.sys.IoError { kind, path }) {
+        return Outcome { passed: false, output: "could not write the host package ($path): ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood" }
+}
+
+/// Runs `program args...` in `cwd` with `child_environment(allow_local)`, both streams kept,
+/// stopped after `STEP_BUDGET_NS`; passes on exit status 0. The output is its standard output then
+/// its standard error.
+priv fn run_child(program: str, args: Vec<str>, cwd: str, allow_local: bool) -> Outcome needs { std.sys.Env, std.sys.Process } {
+    let budget_ns = STEP_BUDGET_NS
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_environment(allow_local))
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = budget_ns
