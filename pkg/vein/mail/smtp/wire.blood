@@ -5,6 +5,9 @@ namespace vein.mail.smtp
 priv service Wire {
     /// Sends `bytes` as they are.
     fn send(bytes: [u8]) fails { vein.mail.Error }
+    /// Starts a reply: its lines share one time limit, so a server cannot hold a reply open by
+    /// sending a line at a time.
+    fn begin_reply()
     /// One reply line without its line end; `Timeout` or `Transport`.
     fn line() -> str fails { vein.mail.Error }
     /// Upgrades this connection to TLS, verifying the server's certificate against `host`.
@@ -81,6 +84,8 @@ priv struct Link {
     priv socket: Socket
     priv inbox: Inbox
     priv step_ns: u64
+    /// The deadline of the reply being read, set by `begin_reply`.
+    priv reply_by: Option<u64>
 }
 
 /// The real wire: resolves `config.host`, connects to `config.port` within `config.timeout`, and
@@ -99,6 +104,10 @@ priv layer Wire.Tcp(config: Config): Wire needs { std.sys.Net, std.sys.Dns, std.
 
     fn send(bytes: [u8]) fails { vein.mail.Error } {
         link_send(link, bytes)?
+    }
+
+    fn begin_reply() {
+        link_begin_reply(link)
     }
 
     fn line() -> str fails { vein.mail.Error } {
@@ -128,7 +137,17 @@ priv fn step_ns_of(config: Config) -> u64 {
 
 /// A monotonic deadline `step_ns` from now.
 priv fn deadline_after(step_ns: u64) -> u64 needs { std.sys.Clock } {
-    std.u64.saturating_add(std.sys.Clock.now(), step_ns)
+    deadline_from(std.sys.Clock.now(), step_ns)
+}
+
+/// The monotonic time `step_ns` after `now`, saturating.
+priv fn deadline_from(now: u64, step_ns: u64) -> u64 {
+    std.u64.saturating_add(now, step_ns)
+}
+
+/// The deadline of a line read: the one its reply began with, else one step from `now`.
+priv fn reply_deadline(began: Option<u64>, now: u64, step_ns: u64) -> u64 {
+    if began is .Some(d) { d } else { deadline_from(now, step_ns) }
 }
 
 /// Opens the connection `Wire.Tcp` talks over.
@@ -149,7 +168,7 @@ priv fn dial(config: Config) -> Shared<Mutex<Link>> needs { std.sys.Net, std.sys
                     std.sys.Net.close_quiet(move fd)
                     fail .Transport
                 }
-                return Shared.new_mutex(Link { socket: .Plain { fd }, inbox: inbox_new(), step_ns })
+                return Shared.new_mutex(Link { socket: .Plain { fd }, inbox: inbox_new(), step_ns, reply_by: .None })
             }
             .None => {}
         }
@@ -157,10 +176,23 @@ priv fn dial(config: Config) -> Shared<Mutex<Link>> needs { std.sys.Net, std.sys
     fail .Transport
 }
 
-/// The socket addresses for `host`: the address itself when it is an IP literal, else what
-/// `std.sys.Dns` answers. No answer is `Transport`.
+/// The addresses of a host that is never resolved (W2-28): `localhost` is `127.0.0.1` then `::1`
+/// (RFC 6761), an IP literal is itself. Any other host is `.None`: it is resolved.
+priv fn fixed_addresses(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> {
+    if host == "localhost" {
+        let out: Vec<std.sys.SocketAddr> = []
+        if parse_ip("127.0.0.1", port) is .Some(a) { out.push(a) }
+        if parse_ip("::1", port) is .Some(a) { out.push(a) }
+        return .Some(out)
+    }
+    if parse_ip(host, port) is .Some(addr) { return .Some([addr]) }
+    .None
+}
+
+/// The socket addresses for `host`: `fixed_addresses` when it has them, else what `std.sys.Dns`
+/// answers. No answer is `Transport`.
 priv fn addresses_of(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.mail.Error } {
-    if parse_ip(host, port) is .Some(addr) { return [addr] }
+    if fixed_addresses(host, port) is .Some(fixed) { return fixed }
     let names: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail .Transport }
     let out: Vec<std.sys.SocketAddr> = []
     for name in names {
@@ -200,7 +232,7 @@ priv fn hang_up(move link: Shared<Mutex<Link>>) needs { std.sys.Net } {
     loop (cur: Shared<Mutex<Link>> = move link) {
         match move Shared.try_unwrap_mutex(move cur) {
             .Ok(l) => {
-                let Link { socket, inbox: _, step_ns: _ } = move l
+                let Link { socket, inbox: _, step_ns: _, reply_by: _ } = move l
                 break close_socket(move socket)
             }
             .Err(still) => continue(move still)
@@ -328,9 +360,17 @@ priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], deadline: u64) -> (Soc
     }
 }
 
-/// `Wire.line` over `link`: the next line, reading from the socket until one is whole.
+/// `Wire.begin_reply` over `link`: one deadline for every line of the reply that starts now.
+priv fn link_begin_reply(link: Shared<Mutex<Link>>) needs { std.sys.Clock } {
+    let by = deadline_after(step_of(link))
+    link.with_mutex { l => l.reply_by = .Some(by) }
+}
+
+/// `Wire.line` over `link`: the next line, reading from the socket until one is whole, within the
+/// deadline of the reply it belongs to.
 priv fn link_line(link: Shared<Mutex<Link>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
-    let deadline = deadline_after(step_of(link))
+    let began: Option<u64> = link.with_mutex { l => l.reply_by }
+    let deadline = reply_deadline(began, std.sys.Clock.now(), step_of(link))
     loop {
         let next: Result<Option<str>, vein.mail.Error> = link.with_mutex { l => try inbox_next_line(mut l.inbox) }
         match next {
