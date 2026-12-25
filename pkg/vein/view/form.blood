@@ -1,85 +1,245 @@
 namespace vein.view
 
 /// A form bound to one model value and its errors.
+///
+/// A field `f` of a model whose `Named.param_key` is `post` is named `post[f]` and has the id
+/// `post_f`. Every value written into the markup is entity-escaped; extra attributes follow the
+/// rules of `tag` (handlers, code attributes and refused addresses are dropped). A field with
+/// an issue in the form's errors gets `aria-invalid="true"`.
 pub struct Form {
     priv param_key: str
+    priv human: str
+    priv token: str
+    priv texts: Vec<(str, str)>
+    priv errors: vein.model.Errors
 }
 
-// pending: WP-25
+/// A form for `model`, carrying the page's CSRF token and `errors`.
+///
+/// The text of every field `Fields.field_names` lists is read once here, by `Fields.field_text`.
 pub fn Form.new<T: vein.model.Fields + vein.model.Named>(page: Page, model: T, errors: vein.model.Errors) -> Form {
-    assert false
-    Form { param_key: "" }
+    let texts: Vec<(str, str)> = []
+    for name in vein.model.Fields.field_names<T>() {
+        if vein.model.Fields.field_text(model, name) is .Some(text) {
+            texts.push((name.clone(), text))
+        }
+    }
+    Form {
+        param_key: vein.model.Named.param_key<T>()
+        human: vein.model.Named.human<T>()
+        token: page.csrf_token.clone()
+        texts
+        errors: errors.clone()
+    }
 }
 
-// pending: WP-25
+/// `<form action="..." method="post" accept-charset="UTF-8">` and its hidden fields.
+///
+/// `GET` and `HEAD` are a `get` form with no hidden field, so the token never lands in a URL.
+/// `PUT`, `PATCH` and `DELETE` are a `post` form with a hidden `_method` holding the method in
+/// lower case. Every method but `GET` and `HEAD` then has the hidden `authenticity_token` from the
+/// page, but only when `action` is on the site: a path starting with exactly one `/` (not `//`,
+/// not `/\`), or a relative address with no scheme and no authority. An absolute or
+/// protocol-relative address gets no token field (and still `_method`).
+///
+/// Fails closed: an `action` that `vein.html.is_safe_url` refuses, or that holds any byte below
+/// 0x20 or 0x7F, answers empty markup. `attrs` follow the rules of `tag` and come after
+/// `accept-charset`; a form with a `file_field` passes `("enctype", "multipart/form-data")`.
 pub fn Form.open(f: Form, action: str, method: http.Method, attrs: Vec<(str, str)> = []) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    if !vein.html.is_safe_url(action) || has_control_byte(action) { return vein.html.empty() }
+    let reads = method is .Get || method is .Head
+    let out = std.bytes.Bytes.new()
+    out.push_str("<form action=\"")
+    out.push_str(vein.html.escape(action).as_str())
+    out.push_str(if reads { "\" method=\"get\"" } else { "\" method=\"post\"" })
+    out.push_str(" accept-charset=\"UTF-8\"")
+    push_attrs(mut out, attrs)
+    out.push_byte('>')
+    if !reads {
+        let override = override_of(method)
+        if !override.is_empty() {
+            push_hidden(mut out, vein.web.METHOD_FIELD, override)
+        }
+        if is_same_site(action) {
+            push_hidden(mut out, vein.web.CSRF_FIELD, f.token)
+        }
+    }
+    // `action` passed `is_safe_url` and was escaped, `attrs` went through `push_attrs`, and the
+    // hidden values through `escape`; the rest are literals.
+    vein.html.Markup.raw_trusted(out.into_str_lossy())
 }
 
-// pending: WP-25
+/// `</form>`.
 pub fn Form.close(f: Form) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    vein.html.Markup.raw_trusted("</form>")
 }
 
-// pending: WP-25
+/// `<label for="post_title">Title</label>`.
+///
+/// The text is `attributes.<param_key>.<field>`, else `attributes.<field>`, in the current locale
+/// and then its fallbacks, else `vein.inflect.humanize(field)`. A miss logs nothing.
 pub fn Form.label(f: Form, field: str) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } {
-    assert false
-    vein.html.empty()
+    let text = label_text(f.param_key, field)
+    tag("label", [("for", field_id(f.param_key, field))], vein.html.escape(text))
 }
 
-// pending: WP-25
+/// `<input type="text" name="post[title]" id="post_title" value="...">`, the value from
+/// `Fields.field_text` (no `value` for a field the model does not list).
 pub fn Form.text_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    void_tag("input", field_attrs(f, "text", field, true, attrs))
 }
 
-// pending: WP-25
+/// `<textarea name="post[body]" id="post_body">...</textarea>` holding the field's text, escaped.
+/// A text that starts with a line feed gets one more, since a browser drops the first.
 pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    let all = field_attrs(f, "", field, false, attrs)
+    let text = field_value(f, field) ?? ""
+    let body = if text.starts_with("\n") || text.starts_with("\r") {
+        let kept = "\n"
+        kept.push(text)
+        kept
+    } else {
+        text
+    }
+    tag("textarea", all, vein.html.escape(body))
 }
 
-// pending: WP-25
+/// A hidden `0` then a checkbox `1` under the same name, so a clear box still sends the field.
+/// The box is checked when the field's text is `true`.
 pub fn Form.check_box(f: Form, field: str) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    let name = field_name(f.param_key, field)
+    let hidden = void_tag("input", [("type", "hidden"), ("name", name.clone()), ("value", "0")])
+    let all: Vec<(str, str)> = [("type", "checkbox"), ("name", name), ("id", field_id(f.param_key, field)), ("value", "1")]
+    if field_value(f, field) is .Some(text) && text == "true" {
+        all.push(("checked", "checked"))
+    }
+    if has_issue(f, field) {
+        all.push(("aria-invalid", "true"))
+    }
+    vein.html.concat([hidden, void_tag("input", all)])
 }
 
-// pending: WP-25
+/// `<select>` with one `<option>` per `(value, label)` choice, both escaped; the choice whose
+/// value equals the field's text is `selected`.
 pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    let current = field_value(f, field)
+    let options: Vec<vein.html.Markup> = []
+    for c in choices {
+        let attrs: Vec<(str, str)> = [("value", c.0.clone())]
+        if current is .Some(text) && text == c.0 {
+            attrs.push(("selected", "selected"))
+        }
+        options.push(tag("option", attrs, vein.html.escape(c.1)))
+    }
+    tag("select", field_attrs(f, "", field, false, []), vein.html.concat(options))
 }
 
-// pending: WP-25
+/// `<input type="hidden" name="post[id]" id="post_id" value="...">`.
 pub fn Form.hidden_field(f: Form, field: str) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    void_tag("input", field_attrs(f, "hidden", field, true, []))
 }
 
-/// A password input; its value is never prefilled.
-// pending: WP-25
+/// A password input; its value is never prefilled (ruling P69).
+///
+/// Neither the model's text nor a `value` in `attrs` (in any case) is written.
 pub fn Form.password_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    let kept: Vec<(str, str)> = []
+    for a in attrs {
+        if !same_folded(a.0, "value") { kept.push(a.clone()) }
+    }
+    void_tag("input", field_attrs(f, "password", field, false, kept))
 }
 
-// pending: WP-25
+/// `<input type="file" name="post[cover]" id="post_cover">`. The browser sends the file only
+/// when the form was opened with `("enctype", "multipart/form-data")` in its attributes.
 pub fn Form.file_field(f: Form, field: str) -> vein.html.Markup {
-    assert false
-    vein.html.empty()
+    void_tag("input", field_attrs(f, "file", field, false, []))
 }
 
-// pending: WP-25
+/// `<input type="submit" name="commit" value="...">`.
+///
+/// The value is `label` when it is not empty, else `helpers.submit` (its `%{model}` replaced by
+/// the model's human name) in the current locale and then its fallbacks, else
+/// `Save <human name>`. A miss logs nothing.
 pub fn Form.submit(f: Form, label: str = "") -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } {
-    assert false
-    vein.html.empty()
+    let text = if !label.is_empty() {
+        label.clone()
+    } else if find_translation("helpers.submit") is .Some(found) {
+        found.replace("%{model}", f.human)
+    } else {
+        let save = "Save "
+        save.push(f.human)
+        save
+    }
+    void_tag("input", [("type", "submit"), ("name", "commit"), ("value", text)])
 }
 
-// pending: WP-25
+/// Empty markup when the form has no issues, else `<div class="errors"><ul><li>...</li></ul></div>`
+/// with one item per `error_messages` sentence, each escaped. Attribute names are looked up as in
+/// `label`.
 pub fn Form.errors(f: Form) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } {
-    assert false
-    vein.html.empty()
+    if f.errors.is_empty() { return vein.html.empty() }
+    let items: Vec<vein.html.Markup> = []
+    for sentence in sentences(f.errors, f.param_key) {
+        items.push(tag("li", [], vein.html.escape(sentence)))
+    }
+    let list = tag("ul", [], vein.html.concat(items))
+    tag("div", [("class", "errors")], list)
+}
+
+// `<param_key>[<field>]`.
+priv fn field_name(param_key: str, field: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(param_key)
+    out.push_byte('[')
+    out.push_str(field)
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// `<param_key>_<field>`.
+priv fn field_id(param_key: str, field: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(param_key)
+    out.push_byte('_')
+    out.push_str(field)
+    out.into_str_lossy()
+}
+
+// The field's text as the model gave it, or `None` for a field it does not list.
+priv fn field_value(f: Form, field: str) -> Option<str> {
+    for t in f.texts {
+        if t.0 == field { return .Some(t.1.clone()) }
+    }
+    .None
+}
+
+priv fn has_issue(f: Form, field: str) -> bool {
+    !f.errors.on(field).is_empty()
+}
+
+// `type` (when not empty), `name`, `id`, the model's value (when `with_value` and the model
+// lists the field), `aria-invalid` on a field with an issue, then `extra`.
+priv fn field_attrs(f: Form, kind: str, field: str, with_value: bool, extra: [(str, str)]) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if !kind.is_empty() { all.push(("type", kind.clone())) }
+    all.push(("name", field_name(f.param_key, field)))
+    all.push(("id", field_id(f.param_key, field)))
+    if with_value {
+        if field_value(f, field) is .Some(text) { all.push(("value", text)) }
+    }
+    if has_issue(f, field) { all.push(("aria-invalid", "true")) }
+    for a in extra {
+        all.push(a.clone())
+    }
+    all
+}
+
+// Writes `<input type="hidden" name="name" value="value">`, both escaped.
+priv fn push_hidden(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("<input type=\"hidden\" name=\"")
+    out.push_str(vein.html.escape(name).as_str())
+    out.push_str("\" value=\"")
+    out.push_str(vein.html.escape(value).as_str())
+    out.push_str("\">")
 }
