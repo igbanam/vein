@@ -1,0 +1,162 @@
+namespace vein.record
+
+// The SQL text of a query rendered for a dialect, or "" when it does not build.
+priv fn text_of(q: sql.Query, dialect: sql.Dialect) -> str {
+    let (text, _params) = q.build(dialect) ?? ("", [])
+    text
+}
+
+test "a relation that matches nothing never reaches the database" {
+    provide { sql.Recorder(.Sqlite) } {
+        assert all<Post>().none().load()?.is_empty()
+        assert all<Post>().none().first()?.is_none()
+        assert all<Post>().none().count()? == 0
+        assert all<Post>().none().exists()? == false
+        assert all<Post>().none().ids()?.is_empty()
+        assert all<Post>().none().update_all(sql"title = ${"x"}")? == 0
+        assert all<Post>().none().delete_all()? == 0
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "aggregates over a relation that matches nothing never reach the database" {
+    let views = sql.Col.new<i64>("posts", "views")?
+    provide { sql.Recorder(.Sqlite) } {
+        assert all<Post>().none().pluck(views)?.is_empty()
+        assert all<Post>().none().sum(views)? == 0
+        assert all<Post>().none().min(views)?.is_none()
+        assert all<Post>().none().max(views)?.is_none()
+        assert all<Post>().none().average(views)?.is_none()
+        all<Post>().none().each_batch(10, |_rows| { assert false })?
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "a relation that matches nothing renders an always-false condition" {
+    let q = all<Post>().filter(sql.frag("views > 0")).none().to_query()
+    assert text_of(q, .Sqlite) == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (1 = 0)"
+}
+
+test "an update over a joined relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a limited relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().limit(1).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over an offset relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().offset(1).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a grouped relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().group(sql.frag("title")).update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "an update over a distinct relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().distinct().update_all(sql.frag("views = 0"))
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a joined relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a limited relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().limit(1).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over an offset relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().offset(1).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a grouped relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().group(sql.frag("title")).delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a delete over a distinct relation is refused" {
+    provide { sql.Recorder(.Sqlite) } {
+        let r = try all<Post>().distinct().delete_all()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a refused write never reaches the database" {
+    provide { sql.Recorder(.Sqlite) } {
+        let _ = try all<Post>().limit(1).delete_all()
+        let _ = try all<Post>().limit(1).update_all(sql.frag("views = 0"))
+        let writes = sql.RecorderCtrl.calls().filter { c => c is .Exec { .. } }
+        assert writes.is_empty()
+    }
+}
+
+test "the last limit wins" {
+    let q = all<Post>().limit(5).limit(2).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT 2")
+}
+
+test "the last offset wins" {
+    let q = all<Post>().limit(5).offset(10).offset(3).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT 5 OFFSET 3")
+}
+
+test "the last column list wins" {
+    let q = all<Post>().select_columns(sql.frag("views")).select_columns(sql.frag("title")).to_query()
+    assert text_of(q, .Sqlite) == "SELECT title FROM \"posts\""
+}
+
+test "conditions are joined in call order, each in parentheses" {
+    let q = all<Post>().filter(sql.frag("a = 1")).filter(sql.frag("b = 2 OR c = 3")).to_query()
+    assert text_of(q, .Sqlite).ends_with(" WHERE (a = 1) AND (b = 2 OR c = 3)")
+}
+
+test "a query without a dialect writes an offset with the largest limit" {
+    let q = all<Post>().offset(10).to_query()
+    assert text_of(q, .Postgres).ends_with(" LIMIT 9223372036854775807 OFFSET 10")
+}
+
+test "a limit beyond the largest signed integer is the largest signed integer" {
+    let q = all<Post>().limit(std.u64.MAX).to_query()
+    assert text_of(q, .Sqlite).ends_with(" LIMIT 9223372036854775807")
+}
+
+test "a dialect other than SQLite or PostgreSQL is refused" {
+    provide { sql.Recorder(.Mysql) } {
+        let r = try all<Post>().load()
+        assert r.err() is .Some(.Database(.Usage))
+    }
+}
+
+test "a database failure is a database error" {
+    provide { sql.Recorder(.Sqlite) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let r = try all<Post>().load()
+        assert r.err() is .Some(.Database(.Busy))
+    }
+}

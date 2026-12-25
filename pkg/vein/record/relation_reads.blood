@@ -1,79 +1,180 @@
 namespace vein.record
 
-// pending: WP-20
+// Terminals: each renders its query through `render.blood` and runs it. A relation built with
+// `none()` answers its empty value without calling the database. Every `sql.Error` becomes
+// `Error.Database(e)`; a dialect other than SQLite or PostgreSQL is `Error.Database(.Usage)`.
+
+// The value of `r`, or `Error.Database` of its failure.
+priv fn db_value<R>(move r: Result<R, sql.Error>) -> R fails { Error } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Database(e),
+    }
+}
+
+/// Every row the relation matches, in its order.
 pub fn Relation.load<T: sql.Table + sql.Row>(r: Relation<T>) -> Vec<T> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    if r.none {
+        return []
+    }
+    let q = render_select(r, default_columns(r), offset_form()?)
+    db_value(try q.query_as<T>())?
 }
 
-// pending: WP-20
+/// The first row with `LIMIT 1`. With no order, orders by the primary key ascending (ruling
+/// P75).
 pub fn Relation.first<T: sql.Table + sql.Row>(r: Relation<T>) -> Option<T> needs { sql.Db } fails { Error } {
-    assert false
-    .None
+    if r.none {
+        return .None
+    }
+    let q = render_first(r, offset_form()?)
+    db_value(try q.query_opt<T>())?
 }
 
-// pending: WP-20
+/// The number of rows the relation matches: `SELECT COUNT(*) FROM (<the relation, unordered,
+/// selecting the primary key>) AS vein_sub`, one shape for distinct, group and limit alike.
 pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    if r.none {
+        return 0
+    }
+    let q = render_count(r, offset_form()?)
+    db_value(try q.scalar<i64>())?
 }
 
-// pending: WP-20
+/// Whether the relation matches a row: the relation unordered, with `LIMIT 1`, selecting `1`.
 pub fn Relation.exists<T: sql.Table>(r: Relation<T>) -> bool needs { sql.Db } fails { Error } {
-    assert false
-    false
+    if r.none {
+        return false
+    }
+    let q = render_exists(r, offset_form()?)
+    let found: Option<i64> = db_value(try q.scalar_opt<i64>())?
+    found.is_some()
 }
 
-// pending: WP-20
+/// The primary keys of the rows, in the relation's order and within its limit.
 pub fn Relation.ids<T: sql.Table>(r: Relation<T>) -> Vec<i64> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    if r.none {
+        return []
+    }
+    let q = render_select(r, pk_of<T>(), offset_form()?)
+    db_value(try sql.column<i64>(q))?
 }
 
-// pending: WP-20
+/// One column of the rows, in the relation's order and within its limit.
 pub fn Relation.pluck<T: sql.Table, C: sql.FromVal>(r: Relation<T>, column: sql.Col<C>) -> Vec<C> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    if r.none {
+        return []
+    }
+    let q = render_select(r, column_of(column), offset_form()?)
+    db_value(try sql.column<C>(q))?
 }
 
-// pending: WP-20
+/// The sum of a column over the rows (within the relation's limit), 0 when there are none:
+/// `CAST(COALESCE(SUM(col), 0) AS BIGINT)` over the relation as a subquery.
 pub fn Relation.sum<T: sql.Table>(r: Relation<T>, column: sql.Col<i64>) -> i64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    if r.none {
+        return 0
+    }
+    let q = render_aggregate(r, column_of(column), "CAST(COALESCE(SUM(vein_v), 0) AS BIGINT)", offset_form()?)
+    db_value(try q.scalar<i64>())?
 }
 
-// pending: WP-20
+/// The smallest value of a column over the rows, `None` when there are none.
 pub fn Relation.min<T: sql.Table, C: sql.FromVal>(r: Relation<T>, column: sql.Col<C>) -> Option<C> needs { sql.Db } fails { Error } {
-    assert false
-    .None
+    if r.none {
+        return .None
+    }
+    let q = render_aggregate(r, column_of(column), "MIN(vein_v)", offset_form()?)
+    db_value(try q.scalar_opt<C>())?
 }
 
-// pending: WP-20
+/// The largest value of a column over the rows, `None` when there are none.
 pub fn Relation.max<T: sql.Table, C: sql.FromVal>(r: Relation<T>, column: sql.Col<C>) -> Option<C> needs { sql.Db } fails { Error } {
-    assert false
-    .None
+    if r.none {
+        return .None
+    }
+    let q = render_aggregate(r, column_of(column), "MAX(vein_v)", offset_form()?)
+    db_value(try q.scalar_opt<C>())?
 }
 
-// pending: WP-20
+/// The mean of a column over the rows as a float on both dialects, `None` when there are none.
 pub fn Relation.average<T: sql.Table>(r: Relation<T>, column: sql.Col<i64>) -> Option<f64> needs { sql.Db } fails { Error } {
-    assert false
-    .None
+    if r.none {
+        return .None
+    }
+    let q = render_aggregate(r, column_of(column), "CAST(AVG(vein_v) AS DOUBLE PRECISION)", offset_form()?)
+    db_value(try q.scalar_opt<f64>())?
 }
 
-// pending: WP-20
+/// Calls `each` with the rows in batches of `size` (0 is 1), paging by primary key: each batch
+/// reads the next keys (`WHERE pk > last ORDER BY pk LIMIT size`), then the rows up to the last
+/// of them, and the walk stops at a short batch. The relation's own order, limit and offset are
+/// ignored; its conditions, joins and distinct apply. Two queries per batch.
 pub fn Relation.each_batch<T: sql.Table + sql.Row>(r: Relation<T>, size: u64, each: [T] -> () from { each } fails E)
     needs { sql.Db } fails { Error, E } {
-    assert false
+    if r.none {
+        return
+    }
+    let form = offset_form()?
+    let wanted = if size == 0 { 1 } else { std.num.min(size, LARGEST) }
+    loop (after: Option<i64> = .None) {
+        let keys = relation_copy(r)
+        keys.orders = [pk_ascending<T>()]
+        keys.limit = .Some(wanted)
+        keys.offset = .None
+        if after is .Some(last) {
+            keys.conditions.push(pk_after<T>(last))
+        }
+        let ids: Vec<i64> = db_value(try sql.column<i64>(render_select(keys, pk_of<T>(), form)))?
+        let .Some(high) = ids.get_cloned(ids.len().saturating_sub(1)) else { break }
+        let rows = relation_copy(r)
+        rows.orders = [pk_ascending<T>()]
+        rows.limit = .None
+        rows.offset = .None
+        if after is .Some(last) {
+            rows.conditions.push(pk_after<T>(last))
+        }
+        rows.conditions.push(pk_up_to<T>(high))
+        let batch: Vec<T> = db_value(try render_select(rows, default_columns(r), form).query_as<T>())?
+        each(batch)?
+        if ids.len() < wanted {
+            break
+        }
+        continue(.Some(high))
+    }
 }
 
-// pending: WP-20
+/// Runs `UPDATE <table> SET <set>` over the rows the relation's conditions match and answers
+/// how many changed. Refuses (`Error.Database(.Usage)`) a relation with joins, group, limit,
+/// offset or distinct. It does not touch `updated_at`.
 pub fn Relation.update_all<T: sql.Table>(r: Relation<T>, move set: sql.Query) -> u64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    refuse_shaped_write(r)?
+    if r.none {
+        return 0
+    }
+    let _ = offset_form()?
+    let changed = db_value(try render_update(r, set).exec())?
+    changed.to_u64()
 }
 
-// pending: WP-20
+/// Runs `DELETE FROM <table>` over the rows the relation's conditions match and answers how
+/// many went. Refuses (`Error.Database(.Usage)`) a relation with joins, group, limit, offset or
+/// distinct.
 pub fn Relation.delete_all<T: sql.Table>(r: Relation<T>) -> u64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    refuse_shaped_write(r)?
+    if r.none {
+        return 0
+    }
+    let _ = offset_form()?
+    let changed = db_value(try render_delete(r).exec())?
+    changed.to_u64()
+}
+
+// A bulk write applies to the table's rows by condition only; anything that shapes a SELECT
+// is refused rather than silently dropped.
+priv fn refuse_shaped_write<T>(r: Relation<T>) fails { Error } {
+    let shaped = !r.joins.is_empty() || !r.groups.is_empty() || r.limit.is_some() || r.offset.is_some() || r.distinct
+    if shaped {
+        fail Error.Database(sql.Error.Usage)
+    }
 }
