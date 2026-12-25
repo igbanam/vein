@@ -41,6 +41,10 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Write the test first and watch it fail. Tests are sentences. One `assert` per fact.
 - No dependency outside design section 5. No `ffi`. No `unsafe`. No shell or Python tooling.
 - No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
+- Every builder over untrusted input is linear: grow one `std.bytes.Bytes`; never re-copy a growing string per token; add one large-input test per parser (two DoS fixes in wave 1 came from this).
+- A `priv fn Type.method` companion is callable only from its own file; use free `priv fn`s for helpers other files call.
+- A layer's `let` step or op cannot call a method defined in another file.
+- Tape-taking tests (`fuzz:`) are refused under gate 5 and cannot `provide { std.sys.MemFs }`; report gate 5 for them as blocked.
 - Do not change a seam. If it cannot work, stop and report.
 - Do not edit a path you do not own. If you need something from it, write a seam that fails
   loudly naming the owning WP, add a pending test naming it, and report the hand-off.
@@ -66,7 +70,7 @@ vein_check.main -- pkg/vein/<pkg>`); it is left out of the table to keep it read
 | 2 | Types, ownership, lints | `blood check pkg/vein/<pkg>/ && blood lint pkg/vein/<pkg>/` |
 | 3 | Dependency graph, capability ceilings, test dependencies, ffi grants, keyed crypto, file names, ownership map and vendored checksums | While working: `blood run vein_check.main -- pkg/vein/<pkg>` (your package only). Before reporting: `blood run vein_check.main` with no argument, which adds the vendored checksums and the whole ownership map; it must exit 0. A mistyped folder exits 2. |
 | 4 | Parsers of untrusted input | `blood test --fuzz 60s -k fuzz pkg/vein/<pkg>/` |
-| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/` |
+| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/`. Tape-taking tests (`fuzz:`) are refused under this gate and cannot `provide { std.sys.MemFs }`: report gate 5 as blocked for them. |
 | 6 | Example app still builds and passes | `blood test examples/blog/` |
 | 7 | Guards that protect security or integrity are mutation-checked | Remove the guard, the named test fails; restore it. |
 | 8 | Acceptance (trunk verifier only, from the end of wave 2) | `blood run vein_accept.main` |

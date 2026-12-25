@@ -98,7 +98,7 @@ namespace vein
 @derive(Copy, Eq, Show, std.Name)
 pub enum Env { Development, Test, Production }
 
-/// The environment named by `VEIN_ENV`, or the build's default when unset.
+/// The environment named by `VEIN_ENV`: `Development` when `VEIN_ENV` is unset or empty (P57).
 pub fn Env.detect() -> Env needs { std.sys.Env } fails { Error }
 
 pub enum Error {
@@ -252,11 +252,13 @@ pub layer Keys.Fixed: Keys
 @derive(Copy)
 pub struct SignOptions { pub expires_at: Option<std.time.Timestamp> = .None }
 
-/// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`.
-pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys }
+/// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`. Fails `Malformed` when the
+/// token would exceed 1 MiB (ruling W1-22).
+pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error }
 pub fn verify(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error }
-/// URL-safe encrypted message, bound to `purpose`.
-pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys }
+/// URL-safe encrypted message, bound to `purpose`. Fails `Malformed` when the token would exceed
+/// 1 MiB (ruling W1-22).
+pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error }
 pub fn decrypt(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error }
 /// A random URL-safe token with `bytes` bytes of entropy.
 pub fn token(bytes: u64 = 32) -> str needs { Keys }
@@ -919,6 +921,8 @@ namespace vein.cache
 pub struct Config { pub max_entries: u64 = 10_000, pub key_prefix: str = "" }
 
 /// A byte cache. Operations never fail the caller: a backend error is logged and reads as a miss.
+/// WP-36 decides which `Store.Memory` guarantees are seam-level (for example a non-numeric value
+/// counting as 0 and saturating arithmetic in `increment`) and which are only that layer's.
 pub service Store {
     fn read(key: str) -> Option<Vec<u8>>
     fn write(key: str, value: [u8], ttl: Option<std.time.Duration>)
@@ -1317,7 +1321,12 @@ packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upst
 | `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; the column-value traits `ToVal`, `FromVal`, `Param` (`vein.record.Time` implements all three); `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch` (`sql.FieldPatch<T>`, four states: `std.FieldPatch`'s three and `.Default`), `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
 | `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error`; `vein`'s settings layer: `Issue`, `IssueKind`, `Origin` (`file`, `env`), `Location` (`new`), `dotenv.parse`, `dotenv.Entry`, `Error.new`, `Error.push`, `Error.is_empty`, and the `Loader` and `Snapshot` operations the settings layer calls (`Loader.new`, `with_snapshot`, `with_toml_str`, `finish`, `Snapshot.from_pairs`, `new`, `get_str`) |
 | `toml` | `parse`, `Value`, `Entry`, `Error` (`vein`'s settings file) |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `cli.parse_bytes`, `time` (`Timestamp`, `Duration`, `seconds`, and the calendar API Vein calls: `Date`, `DateTime`, `TimeOfDay`, `Weekday`, `Hour`, `Minute`, `date`, `utc`, `weekday`, `add`, `nanos`, `parse_rfc3339`, `format_civil`, `add_months_checked`, `add_days_checked`, `days_from_civil`, `wall_ns`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `crypto.Secret` (`new`, `from_mut`, `expose_bytes`, `wipe`), `enc` (`base64_str`, `base64_decode_vec`, `base64_decode_vec_with`, `Base64`, `Base64Mode`, `hex_decode`, `hex_str`, `hex_32`, `hex_nibble`, `hex_digit_lower`, `hex_digit_upper`, `push_hex`, `is_lower_hex_byte`), `log` (`Level`, `Field`, `SpanContext`, `SpanOpen`, `SpanStatus`), `meta` (the deriver API behind `vein.model`: `Schema`, `Def`, `Ty`, `Expr`, `Pat`, `ImplFn`, `DerivePlan`, `Refused`, `Field`, `FieldInit`, `PatField`, `MatchArm`, `Builder`, `CallArg`, `DefInfo`, `AttrArg`, `DefShape`, `ExprNode`, `PatNode`, `TyNode`, `ListItem`, `Scalar`, `OverflowMode`, `BinOp`, and `def_info`, `def_attrs`, `builder`, `emit`, `str_lit`, `u64_lit`, `attr_str`, `attr_bool`, `attr_int`, `attr_fn`, `has_attr`, `declared_use`, `instance_item`, `ty_node`, `named_ty`, `param`, `field_expr`, `local`, `push_expr`, `push_pat`, `push_ty`, `bind_pat`, `str_pat`, `wild_pat`, `arm`, `match_expr`, `block_stmts`, `fn_call`, `inout_arg`, `read_arg`, `enum_unit`, `bin`, `if_expr`, `let_expr`, `unit`), `os.args`, `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), `sync.Shared`, `sync.Mutex`; supporting types `sys.DirEntry`, `sys.Stat`, `sys.EnvEntryBytes`, `sys.IoKind` (`message`), the layers `sys.MemFs` and `sys.Host`, `sys.write_text`, `Malformed`, `Overflow`, `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `cli.parse_bytes`, `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `log` (`Level`, `Field`, `SpanContext`, `SpanOpen`, `SpanStatus`), `os.args`, `sync.Shared`, `sync.Mutex`; supporting types `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `std.sys` | services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), the layers `sys.MemFs` and `sys.Host`; supporting types `sys.DirEntry`, `sys.Stat`, `sys.EnvEntryBytes`, `sys.IoKind` (`message`), `sys.write_text`, `Malformed`, `Overflow`, `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd` |
+| `std.crypto` | `hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`, `crypto.Secret` (`new`, `from_mut`, `expose_bytes`, `wipe`); supporting types `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error` |
+| `std.time` | `Timestamp`, `Duration`, `seconds`, and the calendar API Vein calls: `Date`, `DateTime`, `TimeOfDay`, `Weekday`, `Hour`, `Minute`, `date`, `utc`, `weekday`, `add`, `nanos`, `parse_rfc3339`, `format_civil`, `add_months_checked`, `add_days_checked`, `days_from_civil`, `wall_ns` |
+| `std.enc` | `base64_str`, `base64_decode_vec`, `base64_decode_vec_with`, `Base64`, `Base64Mode`, `hex_decode`, `hex_str`, `hex_32`, `hex_nibble`, `hex_digit_lower`, `hex_digit_upper`, `push_hex`, `is_lower_hex_byte` |
+| `std.meta` | the deriver API behind `vein.model`: `Schema`, `Def`, `Ty`, `Expr`, `Pat`, `ImplFn`, `DerivePlan`, `Refused`, `Field`, `FieldInit`, `PatField`, `MatchArm`, `Builder`, `CallArg`, `DefInfo`, `AttrArg`, `DefShape`, `ExprNode`, `PatNode`, `TyNode`, `ListItem`, `Scalar`, `OverflowMode`, `BinOp`, and `def_info`, `def_attrs`, `builder`, `emit`, `str_lit`, `u64_lit`, `attr_str`, `attr_bool`, `attr_int`, `attr_fn`, `has_attr`, `declared_use`, `instance_item`, `ty_node`, `named_ty`, `param`, `field_expr`, `local`, `push_expr`, `push_pat`, `push_ty`, `bind_pat`, `str_pat`, `wild_pat`, `arm`, `match_expr`, `block_stmts`, `fn_call`, `inout_arg`, `read_arg`, `enum_unit`, `bin`, `if_expr`, `let_expr`, `unit` |
 | `time` | `TimeZone`, `load_system`, `TzError` (supporting); `vein.zone`: `is_valid_zone_name`, `DEFAULT_ZONEINFO_DIR`, `TimeZone.utc`, `fixed`, `parse`, `date_time_at`, `resolve_local`, `offset_at`, `LocalResolve`, `ZoneInfo` |
 | `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13); `vein.model`: `Matcher.compile`, `Matcher.matches`, `CompileOptions`, `Refused` |
 | `yaml` | `parse`, `Doc` (`root_id`, `kind`, `first_child`, `next_child`, `resolve`, `as_str`, `scalar_style`), `NodeId`, `NodeKind`, `ScalarStyle`, `Error` (`vein.i18n`) |

@@ -30,21 +30,29 @@ pub struct SignOptions {
 /// URL-safe signed message, "v1.<body>.<mac>", bound to `purpose`. The payload is readable by
 /// anyone who holds the text; use `encrypt` to hide it. An expiry at or before the Unix epoch
 /// is stored as one nanosecond after it, so it is already past, never "no expiry".
-pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } {
+///
+/// `Malformed` when the message would be longer than the 1 MiB `verify` reads: a payload of at
+/// most 786,372 bytes signs.
+pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error } {
     let head = "v1."
     head.push(b64(message_body(purpose, payload, options)))
     let mac = Keys.mac(SIGN_PURPOSE, std.bytes.of_str(head))
     let token = head.clone()
     token.push(".")
     token.push(b64(mac))
+    if token.len() > MAX_MESSAGE_TEXT {
+        fail .Malformed
+    }
     token
 }
 
 /// The payload of a message `sign` made for `purpose`. `Malformed` for text that is not one
-/// (a non-canonical base64 spelling included), `BadSignature` when no key in the rotation list
-/// made it, `WrongPurpose` for another purpose, `Expired` from its expiry instant on.
+/// (a non-canonical base64 spelling included) and for text longer than 1 MiB (1,048,576 bytes,
+/// so a payload of at most 786,372 bytes), `BadSignature` when no key in the rotation list
+/// made it, `WrongPurpose` for another purpose, `Expired` from its expiry instant on (and,
+/// for a message with an expiry, whenever the clock reads before the Unix epoch).
 pub fn verify(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error } {
-    if token.len() > MAX_MESSAGE_TEXT {
+    if token.len() > MAX_MESSAGE_TEXT || dots_in(token) != 2 {
         fail .Malformed
     }
     let parts = token.split(".")
@@ -72,16 +80,24 @@ pub fn verify(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock }
 
 /// URL-safe encrypted message, "v1.<sealed body>", bound to `purpose`. The payload is hidden
 /// and authenticated.
-pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } {
+///
+/// `Malformed` when the message would be longer than the 1 MiB `decrypt` reads: a payload of at
+/// most 786,376 bytes encrypts.
+pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error } {
     let sealed = Keys.seal(ENCRYPT_PURPOSE, message_body(purpose, payload, options), [])
     let token = "v1."
     token.push(b64(sealed))
+    if token.len() > MAX_MESSAGE_TEXT {
+        fail .Malformed
+    }
     token
 }
 
 /// The payload of a message `encrypt` made for `purpose`, with the same answers as `verify`.
+/// Text longer than 1 MiB (1,048,576 bytes, so a payload of at most 786,376 bytes) is
+/// `Malformed`.
 pub fn decrypt(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error } {
-    if token.len() > MAX_MESSAGE_TEXT {
+    if token.len() > MAX_MESSAGE_TEXT || dots_in(token) != 1 {
         fail .Malformed
     }
     let parts = token.split(".")
@@ -172,9 +188,26 @@ priv fn open_body(purpose: str, body: [u8]) -> Vec<u8> needs { std.sys.Clock } f
 
 /// True when the clock reads `expiry` (nanoseconds since the epoch) or later.
 priv fn expired(expiry: u64) -> bool needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall()
+    expired_at(std.sys.Clock.wall(), expiry)
+}
+
+/// True when `now` is at or after `expiry`, and whenever `now` is before the epoch: a clock that
+/// cannot be right fails closed.
+priv fn expired_at(now: std.time.Timestamp, expiry: u64) -> bool {
     if now.ns < 0 {
-        return false
+        return true
     }
     now.ns.to_u64() >= expiry
+}
+
+/// The number of `.` bytes in `text`, counted before it is split, so text of many dots costs no
+/// allocation.
+priv fn dots_in(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            n += 1
+        }
+    }
+    n
 }

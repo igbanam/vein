@@ -90,3 +90,7 @@ The two-pass guarantee rests on `parse(write(T)) == T` for markup the writer wro
 | `srcset`, `ping` | a policy cannot allow srcset or ping |
 | never-allowed schemes | a policy cannot allow the javascript, vbscript or data schemes |
 | the nine new URL attributes | the further url attributes are checked |
+
+## Final fix wave (FA)
+
+- The URL attribute list comment now says `vein.html`'s hole rule checks every one of them too (M-2).

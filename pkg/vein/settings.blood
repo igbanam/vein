@@ -16,7 +16,9 @@ priv const SECTION_HINT: str = "not a section of config/app.toml: expected defau
 ///
 /// Nested tables flatten to dotted keys. A missing `app.toml` is an empty source. A top-level
 /// table or key of `app.toml` that is not one of the four sections is reported, never ignored.
-/// `VEIN_ENV` and `VEIN_MASTER_KEY` never become settings. A credentials file without a master
+/// `VEIN_ENV` and `VEIN_MASTER_KEY` never become settings, and neither do `secret_key_base` and
+/// `secret_key_base_previous` from any source: `key_ring` reads them from the credentials text,
+/// so `Secrets.Live` never holds them. A credentials file without a master
 /// key fails `MasterKeyMissing`; one that does not open fails `Credentials`. Every problem in
 /// the files is reported together in `Settings { issues }`; no issue holds a value, only keys
 /// and file names.
@@ -29,20 +31,20 @@ pub fn settings(env: Env, root: str, prefix: str) -> config.Snapshot needs { std
     if read_optional(root_path(root, APP_TOML), APP_TOML, mut issues)? is .Some(text) {
         read_app_toml(text, section, mut defaults, mut chosen, mut issues)
     }
-    loader = loader.with_snapshot(config.Snapshot.from_pairs(defaults, "config/app.toml [default]"))
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(defaults), "config/app.toml [default]"))
     let chosen_label = "config/app.toml ["
     chosen_label.push(section)
     chosen_label.push("]")
-    loader = loader.with_snapshot(config.Snapshot.from_pairs(chosen, chosen_label))
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(chosen), chosen_label))
     let var_prefix = variable_prefix(prefix)
     if env == .Development {
         if read_optional(root_path(root, DOTENV), DOTENV, mut issues)? is .Some(text) {
             let pairs = dotenv_pairs(text, var_prefix, mut issues)
-            loader = loader.with_snapshot(config.Snapshot.from_pairs(pairs, DOTENV))
+            loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(pairs), DOTENV))
         }
     }
     let from_env = environment_pairs(var_prefix, mut issues)
-    loader = loader.with_snapshot(config.Snapshot.from_pairs(from_env, "process environment"))
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(from_env), "process environment"))
     if credentials_present(root)? {
         let key = master_key(root)?
         let text = credentials_open(root, key) catch {
@@ -52,7 +54,9 @@ pub fn settings(env: Env, root: str, prefix: str) -> config.Snapshot needs { std
             }
         }
         key.wipe()
-        loader = loader.with_toml_str(text, CREDENTIALS_FILE)
+        if credential_pairs(text, mut issues) is .Some(pairs) {
+            loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(pairs), CREDENTIALS_FILE))
+        }
     }
     let snapshot = loader.finish() catch {
         err => {
@@ -94,6 +98,38 @@ priv fn read_optional(path: str, label: str, mut issues: config.Error) -> Option
             .None
         },
     }
+}
+
+/// The decrypted credentials as settings pairs, flattened as `app.toml` is, or `None` with an
+/// issue (where the syntax stopped, never the text) when they are not a TOML table.
+priv fn credential_pairs(text: str, mut issues: config.Error) -> Option<Vec<(str, str)>> {
+    let doc = toml.parse(text) catch {
+        failure => {
+            issues.push(toml_syntax_issue(CREDENTIALS_FILE, failure))
+            return .None
+        }
+    }
+    if !(doc is .Table { .. }) {
+        issues.push(file_issue(CREDENTIALS_FILE, .InvalidSyntax, "invalid TOML syntax"))
+        return .None
+    }
+    let out: Vec<(str, str)> = []
+    flatten_into(move doc, "", mut out)
+    .Some(out)
+}
+
+/// `pairs` without the key bases `key_ring` reads: `secret_key_base`, `secret_key_base_previous`
+/// and its items (`secret_key_base_previous.0`, ...).
+priv fn without_key_bases(move pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in move pairs {
+        let key = pair.0.clone()
+        let dropped = key == "secret_key_base" || key == "secret_key_base_previous" || key.starts_with("secret_key_base_previous.") || key.starts_with("secret_key_base.")
+        if !dropped {
+            out.push(move pair)
+        }
+    }
+    out
 }
 
 /// Whether `config/credentials.enc` exists under `root`.
