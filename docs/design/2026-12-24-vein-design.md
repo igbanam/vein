@@ -793,8 +793,8 @@ of a query with `filter`, `order`, `limit`, `offset`, `joins`, `select_columns`,
 `distinct`, `lock`, `none`. Terminal operations run it: `load`, `first`, `count`, `exists`,
 `pluck`, `ids`, `sum`, `min`, `max`, `average`, `each_batch`, `update_all`, `delete_all`. Scopes
 are functions that return a `Relation`. The method is named `filter` because `where` is a Blood
-keyword. Calling `first` without an order is refused at build time in debug builds and logged in
-release, matching the Rails 8.1 deprecation.
+keyword. Calling `first` without an order orders by the primary key ascending, the Rails default
+(ruling P75: Blood 0.0.22 gives code no way to read the build mode).
 
 **Associations.**
 One-line accessor functions, written by the generator, over three generic helpers:
@@ -850,8 +850,12 @@ the asset table, and method override (`_method` on a form POST becomes `PUT`, `P
 `ETag` and `If-Modified-Since`, uses upstream's `http.serve_file` (F17); Vein adds only the
 choice of root, the asset table lookup and cache headers.
 
-**The visit.** `Visit.open` reads the request id (or makes one), the client address (trusting
-proxy headers only from configured proxies), the session, the flash and the CSRF state.
+**The visit.** `Visit.open` reads the request id (or makes one), the client address, the session,
+the flash and the CSRF state. Upstream gives an app no peer address (ruling P78), so with
+`trusted_proxies` empty forwarded headers are ignored, the address is `""` and the scheme is `http`;
+with it non-empty, `X-Forwarded-For` is read right to left skipping trusted entries and
+`X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while directly exposed can be
+lied to; the generated deploy config sits behind a proxy (D2).
 
 - Sessions default to an encrypted cookie. `service SessionStore` allows a cache or database
   store instead. A cookie session that exceeds the browser limit answers 500 and logs the size;
