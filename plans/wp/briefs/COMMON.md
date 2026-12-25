@@ -14,9 +14,9 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
   for you.
 - Your WP note `plans/wp/<WP>.md` is your own spec: what you read, every decision you took, and
   anything you deliberately left out and why.
-- Toolchain: Blood 0.0.22 (pinned in `workspace.blood`).
+- Toolchain: Blood 0.0.23 (pinned in `workspace.blood`).
 - **The release is the reference.** Check an upstream API with `blood show` or `blood map` in a
-  project pinned to 0.0.22. The Blood checkout is on another commit and may show APIs that do
+  project pinned to 0.0.23. The Blood checkout is on another commit and may show APIs that do
   not exist in the release.
 
 ## Isolation (your own of everything)
@@ -52,7 +52,7 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Upstream symbols: contracts 25, `vein_upstream.symbols()`, `tools/vein-inventory` and the
   baseline are not yours. If your code names an upstream symbol that
   `tools/vein-upstream/symbols.blood` does not list, name it under **Upstream symbols** in your
-  report: its path, its signature from `blood show --sig <path>` at 0.0.22, and the Vein package
+  report: its path, its signature from `blood show --sig <path>` at 0.0.23, and the Vein package
   that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
   baseline at merge (ruling P48).
 - Report only symbols of the first-party packages and of the std areas contracts 25 names (services, crypto, time, compress, json, sync, cli, bind, path, os). Everyday `std.text`, `std.bytes`, numeric helpers, `std.Tape` and `verify` test utilities are not tracked (ruling W1-4).
