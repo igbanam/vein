@@ -1,0 +1,335 @@
+namespace vein.web
+
+// The cookie jar of one request. Plain values are percent-encoded outside the RFC 6265
+// cookie-octet set, so a value can never end its header. Signed and encrypted cookies go
+// through `vein.crypto` under the one constant purpose `"vein.web.cookie"`; no purpose is built
+// from request data. The payload starts with the cookie's name (u32 big-endian length, then the
+// bytes) and a value is answered only for the name it was made for.
+//
+// The request layers hold no keys, so signed and encrypted cookies are checked when the visit
+// opens (the first `COOKIES_MAX` cookies; at most `MESSAGES_MAX` of them that have the shape of a
+// message) and signed or sealed when it closes.
+
+priv const COOKIE_PURPOSE: str = "vein.web.cookie"
+/// The most cookies of a `Cookie` header looked at for signed and encrypted values.
+priv const COOKIES_MAX: u64 = 64
+/// The most of those checked with `vein.crypto`.
+priv const MESSAGES_MAX: u64 = 16
+/// The longest cookie value checked with `vein.crypto`.
+priv const MESSAGE_COOKIE_MAX: u64 = 8_192
+/// The longest cookie name accepted.
+priv const COOKIE_NAME_MAX: u64 = 256
+
+/// Checks the request's signed and encrypted cookies; `s.cookie_header` is already read.
+priv fn open_cookies(mut s: Visit.State, config: Config) needs { vein.crypto.Keys, std.sys.Clock } {
+    let header = s.cookie_header.clone()
+    let n = header.len()
+    let at: u64 = 0
+    let seen: u64 = 0
+    let checked: u64 = 0
+    while at < n && seen < COOKIES_MAX && checked < MESSAGES_MAX {
+        let end = at
+        while end < n && header.byte(end) != ';' {
+            end += 1
+        }
+        seen += 1
+        let pair = piece(header, at, end)
+        let eq = pair.find("=") ?? pair.len()
+        let name = piece(pair, 0, eq).trim()
+        let value = piece(pair, eq + 1, pair.len()).trim()
+        at = end + 1
+        if name == config.session_cookie || !is_cookie_name(name) || !value.starts_with("v1.") || value.len() > MESSAGE_COOKIE_MAX {
+            continue
+        }
+        checked += 1
+        let dots = count_dots(value)
+        if dots == 2 {
+            if verified_text(name, value) is .Some(text) {
+                s.signed_in.push((name, text))
+            }
+        } else if dots == 1 {
+            if decrypted_text(name, value) is .Some(text) {
+                s.encrypted_in.push((name, text))
+            }
+        }
+    }
+}
+
+/// The text `vein.crypto.sign` signed for the cookie `name`, or `None`.
+priv fn verified_text(name: str, value: str) -> Option<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Ok(bytes) = try vein.crypto.verify(COOKIE_PURPOSE, value) else { return .None }
+    value_for(name, bytes)
+}
+
+/// The text `vein.crypto.encrypt` sealed for the cookie `name`, or `None`.
+priv fn decrypted_text(name: str, value: str) -> Option<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Ok(bytes) = try vein.crypto.decrypt(COOKIE_PURPOSE, value) else { return .None }
+    value_for(name, bytes)
+}
+
+/// The payload of a signed or sealed cookie: the name's length (u32 big-endian), the name, the
+/// value.
+priv fn cookie_payload(name: str, value: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(name.len() + value.len() + 4)
+    let n = name.len()
+    out.push_byte(((n >> 24) & 255).to_u8())
+    out.push_byte(((n >> 16) & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+    out.push_str(name)
+    out.push_str(value)
+    out.into_vec()
+}
+
+/// The value in `payload` when the name it carries is `name`; `None` for another name, a short
+/// payload and a value that is not UTF-8.
+priv fn value_for(name: str, payload: [u8]) -> Option<str> {
+    if payload.len() < 4 {
+        return .None
+    }
+    let n: u64 = 0
+    let seen: u64 = 0
+    for b in payload {
+        if seen >= 4 {
+            break
+        }
+        n = (n << 8) | b.to_u64()
+        seen += 1
+    }
+    if n != name.len() || payload.len() - 4 < n {
+        return .None
+    }
+    let carried: Vec<u8> = []
+    let rest: Vec<u8> = []
+    let at: u64 = 0
+    for b in payload {
+        if at >= 4 + n {
+            rest.push(b)
+        } else if at >= 4 {
+            carried.push(b)
+        }
+        at += 1
+    }
+    if carried != std.bytes.of_str(name) {
+        return .None
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(rest) else { return .None }
+    .Some(text)
+}
+
+priv fn count_dots(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether `name` is an RFC 6265 cookie name (an RFC 9110 token) of at most 256 bytes.
+priv fn is_cookie_name(name: str) -> bool {
+    if name.is_empty() || name.len() > COOKIE_NAME_MAX {
+        return false
+    }
+    for i in 0..name.len() {
+        if !is_tchar(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_tchar(c: u8) -> bool {
+    if is_alnum(c) {
+        return true
+    }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+'
+        || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// Whether `c` may appear in a cookie value unencoded: the RFC 6265 cookie-octet set without `%`,
+/// which starts an escape.
+priv fn is_cookie_octet(c: u8) -> bool {
+    c == 0x21 || (c >= 0x23 && c <= 0x2B && c != '%') || (c >= 0x2D && c <= 0x3A)
+        || (c >= 0x3C && c <= 0x5B) || (c >= 0x5D && c <= 0x7E)
+}
+
+/// `value` with every byte outside the cookie-octet set (and `%`) written as `%XX`.
+priv fn cookie_encode(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if is_cookie_octet(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + n - 10 }
+}
+
+/// `text` with each `%XX` escape decoded; a `%` without two hex digits is kept as it is.
+priv fn cookie_decode(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '%' && n - i > 2 {
+            let hi = text.byte(i + 1)
+            let lo = text.byte(i + 2)
+            if is_hex(hi) && is_hex(lo) {
+                out.push_byte((hex_value(hi) << 4) | hex_value(lo))
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        return c - '0'
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10
+    }
+    c - 'A' + 10
+}
+
+/// What this request did to `name` in the jar of `kind`: `Some(Some(v))` set, `Some(None)`
+/// removed, `None` untouched. A removal applies to every kind.
+priv fn jar_lookup(s: Visit.State, name: str, kind: JarKind) -> Option<Option<str>> {
+    let found: Option<Option<str>> = .None
+    for e in s.jar {
+        if e.name == name {
+            if e.value is .None {
+                found = .Some(.None)
+            } else if e.kind == kind {
+                found = .Some(e.value.clone())
+            }
+        }
+    }
+    found
+}
+
+priv fn cookie_get(s: Visit.State, name: str) -> Option<str> {
+    if !is_cookie_name(name) {
+        return .None
+    }
+    if jar_lookup(s, name, .Plain) is .Some(done) {
+        return done
+    }
+    let .Some(raw) = http.Cookie.get(s.cookie_header, name) else { return .None }
+    .Some(cookie_decode(raw))
+}
+
+priv fn cookie_set(mut s: Visit.State, name: str, move value: str, options: http.CookieOptions) {
+    if !is_cookie_name(name) {
+        return
+    }
+    let .Some(line) = http.Cookie.format(name, cookie_encode(value), options) else { return }
+    s.queued.push(.Ready(line))
+    s.jar.push(JarEntry { name: name.clone(), kind: .Plain, value: .Some(move value) })
+}
+
+priv fn cookie_set_signed(mut s: Visit.State, name: str, move value: str, options: http.CookieOptions) {
+    if !is_cookie_name(name) {
+        return
+    }
+    s.queued.push(.Sign { name: name.clone(), value: value.clone(), options: options.clone() })
+    s.jar.push(JarEntry { name: name.clone(), kind: .Signed, value: .Some(move value) })
+}
+
+priv fn cookie_set_encrypted(mut s: Visit.State, name: str, move value: str, options: http.CookieOptions) {
+    if !is_cookie_name(name) {
+        return
+    }
+    s.queued.push(.Seal { name: name.clone(), value: value.clone(), options: options.clone() })
+    s.jar.push(JarEntry { name: name.clone(), kind: .Encrypted, value: .Some(move value) })
+}
+
+priv fn cookie_get_signed(s: Visit.State, name: str) -> Option<str> {
+    if jar_lookup(s, name, .Signed) is .Some(done) {
+        return done
+    }
+    value_named(s.signed_in, name)
+}
+
+priv fn cookie_get_encrypted(s: Visit.State, name: str) -> Option<str> {
+    if jar_lookup(s, name, .Encrypted) is .Some(done) {
+        return done
+    }
+    value_named(s.encrypted_in, name)
+}
+
+priv fn value_named(pairs: [(str, str)], name: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == name {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn cookie_remove(mut s: Visit.State, name: str) {
+    if !is_cookie_name(name) {
+        return
+    }
+    let .Some(line) = http.Cookie.format(name, "", http.CookieOptions { max_age: .Some(0) }) else { return }
+    s.queued.push(.Ready(line))
+    s.jar.push(JarEntry { name: name.clone(), kind: .Plain, value: .None })
+}
+
+/// The `Set-Cookie` values the request queued, signed and sealed now. A value too long to sign
+/// or seal is dropped.
+priv fn close_cookies(s: Visit.State) -> Vec<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let out: Vec<str> = []
+    for q in s.queued {
+        match q {
+            .Ready(line) => out.push(line.clone())
+            .Sign { name, value, options } => {
+                if signed_line(name, value, options) is .Some(line) {
+                    out.push(line)
+                }
+            }
+            .Seal { name, value, options } => {
+                if sealed_line(name, value, options) is .Some(line) {
+                    out.push(line)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `Set-Cookie` value of a signed cookie, or `None` when the value is too long to sign.
+priv fn signed_line(name: str, value: str, options: http.CookieOptions) -> Option<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Ok(token) = try vein.crypto.sign(COOKIE_PURPOSE, cookie_payload(name, value), expiry_of(options)) else { return .None }
+    http.Cookie.format(name, token, options)
+}
+
+/// The `Set-Cookie` value of an encrypted cookie, or `None` when the value is too long to seal.
+priv fn sealed_line(name: str, value: str, options: http.CookieOptions) -> Option<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Ok(token) = try vein.crypto.encrypt(COOKIE_PURPOSE, cookie_payload(name, value), expiry_of(options)) else { return .None }
+    http.Cookie.format(name, token, options)
+}
+
+/// A signed or sealed cookie expires with its `Max-Age`; without one it is a session cookie and
+/// carries no expiry.
+priv fn expiry_of(options: http.CookieOptions) -> vein.crypto.SignOptions needs { std.sys.Clock } {
+    let .Some(age) = options.max_age else { return vein.crypto.SignOptions {} }
+    let now = std.sys.Clock.wall()
+    // An overflowing expiry is the present instant: the cookie is already expired, never eternal.
+    vein.crypto.SignOptions { expires_at: .Some(std.time.add(now, std.time.seconds(age.to_i64())) ?? now) }
+}

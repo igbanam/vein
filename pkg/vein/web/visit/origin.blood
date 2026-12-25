@@ -1,0 +1,405 @@
+namespace vein.web
+
+// Where a request came from and what it asks for: proxy-aware origin (ruling P78), host, request
+// id and format. Every reader here takes header text the client chose; none of them traps and
+// each reads a bounded prefix.
+
+/// The most `X-Forwarded-For` entries read, from the right.
+priv const FORWARDED_MAX_ENTRIES: u64 = 32
+/// The longest header value the readers here look at; a longer one reads as absent or is cut.
+priv const HEADER_READ_MAX: u64 = 4_096
+/// The most `Accept` entries read, in written order.
+priv const ACCEPT_MAX_ENTRIES: u64 = 64
+/// The longest request id kept from the client.
+priv const REQUEST_ID_MAX: u64 = 64
+/// The longest client address kept from a forwarded header.
+priv const ADDRESS_MAX: u64 = 64
+/// The longest host name kept (a DNS name is at most 253 bytes; a bracketed IPv6 literal less).
+priv const HOST_MAX: u64 = 255
+
+/// Origin of `req` under `config` (ruling P78). With no trusted proxies, forwarded headers are
+/// ignored: the address is `""` and the scheme is `http`. With them, `X-Forwarded-For` is read
+/// right to left skipping trusted entries, and `X-Forwarded-Proto` is believed.
+priv fn origin_from(req: http.Request, config: Config) -> Origin {
+    let host = host_from(req.header("Host") ?? "")
+    if config.trusted_proxies.is_empty() {
+        return Origin { remote_addr: "", host: host, is_secure: false }
+    }
+    let addr = client_from(req.header("X-Forwarded-For") ?? "", config.trusted_proxies)
+    let secure = first_value_is(req.header("X-Forwarded-Proto") ?? "", "https")
+    Origin { remote_addr: addr, host: host, is_secure: secure }
+}
+
+/// The client in an `X-Forwarded-For` value: the rightmost entry no trusted proxy added, when
+/// it reads as an address; `""` otherwise, and when every entry read is a trusted proxy.
+priv fn client_from(forwarded: str, trusted: [str]) -> str {
+    if forwarded.len() > HEADER_READ_MAX {
+        return ""
+    }
+    let entries = forwarded.split(",")
+    let n = entries.len()
+    let seen: u64 = 0
+    while seen < n && seen < FORWARDED_MAX_ENTRIES {
+        let entry = (entries.get_cloned(n - 1 - seen) ?? "").trim()
+        seen += 1
+        if has_text(trusted, entry) {
+            continue
+        }
+        return if is_address(entry) { entry } else { "" }
+    }
+    ""
+}
+
+/// Whether `text` is 1 to 64 characters of hex digits, `.`, `:`, `[` and `]`: an IPv4 or IPv6
+/// address, without judging more of its shape.
+priv fn is_address(text: str) -> bool {
+    if text.is_empty() || text.len() > ADDRESS_MAX {
+        return false
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(is_hex(c) || c == '.' || c == ':' || c == '[' || c == ']') {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the first comma-separated value of `text`, trimmed, is `want` in any ASCII case.
+priv fn first_value_is(text: str, want: str) -> bool {
+    if text.len() > HEADER_READ_MAX {
+        return false
+    }
+    let comma = text.find(",") ?? text.len()
+    lower(piece(text, 0, comma).trim()) == want
+}
+
+/// The host of a `Host` header value: without its port, lower-cased. `""` for anything that is
+/// not letters, digits, `-` and `.`, or a bracketed IPv6 literal, optionally followed by
+/// `:` and 1 to 5 digits.
+priv fn host_from(text: str) -> str {
+    let n = text.len()
+    if n == 0 || n > HOST_MAX {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let at: u64 = 0
+    if text.byte(0) == '[' {
+        out.push_byte('[')
+        at = 1
+        while at < n && text.byte(at) != ']' {
+            let c = text.byte(at)
+            if !(is_hex(c) || c == ':' || c == '.') {
+                return ""
+            }
+            out.push_byte(lower_byte(c))
+            at += 1
+        }
+        if at >= n || at == 1 {
+            return ""
+        }
+        out.push_byte(']')
+        at += 1
+    } else {
+        while at < n && text.byte(at) != ':' {
+            let c = text.byte(at)
+            if !(is_alnum(c) || c == '-' || c == '.') {
+                return ""
+            }
+            out.push_byte(lower_byte(c))
+            at += 1
+        }
+        if out.is_empty() {
+            return ""
+        }
+    }
+    if at < n && !is_port(text, at) {
+        return ""
+    }
+    out.into_str_lossy()
+}
+
+/// Whether `text` from `at` is `:` followed by 1 to 5 digits and nothing else.
+priv fn is_port(text: str, at: u64) -> bool {
+    let n = text.len()
+    if at >= n || text.byte(at) != ':' {
+        return false
+    }
+    let digits = n - at - 1
+    if digits == 0 || digits > 5 {
+        return false
+    }
+    for i in (at + 1)..n {
+        if !is_digit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The request id: the client's `X-Request-Id` when it is 1 to 64 characters of
+/// `[A-Za-z0-9_-]`, else `fresh` as lower-case hex.
+priv fn request_id_from(header: Option<str>, fresh: [u8]) -> str {
+    if header is .Some(text) {
+        if is_plain_id(text) {
+            return text.clone()
+        }
+    }
+    std.enc.hex_str(fresh)
+}
+
+priv fn is_plain_id(text: str) -> bool {
+    if text.is_empty() || text.len() > REQUEST_ID_MAX {
+        return false
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(is_alnum(c) || c == '_' || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The format a request asks for: the path's extension first (`.json`, `.html`, `.md`, `.txt`,
+/// `.turbo_stream`), then the first `Accept` entry with a non-zero `q` that Vein knows. No header
+/// or `*/*` is `Html`; anything else is `Other`. At most the first 4,096 bytes and 64 entries of
+/// `Accept` are read.
+priv fn format_from(path: str, accept: Option<str>) -> Format {
+    if extension_format(path) is .Some(f) {
+        return f
+    }
+    let .Some(text) = accept else { return .Html }
+    if text.trim().is_empty() {
+        return .Html
+    }
+    let limit = std.num.min(text.len(), HEADER_READ_MAX)
+    let start: u64 = 0
+    let count: u64 = 0
+    while start < limit && count < ACCEPT_MAX_ENTRIES {
+        let end = start
+        while end < limit && text.byte(end) != ',' {
+            end += 1
+        }
+        count += 1
+        if media_format(piece(text, start, end)) is .Some(f) {
+            return f
+        }
+        start = end + 1
+    }
+    .Other
+}
+
+/// The format a path's extension names, from the last segment's last `.`.
+priv fn extension_format(path: str) -> Option<Format> {
+    let n = path.len()
+    let dot = n
+    let at = n
+    while at > 0 {
+        let c = path.byte(at - 1)
+        if c == '/' {
+            break
+        }
+        if c == '.' {
+            dot = at - 1
+            break
+        }
+        at -= 1
+    }
+    if dot >= n {
+        return .None
+    }
+    match piece(path, dot, n) {
+        ".json" => .Some(.Json)
+        ".html" => .Some(.Html)
+        ".md" => .Some(.Markdown)
+        ".txt" => .Some(.Text)
+        ".turbo_stream" => .Some(.TurboStream)
+        _ => .None
+    }
+}
+
+/// The format one `Accept` entry names, when its `q` is not zero and Vein knows it.
+priv fn media_format(entry: str) -> Option<Format> {
+    let semi = entry.find(";") ?? entry.len()
+    let media = lower(piece(entry, 0, semi).trim())
+    if semi < entry.len() && q_is_zero(piece(entry, semi + 1, entry.len())) {
+        return .None
+    }
+    match media {
+        "text/html" => .Some(.Html)
+        "*/*" => .Some(.Html)
+        "application/json" => .Some(.Json)
+        "text/vnd.turbo-stream.html" => .Some(.TurboStream)
+        "text/markdown" => .Some(.Markdown)
+        "text/plain" => .Some(.Text)
+        _ => .None
+    }
+}
+
+/// Whether the parameters of an `Accept` entry carry a `q` of zero (`q=0`, `q=0.0`, `q=0.000`).
+priv fn q_is_zero(params: str) -> bool {
+    for param in params.split(";") {
+        let p = lower(param.trim())
+        if p.starts_with("q=") {
+            let value = piece(p, 2, p.len())
+            if value.is_empty() {
+                return false
+            }
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                if c != '0' && c != '.' {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// The bytes of `text` from `from` up to `to` (clamped to its length), as text; a cut through a
+/// character is replaced, never a trap.
+priv fn piece(text: str, from: u64, to: u64) -> str {
+    let end = std.num.min(to, text.len())
+    if from >= end {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    for i in from..end {
+        out.push_byte(text.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+/// `text` with ASCII letters lower-cased.
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        out.push_byte(lower_byte(text.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Whether `list` holds `text`.
+priv fn has_text(list: [str], text: str) -> bool {
+    for item in list {
+        if item == text {
+            return true
+        }
+    }
+    false
+}
+
+/// The request's locale: the first source in `config.locale_sources` that yields a tag in
+/// `available_locales` (`Path`: the first path segment; `Param`: the `locale` query parameter;
+/// `Cookie`: the `locale` cookie; `Header`: `Accept-Language`), else the first available locale,
+/// else `en`.
+priv fn locale_from(req: http.Request, s: Visit.State, config: Config) -> vein.i18n.Tag {
+    let available: Vec<vein.i18n.Tag> = []
+    for text in config.available_locales {
+        if available_tag(text) is .Some(tag) {
+            available.push(tag)
+        }
+    }
+    for source in config.locale_sources {
+        let found: Option<vein.i18n.Tag> = match source {
+            .Path => available_named(first_segment(s.path), available)
+            .Param => available_named(form_field(s.query, "locale") ?? "", available)
+            .Cookie => available_named(http.Cookie.get(s.cookie_header, "locale") ?? "", available)
+            .Header => vein.i18n.negotiate(req.header("Accept-Language") ?? "", available)
+        }
+        if found is .Some(tag) {
+            return tag
+        }
+    }
+    if available.get_cloned(0) is .Some(first) {
+        return first
+    }
+    default_tag()
+}
+
+/// The available tag `text` names, if it parses as a tag and is one of `available`.
+priv fn available_named(text: str, available: [vein.i18n.Tag]) -> Option<vein.i18n.Tag> {
+    let .Ok(tag) = try vein.i18n.Tag.parse(text) else { return .None }
+    for have in available {
+        if have == tag {
+            return .Some(have.clone())
+        }
+    }
+    .None
+}
+
+/// The first segment of a path: `fr` in `/fr/posts`.
+priv fn first_segment(path: str) -> str {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let end = start
+    while end < path.len() && path.byte(end) != '/' {
+        end += 1
+    }
+    piece(path, start, end)
+}
+
+priv fn available_tag(text: str) -> Option<vein.i18n.Tag> {
+    let .Ok(tag) = try vein.i18n.Tag.parse(text) else { return .None }
+    .Some(tag)
+}
+
+/// The first value of the field `name` in URL-encoded `text` (a query or a form body): fields are
+/// split on `&`, `+` is a space and `%XX` its byte; a malformed escape is kept as written.
+/// Linear in `text`; only the matching field's value is copied.
+priv fn form_field(text: str, name: str) -> Option<str> {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = at
+        while end < n && text.byte(end) != '&' {
+            end += 1
+        }
+        let eq = at
+        while eq < end && text.byte(eq) != '=' {
+            eq += 1
+        }
+        if eq - at <= 3 * name.len() && form_decode(text, at, eq) == name {
+            return .Some(form_decode(text, std.num.min(eq + 1, end), end))
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// `text[from..to]` with `+` as a space and each `%XX` decoded; bytes that are not UTF-8 are
+/// replaced.
+priv fn form_decode(text: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = text.byte(i)
+        if c == '+' {
+            out.push_byte(' ')
+        } else if c == '%' && to - i > 2 && is_hex(text.byte(i + 1)) && is_hex(text.byte(i + 2)) {
+            out.push_byte((hex_value(text.byte(i + 1)) << 4) | hex_value(text.byte(i + 2)))
+            i += 2
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}

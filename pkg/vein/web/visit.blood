@@ -7,17 +7,15 @@ pub linear struct Visit {
     priv state: Shared<Mutex<Visit.State>>
 }
 
-/// The data behind a `Visit`.
-pub struct Visit.State {
-    priv request_id: str
-}
-
-// pending: WP-22
+/// Reads the request id (or makes one), the origin, the format, the cookies, the session, the
+/// flash and the locale, and runs the CSRF check (design 9.8). Never fails: a cookie that does
+/// not decrypt or verify is no cookie.
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 {
-    assert false
-    Visit { state: Shared.new_mutex(Visit.State { request_id: "" }) }
+    let seed = draw_seed()
+    let state = open_state(req, config, move seed)
+    Visit { state: Shared.new_mutex(move state) }
 }
 
 /// Where a request came from, as the proxy settings see it (ruling P78). Fields are `priv`
@@ -28,17 +26,16 @@ priv struct Origin {
     priv is_secure: bool
 }
 
-// pending: WP-22
+/// Origin of `req` (ruling P78); see `origin_from`.
 priv fn origin_of(req: http.Request, config: Config) -> Origin {
-    assert false
-    Origin { remote_addr: "", host: "", is_secure: false }
+    origin_from(req, config)
 }
 
 /// What a closed visit leaves for `finish` (ruling P67).
 priv struct Closed {
     /// Complete `Set-Cookie` values, in order.
     priv set_cookies: Vec<str>
-    /// The session did not fit its cookie; no session cookie is in `set_cookies`.
+    /// The session did not fit its cookie; the only session cookie in `set_cookies` removes it.
     priv overflow: bool
     priv overflow_bytes: u64
     priv request_id: str
@@ -57,36 +54,134 @@ priv struct Closed {
     priv opened_ns: u64
 }
 
-// pending: WP-22
+/// Fills `Closed` from the visit's state, releases the state, and answers the `Set-Cookie`
+/// values: the session cookie first, then the cookies the request queued.
 priv fn close_visit(move visit: Visit, config: Config) -> Closed
     needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
 {
-    assert false
-    let state = visit.share()
+    let Visit { state } = move visit
+    let s = state.with_mutex { st => std.mem.replace(mut st, blank_state()) }
     Shared.release_mutex(move state)
-    Closed {
-        set_cookies: [], overflow: false, overflow_bytes: 0, request_id: "", nonce: "",
-        method: .Get, path: "", query: "", remote_addr: "", format: .Html, is_secure: false,
-        origin: .None, if_none_match: .None, accept_encoding: "", opened_ns: 0,
-    }
+    closed_from(move s, config)
 }
 
-// pending: WP-22
+/// A handle on the visit's state, for one request layer.
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>> {
-    assert false
     v.state.share()
 }
 
 /// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
-// pending: WP-22
 pub fn Visit.refusal(v: Visit) -> Option<http.Response> {
-    assert false
+    let refused = v.state.with_mutex { st => st.refused }
+    if refused {
+        return .Some(http.Response.status(422))
+    }
     .None
 }
 
-// pending: WP-22
+/// The request's locale: the first of `config.locale_sources` that names an available locale,
+/// else the first available locale, else `en`.
 pub fn Visit.locale(v: Visit) -> vein.i18n.Tag {
-    assert false
-    // `Tag` has no public constructor that cannot fail; this is the only infallible way to one.
+    v.state.with_mutex { st => st.locale.clone() }
+}
+
+/// 32 bytes from the OS random source, or from the key service when it cannot answer.
+priv fn draw_seed() -> Vec<u8> needs { vein.crypto.Keys, std.sys.Random } {
+    std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => vein.crypto.Keys.random(32)
+    }
+}
+
+/// The tag `Locale.Default` answers; `Tag` has no constructor that cannot fail.
+priv fn default_tag() -> vein.i18n.Tag {
     provide { vein.i18n.Locale.Default } { vein.i18n.Locale.current() }
+}
+
+/// What `Visit.open` reads from `req`.
+priv fn open_state(req: http.Request, config: Config, move seed: Vec<u8>) -> Visit.State
+    needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
+{
+    let s = blank_state()
+    s.seed = move seed
+    s.opened_ns = std.sys.Clock.now()
+    s.origin = origin_from(req, config)
+    s.method = req.method()
+    s.path = std.text.from_utf8_slice(req.path()) ?? ""
+    s.query = std.text.from_utf8_slice(req.query()) ?? ""
+    s.format = format_from(s.path, req.header("Accept"))
+    let fresh = derive_prefix(mut s, "request-id", "", 16)
+    s.request_id = request_id_from(req.header("X-Request-Id"), fresh)
+    s.nonce = std.enc.base64_str(derive_prefix(mut s, "nonce", "", 16), .UrlNoPad)
+    s.head_bytes = head_of(req)
+    s.wire = http.WireRequest { head: req.head(), body: std.bytes.Span { off: 0, len: 0 } }
+    s.origin_header = req.header("Origin")
+    s.if_none_match = req.header("If-None-Match")
+    s.accept_encoding = req.header("Accept-Encoding") ?? ""
+    s.diagnostics = config.diagnostics
+    s.limits = config.params
+    s.sessions = config.sessions
+    s.cookie_header = req.header("Cookie") ?? ""
+    open_cookies(mut s, config)
+    open_session(mut s, config)
+    s.locale = locale_from(req, s, config)
+    s.refused = !csrf_passes(s, req, config)
+    s
+}
+
+/// The bytes of `req` before its body: the request line and the header block.
+priv fn head_of(req: http.Request) -> Vec<u8> {
+    let bytes = req.rx.view_of()
+    let end = std.num.min(req.body_span.off.to_u64(), bytes.len())
+    let out: Vec<u8> = Vec.with_capacity(end)
+    for b in bytes {
+        if out.len() >= end {
+            break
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// A state with nothing in it.
+priv fn blank_state() -> Visit.State {
+    Visit.State {
+        request_id: "", nonce: "", seed: [], draws: 0,
+        origin: Origin { remote_addr: "", host: "", is_secure: false },
+        method: .Get, path: "", query: "", format: .Html, head_bytes: [],
+        wire: http.WireRequest {
+            head: http.RequestHead {
+                method: .Get, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1,
+                headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: 0,
+                chunked: false, keep_alive: false,
+            },
+            body: std.bytes.Span { off: 0, len: 0 },
+        },
+        origin_header: .None, if_none_match: .None, accept_encoding: "", opened_ns: 0,
+        diagnostics: false, limits: ParamLimits {}, locale: default_tag(), sessions: false,
+        session_id: "", csrf_secret: [], data: [], in_store: false, session_dirty: false,
+        data_changed: false, retired_ids: [], flash_in: [], flash_now: [], flash_next: [],
+        cookie_header: "", signed_in: [], encrypted_in: [], jar: [], queued: [], refused: false,
+    }
+}
+
+/// `Closed` for a state taken out of its visit.
+priv fn closed_from(move s: Visit.State, config: Config) -> Closed
+    needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
+{
+    let overflow_bytes: u64 = 0
+    let set_cookies: Vec<str> = []
+    if close_session(mut s, config, mut overflow_bytes) is .Some(line) {
+        set_cookies.push(move line)
+    }
+    for line in close_cookies(s) {
+        set_cookies.push(line.clone())
+    }
+    Closed {
+        set_cookies: set_cookies, overflow: overflow_bytes > 0, overflow_bytes: overflow_bytes,
+        request_id: s.request_id.clone(), nonce: s.nonce.clone(), method: s.method,
+        path: s.path.clone(), query: s.query.clone(), remote_addr: s.origin.remote_addr.clone(),
+        format: s.format, is_secure: s.origin.is_secure, origin: s.origin_header.clone(),
+        if_none_match: s.if_none_match.clone(), accept_encoding: s.accept_encoding.clone(),
+        opened_ns: s.opened_ns,
+    }
 }

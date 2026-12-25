@@ -30,6 +30,30 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
   runs on each file's text (`load_text`) directly; a non-tape test takes 23 fixed hostile texts
   through `std.sys.MemFs` and `load_dir` itself.
 
+## A tape-taking test cannot use `std.sync.Shared<Mutex>`, `std.sys.Clock.Test` or `http.Form.parse` (WP-22)
+
+- Blood 0.0.22.
+- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { let _ = http.Form.parse("a=b") }`,
+  then `blood test <dir>`: refused, "host effects require native execution". The same for a tape
+  test that provides `std.sys.Clock.Test` (its state is a `Shared<Mutex>`) or builds any
+  `Shared.new_mutex` value. `--engine native` refuses it the other way: "tape, search and trace
+  require VM execution". `verify.property` tests over the same code run.
+- Vein: `vein.web`'s visit fuzz tests drive the visit's state functions (`open_state`,
+  `open_cookies`, `open_session`, `csrf_passes`) without the lock, under `std.sys.Clock.Fixed`;
+  the visit reads form fields with its own bounded reader (`form_field`) instead of
+  `http.Form.parse`. A path inside `close_session` (sealing the session cookie) is refused the
+  same way and was not isolated; the fuzz tests do not close a session.
+- Gate 5 then refuses the three tape tests as in the entry above.
+
+## A closure parameter cannot carry `needs` (WP-22)
+
+- Blood 0.0.22.
+- Reproduction: `priv fn with<R>(act: () -> R needs { Session } from { act }) -> R` is a syntax
+  error; with `act: () -> R from { act }`, a call `with { => Session.id() }` is refused
+  (`service_wiring`: the enclosing definition does not hold `Session`), even when `with` provides
+  `Session` around `act()`.
+- Vein: each visit test opens its visit and provides the live layers in place.
+
 ## A `priv` function on a type (`priv fn T.name`) is visible only in its own file (WP-11, WP-14a)
 
 - Blood 0.0.22.

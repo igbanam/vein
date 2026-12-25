@@ -1,0 +1,192 @@
+namespace vein.web
+
+priv const FORM: str = "Content-Type: application/x-www-form-urlencoded\r\n"
+
+/// A session cookie jar and two tokens for it, made by one request.
+priv fn session_with_tokens() -> (Vec<(str, str)>, str, str)
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
+{
+    let v1 = Visit.open(get("/", ""), Config {})
+    let tokens = provide { Session.Live(v1.share()), Flash.Live(v1.share()), Cookies.Live(v1.share()), Csrf.Live(v1.share()), Current.Live(v1.share()) } { (Csrf.token(), Csrf.token()) }
+    let closed = close_visit(move v1, Config {})
+    (carry([], closed.set_cookies), tokens.0, tokens.1)
+}
+
+/// Whether `req` is refused before dispatch under `config`.
+priv fn refused(req: http.Request, config: Config) -> bool
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
+{
+    let visit = Visit.open(req, config)
+    let answer = visit.refusal()
+    let _ = close_visit(move visit, config)
+    if answer is .Some(r) {
+        assert r.status == 422
+        return true
+    }
+    false
+}
+
+test "an unsafe request without the token is refused with 422" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (jar, _, _) = session_with_tokens()
+        let visit = Visit.open(post("/posts", "${cookie_header(jar)}$FORM", "title=x"), Config {})
+        let answer = visit.refusal()
+        let _ = close_visit(move visit, Config {})
+        assert answer is .Some(_)
+        if answer is .Some(r) {
+            assert r.status == 422
+        }
+        assert refused(post("/posts", FORM, "title=x"), Config {})
+        assert refused(request_of("DELETE", "/posts/1", cookie_header(jar), ""), Config {})
+        assert refused(request_of("PATCH", "/posts/1", cookie_header(jar), ""), Config {})
+        assert refused(request_of("PUT", "/posts/1", cookie_header(jar), ""), Config {})
+    }
+}
+
+test "the token from the form or the header is accepted, and two tokens differ" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (jar, one, two) = session_with_tokens()
+        assert one != two
+        assert one.len() == 86
+        let cookies = cookie_header(jar)
+        assert !refused(post("/posts", "$cookies$FORM", "title=x&authenticity_token=$one"), Config {})
+        assert !refused(post("/posts", "$cookies$FORM", "authenticity_token=$two"), Config {})
+        assert !refused(post("/posts", "${cookies}X-CSRF-Token: $one\r\n", ""), Config {})
+        assert !refused(post("/posts", "${cookies}X-CSRF-Token: $two\r\n", ""), Config {})
+        let body = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nx\r\n--XyZ\r\nContent-Disposition: form-data; name=\"authenticity_token\"\r\n\r\n$one\r\n--XyZ--\r\n"
+        assert !refused(post("/posts", "${cookies}Content-Type: multipart/form-data; boundary=XyZ\r\n", body), Config {})
+    }
+}
+
+test "a token is refused when it is edited, cut, or not a token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (jar, one, _) = session_with_tokens()
+        let cookies = cookie_header(jar)
+        assert refused(post("/posts", "${cookies}X-CSRF-Token: ${flipped(one, 50)}\r\n", ""), Config {})
+        assert refused(post("/posts", "${cookies}X-CSRF-Token: ${piece(one, 0, 43)}\r\n", ""), Config {})
+        assert refused(post("/posts", "${cookies}X-CSRF-Token: not a token\r\n", ""), Config {})
+        assert refused(post("/posts", "${cookies}X-CSRF-Token: \r\n", ""), Config {})
+        assert refused(post("/posts", "$cookies$FORM", "authenticity_token="), Config {})
+    }
+}
+
+test "a token past the parameter limit is not read" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (jar, one, _) = session_with_tokens()
+        let config = Config { params: ParamLimits { max_bytes: 16 } }
+        assert refused(post("/posts", "${cookie_header(jar)}$FORM", "title=x&authenticity_token=$one"), config)
+    }
+}
+
+test "another session's token is refused" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, Random.Counting, SessionStore.Cookie } {
+        let (mine, _, _) = session_with_tokens()
+        let (_, theirs, _) = session_with_tokens()
+        assert refused(post("/posts", "${cookie_header(mine)}X-CSRF-Token: $theirs\r\n", ""), Config {})
+    }
+}
+
+test "an exempt prefix and a safe method need no token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let api = Config { csrf_exempt_prefixes: ["/api/"] }
+        assert !refused(post("/api/posts", FORM, "title=x"), api)
+        assert refused(post("/apix", FORM, "title=x"), api)
+        assert !refused(get("/posts", ""), Config {})
+        assert !refused(request_of("HEAD", "/posts", "", ""), Config {})
+        assert !refused(request_of("OPTIONS", "/posts", "", ""), Config {})
+        assert !refused(post("/posts", FORM, "title=x"), Config { sessions: false })
+    }
+}
+
+test "a request from another origin is refused even with a token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (jar, one, _) = session_with_tokens()
+        let cookies = cookie_header(jar)
+        assert refused(post("/posts", "${cookies}Origin: https://evil.example\r\nX-CSRF-Token: $one\r\n", ""), Config {})
+        assert refused(post("/posts", "${cookies}Origin: null\r\nX-CSRF-Token: $one\r\n", ""), Config {})
+        assert !refused(post("/posts", "${cookies}Origin: https://example.com\r\nX-CSRF-Token: $one\r\n", ""), Config {})
+        assert !refused(post("/posts", "${cookies}Origin: http://EXAMPLE.com:8080\r\nX-CSRF-Token: $one\r\n", ""), Config {})
+    }
+}
+
+test "the unmasked token is the session's secret" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let (_, one, _) = session_with_tokens()
+        let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(one), .UrlNoPad, .Strict) ?? []
+        assert raw.len() == 64
+        let (_, again, _) = session_with_tokens()
+        assert unmask(again) == unmask(one)
+        assert (unmask(one) ?? []).len() == 32
+        assert unmask("x") is .None
+    }
+}
+
+/// A `Random` whose every call answers new bytes, for tests that need two sessions to differ.
+priv layer Random.Counting: std.sys.Random {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let k = calls.with_mutex { c => bump(mut c) }
+        let out: Vec<u8> = []
+        for i in 0..n {
+            out.push(((k * 31 + i) % 256).to_u8())
+        }
+        out
+    }
+}
+
+priv fn bump(mut c: u64) -> u64 {
+    c += 1
+    c
+}
+
+test "two visits get different nonces and request ids" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, Random.Counting, SessionStore.Cookie } {
+        let v2 = Visit.open(get("/", ""), Config {})
+        let na = provide { Session.Live(v2.share()), Flash.Live(v2.share()), Cookies.Live(v2.share()), Csrf.Live(v2.share()), Current.Live(v2.share()) } { Csrf.nonce() }
+        let a = close_visit(move v2, Config {})
+        let v3 = Visit.open(get("/", ""), Config {})
+        let nb = provide { Session.Live(v3.share()), Flash.Live(v3.share()), Cookies.Live(v3.share()), Csrf.Live(v3.share()), Current.Live(v3.share()) } { Csrf.nonce() }
+        let b = close_visit(move v3, Config {})
+        assert na != nb
+        assert a.request_id != b.request_id
+        assert na == a.nonce
+    }
+}
+
+test "an exempt prefix covers whole path segments only" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        for prefix in ["/api", "/api/"] {
+            let api = Config { csrf_exempt_prefixes: [prefix.clone()] }
+            assert !refused(post("/api", FORM, "title=x"), api)
+            assert !refused(post("/api/x", FORM, "title=x"), api)
+            assert refused(post("/apiary", FORM, "title=x"), api)
+            assert refused(post("/api-keys", FORM, "title=x"), api)
+            assert refused(post("/api_admin/x", FORM, "title=x"), api)
+        }
+    }
+}
+
+test "a prefix that does not start with a slash exempts nothing" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let odd = Config { csrf_exempt_prefixes: ["api", ""] }
+        assert refused(post("/api/x", FORM, "title=x"), odd)
+        assert refused(post("/api", FORM, "title=x"), odd)
+        assert refused(post("/posts", FORM, "title=x"), odd)
+    }
+}
+
+test "two visits under the live random get different sessions and pads" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Live, SessionStore.Cookie } {
+        let va = Visit.open(get("/", ""), Config {})
+        let a = provide { Session.Live(va.share()), Flash.Live(va.share()), Cookies.Live(va.share()), Csrf.Live(va.share()), Current.Live(va.share()) } { (Csrf.token(), Session.id()) }
+        let _ = close_visit(move va, Config {})
+        let vb = Visit.open(get("/", ""), Config {})
+        let b = provide { Session.Live(vb.share()), Flash.Live(vb.share()), Cookies.Live(vb.share()), Csrf.Live(vb.share()), Current.Live(vb.share()) } { (Csrf.token(), Session.id()) }
+        let _ = close_visit(move vb, Config {})
+        assert a.1 != ""
+        assert a.1 != b.1
+        assert a.0 != b.0
+        assert piece(a.0, 0, 43) != piece(b.0, 0, 43)
+        assert unmask(a.0) != unmask(b.0)
+    }
+}

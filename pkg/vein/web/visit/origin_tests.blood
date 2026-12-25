@@ -1,0 +1,102 @@
+namespace vein.web
+
+test "forwarded headers are ignored unless proxies are configured" {
+    let req = get("/", "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n")
+    assert origin_of(req, Config {}).remote_addr == ""
+    assert origin_of(req, Config {}).is_secure == false
+}
+
+test "the client is the first address a trusted proxy did not add" {
+    let config = Config { trusted_proxies: ["10.0.0.1", "10.0.0.2"] }
+    let req = get("/", "X-Forwarded-For: 198.51.100.7, 203.0.113.9, 10.0.0.2\r\nX-Forwarded-Proto: https\r\n")
+    assert origin_of(req, config).remote_addr == "203.0.113.9"
+    assert origin_of(req, config).is_secure
+}
+
+test "a forwarded address that is not an address is no address" {
+    let config = Config { trusted_proxies: ["10.0.0.1"] }
+    let req = get("/", "X-Forwarded-For: <script>, 10.0.0.1\r\n")
+    assert origin_of(req, config).remote_addr == ""
+}
+
+test "the host is the host header without its port, lower-cased" {
+    let req = get("/", "Host: Shop.Example:8080\r\n")
+    assert origin_of(req, Config {}).host == "shop.example"
+    assert host_from("[::1]:3000") == "[::1]"
+    assert host_from("example.com") == "example.com"
+}
+
+test "a host with anything but host characters is no host" {
+    assert host_from("evil.example/x") == ""
+    assert host_from("a b") == ""
+    assert host_from("a\r\nb") == ""
+    assert host_from("example.com:80x") == ""
+    assert host_from("[::1") == ""
+    assert host_from("") == ""
+}
+
+test "a request id from the client is kept only when it is plain" {
+    let fresh: Vec<u8> = []
+    for i in 0..16 { fresh.push(0xab) }
+    assert request_id_from(.Some("abc-123"), fresh) == "abc-123"
+    assert request_id_from(.Some("a b"), fresh) == "abababababababababababababababab"
+    let long = ""
+    for i in 0..65 { long.push("a") }
+    assert request_id_from(.Some(long), fresh).len() == 32
+    assert request_id_from(.Some("a\r\nb"), fresh) == "abababababababababababababababab"
+    assert request_id_from(.None, fresh).len() == 32
+}
+
+test "an opened visit replaces a request id that is not plain with 32 hex characters" {
+    let req = get("/", "X-Request-Id: a b\r\n")
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let visit = Visit.open(req, Config {})
+        let closed = close_visit(move visit, Config {})
+        assert closed.request_id.len() == 32
+        assert closed.request_id != "a b"
+    }
+}
+
+test "the format comes from the extension, then the accept header" {
+    assert format_from("/posts.json", .None) == .Json
+    assert format_from("/posts.html", .Some("application/json")) == .Html
+    assert format_from("/notes.md", .None) == .Markdown
+    assert format_from("/robots.txt", .None) == .Text
+    assert format_from("/posts.turbo_stream", .None) == .TurboStream
+    assert format_from("/posts", .None) == .Html
+    assert format_from("/posts", .Some("*/*")) == .Html
+    assert format_from("/posts", .Some("application/json")) == .Json
+    assert format_from("/posts", .Some("text/vnd.turbo-stream.html, text/html")) == .TurboStream
+    assert format_from("/posts", .Some("text/markdown")) == .Markdown
+    assert format_from("/posts", .Some("text/plain")) == .Text
+    assert format_from("/posts", .Some("application/json;q=0, text/html")) == .Html
+    assert format_from("/posts", .Some("application/json;q=0.0, text/plain;q=0.5")) == .Text
+    assert format_from("/posts", .Some("image/png, application/json")) == .Json
+    assert format_from("/posts", .Some("image/png")) == .Other
+    assert format_from("/posts", .Some("")) == .Html
+    assert format_from("/posts.v2/x", .Some("application/json")) == .Json
+}
+
+test "an accept header too long to read whole is read up to its limit" {
+    let accept = ""
+    for i in 0..10_000 { accept.push("image/png, ") }
+    accept.push("application/json")
+    assert format_from("/posts", .Some(accept)) == .Other
+}
+
+test "a form field is read as a browser encodes it" {
+    assert form_field("a=1&locale=fr+CA&b", "locale") == .Some("fr CA")
+    assert form_field("%6Cocale=d%65", "locale") == .Some("de")
+    assert form_field("locale", "locale") == .Some("")
+    assert form_field("a=1&locale=x&locale=y", "locale") == .Some("x")
+    assert form_field("a=%zz&b=%4", "b") == .Some("%4")
+    assert form_field("a=1", "locale") is .None
+    assert form_field("", "locale") is .None
+}
+
+test "a form of a million separators is read in one pass" {
+    let text = ""
+    for i in 0..1_000_000 { text.push("&") }
+    text.push("locale=fr")
+    assert form_field(text, "locale") == .Some("fr")
+}
