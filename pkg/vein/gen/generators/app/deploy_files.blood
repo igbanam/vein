@@ -12,7 +12,8 @@ priv fn deploy_area_files(app: str, database: Database, source: Source) -> Vec<F
 priv fn deploy_files_of(app: str, database: Database, source: Source, api_only: bool) -> Vec<File> {
     let docker = fill_line(DOCKERFILE_TEXT, "__FETCH__", docker_fetch(source))
     docker = fill_line(docker, "__DB_VOLUME__", docker_volume(database))
-    docker = fill_line(docker, "__COPY_NOTE__", if api_only { "" } else { "# Compile the templates first (`vein views build`, or `vein build`): the image copies gen/." })
+    docker = fill_line(docker, "__COPY_NOTE__", if api_only { "" } else { "# Run `vein build` before `docker build`: the image copies gen/." })
+    docker = docker.replace("__TOOLCHAIN__", VEIN_TOOLCHAIN)
     docker = fill_line(docker, "__COPY_GEN__", if api_only { "" } else { "COPY gen gen" })
     docker = fill_line(docker, "__COPY_ASSETS__", if api_only { "" } else { "COPY assets assets" })
     docker = fill_line(docker, "__COPY_CONFIG__", if api_only { "COPY config/app.toml config/credentials.enc config/" } else { "COPY config/app.toml config/importmap.toml config/credentials.enc config/" })
@@ -22,13 +23,13 @@ priv fn deploy_files_of(app: str, database: Database, source: Source, api_only: 
         _ => "",
     }
     let agents = fill_line(AGENTS_TEXT, "__LOCAL__", local)
-    agents = fill_line(agents, "__WHERE_VIEWS__", if api_only { API_AGENTS_VIEWS_TEXT } else { AGENTS_VIEWS_TEXT })
+    agents = fill_line(agents, "__WHERE_VIEWS__", if api_only { API_AGENTS_VIEWS_TEXT } else { agents_views_text(source) })
     agents = fill_line(agents, "__WHERE_PUBLIC__", if api_only { API_AGENTS_PUBLIC_TEXT } else { AGENTS_PUBLIC_TEXT })
     [
         File { path: "Dockerfile", contents: with_app_name(docker, app) },
         File { path: "config/deploy.yml", contents: with_app_name(deploy, app) },
         File { path: "AGENTS.md", contents: with_app_name(agents, app) },
-        File { path: ".gitignore", contents: gitignore_text(source) },
+        File { path: ".gitignore", contents: gitignore_text(app, source) },
     ]
 }
 
@@ -67,10 +68,11 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl clang git \
  && rm -rf /var/lib/apt/lists/*
-# Blood's installer (https://github.com/anomalyco/blood); package.blood pins the toolchain.
-RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install.sh \
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins.
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v__TOOLCHAIN__/tools/install/install.sh -o /tmp/install.sh \
  && sh /tmp/install.sh \
- && /root/.blood/bin/blood toolchain install 0.0.22
+ && /root/.blood/bin/blood toolchain install __TOOLCHAIN__
 ENV PATH=/root/.blood/bin:$PATH
 WORKDIR /app
 COPY package.blood package.lock main.blood ./
@@ -116,6 +118,8 @@ proxy:
   ssl: true
   host: example.com
   app_port: 3000
+  # /up passes the host and TLS guards like any route: list the name the health check sends
+  # (or the proxy's address) in web.hosts of config/app.toml.
   healthcheck:
     path: /up
 
@@ -168,6 +172,15 @@ Tests are sentences in `*_tests.blood` beside the source they test.
 /// Where a full app's templates live.
 priv const AGENTS_VIEWS_TEXT: str = "- `app/views/`: `.html.vein` templates, compiled into `gen/` (not committed) by `vein views build`."
 
+/// `AGENTS_VIEWS_TEXT`, less "(not committed)" in a member of the Vein workspace, whose ignore
+/// file decides (it commits `examples/blog/gen/`, P88).
+priv fn agents_views_text(source: Source) -> str {
+    match source {
+        .Workspace => AGENTS_VIEWS_TEXT.replace(" (not committed)", ""),
+        _ => AGENTS_VIEWS_TEXT,
+    }
+}
+
 /// An API-only app has no templates (design 9.18).
 priv const API_AGENTS_VIEWS_TEXT: str = "- No views: this is an API-only app (`vein new --api`). Controllers answer JSON from\n  `@derive(std.Json)` types; errors are JSON too. `vein routes --openapi` prints the API, and\n  `/openapi.json` serves it in development."
 
@@ -179,14 +192,17 @@ priv const API_AGENTS_PUBLIC_TEXT: str = "- `public/`: static files (`robots.txt
 
 priv const AGENTS_LOCAL_TEXT: str = "\nThis app names Vein on this machine (a `file://` source). `vein` sets\n`BLOOD_PKG_ALLOW_LOCAL=1` on the `blood` it runs; when you run `blood` yourself, set it too:\n`BLOOD_PKG_ALLOW_LOCAL=1 blood test`."
 
-/// The files no app commits: the master key, its databases and its build output.
-priv const GITIGNORE_TEXT: str = "config/master.key\n*.db\n*.db-wal\n*.db-shm\n/blood-out\n"
+/// The files no app commits: the master key, its databases, its build output, Blood's store, the
+/// binary `vein build` writes at the app's root (`/__APP__`) and the assets it compiles.
+priv const GITIGNORE_TEXT: str = "config/master.key\n*.db\n*.db-wal\n*.db-shm\n/blood-out\n.blood/\n/__APP__\npublic/assets/\n"
 
-/// The `.gitignore` of an app at `source`: `gen/` first, except in a member of the Vein workspace,
-/// whose own ignore file decides (it commits `examples/blog/gen/`, P88, and ignores the rest).
-priv fn gitignore_text(source: Source) -> str {
+/// The `.gitignore` of the app `app` at `source`: `gen/` first, except in a member of the Vein
+/// workspace, whose own ignore file decides (it commits `examples/blog/gen/`, P88, and ignores
+/// the rest).
+priv fn gitignore_text(app: str, source: Source) -> str {
+    let rest = with_app_name(GITIGNORE_TEXT, app)
     match source {
-        .Workspace => GITIGNORE_TEXT,
-        _ => "gen/\n${GITIGNORE_TEXT}",
+        .Workspace => rest,
+        _ => "gen/\n$rest",
     }
 }
