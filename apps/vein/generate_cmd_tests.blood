@@ -1,0 +1,213 @@
+namespace veincli
+
+priv const SITE_TEXT: str = "service Site {\n    // vein:mounts\n}\n"
+
+priv fn scaffold_plan() -> vein.gen.Plan {
+    vein.gen.Plan {
+        files: [vein.gen.File { path: "app/models/post.blood", contents: "// post\n" }],
+        edits: [vein.gen.Edit { path: "app/site.blood", anchor: "// vein:mounts", insert: "mount posts\n" }],
+        notes: [],
+    }
+}
+
+priv fn generate_request(kind: str, name: str, move rest: Vec<str>) -> GenerateRequest {
+    GenerateRequest { kind: kind.clone(), name: name.clone(), rest: rest, force: false }
+}
+
+// An app at `app/` with views, its site file holding the mounts anchor.
+priv fn with_app() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("app/app")?
+    std.sys.write_text("app/package.blood", WORKSPACE_APP)?
+    std.sys.write_text("app/app/site.blood", SITE_TEXT)?
+}
+
+priv fn epoch() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 0 }
+}
+
+test "generate scaffold asks for a scaffold of the app named in package.blood" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("scaffold", "Post", ["title:str", "body:str"]), "app", epoch())
+        assert Planner.FixedControl.asked() == ["scaffold blog Post fields=2 actions=0 version=19700101000000 api=false"]
+    }
+}
+
+test "an app without vein.view gets API-only generators" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/package.blood", TAGGED_APP)?
+        generate(generate_request("resource", "Post", []), "app", epoch())
+        assert Planner.FixedControl.asked() == ["resource shop Post fields=0 actions=0 version=19700101000000 api=true"]
+    }
+}
+
+test "a controller's words after its name are its actions" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("controller", "Pages", ["home", "about"]), "app", epoch())
+        assert Planner.FixedControl.asked() == ["controller blog Pages fields=0 actions=2 version=19700101000000 api=false"]
+    }
+}
+
+test "generate writes the plan's files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert std.sys.Fs.read_text("app/app/models/post.blood")? == "// post\n"
+    }
+}
+
+test "generate applies the plan's edits" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert std.sys.Fs.read_text("app/app/site.blood")? == "service Site {\n    mount posts\n    // vein:mounts\n}\n"
+    }
+}
+
+test "generating the same thing twice is identical the second time" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert generate(generate_request("scaffold", "Post", []), "app", epoch()) == 0
+    }
+}
+
+test "a generated file changed since is a conflict" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.Fs.make_dir_all("app/app/models")?
+        std.sys.write_text("app/app/models/post.blood", "// mine\n")?
+        assert generate(generate_request("scaffold", "Post", []), "app", epoch()) == 1
+    }
+}
+
+test "a conflict leaves the site file unchanged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.Fs.make_dir_all("app/app/models")?
+        std.sys.write_text("app/app/models/post.blood", "// mine\n")?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert std.sys.Fs.read_text("app/app/site.blood")? == SITE_TEXT
+    }
+}
+
+test "a conflict names the path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.Fs.make_dir_all("app/app/models")?
+        std.sys.write_text("app/app/models/post.blood", "// mine\n")?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert printed().contains("app/models/post.blood exists with other contents")
+    }
+}
+
+test "force replaces a generated file changed since" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.Fs.make_dir_all("app/app/models")?
+        std.sys.write_text("app/app/models/post.blood", "// mine\n")?
+        let request = generate_request("scaffold", "Post", [])
+        request.force = true
+        generate(request, "app", epoch())
+        assert std.sys.Fs.read_text("app/app/models/post.blood")? == "// post\n"
+    }
+}
+
+test "an app whose anchor was deleted is refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/app/site.blood", "service Site {\n}\n")?
+        assert generate(generate_request("scaffold", "Post", []), "app", epoch()) == 1
+    }
+}
+
+test "an app whose anchor was deleted gets no new files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/app/site.blood", "service Site {\n}\n")?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert !exists_at("app/app/models/post.blood")
+    }
+}
+
+test "a missing anchor is named with its file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/app/site.blood", "service Site {\n}\n")?
+        generate(generate_request("scaffold", "Post", []), "app", epoch())
+        assert printed().contains("app/site.blood has no line '// vein:mounts'")
+    }
+}
+
+test "generate job arrives with WP-38" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        generate(generate_request("job", "Mail", []), "app", epoch())
+        assert printed().contains("arrives with WP-38")
+    }
+}
+
+test "generate authentication exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        assert generate(generate_request("authentication", "User", []), "app", epoch()) == 1
+    }
+}
+
+test "an unknown generator is a usage error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        assert generate(generate_request("widget", "Post", []), "app", epoch()) == 2
+    }
+}
+
+test "a field the generator cannot read is a usage error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        assert generate(generate_request("model", "Post", ["title:widget"]), "app", epoch()) == 2
+    }
+}
+
+test "a name the generator refuses is a usage error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .Some("../x")) } {
+        with_app()?
+        assert generate(generate_request("model", "../x", []), "app", epoch()) == 2
+    }
+}
+
+test "a refused name writes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .Some("../x")) } {
+        with_app()?
+        generate(generate_request("model", "../x", []), "app", epoch())
+        assert !exists_at("app/app/models/post.blood")
+    }
+}
+
+test "generate outside an app fails" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        assert generate(generate_request("model", "Post", []), "app", epoch()) == 1
+    }
+}
+
+test "a package name that is not an app name fails" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/package.blood", "Package {\n    name: \"../evil\"\n}\n")?
+        assert generate(generate_request("model", "Post", []), "app", epoch()) == 1
+    }
+}
+
+test "a package name that is not an app name reaches no generator" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, Planner.Fixed(scaffold_plan(), .None) } {
+        with_app()?
+        std.sys.write_text("app/package.blood", "Package {\n    name: \"../evil\"\n}\n")?
+        generate(generate_request("model", "Post", []), "app", epoch())
+        assert Planner.FixedControl.asked().is_empty()
+    }
+}
+
+test "the migration version is the UTC time to the second" {
+    assert version_at(std.time.Timestamp { ns: 90061000000000 }) == 19700102010101
+}
