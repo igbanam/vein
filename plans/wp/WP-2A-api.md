@@ -25,7 +25,7 @@ Task 3's generator and its note `plans/wp/WP-2A-app.md` (its rulings bind this t
   The full app's generated text is unchanged except two lines of the Dockerfile's opening
   comment and "compiles any templates" in `AGENTS.md`.
 - `scaffolding.blood`: `api_app_files` checks the name and calls `api_files`.
-- Tests: `pkg/vein/gen/generators/app/api_tests.blood` (52: file list, manifest without
+- Tests: `pkg/vein/gen/generators/app/api_tests.blood` (51: file list, manifest without
   `vein.view`/`vein.assets`, grants from `grants_for`, `sessions = false`, `json_errors = true`,
   `[default.cors]` with commented origins and no `"*"`, `/openapi.json` behind the development
   flag, the anchors, no placeholder left in either variant, forbidden texts, Dockerfile and
