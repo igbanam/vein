@@ -1454,6 +1454,10 @@ same, because only a root package's `main` may provide `std.sys.Host`.
 
 ## 24. Log targets
 
+Records go through upstream's `log` package (P89); a generated `main` provides `log.Stderr`, with
+format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route` on
+`vein.web.request` and `vein.error` is empty today (hand-off WP-23).
+
 | Target | Level | Fields |
 |---|---|---|
 | `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered); also written by `finish_early` for early replies (W2-32) |

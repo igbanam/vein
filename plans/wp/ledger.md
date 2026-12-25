@@ -471,6 +471,16 @@ Each spike is a standalone package with a README holding the method and every ra
 - Ruling P96: `decimal` and `date` field kinds are refused with `BadField` until `sql` has `ToVal`/`FromVal` for `decimal.Decimal` and `std.time.Date` (Task 1 probe on 0.0.22; was "T1-a" in the model brief) — no conversion exists to generate against — cost if wrong: two field kinds wait for upstream.
 - Ruling L3: the lead edits `.gitignore` so `examples/blog/gen/` can be committed (P88) before dispatching Task 10 — lead-owned file — cost if wrong: none.
 - Ruling L4: Task 1 spellings accepted: `PackageRow`/`package_graph` are `pub` (the `vein_check` equality test depends on `vein.gen`); `app` calls `check_source` then the pending `app_files`; `veincli.main` reaches `run` through `answers(args)` (always false) until Task 7 deletes it — spellings only, values unchanged — cost if wrong: none.
+- Ruling W2B-10: generated `main` logs `.Json` in Production and `.Auto` otherwise (design 10.5; P89: the upstream `log` package, no kernel log layer) — cost if wrong: operators reading a terminal in production see JSON.
+- Ruling W2B-11: a short root README (what Vein is, install recipe, `vein new`, status) is written in the exit fix wave — the GitHub repository is now the user entry point (owner) — WP-42 still owns the guide — cost if wrong: one file WP-42 rewrites.
+- Ruling W2B-12: the 0.0.23 upgrade runs as its own short wave right after the wave 2b checkpoint (steps 3–7 of `docs/upgrading-blood.md`), not inside this exit — wave 2b is merged and tagged `v0.1.0` on a fully verified 0.0.22 trunk; the upgrade's breaks touch every generator template and controller and need gate 8 as their net — cost if wrong: wave 3 starts one short wave later.
+
+## Wave 2b final review and fix wave
+
+- The final whole-branch review ran in three parts on the most capable model (base `68154de`): A (generators and models), B (CLI and build), C (documents and install). All three returned "With fixes", 0 Critical.
+- The exit fix wave is three parts on disjoint paths: FX-A (`pkg/vein/gen`, `examples/blog`: one `vein.gen.VEIN_TOOLCHAIN` constant tested against `workspace.blood`; `db reset` refused in Production without an override; `.gitignore` gains `.blood/`, `/<app>`, `public/assets/`; generated-name refusals keep only true clashes), FX-B (`apps/vein`, `tools/vein-accept`: migration versions are max(now, last+1) and a second create migration is refused; `vein new` refuses names equal to app folders or package names; gate 8 builds `vein` through the host-package recipe; per-step timeout 10 minutes), FX-C (documents: design 6.5, 9.16, 9.18, 10.5, contracts 24, README, STATUS, STATE, this ledger).
+- Deferred: Kamal `/up` exempt from the host and TLS guards; JSON-field 422 validation; request-log `route=""`; `serve --workers` `pid=0` / "Unknown error: 0"; offline `vein new`.
+- WP-note-only rulings from review part C: `vein check` skips `db check` for PostgreSQL apps; the P61 scan (`Builder.lit`/`begin`/`finish` outside `gen/` and `vein.*`) is a text search, not a parse; a full-app `resource` needs the CSRF token on non-GET JSON requests.
 
 ## WP-2A-routes (wave 2b Task 2: the route table)
 
