@@ -1,0 +1,283 @@
+namespace veincli
+
+/// The deepest folder nesting the app scans read; deeper folders are not read.
+priv const MAX_SCAN_DEPTH: u64 = 32
+
+/// The longest literal URL value the view audit reads before a hole.
+priv const MAX_URL_PREFIX: u64 = 4096
+
+/// A file holding anchors `vein generate` edits (contracts 23). A `required` file must exist.
+priv struct AnchorFile {
+    path: str
+    anchors: Vec<str>
+    required: bool
+}
+
+/// The anchors of contracts 23, by file.
+priv fn anchor_table() -> Vec<AnchorFile> {
+    [
+        AnchorFile { path: "app/site.blood", anchors: ["// vein:mounts", "// vein:mount-impls", "// vein:controllers", "// vein:site-needs"], required: true },
+        AnchorFile { path: "app/jobs.blood", anchors: ["// vein:jobs", "// vein:job-arms"], required: false },
+        AnchorFile { path: "app/mailers/previews.blood", anchors: ["// vein:previews"], required: false },
+        AnchorFile { path: "db/migrations.blood", anchors: ["// vein:migrations"], required: true },
+        AnchorFile { path: "main.blood", anchors: ["// vein:layers"], required: true },
+        AnchorFile { path: "package.blood", anchors: ["// vein:deps", "// vein:grants"], required: true },
+    ]
+}
+
+/// The anchor check: each anchor of contracts 23 stands on a line of its own (trimmed) exactly
+/// once in its file, as `vein.gen.apply_edit` needs. `app/jobs.blood` and
+/// `app/mailers/previews.blood` are checked only when they exist; the other files must exist.
+/// One finding per problem: `path: ...`.
+priv fn anchor_findings(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for file in anchor_table() {
+        let full = std.path.join(root, file.path)
+        let present = std.sys.Fs.exists(full) catch { e => fail io_error(file.path, e) }
+        if !present {
+            if file.required {
+                out.push("${file.path}: missing; it holds the anchors vein generate edits")
+            }
+            continue
+        }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { kind, path } => fail io_error(file.path, std.sys.IoError { kind, path }),
+            std.Malformed { .. } => {
+                out.push("${file.path}: is not UTF-8 text")
+                continue
+            },
+        }
+        for anchor in file.anchors {
+            let n: u64 = 0
+            for line in text.split("\n") {
+                if line.trim() == anchor {
+                    n += 1
+                }
+            }
+            if n == 0 {
+                out.push("${file.path}: the anchor `$anchor` is missing")
+            } else if n > 1 {
+                out.push("${file.path}: the anchor `$anchor` appears $n times; it must appear once")
+            }
+        }
+    }
+    out
+}
+
+/// The view audit over every `.html.vein` template under `root/app/views`: each template is
+/// compiled on its own through `vein.template.compile` (which runs `vein.html.audit` over its
+/// chunks), so every refused template is reported, not only the first; and `url_findings` on
+/// each template that compiles. One finding per problem, `path:line: message`.
+priv fn view_audit_findings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<str> = []
+    let views = std.path.join(root, VIEWS_DIR)
+    let present = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
+    if !present {
+        return out
+    }
+    for source in collect_templates(root)? {
+        if !source.path.ends_with(".html.vein") {
+            continue
+        }
+        let compiled = try vein.template.compile("app", [vein.template.Source { path: source.path.clone(), text: source.text.clone() }])
+        match compiled {
+            .Err(e) => out.push(template_error_line(e)),
+            .Ok(_) => {
+                for finding in url_findings(source.path, source.text) {
+                    out.push(finding.clone())
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The literal text around a template's holes, and each hole's line.
+priv struct Holes {
+    /// The literal text before the first hole, between holes, and after the last: one more
+    /// than `lines`.
+    chunks: Vec<str>
+    /// The template line each `<%= %>` tag opens on.
+    lines: Vec<u64>
+}
+
+/// Splits a template's text at its `<%= %>` holes. `<%@ %>`, `<% %>` and `<%# %>` tags are left
+/// out of the chunks. A tag ends at the first `%>` (for a code tag or a hole, the first outside a
+/// `"..."` string, `\` escaping one byte). A tag that never ends ends the text. The text a
+/// standalone tag line would drop (its indentation and line feed) stays in the chunks, so a
+/// chunk can hold white space the compiled view does not write. Linear; never traps.
+priv fn template_chunks(text: str) -> Holes {
+    let chunks: Vec<str> = []
+    let lines: Vec<u64> = []
+    let current = std.bytes.Bytes.new()
+    let line: u64 = 1
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '<' && i + 1 < n && text.byte(i + 1) == '%' {
+            let kind = if i + 2 < n { text.byte(i + 2) } else { 0u8 }
+            let open_line = line
+            let j = i + 2
+            let in_string = false
+            let closed = false
+            while j < n {
+                let c = text.byte(j)
+                if c == '\n' {
+                    line = line.saturating_add(1)
+                }
+                if kind != '#' && in_string {
+                    if c == '\\' {
+                        if j + 1 < n && text.byte(j + 1) == '\n' {
+                            line = line.saturating_add(1)
+                        }
+                        j += 2
+                        continue
+                    }
+                    if c == '"' {
+                        in_string = false
+                    }
+                } else if kind != '#' && c == '"' {
+                    in_string = true
+                } else if c == '%' && j + 1 < n && text.byte(j + 1) == '>' {
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if kind == '=' {
+                chunks.push(current.into_str_lossy())
+                current = std.bytes.Bytes.new()
+                lines.push(open_line)
+            }
+            if !closed {
+                i = n
+            } else {
+                i = j + 2
+            }
+            continue
+        }
+        if b == '\n' {
+            line = line.saturating_add(1)
+        }
+        current.push_byte(b)
+        i += 1
+    }
+    chunks.push(current.into_str_lossy())
+    Holes { chunks: chunks, lines: lines }
+}
+
+/// The URL rule the compiler cannot apply (`vein.template.compile` leaves it to the run-time
+/// builder): a hole in a URL attribute value (`vein.html.Position.AttrValue { url: true }`) whose
+/// literal value before it, in the same chunk, already opens a scheme other than `http`, `https`
+/// or `mailto` (`vein.html.is_safe_url` is false and the text holds `:` or `&`), such as
+/// `href="javascript:<%= x %>"`. The builder accepts such a hole, since the scheme is the
+/// template's own text. One finding per hole, `app/views/<path>:<line>: ...`.
+priv fn url_findings(path: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let holes = template_chunks(text)
+    let before = ""
+    for k in 0..holes.lines.len() {
+        let chunk = holes.chunks.get_cloned(k) ?? ""
+        before.push(chunk)
+        let .Some(quote) = last_quote(chunk) else { continue }
+        let value = bytes_between(chunk, quote + 1, chunk.len())
+        if value.len() > MAX_URL_PREFIX || !(value.contains(":") || value.contains("&")) || vein.html.is_safe_url(value) {
+            continue
+        }
+        let issues = vein.html.audit([before.clone()])
+        let in_url = false
+        let url_value = vein.html.Position.AttrValue { url: true }
+        for issue in issues {
+            if issue.at == before.len() && issue.position == url_value {
+                in_url = true
+            }
+        }
+        if in_url {
+            let line = holes.lines.get_cloned(k) ?? 0
+            out.push("${template_at(path, line)}the URL before this hole opens a scheme other than http, https or mailto")
+        }
+    }
+    out
+}
+
+/// The offset of the last `"` in `text`.
+priv fn last_quote(text: str) -> Option<u64> {
+    let k = text.len()
+    while k > 0 {
+        k -= 1
+        if text.byte(k) == '"' {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The texts that call `vein.html`'s literal writer (ruling P61).
+priv fn builder_calls() -> Vec<str> {
+    ["vein.html.begin(", "Builder.lit", "Builder.finish", ".lit(", "raw_trusted"]
+}
+
+/// Ruling P61: only generated views (`gen/`) and Vein's own packages may write literal markup.
+/// Every `.blood` file under `root` outside `gen/` (names starting with `.` skipped, symbolic
+/// links not followed, at most 32 folders deep) is read, and each line that is not a `//`
+/// comment and holds `vein.html.begin(`, `Builder.lit`, `Builder.finish`, `.lit(` or
+/// `raw_trusted` is a finding, `path:line: ...`. A text search: it does not see a call through an
+/// alias, and a match inside a string literal counts.
+priv fn builder_findings(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for rel in blood_files(root)? {
+        let text = std.sys.Fs.read_text(std.path.join(root, rel)) catch {
+            std.sys.IoError { kind, path } => fail io_error(rel, std.sys.IoError { kind, path }),
+            std.Malformed { .. } => continue,
+        }
+        let number: u64 = 0
+        for line in text.split("\n") {
+            number += 1
+            let trimmed = line.trim()
+            if trimmed.starts_with("//") {
+                continue
+            }
+            for call in builder_calls() {
+                if trimmed.contains(call) {
+                    out.push("${printable(rel)}:$number: calls `$call`; only generated views (gen/) may write literal markup (ruling P61)")
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `.blood` files under `root` outside the top-level `gen` folder, as paths relative to it,
+/// in sorted order: names starting with `.` skipped, symbolic links not followed, at most 32
+/// folders deep.
+priv fn blood_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    walk_files(root, "", 0, mut out)?
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// Adds the `.blood` files under `dir` (`rel` under the root) to `out`.
+priv fn walk_files(dir: str, rel: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_SCAN_DEPTH {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_error(if rel.is_empty() { "." } else { rel }, e) }
+    for entry in entries {
+        if entry.name.starts_with(".") || (rel.is_empty() && entry.name == "gen") {
+            continue
+        }
+        let child = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => walk_files(std.path.join(dir, entry.name), child, depth + 1, mut out)?,
+            .File => {
+                if entry.name.ends_with(".blood") {
+                    out.push(child)
+                }
+            },
+            _ => {},
+        }
+    }
+}

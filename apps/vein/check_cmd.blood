@@ -1,0 +1,134 @@
+namespace veincli
+
+/// `vein check` in the app at `root`. Runs every step, even after one fails, then answers 0 when
+/// all passed and 1 otherwise:
+///
+/// 1. `views build` (`build_views`).
+/// 2. `blood check`, and 3. `blood lint` (0 findings: `lint_clean`), each in the app with the
+///    environment of ruling P86 and a 30-minute budget. Their output is kept, each location in a
+///    compiled view rewritten to its template line (`rewrite_text` with the units' line maps),
+///    then printed on the stream it came from.
+/// 4. The view audit (`view_audit_findings`).
+/// 5. Literal markup writers outside `gen/` (`builder_findings`, ruling P61).
+/// 6. The anchor check (`anchor_findings`, contracts 23).
+/// 7. For a SQLite app whose database file `db/<app>.db` exists: the binary's `db check`, after
+///    building the app when its binary is missing or stale.
+///
+/// Findings are printed on standard error; the last line names the steps that failed.
+priv fn check_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let app = try { open_app(root)? } catch {
+        e => return report_error(e)
+    }
+    note_allow_local(app)
+    let failed: Vec<str> = []
+    if !build_views(app) {
+        failed.push("views build")
+    }
+    if !blood_step(app, "check") {
+        failed.push("blood check")
+    }
+    if !blood_step(app, "lint") {
+        failed.push("blood lint")
+    }
+    if !findings_step(try view_audit_findings(app.root)) {
+        failed.push("view audit")
+    }
+    if !findings_step(try builder_findings(app.root)) {
+        failed.push("literal markup")
+    }
+    if !findings_step(try anchor_findings(app.root)) {
+        failed.push("anchors")
+    }
+    if !db_check_step(app) {
+        failed.push("db check")
+    }
+    if failed.is_empty() {
+        say("check: ok")
+        return 0
+    }
+    std.sys.Stdio.eprintln("vein: check failed: ${std.text.join(failed, ", ")}")
+    1
+}
+
+/// `blood <verb>` in the app, its output rewritten (`rewrite_text`) and printed; true when it
+/// exited 0 and, for `lint`, printed no finding.
+priv fn blood_step(app: App, verb: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let child = blood_child([verb.clone()], app.root, app.manifest.has_file_source, .KeepBoth)
+    let ran = try Children.run(child)
+    let .Ok(finished) = ran else {
+        if ran is .Err(e) {
+            report_error(e)
+        }
+        return false
+    }
+    let both = finished.stdout.clone()
+    both.push(finished.stderr)
+    let maps = load_maps(app.root, units_named(both))
+    write_stream(true, rewrite_text(finished.stdout, maps))
+    write_stream(false, rewrite_text(finished.stderr, maps))
+    if !succeeded(finished) {
+        std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(finished.status)}")
+        return false
+    }
+    if verb == "lint" && !lint_clean(finished.stdout) {
+        std.sys.Stdio.eprintln("vein: blood lint reported findings; vein check needs 0")
+        return false
+    }
+    true
+}
+
+/// Prints each finding on standard error; true when there were none. A step that could not run
+/// (`Err`) is reported and fails.
+priv fn findings_step(found: Result<Vec<str>, Error>) -> bool needs { std.sys.Stdio } {
+    match found {
+        .Err(e) => {
+            report_error(e)
+            false
+        },
+        .Ok(lines) => {
+            for line in lines {
+                std.sys.Stdio.eprintln(line)
+            }
+            lines.is_empty()
+        },
+    }
+}
+
+/// Step 7 of `check_command`; true when it passed or did not apply.
+priv fn db_check_step(app: App) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    if app.manifest.database != .Some(vein.gen.Database.Sqlite) {
+        return true
+    }
+    let file = "db/${app.name}.db"
+    let present = std.sys.Fs.exists(std.path.join(app.root, file)) ?? false
+    if !present {
+        return true
+    }
+    if !ensure_built(app) {
+        return false
+    }
+    let finished = Children.run(app_child(app, ["db", "check"], .Through)) catch {
+        e => {
+            report_error(e)
+            return false
+        }
+    }
+    if !succeeded(finished) {
+        std.sys.Stdio.eprintln("vein: `${app.name} db check` ended with ${exit_text(finished.status)}")
+        return false
+    }
+    true
+}
+
+/// Writes `text` as it is to standard output (`out`) or standard error; a failed write is
+/// reported on standard error.
+priv fn write_stream(out: bool, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    let written = if out { try std.sys.Stdio.write_out(bytes) } else { try std.sys.Stdio.write_err_bytes(bytes) }
+    if written is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("vein: writing output: ${kind.message()}")
+    }
+}

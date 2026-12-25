@@ -1,0 +1,196 @@
+namespace veincli
+
+/// The longest unit name read from a location in `blood` output.
+priv const MAX_UNIT_NAME: u64 = 255
+
+/// The most digits a line or column number in `blood` output may have (`u64` holds 19 safely).
+priv const MAX_NUMBER_DIGITS: u64 = 19
+
+/// A location `gen/views/<unit>.blood:<line>[:<column>]` in a line of `blood` output.
+priv struct GenLocation {
+    /// The byte offsets of the location in the line: from `gen/views/` to after the line (and
+    /// the column, when there is one).
+    start: u64
+    end: u64
+    /// The unit, such as `posts` or `admin/posts`.
+    unit: str
+    line: u64
+}
+
+/// `text` (`blood` output) with each location in a compiled view rewritten, line by line, by
+/// `rewrite_line`.
+priv fn rewrite_text(text: str, maps: [(str, str)]) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(rewrite_line(line, maps))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `line` with each location `gen/views/<unit>.blood:<line>[:<column>]` replaced by
+/// `app/views/<template>:<template line>` when `maps` holds the unit's line map (pairs of unit
+/// and map text) and `vein.template.locate` finds the line in it. Anything before `gen/views/`
+/// is kept (an absolute path keeps the app's folder). A location that is not well formed (a
+/// unit that is empty, climbs or holds other bytes than `a-z 0-9 _ /`; no line number; a number
+/// of more than 19 digits; `gen/views/` inside a longer name), a unit without a map, or a line
+/// the map does not cover is left as it is; so is everything else. The template path is printed
+/// through `printable`. Linear in the line's length times the number of locations; never traps.
+priv fn rewrite_line(line: str, maps: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let .Some(loc) = next_location(line, at) else { break }
+        out.push(bytes_between(line, at, loc.start))
+        let original = bytes_between(line, loc.start, loc.end)
+        let replaced = match map_of(maps, loc.unit) {
+            .None => original,
+            .Some(map) => match vein.template.locate(map, loc.line) {
+                .None => original,
+                .Some((template, template_line)) => "app/views/${printable(template)}:$template_line",
+            },
+        }
+        out.push(replaced)
+        at = loc.end
+    }
+    out.push(bytes_between(line, at, line.len()))
+    out
+}
+
+/// The units `text` names in well-formed locations, each once, in order of first mention.
+priv fn units_named(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let .Some(loc) = next_location(text, at) else { break }
+        if !out.contains(loc.unit) {
+            out.push(loc.unit.clone())
+        }
+        at = loc.end
+    }
+    out
+}
+
+/// The line maps of `units` under `root/gen/views/`; a map that cannot be read is left out.
+/// The unit names come from `units_named`, so each path stays under `gen/views/`.
+priv fn load_maps(root: str, units: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for unit in units {
+        let path = std.path.join(root, "$GEN_VIEWS$unit.map")
+        let read: Option<str> = try std.sys.Fs.read_text(path)
+        if read is .Some(text) {
+            out.push((unit.clone(), text.clone()))
+        }
+    }
+    out
+}
+
+/// The map text for `unit` in `maps`.
+priv fn map_of(maps: [(str, str)], unit: str) -> Option<str> {
+    for (name, text) in maps {
+        if name == unit {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+/// The first well-formed location in `text` at or after `from`.
+priv fn next_location(text: str, from: u64) -> Option<GenLocation> {
+    let at = from
+    while at < text.len() {
+        let .Ok(i) = try std.text.find_from(text, GEN_VIEWS, at) else { return .None }
+        let found = location_at(text, i)
+        if found.is_some() {
+            return found
+        }
+        at = i + 1
+    }
+    .None
+}
+
+/// The location that starts with `gen/views/` at `i` in `text`, if it is well formed.
+priv fn location_at(text: str, i: u64) -> Option<GenLocation> {
+    if i > 0 && is_name_byte(text.byte(i - 1)) {
+        return .None
+    }
+    let unit_start = i + GEN_VIEWS.len()
+    let j = unit_start
+    while j < text.len() && is_unit_byte(text.byte(j)) && j - unit_start <= MAX_UNIT_NAME {
+        j += 1
+    }
+    let unit = bytes_between(text, unit_start, j)
+    if !is_unit_name(unit) || !starts_at(text, j, ".blood:") {
+        return .None
+    }
+    j += ".blood:".len()
+    let .Some((line, after_line)) = number_at(text, j) else { return .None }
+    let end = after_line
+    if starts_at(text, end, ":") {
+        if number_at(text, end + 1) is .Some((_, after_column)) {
+            end = after_column
+        }
+    }
+    .Some(GenLocation { start: i, end: end, unit: unit, line: line })
+}
+
+/// The decimal number of 1 to 19 digits at `at` in `text`, and the offset after it.
+priv fn number_at(text: str, at: u64) -> Option<(u64, u64)> {
+    let j = at
+    while j < text.len() && std.text.is_ascii_digit(text.byte(j)) {
+        j += 1
+    }
+    let digits = j - at
+    if digits == 0 || digits > MAX_NUMBER_DIGITS {
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(bytes_between(text, at, j))
+    let .Some(n) = parsed else { return .None }
+    .Some((n, j))
+}
+
+/// Whether `text` holds `needle` at `at`.
+priv fn starts_at(text: str, at: u64, needle: str) -> bool {
+    if at.saturating_add(needle.len()) > text.len() {
+        return false
+    }
+    for k in 0..needle.len() {
+        if text.byte(at + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// A byte that may be part of a unit name: `a-z`, `0-9`, `_` and `/`.
+priv fn is_unit_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '_' || b == '/'
+}
+
+/// A byte that continues a name, so `gen/views/` after it is not the start of a path.
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || std.text.is_ascii_digit(b) || b == '_' || b == '.' || b == '-'
+}
+
+/// A unit name: 1 to 255 bytes of `is_unit_byte`, its `/`-separated parts not empty.
+priv fn is_unit_name(unit: str) -> bool {
+    if unit.is_empty() || unit.len() > MAX_UNIT_NAME {
+        return false
+    }
+    for part in unit.split("/") {
+        if part.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `blood lint` printed its clean summary line (`ok: 0 lint findings`). `blood lint`
+/// exits 0 with findings (advice), so the exit status alone does not say the app is clean.
+priv fn lint_clean(stdout: str) -> bool {
+    for line in stdout.split("\n") {
+        if line.trim() == "ok: 0 lint findings" {
+            return true
+        }
+    }
+    false
+}
