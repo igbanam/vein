@@ -518,3 +518,12 @@ Each spike is a standalone package with a README holding the method and every ra
 - Accepted limit: `vein.html.audit` cannot flag a hole in a quoted `href` (its URL rule runs at page build); a test pins that no generated template has a hole in `href`/`src`/`action`/`formaction`.
 - Review: needs fixes (2 Important: controller value-name clashes; form tests sending only `str` fields); one fix round (1abf403); scoped re-review clean. Proofs with the real tool: every-kind model plus a `references` scaffold — full app lint 0, 29/29; API app lint 0, 28/28 (422 shape). Gates: gen 376/376, apps/vein 351/351; pending 35.
 - Found (W2B-6, assigned to WP-2A-accept): in an app that is a workspace member, `vein test`/`check` run `blood` over the whole workspace.
+
+## WP-2A-accept (wave 2b Task 9: the acceptance tool)
+
+- `tools/vein-accept` (gate 8): builds `vein`, then in a temporary folder outside the workspace runs `vein new blog --vein-path <workspace>` (`Local`, committed `HEAD`), `generate scaffold Post title:str body:str`, `db migrate`, `check`, `test`, `build`, serves on port 0 (the bound port read from the `listening` record), requests `GET /posts` (200, `<h1>Posts</h1>`) and `GET /up`, SIGTERM and exit 0; then the same for `blogapi --api` with `GET /up`. `--published (--vein-rev | --vein-tag)` uses the default GitHub source (P95). First real run: 15 steps, exit 0 (1:10–1:26); grants for test dependencies locked without change.
+- Product fixes found by the run: W2B-6 (in a workspace-member app, `vein check`/`test` scope `blood` to the app folder); `vein check` lints only the app's own top-level files and folders (96 advice lines from fetched packages had failed a fresh app; files nested deeper than 32 levels are not reached).
+- Lead W2B-7: the temporary folder is removed after every run unless `--keep`; a failed removal prints its reason and makes the exit status 1.
+- Published mode: fetching from GitHub works (probed at 68154de, which predates the generators and fails at step 4 as expected); the real run waits for the owner's push (STATE item 8).
+- For the exit: request logs show `route=""` (contracts 24 lists `route`); 8 std symbols used by the tool are not in `symbols.blood` (report).
+- Review: approved (1 Important: temp folder kept on failure); fix rounds 98eb621 and fad726e; scoped re-reviews, the last clean. Gates: vein-accept 62/62, apps/vein 354; gate 8 exit 0.
