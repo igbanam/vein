@@ -1,51 +1,63 @@
 # Upstream friction (ready-to-file reports for the owner)
 
-Entry format: title, Blood version, minimal reproduction, what Vein did instead.
+Every entry is "Ready to file". Entry format: title, Blood version, minimal reproduction, what
+Vein did instead, and the ruling it caused.
 
-## A `std.Tape` test is refused under allocator checks, even with `--engine native`
+## The tape (VM) engine refuses host effects
 
-- Blood 0.0.22.
-- Met by: WP-11 (`vein.crypto`), WP-12 (`vein.html`), WP-13 (`vein.mime`), WP-14a (`vein.dom`),
-  WP-14b (`vein.dom` sanitiser), WP-1A (`vein.gen`), WP-1B (`vein.template`).
-- Reproduction 1: any `test "fuzz: ..." (seed: u64, mut t: std.Tape) { ... }`, then
-  `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release --engine native -k fuzz <folder>`:
-  `refused ...: allocator checks require native execution` (`pkg/vein/html/fuzz_tests.blood`).
-- Reproduction 2: `test "fuzz: x" (seed: u64, mut t: std.Tape) { assert t.bool() || true }`, then
-  `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release <dir>`, with or without
-  `--engine native`: the same refusal. Tape tests run on the VM engine only.
-- Reproduction 3 (WP-11): the same command on a package's whole test folder; every other test of
-  the package runs and passes, only the tape tests are refused. A property test over the same
-  decoders (300 trials) does run under the checks.
-- Vein: gate 5 (allocator checks) runs every other test of the package; the `fuzz:` tests are
-  reported as refused by the runner and run under gate 4 (`--fuzz 60s`, VM) and gate 1.
-
-## A tape-taking test cannot provide `std.sys.MemFs` (WP-15)
+Ready to file.
 
 - Blood 0.0.22.
-- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { std.sys.MemFs } {
-  std.sys.Fs.make_dir_all("/l")? } }`, then `blood test <dir>` (also with `--engine native`, and
-  under `--fuzz 5s`): the test is refused, "host effects require native execution"; tape tests
-  run on the VM engine, which refuses the in-memory file system as a host effect.
-- Vein: `vein.i18n`'s locale-file fuzz test drives the parser and flattener `Tables.load_dir`
-  runs on each file's text (`load_text`) directly; a non-tape test takes 23 fixed hostile texts
-  through `std.sys.MemFs` and `load_dir` itself.
+- Met by: WP-11 (`vein.crypto`), WP-12 (`vein.html`), WP-13 (`vein.mime`), WP-14a and WP-14b
+  (`vein.dom`), WP-1A (`vein.gen`), WP-1B (`vein.template`), WP-15 (`vein.i18n`), WP-22
+  (`vein.web` visit), WP-23a (`vein.web` before routing), WP-28 (`vein.mime`, `vein.mail`),
+  WP-29 (`vein.mail.smtp`).
+- Report: a test that takes a `std.Tape` (`test "fuzz: ..." (seed: u64, mut t: std.Tape)`) runs on
+  the VM engine only, and that engine refuses every call that reaches a host effect: "host effects
+  require native execution". `--engine native` refuses a tape the other way ("tape, search and
+  trace require VM execution"), and gate 5 (`BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+  --release`) refuses every tape test ("allocator checks require native execution"). So a
+  function that touches any of the calls below cannot be fuzzed, directly or through a caller.
+- Reproduction (any row): `test "fuzz: x" (seed: u64, mut t: std.Tape) { <call> }`, then
+  `blood test <dir>` (also `--fuzz 5s`). Example for `std.enc.push_hex`: `let s = "x";
+  std.enc.push_hex(mut s, t.bytes(5), 0); assert s.len() >= 1`.
 
-## A tape-taking test cannot use `std.sync.Shared<Mutex>`, `std.sys.Clock.Test` or `http.Form.parse` (WP-22)
+| Call or value | Tape test | Met in |
+|---|---|---|
+| `provide { std.sys.MemFs } { std.sys.Fs.make_dir_all("/l")? }` | refused | WP-15 |
+| `http.Form.parse("a=b")` | refused | WP-22 |
+| `std.sys.Clock.Test` (its state is a `Shared<Mutex>`) provided | refused | WP-22 |
+| a layer whose state is a `Shared.new_mutex` value, provided: `priv layer P.A(n: u64): P { let s: Shared<Mutex<u64>> = make(n) ... }` | refused | WP-22, WP-29 |
+| `std.enc.push_hex` | refused | WP-28 |
+| `http.serve_file` | refused | WP-23a |
+| `std.url.encode_component` | refused | WP-23a |
+| a `Shared.new_mutex` value built, used and released in the test body, held by no layer | runs | WP-29 |
+| a stateless layer, provided | runs | WP-29 |
+| `std.crypto.sha256`, `std.enc.base64_str`, `Vec.sort`, `Bytes.push_u64_be` | runs | WP-28 |
+| `http.Request.cors_preflight`, `vein.mime.parse_multipart`, `http.next_request_with_limits` | runs | WP-23a |
+| `verify.property` over the same code (native) | runs | WP-22, WP-23a, WP-28, WP-29 |
 
-- Blood 0.0.22.
-- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { let _ = http.Form.parse("a=b") }`,
-  then `blood test <dir>`: refused, "host effects require native execution". The same for a tape
-  test that provides `std.sys.Clock.Test` (its state is a `Shared<Mutex>`) or builds any
-  `Shared.new_mutex` value. `--engine native` refuses it the other way: "tape, search and trace
-  require VM execution". `verify.property` tests over the same code run.
-- Vein: `vein.web`'s visit fuzz tests drive the visit's state functions (`open_state`,
-  `open_cookies`, `open_session`, `csrf_passes`) without the lock, under `std.sys.Clock.Fixed`;
-  the visit reads form fields with its own bounded reader (`form_field`) instead of
-  `http.Form.parse`. A path inside `close_session` (sealing the session cookie) is refused the
-  same way and was not isolated; the fuzz tests do not close a session.
-- Gate 5 then refuses the three tape tests as in the entry above.
+The `Shared.new_mutex` rows do not contradict each other: the value itself is accepted; it is
+refused when a layer holds it (and `Clock.Test`, a layer, holds one). Only the layer is the
+problem, so the same code runs in a test that builds and drops the value without a layer.
+
+- Vein: gate 5 runs every other test of a package and reports the `fuzz:` tests as refused by the
+  runner; they run under gate 4 (`--fuzz 60s`, VM) and gate 1. Where code needs a refused call,
+  the fuzz test drives the pure steps around it and a native `verify.property` drives the whole:
+  `vein.i18n` fuzzes `load_text` and runs `load_dir` through `std.sys.MemFs` in a plain test;
+  `vein.web` fuzzes `open_state`, `open_cookies`, `open_session`, `csrf_passes` and its own
+  bounded `form_field` reader, encodes static paths with its own linear encoder
+  (`encoded_path`) and cuts `before_routing` into steps (`guard_reply`, `asset_reply`,
+  `public_reply`, `override_method`); `vein.mime` fuzzes its builders and `vein.mail` drives the
+  encoder through a native 3000-trial property; `vein.mail.smtp` drives scripted servers (which
+  hold state) through two native properties over `std.tape.fresh(seed)` tapes and keeps the
+  reply parser's `fuzz:` test.
+- Ruling: gate 5 refuses tape tests and the ledger records it on each task ("gate 5 refuses tape
+  tests"); each WP note names the property tests that stand in.
 
 ## A closure parameter cannot carry `needs` (WP-22)
+
+Ready to file.
 
 - Blood 0.0.22.
 - Reproduction: `priv fn with<R>(act: () -> R needs { Session } from { act }) -> R` is a syntax
@@ -53,8 +65,11 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
   (`service_wiring`: the enclosing definition does not hold `Session`), even when `with` provides
   `Session` around `act()`.
 - Vein: each visit test opens its visit and provides the live layers in place.
+- Ruling: none; recorded in `plans/wp/WP-22.md`.
 
 ## A `priv` function on a type (`priv fn T.name`) is visible only in its own file (WP-11, WP-14a)
+
+Ready to file.
 
 - Blood 0.0.22.
 - Met by: WP-11 (`vein.crypto`, called from a layer), WP-14a (`vein.dom`, called from a sibling
@@ -75,9 +90,12 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
 - Vein: `vein.crypto` writes the key ring's operations as free functions (`key_ring`,
   `ring_mac`, `ring_open`, ...) and the password costs as `live_cost()` / `fixed_cost()`;
   `vein.dom` writes the tree accessors as free `priv fn`s (`root`, `children`, `tag`, `attrs`,
-  `text_of`), recorded as a ruling in `plans/wp/WP-14a.md`.
+  `text_of`).
+- Ruling: recorded in `plans/wp/WP-14a.md`.
 
 ## An attribute that names a function is refused on a field of generic type (WP-18)
+
+Ready to file.
 
 - Blood 0.0.22.
 - Reproduction: a deriver `@deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)`
@@ -88,8 +106,8 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
   `rejected derive_attr: generic attribute named type (Validate_for_Reviewer)`, before the
   deriver runs. The same attribute on a `str` field works.
 - Vein: documented on `Validate` (not available on `Option<T>` fields); an optional field's
-  custom check goes in a hand-written `impl Validate`. Details in `plans/wp/WP-18.md`
-  (ruling W1-13).
+  custom check goes in a hand-written `impl Validate`.
+- Ruling: W1-13 (`plans/wp/WP-18.md`).
 
 ## An app cannot learn its peer address (WP-23, ruling P78)
 
@@ -99,36 +117,19 @@ Ready to file.
 - Report: `http.Request` and `http.RequestMeta` carry no peer (client) address, so an app handler
   cannot learn who connected, and cannot apply "trust forwarded headers only from known proxies".
   An app can only choose between believing `X-Forwarded-For` always or never.
+- Reproduction: `blood show http.RequestMeta` and `blood show http.Request`: no field or method
+  returns an address.
 - Wanted: the peer address on `http.RequestMeta` (or `Request`), as text or a socket address.
 - Vein: with `trusted_proxies` empty, forwarded headers are ignored, `Current.remote_addr()` is
   `""` and the scheme is `http`. With it non-empty, `X-Forwarded-For` is read right to left skipping
   trusted entries and `X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while
   directly exposed can be lied to; generated deploys sit behind a proxy (design D2).
-
-## `std.enc.push_hex` is refused by the tape (VM) engine (WP-28)
-
-- Blood 0.0.22.
-- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { let s = "x"; std.enc.push_hex(mut s, t.bytes(5), 0); assert s.len() >= 1 }`,
-  then `blood test --fuzz 1s -k fuzz <dir>`: refused, "host effects require native execution".
-  `std.crypto.sha256`, `std.enc.base64_str`, `Vec.sort` and `Bytes.push_u64_be` run.
-- Vein: `vein.mime.Entity.encode_into` picks boundaries with `push_hex`, so no tape test can call
-  it (`vein.mail`'s `Message.encode` among them). `vein.mail` fuzzes its own builders and drives
-  the whole encoder through a native 3000-trial `verify.property` instead.
-
-## A tape-taking test cannot call `http.serve_file` or `std.url.encode_component` (WP-23a)
-
-- Blood 0.0.22.
-- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { std.sys.Fs.Empty } {
-  ... http.serve_file(std.path.OsPath.from_str("/p"), "/a", req, http.FileOptions {}) } }`, then
-  `blood test <dir>`: refused, "host effects require native execution". The same for a tape test
-  that reaches `std.url.encode_component`. `Request.cors_preflight`, `vein.mime.parse_multipart`
-  and `http.next_request_with_limits` run on the tape.
-- Vein: `vein.web` percent-encodes static paths with its own linear encoder (`encoded_path`), and
-  `before_routing` is cut into steps (`guard_reply`, `asset_reply`, `public_reply`,
-  `override_method`): the tape test drives every step but the public file read, and a
-  `verify.property` test runs `before_routing` itself, files included, under `std.sys.MemFs`.
+- Ruling: P78; W2-31 (`serve` warns when `force_tls` has no trusted proxies); W2-33 (`rate_limit`
+  with an empty address is one shared counter, documented).
 
 ## `sql.sqlite` refuses `pragma_index_list` (WP-20b)
+
+Ready to file.
 
 - Blood 0.0.22, `sql.sqlite` first-party package.
 - Report: `SELECT name FROM pragma_index_list('articles')` (with a literal or a bound table name)
@@ -138,8 +139,11 @@ Ready to file.
   indexes.
 - Vein: P74 lookups read `sqlite_master` rows whose `sql` starts `CREATE UNIQUE INDEX`
   (`plans/wp/WP-20b.md`).
+- Ruling: P74.
 
 ## A failing callback cannot be passed to `sql.load_many_*` (WP-20b)
+
+Ready to file.
 
 - Blood 0.0.22, `sql` first-party package.
 - Report: `sql.load_many_chunked_with_key(..., |k| f(k)?)`, where `f` fails `sql.Error` and the
@@ -148,14 +152,26 @@ Ready to file.
   here`. The signature declares `key_of: |T| -> K from { key_of } fails E`.
 - Vein: `preload`'s `key_of` cannot fail; an undecodable key files the row under `std.i64.MIN`
   (`plans/wp/WP-20b.md`).
+- Ruling: recorded in `plans/wp/WP-20b.md`.
 
 ## `http.ServerConfig.addr` is an IPv4 `u32`; no IPv6 bind (WP-23b)
 
+Ready to file.
+
 - Blood 0.0.22.
-- `http.ServerConfig { addr: u32, ... }` and `BoundServer.bind` take an IPv4 address only, so a server cannot listen on `::1` or any IPv6 address.
-- Vein: `vein.web.serve` binds an IPv4 address or `localhost`; any other address logs at `Error` and fails `IoError` `Invalid`.
+- Reproduction: `blood show http.ServerConfig` prints `pub addr: u32 = LOOPBACK` ("IPv4 host byte
+  order"), and `blood show http.BoundServer.bind` prints "Binds a non-blocking IPv4 TCP
+  listener". There is no field or constructor for `::1`, `::` or any other IPv6 address, so
+  `http.BoundServer.bind(http.ServerConfig { addr: ???, port: 8080u16 })` cannot listen on IPv6.
+- Wanted: an address type that holds IPv4 and IPv6 (or a second `addr6` field), and a bind that
+  honours it.
+- Vein: `vein.web.serve` binds an IPv4 address or `localhost`; any other address logs at `Error`
+  and fails `IoError` `Invalid`.
+- Ruling: recorded in `plans/wp/WP-23b.md`.
 
 ## A `priv` layer can be provided only in the file that declares it (WP-29)
+
+Ready to file.
 
 - Blood 0.0.22.
 - Reproduction: `priv layer Wire.Tcp(config: Config): Wire ...` in `wire.blood`; in `layer.blood`
@@ -164,16 +180,113 @@ Ready to file.
   or mark it pub`. The private service `Wire` itself is usable from every file of the package.
 - Vein: `vein.mail.smtp` provides `Wire.Tcp` in a free function in `wire.blood`
   (`deliver_over_tcp`), which `Delivery.Smtp` calls.
+- Ruling: recorded in `plans/wp/WP-29.md`.
 
-## A tape-taking test cannot provide a layer that holds state (WP-29)
+## A generic function cannot catch its callback's open `fails E` (WP-27, ruling W2-15)
+
+Ready to file.
 
 - Blood 0.0.22.
-- Reproduction: `priv service P { fn get() -> u64 }`, `priv layer P.A(n: u64): P { let s:
-  Shared<Mutex<u64>> = make(n) fn get() -> u64 { s.with_mutex { x => x + 1 } } }` with
-  `priv fn make(n: u64) -> Shared<Mutex<u64>> { Shared.new_mutex(n) }`; then
-  `test "fuzz: x" (seed: u64, mut t: std.Tape) { provide { P.A(t.uint_span(0, 3)) } { assert P.get() >= 1 } }`:
-  refused, "host effects require native execution". A stateless layer provided the same way
-  runs, and so does a tape test that builds, uses and releases a `Shared.new_mutex` value
-  without a layer.
-- Vein: `vein.mail.smtp`'s scripted servers hold state, so the conversation is driven by two
-  native properties over `std.tape.fresh(seed)` tapes; the reply parser keeps its `fuzz:` test.
+- Reproduction: `pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from
+  { run } fails E) needs { Queue } fails { Error, E }` with, in its body, `perform_one(...) catch {
+  _ => Turn.Done }` (or `try run(move job, mut steps)` inside a helper): `[check] rejected
+  unhandled_failure: an open callback failure row (`fails E`) cannot be caught here: forward it
+  with `?`, or have the callback return `Result<T, F>` to handle the error as a value`.
+- Wanted: catching an open callback row inside the generic function that declares it, as a
+  concrete function can.
+- Vein: `vein.job.work` records the retry in an `errdefer` as the failure leaves, then returns `E`
+  (a failing job ends the loop); the caller, where `E` is concrete, catches it and calls `work`
+  again (the generated `jobs work`, with back-off for `Error.Database`).
+- Ruling: W2-15 (keep the seam; callers restart `work`); contracts 18.
+
+## A slice cannot be a `shareable` layer's state (WP-26, ruling W2-21)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `pub layer Manifest.Embedded(table: [Embedded]): Manifest` where `Manifest` is a
+  `shareable service`, with or without a `let` step copying the view into a `Vec<Embedded>`:
+  `[check] rejected layer_service_mismatch: this layer implements `shareable service
+  vein.assets.Manifest`, whose ops parallel workers may call at once, but its state `param 0` is
+  not `Shareable` and `Portable`: hold it in a `Mutex<T>` or an `Atomic<T>`, or drop `shareable`
+  from the service`. `table: Vec<Embedded>` and `move table: Vec<Embedded>` compile.
+- Wanted: a slice of `Shareable` and `Portable` elements accepted as state of a shareable layer
+  (it is read-only), or a message that says what to write instead.
+- Vein: `Manifest.Embedded(table: Vec<Embedded>)`; the generated `embedded()` already returns a
+  `Vec`.
+- Ruling: W2-21 (contracts 15 amended).
+
+## Code cannot read the build mode (wave 1, P57; ruling P75)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: no `std` item answers "is this a debug or a release build": `blood map --sig
+  std.sys` lists no function, constant or type for the build mode (only `ColorMode`, `StdinMode`
+  and the like); `std.sys.Env` reads only the process environment, which the build does not set.
+- Wanted: a compile-time constant or function for the build mode (debug or release).
+- Vein: design 9.7 wanted `Relation.first` with no order refused in debug builds and logged in
+  release; `first` instead orders by the primary key ascending, the deterministic Rails default.
+  Diagnostics follow `config.diagnostics`, not the build mode.
+- Ruling: P75 (and P57).
+
+## `std.sys.Fs` has no file mode on create (WP-28, WP-26)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `blood show std.sys.Fs.open` prints "permission bits `0644` when it creates the
+  file"; `blood show std.sys.OpenHow` lists the open modes and none takes permission bits. There
+  is no way to create a file `0600`.
+- Wanted: a mode argument on create (or a `chmod`), so secrets and built assets can be written
+  with the right permissions.
+- Vein: `Delivery.File` (development only) creates files new with the umask; `vein.assets.build`
+  writes assets with the default mode (0644); WP-2A must write `config/master.key` with mode 0600
+  (hand-off on its STATUS row) and so needs a way to set the mode after create.
+- Ruling: WP-28 ruling (no 0600 for `Delivery.File`); the `master.key` hand-off on the WP-2A row
+  of `plans/STATUS.md`.
+
+## A text literal refuses `\xNN` at 0x80 and above (WP-26)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `let s = "caf\xC3\xA9"` is refused at check: `hex escape must be ASCII`. `"\u{e9}"`
+  works, and a byte-string literal `b"\xC3\xA9"` keeps `\xNN`.
+- Wanted: either accept `\xNN` bytes that form valid UTF-8 in a text literal, or document that
+  `\u{...}` is the only escape past ASCII.
+- Vein: `vein.assets.embed_source` writes names and content types as text literals with non-ASCII
+  scalars as `\u{...}`; contents stay in byte-string literals with `\xNN`. `café.png` round-trips.
+- Ruling: recorded in `plans/wp/WP-26.md`.
+
+## A deriver cannot see another deriver's field attribute (WP-20b)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `@derive(vein.record.Model)` on a struct whose `Time` field carries
+  `@sql.Table(sql_type: "BIGINT")` (the attribute of the `sql.Table` deriver): inside
+  `derive_model`, `std.meta.Field.attrs` holds only "the arguments of its attribute for the trait
+  being derived", so the `Model` deriver cannot read `sql_type` and cannot refuse a `Time` field
+  that lacks it.
+- Wanted: a way for a deriver to read the field attributes of the traits it requires, or to
+  declare that it needs the sibling deriver's attribute present.
+- Vein: `@derive(vein.record.Model)` does not refuse a missing `sql_type: "BIGINT"`; migrations
+  already create `BIGINT` columns so reads and writes work, and `check_schema` reports the
+  mismatch with `create_table_sql`. The WP-2A generator writes the attribute on every `Time`
+  field.
+- Ruling: WP-20b ruling (`plans/wp/WP-20b.md`); W2-34.
+
+## `std.Log` has only `Null` (WP-03b)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `blood map std.Log` lists the service's operations and one layer, `Null`; no
+  layer writes a record anywhere, so `provide { std.Log.Null } { serve(...) }` prints nothing.
+- Wanted: a stock `std.Log` layer that writes readable lines to standard error (and one for
+  JSON lines), with control characters escaped.
+- Vein: the example app's `main.blood` carries a private `Lines.Log` (one `level target message
+  key=value` line per record at `Info` and above on standard error); a kernel `std.Log` layer is
+  owed to the generated `main` (design 10.5: readable lines in development, JSON in production).
+- Ruling: WP-03b ruling (`plans/wp/WP-03b.md`); hand-off on the WP-2A row of `plans/STATUS.md`.
