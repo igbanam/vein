@@ -110,9 +110,13 @@ pub fn clean(public_dir: str, keep: u64) needs { std.sys.Fs } fails { Error } {
 /// Vec<vein.assets.Embedded>` in `namespace`, one entry per manifest file in sorted logical
 /// order, then `vein:importmap` (the import map JSON) and `vein:preloads` (one served path per
 /// line). Bytes are byte-string literals: printable ASCII as itself, every other byte, `"`, `\`
-/// and `$` as `\xNN`. The same files give the same text. Fails `BadManifest` as `Table.load`
-/// does, and `Io` when a listed file cannot be read.
+/// and `$` as `\xNN`; names and content types are text literals, non-ASCII scalars written as
+/// `\u{...}`. `namespace` is one or more `.`-separated segments of `[A-Za-z_][A-Za-z0-9_]*`, at
+/// most 255 bytes; anything else fails `BadManifest` before a file is read. The same files give
+/// the same text. Fails `BadManifest` as `Table.load` does, and `Io` when a listed file cannot
+/// be read.
 pub fn embed_source(public_dir: str, r#namespace: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !valid_namespace(r#namespace) { fail .BadManifest }
     let table = Table.load(public_dir)?
     let entries = table.paths.entries()
     entries.sort_by { a, b => a.0.cmp(b.0) }
@@ -145,12 +149,76 @@ priv fn push_entry(mut out: std.bytes.Bytes, logical: str, served: str, content_
     out.push_str("\") }\n")
 }
 
-// Appends `text` as a `"..."` literal with every byte outside printable ASCII, `"`, `\` and `$`
-// escaped as `\xNN`.
+// Appends `text` as a `"..."` literal: printable ASCII as itself except `"`, `\` and `$`, which
+// are `\xNN`; every non-ASCII scalar as `\u{...}` (a `"..."` literal refuses `\xNN` at 0x80 and
+// above); other control bytes as `\xNN`. A malformed sequence becomes U+FFFD.
 priv fn push_str_literal(mut out: std.bytes.Bytes, text: str) {
     out.push_byte('"')
-    for i in 0..text.len() { push_literal_byte(mut out, text.byte(i)) }
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80u8 {
+            push_literal_byte(mut out, b)
+            i = i + 1
+            continue
+        }
+        let extra: u64 = if b >= 0xF0u8 { 3 } else if b >= 0xE0u8 { 2 } else if b >= 0xC0u8 { 1 } else { 0 }
+        let scalar: u64 = 0xFFFD
+        if extra > 0 && i + extra < n {
+            let mask: u8 = if extra == 3 { 0x07u8 } else if extra == 2 { 0x0Fu8 } else { 0x1Fu8 }
+            let acc: u64 = (b & mask).to_u64()
+            let ok = true
+            for k in 1..(extra + 1) {
+                let c = text.byte(i + k)
+                if (c & 0xC0u8) != 0x80u8 { ok = false }
+                acc = acc * 64 + (c & 0x3Fu8).to_u64()
+            }
+            if ok { scalar = acc }
+        }
+        i = i + extra + 1
+        out.push_str("\\u{")
+        push_hex(mut out, scalar)
+        out.push_byte('}')
+    }
     out.push_byte('"')
+}
+
+// Appends `v` in lower-case hex, no leading zeros.
+priv fn push_hex(mut out: std.bytes.Bytes, v: u64) {
+    let digits: Vec<u8> = []
+    let rest = v
+    while rest > 0 || digits.is_empty() {
+        digits.push(HEX_DIGITS.byte(rest % 16))
+        rest = rest / 16
+    }
+    let k = digits.len()
+    while k > 0 {
+        k = k - 1
+        out.push_byte(digits[k])
+    }
+}
+
+// Whether `name` is one or more `.`-separated `[A-Za-z_][A-Za-z0-9_]*` segments, at most 255
+// bytes.
+priv fn valid_namespace(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 255 { return false }
+    let at_start = true
+    for i in 0..n {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if b == '.' {
+            if at_start { return false }
+            at_start = true
+        } else if letter || (digit && !at_start) {
+            at_start = false
+        } else {
+            return false
+        }
+    }
+    !at_start
 }
 
 // Appends `b` as it reads inside a `b"..."` or `"..."` literal.
@@ -181,34 +249,47 @@ priv const IMPORTMAP_NAME: str = "vein:importmap"
 /// The reserved logical name of the preloads (one served path per line) in an embedded table.
 priv const PRELOADS_NAME: str = "vein:preloads"
 
-// Rewrites and names each stylesheet once every stylesheet it references is named. A pass that
-// names none while some remain means a cycle: `BadManifest`.
+// Rewrites and names each stylesheet after every stylesheet it references (Kahn's algorithm
+// over the sheets' own `url(...)` targets, each computed once). Sheets left over mean a cycle:
+// `BadManifest`.
 priv fn add_stylesheets(move sheets: Vec<(str, Vec<u8>)>, mut files: Map<str, str>, mut written: Vec<(str, Vec<u8>)>) fails { Error } {
-    let names: Set<str> = Set.new()
-    for sheet in sheets { names.insert(sheet.0.clone()) }
-    let pending = move sheets
-    while !pending.is_empty() {
-        let later: Vec<(str, Vec<u8>)> = []
-        let progressed = false
-        for sheet in move pending {
-            let dir = dir_of(sheet.0)
-            let ready = true
-            for target in url_targets(sheet.1, dir) {
-                if names.contains(target) && !files.contains(target) { ready = false }
-            }
-            if !ready {
-                later.push(move sheet)
-                continue
-            }
-            let rewritten = rewrite_urls(sheet.1, dir, files)
-            let served = served_name(sheet.0, rewritten.bytes)
-            files.insert(sheet.0.clone(), served.clone())
-            written.push((move served, rewritten.bytes))
-            progressed = true
-        }
-        if !progressed { fail .BadManifest }
-        pending = move later
+    let index: Map<str, u64> = Map.new()
+    for k in 0..sheets.len() { index.insert(sheets[k].0.clone(), k) }
+    let waiting: Vec<u64> = []
+    let dependents: Vec<Vec<u64>> = []
+    for _ in 0..sheets.len() {
+        waiting.push(0)
+        dependents.push([])
     }
+    for k in 0..sheets.len() {
+        let seen: Set<str> = Set.new()
+        for target in url_targets(sheets[k].1, dir_of(sheets[k].0)) {
+            if seen.contains(target) { continue }
+            seen.insert(target.clone())
+            if index.lookup(target) is .Some(dep) {
+                waiting[k] = waiting[k] + 1
+                dependents[dep].push(k)
+            }
+        }
+    }
+    let queue: Vec<u64> = []
+    for k in 0..sheets.len() {
+        if waiting[k] == 0 { queue.push(k) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let k = queue[head]
+        head = head + 1
+        let rewritten = rewrite_urls(sheets[k].1, dir_of(sheets[k].0), files)
+        let served = served_name(sheets[k].0, rewritten.bytes)
+        files.insert(sheets[k].0.clone(), served.clone())
+        written.push((move served, rewritten.bytes))
+        for d in dependents[k].clone() {
+            waiting[d] = waiting[d] - 1
+            if waiting[d] == 0 { queue.push(d) }
+        }
+    }
+    if head < sheets.len() { fail .BadManifest }
 }
 
 // Pushes the logical names of the regular files under `dir` (`prefix` is their folder under
