@@ -178,3 +178,46 @@ negative control: b.val(post.title) -> b.val(post.nope): [check] rejected unknow
 - WP-2A: `vein views build` calls `compile`, writes `Unit.blood` and `Unit.map`, and maps
   diagnostics with `locate`. A generated view that takes `vein.view.Page` can be called only once
   `Page.new`/`Page.current` exist (WP-25).
+
+## Final fix wave (FB): the keyword list from the compiler
+
+The first list was the 0.0.22 lexer's word list (64 words) and refused 38 words the compiler
+accepts, among them `default`, so `layouts/default.html.vein` could not compile. It is now built
+the way WP-1A built its list. In an isolated scratch workspace inside the worktree (outside the
+members globs, deleted afterwards), each candidate `<w>` got four files, checked together with
+`blood check --all-errors` at 0.0.22:
+
+- function name: `namespace kw.f_<w>` / `pub fn <w>() -> i64 { 1 }`;
+- namespace segment: `namespace kw.<w>` / `pub fn g() -> i64 { 1 }`;
+- call of a function named `<w>`: `pub fn h() -> i64 { kw.r_<w>.<w>() }`, against
+  `pub fn r#<w>()` in its own file;
+- call through a segment named `<w>`: `pub fn h() -> i64 { kw.<w>.g() }`.
+
+A word is kept when any of its files is refused with `syntax_error`. After the refused files were
+moved aside, the rest passed `blood check` (resolution included). Candidates: the old 64 words,
+plus 75 more (`unsafe use import static super crate mod async await yield and or not do then
+union null nil none some of on to with handle resume perform effect spawn select derive macro
+inline case switch class object interface package workspace grant own ref box new delete typeof
+sizeof alias module export open close done end begin rescue raise throw finally goto label pure
+total ghost lemma forall exists old result invariant decreases assume`); none of the extra 75 was
+refused.
+
+| Word | fn name | namespace segment | call `a.<w>()` / `a.<w>.g()` |
+|---|---|---|---|
+| `break` `const` `continue` `else` `ensures` `enum` `false` `fn` `for` `if` `let` `loop` `match` `namespace` `priv` `recur` `region` `requires` `return` `self` `struct` `test` `true` `while` | refused ("is a keyword") | accepted | accepted |
+| `move` | refused | refused ("unsupported word in this position") | refused |
+| `mut` | refused | refused ("is an ownership keyword") | refused |
+| `all as assert buf bundle catch copy default defer dyn errdefer extern fail fails fork from impl in is layer linear needs prop provide pub quote race race_ok scope service shareable simd trait try type view where with_timeout` | accepted | accepted | accepted |
+
+The 26 refused words are `is_keyword`'s list. It differs from WP-1A's parameter-name list by
+`recur` (refused as a function name, accepted as a parameter) and `Self` (not lower case, so no
+stem can be it).
+
+Ruling: a template or folder name is refused only when 0.0.22 refuses it in a position the
+generated code uses (function name, namespace segment, call) — the brief says to take the list from
+the compiler — cost if wrong: a later toolchain that reserves more words makes a generated unit
+fail to compile, and the list must be re-run when the pin moves.
+
+Also: the `compile` doc warns that a text template binds `h` as well as `out` (html binds `b`),
+and says that `BadHeader { line: 0 }` means the 1 MiB or 10,000-piece size limit, for WP-2A to
+print as "template too large".
