@@ -127,3 +127,24 @@ Ready to file.
   `before_routing` is cut into steps (`guard_reply`, `asset_reply`, `public_reply`,
   `override_method`): the tape test drives every step but the public file read, and a
   `verify.property` test runs `before_routing` itself, files included, under `std.sys.MemFs`.
+
+## `sql.sqlite` refuses `pragma_index_list` (WP-20b)
+
+- Blood 0.0.22, `sql.sqlite` first-party package.
+- Report: `SELECT name FROM pragma_index_list('articles')` (with a literal or a bound table name)
+  fails with `sql.Error.Usage` under `sql.sqlite.Memory`; `sqlite_master` works. A program cannot
+  ask which unique indexes a table has, and `sql.Error.UniqueViolation` names no index.
+- Wanted: the violated index (or constraint) name on `UniqueViolation`, or a way to list a table's
+  indexes.
+- Vein: P74 lookups read `sqlite_master` rows whose `sql` starts `CREATE UNIQUE INDEX`
+  (`plans/wp/WP-20b.md`).
+
+## A failing callback cannot be passed to `sql.load_many_*` (WP-20b)
+
+- Blood 0.0.22, `sql` first-party package.
+- Report: `sql.load_many_chunked_with_key(..., |k| f(k)?)`, where `f` fails `sql.Error` and the
+  caller handles it with `catch`, is refused: `[access] rejected block_expand: a block that uses
+  failures, regions, or ambient services is passed to a function whose body cannot be expanded
+  here`. The signature declares `key_of: |T| -> K from { key_of } fails E`.
+- Vein: `preload`'s `key_of` cannot fail; an undecodable key files the row under `std.i64.MIN`
+  (`plans/wp/WP-20b.md`).
