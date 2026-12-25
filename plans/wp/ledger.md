@@ -638,6 +638,23 @@ Each spike is a standalone package with a README holding the method and every ra
   - Cost if wrong: a false positive on a string holding one of the texts, as before.
 - Ruling H16: the bare-upstream record test (H4(5)) documents upstream; it does not gate Vein. When an upstream release changes those outputs and the test fails, the fix is to update the recorded outputs and add a ledger note. Relaxing the gate (A to D) is never automatic; it is an owner choice. Cost if wrong: none.
 - Ruling H17: the kept `vein.assets → vein.html` and `vein.testing → vein.html` edges are allowed. `vein-check` (`check_dep`) checks that each declared dependency is listed in contracts 1, and does not report a listed edge that a package does not use. Removing them is not part of this wave. `tools/vein-check/table.blood`'s `approved_first_party()` does not yet list `html`, so step 1 of the port adds it (design 5) with a test. Cost if wrong: two unused manifest lines.
+- Task 1 re-review, fix round 2 (documents only).
+- Ruling H18: foreign `html.Html` from other first-party packages.
+  - Which packages: among the approved list, only `md` and `http` depend on `html` (contracts 1; `vein.gen.package_graph()`).
+  - How checked: a scratch package on 0.0.23, with its own `BLOOD_DB`, ran `blood map 'md.*' --sig` and `blood map 'http.*' --sig`. No function in either returns `html.Html` or any other `html` sealed type. 0.0.23's `http` has no `SafeHtml` either.
+  - `md` returns `str` only: `to_html`, `to_html_with`, `HtmlStream.render`, `HtmlStream.finish`, `Out.finish`. A `str` in a `Text` hole is escaped, so markdown output cannot pass unsanitised. Turning it into markup needs `raw_trusted`, which is flagged.
+  - The sanitising helper Rails has already exists: `vein.view.markdown(text)` is `vein.dom.sanitize(md.to_html(text), Policy.basic())` (contracts 13, `pkg/vein/view/text.blood`). It returns `html.Html` after the port.
+  - `http` only consumes `html.Html`: `Response.html`, `SseWriter.patch_elements`, `http.sse_patch_elements`. These are sinks for markup that has already passed through the gate. Harmless.
+  - So H18 flags nothing new. The minting table (contracts 5, the brief) gains the `md` and `http` rows, marked harmless with these reasons.
+  - Any approved package that later returns an `html` sealed type is a new row: flagged, unless `vein.view` gives it a sanitising helper. The upgrade survey must catch it, so the port brief adds `-> html.` to what reviewers check at each toolchain upgrade.
+  - Cost if wrong: a future `md` that returns `html.Html` would pass element-text holes unsanitised until the next upgrade adds its row.
+- Ruling H19: how an app opts out of a P61/H13a finding.
+  - Design 10.1 said "unless annotated", but there is no annotation form. `apps/vein/audit.blood` (`builder_findings`) skips only lines that start with `//`, and no Vein code or document defines an annotation.
+  - The port defines one. A flagged line passes when it ends with the comment `// vein:trusted <reason>`, where `<reason>` is at least one non-space character. The same comment applies inside a `.vein` code tag.
+  - `vein check` prints the count of accepted annotations.
+  - A bare `// vein:trusted` with no reason is itself a finding.
+  - Why: design 10.1 promised a way out. Without one, an app that really needs `html.Html.raw_trusted` (for example markup its own code generates) must leave `vein check` red. Requiring a reason keeps each use reviewable.
+  - Cost if wrong: an annotation can silence a real finding. The printed count and the reason make that visible.
 
 ## Wave 2b final review and fix wave
 
