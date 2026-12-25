@@ -377,3 +377,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1: W2-22; TLS redirect answers 400 unless the target starts with `/` (only `OPTIONS *` reaches it); `.example.com` does not match `..example.com`; shadowed guards commented; docs on `rate_limit` key, `Config.hosts`, `.well-known/`.
 - Deferred minors: two mutants survive by design (`..` shadowed by the dot rule, `@` by `host_from`; M1b/M5b prove the shadowing rules are covered); `Cache-Control` on 304/206 depends on upstream applying `FileOptions.cache_control`; PDF inline without a sandbox CSP; `body_field` takes the first `_method`.
 - Review: task review approved; security review approved; fix round 1 (sonnet) re-reviewed clean. Gates: web 108/108, fuzz 60 s, gate 5 tape blocked.
+
+## WP-25a (wave 2a Task 9: vein.view pages, tags and text)
+
+- Rulings in `plans/wp/WP-25a.md`, accepted: refused tags and URL attributes extended to match the template builder (strictly more refusing); `markdown` shows raw HTML as text (`md` escapes it) and then sanitises with `Policy.basic`; the brief's `<strong>` expectation after a leading `<script>` line is impossible in CommonMark — the input and its no-`<script` assertion stay, `<strong>` is tested inline.
+- Lead W2-24: `button_to` fails closed (unsafe action or any control byte → empty markup) and writes the CSRF token only for same-site actions (single leading `/`, or relative; a leading space is not same-site). Lead W2-25: `_method` lowercase throughout `vein.view`. `srcset`, `imagesrcset`, `xml:base`, `is` refused by `tag`.
+- Hand-off WP-25b: `Form.open` applies the W2-24 same-site rule to its token field.
+- Deferred minors: `style` attribute escaped, not validated (documented); the property test varies values only, not names; `cached` key unvalidated (store key only).
+- Review: task review approved; security review two Important (`button_to` token leak, `action=""`) fixed in round 1; round 1 re-review found a control-byte bypass, fixed in round 2 (sonnet); re-review clean. Gates: view 82/82, property 300/300, 13 mutations caught.
