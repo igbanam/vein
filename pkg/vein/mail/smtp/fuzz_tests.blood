@@ -59,8 +59,9 @@ priv service Wire.LooseControl {
 }
 
 /// A lenient scripted server: accepts every line the client sends, answers `replies` in order
-/// (then times out), and upgrades when `secure_works`. It asserts that no `AUTH` line and no
-/// credential is ever sent while the wire is not secure.
+/// (then times out), and upgrades when `secure_works`. It asserts that no `AUTH` line, no
+/// credential and no envelope command is ever sent while the wire is not secure; the hosts its
+/// clients use are never loopback names.
 priv layer Wire.Loose(move replies: Vec<str>, secure_works: bool): Wire, Wire.LooseControl {
     let state: Shared<Mutex<LooseState>> = loose_state(replies, secure_works)
 
@@ -111,6 +112,9 @@ priv fn loose_send(mut s: LooseState, bytes: [u8]) {
         s.pending = s.pending.slice(e + 2, n)
         if !s.secure {
             assert !text.starts_with("AUTH")
+            assert !text.starts_with("MAIL FROM")
+            assert !text.starts_with("RCPT TO")
+            assert text != "DATA"
             for secret in SECRETS { assert !text.contains(secret) }
         }
         s.sent.push(text)
@@ -170,14 +174,50 @@ priv struct Case {
     priv config: Config
 }
 
-/// Draws one case.
+/// Draws one case: usually a plausible server that deviates at drawn steps, sometimes
+/// arbitrary lines.
 priv fn draw_case(mut t: std.Tape) -> Case {
     let replies: Vec<str> = []
-    let n = t.uint_span(0, 40)
-    for _ in 0..n { replies.push(draw_server_line(mut t)) }
-    let secure_works = t.bool()
+    if t.pick(8) == 0 {
+        let n = t.uint_span(0, 40)
+        for _ in 0..n { replies.push(draw_server_line(mut t)) }
+    } else {
+        draw_step(mut t, mut replies, "220 hello")
+        draw_ehlo(mut t, mut replies)
+        draw_step(mut t, mut replies, "220 go ahead")
+        draw_ehlo(mut t, mut replies)
+        for good in ["334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "235 ok", "250 ok", "250 ok", "250 ok", "354 go", "250 queued", "221 bye"] {
+            draw_step(mut t, mut replies, good)
+        }
+    }
+    let secure_works = t.pick(4) != 0
     let config = Config { host: "smtp.b.example", implicit_tls: t.pick(4) == 0, username: if t.bool() { "ada" } else { "" }, password: std.Redacted.new("hunter2") }
     Case { replies, secure_works, config }
+}
+
+/// Usually `good`; else a refusal, a drawn line, a continued reply, or nothing.
+priv fn draw_step(mut t: std.Tape, mut replies: Vec<str>, good: str) {
+    let k = t.pick(10)
+    if k < 6 { replies.push(good.clone()) }
+    else if k == 6 { replies.push(if t.bool() { "451 later" } else { "550 no" }) }
+    else if k == 7 { replies.push(draw_server_line(mut t)) }
+    else if k == 8 {
+        replies.push("250-more")
+        replies.push(good.clone())
+    }
+}
+
+/// An `EHLO` reply offering a drawn set of extensions.
+priv fn draw_ehlo(mut t: std.Tape, mut replies: Vec<str>) {
+    replies.push("250-smtp.b.example")
+    if t.pick(4) != 0 { replies.push("250-STARTTLS") }
+    let auth = t.pick(5)
+    if auth == 1 { replies.push("250-AUTH PLAIN") }
+    else if auth == 2 { replies.push("250-AUTH LOGIN") }
+    else if auth == 3 { replies.push("250-AUTH PLAIN LOGIN") }
+    else if auth == 4 { replies.push("250-AUTH CRAM-MD5") }
+    if t.pick(3) == 0 { replies.push(if t.bool() { "250-SIZE 100" } else { "250-SIZE 100000" }) }
+    replies.push(if t.pick(8) == 0 { draw_server_line(mut t) } else { "250 HELP" })
 }
 
 /// What must hold whatever the server said: a delivery that succeeded named its sender, and a
@@ -189,24 +229,6 @@ priv fn check_outcome(c: Case, failure: Option<vein.mail.Error>, sent: Vec<str>)
     if !c.secure_works {
         assert !sent.contains("MAIL FROM:<app@a.example>")
     }
-}
-
-/// The next value of a xorshift64 generator.
-priv fn next_draw(x: u64) -> u64 {
-    let a = x ^ (x << 13)
-    let b = a ^ (a >> 7)
-    b ^ (b << 17)
-}
-
-/// `count` draws from the xorshift64 generator after `x`.
-priv fn draws_after(x: u64, count: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let cur = x
-    for _ in 0..count {
-        cur = next_draw(cur)
-        out.push(cur)
-    }
-    out
 }
 
 /// The message bytes the server received: the lines between the `DATA` reply and the final
@@ -229,24 +251,29 @@ priv fn received_body(sent: Vec<str>) -> str {
 // The conversation is not tape-fuzzed: on 0.0.22 the tape (VM) engine refuses to provide a layer
 // that holds state (`Wire.Loose`'s `Shared<Mutex>`) as a host effect, and `Message.encode` is a
 // host effect there too (plans/upstream.md). The brief's conversation fuzz is therefore these two
-// native properties, driven by a fixed xorshift64 stream through `std.Tape.replaying`.
+// native properties over `std.tape.fresh` tapes with fixed seeds.
 
 test "fuzz property: converse against 3000 scripts of arbitrary replies never traps and never sends credentials on an insecure wire" {
     let x: u64 = 0x2929_2929_2929_2929
+    let reached_envelope: u64 = 0
     for i in 0..3000 {
-        let t = std.Tape.replaying(draws_after(x + i, 200))
+        let t = std.tape.fresh(x + i)
         let c = draw_case(mut t)
         provide { Wire.Loose(c.replies.clone(), c.secure_works) } {
             let failure = (try converse(c.config, fuzz_message(), "<1@a.example>", std.time.Timestamp { ns: 0 })).err()
-            check_outcome(c, failure, Wire.LooseControl.sent())
+            let sent = Wire.LooseControl.sent()
+            if sent.contains("MAIL FROM:<app@a.example>") { reached_envelope += 1 }
+            check_outcome(c, failure, sent)
         }
     }
+    // The draws reach deep into the conversation, not only the greeting.
+    assert reached_envelope > 150
 }
 
 test "fuzz property: any message bytes reach the server whole, a leading dot never ending the data early" {
     let x: u64 = 0x7777_2929_7777_2929
     for i in 0..2000 {
-        let t = std.Tape.replaying(draws_after(x + i, 300))
+        let t = std.tape.fresh(x + i)
         let body = ""
         let lines = t.uint_span(0, 6)
         for _ in 0..lines {
@@ -255,9 +282,9 @@ test "fuzz property: any message bytes reach the server whole, a leading dot nev
             body.push(t.ascii(8).replace("\r", " ").replace("\n", " "))
             body.push("\r\n")
         }
-        let c = Config { host: "localhost" }
+        let c = Config { host: "smtp.b.example", implicit_tls: true }
         let replies: Vec<str> = ["220 hi", "250 ok", "250 ok", "250 ok", "250 ok", "354 go", "250 queued", "221 bye"]
-        provide { Wire.Loose(replies, false) } {
+        provide { Wire.Loose(replies, true) } {
             let failure = (try talk(c, fuzz_message(), std.bytes.of_str(body))).err()
             assert failure is .None
             assert received_body(Wire.LooseControl.sent()) == body
