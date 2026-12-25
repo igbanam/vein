@@ -910,7 +910,7 @@ pub fn serve(options: ServeOptions, config: Config)
             std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
     fails { std.sys.IoError, http.RouteConflict }
 
-// `vein routes [--openapi]` (WP-2A, Task 2); the generated `main` calls them with `Site.contract()`.
+// `vein routes [--openapi]` (WP-2A, Task 2); the generated `main` calls them with `Site.Http.contract()` (`Site.contract()` before Blood 0.0.23, ruling U4).
 /// One line per endpoint, `METHOD  PATH  operation`, columns padded and separated by two spaces,
 /// sorted by path then method name (bytes). The operation is its own name: upstream drops a
 /// mounted service's name when it flattens the contract (WP-2A-routes note).
