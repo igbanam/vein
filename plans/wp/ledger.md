@@ -369,3 +369,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Lead W2-26: `vein.html` declared as a dependency of `vein.web.record` (contracts 1, manifest, `tools/vein-check` table) — the diagnostic page is a `vein.html` template and resolved only through `vein.web` before. Lead W2-23: `finish` (WP-23b) also fills a bare 409.
 - Deferred minors: the `Diagnosing` test layer's path never carries a query, so "query strings stay off the page" rests on `Current.path()` being query-free; `fields_of` O(n²) over issues.
 - Review: one combined task/security review, approved, no fix round. Upstream symbols for the exit: `std.json.push_str`, `std.Log.log`. Gates: bridge 14/14, 3 mutations caught.
+
+## WP-23a (wave 2a Task 6: vein.web before routing and responses)
+
+- Rulings in `plans/wp/WP-23a.md`, accepted: static paths are re-encoded before `http.serve_file` (it decodes `%XX` itself; no decode-twice); `before_routing` is cut into steps for the tape test, with a `verify.property` over the whole function under `MemFs`; a `.well-known/` folder is never served statically (dot rule; serve it from a route); same host on another port counts as this site.
+- Lead W2-22: public files `assets/<stem>-<16 lowercase hex>.<ext>` get the immutable one-year `Cache-Control` (the shape `vein.assets.build` writes; `Manifest.Live` leaves bytes on disk).
+- Fix round 1: W2-22; TLS redirect answers 400 unless the target starts with `/` (only `OPTIONS *` reaches it); `.example.com` does not match `..example.com`; shadowed guards commented; docs on `rate_limit` key, `Config.hosts`, `.well-known/`.
+- Deferred minors: two mutants survive by design (`..` shadowed by the dot rule, `@` by `host_from`; M1b/M5b prove the shadowing rules are covered); `Cache-Control` on 304/206 depends on upstream applying `FileOptions.cache_control`; PDF inline without a sandbox CSP; `body_field` takes the first `_method`.
+- Review: task review approved; security review approved; fix round 1 (sonnet) re-reviewed clean. Gates: web 108/108, fuzz 60 s, gate 5 tape blocked.
