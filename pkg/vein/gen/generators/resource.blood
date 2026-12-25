@@ -1,0 +1,122 @@
+namespace vein.gen
+
+/// The plan for a checked resource: the model's plan (`model_plan`) and its JSON controller
+/// (`json_controller_plan`), in a full app and an API app alike; no views, no tests.
+priv fn resource_plan(spec: ModelSpec) -> Plan fails { Error } {
+    let plan = model_plan(spec)
+    plan_merge(mut plan, json_controller_plan(spec, "resource"))?
+    plan
+}
+
+/// A JSON controller (design 9.18) and the four site edits that mount it at `/<plural>`:
+/// `app/controllers/<plural>.blood` with `index`, `show`, `create` (201), `update` (`PUT`, every
+/// field replaced) and `destroy` (204), whose bodies are `@derive(std.Json)` types (`<T>Json`
+/// out, `<T>Input` in; a time as nanoseconds), and `app/controllers/problems.blood`, the 422
+/// answer with `errors` by field, the same text for every JSON controller. A body that is not
+/// valid JSON for the input is refused 422 by the derived handler; every other record failure
+/// goes through `vein.web.record.reply`. `by` names the generator in the file's first line.
+priv fn json_controller_plan(spec: ModelSpec, by: str) -> Plan {
+    Plan {
+        files: [
+            File { path: "app/controllers/${spec.names.plural}.blood", contents: json_controller_text(spec, by) },
+            File { path: "app/controllers/problems.blood", contents: with_app_name(PROBLEMS_TEXT, spec.app) },
+        ],
+        edits: site_edits(spec.names.plural, spec.names.service, spec.names.route),
+        notes: [],
+    }
+}
+
+// The JSON controller's text.
+priv fn json_controller_text(spec: ModelSpec, by: str) -> str {
+    let t = spec.names.type_name.clone()
+    let s = spec.names.service.clone()
+    let v = spec.names.singular.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let many = spec.names.plural.replace("_", " ")
+    let out = "// The ${many} controller, written by `vein generate ${by}`: JSON actions only.\nnamespace ${spec.app}\n\n"
+    let derives = "@derive(${copy_mark(spec)}std.Json)"
+    out.push("/// A ${one} as the API answers it. Times are nanoseconds since the epoch.\n${derives}\npub struct ${t}Json {\n    pub id: i64\n")
+    for f in spec.fields {
+        let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
+        out.push("    pub ${column_name(f)}: ${row.draft_type}\n")
+    }
+    out.push("    pub created_at: i64\n    pub updated_at: i64\n}\n\n")
+    out.push("/// The fields a client sends, as a JSON object, to create a ${one} or to replace its fields.\n${derives}\npub struct ${t}Input {\n")
+    for f in spec.fields {
+        let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
+        out.push("    pub ${column_name(f)}: ${row.draft_type}\n")
+    }
+    out.push("}\n\n")
+    out.push("/// The routes under `${spec.names.route}`.\n@derive(http.Api)\npub service ${s} {\n")
+    out.push("    @http.get(path: \"/\")\n    fn index() -> http.Response\n\n")
+    out.push("    @http.get(path: \"/{id}\")\n    fn show(id: i64) -> http.Response\n\n")
+    out.push("    @http.post(path: \"/\")\n    @http.body(input)\n    fn create(input: ${t}Input) -> http.Response\n\n")
+    out.push("    @http.put(path: \"/{id}\")\n    @http.body(input)\n    fn update(id: i64, input: ${t}Input) -> http.Response\n\n")
+    out.push("    @http.delete(path: \"/{id}\")\n    fn destroy(id: i64) -> http.Response\n}\n\n")
+    out.push("pub layer ${s}.Live: ${s} needs { sql.Db, std.sys.Clock, std.Log, vein.web.Current } {\n")
+    out.push("    fn index() -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            let out: Vec<${t}Json> = []\n")
+    out.push("            for ${v} in ${t}.newest_first().load()? { out.push(${v}_json(${v})) }\n")
+    out.push("            http.Response.json(200, out)\n        })\n    }\n\n")
+    out.push("    fn show(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            http.Response.json(200, ${v}_json(${t}.require(id)?))\n        })\n    }\n\n")
+    out.push("    fn create(input: ${t}Input) -> http.Response {\n")
+    let draft = draft_of_input(spec, "input")
+    let changes = patch_of(spec, "input", true)
+    out.push("        let draft = ${draft}\n")
+    out.push("        match try ${t}.create(draft) {\n")
+    out.push("            .Ok(${v}) => http.Response.json(201, ${v}_json(${v})),\n")
+    out.push("            .Err(.Invalid(errors)) => invalid_json(errors),\n")
+    out.push("            .Err(e) => vein.web.record.reply(.Err(e)),\n        }\n    }\n\n")
+    out.push("    fn update(id: i64, input: ${t}Input) -> http.Response {\n")
+    out.push("        let ${v} = match try ${t}.require(id) {\n")
+    out.push("            .Ok(p) => p,\n            .Err(e) => return vein.web.record.reply(.Err(e)),\n        }\n")
+    out.push("        let changes = ${changes}\n")
+    out.push("        match try ${t}.patch(${v}, changes) {\n")
+    out.push("            .Ok(saved) => http.Response.json(200, ${v}_json(saved)),\n")
+    out.push("            .Err(.Invalid(errors)) => invalid_json(errors),\n")
+    out.push("            .Err(e) => vein.web.record.reply(.Err(e)),\n        }\n    }\n\n")
+    out.push("    fn destroy(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            ${t}.destroy(${t}.require(id)?)?\n")
+    out.push("            http.Response.status(204)\n        })\n    }\n}\n\n")
+    out.push("/// `${v}` as the API answers it.\npriv fn ${v}_json(${v}: ${t}) -> ${t}Json {\n    ${t}Json {\n        id: ${v}.id,\n")
+    for f in spec.fields {
+        out.push("        ${column_name(f)}: ${draft_value_of_row(f, v)},\n")
+    }
+    out.push("        created_at: ${v}.created_at.ns,\n        updated_at: ${v}.updated_at.ns,\n    }\n}\n")
+    out
+}
+
+priv const PROBLEMS_TEXT: str = r#"// The JSON answer for a record that breaks its rules, written by `vein generate`. Every JSON
+// controller writes this same file.
+namespace __APP__
+
+/// The 422 answer of design 9.18 for `errors`: `{"status":422,"code":"invalid","message":"...",
+/// "errors":{"<field>":["<kind key>",...]}}`, fields in the order they first failed. It is the
+/// shape `vein.web.record.reply` writes for a request that asks for JSON, answered whatever the
+/// request's `Accept` says.
+pub fn invalid_json(errors: vein.model.Errors) -> http.Response {
+    let fields: Vec<str> = []
+    for issue in errors.items() {
+        if !fields.contains(issue.field) { fields.push(issue.field.clone()) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{")
+    let first = true
+    for field in fields {
+        if !first { out.push_str(",") }
+        first = false
+        std.json.push_str(mut out, field)
+        out.push_str(":[")
+        let first_kind = true
+        for kind in errors.on(field) {
+            if !first_kind { out.push_str(",") }
+            first_kind = false
+            std.json.push_str(mut out, kind.key())
+        }
+        out.push_str("]")
+    }
+    out.push_str("}}")
+    http.Response.text(422, out.into_str_lossy()).with_content_type("application/json")
+}
+"#
