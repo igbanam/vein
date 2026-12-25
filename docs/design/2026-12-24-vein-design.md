@@ -679,9 +679,17 @@ content type and the markup's text as the body. Vein does not use upstream's `ht
 of upstream's engine:
 
 - The `vein.html"..."` tagged string. Its builder runs Vein's own position scanner over the
-  literal text, refuses every hole position in the table below, renders each accepted hole
-  through a one-hole `html.Interpolator` in the matching context, and seals the result as
-  `html.Html` (ruling H5).
+  literal text and refuses every hole position in the table below. It renders each accepted
+  hole through a one-hole `html.Interpolator` in the matching context (`finish_strict`), and
+  seals the result as `html.Html` (rulings H5, H5a). It does not trust the shape of upstream's
+  output. An upstream error refuses the hole, and so does any of the following:
+  - a prefix or suffix that is not exactly as expected;
+  - a `"`, `<` or `>` inside an attribute value;
+  - a `<` inside `title` or `textarea`;
+  - element-text output that leaves the scanner outside element text.
+
+  So an unbalanced `html.Html` hole is refused rather than copied, and `html.Html` in `title`
+  or `textarea` is escaped.
 - The pure `audit` over a template's literal chunks.
 - Vein's URL rule `is_safe_url`.
 
@@ -694,8 +702,10 @@ upstream's own interpolator lets through what this table refuses:
 - escaped values in unquoted attributes, `srcdoc`, `script`, `style` and raw-text elements.
 
 The first two are reported upstream (`plans/upstream.md`). Relaxing the rest is an owner choice
-(H4). `vein check` flags a bare `html"..."`, `html.strict"..."` or upstream `raw_trusted` in app
-code (H13).
+(H4). `vein check` flags every upstream item that mints markup unchecked in app code and in the
+code of `.vein` templates: a bare `html"..."` or `html.strict"..."`, every `raw_trusted`,
+`html.begin`, `html.build`, `html.Buffer`, and custom `html.Render` impls. Contracts 5 lists every
+minting item as flagged or harmless (H13, H13a).
 
 The builder tracks where it is in the literal text with a small state machine: element text,
 inside a tag, inside a double-quoted attribute value, inside `script` or `style`. Rules:
@@ -1181,9 +1191,11 @@ exists for free, for service-to-service calls and for tests.
 ### 10.1 Security
 
 - Escaping is the default in views; raw markup requires `html.Html.raw_trusted` and is
-  flagged by `vein check` outside `vein.*` packages and `gen/`. The same check flags every other
-  upstream `raw_trusted`, `html.begin`, `html.build`, `html.Buffer`, and a bare `html"..."` or
-  `html.strict"..."` (rulings P61, H13).
+  flagged by `vein check` outside `vein.*` packages and `gen/`, including the code tags of
+  `.vein` templates. The same check flags every other upstream minting item that contracts 5
+  marks "flagged": `raw_trusted`, `html.begin`, `html.build`, `html.Buffer`, `Interpolator`,
+  custom `html.Render` impls, `namespace html`, and a bare `html"..."` or `html.strict"..."`
+  (rulings P61, H13, H13a).
 - SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
   non-literal input are flagged.
 - Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.

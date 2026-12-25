@@ -60,17 +60,65 @@ Files: `pkg/vein/html/` (`package.blood`, `markup.blood`, `holes.blood`, `combin
    - **B**: `javascript:alert(1)` refused in `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase`
      and `manifest`. Assert the exact output `<img longdesc="">`, and so on.
    - **C**: `tel:+15551234` in `href` writes `href=""`, and `is_safe_url("tel:+1")` is false.
-   - **Bare upstream record**: one test file `upstream_tests.blood` stating what bare `html"..."`
-     writes for one row each of A, B and C, with the exact probe outputs from `plans/upstream.md`.
-     Its sentence says it documents upstream, so a change there is noticed.
+   - **Bare upstream record** (H16): one test file `upstream_tests.blood` stating what bare
+     `html"..."` writes for one row each of A, B and C, with the exact probe outputs from
+     `plans/upstream.md`. Its sentence says it documents upstream. A comment above it says:
+     when upstream changes, update the recorded outputs and add a ledger note; relaxing the gate
+     is an owner choice only.
+   - **Self-check table** (H5a), in `conformance/render_tests.blood`:
+     - Rows: every upstream `Render` impl:
+       - `str` (with `& < > " '`), `bool`, `u8`, `i64`, `f32`, `f64`;
+       - `html.Html` (balanced `<b>x</b>` and unbalanced `</textarea><script>`);
+       - `Option<str>` as `.Some("<")` and `.None`, `Vec<str>`, `[str]`, `()`;
+       - `html.attr(..)`, `html.Attrs.new().set(..)`;
+       - `html.Url.parse("https://a.example/?q=<x>")`, `html.Url.raw_trusted("javascript:alert(1)")`;
+       - `html.Css.raw_trusted("</p><script>")`, `html.Css.Value.px(3.0)`,
+         `html.Style.new().set("color", ..)`;
+       - `html.Js.raw_trusted("<script>alert(1)")`, `html.json("<x>")`, `html.Srcset.new().width(..)`.
+     - Positions, each a template prefix:
+       - `<p>` (element text), `<textarea>`, `<title>`;
+       - `<p title="` (quoted value), `<a href="` (URL);
+       - `<`, `<p `, `<p cl`, `<p class=`, `<p class='`, `<script>`, `<style>`, `<!--`,
+         `<a onclick="`, `<script src="` (the refused positions).
+     - One test walks the table and asserts the property: the hole is refused (refused count + 1,
+       no hole byte written), or the bytes it wrote leave the position as follows:
+       - element text: `audit([written])` is empty;
+       - `textarea`/`title`: no `<`;
+       - quoted value: no `"`, `<`, `>`;
+       - URL value: in addition, `is_safe_url(decode_entities_in(written, .Attribute))`.
+     - Expected values from the Task 1 fix-round probe:
+       - `Attr` and `Attrs` are refused everywhere (`DisallowedHole`).
+       - `Js` is refused in attributes, and in element text whenever its text is unbalanced.
+       - `Url.raw_trusted("javascript:…")` is refused in `href`.
+       - `.None` in a quoted value writes `""` (`<p title="">`).
+       - unbalanced `Html` is refused in element text, and escaped in `textarea`.
+   - **Context tests** (review item 2), each with its exact output:
+     - `<textarea>${url}</textarea>` and `<title>${url}</title>` with
+       `html.Url.parse("https://a.example/")` write the URL text.
+     - `<title>${html.Js.raw_trusted("alert(1)")}</title>` writes `alert(1)`, text-escaped.
+     - `<title>${html.Attrs.new().set("class", "x")}</title>` writes nothing (refused).
+     - `<textarea>${html.Html.raw_trusted("</textarea><script>alert(1)</script>")}</textarea>`
+       writes `&lt;/textarea&gt;&lt;script&gt;…`, as bare upstream does.
+     - `<a href="${html.Url.raw_trusted("javascript:alert(1)")}">` writes `href=""` (refused by
+       the decoded-URL scan).
+     - `<p title="${html.Html.raw_trusted("<b>")}">` writes `title="&lt;b&gt;"` (kept, escaped).
+     - `<p title="${none}">` with `.None` writes `title=""`.
+   - `tools/vein-check/table.blood`: `approved_first_party()` gains `"html"` (design 5), with a
+     test that a `Dep { name: "html", source: .Blood }` passes (H17).
    - **Decode before the URL scan**: the hole `"'javascript:alert(1)"` in `href` is refused.
      Escaped, it reads `&#39;javascript…`, and without the decode the scan would see `#` first.
    - `html.Url` and `Option<html.Html>` holes in `Text` and in `href`.
-3. Implement H5 and H7:
-   - `Builder.val<T: html.Render>` renders through a one-hole `html.Interpolator`: data context
-     for `Text`, `<p title="…">` for `AttrValue`, cutting the 10-byte prefix and the 2-byte
-     suffix with a linear copy. In a URL value it calls `url_hole_allowed` on
-     `html.decode_entities_in(text, .Attribute)`.
+3. Implement H5, H5a and H7:
+   - `Builder.val<T: html.Render>` renders through a one-hole `html.Interpolator` and finishes
+     with `finish_strict`; an error refuses the hole. Contexts:
+     - element text: alone, in data context;
+     - `title`/`textarea` outside foreign content: inside `<textarea>`…`</textarea>`. The
+       scanner already knows when it is in RCDATA; expose that privately;
+     - `AttrValue`: inside `<p title="`…`">`.
+   - Before writing anything, check that the prefix and suffix are exactly as expected and that
+     the middle holds none of the position's forbidden bytes (H5a). Cut the slice with a linear
+     copy. In a URL value, call `url_hole_allowed` on `html.decode_entities_in(middle, .Attribute)`.
+   - Any failure is `refuse_hole`.
    - `finish` uses `html.Html.raw_trusted`.
    - Delete `Markup`, `Hole`, `escape`, `empty`, `join`, `when` and `concat`. Move their tests onto
      `html.escape_text`, `html.Html.empty`, `html.each`, `html.when` and `html.Html.concat`, with
@@ -83,6 +131,12 @@ Files: `pkg/vein/html/` (`package.blood`, `markup.blood`, `holes.blood`, `combin
    - Scan the escaped text instead of the decoded text: the `'javascript:` test fails.
    - Remove `longdesc` from `is_url_attribute`: the B test fails.
    - Call `html.is_safe_url` in place of Vein's rule: the C test fails.
+   - Drop the self-check (write the slice whatever it holds): the self-check table fails, through
+     the unbalanced `Html` and `Js.raw_trusted("<script>…")` rows in element text.
+   - Use `finish` in place of `finish_strict`: the `Attr` and `Attrs` rows in element text fail.
+     The fail-closed empty render is accepted there without counting as refused. In attributes,
+     the prefix check still refuses it.
+   - Render `title`/`textarea` holes in data context: the `textarea` context test fails.
 5. `blood test --db … pkg/vein/html/`. Only this package needs to be green at this step. The rest
    of the workspace does not compile until steps 2 to 4 are done.
 
@@ -146,8 +200,33 @@ Mutation: in `tag`, drop `is_safe_url`; the `javascript:` link test fails.
 |---|---|---|
 | `vein.gen` | `graph.blood`: 11, `generators/app/site.blood`: 1 (`LAYOUT_TEXT` `content: vein.html.Markup` → `html.Html`), `generators/app/manifest.blood`: 1, tests `app_tests`: 5, `app/api_tests`: 1 | H12: full apps gain `Dep { name: "html", source: .Blood }` with no grant. Check whether `--api` apps name any `html` symbol; if not, they get no `html`. `package_graph()` adds `html` to the rows contracts 1 lists. `VEIN_VERSION = "0.3.0"`. Compile proof: a scratch app in `examples/zzapp/`, deleted before committing. |
 | `tools/vein-check` | `table.blood`: 12, `rules_tests.blood`: 7, `manifest_tests.blood`: 1 | `table.blood` follows contracts 1. `graph_tests` holds it equal to `package_graph()`. |
-| `apps/vein` | `audit.blood`: 9, `views_cmd.blood`: 2, `package.blood`: 1, `scaffold_views_tests.blood`: 9, `check_cmd_tests.blood`: 3 | H13: `builder_calls` adds `html"` and `html.strict"`, counted only when the character before them is not `.` or an identifier character; and `html.begin(`, `html.strict.begin(`, `html.build(` and `html.Buffer`. Tests: one finding each for a bare `html"<p>${x}</p>"`, `html.strict"…"`, `html.Html.raw_trusted(…)`, `html.Attrs.new().raw_trusted(…)`, `html.Buffer.new()` and `html.build(`. No finding for `vein.html"…"` or for anything in `gen/`. Mutation: remove `html"` from the list, and the bare-`html"` test fails. |
+| `apps/vein` | `audit.blood`: 9, `views_cmd.blood`: 2, `package.blood`: 1, `scaffold_views_tests.blood`: 9, `check_cmd_tests.blood`: 3 | H13, H13a: the full list is every "flagged" text in the contracts 5 minting table (copied below). Scope: every `.blood` file outside `gen/`, plus the code inside `<%= %>` and `<% %>` tags of every `.vein` template under `app/views` (reuse `template_chunks`'s tag reader; literal template text is not scanned). Findings in templates are `app/views/<path>:<line>: …`. Tests: one finding for each flagged text, in a `.blood` file and in a template code tag. No finding for `vein.html"…"`, for literal template text holding `html"`, for anything in `gen/`, or for the harmless items. Mutations: remove `html"` from the list, and the bare-`html"` test fails; skip `.vein` files, and the template test fails. |
 | `examples/blog` | `gen/views/posts.blood`: 10, `layouts.blood`: 2, `home.blood`: 2, `package.blood`: 1 | Regenerate with the new `vein` (`vein views`, then the generators' layout). Add `html` to `package.blood`. The blog's tests and gate 6 pass. |
+
+### The minting table (H13a; the same table as contracts 5)
+
+The source is `blood map 'html.*' --sig` at 0.0.23. Blood has no imports (`blood guide language`),
+so every upstream item is spelled `html.…`. The only exceptions are the methods of values reached
+inside `html.build` or `with_buffer` closures, and those two texts are flagged.
+
+| Item | Verdict | Text the scan matches |
+|---|---|---|
+| every `*.raw_trusted` (`Html`, `Attr`, `Attrs`, `Css`, `Js`, `Url`, `Buffer`) | flagged | `raw_trusted` (already in the list) |
+| `html"…"`, `html"""…"""`, `html.begin`, `html.Interpolator` and its writers (`lit`, `val`, `text`, `html`, `record_error`, `finish`, `finish_strict`) | flagged | `html"` (not after `.` or an identifier character), `html.begin(`, `html.Interpolator`, `.lit(` (already in the list) |
+| `html.strict"…"`, `html.strict.begin`, `html.strict.Interpolator` | flagged | `html.strict` |
+| `html.build`, `html.Buffer` (`new`, `with_capacity`, every writer, `finish`, `finish_strict`), `html.Tag` | flagged | `html.build(`, `html.Buffer`, `html.Tag` |
+| custom `Render` impls, `render_into`, `Interpolator.with_buffer` | flagged | `impl html.Render`, `Render for`, `render_into`, `with_buffer(` |
+| `namespace html` / `namespace html.…` in app code | flagged | a line starting `namespace html` followed by end of line, space or `.` |
+| `Html.empty`, `Html.concat`, `each`, `each_indexed`, `when` | harmless: combine `Html` values only | — |
+| `join(xs, separator)` | harmless: items rendered in data context, `str` escaped | — |
+| `comment(text)` | harmless: WHATWG comment rules (`--><script>` → `<!--- -><script>-->`) | — |
+| `format_message(pattern, slots)` | harmless: pattern text-escaped, slots are `Html` | — |
+| `Url.parse`, `parse_local`, `from_data`, `from_cid`, `with_query`, `invalid` | harmless: validated; the gate's scheme rule refuses `data:`, `cid:`, `tel:` in URL attributes | — |
+| `attr`, `attr_strict`, `attr_if`, `attr_if_some`, `flag`, `Attrs.new` and every `Attrs` builder except `raw_trusted` | harmless: every gate position refuses them (`DisallowedHole`) | — |
+| `Css.empty`, `from_style`, `join`, `vars`, `layer`, `layer_order`, `Style.*`, `Css.Value.*` | harmless: validated (an invalid property is dropped, an invalid selector fails, `Css.Value.str` is escaped); only `Css.raw_trusted` can put markup bytes in a `Css` | — |
+| `json(value)` | harmless: encoded, escaped where rendered | — |
+| `Srcset.new`, `width`, `density` | harmless: built from sealed `Url`s | — |
+| `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | harmless: return `str`/`bool` | — |
 
 ## Other files that mention `vein.html` (no change needed)
 

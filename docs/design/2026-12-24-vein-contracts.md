@@ -335,10 +335,15 @@ pub fn begin(holes: u64, static_bytes: u64) -> Builder
 /// Vein's scanner and writes the text; literal text never reaches upstream's interpolator (H5).
 pub fn Builder.lit(mut b: Builder, s: str)
 /// A refused position writes nothing and counts as refused. Otherwise `x` is rendered by a
-/// one-hole `html.Interpolator`: in data context in `Text`, inside a double-quoted plain
-/// attribute in `AttrValue`. In a URL value, Vein's scheme rule judges the entity-decoded text
-/// first (`html.decode_entities_in(.., .Attribute)`). A borrowed `view str` is not a `Render`;
-/// pass `.to_owned()`.
+/// one-hole `html.Interpolator`, finished with `finish_strict` (an upstream error refuses the hole).
+/// Then the output is self-checked (H5a); any failure refuses the hole:
+/// - Element text: rendered alone in data context; `audit([out])` must be empty.
+/// - `title` and `textarea` (outside `svg`/`math`): rendered in `<textarea>`…`</textarea>`.
+///   Prefix and suffix must match exactly, and the middle must hold no `<`.
+/// - `AttrValue`: rendered in `<p title="`…`">`. Prefix and suffix must match exactly, and the
+///   middle must hold no `"`, `<` or `>`. In a URL value, Vein's scheme rule then judges
+///   `html.decode_entities_in(middle, .Attribute)`.
+/// A borrowed `view str` is not a `Render`; pass `.to_owned()`.
 pub fn Builder.val<T: html.Render>(mut b: Builder, x: T)
 /// The written bytes, sealed with `html.Html.raw_trusted`.
 pub fn Builder.finish(move b: Builder) -> html.Html
@@ -359,6 +364,33 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 /// Stricter than `html.is_safe_url`, which also admits `tel:` (H4).
 pub fn is_safe_url(text: str) -> bool
 ```
+
+**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23.
+
+- "Flagged": `vein check` reports a use in app code or in a `.vein` template's code tags
+  (P61; `gen/` and `vein.*` packages are exempt).
+- "Harmless": the item adds no unchecked markup. Its output is validated or escaped by upstream,
+  or it only combines sealed values that something else minted. Through `vein.html"..."` it is
+  also judged by the gate (H5a).
+
+| Item | Mints | Verdict |
+|---|---|---|
+| `Html.raw_trusted`, `Attr.raw_trusted`, `Attrs.raw_trusted`, `Css.raw_trusted`, `Js.raw_trusted`, `Url.raw_trusted`, `Buffer.raw_trusted` | `Html` / sealed value, unchecked | flagged (text `raw_trusted`) |
+| `html"…"`, `html"""…"""`, `html.begin`, `Interpolator` (`lit`, `val`, `text`, `html`, `with_buffer`, `record_error`, `finish`, `finish_strict`) | `Html`, upstream's own policy (looser than Vein's: A to D) | flagged (bare `html"`, `html.begin(`, `html.Interpolator`) |
+| `html.strict"…"`, `html.strict.begin`, `html.strict.Interpolator` (`lit`, `val`, `finish`) | same as above, failing instead of fail-closed | flagged (`html.strict`) |
+| `html.build`, `Buffer.new`, `Buffer.with_capacity`, every `Buffer` writer (`open`, `element`, `element_with`, `void_element[_with]`, `attr`, `attr_url`, `script`, `script_src`, `style`, `json_script`, `html`, `render`, …), `Buffer.finish`, `Buffer.finish_strict`, `Tag` | `Html` written with upstream's attribute policy (`attr_url` and `script_src` accept `https` targets: A) | flagged (`html.build(`, `html.Buffer`, `html.Tag`; Blood has no imports, so every use of `Buffer`, `Tag` or `Interpolator` is spelled `html.…` or reached inside `html.build` or `with_buffer`) |
+| `impl html.Render for T` (custom impls), `render_into` | markup through `Interpolator.html` / `with_buffer`, without `raw_trusted` | flagged (`impl html.Render`, `Render for`, `render_into`, `with_buffer(`) |
+| `namespace html` / `namespace html.…` in app code | an app namespace that shadows the package (Blood has no imports) | flagged |
+| `Html.empty`, `Html.concat`, `each`, `each_indexed`, `when` | `Html` built only from `Html` values given to them | harmless (adds no bytes of its own) |
+| `join(xs: [T: Render], separator: Html)` | `Html`; items rendered in data context | harmless (escapes `str`; the same rendering the gate uses for element text) |
+| `comment(text)` | `<!--…-->` | harmless (WHATWG comment rules: breaks `-->`, `--!>`, `<!--`; probe: `--><script>` → `<!--- -><script>-->`) |
+| `format_message(pattern, slots)` | `Html` | harmless (the pattern is text-escaped; slots are `Html`) |
+| `Url.parse`, `Url.parse_local`, `Url.from_data`, `Url.from_cid`, `Url.with_query`, `Url.invalid` | `Url` | harmless (validated; in a URL attribute the gate's scheme rule refuses `data:`, `cid:`, `tel:`) |
+| `attr`, `attr_strict`, `attr_if`, `attr_if_some`, `flag`, `Attrs.new`, `set`, `set_strict`, `set_if_some`, `class`, `class_if`, `data`, `aria`, `flag`, `json`, `merge`, `url`, `srcset`, `srcdoc`, `style`, `css_var` | `Attr` / `Attrs` | harmless (every gate position refuses them: `finish_strict` fails with `DisallowedHole` in data and attribute context) |
+| `Css.empty`, `Css.from_style`, `Css.join`, `Css.vars`, `Css.layer`, `Css.layer_order`, `Style.*`, `Css.Value.*` | `Css` / `Style` / `Css.Value` | harmless (validated: in the probe, an invalid property was dropped, an invalid selector failed, and `Css.Value.str` was CSS-escaped. `Css` renders verbatim in data context, but only `Css.raw_trusted`, which is flagged, can put markup bytes in it, and the gate self-checks element text) |
+| `json(value)` | `Json` | harmless (encoded JSON, escaped in text and attributes) |
+| `Srcset.new`, `width`, `density` | `Srcset` | harmless (built from sealed `Url` values) |
+| `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | `str` / `bool` | harmless (no sealed value) |
 
 Tests (H4, H6):
 
