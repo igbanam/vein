@@ -21,6 +21,11 @@ text they mirror:
 | Stand-ins | `stand_ins.blood` | Something Vein wrote only because Blood lacked it, and the words that would reveal an upstream equivalent. |
 | Symbols | `symbols.blood` | An upstream symbol Vein relies on (contracts 25) and the Vein packages that use it. `tools/vein-inventory` names every one in compiling Blood. |
 
+Outside `tools/vein-upstream`, `pkg/vein/gen/graph.blood` copies each first-party package's
+capabilities and dependencies (generated apps' grants, ruling P87). `tools/vein-check` checks
+its Vein rows against `table.blood`, but nothing checks its first-party rows: at every upgrade,
+compare them with what `blood pkg add <name>` prints on the new toolchain.
+
 A **baseline** (`plans/upstream/baseline-<version>.json`) records, for one toolchain: the
 signature of every symbol, what each upstream derive emits for a sample type
 (`derive:<trait>`), the capabilities each first-party package the inventory depends on asks for,
