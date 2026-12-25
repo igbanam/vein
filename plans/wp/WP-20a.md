@@ -42,6 +42,17 @@ Ruling: `sum`, `min`, `max` and `average` run over the relation as a subquery, `
 
 Ruling: `sum` is `CAST(COALESCE(SUM(vein_v), 0) AS BIGINT)` and `average` is `CAST(AVG(vein_v) AS DOUBLE PRECISION)` on both dialects — PostgreSQL's `SUM` and `AVG` over `BIGINT` answer `NUMERIC`, which does not decode as `i64` or `f64` — cost if wrong: two casts.
 
+## Hand-offs
+
+- WP-20b (Task 3), WP-21 (Task 4), WP-2A: `@derive(sql.Table)` types a field of a custom
+  `ToVal`/`FromVal` type such as `Time` as `TEXT` unless the field carries
+  `@sql.Table(sql_type: "BIGINT")`. Under `TEXT` affinity SQLite stores the integer as text and
+  `Time.from_val` then answers `sql.Error.Decode`; on PostgreSQL an integer parameter into a
+  `TEXT` column is a type error. Models with `created_at`/`updated_at` need the attribute (or
+  migrations that create `BIGINT`, with `check_schema` comparing against `column_defs`, which
+  will say `TEXT` without it). The test-only `Note` in `contract_tests.blood` lacks it;
+  `reads_tests.blood` creates its table by hand.
+
 ## Recorded SQL
 
 Recorded from real runs under `sql.Recorder(.Sqlite)` (S) and `sql.Recorder(.Postgres)` (P);
