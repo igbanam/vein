@@ -25,7 +25,9 @@ Task 3's generator and its note `plans/wp/WP-2A-app.md` (its rulings bind this t
   The full app's generated text is unchanged except two lines of the Dockerfile's opening
   comment and "compiles any templates" in `AGENTS.md`.
 - `scaffolding.blood`: `api_app_files` checks the name and calls `api_files`.
-- Tests: `pkg/vein/gen/generators/app/api_tests.blood` (51: file list, manifest without
+- Fix round 1: the generated `Site.Web` comments why it names `vein.assets`; the app's tests
+  gained "the health route and the home set no cookie" (7 tests); two generator tests pin both.
+- Tests: `pkg/vein/gen/generators/app/api_tests.blood` (53 after fix round 1: file list, manifest without
   `vein.view`/`vein.assets`, grants from `grants_for`, `sessions = false`, `json_errors = true`,
   `[default.cors]` with commented origins and no `"*"`, `/openapi.json` behind the development
   flag, the anchors, no placeholder left in either variant, forbidden texts, Dockerfile and
@@ -108,6 +110,12 @@ the workspace root for the app's `log` (the lock was restored afterwards).
   as the full one (`// vein:controllers` in its provide list); controllers there have
   `Cookies`/`Current` but no `Csrf`, `Flash` or `Session`, and no `vein.view`; errors with an
   empty body become JSON problems by `finish`.
+- Task 6: the API scaffold's generated tests must exercise the 422 JSON shape (`status`, `code`,
+  `message`, and `errors` by field, design 9.18).
+- `vein.web`'s owner: an assets-free `before_routing` for API apps (or one that takes no
+  `vein.assets.Manifest`) would remove the API `Site.Web`'s reference to `vein.assets`, which it
+  names only through the `vein.web → vein.assets` grant (fix round 1 comments it in the
+  generated file).
 - Task 7/8 (`vein views build`, `vein check`, `vein build`): an API app has no `app/views/` and
   no `vein.assets` dependency; do not write `gen/assets.blood` for it (its `main` does not call
   `embedded()`), and `vein build` has no assets to digest.
