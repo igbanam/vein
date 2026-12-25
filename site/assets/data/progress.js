@@ -1,6 +1,7 @@
 // Vein progress: the waves and the Rails parity map (design section 12).
 //
-// To record progress, edit this file only; the landing page and the docs status page read it.
+// JS renders the map from this file; other copies to update are listed in docs/website.md
+// ("Recording progress when a wave lands"): static wave lists, status page prose, changelog.
 // - A feature landed: change that row's `status` (for example 'building' → 'built').
 // - A wave finished: set its `status` to 'built' and give it a `date` ('YYYY-MM-DD').
 //   Then set the next wave's `status` to 'building'. Only finished waves carry a date.
