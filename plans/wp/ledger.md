@@ -354,3 +354,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1: attachment types reduced to `type/subtype` (`multipart/*`, `message/*` become octet-stream); reserved headers add `Sender`, `Return-Path`, `Received`, `Delivered-To`, `X-Original-To`, `Resent-*`; unique inline `Content-ID`s; `Delivery.File` creates files exclusively and is documented as development only; property counts successes.
 - Deferred to the wave exit: a `Delivery.name()` seam for the `transport` log field (owner/lead decision); `Delivery.File` permissions follow the umask (no mode on 0.0.22); a leading dot reaching `finish` fails `Transport` (unreachable).
 - Review: task review and security review each one Important (address in errors; 78-character lines) fixed in rounds 1/1b (sonnet); security re-review clean. Gates: mail+mime 196/196, fuzz 60 s, gate 5 tape blocked, 17 mutations caught.
+
+## WP-26 (wave 2a Task 11: vein.assets)
+
+- Rulings in `plans/wp/WP-26.md`, accepted (8): among them `preloads()` and `vein:preloads` answer served paths (a `modulepreload` link needs an href); the JSON writer escapes `<`, `>`, `&`, U+2028/9 for `<script type="importmap">`; a bad import map writes nothing.
+- Lead W2-21 (seam change): `Manifest.Embedded(table: Vec<Embedded>)` — a slice cannot be a `shareable` layer's state on 0.0.22; contracts 15 amended.
+- Fix round 1: `embed_source` validates its namespace (dotted identifiers, ≤ 255 bytes); non-ASCII names use `\u{...}` (0.0.22 refuses `\xNN` ≥ 0x80 in text literals; `café.png` compile proof); stylesheets ordered topologically (linear).
+- Deferred minors: `push_str_literal` accepts overlong/surrogate UTF-8 (compile failure, not injection; names come from the file system); `build` holds the whole asset folder in memory; the count of unknown `url(...)` targets is not reported (needs a seam); symlink skipping relies on `stat` being an lstat (MemFs only in tests).
+- Review: one review (Imp: namespace injection, non-ASCII literals) fixed in round 1 (sonnet); re-review clean. Upstream symbols for the exit: `std.json.Cursor` and methods, `std.json.Field.key_str`, `std.json.Kind`, `std.sys.FileKind`. Gates: assets 77/77, blog 6/6.

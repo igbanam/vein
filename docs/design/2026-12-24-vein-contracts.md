@@ -1030,7 +1030,7 @@ pub shareable service Manifest {
 }
 pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
-pub layer Manifest.Embedded(table: [Embedded]): Manifest                // only if spike S3 passes
+pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22
 pub struct Table { priv ... }
 pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
@@ -1038,7 +1038,7 @@ pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
 @derive(Copy) pub struct Built { pub files: u64, pub bytes: u64 }
 pub fn build(source_dir: str, public_dir: str, importmap_path: str) -> Built needs { std.sys.Fs } fails { Error }
 pub fn clean(public_dir: str, keep: u64) needs { std.sys.Fs } fails { Error }
-/// Blood source declaring an `[Embedded]` table for `Manifest.Embedded`.
+/// Blood source declaring a `Vec<Embedded>` table (`pub fn embedded()`) for `Manifest.Embedded`.
 pub fn embed_source(public_dir: str, r#namespace: str) -> str needs { std.sys.Fs } fails { Error }
 ```
 
