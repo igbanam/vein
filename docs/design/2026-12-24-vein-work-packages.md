@@ -196,8 +196,8 @@ can start when the wave opens unless its row says otherwise.
 | WP-27 | `pkg/vein/job` (core files) | `Queue.Db`, `Queue.Memory`, `Queue.Null`, `enqueue`, `work`, retries with back-off, the failed set, graceful shutdown, `schema_sql`. A model check for the claim and lease protocol; a mutation check on the fencing token. | Double execution; lost jobs on crash; lease expiry versus slow jobs; the clock source. |
 | WP-28 | `pkg/vein/mail` (not `smtp/`) | `Message`, `encode`, `Delivery.File`, `.Log`, `.Null`, `.Memory`, `deliver`. | Header injection; address parsing; attachment encoding. |
 | WP-29 | `pkg/vein/mail/smtp` | The SMTP client: greeting, `EHLO`, STARTTLS and implicit TLS, `AUTH PLAIN` and `LOGIN`, dot-stuffing, timeouts, transient versus permanent errors. Tested against an in-process scripted server over the simulated network. | Downgrade on a failed STARTTLS; credential logging; line length limits. |
-| WP-2B | `pkg/vein/testing` | `Browser`, `select`, job and mail helpers. Starts after WP-22 and WP-23 merge. | Cookie handling that differs from the real pipeline; redirect loops. |
-| WP-2C | `pkg/vein/web/record` | `reply`: the status for each record failure, HTML and JSON answers, the diagnostic page, the log record. Starts after WP-20 and WP-23 merge. | Leaking error detail in production; wrong status for a failure. |
+| WP-2B | `pkg/vein/testing` | `Browser`, `select`, job and mail helpers. Starts after WP-22, WP-23b and WP-27 merge (WP-27 for `perform_next`, P82). | Cookie handling that differs from the real pipeline; redirect loops. |
+| WP-2C | `pkg/vein/web/record` | `reply`: the status for each record failure, HTML and JSON answers, the diagnostic page, the log record. Starts after WP-20b and WP-22 merge (it needs no part of WP-23). | Leaking error detail in production; wrong status for a failure. |
 
 ### Wave 2b: generators and acceptance (after every wave 2a package has merged)
 

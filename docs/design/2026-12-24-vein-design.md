@@ -338,7 +338,7 @@ blog/
     seeds.blood
     structure.sql          generated schema snapshot, sorted
   assets/                  stylesheets, scripts, images (sources)
-  public/                  404.html, 422.html, 500.html, robots.txt, built assets
+  public/                  404.html, 409.html, 422.html, 500.html, robots.txt, built assets
   gen/                     generated Blood source (view functions, asset table, locale table); not committed
   Dockerfile  config/deploy.yml  AGENTS.md
 ```
@@ -361,6 +361,9 @@ pub service Posts {
     @http.get(path: "/")
     fn index() -> http.Response
 
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
     @http.get(path: "/{id}")
     fn show(id: i64) -> http.Response
 
@@ -377,10 +380,10 @@ pub layer Posts.Live: Posts
         vein.web.record.reply(try {
             let post = Post.require(id)?
             let page = vein.view.Page.current()
-            vein.web.html(200, views.layouts.application(page, views.posts.show(post)))
+            vein.web.html(200, views.layouts.application(page, post.title, views.posts.show(post)))
         })
     }
-    // index and create omitted here
+    // index, new and create omitted here
 }
 
 @derive(http.Api)
@@ -421,7 +424,7 @@ pub layer Site.Web(config: vein.web.Config): http.App
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if vein.web.before_routing(mut req, config) is .Some(early) { return early }
+        if vein.web.before_routing(mut req, config) is .Some(reply) { return vein.web.finish_early(req, reply, config) }
         let visit = vein.web.Visit.open(req, config)
         if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
@@ -848,7 +851,12 @@ authorisation, HTTPS redirect and HSTS when `force_tls` is set, static files fro
 the asset table, and method override (`_method` on a form POST becomes `PUT`, `PATCH` or
 `DELETE`). Then it dispatches through its router. Static serving, including byte ranges,
 `ETag` and `If-Modified-Since`, uses upstream's `http.serve_file` (F17); Vein adds only the
-choice of root, the asset table lookup and cache headers.
+choice of root, the asset table lookup and cache headers. A reply made here goes through
+`vein.web.finish_early`, so it still gets the security headers, `X-Request-Id` and HSTS, and one
+request log record (W2-32). `serve` logs a `Warn` at start when `force_tls` is on and
+`trusted_proxies` is empty, since every request, health probes included, would redirect (W2-31);
+probes must come through the proxy. A bare 409 (a stale record) is filled from `public/409.html`
+(W2-23).
 
 **The visit.** `Visit.open` reads the request id (or makes one), the client address, the session,
 the flash and the CSRF state. Upstream gives an app no peer address (ruling P78), so with
