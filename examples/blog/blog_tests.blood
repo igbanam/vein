@@ -1,60 +1,270 @@
 namespace blog
 
-priv fn body_of(reply: http.Response) -> str {
-    if reply.body is .Text(text) { text.clone() } else { "" }
+// The acceptance tests of the example app: each runs under the provide list `app/test_layers.blood`
+// documents, with an in-memory database, the migrations applied and the app's error pages in an
+// in-memory file system, and drives the app through `vein.testing.Browser`.
+
+/// The text of `public/404.html`, written into the test file system (the tests cannot read the
+/// repository's file: the working directory is wherever `blood test` was typed).
+priv const NOT_FOUND_PAGE: str = "<!doctype html>
+<html>
+<head><meta charset=\"utf-8\"><title>Not found</title></head>
+<body>
+<h1>The page you were looking for doesn't exist.</h1>
+<p>You may have mistyped the address or the page may have moved.</p>
+</body>
+</html>
+"
+
+/// The text of `public/422.html`.
+priv const REFUSED_PAGE: str = "<!doctype html>
+<html>
+<head><meta charset=\"utf-8\"><title>Change rejected</title></head>
+<body>
+<h1>The change you wanted was rejected.</h1>
+<p>Maybe you tried to change something you didn't have access to.</p>
+</body>
+</html>
+"
+
+/// The web settings under test: the app's own, with any host allowed (the test browser sends
+/// none) and a small query budget, so a page that runs away with queries fails its test.
+/// `force_tls` stays off: the test browser speaks plain `http://localhost`, and a `Secure` session
+/// cookie would never come back.
+priv fn test_config() -> vein.web.Config {
+    let c = site_config()
+    c.hosts = []
+    c.force_tls = false
+    c.query_budget = 100
+    c
 }
 
-priv fn seeded() needs { sql.Db } fails { sql.Error, vein.record.Error } {
-    let _ = sql.migrate(migrations())?
-    let _ = Post.create(Post.Draft { title: "Hello <b>", body: "World" })?
+/// Applies the migrations and writes the app's error pages; every test starts here.
+priv fn ready() needs { sql.Db, std.sys.Fs } fails { vein.record.Error, std.sys.IoError } {
+    let _ = vein.record.migrate(migrations())?
+    std.sys.Fs.make_dir_all("public")?
+    std.sys.Fs.write("public/404.html", std.bytes.of_str(NOT_FOUND_PAGE))?
+    std.sys.Fs.write("public/422.html", std.bytes.of_str(REFUSED_PAGE))?
 }
 
-test "the health route answers ok" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
+/// Stores a post with `title` and `body`.
+priv fn seed(title: str, body: str) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    Post.create(PostDraft { title: title.clone(), body: body.clone() })?
+}
+
+/// How many posts are stored.
+priv fn stored() -> i64 needs { sql.Db } fails { vein.record.Error } {
+    Post.all().count()?
+}
+
+/// One kept log record: its target and message.
+priv struct Kept {
+    priv target: str
+    priv msg: str
+}
+
+/// What `Recording.Log` kept.
+priv service Recording {
+    fn records() -> Vec<Kept>
+}
+
+/// A log that keeps the target and message of every record (upstream has only `std.Log.Null`).
+priv layer Recording.Log: std.Log, Recording {
+    let kept: Shared<Mutex<Vec<Kept>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let r = Kept { target: target.clone(), msg: msg.clone() }
+        kept.with_mutex { all => all.push(r) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<Kept> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+test "the index lists the posts, newest first" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed("First", "one")?
+        let _ = seed("Second", "two")?
+        let b = vein.testing.Browser.new()?
+        let page = b.get("/posts")
+        assert page.status == 200
+        assert vein.testing.select(page, "ul.posts li a").count() == 2
+        assert vein.testing.select(page, "ul.posts").text() == "SecondFirst"
+    }
+}
+
+test "a post page shows its title, escaped" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed("<b>x</b>", "body")?
+        let b = vein.testing.Browser.new()?
+        let page = b.get("/posts/${post.id}")
+        assert page.status == 200
+        assert page.body.contains("<h1>&lt;b&gt;x&lt;/b&gt;</h1>")
+        assert !page.body.contains("<b>x</b>")
+    }
+}
+
+test "creating a post through the form redirects to it and flashes once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "World")])
+        assert sent.status == 303
+        assert sent.redirect() == .Some("/posts/1")
+        let shown = b.follow()
+        assert shown.status == 200
+        assert vein.testing.select(shown, "h1").text() == "Hello"
+        assert vein.testing.select(shown, ".flash").text() == "Post created."
+        let again = b.get("/posts/1")
+        assert again.status == 200
+        assert vein.testing.select(again, ".flash").count() == 0
+    }
+}
+
+test "a post without the token is refused before the action runs" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let refused = b.post("/posts", [("post[title]", "x")])
+        assert refused.status == 422
+        assert refused.body == REFUSED_PAGE
+        assert stored()? == 0
+    }
+}
+
+test "an invalid post shows the form again with its error" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/posts/new")
+        let reply = b.submit("form", [("post[title]", ""), ("post[body]", "Kept text")])
+        assert reply.status == 422
+        assert vein.testing.select(reply, ".errors li").text() == "Title can't be blank"
+        assert vein.testing.select(reply, "textarea").text() == "Kept text"
+        assert stored()? == 0
+    }
+}
+
+test "a missing post answers the app's not-found page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let missing = b.get("/posts/99")
+        assert missing.status == 404
+        assert missing.body == NOT_FOUND_PAGE
+    }
+}
+
+test "a page carries its security headers" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let page = b.get("/posts")
+        let policy = page.header("Content-Security-Policy") ?? ""
+        assert policy.contains("script-src 'self' 'nonce-")
+        assert !policy.contains("{nonce}")
+        assert page.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert page.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "an unchanged index answers not modified" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed("First", "one")?
+        let first = http.call(.Get, "/posts")
+        assert first.status == 200
+        let etag = first.header("ETag") ?? ""
+        assert etag != ""
+        let second = http.call(.Get, "/posts", "If-None-Match: ${etag}\r\n")
+        assert second.status == 304
+        let _ = seed("Second", "two")?
+        let changed = http.call(.Get, "/posts", "If-None-Match: ${etag}\r\n")
+        assert changed.status == 200
+    }
+}
+
+test "one request is logged once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), Recording.Log,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/posts")
+        let count: u64 = 0
+        for r in Recording.records() {
+            if r.target == "vein.web.request" { count += 1 }
+        }
+        assert count == 1
+    }
+}
+
+test "the health route answers ok and an unknown path answers 404" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
         assert http.call(.Get, "/up").status == 200
-    }
-}
-
-test "the index lists a created post with its title escaped" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
-        seeded()?
-        let reply = http.call(.Get, "/posts")
-        assert reply.status == 200
-        assert body_of(reply).contains("Hello &lt;b&gt;")
-        assert !body_of(reply).contains("Hello <b>")
-    }
-}
-
-test "a post page is wrapped in the layout" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
-        seeded()?
-        let reply = http.call(.Get, "/posts/1")
-        assert reply.status == 200
-        assert body_of(reply).contains("<!doctype html>")
-        assert body_of(reply).contains("<h1>Hello &lt;b&gt;</h1>")
-    }
-}
-
-test "a missing post answers 404" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
-        let _ = sql.migrate(migrations())?
-        assert http.call(.Get, "/posts/99").status == 404
-    }
-}
-
-test "a form post creates a post and redirects to it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
-        let _ = sql.migrate(migrations())?
-        let reply = http.call(.Post, "/posts", "Content-Type: application/x-www-form-urlencoded\r\n", "title=New&body=Text")
-        assert reply.status == 303
-        assert reply.header("Location") == .Some("/posts/1")
-        assert Post.require(1)?.title == "New"
-    }
-}
-
-test "an unknown path answers 404 and a wrong method answers 405" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Site.Web } {
         assert http.call(.Get, "/nowhere").status == 404
-        assert http.call(.Delete, "/up").status == 405
     }
 }

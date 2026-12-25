@@ -1,91 +1,176 @@
-// The process entry: `blog db migrate` and `blog serve [PORT]`.
+// The process entry: `blog serve`, `blog db migrate`, `blog db rollback` and `blog version`.
 namespace blog
 
+priv const VERSION: str = "blog 0.1.0"
 priv const DATABASE: str = "blog.db"
-priv const USAGE: str = "usage: blog db migrate | blog serve [PORT]"
-priv const DEFAULT_PORT: u16 = 3000
+priv const USAGE: str = "usage: blog serve [--addr A] [--port P] [--workers N] | blog db migrate | blog db rollback | blog version"
 
-/// Runs the command in the arguments. Exits 0 on success, 1 when the database is missing or
-/// the command fails, 2 on an unknown command.
+/// The app's web settings. Constants in this hand-written app; WP-2A reads them from
+/// `config/app.toml`.
+pub fn site_config() -> vein.web.Config {
+    vein.web.Config { hosts: ["localhost", "127.0.0.1"] }
+}
+
+/// Runs the command in the arguments. Exits 0 on success, 1 when the command fails, 2 on an
+/// unknown command.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        // stand-in: WP-17 (hand argument parsing until vein.Command.parse)
-        let args = std.os.args()
-        let command = args.get_cloned(0) ?? ""
-        let operand = args.get_cloned(1)
-        if command == "db" && operand == .Some("migrate") && args.len() == 2 {
-            return migrate_database()
+        let command = vein.Command.parse(std.os.args_bytes()) catch {
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            },
         }
-        if command == "serve" && args.len() <= 2 {
-            return serve_site(operand)
+        match command {
+            .Serve(args) => serve_site(args),
+            .Db(.Migrate) => migrate_database(),
+            .Db(.Rollback) => rollback_database(),
+            .Version => say(VERSION),
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            },
         }
-        std.sys.Stdio.eprintln(USAGE)
-        2
     }
 }
 
-/// Opens or creates `blog.db` and applies every pending migration.
-priv fn migrate_database() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let applied = try {
-        provide { sql.sqlite.Open(DATABASE, .{}) } { sql.migrate(migrations())? }
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("blog: cannot migrate $DATABASE: $e")
-            return 1
-        },
-    }
-    let noun = if applied == 1 { "migration" } else { "migrations" }
-    std.sys.Stdio.write_out(std.bytes.of_str("$applied $noun applied\n")) catch {
+/// Writes `line` and a line feed to standard output; 0, or 1 when it cannot be written.
+priv fn say(line: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch {
         std.sys.IoError { .. } => return 1,
     }
     0
 }
 
-/// Serves the site on `port` (default 3000) over the existing `blog.db`.
-priv fn serve_site(port_arg: Option<str>) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
-{
-    let port: u16 = DEFAULT_PORT
-    if port_arg is .Some(text) {
-        port = std.num.parse_u16(text) catch {
-            _ => {
-                std.sys.Stdio.eprintln("blog: not a port: $text")
-                return 2
-            },
-        }
+/// Says why `what` failed on `blog.db`; 1.
+priv fn cannot(what: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blog: cannot $what $DATABASE: $why")
+    1
+}
+
+/// Opens or creates `blog.db` and applies every pending migration.
+priv fn migrate_database() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let applied = try {
+        provide { sql.sqlite.Open(DATABASE, .{}) } { vein.record.migrate(migrations())? }
+    } catch {
+        vein.record.Error.Database(d) => return cannot("migrate", "$d"),
+        vein.record.Error.Irreversible { version } => return cannot("migrate", "migration $version is irreversible"),
+        vein.record.Error.SchemaMismatch { table, .. } => return cannot("migrate", "the table $table does not match"),
+        vein.record.Error.NotFound | vein.record.Error.Invalid(_) | vein.record.Error.Stale => return cannot("migrate", "a record failure"),
+        e => return cannot("migrate", "$e"),
     }
+    let noun = if applied == 1 { "migration" } else { "migrations" }
+    say("$applied $noun applied")
+}
+
+/// Undoes the newest applied migration of `blog.db`.
+priv fn rollback_database() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let undone = try {
+        provide { sql.sqlite.Open(DATABASE, .{}) } { vein.record.rollback(migrations(), 1)? }
+    } catch {
+        vein.record.Error.Database(d) => return cannot("roll back", "$d"),
+        vein.record.Error.Irreversible { version } => return cannot("roll back", "migration $version is irreversible"),
+        vein.record.Error.SchemaMismatch { table, .. } => return cannot("roll back", "the table $table does not match"),
+        vein.record.Error.NotFound | vein.record.Error.Invalid(_) | vein.record.Error.Stale => return cannot("roll back", "a record failure"),
+        e => return cannot("roll back", "$e"),
+    }
+    let noun = if undone == 1 { "migration" } else { "migrations" }
+    say("$undone $noun rolled back")
+}
+
+/// Serves the site over the existing `blog.db` until `SIGTERM` or `SIGINT`. The keys come from
+/// `VEIN_MASTER_KEY` or `config/master.key` (`vein.master_key`).
+priv fn serve_site(args: vein.ServeArgs) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+        std.sys.Signals, std.sys.Process, std.sys.Stdio,
+    }
+{
+    let options = vein.web.ServeOptions {}
+    if args.addr is .Some(addr) { options.addr = addr.clone() }
+    if args.port is .Some(port) { options.port = port }
+    if args.workers is .Some(n) { options.workers = n }
+    options.worker = args.worker
+    options.worker_args = ["serve", "--addr", options.addr.clone(), "--port", "${options.port}"]
     let present = std.sys.Fs.exists(DATABASE) ?? false
     if !present {
         std.sys.Stdio.eprintln("blog: no database; run \"blog db migrate\" first")
         return 1
     }
-    let status = try {
-        provide { sql.sqlite.Open(DATABASE, .{}) } { listen(port) }
+    let key = vein.master_key(".") catch {
+        _ => {
+            std.sys.Stdio.eprintln("blog: no usable master key: set VEIN_MASTER_KEY or write config/master.key (64 hex digits)")
+            return 1
+        },
+    }
+    let ring: Vec<vein.crypto.MasterKey> = []
+    ring.push(move key)
+    let config = site_config()
+    try {
+        provide {
+            vein.crypto.Keys.Live(move ring),
+            Lines.Log,
+            sql.sqlite.Open(DATABASE, .{}),
+            vein.web.SessionStore.Cookie,
+            vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Memory(vein.cache.Config {}),
+            vein.i18n.Catalog.Memory([]),
+            // vein:layers
+            Site.Web(config),
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+        } {
+            vein.web.serve(options, config)?
+        }
     } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blog: cannot serve on ${options.addr}:${options.port}: ${kind.message()}")
+            return 1
+        },
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("blog: the routes conflict")
+            return 1
+        },
         e => {
             std.sys.Stdio.eprintln("blog: cannot open $DATABASE: $e")
             return 1
         },
     }
-    status
+    0
 }
 
-/// Serves the site on `port` until the process stops. A bind failure is reported, not trapped.
-priv fn listen(port: u16) -> u8
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
-{
-    try {
-        // stand-in: WP-23 (upstream http.serve until vein.web.serve)
-        provide { Site.Web } { http.serve(port)? }
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("blog: cannot listen on port $port: ${kind.message()}")
-            return 1
-        },
-        e => {
-            std.sys.Stdio.eprintln("blog: the routes conflict: $e")
-            return 1
-        },
+/// The process log: one line per record on standard error, `level target message key=value...`.
+priv layer Lines.Log: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = std.bytes.Bytes.new()
+        line.push_str(level.as_str())
+        line.push_byte(' ')
+        line.push_str(target)
+        line.push_byte(' ')
+        line.push_str(msg)
+        for f in fields {
+            line.push_byte(' ')
+            match f {
+                .Str(k, v) => line.push_str("$k=$v"),
+                .Int(k, v) => line.push_str("$k=$v"),
+                .Uint(k, v) => line.push_str("$k=$v"),
+                .Float(k, v) => line.push_str("$k=$v"),
+                .Bool(k, v) => line.push_str("$k=$v"),
+            }
+        }
+        std.sys.Stdio.eprintln(line.into_str_lossy())
     }
-    0
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
 }
