@@ -7,7 +7,9 @@ namespace vein.job
 pub service Queue {
     /// `.None` when `key` is already queued.
     fn push(move job: Envelope) -> Option<Id> fails { Error }
-    /// Atomically claim the next ready job on `queues`, leased for `lease`.
+    /// Atomically claim the next ready job on `queues`, leased for `lease`. The lease is held
+    /// between one second and 24 hours (a zero or negative lease is one second): SQLite compares
+    /// times at one-second resolution. `extend` is bounded the same way.
     fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error }
     /// Fails `LeaseLost` on a stale token.
     fn complete(claim: Claim) fails { Error }
@@ -35,15 +37,47 @@ pub service Queue.MemoryControl {
     fn clear()
 }
 
-// pending: WP-27
+/// The longest payload `enqueue` stores: one mebibyte of JSON.
+priv const MAX_PAYLOAD_BYTES: u64 = 1048576
+
+/// The longest queue name or job key `enqueue` accepts, in bytes.
+priv const MAX_NAME_FIELD_BYTES: u64 = 255
+
+/// Stores `std.json.encode(job)` on `options.queue`; `.None` when `options.key` is already
+/// queued. A payload over one mebibyte fails `Encoding`; a queue name or key over 255 bytes fails `Failed`. Logs `vein.job.enqueue`.
 pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id> needs { Queue, std.Log } fails { Error } {
-    assert false
-    .None
+    let payload = std.json.encode(job)
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        fail .Encoding
+    }
+    if options.queue.len() > MAX_NAME_FIELD_BYTES {
+        fail .Failed { message: "queue name too long" }
+    }
+    if options.key is .Some(k) && k.len() > MAX_NAME_FIELD_BYTES {
+        fail .Failed { message: "job key too long" }
+    }
+    let name = job_name(payload)
+    let queue = options.queue.clone()
+    let run_at = match options.run_at {
+        .Some(t) => std.time.format_rfc3339(t),
+        .None => "",
+    }
+    let id = Queue.push(Envelope { payload, options: options.clone() })?
+    let id_text = match id {
+        .Some(i) => "${i.raw}",
+        .None => "",
+    }
+    std.Log.log(.Info, "vein.job.enqueue", "job enqueued", [.Str("job", name), .Str("queue", queue), .Str("id", id_text), .Str("run_at", run_at)])
+    id
 }
 
-/// The tables `Queue.Db` uses, for the app's generated migration.
-// pending: WP-27
+/// The tables `Queue.Db` uses, for the app's generated migration: `vein_jobs`, its claim index
+/// `(queue, state, priority, id)` and a unique index on `dedup_key` where it is not null. Times
+/// are nanoseconds since the Unix epoch. PostgreSQL gets its own text; every other dialect gets
+/// SQLite's.
 pub fn schema_sql(dialect: sql.Dialect) -> str {
-    assert false
-    ""
+    match dialect {
+        .Postgres => schema_postgres(),
+        _ => schema_sqlite(),
+    }
 }

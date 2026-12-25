@@ -1,0 +1,166 @@
+namespace vein.job
+
+priv fn named_job(move queue: str, priority: i32) -> Envelope {
+    Envelope { payload: "{\"job\":\"ping\"}", options: Options { queue, priority } }
+}
+
+test "the memory queue follows the same token rules" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(first.claim, std.time.seconds(0), "again")?
+        let second = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert second.claim.token == first.claim.token + 1
+        assert second.attempt == 2
+        assert (try Queue.complete(first.claim)).err() is .Some(.LeaseLost)
+        Queue.complete(second.claim)?
+        assert (try Queue.complete(second.claim)).err() is .Some(.LeaseLost)
+    }
+}
+
+test "a stale memory claim can neither retry, discard, extend nor checkpoint" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(first.claim, std.time.seconds(0), "again")?
+        some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert (try Queue.retry(first.claim, std.time.seconds(0), "late")).err() is .Some(.LeaseLost)
+        assert (try Queue.discard(first.claim, "late")).err() is .Some(.LeaseLost)
+        assert (try Queue.extend(first.claim, std.time.seconds(60))).err() is .Some(.LeaseLost)
+        assert (try Queue.checkpoint(first.claim, [1])).err() is .Some(.LeaseLost)
+    }
+}
+
+test "a memory claim is held until it is given back" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        Queue.claim(["default"], std.time.seconds(0))?
+        assert Queue.claim(["default"], std.time.seconds(0))? is .None
+    }
+}
+
+test "a memory job is ready at once, whatever its run_at" {
+    provide { Queue.Memory } {
+        let later = std.time.Timestamp { ns: 4000000000000000000 }
+        Queue.push(Envelope { payload: "{}", options: Options { run_at: .Some(later) } })?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+    }
+}
+
+test "the memory queue keeps one job per key until it finishes" {
+    provide { Queue.Memory } {
+        assert Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })? is .Some(_)
+        assert Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })? is .None
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.complete(got.claim)?
+        assert Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })? is .Some(_)
+    }
+}
+
+test "the memory queue claims by priority, then id, on the named queues" {
+    provide { Queue.Memory } {
+        let late = some(Queue.push(named_job("default", 5))?)?
+        let first = some(Queue.push(named_job("default", 1))?)?
+        Queue.push(named_job("mail", 0))?
+        let second = some(Queue.push(named_job("default", 1))?)?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == first
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == second
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == late
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a memory job that fails for good is dropped" {
+    provide { Queue.Memory } {
+        Queue.push(Envelope { payload: "{}", options: Options { max_attempts: 1 } })?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(got.claim, std.time.seconds(0), "boom")?
+        assert Queue.MemoryControl.pending().is_empty()
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a discarded memory job is dropped" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.discard(got.claim, "gone")?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a memory checkpoint comes back with the next claim" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.checkpoint(got.claim, [4, 2])?
+        Queue.extend(got.claim, std.time.seconds(300))?
+        Queue.retry(got.claim, std.time.seconds(0), "again")?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.cursor == .Some([4, 2])
+    }
+}
+
+test "pending lists the ready jobs, and clear empties the queue" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+        Queue.push(named_job("mail", 0))?
+        Queue.claim(["mail"], std.time.seconds(300))?
+        let ready = Queue.MemoryControl.pending()
+        assert ready.len() == 1
+        assert (ready.get_cloned(0) ?? named_job("", 0)).options.queue == "default"
+        Queue.MemoryControl.clear()
+        assert Queue.MemoryControl.pending().is_empty()
+        assert Queue.claim(["default", "mail"], std.time.seconds(300))? is .None
+    }
+}
+
+test "each memory queue starts empty" {
+    provide { Queue.Memory } {
+        Queue.push(named_job("default", 0))?
+    }
+    provide { Queue.Memory } {
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "a discarded memory job frees its key" {
+    provide { Queue.Memory } {
+        Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.discard(got.claim, "gone")?
+        assert Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })? is .Some(_)
+    }
+}
+
+test "a memory job claimed past its attempts is dropped and the claim goes on" {
+    let spent = Posted {
+        id: 1,
+        envelope: Envelope { payload: "{}", options: Options { max_attempts: 1, key: .Some("k") } },
+        phase: .Claimed,
+        token: 1,
+        attempts: 1,
+        cursor: .None,
+        lapsed: true,
+    }
+    let live = Posted { id: 2, envelope: Envelope { payload: "{}", options: Options {} }, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false }
+    let board = Board { next_id: 3, jobs: [spent, live] }
+    let got = board_claim(mut board, ["default"])
+    assert got is .Some(_)
+    assert (got ?? Claimed { claim: Claim { id: Id { raw: 0 }, token: 0 }, payload: "", attempt: 0, cursor: .None }).claim.id == Id { raw: 2 }
+    assert board.jobs.len() == 1
+}
+
+test "a memory job claimed past its attempts with nothing behind it answers none" {
+    let spent = Posted {
+        id: 1,
+        envelope: Envelope { payload: "{}", options: Options { max_attempts: 1 } },
+        phase: .Claimed,
+        token: 1,
+        attempts: 1,
+        cursor: .None,
+        lapsed: true,
+    }
+    let board = Board { next_id: 2, jobs: [spent] }
+    assert board_claim(mut board, ["default"]) is .None
+    assert board.jobs.is_empty()
+}

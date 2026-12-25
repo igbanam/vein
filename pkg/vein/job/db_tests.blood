@@ -1,0 +1,327 @@
+namespace vein.job
+
+// The queue reads the database's clock, so these tests move time by writing `run_at` and
+// `lease_until` straight into the table. `sql.sqlite.Memory` takes its clock from
+// `std.sys.Clock`, so under `Clock.Fixed` the database's now is the Unix epoch.
+
+priv const DB_NOW: str = "CAST(strftime('%s','now') AS INTEGER) * 1000000000"
+
+priv fn fresh() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+priv fn ping(move options: Options) -> Envelope {
+    Envelope { payload: "{\"job\":\"ping\"}", options }
+}
+
+priv fn state_of(id: Id) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT state FROM vein_jobs WHERE id = ?", [sql.int(id.raw)])?
+}
+
+priv fn last_error_of(id: Id) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT last_error FROM vein_jobs WHERE id = ?", [sql.int(id.raw)])?
+}
+
+priv fn rows() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_jobs", [])?
+}
+
+// Every claimed job's lease ran out a long time ago.
+priv fn lapse() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE vein_jobs SET lease_until = $DB_NOW - 1000000000 WHERE state = 'claimed'", [])?
+}
+
+// Every job is due now.
+priv fn due() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE vein_jobs SET run_at = $DB_NOW", [])?
+}
+
+test "a pushed job is claimed once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options {}))?)?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert first.claim.id == id
+        assert first.attempt == 1
+        assert first.claim.token == 1
+        assert first.payload == "{\"job\":\"ping\"}"
+        assert first.cursor is .None
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a job on another queue is not claimed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { queue: "mail" }))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        assert Queue.claim(["default", "mail"], std.time.seconds(300))? is .Some(_)
+    }
+}
+
+test "a job with a key already queued is not pushed again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let first = Queue.push(ping(Options { key: .Some("welcome-7") }))?
+        assert first is .Some(_)
+        assert Queue.push(ping(Options { key: .Some("welcome-7") }))? is .None
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.complete(got.claim)?
+        assert rows()? == 0
+        assert Queue.push(ping(Options { key: .Some("welcome-7") }))? is .Some(_)
+    }
+}
+
+test "jobs without a key are never taken for duplicates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.push(ping(Options {}))?
+        assert rows()? == 2
+    }
+}
+
+test "a smaller priority runs first, then the lower id" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let late = some(Queue.push(ping(Options { priority: 5 }))?)?
+        let first = some(Queue.push(ping(Options { priority: 1 }))?)?
+        let second = some(Queue.push(ping(Options { priority: 1 }))?)?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == first
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == second
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == late
+    }
+}
+
+test "a job due later is not claimed yet" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let _ = sql.exec("UPDATE vein_jobs SET run_at = $DB_NOW + 3600000000000", [])?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a job pushed with no run_at is due at once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { run_at: .None }))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+    }
+}
+
+test "a live lease is not claimed by another worker" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(300))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "an expired lease lets another worker claim, and fences the first" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        lapse()?
+        let second = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert second.claim.token == first.claim.token + 1
+        assert second.attempt == 2
+        assert (try Queue.complete(first.claim)).err() is .Some(.LeaseLost)
+        Queue.complete(second.claim)?
+        assert (try Queue.complete(second.claim)).err() is .Some(.LeaseLost)
+    }
+}
+
+test "a stale holder can neither retry nor discard" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options {}))?)?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        lapse()?
+        Queue.claim(["default"], std.time.seconds(300))?
+        assert (try Queue.retry(first.claim, std.time.seconds(0), "late")).err() is .Some(.LeaseLost)
+        assert (try Queue.discard(first.claim, "late")).err() is .Some(.LeaseLost)
+        assert state_of(id)? == "claimed"
+    }
+}
+
+test "a retried job waits, and fails for good after its last attempt" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options { max_attempts: 2 }))?)?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(first.claim, std.time.seconds(3600), "boom")?
+        assert state_of(id)? == "ready"
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        due()?
+        let second = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert second.attempt == 2
+        Queue.retry(second.claim, std.time.seconds(0), "boom again")?
+        assert state_of(id)? == "failed"
+        assert last_error_of(id)? == "boom again"
+        due()?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a job whose holders all vanished is failed, not run for ever" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options { max_attempts: 2 }))?)?
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'claimed', attempts = 2, token = 2, lease_until = $DB_NOW - 1000000000", [])?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        assert state_of(id)? == "failed"
+        assert last_error_of(id)? == "lease expired"
+    }
+}
+
+test "a vanished job past its attempts does not hide the next ready one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let dead = some(Queue.push(ping(Options { max_attempts: 1 }))?)?
+        let live = some(Queue.push(ping(Options {}))?)?
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'claimed', attempts = 1, token = 1, lease_until = $DB_NOW - 1000000000 WHERE id = ?", [sql.int(dead.raw)])?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == live
+    }
+}
+
+test "a discarded job is failed with its reason" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options {}))?)?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.discard(got.claim, "undecodable payload")?
+        assert state_of(id)? == "failed"
+        assert last_error_of(id)? == "undecodable payload"
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a reason is cut to a thousand characters" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = some(Queue.push(ping(Options {}))?)?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        let long = "é".repeat(1500)
+        Queue.discard(got.claim, long)?
+        assert last_error_of(id)? == "é".repeat(1000)
+    }
+}
+
+test "a checkpoint and an extension need the live token" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        lapse()?
+        let second = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert (try Queue.checkpoint(first.claim, [1, 2])).err() is .Some(.LeaseLost)
+        assert (try Queue.extend(first.claim, std.time.seconds(300))).err() is .Some(.LeaseLost)
+        Queue.checkpoint(second.claim, [7])?
+        Queue.extend(second.claim, std.time.seconds(300))?
+        Queue.retry(second.claim, std.time.seconds(0), "again")?
+        due()?
+        let third = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert third.cursor == .Some([7])
+    }
+}
+
+test "an extension keeps a lapsed lease from being claimed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        lapse()?
+        Queue.extend(got.claim, std.time.seconds(300))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+priv fn lease_ahead() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT lease_until - $DB_NOW FROM vein_jobs", [])?
+}
+
+test "a lease of zero is stored as at least a second" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(0))?
+        assert lease_ahead()? >= 1000000000
+    }
+}
+
+test "a negative lease is stored as at least a second" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(-50))?
+        assert lease_ahead()? >= 1000000000
+    }
+}
+
+test "a lease of a thousand hours is stored as a day" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        Queue.claim(["default"], std.time.seconds(3600000))?
+        assert lease_ahead()? == 86400000000000
+    }
+}
+
+test "an extension is bounded the same way" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.extend(got.claim, std.time.seconds(0))?
+        assert lease_ahead()? >= 1000000000
+        Queue.extend(got.claim, std.time.seconds(3600000))?
+        assert lease_ahead()? == 86400000000000
+    }
+}
+
+test "a discarded job frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k") }))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.discard(got.claim, "gone")?
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
+test "a job that exhausts its attempts frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k"), max_attempts: 1 }))?
+        let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.retry(got.claim, std.time.seconds(0), "boom")?
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
+test "a job failed by a lapsed lease frees its key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options { key: .Some("k"), max_attempts: 1 }))?
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'claimed', attempts = 1, token = 1, lease_until = $DB_NOW - 1000000000", [])?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        assert Queue.push(ping(Options { key: .Some("k") }))? is .Some(_)
+    }
+}
+
+test "schema_sql makes the table for both dialects" {
+    assert schema_sql(.Sqlite).contains("CREATE TABLE vein_jobs")
+    assert schema_sql(.Postgres).contains("CREATE TABLE vein_jobs")
+    assert schema_sql(.Postgres).contains("BYTEA")
+}
+
+// The value a step was expected to answer; a test that gets `.None` fails here.
+priv fn some<T>(move o: Option<T>) -> T fails { NotFound } {
+    match o {
+        .Some(v) => v,
+        .None => fail NotFound {},
+    }
+}
