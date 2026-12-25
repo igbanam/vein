@@ -346,7 +346,11 @@ function buildPalette(slug, fromIndex) {
     const n = results.length;
     if (e.key === 'ArrowDown' && n) { e.preventDefault(); setActive((active + 1) % n); }
     else if (e.key === 'ArrowUp' && n) { e.preventDefault(); setActive((active - 1 + n) % n); }
-    else if (e.key === 'Enter') {
+    else if (e.key === 'Escape') {
+      // A search input clears itself on the first Escape; the palette closes at once instead.
+      e.preventDefault();
+      close();
+    } else if (e.key === 'Enter') {
       e.preventDefault();
       const a = list.children[active]?.querySelector('a');
       if (a) go(a);
