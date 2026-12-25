@@ -4,7 +4,11 @@ namespace vein.html
 /// `title` and `textarea`. `Tag` is inside a tag but outside any attribute name or value.
 /// `AttrName` is inside an attribute's name. `AttrValue` is inside a double-quoted value; `url`
 /// is true for `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, `background`,
-/// `ping`, `manifest` and `xlink:href`. `AttrUnquoted` is after `=` when the value is unquoted
+/// `ping`, `manifest`, `xlink:href`, `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase` and
+/// `imagesrcset` (every URL attribute `vein.dom`'s sanitizer checks). `srcset` is not a URL
+/// attribute here: its URLs are not checked. A `style` value is a plain `AttrValue`: a hole there
+/// is only escaped, so CSS (loading a URL, restyling the page) can be injected, though not
+/// script in current browsers. `AttrUnquoted` is after `=` when the value is unquoted
 /// or single-quoted. `RawText` is inside `script`, `style`, the other raw-text elements
 /// (`xmp`, `iframe`, `noembed`, `noframes`, `noscript`, `plaintext`), a comment or a `<!...>`
 /// declaration, and inside the double-quoted value of an event handler (`on...`) or `srcdoc`.
@@ -56,14 +60,18 @@ pub fn begin(holes: u64, static_bytes: u64) -> Builder {
 ///
 /// When this literal text closes a disallowed scheme in a URL value that holes have written
 /// into (`href="${a}:..."`), the holes' bytes in that value are removed (its literal bytes
-/// stay), the hole counts as refused, and every later hole in the value is refused.
+/// stay), the hole counts as refused, and every later hole in the value is refused. A literal `&`
+/// after such a hole, while the scheme is still undecided, does the same, because a character
+/// reference (`&colon;`, `&#58;`) decodes to `:` in the browser.
 pub fn Builder.lit(mut b: Builder, s: str) {
     let from: u64 = 0
     for i in 0..s.len() {
         let c = s.byte(i)
         let tracking = b.url_marked && url_open(b.scan.url)
         scan_step(mut b.scan, c)
-        let bad = scan_take_bad_scheme(mut b.scan)
+        // A literal `&` may begin a character reference that a browser decodes to `:` (`&colon;`,
+        // `&#58;`), so after a hole it closes the undecided scheme as disallowed.
+        let bad = scan_take_bad_scheme(mut b.scan) || (tracking && c == '&')
         if tracking {
             if bad {
                 push_range(mut b.out, s, from, i)
@@ -88,6 +96,16 @@ pub fn Builder.lit(mut b: Builder, s: str) {
 /// (after leading white space and control bytes): a hole that would is refused, and so is a
 /// later `:` in the literal text, which removes every hole byte of that value. Anywhere else the
 /// hole is refused. A refused hole writes nothing and adds one to the refused count.
+///
+/// Accepted limits:
+/// - A `Markup` hole in `Text` is copied without scanning. It must be balanced: a `Markup` that
+///   leaves a tag, a value or an element such as `script` open is not tracked, and the holes
+///   after it are placed as if it had closed.
+/// - Protocol-relative and backslash URLs (`//host`, `\\host`) have no scheme, so they pass the
+///   URL rule: an open redirect through `href` is possible.
+/// - A relative URL whose first segment holds a `:` before any `/`, `?` or `#` (`page:2`) reads
+///   as a scheme and is refused; write `./page:2`.
+/// - `style` holes are only escaped and `srcset` holes are not URL-checked (see `Position`).
 pub fn Builder.val<T: Hole>(mut b: Builder, x: T) { Hole.write_hole(x, mut b) }
 
 pub fn Builder.finish(move b: Builder) -> Markup {
@@ -157,6 +175,10 @@ priv fn refuse_hole(mut b: Builder) { b.refused = b.refused.saturating_add(1) }
 /// joined together. The run-time builder uses the same state machine. The URL rule depends on
 /// the holes' values, so the audit cannot apply it: it is enforced only at run time, by the
 /// builder.
+///
+/// A template whose literal text ends anywhere but `Text` (inside a tag, an attribute value, a
+/// comment or `script`) composes unsafely with whatever follows it, so the audit also reports an
+/// issue for that final position, last, with `at` the total length of the chunks.
 pub fn audit(chunks: [str]) -> Vec<Issue> {
     let issues: Vec<Issue> = []
     let scan = scan_new()
@@ -171,6 +193,8 @@ pub fn audit(chunks: [str]) -> Vec<Issue> {
         at = at.saturating_add(chunk.len())
         first = false
     }
+    let end = scan_position(scan)
+    if !(end == .Text) { issues.push(Issue { at, position: end }) }
     issues
 }
 

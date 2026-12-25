@@ -62,3 +62,8 @@ Hand-off to WP-14b (Task 7): the accessors are free functions. `Document.tag(n)`
   `mut t: std.Tape`, which runs on the VM, and the toolchain refuses them under allocator checks
   ("allocator checks require native execution"). Every other test runs and passes. Recorded in
   `plans/upstream.md`.
+
+## Final fix wave (FA)
+
+- Ruling: the tree builder's `Open.nearest` drops a name when its last open element closes, so it holds at most `max_depth` names (I-1, HashDoS) — why: element names are attacker-chosen and `std.Map` hashes are predictable; `std.SecureMap` needs a capability `vein.dom` does not have (`caps: []`) — cost if wrong: up to `max_depth` (256) colliding open names still share a bucket, O(256) per lookup at worst. Regression tests: the map is empty after the last close; 20,000 elements built from 4,000 embedded colliding 24-byte names sanitise. Review probe (20,000 colliding names): 2,409 ms before, 533 ms after (non-colliding names: 834 ms before, 531 ms after).
+- `Document.select` doc: never pass a selector built from request data.
