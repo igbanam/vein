@@ -1,15 +1,16 @@
 # The image of blog (design 9.17): build with the pinned Blood toolchain and Clang, run on a
 # small glibc image with the binary, the files it reads at run time and zone data.
 #
-# Compile the templates first (`vein views build`, or `vein build`): the image copies gen/.
+# Run `vein build` before `docker build`: the image copies gen/.
 # The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
 
 FROM debian:bookworm-slim AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl clang git \
  && rm -rf /var/lib/apt/lists/*
-# Blood's installer (https://github.com/anomalyco/blood); package.blood pins the toolchain.
-RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install.sh \
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins.
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh -o /tmp/install.sh \
  && sh /tmp/install.sh \
  && /root/.blood/bin/blood toolchain install 0.0.22
 ENV PATH=/root/.blood/bin:$PATH

@@ -10,6 +10,8 @@ priv const MOST_BACKOFF_SECONDS: i64 = 60
 /// The wait, in seconds, before `jobs work` starts again after any other stop, so a job that
 /// fails at once cannot spin the worker.
 priv const RESTART_SECONDS: i64 = 1
+/// The variable that lets `db reset` run in production when it is `1` (ruling FX-A-2).
+priv const RESET_OVERRIDE: str = "BLOG_ALLOW_RESET"
 /// The most entries a list setting (`web.hosts`) is read with.
 priv const MOST_LIST_ITEMS: u64 = 256
 
@@ -107,14 +109,16 @@ priv fn run(command: vein.Command) -> u8
     let settings = snapshot.decode<Settings>() catch { e => return failed("the settings are not valid", describe_config(e)) }
     let web = web_config(settings, snapshot)
     let level: std.log.Level = if env == .Development { .Debug } else { .Info }
+    // One JSON object per line in production, for the log collector (ruling W2B-10).
+    let format: log.Stderr.Format = if env == .Production { .Json } else { .Auto }
     provide {
         std.Log.Null,
-        log.Stderr(log.Stderr.Config { format: .Auto, min_level: level }),
+        log.Stderr(log.Stderr.Config { format, min_level: level }),
         vein.Secrets.Live(move snapshot),
     } {
         match command {
             .Serve(args) => serve(args, env, settings, web),
-            .Db(c) => database(c, settings),
+            .Db(c) => database(c, env, settings),
             .Jobs(.Work(args)) => work_jobs(args, env, settings),
             .Credentials(c) => credentials(c),
             _ => {
@@ -208,8 +212,12 @@ priv fn key_ring() -> Vec<vein.crypto.MasterKey> needs { std.sys.Fs, std.sys.Env
     vein.key_ring(text)?
 }
 
-/// `db create | migrate | rollback | seed | reset | check`.
-priv fn database(command: vein.DbCommand, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// `db create | migrate | rollback | seed | reset | check`. `db reset` drops every table, so in
+/// production it is refused unless `RESET_OVERRIDE` is `1`.
+priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if command is .Reset && env == .Production && !(std.sys.Env.var(RESET_OVERRIDE) is .Some(v) && v == "1") {
+        return failed("db reset is refused in production", "it drops every table; set $RESET_OVERRIDE=1 to run it anyway")
+    }
     try {
         provide { sql.sqlite.Open(settings.database, .{}) } {
             let done = run_database(command) catch {
