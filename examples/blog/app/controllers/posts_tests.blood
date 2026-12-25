@@ -30,6 +30,28 @@ test "the posts index lists a stored post" {
     }
 }
 
+test "the posts index lists the newest post first" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let older = seed_post("Older")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        let newer = seed_post("Newer")?
+        let b = vein.testing.Browser.new()?
+        let listing = b.get("/posts")
+        assert listing.status == 200
+        assert vein.testing.select(listing, "ul.posts li").attr("id") == .Some("post_${newer.id}")
+        // The lower id gets the later time, so only `created_at` can put it first.
+        sql.exec_script("UPDATE posts SET created_at = created_at + 3600000000000 WHERE id = ${older.id}")?
+        let again = b.get("/posts")
+        assert vein.testing.select(again, "ul.posts li").attr("id") == .Some("post_${older.id}")
+    }
+}
+
 test "a post page shows its title escaped" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -81,6 +103,28 @@ test "a post form sent without the token is refused and nothing is written" {
         // A session exists first, so the refusal is for the missing token.
         assert b.get("/posts/new").status == 200
         let refused = b.post("/posts", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert refused.status == 422
+        assert posts_stored()? == 0
+    }
+}
+
+test "a post form sent with another visitor's token is refused and nothing is written" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        // Live randomness: under `Random.Fixed` both visitors would hold the same secret.
+        let theirs = vein.testing.Browser.new()?
+        let their_form = theirs.get("/posts/new")
+        let their_token = vein.testing.select(their_form, "input[name=authenticity_token]").attr("value") ?? ""
+        assert their_token != ""
+        let mine = vein.testing.Browser.new()?
+        // A session of its own exists first, so the refusal is for the token, not a missing session.
+        assert mine.get("/posts/new").status == 200
+        let refused = mine.submit("form", [("authenticity_token", their_token), ("post[title]", "Hello"), ("post[body]", "Body text")])
         assert refused.status == 422
         assert posts_stored()? == 0
     }

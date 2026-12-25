@@ -63,12 +63,11 @@ The WP-03b facts the generated tests (`app/app_tests.blood`, `app/controllers/po
 Mutation: `Site.Web` returning the early reply without `finish_early` (temporary, reverted) failed
 the static-file and refused-host tests (16 passed, 2 failed).
 
-WP-03b tests not carried over, because the generated app behaves differently, not because they
-were dropped by accident: "an unchanged index answers not modified" (the generated `index` answers
-no `vein.web.fresh` ETag: WP-03b's hand-off to the generator is still open, see Hand-offs), "the
-index lists the posts, newest first" (the generated test lists one post; `index` uses
-`Post.newest_first()`), "a post with another visitor's token is refused" (the generated token test
-covers a missing token only). Each could come back as an extra test; the brief keeps four facts.
+WP-03b tests not in this file: "the index lists the posts, newest first" and "a post with another
+visitor's token is refused" are now generated for every HTML scaffold (fix round 1, W2B-9). "An
+unchanged index answers not modified" is dropped by the lead's ruling: `fresh` is opt-in and never
+goes on a page with a flash (WP-03b hand-off), so the generated `index` sends no validator of its
+own.
 
 ## The freshness proof (P88, L6)
 
@@ -201,13 +200,42 @@ key that stays on this machine, so a committed file would be unreadable everywhe
 new --force` refuses credentials without their key ("exists without config/master.key") — a fresh
 checkout gets both from `vein new blog --vein-path <workspace> --force` — cost if wrong: if the
 example app should carry credentials, the lead commits a file sealed under a key shared another
-way.
+way. (Since W2B-8 the root `.gitignore` ignores `/examples/*/config/credentials.enc`.)
+
+## Fix round 1 (review: approved with 1 Important — coverage dropped from WP-03b)
+
+Ruling W2B-9 (lead, binding): the two WP-03b behaviours the regenerated blog had lost go into the
+scaffold generator, so every generated HTML scaffold tests them (not the API variant, which has no
+sessions): "a <one> form sent with another visitor's token is refused and nothing is written" (two
+`Browser`s under `Random.Live`; the second, with its own session, submits the create form with the
+first's token: 422, nothing stored) and "the <many> index lists the newest <one> first" (`Clock.Test`
+advanced 60 s between two records: the newer first; then the lower id is given the later
+`created_at` by SQL: it comes first, so the order is `created_at`, not the id tie-break). The 304
+on an unchanged index is accepted as dropped: `fresh` is opt-in and never on pages with a flash
+(WP-03b hand-off) — cost if wrong: two more tests per scaffold to keep in step with the templates.
+
+- `pkg/vein/gen/generators/controller_tests_file.blood`: both tests in `html_tests_text`;
+  `form_pairs_after` puts the foreign token before the form's required fields.
+- Ruling: `scaffold`/`resource` also refuse a model whose singular or plural is `older`, `newer`,
+  `theirs`, `their_form`, `their_token` or `mine` (`generated_value_names`) — the new tests bind
+  those names — cost if wrong: such a model can be generated with `model` only.
+- Tests, written first and watched failing (3 failed: the golden `SC_TESTS`, the no-label
+  `Counter` variant, the every-kind token pairs; then the refusal test): golden updated; "a scaffold
+  of a model with no text field still orders its index test by time", "a scaffold's foreign-token
+  test sends the token with every required field", "a scaffold refuses a name its order and
+  foreign-token tests use for a value", "an api scaffold's tests have no foreign-token or
+  newest-first test"; the reference model's foreign-key count went from 8 to 10 tests.
+- `examples/blog`: regenerated from a clean folder with the rebuilt tool (`vein new --force`: key and
+  credentials `keep`, key hash unchanged; `vein generate scaffold Post title:str body:str`; `vein
+  views build`). The only change from the committed app was `app/controllers/posts_tests.blood` (two
+  tests, 44 lines, byte for byte the golden `SC_TESTS`) and the migration's timestamp; the committed
+  migration `20261225161522` (the same generator output) was kept, so the migration does not churn.
+- Mutations (each reverted): `Post.newest_first` ordering by id only failed "the posts index lists
+  the newest post first" at the `created_at` assertion; `Random.Fixed` in the foreign-token test
+  failed it (both visitors share a secret).
 
 ## Hand-offs
 
-- WP-2A generator (`scaffold`): WP-03b's hand-off "the generator's `index` should answer `fresh`"
-  is still open; the generated index has no `vein.web.fresh` ETag (its body ETag differs on every
-  page carrying `csrf_meta_tags`), so "an unchanged index answers not modified" was not carried over.
 - WP-2A generator (`app`): the generated `.gitignore` does not list `public/assets/`, which `vein
   build` writes (digested files and `.manifest.json`); a user would commit build output.
 - `vein.web` serve owner: when one worker exits by itself, the parent logs `a worker could not be
