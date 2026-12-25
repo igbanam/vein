@@ -22,16 +22,8 @@ Done: `Browser` (`new`, `get`, `post`, `submit`, `follow`), `Reply` (`header`, `
 remains.
 
 ## Rulings
-- Ruling: `run_jobs` calls `perform_next` inside `provide { Stopwatch.Zero, std.Log.Null }`
-  (a private all-zero `std.sys.Clock` layer) — contracts 21 gives `run_jobs` only
-  `needs { Queue, Queue.MemoryControl }`, but P82's `perform_next` needs `std.sys.Clock` and
-  `std.Log`; a non-entry function may not provide `std.sys.Clock.Live` without holding the
-  service (compiler: `cannot provide layer std.sys.Clock.Live in a non-entry function without
-  holding its service`). The job closure keeps the caller's services (pinned by "a job reads the
-  caller's clock, not the one its run is timed with") — cost if wrong: `vein.job.perform` records
-  are dropped and timed at zero inside `run_jobs`; the alternative is adding
-  `std.sys.Clock, std.Log` to the seam's `needs` (a lead decision; every test already provides
-  both).
+- Ruling (superseded by W2-30 in fix round 1): `run_jobs` called `perform_next` inside a private zero
+  clock and `std.Log.Null`, because the seam's `needs` lacked `std.sys.Clock` and `std.Log`.
 - Ruling: `Browser` gains a private field `at` (the last request's path, without its query) — a
   form with no action and a relative link are read against it — cost if wrong: none; private.
 - Ruling: `Selection`'s hidden fields are the parsed document and the matched nodes, not texts
@@ -39,7 +31,8 @@ remains.
   (the ledger left these fields to WP-2B) — cost if wrong: a selection keeps its document.
 - Ruling: a field given to `submit` replaces the value of every control of its name — a Rails
   check box is a hidden `0` and a box of the same name, and both must carry the given value —
-  cost if wrong: a test cannot set one of several same-named controls on its own.
+  cost if wrong: a test cannot set one of several same-named controls on its own. (Refined in
+  fix round 1: further values given for the name follow its last control.)
 - Ruling: links read as this site: an absolute path, or `http://localhost` followed by nothing
   or a path; `//host`, `/\host` and any link with a scheme are another site; any other link is
   relative to the folder of the last path. `follow` answers the last reply again for another
@@ -55,7 +48,7 @@ remains.
   cost if wrong: an action-less post loses the page's query.
 - Ruling: what a form sends, beyond the brief: disabled controls and unnamed ones are left out;
   `input` types `submit`, `button`, `reset`, `image` and `file` are left out; a checked box
-  without a value sends `on`; a `select` sends one value (also with `multiple`), and nothing when
+  without a value sends `on`; a `select` sends one value (also with `multiple`; the last `selected` option, else the first), and nothing when
   it has no option; an option without `value` sends its text with white space collapsed; a
   `textarea` drops one leading newline; a disabled `fieldset` is not honoured — cost if wrong: a
   multi-select or fieldset test needs explicit `fields`.
@@ -75,5 +68,22 @@ remains.
 |---|---|
 | unchecked check boxes sent | both "submitting a form ..." tests |
 | `//host` read as this site | a protocol-relative redirect is another site and is not followed |
-| cookies asked for as `https` | none: the jar refuses a `Secure` cookie set over plain http, so it is never stored; the flag is unobservable through this site |
-| a later `selected` option overrides an earlier one | none: no test page has two selected options in one `select` |
+| cookies asked for as `https` | none: equivalent mutant. Either single `is_https` flag (lookup or store) flipped alone changes nothing: the jar refuses a `Secure` cookie set over plain http, so none is ever stored to be sent |
+| the first `selected` option wins instead of the last | the last selected option of a select is the one sent (fix round 1) |
+
+## Fix round 1
+
+- Ruling W2-30 (lead, binding): `run_jobs` gains `needs { std.sys.Clock, std.Log }` and calls
+  `vein.job.perform_next` directly; the private zero clock, the inner `std.Log.Null` and the
+  "caller's clock" test are gone; the seam test in `contract_tests.blood` names the new needs.
+  The lead records the change in contracts 21 at merge.
+- A `select` sends its last `selected` option, else its first (test with two selected options).
+- A failing job's failure passes through `run_jobs` and the job is pending again (test).
+- `submit` with repeated names in `fields`: a name the form lacks is appended once per pair; a
+  name it has takes the first value and the further values follow its last control (test).
+- "sent mail ..." also asserts the subject.
+- Tests added: a relative redirect, an `http://localhost/...` redirect, a form action that leaves
+  the site, `follow` before any reply.
+- The stale "pending until WP-2B" comments in `contract_tests.blood` are gone.
+- The two `is_https` single-flag mutants are equivalent: the jar refuses a `Secure` cookie set
+  over plain http either way.
