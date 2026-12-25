@@ -98,3 +98,14 @@ Each guard removed alone; the named tests failed; the guard restored (tree clean
 
 - `form.blood` and `error_messages` (WP-25b): still `// pending: WP-25` (14 pending in `vein_check`).
 - `l` adds nothing over `vein.i18n.l_time(vein.zone.local(t), format)`.
+
+## Fix round 1
+
+- W2-24: `button_to` fails closed. An action `vein.html.is_safe_url` refuses answers empty markup for every method; the CSRF token field is written only for a same-site action (one leading `/`, not `//` or `/\`, or a relative address with no scheme or authority). Other actions get no token field and still the `_method` field.
+- W2-25: `_method` values are lowercase (`put`, `patch`, `delete`); the pipeline accepts any case.
+- Change 1: `button_to` empty for `javascript:`; no token for `https://evil.example/x` and `//evil.example/x`; token and `delete` for `/posts/1`.
+- Change 2: tests that pinned `DELETE`, `PUT`, `PATCH` now pin lower case (unit and golden table).
+- Change 3: `tag` and `void_tag` refuse `srcset`, `imagesrcset`, `xml:base` and `is`; `style` stays, documented as escaped and not validated.
+- Change 4: `markdown` doc says raw HTML is shown as text and the result is sanitised with `Policy.basic`.
+- Change 5: private helper comments use `//` in `tags.blood`.
+- Hand-off for WP-25b: `Form.open` must apply the same same-site rule for its token field (W2-24).

@@ -7,14 +7,15 @@ priv const REFUSED_TAGS: [str; 18] = [
     "applet", "template", "noscript", "xmp", "plaintext", "noembed", "noframes", "portal",
 ]
 
-// Attributes whose value a browser runs, parses as a document, or uses to rewrite another
-// attribute (SVG animation); every name that starts with `on` is refused besides these.
-priv const CODE_ATTRS: [str; 5] = ["srcdoc", "to", "from", "values", "by"]
+// Attributes whose value a browser runs, parses as a document, uses to rewrite another
+// attribute (SVG animation), reads as a comma-separated list of URLs (`srcset`, which
+// `is_safe_url` cannot judge as a whole), rebases (`xml:base`) or customises (`is`); every name that starts with `on` is refused besides these.
+priv const CODE_ATTRS: [str; 9] = ["srcdoc", "to", "from", "values", "by", "srcset", "imagesrcset", "xml:base", "is"]
 
 // Attributes whose value is a URL: the list the `vein.html` builder checks.
-priv const URL_ATTRS: [str; 17] = [
+priv const URL_ATTRS: [str; 16] = [
     "href", "src", "action", "formaction", "poster", "cite", "data", "background", "ping",
-    "manifest", "xlink:href", "longdesc", "usemap", "lowsrc", "dynsrc", "codebase", "imagesrcset",
+    "manifest", "xlink:href", "longdesc", "usemap", "lowsrc", "dynsrc", "codebase",
 ]
 
 /// `<name attrs>body</name>`, attribute values escaped.
@@ -25,10 +26,13 @@ priv const URL_ATTRS: [str; 17] = [
 ///   meta frame frameset applet template noscript xmp plaintext noembed noframes portal`;
 ///   otherwise the answer is empty markup.
 /// - An attribute is dropped when its name is not `[A-Za-z_:][A-Za-z0-9_:.-]*`, starts with `on`
-///   in any case, or is `srcdoc` or an SVG animation value (`to from values by`).
+///   in any case, or is `srcdoc`, an SVG animation value (`to from values by`), `srcset`,
+///   `imagesrcset`, `xml:base` or `is`.
 /// - A URL attribute (`href src action formaction poster cite data background` and the rest of
 ///   the builder's list) is dropped when `vein.html.is_safe_url` refuses its value.
-/// - Every other value is entity-escaped. A `style` value is only escaped, as in the builder.
+/// - Every other value is entity-escaped. A `style` value is only escaped, not validated, as in
+///   the builder: an attribute value must never come from request data without the app's own
+///   check.
 ///
 /// Attributes are written in the order given; a repeated name is written again, and a browser
 /// keeps the first. `body` is markup and is written as it is.
@@ -65,12 +69,20 @@ pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> vein.html.
 
 /// A one-button form sending `method` to `action`, with the page's CSRF token.
 ///
-/// `PUT`, `PATCH` and `DELETE` are a `post` form with a hidden `_method` field holding the method
-/// in capitals, then the hidden `authenticity_token` field. `POST` and the other methods are a
+/// Fails closed: an `action` that `vein.html.is_safe_url` refuses answers empty markup, for every
+/// method.
+///
+/// `put`, `patch` and `delete` are a `post` form with a hidden `_method` field holding the method
+/// in lower case, then the hidden `authenticity_token` field. `POST` and the other methods are a
 /// `post` form with the token only. `GET` and `HEAD` are a `get` form with no token, so the token
-/// never lands in a URL. `action` is a template hole, so an address `vein.html` refuses is
-/// written as `action=""`.
+/// never lands in a URL.
+///
+/// The token field is written only when `action` is on the site: a path that starts with exactly
+/// one `/` (not `//`, not `/\`), or a relative address with no scheme and no authority. An absolute
+/// or protocol-relative address gets a form with no token field, and still the `_method` field
+/// when the method needs it, so the token never goes to another site.
 pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> vein.html.Markup {
+    if !vein.html.is_safe_url(action) { return vein.html.empty() }
     if method is .Get || method is .Head {
         return vein.html"<form method=\"get\" action=\"${action}\"><button type=\"submit\">${label}</button></form>"
     }
@@ -80,7 +92,12 @@ pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> ve
     } else {
         vein.html"<input type=\"hidden\" name=\"${vein.web.METHOD_FIELD}\" value=\"${override}\">"
     }
-    vein.html"<form method=\"post\" action=\"${action}\">${hidden}<input type=\"hidden\" name=\"${vein.web.CSRF_FIELD}\" value=\"${page.csrf_token}\"><button type=\"submit\">${label}</button></form>"
+    let token = if is_same_site(action) {
+        vein.html"<input type=\"hidden\" name=\"${vein.web.CSRF_FIELD}\" value=\"${page.csrf_token}\">"
+    } else {
+        vein.html.empty()
+    }
+    vein.html"<form method=\"post\" action=\"${action}\">${hidden}${token}<button type=\"submit\">${label}</button></form>"
 }
 
 /// `<meta name="csrf-param" content="authenticity_token">` and `<meta name="csrf-token"
@@ -126,11 +143,32 @@ pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str {
 // The `_method` value for `method`, or "" when the form posts as it is.
 priv fn override_of(method: http.Method) -> str {
     match method {
-        .Put => "PUT"
-        .Patch => "PATCH"
-        .Delete => "DELETE"
+        .Put => "put"
+        .Patch => "patch"
+        .Delete => "delete"
         _ => ""
     }
+}
+
+// True when `action` stays on the site: one leading `/` (not `//`, not `/\`), or a relative
+// address whose first `:` does not come before a `/`, `?` or `#` (no scheme), and no leading `\`.
+priv fn is_same_site(action: str) -> bool {
+    if action.is_empty() { return true }
+    let first = action.byte(0)
+    if first == '\\' { return false }
+    if first == '/' {
+        if action.len() >= 2 {
+            let second = action.byte(1)
+            if second == '/' || second == '\\' { return false }
+        }
+        return true
+    }
+    for i in 0..action.len() {
+        let c = action.byte(i)
+        if c == '/' || c == '?' || c == '#' { return true }
+        if c == ':' { return false }
+    }
+    true
 }
 
 // Writes `<name` and the attributes `attrs_kept` keeps, then `>`.
@@ -141,7 +179,7 @@ priv fn open_tag(mut out: std.bytes.Bytes, name: str, attrs: [(str, str)]) {
     out.push_byte('>')
 }
 
-/// Writes ` name="value"` for each attribute `is_kept_attr` keeps, the value escaped.
+// Writes ` name="value"` for each attribute `is_kept_attr` keeps, the value escaped.
 priv fn push_attrs(mut out: std.bytes.Bytes, attrs: [(str, str)]) {
     for a in attrs {
         if is_kept_attr(a.0, a.1) {
@@ -154,7 +192,7 @@ priv fn push_attrs(mut out: std.bytes.Bytes, attrs: [(str, str)]) {
     }
 }
 
-/// True when `name` is `[a-z][a-z0-9-]*` and not a refused element.
+// True when `name` is `[a-z][a-z0-9-]*` and not a refused element.
 priv fn is_allowed_tag(name: str) -> bool {
     if name.is_empty() { return false }
     for i in 0..name.len() {
@@ -169,7 +207,7 @@ priv fn is_allowed_tag(name: str) -> bool {
     true
 }
 
-/// True when the attribute `name="value"` may be written (see `tag`).
+// True when the attribute `name="value"` may be written (see `tag`).
 priv fn is_kept_attr(name: str, value: str) -> bool {
     if !is_attr_name(name) { return false }
     if name.len() >= 2 && lower(name.byte(0)) == 'o' && lower(name.byte(1)) == 'n' { return false }
@@ -182,7 +220,7 @@ priv fn is_kept_attr(name: str, value: str) -> bool {
     true
 }
 
-/// True when `name` is `[A-Za-z_:][A-Za-z0-9_:.-]*`.
+// True when `name` is `[A-Za-z_:][A-Za-z0-9_:.-]*`.
 priv fn is_attr_name(name: str) -> bool {
     if name.is_empty() { return false }
     for i in 0..name.len() {
