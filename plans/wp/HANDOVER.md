@@ -69,3 +69,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Owner checkpoint: "merge the wave". W2-34 (`Time.from_val` reads decimal text) kept for now; its concerns recorded as a TODO in STATE section 7.
 - `wave-2a` merged into `release` with `--no-ff` at `5646226`; gates on `release`: check ok, lint 0, 1848/1848, pending 42, probes match. `wave-2a` deleted; no worktrees remain.
 - Next: wave 2b (WP-2A generators, veincli, acceptance) when the owner says; hand-offs are on the WP-2A, WP-3A, WP-18 and WP-14a rows of `plans/STATUS.md`.
+
+## 2026-12-25 — owner items O4, O6, O7
+
+- O7 closed: no spend limit (the three-strong-agent cap, D10, still holds).
+- O6: keep versions local for now (tags on `release`, no remote, nothing pushed).
+- O4: the rich-text editor may be an existing JavaScript library, vendored; the lead proposes candidates with a recommendation when WP-41 starts. WebSocket and direct-upload scripts still open.

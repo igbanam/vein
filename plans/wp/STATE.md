@@ -30,9 +30,9 @@ Next: wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS ro
 
 ## 6. Open for the owner (numbered; never renumber; mark DONE, don't delete)
 
-1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them).
-2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
-3. O7 — spend or time limit (none assumed).
+1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them). Owner (2026-12-25): the rich-text editor may be an existing JavaScript library, vendored like Turbo and Stimulus; when WP-41 starts, the lead proposes candidates with a recommendation for the owner to pick (adding it changes the approved list, design 5). WebSocket channel and direct-upload scripts remain open.
+2. O6 — the Git remote and tag for Vein. Owner (2026-12-25): keep versions local for now — tags on `release` only, no remote, nothing pushed. Reopen when the owner names a remote.
+3. DONE — O7: no spend limit (owner, 2026-12-25). The concurrency cap of three strong agents (D10) still holds.
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
 6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
