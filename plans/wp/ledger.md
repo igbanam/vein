@@ -417,3 +417,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - P41 (Linux SO_REUSEPORT spread) stays open: unmeasurable on this macOS machine; the worker parent is first run by hand in WP-03b.
 - Follow-up minors on a separate branch (W2-29): `Signals.wait` error spin in `supervise`; 304 without `Vary: Accept-Encoding`; `gzip;q=0, *`; signalling reaped children; bare query fields logged in full; compression size cap; docs (path not filtered, SIGKILL leaves workers, BREACH residual, cookies on the overflow 500).
 - Review: task review approved; security review approved. Gates: web 146/146, 10 mutations caught.
+
+## WP-29 (wave 2a Task 14: vein.mail.smtp)
+
+- Rulings in `plans/wp/WP-29.md`, accepted: loopback hosts are never upgraded to TLS even when STARTTLS is offered (documented: credentials to a loopback server travel in the clear); conversation fuzzing as two native seeded properties (the tape engine refuses a stateful layer); `Delivery.Smtp` provides the private `Wire.Tcp` through a function in `wire.blood` (a `priv` layer is providable only in its own file); `SIZE` compared before dot-stuffing.
+- Lead P71 applied (scripted `Wire`; the real TCP/TLS gate recorded as blocked). Lead W2-28: a loopback name is never resolved (`localhost` → 127.0.0.1, ::1).
+- Fix rounds 1/1b (minors from two approving reviews): per-reply deadline (`Wire.begin_reply`); NUL/CR/LF in credentials refused before anything is sent; AUTH LOGIN byte buffers wiped; every scripted `Transport` test asserts no unexpected line.
+- Deferred to the wave exit and 2b acceptance: `Wire.Tcp` (sockets, TLS handshake, the STARTTLS buffered-plaintext guard) type-checked, never run; `str` copies of secrets and `Config.password` cannot be wiped on 0.0.22; bare LF accepted as a reply line end.
+- Review: task review approved; security review approved (STARTTLS stripping fails closed, buffered-plaintext guard correct, certificate verified with SNI). Gates: smtp 69/69, reply fuzz 167k cases, 15 mutations caught; real-transport gate blocked.
