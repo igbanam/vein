@@ -116,6 +116,8 @@ function escaping(stage, article) {
   const status = stage.querySelector('[data-status]');
   const code = article.querySelector('[data-template]');
   const lines = code.textContent.split('\n');
+  // The hole moves on the line that shows the post's title.
+  const at = Math.max(0, lines.findIndex((l) => l.includes('post.title')));
 
   const update = ({ quiet = false } = {}) => {
     // The first paint is silent: a live region speaks only after the visitor acts.
@@ -124,8 +126,8 @@ function escaping(stage, article) {
     const { line, model } = POSITIONS[pos];
     const value = input.value;
     const r = renderHole(model, value);
-    const src = [...lines.slice(0, 2), line, ...lines.slice(3)].join('\n');
-    paintTemplate(code, src, { 3: r.refused ? 'is-error' : 'is-live' });
+    const src = [...lines.slice(0, at), line, ...lines.slice(at + 1)].join('\n');
+    paintTemplate(code, src, { [at + 1]: r.refused ? 'is-error' : 'is-live' });
     stage.dataset.state = r.refused ? 'refused' : 'ok';
 
     error.hidden = !r.refused;
@@ -133,7 +135,7 @@ function escaping(stage, article) {
     if (r.refused) {
       outHtml.textContent = 'nothing: the template does not compile';
       outHtml.parentElement.classList.add('is-void');
-      errorText.textContent = `${TEMPLATE_PATH}:3: ${r.reason}`;
+      errorText.textContent = `${TEMPLATE_PATH}:${at + 1}: ${r.reason}`;
       tell('Refused when the template compiles: a hole in an onclick attribute would run code.');
       return;
     }
