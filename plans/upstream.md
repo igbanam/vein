@@ -419,3 +419,23 @@ Ready to file.
   and sets no `BLOOD_TOOLCHAIN_ACTIVE`. Once the pin is 0.0.23 and the default is 0.0.23, gate 8
   is not affected. It is affected again when the default moves ahead of the pin.
 - Ruling: U8 (ledger, wave 2c).
+
+## `BLOOD_DB` inside the workspace is refused, `--db` with the same path is accepted (wave 2c)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (2026-12-25, wave 2c exit fix wave): a folder `ws` holding a one-file package
+  (`package.blood` pinned `toolchain: "0.0.23"`, `main.blood` whose `main` returns 0); no git.
+  - `BLOOD_DB=ws/.store blood check` (run in `ws`, absolute path): refused with
+    `error: cache directory "<abs>/ws/.store" is inside checkout "<abs>/ws"; choose a directory outside the checkout`;
+  - `blood check --db <abs>/ws/.store` (same path, same folder): `ok: check`;
+  - `BLOOD_DB=<abs>/store blood check` (a folder beside `ws`): `ok: check`.
+- The variable and the flag name the same setting but disagree on which paths are allowed. The
+  message says "checkout" although the folder is no git checkout: it means the workspace root.
+- Wanted: one rule for both (either both refuse a store inside the workspace, or both accept it),
+  and the message naming the workspace root.
+- Vein: tools that start `blood` in a temporary workspace give it `BLOOD_DB` pointing at a folder
+  beside that workspace, inside the temporary folder (`tools/vein-accept`: `<tmp>/stores/<name>`;
+  `tools/vein-upstream`: `<temp>/store` beside `<temp>/ws`); people pass `--db`.
+- Ruling: U3, U11 (`plans/wp/WP-UP-0.0.23-port.md`, ledger wave 2c).
