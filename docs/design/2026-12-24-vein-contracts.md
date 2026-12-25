@@ -98,7 +98,7 @@ namespace vein
 @derive(Copy, Eq, Show, std.Name)
 pub enum Env { Development, Test, Production }
 
-/// The environment named by `VEIN_ENV`, or the build's default when unset.
+/// The environment named by `VEIN_ENV`: `Development` when `VEIN_ENV` is unset or empty (P57).
 pub fn Env.detect() -> Env needs { std.sys.Env } fails { Error }
 
 pub enum Error {
@@ -144,8 +144,12 @@ pub enum Command {
 pub struct ServeArgs { pub addr: Option<str> = .None, pub port: Option<u16> = .None, pub workers: Option<u64> = .None }
 @derive(Copy, cli.Command)
 pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
-@derive(Copy, cli.Command)
-pub enum JobsCommand { Work(WorkArgs), Failed, Retry, Discard }
+/// `jobs retry ID` and `jobs discard ID`; the id `all` means every failed job (ruling P58).
+@derive(cli.Command)
+pub enum JobsCommand { Work(WorkArgs), Failed, Retry(JobRef), Discard(JobRef) }
+/// The job's id as text: the kernel does not depend on `vein.job`.
+@derive(cli.Command)
+pub struct JobRef { @cli.Command(positional: true) pub id: str }
 @derive(Copy, cli.Command)
 pub struct WorkArgs { pub workers: Option<u64> = .None }
 @derive(cli.Command)
@@ -207,7 +211,7 @@ namespace vein.crypto
 pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 
 /// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder must
-/// consume it (WP-11 adds the consuming call that wipes it).
+/// consume it with `MasterKey.wipe` (ruling P56).
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
@@ -217,6 +221,8 @@ pub fn MasterKey.from_secret(secret: [u8]) -> MasterKey fails { Error }
 /// Same format as `Keys.seal`; the key is borrowed, never moved.
 pub fn MasterKey.seal(k: MasterKey, purpose: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random }
 pub fn MasterKey.open(k: MasterKey, purpose: str, sealed: [u8]) -> Vec<u8> fails { Error }
+/// Wipes the key material and consumes the key (ruling P56).
+pub fn MasterKey.wipe(move k: MasterKey)
 
 /// The one cryptographic seam. Every keyed operation in Vein goes through it.
 pub shareable service Keys {
@@ -224,6 +230,9 @@ pub shareable service Keys {
     fn mac(purpose: str, data: [u8]) -> [u8; 32]
     /// HMAC-SHA-256 of `data` under a key the caller supplies (request signing).
     fn mac_with(key: [u8], data: [u8]) -> [u8; 32]
+    /// True when `tag` is the MAC of `data` under any entry of the rotation list; constant time
+    /// (ruling P55). `mac` answers under the first secret only.
+    fn mac_matches(purpose: str, data: [u8], tag: [u8]) -> bool
     /// AEAD seal under the app subkey for `purpose`; output carries version, nonce and tag.
     fn seal(purpose: str, plain: [u8], aad: [u8]) -> Vec<u8>
     fn open(purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { Error }
@@ -233,7 +242,9 @@ pub shareable service Keys {
     /// `n` bytes from the OS random source.
     fn random(n: u64) -> Vec<u8>
 }
-/// `secrets[0]` signs and seals; every entry verifies and opens (rotation).
+/// `secrets[0]` signs and seals; every entry verifies and opens (rotation). The layer cannot hold
+/// a `Vec<MasterKey>` as state (a `shareable` layer's state must be `Shareable` and `Portable`,
+/// ruling P56), so its first `let` step moves the secrets into a plain derived ring.
 pub layer Keys.Live(move secrets: Vec<MasterKey>): Keys needs { std.sys.Random }
 /// Deterministic keys and nonces for tests.
 pub layer Keys.Fixed: Keys
@@ -241,11 +252,13 @@ pub layer Keys.Fixed: Keys
 @derive(Copy)
 pub struct SignOptions { pub expires_at: Option<std.time.Timestamp> = .None }
 
-/// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`.
-pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys }
+/// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`. Fails `Malformed` when the
+/// token would exceed 1 MiB (ruling W1-22).
+pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error }
 pub fn verify(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error }
-/// URL-safe encrypted message, bound to `purpose`.
-pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys }
+/// URL-safe encrypted message, bound to `purpose`. Fails `Malformed` when the token would exceed
+/// 1 MiB (ruling W1-22).
+pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error }
 pub fn decrypt(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error }
 /// A random URL-safe token with `bytes` bytes of entropy.
 pub fn token(bytes: u64 = 32) -> str needs { Keys }
@@ -281,6 +294,7 @@ pub struct Builder { priv out: std.bytes.Bytes, priv state: Position, priv refus
 
 @interpolator
 pub fn begin(holes: u64, static_bytes: u64) -> Builder
+/// Literal text of the template only (ruling P61). `Builder` may gain private fields.
 pub fn Builder.lit(mut b: Builder, s: str)
 pub fn Builder.val<T: Hole>(mut b: Builder, x: T)
 pub fn Builder.finish(move b: Builder) -> Markup
@@ -379,7 +393,7 @@ pub layer Zone.Utc: Zone
 pub layer Zone.Fixed(move zone: time.TimeZone): Zone
 
 pub shareable service Zones { fn load(name: str) -> time.TimeZone fails { Error } }
-pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached
+pub layer Zones.System: Zones needs { std.sys.Fs }        // OS zoneinfo, cached; fails `DatabaseMissing` when /usr/share/zoneinfo is absent
 pub layer Zones.UtcOnly: Zones                            // answers "UTC", refuses every other name
 
 /// A calendar length: months and days are not fixed durations.
@@ -397,6 +411,9 @@ pub fn from_now(p: Period) -> std.time.Timestamp needs { Zone, std.sys.Clock } f
 pub fn beginning_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
 pub fn end_of_day(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
 pub fn beginning_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
+pub fn end_of_month(t: std.time.Timestamp) -> std.time.Timestamp needs { Zone }
+/// The named zone, or UTC with a logged warning when it cannot be loaded (ruling P59).
+pub fn load_or_utc(name: str) -> time.TimeZone needs { Zones, std.Log }
 ```
 
 ## 9. `vein.i18n`
@@ -466,6 +483,8 @@ pub fn Errors.is_empty(e: Errors) -> bool
 pub fn Errors.insert(mut e: Errors, field: str, kind: Kind)
 pub fn Errors.on(e: Errors, field: str) -> Vec<Kind>
 pub fn Errors.items(e: Errors) -> [Issue]
+/// Appends every issue of `from` under `field`, in order, keeping each kind (ruling W1-13).
+pub fn Errors.absorb(mut e: Errors, field: str, move from: Errors)
 
 // Checks; each appends at most one issue.
 pub fn Errors.presence(mut e: Errors, field: str, value: str)
@@ -481,10 +500,14 @@ pub struct ValidateAttrs {
     pub presence: bool = false
     pub min: i64 = -1
     pub max: i64 = -1
+    /// Compiled once in the deriver (a bad pattern refuses the derive) and again on every `validate` call.
     pub format: str = ""
     pub one_of: str = ""          // comma-separated
-    // with: a function `fn(value: FieldType, field: str, mut errors: Errors)`
 }
+// A custom check is the attribute key `validate: path.to.fn`, with `fn(value: FieldType, mut errors: Errors)`
+// (ruling W1-13, superseding P60). It is the trait function's name, so it is not a field of `ValidateAttrs`.
+// It runs last, on fresh `Errors`, and its issues are filed under the attributed field with `Errors.absorb`.
+// Not available on generic field types such as `Option<T>` (0.0.22 refuses the attribute).
 @deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }
@@ -898,6 +921,8 @@ namespace vein.cache
 pub struct Config { pub max_entries: u64 = 10_000, pub key_prefix: str = "" }
 
 /// A byte cache. Operations never fail the caller: a backend error is logged and reads as a miss.
+/// WP-36 decides which `Store.Memory` guarantees are seam-level (for example a non-numeric value
+/// counting as 0 and saturating arithmetic in `increment`) and which are only that layer's.
 pub service Store {
     fn read(key: str) -> Option<Vec<u8>>
     fn write(key: str, value: [u8], ttl: Option<std.time.Duration>)
@@ -1294,11 +1319,19 @@ packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upst
 |---|---|
 | `http` | `@derive(http.Api)` with `get`/`post`/`put`/`patch`/`delete`, `mount`, `form`, `request`, and the `public: true` route argument; `At`, `Request`, `RequestHead`, `Response` constructors (`text`, `json`, `bytes`, `empty`, `status`), `Answered`, `Status`, `Method`; `RouterBuilder`, `Router`, `dispatch`, `call`, `serve_with`, `serve_on_signals`; `serve_file`, `check_conditions`; `Cookie`, `CookieOptions`, `CookieJar`, `Form.parse`; `SseHub`, `SseWriter`, `ws_encode_frame`, `ws_decode_frame`; `Client` (S3 only); supporting types the inventory names to call the above: `Query`, `ServeOptions`, `WireRequest`, `Precondition`, `SseFrame`, `WsDecoded`, `OpenedResponse`, `ClientError`, `ClientRequest`, `CompletedBody`, `TickAction`, `BoundServer`, `WorkerLane`, `PipeLane`, `SseHubConfig`; `App`, `Body`, `CorsConfig`, `RouteConflict`; the server's root `Exchange`, `Exchange.FromApp`, `Ticker`, `RequestMeta`, `Outcome`, `BoundServer.run_on_signals`, `SseHub.Memory` (Task 12, ruling P40) |
 | `sql` | `Db`, the `sql"..."` string (`sql.begin`), `Query` and clause helpers (`where_clause`, `and_all`, `eq`, `order_by`, `order`), `Val`, `Col`, `Dialect`; `Table`, `Row`, `Patch`, `Params` derives; `tx`, `tx_write`, `InTx`; `QueryBudget`, `SlowLog`, `Recorder`; `migrate` and `Migration`; `insert_many`, `load_many_with_key`, `patch_one`; the column-value traits `ToVal`, `FromVal`, `Param` (`vein.record.Time` implements all three); `sql.sqlite.Memory`, `MemoryWith`, `Open`; `sql.pg.Open`; supporting types `FieldPatch` (`sql.FieldPatch<T>`, four states: `std.FieldPatch`'s three and `.Default`), `Error`, `QueryBuilder`, `sqlite.MemoryOptions`, `sqlite.OpenOptions`, `pg.PoolConfig` |
-| `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error` |
-| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `time` (`Timestamp`, `Duration`, `seconds`), `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `crypto` (`hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`), `os.args`, `sys` services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), `sync.Shared`, `sync.Mutex`; supporting types `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd`, `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error`, `compress.gzip.Error`, `compress.zstd.Error` |
-| `time` | `TimeZone`, `load_system`, `TzError` (supporting) |
-| `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13) |
-| `cache`, `schedule`, `md`, `yaml`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
+| `config` | `Loader`, `Snapshot`, `@derive(config.Config)` (`toml` is reached through `Loader.with_toml_*`; no `toml` symbol is named); supporting type `config.Error`; `vein`'s settings layer: `Issue`, `IssueKind`, `Origin` (`file`, `env`), `Location` (`new`), `dotenv.parse`, `dotenv.Entry`, `Error.new`, `Error.push`, `Error.is_empty`, and the `Loader` and `Snapshot` operations the settings layer calls (`Loader.new`, `with_snapshot`, `with_toml_str`, `finish`, `Snapshot.from_pairs`, `new`, `get_str`) |
+| `toml` | `parse`, `Value`, `Entry`, `Error` (`vein`'s settings file) |
+| `std` | `Log`, `SecureMap`, `Redacted`, `FieldPatch` (`std.FieldPatch<T>`, three states; a different type from `sql.FieldPatch`, both checked with `blood show` at 0.0.22), `Json`, `bind.Pack`, `cli.Command`, `cli.parse`, `cli.parse_bytes`, `compress.gzip` and `compress.zstd` (`compress`, `decompress`), `log` (`Level`, `Field`, `SpanContext`, `SpanOpen`, `SpanStatus`), `os.args`, `sync.Shared`, `sync.Mutex`; supporting types `path.OsPath`, `bytes.Bytes`, `cli.Usage`, `compress.gzip.Error`, `compress.zstd.Error` |
+| `std.sys` | services (`Fs`, `Env`, `Clock`, `Random`, `Net`, `Poll`, `Signals`, `Process`, `Stdio`, whose operation `eprintln` is recorded in the `Stdio` signature), the layers `sys.MemFs` and `sys.Host`; supporting types `sys.DirEntry`, `sys.Stat`, `sys.EnvEntryBytes`, `sys.IoKind` (`message`), `sys.write_text`, `Malformed`, `Overflow`, `sys.IoError`, `sys.SignalWatcher`, `sys.Dns`, `sys.TlsRoots`, `os.Fd` |
+| `std.crypto` | `hkdf_sha256_extract`, `hkdf_sha256_expand`, `hmac_sha256`, `aes_gcm_seal`, `aes_gcm_open`, `argon2id`, `sha256`, `md5`, `ct_eq`, `crypto.Secret` (`new`, `from_mut`, `expose_bytes`, `wipe`); supporting types `crypto.SipKey`, `crypto.HkdfError`, `crypto.AeadError`, `crypto.Argon2Error` |
+| `std.time` | `Timestamp`, `Duration`, `seconds`, and the calendar API Vein calls: `Date`, `DateTime`, `TimeOfDay`, `Weekday`, `Hour`, `Minute`, `date`, `utc`, `weekday`, `add`, `nanos`, `parse_rfc3339`, `format_civil`, `add_months_checked`, `add_days_checked`, `days_from_civil`, `wall_ns` |
+| `std.enc` | `base64_str`, `base64_decode_vec`, `base64_decode_vec_with`, `Base64`, `Base64Mode`, `hex_decode`, `hex_str`, `hex_32`, `hex_nibble`, `hex_digit_lower`, `hex_digit_upper`, `push_hex`, `is_lower_hex_byte` |
+| `std.meta` | the deriver API behind `vein.model`: `Schema`, `Def`, `Ty`, `Expr`, `Pat`, `ImplFn`, `DerivePlan`, `Refused`, `Field`, `FieldInit`, `PatField`, `MatchArm`, `Builder`, `CallArg`, `DefInfo`, `AttrArg`, `DefShape`, `ExprNode`, `PatNode`, `TyNode`, `ListItem`, `Scalar`, `OverflowMode`, `BinOp`, and `def_info`, `def_attrs`, `builder`, `emit`, `str_lit`, `u64_lit`, `attr_str`, `attr_bool`, `attr_int`, `attr_fn`, `has_attr`, `declared_use`, `instance_item`, `ty_node`, `named_ty`, `param`, `field_expr`, `local`, `push_expr`, `push_pat`, `push_ty`, `bind_pat`, `str_pat`, `wild_pat`, `arm`, `match_expr`, `block_stmts`, `fn_call`, `inout_arg`, `read_arg`, `enum_unit`, `bin`, `if_expr`, `let_expr`, `unit` |
+| `time` | `TimeZone`, `load_system`, `TzError` (supporting); `vein.zone`: `is_valid_zone_name`, `DEFAULT_ZONEINFO_DIR`, `TimeZone.utc`, `fixed`, `parse`, `date_time_at`, `resolve_local`, `offset_at`, `LocalResolve`, `ZoneInfo` |
+| `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13); `vein.model`: `Matcher.compile`, `Matcher.matches`, `CompileOptions`, `Refused` |
+| `yaml` | `parse`, `Doc` (`root_id`, `kind`, `first_child`, `next_child`, `resolve`, `as_str`, `scalar_style`), `NodeId`, `NodeKind`, `ScalarStyle`, `Error` (`vein.i18n`) |
+| `cache`, `bind` | `cache.Cache` (`new`, `get_at`, `put_at`, `put_with_ttl`, `remove_at`, `clear`, `with_get_mut_at`), `Config`, `MAX_ENTRIES`, `Error`; `bind.reader`, `finished`, `Reader`, `TooLarge` (`vein.cache`) |
+| `schedule`, `md`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
 The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.

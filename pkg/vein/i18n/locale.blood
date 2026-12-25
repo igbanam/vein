@@ -1,5 +1,11 @@
 namespace vein.i18n
 
+/// The most bytes of an `Accept-Language` value `negotiate` reads.
+pub const ACCEPT_LANGUAGE_MAX_BYTES: u64 = 1024
+
+/// The most language ranges of an `Accept-Language` value `negotiate` reads.
+pub const ACCEPT_LANGUAGE_MAX_RANGES: u64 = 32
+
 /// The locale a piece of work speaks.
 pub shareable service Locale {
     fn current() -> Tag
@@ -14,8 +20,215 @@ pub layer Locale.Fixed(move tag: Tag): Locale {
     fn current() -> Tag { tag.clone() }
 }
 
-// pending: WP-15
+// One language range read from a header: `None` is `*`; `q` is in thousandths.
+priv struct Range {
+    tag: Option<Tag>
+    q: u64
+}
+
+/// The available tag that best answers an `Accept-Language` value, or `None`.
+///
+/// Reads at most the first 1,024 bytes and the first 32 non-empty ranges. A range is `*` or a
+/// tag `Tag.parse` accepts, with an optional `;q=` weight of `0` or `1` and up to three decimals
+/// (default 1); a malformed range or weight is skipped, other parameters are ignored, and a
+/// range with `q=0` is excluded. Ranges are tried by falling weight, ties in written order. For
+/// each, the first available tag equal to it answers, then the first whose language equals the
+/// range's language; `*` answers the first available tag no `q=0` range refuses (RFC 9110 12.5.4:
+/// `en;q=0` refuses `en` and every `en-*`, `en-GB;q=0` refuses only `en-GB`). Runs in time linear
+/// in the bytes read plus ranges times available tags (times refused ranges for `*`).
 pub fn negotiate(accept_language: str, available: [Tag]) -> Option<Tag> {
-    assert false
+    if available.is_empty() {
+        return .None
+    }
+    let refused: Vec<Tag> = []
+    let ranges = read_ranges(accept_language, mut refused)
+    for range in ranges {
+        let .Some(want) = range.tag else {
+            for have in available {
+                if !is_refused(have, refused) {
+                    return .Some(have.clone())
+                }
+            }
+            return .None
+        }
+        for have in available {
+            if have.text == want.text {
+                return .Some(have.clone())
+            }
+        }
+        let lang = language_of(want.text)
+        for have in available {
+            if language_of(have.text) == lang {
+                return .Some(have.clone())
+            }
+        }
+    }
     .None
+}
+
+// Whether a `q=0` range refuses `have`: the same tag, or a bare language that is its language.
+priv fn is_refused(have: Tag, refused: [Tag]) -> bool {
+    for no in refused {
+        if have.text == no.text {
+            return true
+        }
+        if language_of(no.text) == no.text && language_of(have.text) == no.text {
+            return true
+        }
+    }
+    false
+}
+
+// The ranges of a header worth trying, by falling weight, ties in written order; the tags of
+// ranges with `q=0` go to `refused`.
+priv fn read_ranges(header: str, mut refused: Vec<Tag>) -> Vec<Range> {
+    let end = if header.len() > ACCEPT_LANGUAGE_MAX_BYTES { header.floor_char_boundary(ACCEPT_LANGUAGE_MAX_BYTES) } else { header.len() }
+    let ranges: Vec<Range> = []
+    loop (start: u64 = 0, seen: u64 = 0) {
+        if start > end || seen >= ACCEPT_LANGUAGE_MAX_RANGES {
+            break
+        }
+        let stop = byte_before(header, start, end, ',')
+        let from = skip_space(header, start, stop)
+        let counted = if from < stop {
+            if read_range(header, from, stop) is .Some(range) {
+                if range.q > 0 {
+                    insert_by_weight(mut ranges, range)
+                } else if range.tag is .Some(no) {
+                    refused.push(no.clone())
+                }
+            }
+            seen + 1
+        } else {
+            seen
+        }
+        continue(stop + 1, counted)
+    }
+    ranges
+}
+
+// Inserts after every range of equal or higher weight, so equal weights keep written order.
+priv fn insert_by_weight(mut ranges: Vec<Range>, range: Range) {
+    let at: u64 = loop (k: u64 = 0) {
+        if k >= ranges.len() {
+            break k
+        }
+        let q = ranges.get_view(k) is .Some(r) && r.q >= range.q
+        if !q {
+            break k
+        }
+        continue(k + 1)
+    }
+    let tail: Vec<Range> = []
+    while ranges.len() > at {
+        let .Ok(r) = try ranges.pop() else { break }
+        tail.push(r)
+    }
+    ranges.push(range.clone())
+    while (try tail.pop()).ok() is .Some(r) {
+        ranges.push(r)
+    }
+}
+
+// The first offset in `[from, to)` holding `byte`, or `to`.
+priv fn byte_before(s: str, from: u64, to: u64, byte: u8) -> u64 {
+    loop (k: u64 = from) {
+        if k >= to || s.byte(k) == byte {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+// The first offset in `[from, to)` that is not a space or tab, or `to`.
+priv fn skip_space(s: str, from: u64, to: u64) -> u64 {
+    loop (k: u64 = from) {
+        if k >= to || !is_space_byte(s.byte(k)) {
+            break k
+        }
+        continue(k + 1)
+    }
+}
+
+// The end of `[from, to)` with trailing spaces and tabs dropped.
+priv fn trim_end(s: str, from: u64, to: u64) -> u64 {
+    loop (k: u64 = to) {
+        if k <= from || !is_space_byte(s.byte(k - 1)) {
+            break k
+        }
+        continue(k - 1)
+    }
+}
+
+priv fn copy_of(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    out.push_str_range(s, from, to - from)
+    out.into_str_lossy()
+}
+
+// One range `[from, to)`, starting on a non-space byte: `lang *(; param)`.
+priv fn read_range(s: str, from: u64, to: u64) -> Option<Range> {
+    let semi = byte_before(s, from, to, ';')
+    let name_end = trim_end(s, from, semi)
+    if name_end - from > TAG_MAX_BYTES {
+        return .None
+    }
+    let tag: Option<Tag> = if name_end - from == 1 && s.byte(from) == '*' {
+        .None
+    } else {
+        let parsed = (try Tag.parse(copy_of(s, from, name_end))).ok()
+        let .Some(t) = parsed else { return .None }
+        .Some(t)
+    }
+    let q: Option<u64> = loop (at: u64 = semi, q: u64 = 1000) {
+        if at >= to {
+            break .Some(q)
+        }
+        let next = byte_before(s, at + 1, to, ';')
+        let p = skip_space(s, at + 1, next)
+        let p_end = trim_end(s, p, next)
+        if p_end - p >= 2 && (s.byte(p) == 'q' || s.byte(p) == 'Q') && s.byte(p + 1) == '=' {
+            let .Some(w) = read_weight(s, p + 2, p_end) else { break .None }
+            continue(next, w)
+        }
+        continue(next, q)
+    }
+    let .Some(weight) = q else { return .None }
+    .Some(Range { tag, q: weight })
+}
+
+// A weight `0`, `0.d`, `0.dd`, `0.ddd`, `1` or `1.` followed by up to three zeros, in thousandths.
+priv fn read_weight(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to - from > 5 {
+        return .None
+    }
+    let lead = s.byte(from)
+    if lead != '0' && lead != '1' {
+        return .None
+    }
+    if to - from == 1 {
+        return .Some(if lead == '1' { 1000 } else { 0 })
+    }
+    if s.byte(from + 1) != '.' {
+        return .None
+    }
+    let frac: Option<u64> = loop (k: u64 = from + 2, v: u64 = 0, scale: u64 = 100) {
+        if k >= to {
+            break .Some(v)
+        }
+        let c = s.byte(k)
+        if c < '0' || c > '9' {
+            break .None
+        }
+        continue(k + 1, v + (c - '0').to_u64() * scale, scale / 10)
+    }
+    let .Some(f) = frac else { return .None }
+    if lead == '1' {
+        return if f == 0 { .Some(1000) } else { .None }
+    }
+    .Some(f)
 }

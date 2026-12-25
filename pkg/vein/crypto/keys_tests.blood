@@ -1,0 +1,223 @@
+namespace vein.crypto
+
+priv const OLD_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const NEW_KEY: str = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
+// The master key of `Keys.Fixed`: 32 bytes of 0x2a.
+priv const FIXED_KEY: str = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a"
+
+/// A master key from hex the test wrote itself; anything else is a broken test and traps.
+priv fn key(hex: str) -> MasterKey {
+    MasterKey.from_hex(hex) catch {
+        e => {
+            assert false
+            MasterKey { bytes: std.crypto.Secret.new([0; 32]) }
+        }
+    }
+}
+
+/// A rotation list of master keys read from hex.
+priv fn ring_of(hexes: Vec<str>) -> Vec<MasterKey> {
+    let keys = Vec.new_linear<MasterKey>()
+    for h in hexes {
+        keys.push_linear(key(h))
+    }
+    keys
+}
+
+test "a mac is bound to its purpose" {
+    provide { Keys.Fixed } {
+        let data = std.bytes.of_str("data")
+        assert Keys.mac("a", data) == Keys.mac("a", data)
+        assert Keys.mac("a", data) != Keys.mac("b", data)
+    }
+}
+
+test "a mac matches its own tag and no other" {
+    provide { Keys.Fixed } {
+        let data = std.bytes.of_str("data")
+        let tag = Keys.mac("a", data)
+        assert Keys.mac_matches("a", data, tag)
+        assert !Keys.mac_matches("b", data, tag)
+        assert !Keys.mac_matches("a", std.bytes.of_str("datA"), tag)
+        assert !Keys.mac_matches("a", data, [])
+        let cut: Vec<u8> = []
+        for b in tag {
+            if cut.len() < 31 {
+                cut.push(b)
+            }
+        }
+        assert !Keys.mac_matches("a", data, cut)
+    }
+}
+
+test "a rotated key still verifies and opens what the old key made" {
+    let made = provide { Keys.Live(ring_of([OLD_KEY])), std.sys.Random.Fixed } {
+        (sign("login", std.bytes.of_str("user-7"))?, Keys.seal("p", std.bytes.of_str("hello"), []))
+    }
+    let (token, sealed) = made
+    provide { Keys.Live(ring_of([NEW_KEY, OLD_KEY])), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        assert verify("login", token)? == std.bytes.of_str("user-7")
+        assert Keys.open("p", sealed, [])? == std.bytes.of_str("hello")
+    }
+    provide { Keys.Live(ring_of([NEW_KEY])), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        assert (try verify("login", token)).err() is .Some(.BadSignature)
+        assert (try Keys.open("p", sealed, [])).err() is .Some(.BadSignature)
+    }
+}
+
+test "the first key of a rotation list signs" {
+    let old_only = provide { Keys.Live(ring_of([OLD_KEY])), std.sys.Random.Fixed } {
+        sign("login", std.bytes.of_str("x"))?
+    }
+    let rotated = provide { Keys.Live(ring_of([NEW_KEY, OLD_KEY])), std.sys.Random.Fixed } {
+        sign("login", std.bytes.of_str("x"))?
+    }
+    let new_only = provide { Keys.Live(ring_of([NEW_KEY])), std.sys.Random.Fixed } {
+        sign("login", std.bytes.of_str("x"))?
+    }
+    assert rotated == new_only
+    assert rotated != old_only
+}
+
+test "the live keys read what the fixed keys made under the same master key" {
+    let token = provide { Keys.Fixed } { sign("login", std.bytes.of_str("x"))? }
+    provide { Keys.Live(ring_of([FIXED_KEY])), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        assert verify("login", token)? == std.bytes.of_str("x")
+    }
+}
+
+test "sealing twice gives different bytes under the live keys" {
+    provide { Keys.Live(ring_of([OLD_KEY])), std.sys.Random.Live } {
+        let plain = std.bytes.of_str("hello")
+        let a = Keys.seal("p", plain, [])
+        let b = Keys.seal("p", plain, [])
+        assert a != b
+        assert Keys.open("p", a, [])? == plain
+        assert Keys.open("p", b, [])? == plain
+    }
+}
+
+test "sealed bytes carry a version, a nonce and a tag" {
+    provide { Keys.Fixed } {
+        let sealed = Keys.seal("p", std.bytes.of_str("hello"), [])
+        assert sealed.len() == 29 + 5
+        assert sealed.get_cloned(0) == .Some(1)
+    }
+}
+
+test "opening under another purpose or other associated data fails" {
+    provide { Keys.Fixed } {
+        let sealed = Keys.seal("p", std.bytes.of_str("hello"), std.bytes.of_str("row 7"))
+        assert Keys.open("p", sealed, std.bytes.of_str("row 7"))? == std.bytes.of_str("hello")
+        assert (try Keys.open("q", sealed, std.bytes.of_str("row 7"))).err() is .Some(.BadSignature)
+        assert (try Keys.open("p", sealed, std.bytes.of_str("row 8"))).err() is .Some(.BadSignature)
+        assert (try Keys.open("p", sealed, [])).err() is .Some(.BadSignature)
+    }
+}
+
+test "sealed bytes shorter than a header are malformed, not a trap" {
+    provide { Keys.Fixed } {
+        let short: Vec<u8> = []
+        for n in 0..29 {
+            assert (try Keys.open("p", short, [])).err() is .Some(.Malformed)
+            short.push(1)
+        }
+        assert (try Keys.open("p", short, [])).err() is .Some(.BadSignature)
+    }
+}
+
+test "sealed bytes of another version are malformed" {
+    provide { Keys.Fixed } {
+        let sealed = Keys.seal("p", std.bytes.of_str("hello"), [])
+        let other: Vec<u8> = [2]
+        let at: u64 = 0
+        for b in sealed {
+            if at > 0 {
+                other.push(b)
+            }
+            at += 1
+        }
+        assert (try Keys.open("p", other, [])).err() is .Some(.Malformed)
+    }
+}
+
+test "the fixed keys count their random bytes" {
+    provide { Keys.Fixed } {
+        assert Keys.random(4) == [0, 1, 2, 3]
+        assert Keys.random(258).get_cloned(257) == .Some(1)
+    }
+}
+
+test "the live keys draw random bytes from the OS" {
+    provide { Keys.Live(ring_of([OLD_KEY])), std.sys.Random.Live } {
+        assert Keys.random(32).len() == 32
+        assert Keys.random(32) != Keys.random(32)
+    }
+}
+
+test "fuzz: open never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let purpose = t.ascii(16)
+    let sealed = t.bytes(256)
+    let aad = t.bytes(32)
+    provide { Keys.Fixed } {
+        let opened = try Keys.open(purpose, sealed, aad)
+        assert opened.is_err() || opened.is_ok()
+    }
+}
+
+/// Sealed bytes in the v1 layout whose AES-GCM associated data is `gcm_aad` as given, so a test
+/// can seal with the version byte bound into the associated data correctly or not.
+priv fn sealed_with_gcm_aad(key: [u8], plain: [u8], gcm_aad: [u8]) -> Vec<u8> {
+    let nonce: Vec<u8> = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_bytes(nonce)
+    let sealed = try std.crypto.aes_gcm_seal(key, nonce, gcm_aad, plain, mut out)
+    assert sealed.is_ok()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the version byte is bound into the associated data" {
+    let key = subkey(first_prk(key_ring(fixed_secrets())), "seal/", "p")
+    let plain = std.bytes.of_str("hello")
+    let aad = std.bytes.of_str("row 7")
+    let bound: Vec<u8> = [1]
+    for b in aad { bound.push(b) }
+    let after: Vec<u8> = []
+    for b in aad { after.push(b) }
+    after.push(1)
+    provide { Keys.Fixed } {
+        assert Keys.open("p", sealed_with_gcm_aad(key, plain, bound), aad)? == plain
+        assert (try Keys.open("p", sealed_with_gcm_aad(key, plain, aad), aad)).err() is .Some(.BadSignature)
+        assert (try Keys.open("p", sealed_with_gcm_aad(key, plain, after), aad)).err() is .Some(.BadSignature)
+    }
+}
+
+test "changing the version byte of a valid seal is malformed" {
+    provide { Keys.Fixed } {
+        let sealed = Keys.seal("p", std.bytes.of_str("hello"), [])
+        let versions: Vec<u8> = [0, 2, 255]
+        for version in versions {
+            let other: Vec<u8> = [version]
+            let at: u64 = 0
+            for b in sealed {
+                if at > 0 {
+                    other.push(b)
+                }
+                at += 1
+            }
+            assert (try Keys.open("p", other, [])).err() is .Some(.Malformed)
+        }
+    }
+}
+
+test "the fixed nonce frames the plaintext's length" {
+    let key = subkey(first_prk(key_ring(fixed_secrets())), "seal/", "p")
+    assert fixed_nonce(key, std.bytes.of_str("ab"), std.bytes.of_str("c"))
+        != fixed_nonce(key, std.bytes.of_str("a"), std.bytes.of_str("bc"))
+    provide { Keys.Fixed } {
+        let one = Keys.seal("p", std.bytes.of_str("ab"), std.bytes.of_str("c"))
+        let two = Keys.seal("p", std.bytes.of_str("a"), std.bytes.of_str("bc"))
+        assert one.slice(1, 13) != two.slice(1, 13)
+    }
+}

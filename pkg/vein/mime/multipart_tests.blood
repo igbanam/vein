@@ -1,0 +1,232 @@
+namespace vein.mime
+
+priv const FORM: str = "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\nline2\r\n--XyZ--\r\n"
+
+// The bytes a span names inside the body it was read from.
+priv fn bytes_of(body: [u8], span: std.bytes.Span) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from = span.off.to_u64()
+    let to = from + span.len.to_u64()
+    for i in from..to { out.push(body[i]) }
+    out
+}
+
+priv fn error_of(body: [u8], boundary: str, limits: Limits) -> Option<Error> {
+    let r = try parse_multipart(body, boundary, limits)
+    r.err()
+}
+
+priv fn one_part(disposition: str) -> Vec<u8> {
+    let text = "--b\r\nContent-Disposition: ${disposition}\r\n\r\nx\r\n--b--\r\n"
+    std.bytes.of_str(text)
+}
+
+priv fn disposition_of(disposition: str) -> Option<Disposition> {
+    let body = one_part(disposition)
+    let .Ok(parts) = try parse_multipart(body, "b") else { return .None }
+    let .Some(part) = parts.get_view(0) else { return .None }
+    part.disposition()
+}
+
+test "a form body splits into its parts" {
+    let body = std.bytes.of_str(FORM)
+    let parts = parse_multipart(body, "XyZ")?
+    assert parts.len() == 2
+    assert parts[0].disposition() is .Some(_)
+    assert bytes_of(body, parts[0].body) == std.bytes.of_str("Hello")
+    assert bytes_of(body, parts[1].body) == std.bytes.of_str("line1\r\nline2")
+    assert parts[1].header("content-type") == .Some("text/plain")
+}
+
+test "a part names its field and file" {
+    let body = std.bytes.of_str(FORM)
+    let parts = parse_multipart(body, "XyZ")?
+    let .Some(d) = parts[1].disposition() else { assert false; return }
+    assert d.kind == "form-data"
+    assert d.name == .Some("file")
+    assert d.filename == .Some("a.txt")
+}
+
+test "a plain field has a name and no file name" {
+    let d = disposition_of("form-data; name=\"title\"")
+    assert d is .Some(Disposition { name: .Some("title"), filename: .None, .. })
+}
+
+test "an encoded file name wins over the plain one" {
+    let d = disposition_of("form-data; name=\"f\"; filename=\"x.txt\"; filename*=UTF-8''na%C3%AFve.txt")
+    assert d is .Some(Disposition { filename: .Some("naïve.txt"), .. })
+}
+
+test "a quoted parameter keeps its escaped quote and backslash" {
+    let d = disposition_of("form-data; name=\"f\"; filename=\"a\\\"b\\\\c.txt\"")
+    assert d is .Some(Disposition { filename: .Some("a\"b\\c.txt"), .. })
+}
+
+test "a token parameter and a mixed-case kind are read" {
+    let d = disposition_of("Form-Data; NAME=title")
+    assert d is .Some(Disposition { kind: "form-data", name: .Some("title"), .. })
+}
+
+test "an encoded file name that is not UTF-8 falls back to the plain one" {
+    let d = disposition_of("form-data; filename=\"x.txt\"; filename*=UTF-8''%FF%FE")
+    assert d is .Some(Disposition { filename: .Some("x.txt"), .. })
+}
+
+test "a part without a disposition has none" {
+    let body = std.bytes.of_str("--b\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts[0].disposition() is .None
+}
+
+test "a header name matches without case and the first match wins" {
+    let body = std.bytes.of_str("--b\r\nX-A: one\r\nx-a: two\r\n\r\nx\r\n--b--\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts[0].header("X-a") == .Some("one")
+    assert parts[0].header("X-B") is .None
+}
+
+test "a folded header line joins its value with one space" {
+    let body = std.bytes.of_str("--b\r\nX-A: one\r\n \t two\r\n\r\nx\r\n--b--\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts[0].header("x-a") == .Some("one two")
+}
+
+test "a header without a colon or with a bad name character is a bad header" {
+    let no_colon = std.bytes.of_str("--b\r\nnot a header\r\n\r\nx\r\n--b--\r\n")
+    assert error_of(no_colon, "b", Limits {}) is .Some(.BadHeader)
+    let bad_name = std.bytes.of_str("--b\r\nX A: v\r\n\r\nx\r\n--b--\r\n")
+    assert error_of(bad_name, "b", Limits {}) is .Some(.BadHeader)
+    let leading_fold = std.bytes.of_str("--b\r\n folded: v\r\n\r\nx\r\n--b--\r\n")
+    assert error_of(leading_fold, "b", Limits {}) is .Some(.BadHeader)
+}
+
+test "a delimiter line inside a header block is a bad header" {
+    let colon = std.bytes.of_str("--a:b\r\nX: y\r\n--a:b\r\nZ: w\r\n\r\nbody\r\n--a:b--")
+    assert error_of(colon, "a:b", Limits {}) is .Some(.BadHeader)
+    let close = std.bytes.of_str("--b\r\nA: b\r\n--b--\r\n")
+    assert error_of(close, "b", Limits {}) is .Some(.BadHeader)
+}
+
+test "a lone carriage return in a form header is a bad header" {
+    let body = std.bytes.of_str("--b\r\nA: x\rB: y\r\n\r\nz\r\n--b--\r\n")
+    assert error_of(body, "b", Limits {}) is .Some(.BadHeader)
+}
+
+test "a backslash before another character is kept in a quoted parameter" {
+    let d = disposition_of("form-data; name=\"f\"; filename=\"C:\\dir\\f.txt\"")
+    assert d is .Some(Disposition { filename: .Some("C:\\dir\\f.txt"), .. })
+}
+
+test "a repeated parameter is read as its first" {
+    let d = disposition_of("form-data; name=\"a\"; name=\"b\"")
+    assert d is .Some(Disposition { name: .Some("a"), .. })
+}
+
+test "a closing delimiter followed by text closes the body" {
+    let body = std.bytes.of_str("--b\r\n\r\none\r\n--b--junk\r\n--b\r\n\r\nhidden\r\n--b--\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts.len() == 1
+}
+
+test "the preamble and the epilogue are ignored" {
+    let body = std.bytes.of_str("preamble\r\n--b\r\n\r\nx\r\n--b--\r\nepilogue --b\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts.len() == 1
+    assert bytes_of(body, parts[0].body) == std.bytes.of_str("x")
+}
+
+test "a delimiter line may carry transport padding" {
+    let body = std.bytes.of_str("--b \t\r\n\r\nx\r\n--b--\r\n")
+    let parts = parse_multipart(body, "b")?
+    assert parts.len() == 1
+}
+
+test "a line that only starts with the delimiter stays in the body" {
+    let body = std.bytes.of_str("--b\r\n\r\nx\r\n--bc\r\ny\r\n--b--")
+    let parts = parse_multipart(body, "b")?
+    assert parts.len() == 1
+    assert bytes_of(body, parts[0].body) == std.bytes.of_str("x\r\n--bc\r\ny")
+}
+
+test "a body without its closing delimiter is truncated" {
+    let body = std.bytes.of_str("--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello\r\n")
+    assert error_of(body, "XyZ", Limits {}) is .Some(.Truncated)
+    assert error_of(std.bytes.of_str(""), "XyZ", Limits {}) is .Some(.Truncated)
+}
+
+test "a bare line feed is not a line end in a form body" {
+    let body = std.bytes.of_str(FORM.replace("\r\n", "\n"))
+    assert error_of(body, "XyZ", Limits {}) is .Some(_)
+}
+
+test "limits stop a body before it is read" {
+    let body = std.bytes.of_str(FORM)
+    assert error_of(body, "XyZ", Limits { max_bytes: 10 }) is .Some(.TooLarge)
+    assert error_of(body, "XyZ", Limits { max_parts: 1 }) is .Some(.TooManyParts)
+    assert error_of(body, "XyZ", Limits { max_header_bytes: 8 }) is .Some(.TooLarge)
+}
+
+test "a body exactly at the limits is read" {
+    let body = std.bytes.of_str(FORM)
+    let limits = Limits { max_bytes: body.len(), max_parts: 2 }
+    assert error_of(body, "XyZ", limits) is .None
+}
+
+test "a hundred thousand parts over the limit are refused" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..100_001 { b.push_str("--b\r\n\r\nx\r\n") }
+    b.push_str("--b--\r\n")
+    let body = b.into_vec()
+    assert error_of(body, "b", Limits { max_parts: 100_000 }) is .Some(.TooManyParts)
+}
+
+test "a hundred thousand parts at the limit are read" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..100_000 { b.push_str("--b\r\n\r\nx\r\n") }
+    b.push_str("--b--\r\n")
+    let body = b.into_vec()
+    let parts = parse_multipart(body, "b", Limits { max_parts: 100_000 })?
+    assert parts.len() == 100_000
+}
+
+test "a header block of a mebibyte is refused" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("--b\r\nX-Big: ")
+    for _ in 0..1_048_576 { b.push_byte('a') }
+    b.push_str("\r\n\r\nx\r\n--b--\r\n")
+    let body = b.into_vec()
+    assert error_of(body, "b", Limits {}) is .Some(.TooLarge)
+}
+
+test "a boundary longer than 70 characters or with a bad character is refused" {
+    let body = std.bytes.of_str(FORM)
+    let long: str = ""
+    for _ in 0..71 { long.push("a") }
+    assert error_of(body, long, Limits {}) is .Some(.BadBoundary)
+    assert error_of(body, "", Limits {}) is .Some(.BadBoundary)
+    assert error_of(body, "a;b", Limits {}) is .Some(.BadBoundary)
+    assert error_of(body, "ends in space ", Limits {}) is .Some(.BadBoundary)
+    assert error_of(body, "é", Limits {}) is .Some(.BadBoundary)
+}
+
+test "a boundary of exactly 70 characters is accepted" {
+    let b: str = ""
+    for _ in 0..70 { b.push("a") }
+    let body = std.bytes.of_str("--$b\r\n\r\nx\r\n--$b--")
+    let parts = parse_multipart(body, b)?
+    assert parts.len() == 1
+}
+
+test "the boundary comes from the content type" {
+    assert boundary_of("multipart/form-data; boundary=XyZ") == .Some("XyZ")
+    assert boundary_of("multipart/form-data; boundary=\"a b\"") == .Some("a b")
+    assert boundary_of("text/plain; boundary=XyZ") is .None
+    assert boundary_of("multipart/form-data") is .None
+}
+
+test "the boundary parameter is found among others and without case" {
+    assert boundary_of("Multipart/Mixed; charset=utf-8; BOUNDARY=x1") == .Some("x1")
+    assert boundary_of("multipart/mixed; boundary=\"a;b\"") is .None
+    assert boundary_of("multipart/mixed; boundary=") is .None
+    assert boundary_of("multipart/mixed; boundary=\"unterminated") is .None
+}

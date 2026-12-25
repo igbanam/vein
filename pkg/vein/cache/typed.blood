@@ -1,19 +1,66 @@
 namespace vein.cache
 
+/// The first byte of every value `write_as` and `fetch` store; the rest is `bind.Pack`'s bytes.
+priv const PACK_VERSION: u8 = 1
+
 /// The cached value for `key`, or `compute`'s answer, which is stored under `key` for `ttl`.
-// pending: WP-19
+///
+/// Guarantees:
+/// - A hit whose bytes unpack as `T` answers them and does not call `compute`.
+/// - A miss, or stored bytes that do not unpack as `T` (see `read_as`), calls `compute` once,
+///   stores its packed answer for `ttl` and answers it.
+/// - A `compute` that fails stores nothing; its failure passes through unchanged.
+/// - Not single-flight: two tasks that miss the same key at once both compute, and the later
+///   write stays.
 pub fn fetch<T: bind.Pack>(key: str, ttl: Option<std.time.Duration>, compute: () -> T from { compute } fails E) -> T needs { Store } fails E {
-    assert false
-    compute()?
+    let cached: Option<T> = read_as<T>(key)
+    match cached {
+        .Some(hit) => hit,
+        .None => {
+            let value: T = compute()?
+            write_as(key, value, ttl)
+            value
+        },
+    }
 }
 
-// pending: WP-19
+/// The value stored under `key` by `write_as` or `fetch`, or `None` on a miss.
+///
+/// Stored bytes read as a miss unless they are the version byte `0x01`, then exactly one value
+/// `bind.Pack` unpacks as `T`, with nothing left over. Unpacking is bounded by `bind.reader`'s
+/// 16 MiB limit and never traps.
 pub fn read_as<T: bind.Pack>(key: str) -> Option<T> needs { Store } {
-    assert false
-    .None
+    let .Some(stored) = Store.read(key) else { return .None }
+    unpacked<T>(stored)
 }
 
-// pending: WP-19
+/// Stores `value` under `key` for `ttl` as the version byte `0x01` followed by `bind.Pack`'s
+/// bytes. `ttl` is as for `Store.write`.
 pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>) needs { Store } {
-    assert false
+    Store.write(key, packed<T>(value), ttl)
+}
+
+/// `value`'s stored form: `PACK_VERSION`, then its `bind.Pack` bytes.
+priv fn packed<T: bind.Pack>(value: T) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    out.push(PACK_VERSION)
+    bind.Pack.pack(value, mut out)
+    copy_of(std.buf.view_of(out))
+}
+
+/// The `T` in `stored`, or `None` when `stored` is not exactly one packed `T` of this version.
+priv fn unpacked<T: bind.Pack>(stored: Vec<u8>) -> Option<T> {
+    if stored.get_cloned(0) != .Some(PACK_VERSION) {
+        return .None
+    }
+    let .Some(r) = (try bind.reader(stored)).ok() else { return .None }
+    r.at = 1
+    (try whole<T>(stored, mut r)).ok()
+}
+
+/// One `T` from `bytes` at `r`, refused when bytes are left after it.
+priv fn whole<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> T fails { Malformed } {
+    let value: T = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    value
 }

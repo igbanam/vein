@@ -41,6 +41,10 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Write the test first and watch it fail. Tests are sentences. One `assert` per fact.
 - No dependency outside design section 5. No `ffi`. No `unsafe`. No shell or Python tooling.
 - No trap reachable from request data. Use fallible forms; add a fuzz test for every parser.
+- Every builder over untrusted input is linear: grow one `std.bytes.Bytes`; never re-copy a growing string per token; add one large-input test per parser (two DoS fixes in wave 1 came from this).
+- A `priv fn Type.method` companion is callable only from its own file; use free `priv fn`s for helpers other files call.
+- A layer's `let` step or op cannot call a method defined in another file.
+- Tape-taking tests (`fuzz:`) are refused under gate 5 and cannot `provide { std.sys.MemFs }`; report gate 5 for them as blocked.
 - Do not change a seam. If it cannot work, stop and report.
 - Do not edit a path you do not own. If you need something from it, write a seam that fails
   loudly naming the owning WP, add a pending test naming it, and report the hand-off.
@@ -51,6 +55,7 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
   report: its path, its signature from `blood show --sig <path>` at 0.0.22, and the Vein package
   that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
   baseline at merge (ruling P48).
+- Report only symbols of the first-party packages and of the std areas contracts 25 names (services, crypto, time, compress, json, sync, cli, bind, path, os). Everyday `std.text`, `std.bytes`, numeric helpers, `std.Tape` and `verify` test utilities are not tracked (ruling W1-4).
 - Never push. Never print secrets.
 
 ### Gates (run before reporting)
@@ -65,13 +70,22 @@ vein_check.main -- pkg/vein/<pkg>`); it is left out of the table to keep it read
 | 2 | Types, ownership, lints | `blood check pkg/vein/<pkg>/ && blood lint pkg/vein/<pkg>/` |
 | 3 | Dependency graph, capability ceilings, test dependencies, ffi grants, keyed crypto, file names, ownership map and vendored checksums | While working: `blood run vein_check.main -- pkg/vein/<pkg>` (your package only). Before reporting: `blood run vein_check.main` with no argument, which adds the vendored checksums and the whole ownership map; it must exit 0. A mistyped folder exits 2. |
 | 4 | Parsers of untrusted input | `blood test --fuzz 60s -k fuzz pkg/vein/<pkg>/` |
-| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/` |
+| 5 | Memory checks on parsers and codecs | `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release pkg/vein/<pkg>/`. Tape-taking tests (`fuzz:`) are refused under this gate and cannot `provide { std.sys.MemFs }`: report gate 5 as blocked for them. |
 | 6 | Example app still builds and passes | `blood test examples/blog/` |
 | 7 | Guards that protect security or integrity are mutation-checked | Remove the guard, the named test fails; restore it. |
 | 8 | Acceptance (trunk verifier only, from the end of wave 2) | `blood run vein_accept.main` |
 
 A gate that cannot run (real PostgreSQL, SMTP, S3, `ffmpeg` absent, an empty package cache) is
 reported as blocked with the reason. It is never faked or silently skipped.
+
+### Wave 1 conventions
+
+- `<trunk>` is `wave-1` and `<prefix>` is `w1`: `git worktree add ../<repo>.worktrees/<wp-slug> -b w1/<wp-slug> wave-1`.
+- A fuzz test is named `fuzz: ...` and takes `(seed: u64, mut t: std.Tape)`; gate 4 runs `blood test --fuzz 60s -k fuzz <folder>`.
+- Behaviour tables live in `<package>/conformance/<name>_tests.blood`: a table of inputs and expected outputs and one test that walks it (design 11.3). They are test files, so builds skip them.
+- `verify` is a test dependency of inflect, crypto, html, mime, dom, zone, gen and template, for property tests.
+- No package README in wave 1 (WP-42 writes them); guarantees and limits go in `///` comments on the public items.
+- A seam that cannot work is a stop-and-report; the seam changes of this wave are rulings P55 to P61.
 
 ### Report shape
 
@@ -90,7 +104,7 @@ concerns`.
 - At most three strong agents thinking at once (decision D10).
 - Review: the lead builds a review package (commit list, stat, the diff against the trunk) and
   gives a reviewer the contract section plus three to eight named risks. Large diffs split by
-  area. Security-sensitive packages (`vein.crypto`, `vein.web`, `vein.mime`, `vein.dom`,
+  area. Security-sensitive packages (`vein.crypto`, `vein.html`, `vein.web`, `vein.mime`, `vein.dom`,
   `vein.storage`) get a second, focused reviewer. One fix round, then a scoped re-review of the
   fix commits, then merge.
 - Merge with `--no-ff`. After the merge commit exists, a trunk verifier runs gates 1, 2, 3 and 6
@@ -101,17 +115,17 @@ concerns`.
 
 ## Process
 
-1. First commit: STATUS row → `claimed` (branch, owner).
+1. First commit: the WP note (wave 1: the lead owns STATUS, P63).
 2. WP note.
 3. Tests first; watch them fail.
 4. Implement against the contracts; never report success for an effect that did not happen.
 5. Seams: code you cannot finish because another WP owns it fails loudly naming that WP; its test
    pends naming that WP; add a hand-off line to that WP's row.
-6. Gates; then report, ledger, STATUS row → `review` with the numbers.
+6. Gates; then report (wave 1: the lead updates ledger and STATUS).
 
 ## Ledger, commits, reporting
 
-- Ledger under `## <WP>`: `Ruling: <what> — <why> — <cost if wrong>`; final gate results.
+- Wave 1 (ruling P63): rulings go in your WP note `plans/wp/<WP>.md` as `Ruling: <what> — <why> — <cost if wrong>`. The lead copies them into the ledger and updates `plans/STATUS.md` at merge; do not edit `plans/wp/ledger.md` or `plans/STATUS.md`, and put the final gate results in your report. (Wave 0 wrote the ledger directly.)
 - Conventional commits; every commit leaves the workspace green; commit after each green step.
   **Never push.** Never commit secrets.
 - **Never print the environment or any secret** (`env`, `printenv`, `.env` files).

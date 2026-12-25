@@ -1,9 +1,332 @@
 namespace vein
 
-/// Merged settings for `env`: defaults, config/app.toml, .env (development), process
-/// environment under `prefix`, decrypted credentials. Later sources win.
-// pending: WP-17
+priv const APP_TOML: str = "config/app.toml"
+priv const DOTENV: str = ".env"
+priv const CREDENTIALS_FILE: str = "config/credentials.enc"
+priv const SECTION_HINT: str = "not a section of config/app.toml: expected default, development, test or production"
+
+/// Merged settings for `env`, later sources winning:
+///
+/// 1. the `[default]` table of `<root>/config/app.toml`;
+/// 2. the table named by the environment in lower case (`[development]`, `[test]`, `[production]`);
+/// 3. `<root>/.env`, in `Development` only, when the file exists;
+/// 4. process variables named `<PREFIX>_<KEY>`, the key in upper case with `__` for a dot
+///    (`BLOG_DATABASE__URL` is `database.url`); an empty `prefix` reads none;
+/// 5. the decrypted `<root>/config/credentials.enc`, when the file exists.
+///
+/// Nested tables flatten to dotted keys. A missing `app.toml` is an empty source. A top-level
+/// table or key of `app.toml` that is not one of the four sections is reported, never ignored.
+/// `VEIN_ENV` and `VEIN_MASTER_KEY` never become settings, and neither do `secret_key_base` and
+/// `secret_key_base_previous` from any source: `key_ring` reads them from the credentials text,
+/// so `Secrets.Live` never holds them. A credentials file without a master
+/// key fails `MasterKeyMissing`; one that does not open fails `Credentials`. Every problem in
+/// the files is reported together in `Settings { issues }`; no issue holds a value, only keys
+/// and file names.
 pub fn settings(env: Env, root: str, prefix: str) -> config.Snapshot needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    assert false
-    fail .MasterKeyMissing
+    let issues = config.Error.new()
+    let loader = config.Loader.new()
+    let section = env_section(env)
+    let defaults: Vec<(str, str)> = []
+    let chosen: Vec<(str, str)> = []
+    if read_optional(root_path(root, APP_TOML), APP_TOML, mut issues)? is .Some(text) {
+        read_app_toml(text, section, mut defaults, mut chosen, mut issues)
+    }
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(defaults), "config/app.toml [default]"))
+    let chosen_label = "config/app.toml ["
+    chosen_label.push(section)
+    chosen_label.push("]")
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(chosen), chosen_label))
+    let var_prefix = variable_prefix(prefix)
+    if env == .Development {
+        if read_optional(root_path(root, DOTENV), DOTENV, mut issues)? is .Some(text) {
+            let pairs = dotenv_pairs(text, var_prefix, mut issues)
+            loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(pairs), DOTENV))
+        }
+    }
+    let from_env = environment_pairs(var_prefix, mut issues)
+    loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(from_env), "process environment"))
+    if credentials_present(root)? {
+        let key = master_key(root)?
+        let text = credentials_open(root, key) catch {
+            e => {
+                key.wipe()
+                fail e
+            }
+        }
+        key.wipe()
+        if credential_pairs(text, mut issues) is .Some(pairs) {
+            loader = loader.with_snapshot(config.Snapshot.from_pairs(without_key_bases(pairs), CREDENTIALS_FILE))
+        }
+    }
+    let snapshot = loader.finish() catch {
+        err => {
+            append_issues(mut issues, err)
+            config.Snapshot.new()
+        }
+    }
+    if !issues.is_empty() {
+        fail .Settings { issues }
+    }
+    snapshot
+}
+
+/// `root/rel`, with one slash between them.
+priv fn root_path(root: str, rel: str) -> str {
+    let out = root.clone()
+    if out.len() > 0 && !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(rel)
+    out
+}
+
+/// The text of `path`, or `None` when it does not exist. A file that cannot be read, or is not
+/// UTF-8, is an issue naming `label`.
+priv fn read_optional(path: str, label: str, mut issues: config.Error) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            let message = "could not read file: "
+            message.push(kind.message())
+            issues.push(file_issue(label, .InvalidSyntax, message))
+            .None
+        },
+        std.Malformed { .. } => {
+            issues.push(file_issue(label, .InvalidSyntax, "file is not valid UTF-8"))
+            .None
+        },
+    }
+}
+
+/// The decrypted credentials as settings pairs, flattened as `app.toml` is, or `None` with an
+/// issue (where the syntax stopped, never the text) when they are not a TOML table.
+priv fn credential_pairs(text: str, mut issues: config.Error) -> Option<Vec<(str, str)>> {
+    let doc = toml.parse(text) catch {
+        failure => {
+            issues.push(toml_syntax_issue(CREDENTIALS_FILE, failure))
+            return .None
+        }
+    }
+    if !(doc is .Table { .. }) {
+        issues.push(file_issue(CREDENTIALS_FILE, .InvalidSyntax, "invalid TOML syntax"))
+        return .None
+    }
+    let out: Vec<(str, str)> = []
+    flatten_into(move doc, "", mut out)
+    .Some(out)
+}
+
+/// `pairs` without the key bases `key_ring` reads: `secret_key_base`, `secret_key_base_previous`
+/// and its items (`secret_key_base_previous.0`, ...).
+priv fn without_key_bases(move pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in move pairs {
+        let key = pair.0.clone()
+        let dropped = key == "secret_key_base" || key == "secret_key_base_previous" || key.starts_with("secret_key_base_previous.") || key.starts_with("secret_key_base.")
+        if !dropped {
+            out.push(move pair)
+        }
+    }
+    out
+}
+
+/// Whether `config/credentials.enc` exists under `root`.
+priv fn credentials_present(root: str) -> bool needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.exists(root_path(root, CREDENTIALS_FILE)) catch {
+        e => fail io_usage(CREDENTIALS_FILE, "could not be checked", e)
+    }
+}
+
+/// An issue of `kind` about the file `label` as a whole.
+priv fn file_issue(label: str, kind: config.IssueKind, message: str) -> config.Issue {
+    config.Issue {
+        key: "",
+        kind,
+        message: message.clone(),
+        origin: .Some(config.Origin.file(label, "", Option<config.Location>.None)),
+        secret: false,
+    }
+}
+
+/// An issue about the key `key` of the file `label`. It never holds the key's value.
+priv fn key_issue(label: str, key: str, kind: config.IssueKind, message: str) -> config.Issue {
+    config.Issue {
+        key: key.clone(),
+        kind,
+        message: message.clone(),
+        origin: .Some(config.Origin.file(label, key, Option<config.Location>.None)),
+        secret: true,
+    }
+}
+
+/// The issue for TOML text in `label` that does not parse: where it stopped, never what it read.
+priv fn toml_syntax_issue(label: str, failure: toml.Error) -> config.Issue {
+    config.Issue {
+        key: "",
+        kind: .InvalidSyntax,
+        message: "invalid TOML syntax",
+        origin: .Some(config.Origin.file(label, "", config.Location.new(failure.line, failure.col))),
+        secret: false,
+    }
+}
+
+/// Moves every issue of `from` into `into`.
+priv fn append_issues(mut into: config.Error, move from: config.Error) {
+    let config.Error { issues } = move from
+    for issue in move issues {
+        into.push(move issue)
+    }
+}
+
+/// Splits `app.toml` into the `[default]` pairs and the pairs of `section`, and reports every
+/// top-level name that is not one of the four sections.
+priv fn read_app_toml(text: str, section: str, mut defaults: Vec<(str, str)>, mut chosen: Vec<(str, str)>, mut issues: config.Error) {
+    let doc = toml.parse(text) catch {
+        failure => {
+            issues.push(toml_syntax_issue(APP_TOML, failure))
+            return
+        }
+    }
+    let .Table { entries } = move doc else {
+        issues.push(file_issue(APP_TOML, .InvalidSyntax, "invalid TOML syntax"))
+        return
+    }
+    for entry in move entries {
+        let toml.Entry { key, value } = move entry
+        let known = key == "default" || key == "development" || key == "test" || key == "production"
+        if !known {
+            issues.push(key_issue(APP_TOML, key, .UnknownKey, SECTION_HINT))
+        } else if !(value is .Table { .. }) {
+            issues.push(key_issue(APP_TOML, key, .InvalidValue, "a section must be a table"))
+        } else if key == "default" {
+            flatten_into(move value, "", mut defaults)
+        } else if key == section {
+            flatten_into(move value, "", mut chosen)
+        }
+    }
+}
+
+/// Flattens `node` into `(dotted key, text)` pairs under `path`, as `config` flattens TOML:
+/// tables and arrays add a segment (`database.url`, `hosts.0`), strings keep their text,
+/// numbers are decimal, booleans `true`/`false`, dates their source spelling. The TOML parser
+/// caps nesting, so the recursion is bounded.
+priv fn flatten_into(move node: toml.Value, path: str, mut out: Vec<(str, str)>) {
+    match move node {
+        .Table { entries } => {
+            for entry in move entries {
+                let toml.Entry { key, value } = move entry
+                flatten_into(move value, child_path(path, key), mut out)
+            }
+        },
+        .Array { items } => {
+            let index: u64 = 0
+            for item in move items {
+                let segment = ""
+                segment.push_u64(index)
+                flatten_into(move item, child_path(path, segment), mut out)
+                index = index.saturating_add(1)
+            }
+        },
+        .Str { v } => out.push((path.clone(), move v)),
+        .Int { v } => {
+            let text = ""
+            std.text.push_i64(mut text, v)
+            out.push((path.clone(), text))
+        },
+        .Float { v } => {
+            let text = ""
+            std.text.push_f64_shortest(mut text, v)
+            out.push((path.clone(), text))
+        },
+        .Bool { v } => out.push((path.clone(), if v { "true" } else { "false" })),
+        .DateTime { raw, .. } => out.push((path.clone(), move raw)),
+    }
+}
+
+/// `path.segment`, or `segment` at the top.
+priv fn child_path(path: str, segment: str) -> str {
+    if path.len() == 0 { return segment.clone() }
+    let out = path.clone()
+    out.push(".")
+    out.push(segment)
+    out
+}
+
+/// What a variable name starts with for `prefix`: `BLOG` and `BLOG_` both give `BLOG_`; an empty
+/// prefix gives "", which reads no variables.
+priv fn variable_prefix(prefix: str) -> str {
+    if prefix.len() == 0 { return "" }
+    let out = prefix.clone()
+    if !out.ends_with("_") {
+        out.push("_")
+    }
+    out
+}
+
+/// The variables the kernel reads itself; they never become settings.
+priv fn reserved_variable(name: str) -> bool {
+    name == "VEIN_ENV" || name == "VEIN_MASTER_KEY"
+}
+
+/// The settings key a variable name stands for: the name without `var_prefix` (when it has it),
+/// in lower case, with `__` for a dot. `BLOG_DATABASE__URL` is `database.url`.
+priv fn setting_key(name: str, var_prefix: str) -> str {
+    let rest = if var_prefix.len() > 0 && name.starts_with(var_prefix) {
+        name.strip_prefix(var_prefix) ?? name.clone()
+    } else {
+        name.clone()
+    }
+    std.text.ascii_lower_str(rest).replace("__", ".")
+}
+
+/// The pairs of a `.env` file. Names may carry the prefix or not (`PORT` and `BLOG_PORT` are
+/// both `port`); the reserved names are skipped. A line that does not parse is an issue naming
+/// the file and line, never its text.
+priv fn dotenv_pairs(text: str, var_prefix: str, mut issues: config.Error) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let entries = config.dotenv.parse(text, DOTENV) catch {
+        err => {
+            append_issues(mut issues, err)
+            return out
+        }
+    }
+    for entry in move entries {
+        let config.dotenv.Entry { key, value, .. } = move entry
+        if reserved_variable(key) { continue }
+        let name = setting_key(key, var_prefix)
+        if name.len() == 0 { continue }
+        out.push((name, move value))
+    }
+    out
+}
+
+/// The process variables that start with `var_prefix`, as settings pairs. `std.sys.Env` lists
+/// every variable, so a variable can set a key no file names. A name or value that is not UTF-8
+/// is an issue naming the variable when its name can be read, and never its value.
+priv fn environment_pairs(var_prefix: str, mut issues: config.Error) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    if var_prefix.len() == 0 { return out }
+    for entry in std.sys.Env.vars_bytes() {
+        // A name that is not UTF-8 cannot be a settings key, nor be named in an issue.
+        let name = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        if !name.starts_with(var_prefix) || reserved_variable(name) { continue }
+        let key = setting_key(name, var_prefix)
+        if key.len() == 0 { continue }
+        let value = entry.value.to_str() catch {
+            std.Malformed { .. } => {
+                issues.push(config.Issue {
+                    key: key.clone(),
+                    kind: .InvalidValue,
+                    message: "the variable is not valid UTF-8",
+                    origin: .Some(config.Origin.env(name)),
+                    secret: true,
+                })
+                continue
+            }
+        }
+        out.push((key, value))
+    }
+    out
 }

@@ -1,0 +1,126 @@
+namespace vein.cache
+
+/// The in-process store: a bounded map of keys to bytes, least recently used first out.
+///
+/// Guarantees:
+/// - Holds at most `config.max_entries` live entries (0 is treated as 1, the most is
+///   `cache.MAX_ENTRIES`); a write past that evicts the least recently used entry.
+/// - Expiry runs on the monotonic clock (`std.sys.Clock.now()`), never the wall clock. A value
+///   written with `ttl` reads back until `ttl` has passed and misses from that instant on. A `ttl`
+///   of `None` never expires; a `ttl` of zero or less stores nothing and drops any old value.
+/// - `increment` reads, adds and writes under one lock, so concurrent increments never lose a
+///   step. The count is stored as decimal text. A missing, expired or non-numeric value counts
+///   as 0; the sum saturates at the `i64` limits. `ttl` applies only when the call creates the
+///   key; an existing key keeps its expiry.
+/// - `remove` answers whether a live entry was removed; `clear` empties this store.
+/// - Every key is stored as `config.key_prefix + key`.
+///
+/// Limits: the store lives in this process and each `provide` starts empty; nothing is shared
+/// between processes or kept across restarts.
+pub layer Store.Memory(config: Config): Store needs { std.sys.Clock } {
+    let entries: Shared<Mutex<cache.Cache<str, Vec<u8>>>> = new_store(config)
+
+    fn read(key: str) -> Option<Vec<u8>> {
+        let now = std.sys.Clock.now()
+        let k = stored_key(config, key)
+        entries.with_mutex { c => c.get_at(k, now) }
+    }
+
+    fn write(key: str, value: [u8], ttl: Option<std.time.Duration>) {
+        let now = std.sys.Clock.now()
+        let k = stored_key(config, key)
+        let bytes: Vec<u8> = copy_of(value)
+        entries.with_mutex { c => put(mut c, move k, move bytes, ttl, now) }
+    }
+
+    fn remove(key: str) -> bool {
+        let now = std.sys.Clock.now()
+        let k = stored_key(config, key)
+        entries.with_mutex { c => c.remove_at(k, now) is .Some(_) }
+    }
+
+    fn increment(key: str, by: i64, ttl: Option<std.time.Duration>) -> i64 {
+        let now = std.sys.Clock.now()
+        let k = stored_key(config, key)
+        entries.with_mutex { c => add(mut c, move k, by, ttl, now) }
+    }
+
+    fn clear() {
+        entries.with_mutex { c => c.clear() }
+    }
+}
+
+/// The key `key` is stored under: `config.key_prefix` followed by `key`.
+priv fn stored_key(config: Config, key: str) -> str {
+    "${config.key_prefix}${key}"
+}
+
+/// The locked map behind one `Store.Memory`.
+priv fn new_store(config: Config) -> Shared<Mutex<cache.Cache<str, Vec<u8>>>> {
+    Shared.new_mutex(new_entries(config))
+}
+
+/// An empty least-recently-used map of `config.max_entries`, clamped to `1..=cache.MAX_ENTRIES`.
+priv fn new_entries(config: Config) -> cache.Cache<str, Vec<u8>> {
+    let wanted = config.max_entries
+    let bounded = if wanted == 0 {
+        1
+    } else if wanted > cache.MAX_ENTRIES {
+        cache.MAX_ENTRIES
+    } else {
+        wanted
+    }
+    cache.Cache.new<str, Vec<u8>>(cache.Config { max_entries: bounded }) catch {
+        _ => {
+            // `cache` refuses only a count of 0 or above `cache.MAX_ENTRIES`; `bounded` is neither.
+            assert false
+            new_entries(Config { max_entries: 1 })
+        }
+    }
+}
+
+/// Stores `bytes` under `k` at `now`: for ever when `ttl` is `None`, for `ttl` when it is
+/// positive; a `ttl` of zero or less removes `k` instead.
+priv fn put(mut c: cache.Cache<str, Vec<u8>>, move k: str, move bytes: Vec<u8>, ttl: Option<std.time.Duration>, now: u64) {
+    let _ = match ttl {
+        .None => c.put_at(move k, move bytes, now),
+        .Some(d) => {
+            if d.ns <= 0 {
+                c.remove_at(k, now)
+            } else {
+                c.put_with_ttl(move k, move bytes, d.ns.to_u64(), now)
+            }
+        },
+    }
+}
+
+/// An owned copy of `value`.
+priv fn copy_of(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in value {
+        out.push(b)
+    }
+    out
+}
+
+/// Adds `by` to the count under `k` and answers the new count; see `Store.Memory`.
+priv fn add(mut c: cache.Cache<str, Vec<u8>>, move k: str, by: i64, ttl: Option<std.time.Duration>, now: u64) -> i64 {
+    let updated = c.with_get_mut_at(k, now) { v =>
+        let total = std.i64.saturating_add(count_of(v), by)
+        v.clear()
+        for b in std.bytes.of_str("${total}") {
+            v.push(b)
+        }
+        total
+    }
+    if updated is .Some(_) {
+        return updated ?? by
+    }
+    put(mut c, move k, std.bytes.of_str("${by}"), ttl, now)
+    by
+}
+
+/// The count `bytes` hold as decimal text, or 0 when they are not one.
+priv fn count_of(bytes: [u8]) -> i64 {
+    (try std.num.parse_i64_bytes(bytes)).ok() ?? 0
+}

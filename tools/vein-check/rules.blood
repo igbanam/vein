@@ -3,7 +3,7 @@ namespace vein_check
 
 /// Which rule a finding breaks.
 @derive(Copy, Eq, Show)
-pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice }
+pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice, KeysFixedOutsideTests, ReservedPurpose }
 
 /// One broken rule, at a repository-relative `path`.
 pub struct Finding { pub rule: Rule, pub path: str, pub detail: str }
@@ -156,6 +156,179 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// Reports uses of `Keys.Fixed` (the layer whose key is public knowledge) outside tests, and
+/// calls of `Keys.mac`, `Keys.seal`, `Keys.open` and `Keys.mac_matches` (also written
+/// `vein.crypto.Keys.…`), of `MasterKey.seal` and `MasterKey.open`, and of `vein.crypto.sign`,
+/// `encrypt`, `verify` and `decrypt`, whose first argument is a string literal starting `"vein.` outside
+/// `pkg/vein/`. `Keys.Fixed` is allowed in `*_tests.blood`, `pkg/vein/crypto/` and
+/// `pkg/vein/testing/`. Text inside `//` comments and string literals is not code; a purpose that
+/// is not a literal is not flagged (review checks that purposes are constants).
+pub fn check_key_use(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let fixed_ok = path.ends_with("_tests.blood") || path.starts_with("pkg/vein/crypto/") || path.starts_with("pkg/vein/testing/")
+    let reserved_ok = path.starts_with("pkg/vein/")
+    let line_no: u64 = 0
+    let mode: u8 = 0
+    for line in text.lines() {
+        line_no += 1
+        let kept_mode = mode
+        let code = code_of(line, false, mut mode)
+        if !fixed_ok && names_keys(code, "Keys.Fixed", true) {
+            out.push(finding(.KeysFixedOutsideTests, path, "line $line_no: Keys.Fixed has a public key; use it only in tests"))
+        }
+        if reserved_ok { continue }
+        let kept = code_of(line, true, mut kept_mode)
+        for call in ["Keys.mac(", "Keys.seal(", "Keys.open(", "Keys.mac_matches(", "MasterKey.seal(", "MasterKey.open("] {
+            let from: u64 = 0
+            while true {
+                let at = std.text.find_from(code, call, from) ?? code.len()
+                if at >= code.len() { break }
+                if keys_start(code, at) && first_arg_reserved(code, kept, at + call.len()) {
+                    out.push(finding(.ReservedPurpose, path, "line $line_no: purposes starting vein. are reserved for Vein's own formats"))
+                }
+                from = at + call.len()
+            }
+        }
+        for call in ["vein.crypto.sign(", "vein.crypto.encrypt(", "vein.crypto.verify(", "vein.crypto.decrypt("] {
+            let from: u64 = 0
+            while true {
+                let at = std.text.find_from(code, call, from) ?? code.len()
+                if at >= code.len() { break }
+                let head_ok = at == 0 || (!is_ident_byte(code.byte(at - 1)) && code.byte(at - 1) != '.')
+                if head_ok && first_arg_reserved(code, kept, at + call.len()) {
+                    out.push(finding(.ReservedPurpose, path, "line $line_no: purposes starting vein. are reserved for Vein's own formats"))
+                }
+                from = at + call.len()
+            }
+        }
+    }
+    out
+}
+
+/// Pure: whether the argument starting at `arg` (after spaces) is a string literal beginning `"vein.`.
+priv fn first_arg_reserved(code: str, kept: str, arg: u64) -> bool {
+    let at = arg
+    while at < kept.len() && kept.byte(at) == ' ' { at += 1 }
+    starts_at(kept, at, "\"vein.") && at < code.len()
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+/// Pure: whether the `Keys` at byte `at` of `code` starts a name: the byte before is not an
+/// identifier byte or `.`, unless the text before it is `vein.crypto.` and that starts a name too.
+priv fn keys_start(code: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let before = code.byte(at - 1)
+    if is_ident_byte(before) { return false }
+    if before != '.' { return true }
+    let path = "vein.crypto."
+    if at < path.len() || !starts_at(code, at - path.len(), path) { return false }
+    let head = at - path.len()
+    head == 0 || (!is_ident_byte(code.byte(head - 1)) && code.byte(head - 1) != '.')
+}
+
+/// Pure: whether `code` names `needle` (`Keys.Fixed`) as the `Keys` of `vein.crypto`. With
+/// `whole_word`, the byte after the needle must not be an identifier byte (`Keys.FixedThing`).
+priv fn names_keys(code: str, needle: str, whole_word: bool) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(code, needle, from) ?? code.len()
+        if at >= code.len() { break }
+        let end = at + needle.len()
+        let after_ok = !whole_word || end >= code.len() || !is_ident_byte(code.byte(end))
+        if after_ok && keys_start(code, at) { return true }
+        from = at + needle.len()
+    }
+    false
+}
+
+priv fn starts_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() { return false }
+    for j in 0..prefix.len() {
+        if text.byte(at + j) != prefix.byte(j) { return false }
+    }
+    true
+}
+
+/// `line` without its trailing `//` comment. With `keep_strings` false, the contents of string
+/// literals are blanked to spaces (same length), so searches cannot match inside them. `mode` is
+/// the state carried from line to line: `0` code, `1` inside a `"""` block string, `2` inside a
+/// raw `r"..."` string. A char literal such as `'"'` is a char, not a string opener.
+priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
+    let out: Vec<u8> = []
+    let in_string = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if mode == 1 {
+            if starts_at(line, i, "\"\"\"") {
+                mode = 0
+                for j in 0..3 { out.push(line.byte(i + j)) }
+                i += 3
+                continue
+            }
+            out.push(if keep_strings { c } else { ' ' })
+            i += 1
+            continue
+        }
+        if mode == 2 {
+            if c == '"' {
+                mode = 0
+                out.push(c)
+            } else {
+                out.push(if keep_strings { c } else { ' ' })
+            }
+            i += 1
+            continue
+        }
+        if in_string {
+            if c == '\\' && i + 1 < line.len() {
+                out.push(if keep_strings { c } else { ' ' })
+                out.push(if keep_strings { line.byte(i + 1) } else { ' ' })
+                i += 2
+                continue
+            }
+            if c == '"' {
+                in_string = false
+                out.push(c)
+            } else {
+                out.push(if keep_strings { c } else { ' ' })
+            }
+        } else {
+            if c == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' { break }
+            if c == '\'' {
+                let width: u64 = 0
+                if i + 2 < line.len() && line.byte(i + 1) != '\\' && line.byte(i + 2) == '\'' { width = 3 }
+                if i + 3 < line.len() && line.byte(i + 1) == '\\' && line.byte(i + 3) == '\'' { width = 4 }
+                if width > 0 {
+                    for j in 0..width { out.push(line.byte(i + j)) }
+                    i += width
+                    continue
+                }
+            }
+            if c == '"' && starts_at(line, i, "\"\"\"") {
+                mode = 1
+                for j in 0..3 { out.push(line.byte(i + j)) }
+                i += 3
+                continue
+            }
+            if c == 'r' && i + 1 < line.len() && line.byte(i + 1) == '"' && (i == 0 || !is_ident_byte(line.byte(i - 1))) {
+                mode = 2
+                out.push(c)
+                out.push('"')
+                i += 2
+                continue
+            }
+            if c == '"' { in_string = true }
+            out.push(c)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// The function names used after each `prefix` in `line`: called, or named as a value. A name whose

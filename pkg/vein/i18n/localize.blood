@@ -1,0 +1,197 @@
+namespace vein.i18n
+
+/// The date `d` written with the pattern named `format` (a name, never a pattern itself).
+///
+/// The pattern is the current locale's `date.formats.<format>` (fallbacks walked), else the
+/// built-in English one (`default` is `%Y-%m-%d`, `short` is `%-d %b`, `long` is
+/// `%A %-d %B %Y`), else the locale's `date.formats.default`, else `%Y-%m-%d`. Names come from
+/// `date.month_names.N`, `date.abbr_month_names.N` (1 to 12), `date.day_names.N`,
+/// `date.abbr_day_names.N` (0 is Sunday), `time.am` and `time.pm`, else English. Time
+/// directives read midnight. Nothing is logged.
+///
+/// Directives: `%Y` year (at least four digits), `%y` two-digit year, `%m` `%-m` month, `%d`
+/// `%-d` `%e` day (zero-padded, bare, space-padded), `%H` `%-H` 24-hour, `%I` `%-I` 12-hour,
+/// `%M` minute, `%S` second, `%p` AM or PM, `%B` `%b` month name and abbreviation, `%A` `%a`
+/// weekday name and abbreviation, `%%` a percent sign. Any other `%x` is written as it stands.
+pub fn l_date(d: std.time.Date, format: str = "default") -> str needs { Catalog, Locale } {
+    let locale = Locale.current()
+    let pattern = pattern_for(locale, "date", format)
+    let midnight = std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }
+    render(locale, pattern, midnight)
+}
+
+/// The civil date and time `t` written with the pattern named `format`, as `l_date` does.
+///
+/// The pattern is the current locale's `time.formats.<format>`, else the built-in English one
+/// (`default` is `%Y-%m-%d %H:%M:%S`, `short` is `%-I:%M %p`, `long` is `%A %-d %B %Y %H:%M`),
+/// else the locale's `time.formats.default`, else `%Y-%m-%d %H:%M:%S`. `t` is written as given,
+/// with no zone: pass `vein.zone.local(t)` for a `std.time.Timestamp` `t`, so it is shown in the
+/// reader's zone; a UTC `DateTime` passed straight in is shown as UTC. Nothing is logged.
+pub fn l_time(t: std.time.DateTime, format: str = "default") -> str needs { Catalog, Locale } {
+    let locale = Locale.current()
+    let pattern = pattern_for(locale, "time", format)
+    render(locale, pattern, t)
+}
+
+// The built-in English pattern of `kind` ("date" or "time") named `format`.
+priv fn builtin_pattern(kind: str, format: str) -> Option<str> {
+    let date = kind == "date"
+    if format == "default" {
+        return .Some(if date { "%Y-%m-%d" } else { "%Y-%m-%d %H:%M:%S" })
+    }
+    if format == "short" {
+        return .Some(if date { "%-d %b" } else { "%-I:%M %p" })
+    }
+    if format == "long" {
+        return .Some(if date { "%A %-d %B %Y" } else { "%A %-d %B %Y %H:%M" })
+    }
+    .None
+}
+
+priv fn pattern_for(locale: Tag, kind: str, format: str) -> str needs { Catalog } {
+    let base = join_key(kind, "formats")
+    if find_text(locale, join_key(base, format)) is .Some(p) {
+        return p
+    }
+    if builtin_pattern(kind, format) is .Some(p) {
+        return p
+    }
+    if find_text(locale, join_key(base, "default")) is .Some(p) {
+        return p
+    }
+    builtin_pattern(kind, "default") ?? ""
+}
+
+// A name at `<key>.<index>` in the catalogue, else `english`.
+priv fn name_at(locale: Tag, key: str, index: u64, english: str) -> str needs { Catalog } {
+    let part = std.bytes.Bytes.with_capacity(2)
+    part.push_u64(index)
+    find_text(locale, join_key(key, part.into_str_lossy())) ?? english.clone()
+}
+
+priv fn english_month(m: u64, short: bool) -> str {
+    let long: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let abbr: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let names = if short { abbr } else { long }
+    names.get_cloned(m - 1) ?? ""
+}
+
+// `day` counts from Sunday, 0.
+priv fn english_day(day: u64, short: bool) -> str {
+    let long: Vec<str> = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let abbr: Vec<str> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let names = if short { abbr } else { long }
+    names.get_cloned(day) ?? ""
+}
+
+priv fn day_from_sunday(d: std.time.Date) -> u64 {
+    match std.time.weekday(d) {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+// Appends `v` in decimal, padded on the left with `pad` to `width` characters.
+priv fn push_padded(mut out: std.bytes.Bytes, v: u64, width: u64, pad: u8) {
+    let digits: u64 = if v >= 1000 { 4 } else if v >= 100 { 3 } else if v >= 10 { 2 } else { 1 }
+    if v < 10000 {
+        loop (k: u64 = digits) {
+            if k >= width {
+                break
+            }
+            out.push_byte(pad)
+            continue(k + 1)
+        }
+    }
+    out.push_u64(v)
+}
+
+// `pattern` with each directive replaced by its field of `t`. Every offset the scan stops at
+// holds `%` or the ASCII byte after it, so every copied range lies on character boundaries.
+priv fn render(locale: Tag, pattern: str, t: std.time.DateTime) -> str needs { Catalog } {
+    let n = pattern.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    loop (i: u64 = 0, run: u64 = 0) {
+        if i >= n {
+            out.push_str_range(pattern, run, n - run)
+            break
+        }
+        if pattern.byte(i) != '%' || i + 1 >= n {
+            continue(i + 1, run)
+        }
+        let bare = pattern.byte(i + 1) == '-'
+        let at = if bare { i + 2 } else { i + 1 }
+        if at >= n {
+            continue(i + 1, run)
+        }
+        out.push_str_range(pattern, run, i - run)
+        if write_directive(mut out, locale, pattern.byte(at), bare, t) {
+            continue(at + 1, at + 1)
+        }
+        // Not a directive: the text before it is written; the `%` starts the next run.
+        continue(i + 1, i)
+    }
+    out.into_str_lossy()
+}
+
+// Appends the field directive `c` names (`bare` after `%-`), answering false when `c` is not a
+// directive (in which case nothing is appended).
+priv fn write_directive(mut out: std.bytes.Bytes, locale: Tag, c: u8, bare: bool, t: std.time.DateTime) -> bool needs { Catalog } {
+    let d = t.date
+    let month = d.month.to_u64()
+    let day = d.day.to_u64()
+    let hour = t.time.hour.to_u64()
+    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let pad: u64 = if bare { 1 } else { 2 }
+    if bare && !(c == 'm' || c == 'd' || c == 'H' || c == 'I') {
+        return false
+    }
+    if c == 'Y' {
+        let y = d.year.to_i64()
+        if y < 0 {
+            out.push_byte('-')
+        }
+        push_padded(mut out, magnitude(y), 4, '0')
+    } else if c == 'y' {
+        let y = d.year.to_i64()
+        push_padded(mut out, (((y % 100) + 100) % 100).to_u64(), 2, '0')
+    } else if c == 'm' {
+        push_padded(mut out, month, pad, '0')
+    } else if c == 'd' {
+        push_padded(mut out, day, pad, '0')
+    } else if c == 'e' {
+        push_padded(mut out, day, 2, ' ')
+    } else if c == 'H' {
+        push_padded(mut out, hour, pad, '0')
+    } else if c == 'I' {
+        push_padded(mut out, h12, pad, '0')
+    } else if c == 'M' {
+        push_padded(mut out, t.time.minute.to_u64(), 2, '0')
+    } else if c == 'S' {
+        push_padded(mut out, t.time.second.to_u64(), 2, '0')
+    } else if c == 'p' {
+        let pm = hour >= 12
+        let name = find_text(locale, if pm { "time.pm" } else { "time.am" }) ?? (if pm { "PM" } else { "AM" })
+        out.push_str(name)
+    } else if c == 'B' {
+        out.push_str(name_at(locale, "date.month_names", month, english_month(month, false)))
+    } else if c == 'b' {
+        out.push_str(name_at(locale, "date.abbr_month_names", month, english_month(month, true)))
+    } else if c == 'A' {
+        let wd = day_from_sunday(d)
+        out.push_str(name_at(locale, "date.day_names", wd, english_day(wd, false)))
+    } else if c == 'a' {
+        let wd = day_from_sunday(d)
+        out.push_str(name_at(locale, "date.abbr_day_names", wd, english_day(wd, true)))
+    } else if c == '%' {
+        out.push_byte('%')
+    } else {
+        return false
+    }
+    true
+}

@@ -1,0 +1,167 @@
+namespace vein.crypto
+
+// Subkey derivation and the sealed-bytes format, shared by the `Keys` layers and `MasterKey`.
+//
+// prk           = HKDF-SHA-256-Extract(salt "vein.crypto/v1", master key)
+// mac key       = HKDF-SHA-256-Expand(prk, "mac/" + purpose, 32)
+// sealing key   = HKDF-SHA-256-Expand(prk, "seal/" + purpose, 32)
+// sealed bytes  = 0x01, 12-byte nonce, AES-256-GCM ciphertext, 16-byte tag
+// GCM's AAD     = 0x01 ++ caller's associated data
+//
+// The version byte is authenticated, not only checked: it is the first byte of GCM's associated
+// data, so sealed bytes made for one format version never open as another, even if a later
+// version keeps the same layout and keys. A changed version byte is `Malformed` today (no other
+// version exists); were it accepted, the tag would still fail.
+//
+// Nonces are 96 random bits. After about 2^32 seals under one (key, purpose) the chance of a
+// repeated nonce, which breaks AES-GCM, stops being negligible: rotate keys well before that.
+
+priv const SEAL_VERSION: u8 = 1
+priv const NONCE_LEN: u64 = 12
+priv const TAG_LEN: u64 = 16
+/// Version byte, nonce and tag: the shortest sealed bytes (an empty plaintext).
+priv const SEAL_HEADER_LEN: u64 = 29
+
+/// One pseudo-random key (`prk`) per master key, in rotation order: the first signs and seals,
+/// every entry verifies and opens. The master keys are wiped once their `prk` is derived.
+/// Its operations are free functions, not methods: on 0.0.22 a layer body does not resolve a
+/// method defined in another file (plans/upstream.md).
+priv struct KeyRing {
+    priv prks: Vec<[u8; 32]>
+}
+
+/// Moves `secrets` into a ring, wiping each master key. An empty list is a programming error
+/// and traps.
+priv fn key_ring(move secrets: Vec<MasterKey>) -> KeyRing {
+    assert !secrets.is_empty()
+    let prks: Vec<[u8; 32]> = []
+    secrets.drain_with { move k =>
+        prks.push(prk_of(k))
+        k.wipe()
+    }
+    KeyRing { prks: prks }
+}
+
+/// The ring's first `prk`: the one that signs and seals.
+priv fn first_prk(r: KeyRing) -> [u8; 32] {
+    let .Some(prk) = r.prks.get_cloned(0) else {
+        assert false
+        return [0; 32]
+    }
+    prk
+}
+
+/// HMAC-SHA-256 of `data` under the first entry's MAC key for `purpose`.
+priv fn ring_mac(r: KeyRing, purpose: str, data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(subkey(first_prk(r), "mac/", purpose), data)
+}
+
+/// True when `tag` is the MAC of `data` under any entry. Every entry is compared, in constant
+/// time, whatever an earlier comparison answered.
+priv fn ring_mac_matches(r: KeyRing, purpose: str, data: [u8], tag: [u8]) -> bool {
+    let matched = false
+    for prk in r.prks {
+        let expected = std.crypto.hmac_sha256(subkey(prk, "mac/", purpose), data)
+        let same = std.crypto.ct_eq(tag, expected)
+        matched = same || matched
+    }
+    matched
+}
+
+/// The first entry's sealing key for `purpose`.
+priv fn ring_sealing_key(r: KeyRing, purpose: str) -> Vec<u8> {
+    subkey(first_prk(r), "seal/", purpose)
+}
+
+/// Opens `sealed` under each entry in turn. `Malformed` when it is not sealed bytes at all,
+/// `BadSignature` when no entry opens it.
+priv fn ring_open(r: KeyRing, purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { Error } {
+    check_sealed_shape(sealed)?
+    for prk in r.prks {
+        let opened = try open_under(subkey(prk, "seal/", purpose), sealed, aad)
+        if opened is .Ok(plain) {
+            return plain
+        }
+    }
+    fail .BadSignature
+}
+
+/// The pseudo-random key of one master key.
+priv fn prk_of(k: MasterKey) -> [u8; 32] {
+    std.crypto.hkdf_sha256_extract(std.bytes.of_str("vein.crypto/v1"), k.bytes.expose_bytes())
+}
+
+/// The 32-byte subkey of `prk` for `kind` (`"mac/"` or `"seal/"`) and `purpose`.
+priv fn subkey(prk: [u8], kind: str, purpose: str) -> Vec<u8> {
+    let info = kind.clone()
+    info.push(purpose)
+    std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(info), 32) catch {
+        _ => {
+            // 32 bytes is always within HKDF's limit; this package built the request.
+            assert false
+            []
+        }
+    }
+}
+
+/// Sealed bytes of `plain` under `key` with `nonce` (12 bytes this package chose).
+priv fn seal_under(key: [u8], nonce: [u8], plain: [u8], aad: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(SEAL_VERSION)
+    out.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key, nonce, bound_aad(aad).view_of(), plain, mut out) catch {
+        _ => {
+            // The key and nonce are this package's own; AES-GCM's length limit is 64 GiB.
+            assert false
+            ()
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `Malformed` unless `sealed` is long enough to hold a header and starts with the version byte.
+priv fn check_sealed_shape(sealed: [u8]) fails { Error } {
+    if sealed.len < SEAL_HEADER_LEN {
+        fail .Malformed
+    }
+    for b in sealed {
+        if b != SEAL_VERSION {
+            fail .Malformed
+        }
+        // Only the first byte is the version.
+        return
+    }
+}
+
+/// Opens sealed bytes whose shape `check_sealed_shape` accepted. `BadSignature` when the tag
+/// does not match.
+priv fn open_under(key: [u8], sealed: [u8], aad: [u8]) -> Vec<u8> fails { Error } {
+    check_sealed_shape(sealed)?
+    // Split by walking the bytes: no index or slice on the caller's data.
+    let nonce = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for b in sealed {
+        if at == 0 {
+            // The version byte, checked above.
+        } else if at <= NONCE_LEN {
+            nonce.push_byte(b)
+        } else {
+            body.push_byte(b)
+        }
+        at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce.view_of(), bound_aad(aad).view_of(), body.view_of(), mut out) catch {
+        _ => fail .BadSignature
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// GCM's associated data: the version byte, then the caller's associated data.
+priv fn bound_aad(aad: [u8]) -> std.bytes.Bytes {
+    let bound = std.bytes.Bytes.new()
+    bound.push_byte(SEAL_VERSION)
+    bound.push_bytes(aad)
+    bound
+}

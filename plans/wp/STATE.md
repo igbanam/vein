@@ -4,20 +4,20 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 1. Trunk
 
-- Base branch `release` (owner, 2026-12-24: versions are tags; no `main`). Wave 0 merged into `release` at `5981ff9`; last verified green `5981ff9` (2026-12-24): `blood check` ok, `blood lint pkg apps tools examples` 0 findings, `blood test` 239/239, `vein_check` exit 0 with pending 289, `vein_upstream probes` exit 0 (every probe matches its fact).
-- Toolchain: Blood 0.0.22; `blood update` at wave 0 exit reported it current.
+- Base branch `release` (versions are tags; no `main`). Wave 0 merged into `release` at `5981ff9`. Wave 1 trunk `wave-1` head `ccddec6` (the state commit follows it), last verified green (2026-12-25): `blood check` ok, `blood lint pkg apps tools examples` 0 findings, `blood test` 983/983, `vein_check` exit 0 with pending 186, probes match; fuzz 60 s across the seven parser packages clean; gate 5 refuses tape tests (upstream limit).
+- Toolchain: Blood 0.0.22; `blood update` at the wave 1 exit reported it current.
 
 ## 2. Live work
 
-None. Wave 0 (WP-00 to WP-05) is complete and merged into `release`; the owner gave the go-ahead for wave 1 and confirmed the wave 0 design changes (D8). All wave 0 worktrees and branches are removed.
+None. Wave 1 (WP-10 to WP-1B, WP-14 in two parts) is complete on `wave-1` and waiting for the owner's go-ahead (D8); after it, `wave-1` merges into `release`. No worktrees or task branches remain.
 
 ## 3. Briefs
 
-`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs are written after the owner's go-ahead.
+`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs: `plans/wp/briefs/WP-10-brief.md` to `WP-1B-brief.md` (WP-14 is `WP-14a` and `WP-14b`).
 
 ## 4. Order of work
 
-Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A after WP-10; WP-1B after WP-12. See section 7 of `docs/design/2026-12-24-vein-work-packages.md`.
+Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C after WP-20 and WP-23 (work-packages section 7). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -26,6 +26,7 @@ Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A
 - vein-check checks only workspace members (P20); checksums cover vendored scripts only (P21); `*_spec.blood` files are flagged (P28).
 - git's conflict style here is zdiff3: resolving a conflict also removes the `|||||||` line and the base text up to `=======`.
 - Upgrades follow `docs/upgrading-blood.md` at every wave end (D6).
+- Wave 1 lessons (COMMON.md): private companions callable only in their own file; layers cannot call cross-file methods; tape tests refused under gate 5; linear builders over untrusted input. Implementers keep rulings in their WP note; the lead copies them to the ledger and STATUS at merge (P63).
 
 ## 6. Open for the owner (numbered; never renumber; mark DONE, don't delete)
 
@@ -33,6 +34,7 @@ Next: wave 1 — WP-10 to WP-19 in parallel; WP-18 (the Named deriver) and WP-1A
 2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
 3. O7 — spend or time limit (none assumed).
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
+5. Wave 1 checkpoint — go-ahead for wave 2a; confirm W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse uncountable names; a `NewsIndex`-style service is an owner call for WP-38), W1-22 (`sign`/`encrypt` fail above 1 MiB), and the zone symlink limit (alias zones such as `UTC` on Linux).
 
 ## 7. Open items carried into later waves
 

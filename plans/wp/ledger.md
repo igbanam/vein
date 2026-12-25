@@ -3,6 +3,17 @@
 ## Lead
 
 - 2026-12-24: Wave 0 started on Blood 0.0.22.
+- Ruling P55: `vein.crypto.Keys` gains `fn mac_matches(purpose: str, data: [u8], tag: [u8]) -> bool`, constant time, true when `tag` is the MAC of `data` under any entry of the rotation list — `mac` answers under the first secret only, so `verify` could not accept a token signed before a rotation — cost if wrong: one more operation on every `Keys` layer.
+- Ruling P56: `vein.crypto.MasterKey.wipe(move k: MasterKey)` is the consuming call contracts 4 promised; `Keys.Live` keeps its frozen signature and moves its secrets into a plain derived ring in its first `let` step — probed on 0.0.22: a `shareable` layer whose state is `Vec<MasterKey>` is refused (`layer_service_mismatch`), the `let` form checks and runs — cost if wrong: none; the signature is unchanged.
+- Ruling P57: `vein.Env.detect()` answers `Development` when `VEIN_ENV` is unset; production is set explicitly with `VEIN_ENV=production` (owner decision, 2026-12-24; design 9.1 amended) — Blood 0.0.22 cannot read the build mode, so the build-default rule cannot be written — cost if wrong: a deployed binary started without the variable runs in development. Hand-offs: WP-39's Dockerfile and Kamal config set `VEIN_ENV=production`; WP-23's `serve` logs the environment at start, at `Warn` when it is `Development` and the address is not loopback.
+- Ruling P58: `vein.JobsCommand.Retry(JobRef)` and `Discard(JobRef)` with `pub struct JobRef { @cli.Command(positional: true) pub id: str }`; the text `all` means every failed job; `JobsCommand` loses `Copy` — `jobs retry` took no job and the kernel does not depend on `vein.job` — cost if wrong: WP-35 changes the payload. Hand-off: WP-27 adds `vein.job.Id.parse(text)`.
+- Ruling P59: `vein.zone` gains `end_of_month(t)` and `load_or_utc(name) -> time.TimeZone needs { Zones, std.Log }`; `Zones.System` keeps `needs { std.sys.Fs }` and fails `DatabaseMissing`; the fall-back to UTC with a warning is `load_or_utc` (design 9.5 amended) — the contract has a `DatabaseMissing` error, so the layer must be able to answer it — cost if wrong: a caller that wanted the silent fall-back calls `load_or_utc`.
+- Ruling P60: `vein.model.ValidateAttrs` gains `pub with: str = ""`, the path of a function `fn(value: FieldType, field: str, mut errors: Errors)` — design 9.6 promised `with:`; `with` is accepted as a field name on 0.0.22 (probed) — cost if wrong: the attribute is renamed.
+- Ruling P61: `vein.html.Builder` may gain private fields; `Builder.lit` is "literal text of the template only"; hand-off to WP-2A: `vein check` flags `Builder.lit`, `begin` and `finish` outside `gen/` and `vein.*`, as it does `raw_trusted` — the state machine needs more than a `Position` and another package cannot read a private field (design F18) — cost if wrong: none.
+- Ruling P62: WP-14 (`vein.dom`) is cut in two, WP-14a (parser, selectors, serializer) then WP-14b (sanitiser); `vein.html` joins the packages that get a second, security-focused reviewer — the sanitiser is the security boundary — cost if wrong: one extra merge.
+- Ruling P63: implementers write rulings in their own note `plans/wp/<WP>.md`; the lead copies them into this ledger and updates `plans/STATUS.md` at merge — twelve branches appending to two shared files conflicted on every merge in wave 0 — cost if wrong: lead bookkeeping per merge.
+- Ruling P64: WP-17 starts after WP-11 merges — the kernel's credentials functions call `MasterKey.open`, `seal`, `from_hex` and `from_secret`, pending until WP-11 — cost if wrong: the kernel waits for one merge.
+- 2026-12-24: Wave 1 opened on trunk `wave-1`. `verify` added as a test dependency of inflect, crypto, html, mime, dom, zone, gen and template (one lockfile line; no grant needed).
 
 ## WP-02 (Task 6: inflect, crypto, html, mime, dom, zone)
 
@@ -194,3 +205,94 @@ Each spike is a standalone package with a README holding the method and every ra
 - Ruling: `sql.FieldPatch` and `std.FieldPatch` are both real and different types at 0.0.22 (`blood show`: `sql`'s adds `.Default`), so both stay in contracts 25 and `symbols()`; contracts 25 now says which is which and names the test for each P43 direction — cost: none.
 - Lead instruction applied: contracts 25's "the owning work package adds the symbols ..." replaced by the P48 hand-off (the implementer names the symbol under "Upstream symbols" in the report; the lead adds it to contracts 25, `symbols()`, the inventory and re-records the baseline at merge); the P43 paragraph's "planned use is added by the owning work package" changed to match. `COMMON.md` is F3's; this branch does not add the rule there — cost if wrong: the two texts drift until F3's change merges.
 - Docs: `docs/upgrading-blood.md` says to re-record the pinned baseline whenever `symbols()`, the facts or the inventory change; describes the package list, grant findings, OWNER QUESTION grants, refusal-reason flips, added/removed guide topics, timed-out runs as Blocked, the pin default; lists where else the pin literal lives (AGENTS.md, COMMON.md:17 and 19, work-packages section 9 and line 30); UPGRADE.md's last checklist line now states what gate U checks — cost: none.
+
+## WP-10 (wave 1 Task 2: vein.inflect)
+
+- Rulings and known limits are in `plans/wp/WP-10.md`. Lead: the plan's round-trip property contradicted its own fixed values; narrowed to snake names with words of two bytes or more, plus a no-trap property over all text (W1-5). Plurals that differ from Rails (`octopuses`, `viruses`, no general `oes` rule) are accepted divergences; `singularize_with`/`classify_with` would be a seam change and are deferred (W1-6). Everyday std helpers are not tracked as upstream symbols (W1-4).
+- Review: approved with two Important (singular words ending -us/-is over-matched; corruptions undocumented), fixed in round 1; round 1 regressed `minibuses`, fixed in round 2. Gates: 19/19, check and lint clean, pending 0, blog 6/6.
+
+## WP-12 (wave 1 Task 4: vein.html)
+
+- Rulings, hand-offs and accepted limits are in `plans/wp/WP-12.md`. Lead: the implementer's stricter rulings accepted (W1-7): `on…`/`srcdoc` holes refused, the URL rule applies until the scheme is decided, extra raw-text elements. Security review fixes (W1-8): a literal `:` after a hole that closes a disallowed scheme drops every hole byte of the value; holes in values that load code or rebase the document are refused; svg/math depth tracked. `meta content` holes stay refused (W1-11); `vein.view`/`vein.assets` helpers build those tags (hand-off WP-25, WP-26). Design 9.4 amended.
+- Hand-off WP-2A: `vein check` flags `Builder.lit`, `begin` and `finish` outside `gen/` and `vein.*`; and a literal disallowed scheme followed by a hole (`href="javascript:${x}"`, author error).
+- Review: task review approved; security review two Important (scheme closed by a literal colon; code-loading attributes), fixed in round 1, re-review clean. Gates: 63/63, fuzz 60 s, mutations caught; gate 5 refuses tape tests (upstream.md).
+
+## WP-11 (wave 1 Task 3: vein.crypto)
+
+- Rulings, recorded golden values and mutation results are in `plans/wp/WP-11.md`. Lead: `Keys.Live` derives a plain ring in its first `let` step through the private free function `key_ring` (0.0.22 refuses a cross-file method call inside a layer; `plans/upstream.md`). Expiry at or before 1970 is stored as 1 ns (already past). Security review (W1-9, W1-10): reserved `vein.` purposes and `Keys.Fixed` are documented and gated by two `vein check` rules; formats hardened before first use — 16-byte purpose tag (24-byte token header), seal version byte bound into the AEAD associated data, `token` floor of 16 bytes, domain-separated long-password pre-hash, stored digests under 16 bytes or salts under 8 refused, framed nonce in `Keys.Fixed`.
+- Accepted limits: derived subkeys stay in memory for the layer's life; about 2^32 seals per (key, purpose) before nonce-collision risk; `from_secret` does no stretching; unknown-user timing is the caller's to flatten; two timing-only mutants (`secure_eq` with `==`, `mac_matches` short-circuit) cannot be observed by a test.
+- Review: task review approved; security review two Important, fixed in round 1, re-review clean. Gates: 58/58, fuzz about 735k cases, 14 functional mutants caught; gate 5 refuses tape tests.
+
+## WP-1A (wave 1 Task 13: vein.gen plans)
+
+- Rulings and the reserved-word table (26 words the compiler refuses as parameter names; the reviewer probed that `type`, `try`, `model` and others work as struct fields) are in `plans/wp/WP-1A.md`. Private companions `Names.of`, `Plan.empty`, `Plan.merge` delegate to free functions `names_of`, `plan_empty`, `plan_merge`, which WP-2A calls (0.0.22 limits private companions to their own file). Additions: 63-byte model names; an insert that contains the anchor is `Conflict`; the executable flag is part of "same file" when merging.
+- Deferred minors: a CRLF file whose last line is the anchor without a newline gets LF inserts; an anchor with surrounding spaces never matches; test helpers live in source files because of the companion limit.
+- Review: approved, no fix round. Gates: 58/58, fuzz 217k cases, 6 mutants caught; gate 5 refuses tape tests.
+
+## WP-18 (wave 1 Task 11: vein.model)
+
+- Ruling W1-13 (supersedes P60): `with: "path.to.fn"` cannot work on 0.0.22 (a deriver cannot turn a string into a callable). A custom check is the attribute key `validate: path.to.fn` with `fn(value: FieldType, mut errors: Errors)`; the deriver runs it last on fresh `Errors` and files its issues under the field with the new `Errors.absorb(mut e, field, move from)`. Not available on `Option` fields (the compiler refuses a function attribute on a generic field type). Contracts 10 and design 9.6 amended.
+- Implementer rulings accepted (in `plans/wp/WP-18.md`): `presence` checks the text inside `Some`; whether `min`/`max` was set is read from the attribute; extra refusals (bound outside the field's type, negative length, checks on unsupported types); trimmed `one_of`; ASCII white space. `format` compiles in the deriver and again per call.
+- Upstream symbols for the wave exit: `regex.Matcher.compile`, `regex.CompileOptions`, and the `std.meta` deriver API (`def_info`, `builder`, `str_lit`, `emit`, `ImplFn`, `attr_fn`, `named_ty`, `let_expr`, `CallArg`, `DerivePlan`) — the lead decides at the wave exit whether contracts 25 tracks `std.meta`.
+- Review: approved (the one Important was these unreported symbols, bookkeeping). Gates: 32/32, check and lint clean, pending 0, blog 6/6.
+
+## WP-14a (wave 1 Task 6: vein.dom parser, selectors, serializer)
+
+- Rulings in `plans/wp/WP-14a.md`. Lead (W1-12): the private tree accessors are free functions `root/children/tag/attrs/text_of(d, …)` (0.0.22 limits private companions to their own file); a `NodeId` from another document is rejected only with high probability (a stamp in the contract's `u32`).
+- Review: one Important — adjacent text was joined quadratically (4 MiB of `<` stalled `parse`); fixed in round 1 (one growing buffer per text node; 4M `<` under 1 s). Deferred minor: the `select` cost bound also grows with attribute entries and class bytes.
+- Gates: 34/34, fuzz 60 s, mutants caught; gate 5 refuses tape tests. The four sanitiser functions stay pending for WP-14b.
+
+## WP-17 (wave 1 Task 10: vein kernel)
+
+- Rulings and hand-offs in `plans/wp/WP-17.md` (WP-27: `vein.job.Id.parse(text)` for `JobRef`; WP-2A: generated `main` wiring; credentials text must not be kept beyond `key_ring`). P57: `VEIN_ENV` unset means Development. Implementer rulings accepted: process variables read by listing the environment (two names differing only in case collapse, order-dependent); file-system failures return `Usage` text naming the file (no I/O variant in contracts 2); a quoted dotted key colliding with a nested key keeps the later value.
+- Deferred minors: the key-file permission test depends on a 022-style umask; `.env` quoting and `export` lines are not pinned by a kernel test; decrypted text and secret strings stay as ordinary strings (Blood strings cannot be wiped).
+- Review: approved, no fix round. Gates: 49/49 kernel tests, `pkg/vein` 250/250, 5 mutants caught, blog 6/6.
+
+## WP-1B (wave 1 Task 14: vein.template)
+
+- Rulings in `plans/wp/WP-1B.md`. Owner decision: `_form.html.vein` stays refused; partials are templates like any other. Literal template text is escaped into the generated string (`"`, `\`, `$`, control bytes); code, holes and header text are the author's Blood, copied as written. The compile-time audit reads literal text in source order and does not follow code branches; the run-time builder is the second check.
+- Hand-off WP-2A: a template `admin/posts.html.vein` beside a folder `admin/posts` gives a function and a namespace with one name — untested whether Blood accepts both; the acceptance tool covers it, or `compile` refuses it later. A view taking `vein.view.Page` cannot be called until WP-25 lands `Page.new`.
+- Deferred minors: adjacent literal pieces joined by rebuilding (quadratic on a 1 MiB template of comment tags; developer input); a hole's map line is the tag's opening line; trailing `\r` in multi-line code of CRLF templates; the keyword list may over-refuse contextual words.
+- Review: approved, no fix round. Gates: 78/78, fuzz about 96k cases (found and fixed a byte above 127 bug), both mutants caught, generated units compile and render in a scratch workspace; gate 5 refuses tape tests.
+
+## WP-19 (wave 1 Task 12: vein.cache core)
+
+- Rulings in `plans/wp/WP-19.md`. For WP-36's stores to match: a `ttl` of zero or less stores nothing and drops any old value; an `increment` that creates a key with such a `ttl` answers `by` and stores nothing; `max_entries` is clamped to `cache.MAX_ENTRIES`; bytes left after unpacking a typed value read as a miss. `fetch` is not single-flight (documented).
+- Deferred minors: the clock is read before the lock (harmless today; WP-36 reads it under the lock); the key prefix is pinned only on `stored_key` (WP-36 pins it on shared stores).
+- Review: approved, no fix round. Gates: 42/42, check and lint clean, 2 guards mutation-checked, blog 6/6.
+
+## WP-16 (wave 1 Task 9: vein.zone)
+
+- Rulings in `plans/wp/WP-16.md`, accepted: day and month boundaries clamp at the `Timestamp` limits (years 1677 and 2262) instead of trapping, because contracts 8 makes them infallible; an I/O error while checking the zone folder counts as `DatabaseMissing`; the checked `time` forms are used. The zone cache lasts for one `provide` of `Zones.System` (the layer takes no arguments). The name guard's mutation is caught by "a bad name is unknown even when there is no zone folder" (the `time` loader re-checks names).
+- Hand-off WP-23 / WP-39 / WP-42: upstream refuses symlinked zone files (`O_NOFOLLOW`); on many Linux systems alias names such as `UTC` are symlinks and load as `UnknownZone` (`load_or_utc` falls back with a warning). The deployment docs and the generated Dockerfile must say so.
+- Deferred minors: `end_of_day`/`end_of_month` saturate one nanosecond apart in two overflow branches at the top of the range; the 64-zone cap and cache reuse are not tested; `ago`/`from_now` overflow paths untested.
+- Review: approved, no fix round. Gates: 52/52, property test seed 16, blog 6/6.
+
+## WP-15 (wave 1 Task 8: vein.i18n)
+
+- Rulings in `plans/wp/WP-15.md`. Lead W1-19: the built-in English `short` and `long` date and time patterns (`%-d %b`, `%A %-d %B %Y`; `%-I:%M %p`, `%A %-d %B %Y %H:%M`) are accepted as the fall-back when a locale defines no entry for the requested format; a locale's own `date.formats.<f>` always wins — cost if wrong: a locale without a `short` entry shows an English-shaped pattern with its own month names. The locale-file fuzz test calls the flattener directly (a tape test cannot provide `MemFs` on 0.0.22, `plans/upstream.md`); 23 fixed hostile files go through `load_dir`. `Tables` uses unseeded maps (developer keys, documented). `vein.i18n.Error` has no `Eq`/`Show` (contracts 9; adding one is a seam change).
+- Deferred minors: a scalar directly under a tag (`en: x`) is stored at key `en`; alias expansion is bounded at 100,000 nodes per file (about 100 MB worst case, developer files); languages without a listed rule use One/Other.
+- Review: approved, no fix round. Gates: 77/77, four fuzz tests, 7 guards mutation-checked; gate 5 refuses tape tests.
+
+## WP-14b (wave 1 Task 7: vein.dom sanitiser)
+
+- Rulings in `plans/wp/WP-14b.md`. Lead: W1-14 the CDATA row gives `]]&gt;ok` (parser and browsers end it at the first `>`); W1-15 frame, frameset, applet, portal, xmp, plaintext, noembed, noframes never kept, and `srcset`, `ping` never kept; W1-16 `class` left `Policy.basic()` (utility CSS turns it into UI redress; apps add it in their own policy); W1-17 `javascript`, `vbscript`, `data` refused even when a policy lists them, and more URL attributes checked. Sanitising twice gives the same output while the output fits the default limits; the refusal fallback writes the input as text.
+- Security review: no script-execution bypass found in about 60 probes. Fixed: parse cost grew with size times depth (implied-end stack scans; the tree builder now keeps a nearest-open map, O(1) per tag; a 240-deep, 600k-item input went from 21.8 s to 3.1 s dev, 0.29 s release).
+- Hand-off WP-25: a conformance test that `strip_tags` output goes through normal escaping, never `raw_trusted`. Accepted limits (documented): element-content-only safety; `//host` links kept; `<img src>` tracking pixels; no `rel` rewriting.
+- Gates: 80/80, four fuzz tests, 9 new mutations caught; gate 5 refuses tape tests.
+
+## WP-13 (wave 1 Task 5: vein.mime)
+
+- Rulings in `plans/wp/WP-13.md`, accepted: the boundary parameter is stripped on parse and written fresh on encode (a `Content-Type` is added if absent); a non-token multipart subtype is written as `mixed`; non-UTF-8 header bytes become U+FFFD; `encode_word` encodes ASCII containing `=?`; nesting is capped at 100 whatever `max_depth` says; `max_parts` counts across the tree; bodies over 4 GiB are `TooLarge`. The boundary search was made sub-quadratic for a part stuffed with candidates.
+- Security review (W1-18), fixed: a header whose name is not a token is not written; `decode_words` turns CR, LF and NUL into spaces; `sniff` skips a BOM, comments, DOCTYPE and an XML declaration and uses the WHATWG HTML tags, and is documented as a hint, never the XSS defence; a `--<boundary>` line inside a header block is `BadHeader`; a lone CR in a form header is `BadHeader`; a backslash before other bytes is kept in quoted strings.
+- Hand-offs: WP-24 and WP-31 serve uploads with an allow-listed stored type, `nosniff` and `attachment`; WP-28 dot-stuffs and limits line length for `7bit`/`8bit`/`binary` bodies and passes a fresh random boundary seed per message.
+- Deferred minors: a header named `--<boundary>x` in a form body is refused (prefix match fails closed); the MP3 sniff rule is loose; no fuzz covers `encode_into` (sha256 counts as a host effect on the fuzz engine).
+- Gates: 110/110, four fuzz tests, guards mutation-checked; gate 5 refuses tape tests.
+
+## Wave 1 final review and fix wave
+
+- Final review in three parts (security packages; text packages; core, tools and docs), each "Yes with fixes", no Critical. One fix wave in three disjoint areas (W1-23), re-reviewed; residual bookkeeping closed by the lead.
+- FA: the `vein.dom` tree builder prunes its name map as elements close (hash flooding through attacker element names: 20,000 colliding names 2.4 s → 0.5 s); a literal `&` after a hole closes an undecided URL scheme as disallowed (entity-encoded colon); W1-22 `sign`/`encrypt` gain `fails { Error }` and fail `Malformed` above the 1 MiB token limit (payload ceilings 786,372 and 786,376 bytes); `vein.html` limits on the public docs and `audit` reports a template that ends outside text; URL attribute lists aligned; pre-1970 clock fails closed; dots counted before splitting.
+- FB: `vein.zone.add` with only hours or nanoseconds adds a fixed length (the fold hour returned the same instant); `Zones.System` answers `UTC` without a file; a scalar under a locale tag is refused on its own file; `*` honours `q=0`; the template keyword list is the 26 words 0.0.22 refuses; `apply_edit` stays idempotent across interleaved edits at one anchor; `try`, `is`, `provide`, `recur` reserved; the settings snapshot no longer holds `secret_key_base*`; the key-file tests run under a 022 umask and skip the refusal under 077 (0.0.22 has no chmod).
+- FC: COMMON.md carries the wave's four lessons; every open hand-off is on its receiving STATUS row; contracts 2, 4, 14, 25 updated; vein-check skips block and raw strings and extends the reserved-purpose rule to the message helpers and `MasterKey.seal`/`open`.
+- W1-21 (for WP-2A): `resource`/`scaffold` refuse a name whose plural equals its singular; `controller` uses the name given.

@@ -1,0 +1,110 @@
+namespace vein.mime
+
+// Fuzz tests: every parser entry point, fed pieces of the syntax it reads mixed with raw bytes.
+
+priv fn draw_piece(mut t: std.Tape, boundary: str, mut out: std.bytes.Bytes) {
+    let k = t.pick(16)
+    if k == 0 { out.push_str("--$boundary") }
+    else if k == 1 { out.push_str("--$boundary--") }
+    else if k == 2 { out.push_str("\r\n") }
+    else if k == 3 { out.push_str("\n") }
+    else if k == 4 { out.push_str("Content-Disposition: form-data; name=\"f\"; filename=\"a\\\"b\"") }
+    else if k == 5 { out.push_str("Content-Type: multipart/mixed; boundary=$boundary") }
+    else if k == 6 { out.push_str("Content-Transfer-Encoding: base64") }
+    else if k == 7 { out.push_str("Content-Transfer-Encoding: quoted-printable") }
+    else if k == 8 { out.push_str(" \t") }
+    else if k == 9 { out.push_str(": ") }
+    else if k == 10 { out.push_str("=?UTF-8?B?w6k=?=") }
+    else if k == 11 { out.push_str("=3D=\r\n") }
+    else if k == 12 { out.push_str("\r") }
+    else { out.push_bytes(t.bytes(12)) }
+}
+
+priv fn draw_body(mut t: std.Tape, boundary: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 40)
+    for _ in 0..n { draw_piece(mut t, boundary, mut out) }
+    out.into_vec()
+}
+
+priv fn draw_limits(mut t: std.Tape) -> Limits {
+    Limits {
+        max_bytes: t.uint_span(0, 2_000),
+        max_parts: t.uint_span(0, 8),
+        max_depth: t.uint_span(0, 4),
+        max_header_bytes: t.uint_span(0, 200),
+    }
+}
+
+priv fn draw_boundary(mut t: std.Tape) -> str {
+    if t.pick(4) == 0 { return t.ascii(72) }
+    let names = ["b", "XyZ", "a b", "----x"]
+    names[t.pick(names.len())].clone()
+}
+
+// The bytes the leaves of an entity hold.
+priv fn leaf_bytes(e: Entity) -> u64 {
+    match e.content {
+        .Leaf { body } => body.len()
+        .Multipart { parts, .. } => {
+            let n: u64 = 0
+            for p in parts { n += leaf_bytes(p) }
+            n
+        }
+    }
+}
+
+// True when every part's span lies inside the body and the parts are within the limit.
+priv fn parts_fit(r: Result<Vec<Part>, Error>, body: [u8], limits: Limits) -> bool {
+    let .Ok(parts) = r else { return true }
+    if parts.len() > limits.max_parts { return false }
+    for p in parts {
+        if p.body.off.to_u64() + p.body.len.to_u64() > body.len() { return false }
+        let _ = p.disposition()
+        let _ = p.header("content-type")
+    }
+    true
+}
+
+test "fuzz: parse_multipart never traps" (seed: u64, mut t: std.Tape) {
+    let boundary = draw_boundary(mut t)
+    let body = draw_body(mut t, boundary)
+    let limits = if t.bool() { Limits {} } else { draw_limits(mut t) }
+    let r = try parse_multipart(body, boundary, limits)
+    assert parts_fit(r, body, limits)
+}
+
+test "fuzz: parse_entity never traps" (seed: u64, mut t: std.Tape) {
+    let boundary = draw_boundary(mut t)
+    let body = draw_body(mut t, boundary)
+    let limits = if t.bool() { Limits {} } else { draw_limits(mut t) }
+    let r = try parse_entity(body, limits)
+    // Decoding never makes a body larger than the bytes it came from.
+    let held = match r { .Ok(e) => leaf_bytes(e), .Err(_) => 0 }
+    assert held <= body.len()
+}
+
+test "fuzz: decode_words and quoted_printable_decode never trap" (seed: u64, mut t: std.Tape) {
+    let raw = draw_body(mut t, "b")
+    let text = std.text.from_utf8_lossy(raw)
+    let decoded = decode_words(text)
+    assert decoded.len() <= text.len() * 2
+    let r = try quoted_printable_decode(raw)
+    let held = match r { .Ok(bytes) => bytes.len(), .Err(_) => 0 }
+    assert held <= raw.len()
+    let word = encode_word(text)
+    assert decode_words(word) == spaced(text)
+}
+
+test "fuzz: boundary_of and the disposition reader never trap" (seed: u64, mut t: std.Tape) {
+    let raw = draw_body(mut t, "b")
+    let value = std.text.from_utf8_lossy(raw)
+    let found = boundary_of(value) ?? ""
+    assert found.len() <= 70
+    let prefixed = "multipart/form-data; $value"
+    let in_type = boundary_of(prefixed) ?? ""
+    assert in_type.len() <= 70
+    let part = Part { headers: [Header { name: "Content-Disposition", value: value.clone() }], body: std.bytes.Span { off: 0, len: 0 } }
+    let kind = match part.disposition() { .Some(d) => d.kind.len(), .None => 0 }
+    assert kind <= value.len()
+}

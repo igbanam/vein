@@ -1,45 +1,213 @@
 namespace vein.crypto
 
+// Signed and encrypted messages.
+//
+// body      = first 16 bytes of SHA-256(purpose), expires_at in nanoseconds since the epoch as
+//             8 big-endian bytes (0 for none), payload
+// signed    = "v1." + b64(body) + "." + b64(Keys.mac("vein.crypto.sign", "v1." + b64(body)))
+// encrypted = "v1." + b64(Keys.seal("vein.crypto.encrypt", body, []))
+//
+// b64 is URL-safe base64 without padding, decoded strictly, so a message has one spelling.
+// Reading checks, in order: shape, version and canonical base64 (`Malformed`); the MAC or the
+// seal (`BadSignature`); the purpose (`WrongPurpose`); expiry (`Expired` from the instant on).
+
+priv const SIGN_PURPOSE: str = "vein.crypto.sign"
+priv const ENCRYPT_PURPOSE: str = "vein.crypto.encrypt"
+/// Purpose tag and expiry: the bytes of a body before its payload.
+priv const BODY_HEADER_LEN: u64 = 24
+priv const PURPOSE_TAG_LEN: u64 = 16
+/// Message text longer than this is `Malformed` before it is decoded.
+priv const MAX_MESSAGE_TEXT: u64 = 1048576
+/// The least and the most entropy `token` draws.
+priv const MIN_TOKEN_BYTES: u64 = 16
+priv const MAX_TOKEN_BYTES: u64 = 1024
+
 @derive(Copy)
 pub struct SignOptions {
     pub expires_at: Option<std.time.Timestamp> = .None
 }
 
-/// URL-safe signed message: "v1.<payload>.<mac>", bound to `purpose`.
-// pending: WP-11
-pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } {
-    assert false
-    ""
+/// URL-safe signed message, "v1.<body>.<mac>", bound to `purpose`. The payload is readable by
+/// anyone who holds the text; use `encrypt` to hide it. An expiry at or before the Unix epoch
+/// is stored as one nanosecond after it, so it is already past, never "no expiry".
+///
+/// `Malformed` when the message would be longer than the 1 MiB `verify` reads: a payload of at
+/// most 786,372 bytes signs.
+pub fn sign(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error } {
+    let head = "v1."
+    head.push(b64(message_body(purpose, payload, options)))
+    let mac = Keys.mac(SIGN_PURPOSE, std.bytes.of_str(head))
+    let token = head.clone()
+    token.push(".")
+    token.push(b64(mac))
+    if token.len() > MAX_MESSAGE_TEXT {
+        fail .Malformed
+    }
+    token
 }
 
-// pending: WP-11
+/// The payload of a message `sign` made for `purpose`. `Malformed` for text that is not one
+/// (a non-canonical base64 spelling included) and for text longer than 1 MiB (1,048,576 bytes,
+/// so a payload of at most 786,372 bytes), `BadSignature` when no key in the rotation list
+/// made it, `WrongPurpose` for another purpose, `Expired` from its expiry instant on (and,
+/// for a message with an expiry, whenever the clock reads before the Unix epoch).
 pub fn verify(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error } {
-    assert false
-    []
+    if token.len() > MAX_MESSAGE_TEXT || dots_in(token) != 2 {
+        fail .Malformed
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        fail .Malformed
+    }
+    let version = parts.get_cloned(0) ?? ""
+    let body_text = parts.get_cloned(1) ?? ""
+    let mac_text = parts.get_cloned(2) ?? ""
+    if version != "v1" {
+        fail .Malformed
+    }
+    let body = unb64(body_text)?
+    let mac = unb64(mac_text)?
+    if body.len() < BODY_HEADER_LEN || mac.len() != 32 {
+        fail .Malformed
+    }
+    let head = "v1."
+    head.push(body_text)
+    if !Keys.mac_matches(SIGN_PURPOSE, std.bytes.of_str(head), mac) {
+        fail .BadSignature
+    }
+    open_body(purpose, body)?
 }
 
-/// URL-safe encrypted message, bound to `purpose`.
-// pending: WP-11
-pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } {
-    assert false
-    ""
+/// URL-safe encrypted message, "v1.<sealed body>", bound to `purpose`. The payload is hidden
+/// and authenticated.
+///
+/// `Malformed` when the message would be longer than the 1 MiB `decrypt` reads: a payload of at
+/// most 786,376 bytes encrypts.
+pub fn encrypt(purpose: str, payload: [u8], options: SignOptions = SignOptions {}) -> str needs { Keys } fails { Error } {
+    let sealed = Keys.seal(ENCRYPT_PURPOSE, message_body(purpose, payload, options), [])
+    let token = "v1."
+    token.push(b64(sealed))
+    if token.len() > MAX_MESSAGE_TEXT {
+        fail .Malformed
+    }
+    token
 }
 
-// pending: WP-11
+/// The payload of a message `encrypt` made for `purpose`, with the same answers as `verify`.
+/// Text longer than 1 MiB (1,048,576 bytes, so a payload of at most 786,376 bytes) is
+/// `Malformed`.
 pub fn decrypt(purpose: str, token: str) -> Vec<u8> needs { Keys, std.sys.Clock } fails { Error } {
-    assert false
-    []
+    if token.len() > MAX_MESSAGE_TEXT || dots_in(token) != 1 {
+        fail .Malformed
+    }
+    let parts = token.split(".")
+    if parts.len() != 2 {
+        fail .Malformed
+    }
+    let version = parts.get_cloned(0) ?? ""
+    let sealed_text = parts.get_cloned(1) ?? ""
+    if version != "v1" {
+        fail .Malformed
+    }
+    let sealed = unb64(sealed_text)?
+    let body = Keys.open(ENCRYPT_PURPOSE, sealed, [])?
+    if body.len() < BODY_HEADER_LEN {
+        fail .Malformed
+    }
+    open_body(purpose, body)?
 }
 
-/// A random URL-safe token with `bytes` bytes of entropy.
-// pending: WP-11
+/// A random URL-safe token with `bytes` bytes of entropy, clamped to 16 to 1024: `token(0)`
+/// still carries 16 bytes.
 pub fn token(bytes: u64 = 32) -> str needs { Keys } {
-    assert false
-    ""
+    b64(Keys.random(std.num.clamp(bytes, MIN_TOKEN_BYTES, MAX_TOKEN_BYTES)))
 }
 
-// pending: WP-11
+/// Whether `a` and `b` hold the same bytes, without an early exit on the first difference.
+/// When one side is secret, pass the untrusted input as `a`.
 pub fn secure_eq(a: [u8], b: [u8]) -> bool {
-    assert false
-    false
+    std.crypto.ct_eq(a, b)
+}
+
+/// The purpose tag, the expiry and the payload.
+priv fn message_body(purpose: str, payload: [u8], options: SignOptions) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(purpose_tag(purpose))
+    body.push_u64_be(expiry_field(options.expires_at))
+    body.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move body)
+}
+
+/// The first 16 bytes of SHA-256 of `purpose`.
+priv fn purpose_tag(purpose: str) -> Vec<u8> {
+    let digest = std.crypto.sha256(std.bytes.of_str(purpose))
+    let tag: Vec<u8> = []
+    for b in digest {
+        if tag.len() < PURPOSE_TAG_LEN {
+            tag.push(b)
+        }
+    }
+    tag
+}
+
+/// The stored expiry: 0 for none, else nanoseconds since the epoch, at least 1.
+priv fn expiry_field(expires_at: Option<std.time.Timestamp>) -> u64 {
+    let .Some(at) = expires_at else { return 0 }
+    if at.ns <= 0 {
+        return 1
+    }
+    at.ns.to_u64()
+}
+
+/// The payload of an authenticated body, after its purpose and expiry are checked.
+priv fn open_body(purpose: str, body: [u8]) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let tag = purpose_tag(purpose)
+    let stored_tag: Vec<u8> = []
+    let expiry: u64 = 0
+    let payload: Vec<u8> = []
+    let at: u64 = 0
+    for b in body {
+        if at < PURPOSE_TAG_LEN {
+            stored_tag.push(b)
+        } else if at < BODY_HEADER_LEN {
+            // Eight bytes shift through a `u64`, high byte first; nothing is shifted out.
+            expiry = (expiry << 8) | b.to_u64()
+        } else {
+            payload.push(b)
+        }
+        at += 1
+    }
+    if !std.crypto.ct_eq(stored_tag, tag) {
+        fail .WrongPurpose
+    }
+    if expiry != 0 && expired(expiry) {
+        fail .Expired
+    }
+    payload
+}
+
+/// True when the clock reads `expiry` (nanoseconds since the epoch) or later.
+priv fn expired(expiry: u64) -> bool needs { std.sys.Clock } {
+    expired_at(std.sys.Clock.wall(), expiry)
+}
+
+/// True when `now` is at or after `expiry`, and whenever `now` is before the epoch: a clock that
+/// cannot be right fails closed.
+priv fn expired_at(now: std.time.Timestamp, expiry: u64) -> bool {
+    if now.ns < 0 {
+        return true
+    }
+    now.ns.to_u64() >= expiry
+}
+
+/// The number of `.` bytes in `text`, counted before it is split, so text of many dots costs no
+/// allocation.
+priv fn dots_in(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            n += 1
+        }
+    }
+    n
 }

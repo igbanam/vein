@@ -1,0 +1,95 @@
+namespace vein.dom
+
+// Reads every accessor on every node of `d`, so a trap anywhere in them fails the fuzz test.
+priv fn check_every_read(d: Document) -> bool {
+    let html = d.to_html()
+    let all = (try d.select("*")).ok() ?? []
+    let seen: u64 = 0
+    let stack: Vec<NodeId> = [root(d)]
+    while (try stack.pop()).ok() is .Some(node) {
+        seen += 1
+        let _ = d.text(node)
+        let _ = d.attr(node, "class")
+        let _ = tag(d, node)
+        let _ = attrs(d, node)
+        let _ = text_of(d, node)
+        for child in children(d, node) {
+            stack.push(child)
+        }
+    }
+    seen >= all.len() + 1 && (html.is_empty() || seen > 1)
+}
+
+test "fuzz: parse never traps" (seed: u64, mut t: std.Tape) {
+    let x = markup_draw(mut t)
+    let limits = Limits { max_bytes: t.uint_span(0, 256), max_depth: t.uint_span(0, 16) }
+    let got = try parse(x, limits)
+    if got is .Ok(d) {
+        assert check_every_read(d)
+    } else {
+        assert got.err() is .Some(.TooLarge) | .Some(.TooDeep)
+    }
+    let again = try parse_fragment(x)
+    if again is .Ok(d) {
+        assert check_every_read(d)
+    }
+}
+
+test "fuzz: select never traps on an arbitrary selector" (seed: u64, mut t: std.Tape) {
+    let d = parse("<div id=a class=\"x y\"><p data-k=v>1</p><ul><li>2<li><b>3</b></ul></div>")?
+    let css = if t.bool() { t.utf8(40) } else { selector_draw(mut t) }
+    let got = try d.select(css)
+    if got is .Ok(ids) {
+        assert ids.len() <= 6
+    } else {
+        assert got.err() is .Some(.BadSelector)
+    }
+}
+
+test "fuzz: a node id from another document answers nothing" (seed: u64, mut t: std.Tape) {
+    let a = markup_draw(mut t)
+    let b = markup_draw(mut t)
+    t.assume(a != b)
+    let da = parse(a)?
+    let db = parse(b)?
+    let ids: Vec<NodeId> = [root(da)]
+    let k: u64 = 0
+    while k < ids.len() {
+        let next = if ids.get_view(k) is .Some(id) { children(da, id) } else { [] }
+        for child in next {
+            ids.push(child)
+        }
+        k += 1
+    }
+    for id in ids {
+        assert db.text(id) == ""
+        assert db.attr(id, "class") is .None
+        assert tag(db, id) is .None
+        assert text_of(db, id) is .None
+        assert children(db, id).len() == 0
+        assert attrs(db, id).len() == 0
+    }
+}
+
+// A selector built from pieces of the grammar and the characters around it.
+priv fn selector_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "p", "div", "li", "b", "*", "#a", ".x", ".y", "[data-k]", "[data-k=v]", "[class='x y']",
+        " ", ">", " > ", "[", "]", "=", "\"", "'", "#", ".", ",", ":", "+", "~", "é",
+    ]
+    let n = t.uint_span(0, 12)
+    let out = ""
+    for _ in 0..n {
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+test "fuzz: sanitize and strip_tags never trap" (seed: u64, mut t: std.Tape) {
+    let x = if t.bool() { t.utf8(96) } else { danger_draw(mut t) }
+    assert holds_for(x, Policy.basic())
+    let _ = strip_tags(x)
+}

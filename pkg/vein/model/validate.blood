@@ -5,25 +5,295 @@ pub struct ValidateAttrs {
     pub presence: bool = false
     pub min: i64 = -1
     pub max: i64 = -1
+    /// A `regex` pattern. It is compiled once inside the deriver, so a bad pattern refuses the
+    /// derive, and compiled again on every `validate` call, a per-call cost (a compiled `Matcher`
+    /// cannot be written into emitted code).
     pub format: str = ""
     /// Comma-separated.
     pub one_of: str = ""
-    // with: a function `fn(value: FieldType, field: str, mut errors: Errors)`
 }
 
-@deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
+/// Checks a value, adding an issue to `errors` for each broken rule.
+///
+/// `@derive(vein.model.Validate)` reads `@vein.model.Validate(...)` on each field, in declaration
+/// order, and emits that field's checks in the order `presence`, `min`/`max`, `format`, `one_of`, `validate`.
+/// On a `str` field `min` and `max` are lengths in characters; on an integer field they are an
+/// inclusive range, and an unset end is the type's limit. `format` and `one_of` are for `str`
+/// fields only. On an `Option` field `presence` adds `Blank` for `None`, and every other check is
+/// skipped for `None`. A `format` pattern is compiled once inside the deriver, so a pattern that
+/// does not compile refuses the derive with the compiler's reason; the emitted code compiles it
+/// again on each `validate` call.
+///
+/// A custom check is `@vein.model.Validate(validate: path.to.fn)` with
+/// `fn(value: FieldType, mut errors: Errors)` (ruling W1-13); the key is the trait function's
+/// name, so the compiler checks the function's arity and it is not a field of `ValidateAttrs`.
+/// The function gets fresh `Errors`, and every issue it adds is filed under the attributed
+/// field with `Errors.absorb`, whatever field the function named.
+/// On 0.0.22 the compiler refuses a function attribute on a field of generic type such as
+/// `Option<str>` ("generic attribute named type") before the deriver runs, so `validate:` is
+/// for non-generic fields.
+@deriver(
+    vein.model.derive_validate,
+    attrs: vein.model.ValidateAttrs,
+    uses: [
+        std.Option,
+        vein.model.Kind,
+        vein.model.Errors,
+        vein.model.Errors.new,
+        vein.model.Errors.absorb,
+        vein.model.Errors.insert,
+        vein.model.Errors.presence,
+        vein.model.Errors.length,
+        vein.model.Errors.format,
+        vein.model.Errors.one_of,
+        regex.Matcher.compile,
+        regex.CompileOptions,
+    ],
+)
 pub trait Validate {
     fn validate(x: Self, mut errors: Errors)
 }
 
-// pending: WP-18
+/// Runs `validate` on fresh `Errors`; fails `Invalid` with them when any issue was added.
 pub fn check<T: Validate>(x: T) fails { Invalid } {
-    assert false
+    let errors = Errors.new()
+    Validate.validate(x, mut errors)
+    if !errors.is_empty() { fail Invalid { errors } }
 }
 
-// pending: WP-18
+/// The deriver of `Validate`.
 @budget(max_steps: 500000)
 pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
-    assert false
-    std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-18" }
+    try {
+        build_validate(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// One field's checks, read from its attribute and checked against its type.
+priv struct Rules {
+    presence: bool
+    has_min: bool
+    min: i64
+    has_max: bool
+    max: i64
+    format: str
+    one_of: Vec<str>
+    custom: Option<std.meta.Def>
+}
+
+/// The definitions the emitted code calls.
+priv struct Callees {
+    opt: std.meta.Def
+    kind: std.meta.Def
+    errors: std.meta.Def
+    new: std.meta.Def
+    absorb: std.meta.Def
+    insert: std.meta.Def
+    presence: std.meta.Def
+    length: std.meta.Def
+    format: std.meta.Def
+    one_of: std.meta.Def
+    compile: std.meta.Def
+    options: std.meta.Def
+}
+
+priv fn build_validate(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = struct_fields(s, "vein.model.Validate")?
+    let c = Callees {
+        opt: std.meta.declared_use(s, "std.Option")?,
+        kind: std.meta.declared_use(s, "vein.model.Kind")?,
+        errors: std.meta.declared_use(s, "vein.model.Errors")?,
+        new: std.meta.declared_use(s, "vein.model.Errors.new")?,
+        absorb: std.meta.declared_use(s, "vein.model.Errors.absorb")?,
+        insert: std.meta.declared_use(s, "vein.model.Errors.insert")?,
+        presence: std.meta.declared_use(s, "vein.model.Errors.presence")?,
+        length: std.meta.declared_use(s, "vein.model.Errors.length")?,
+        format: std.meta.declared_use(s, "vein.model.Errors.format")?,
+        one_of: std.meta.declared_use(s, "vein.model.Errors.one_of")?,
+        compile: std.meta.declared_use(s, "regex.Matcher.compile")?,
+        options: std.meta.declared_use(s, "regex.CompileOptions")?,
+    }
+    let b = std.meta.builder(s)
+    let stmts: Vec<std.meta.Expr> = []
+    for f in fields {
+        let Option.Some(rules) = read_rules(s, f)? else { continue }
+        let Option.Some(ff) = field_form(s, f.ty) else {
+            fail refuse(f.name, "vein.model.Validate cannot check this field's type; it checks `str`, integer types and `Option` of those")
+        }
+        check_rules(f.name, ff, rules)?
+        let x = std.meta.param(mut b, 0)
+        let value = std.meta.field_expr(mut b, x, f.name)
+        if ff.optional {
+            let bound: str = "vein_model_value"
+            let inner = std.meta.local(mut b, bound)
+            let some_checks = value_checks(mut b, c, f.name, ff.form, rules, inner)
+            let none_checks: Vec<std.meta.Expr> = []
+            if rules.presence { none_checks.push(add_kind(mut b, c, f.name, "Blank")) }
+            let some_body = std.meta.block_stmts(mut b, some_checks)
+            let none_body = std.meta.block_stmts(mut b, none_checks)
+            let bind = std.meta.bind_pat(mut b, bound)
+            let some_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: c.opt, variant: "Some", fields: [std.meta.PatField { name: "value", pat: bind }] })
+            let none_pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: c.opt, variant: "None", fields: [] })
+            let some_arm = std.meta.arm(mut b, some_pat, some_body)
+            let none_arm = std.meta.arm(mut b, none_pat, none_body)
+            stmts.push(std.meta.match_expr(mut b, value, [some_arm, none_arm]))
+        } else {
+            for e in value_checks(mut b, c, f.name, ff.form, rules, value) { stmts.push(e) }
+        }
+    }
+    let body = std.meta.block_stmts(mut b, stmts)
+    std.meta.emit(b, [std.meta.ImplFn { name: "validate", overflow: std.meta.OverflowMode.Default, body }])
+}
+
+/// The field's rules, or `None` when its attribute sets none.
+priv fn read_rules(s: std.meta.Schema, f: std.meta.Field) -> Option<Rules> fails { std.meta.Refused } {
+    let a = f.attrs
+    let one_of_text = std.meta.attr_str(a, "one_of", "")?
+    let one_of: Vec<str> = []
+    if std.meta.has_attr(a, "one_of")? {
+        for entry in std.text.split(one_of_text, ",") {
+            let trimmed = std.text.trim(entry)
+            if trimmed == "" { fail refuse(f.name, "`one_of` has an empty entry") }
+            one_of.push(trimmed)
+        }
+    }
+    let rules = Rules {
+        presence: std.meta.attr_bool(a, "presence")?,
+        has_min: std.meta.has_attr(a, "min")?,
+        min: std.meta.attr_int(a, "min", -1)?,
+        has_max: std.meta.has_attr(a, "max")?,
+        max: std.meta.attr_int(a, "max", -1)?,
+        format: std.meta.attr_str(a, "format", "")?,
+        one_of,
+        custom: std.meta.attr_fn(a, "validate")?,
+    }
+    let any = rules.presence || rules.has_min || rules.has_max || rules.format != "" || rules.one_of.len() > 0 || rules.custom is .Some
+    if any { .Some(rules) } else { .None }
+}
+
+/// Refuses a rule the field's type cannot take, `min > max`, and a pattern that does not compile.
+priv fn check_rules(field: str, ff: FieldForm, rules: Rules) fails { std.meta.Refused } {
+    let text = ff.form is .Text
+    if rules.presence && !text && !ff.optional {
+        fail refuse(field, "`presence` checks a `str` or an `Option` field")
+    }
+    if (rules.has_min || rules.has_max) && (ff.form is .Flag || ff.form is .Real) {
+        fail refuse(field, "`min` and `max` check a `str` length or an integer range")
+    }
+    if rules.has_min && rules.has_max && rules.min > rules.max {
+        fail refuse(field, "`min` ${rules.min} is greater than `max` ${rules.max}")
+    }
+    if text {
+        if rules.has_min && rules.min < 0 { fail refuse(field, "`min` is a length and cannot be negative") }
+        if rules.has_max && rules.max < 0 { fail refuse(field, "`max` is a length and cannot be negative") }
+    }
+    if ff.form is .Whole { kind } {
+        let (lo, hi) = whole_limits(kind)
+        if rules.has_min && (rules.min < lo || rules.min > hi) { fail refuse(field, "`min` ${rules.min} is outside the field's integer type") }
+        if rules.has_max && (rules.max < lo || rules.max > hi) { fail refuse(field, "`max` ${rules.max} is outside the field's integer type") }
+    }
+    if rules.format != "" && !text { fail refuse(field, "`format` checks a `str` field") }
+    if rules.one_of.len() > 0 && !text { fail refuse(field, "`one_of` checks a `str` field") }
+    if rules.format != "" {
+        try {
+            let _ = regex.Matcher.compile(rules.format, regex.CompileOptions {})?
+        } catch {
+            regex.Refused { why, .. } => fail refuse(field, "`format` pattern does not compile: ${why}")
+        }
+    }
+}
+
+/// The range of an integer scalar that an `i64` attribute can name.
+priv fn whole_limits(kind: std.meta.Scalar) -> (i64, i64) {
+    match kind {
+        .U8 => (0, 255)
+        .U16 => (0, 65_535)
+        .U32 => (0, 4_294_967_295)
+        .U64 => (0, i64.MAX)
+        .I8 => (-128, 127)
+        .I16 => (-32_768, 32_767)
+        .I32 => (-2_147_483_648, 2_147_483_647)
+        _ => (i64.MIN, i64.MAX)
+    }
+}
+
+/// The checks of one present value, in the order `presence`, `min`/`max`, `format`, `one_of`.
+priv fn value_checks(mut b: std.meta.Builder, c: Callees, field: str, form: Form, rules: Rules, value: std.meta.Expr) -> Vec<std.meta.Expr> {
+    let out: Vec<std.meta.Expr> = []
+    let errors = std.meta.param(mut b, 1)
+    let name = std.meta.str_lit(mut b, field)
+    if rules.presence && form is .Text {
+        out.push(std.meta.fn_call(mut b, c.presence, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(value)]))
+    }
+    if rules.has_min || rules.has_max {
+        if form is .Text {
+            let min = std.meta.u64_lit(mut b, if rules.has_min { rules.min.to_u64() } else { 0 })
+            let max = std.meta.u64_lit(mut b, if rules.has_max { rules.max.to_u64() } else { u64.MAX })
+            out.push(std.meta.fn_call(mut b, c.length, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(value), std.meta.read_arg(min), std.meta.read_arg(max)]))
+        } else {
+            let below = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: rules.min })
+            let above = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: rules.max })
+            let too_low = std.meta.bin(mut b, .Lt, value, below)
+            let too_high = std.meta.bin(mut b, .Gt, value, above)
+            let cond = if rules.has_min && rules.has_max {
+                std.meta.bin(mut b, .Or, too_low, too_high)
+            } else if rules.has_min { too_low } else { too_high }
+            let add = add_kind(mut b, c, field, "OutOfRange")
+            let nothing = std.meta.unit(mut b)
+            out.push(std.meta.if_expr(mut b, cond, add, nothing))
+        }
+    }
+    if rules.format != "" {
+        let pattern = std.meta.str_lit(mut b, rules.format)
+        let options = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: c.options, type_args: [], fields: [] })
+        let compiled = std.meta.fn_call(mut b, c.compile, [std.meta.read_arg(pattern), std.meta.read_arg(options)])
+        let matcher = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: compiled })
+        let check = std.meta.fn_call(mut b, c.format, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(value), std.meta.read_arg(matcher)])
+        let invalid = add_kind(mut b, c, field, "Invalid")
+        let wild = std.meta.wild_pat(mut b)
+        let caught = std.meta.arm(mut b, wild, invalid)
+        out.push(std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: check, arms: [caught], pass_on: false }))
+    }
+    if rules.one_of.len() > 0 {
+        let items: Vec<std.meta.ListItem> = []
+        for entry in rules.one_of {
+            let lit = std.meta.str_lit(mut b, entry)
+            items.push(std.meta.ListItem.Value { expr: lit })
+        }
+        let allowed = std.meta.push_expr(mut b, std.meta.ExprNode.List { items, clause: .None })
+        out.push(std.meta.fn_call(mut b, c.one_of, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(value), std.meta.read_arg(allowed)]))
+    }
+    if rules.custom is .Some(f) {
+        out.push(custom_check(mut b, c, field, f, value))
+    }
+    out
+}
+
+/// `errors.insert(field, Kind.<variant>)` for a unit variant.
+priv fn add_kind(mut b: std.meta.Builder, c: Callees, field: str, variant: str) -> std.meta.Expr {
+    let errors = std.meta.param(mut b, 1)
+    let name = std.meta.str_lit(mut b, field)
+    let kind = std.meta.enum_unit(mut b, c.kind, variant)
+    std.meta.fn_call(mut b, c.insert, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(kind)])
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// `{ let scratch: Errors = Errors.new(); f(value, mut scratch); errors.absorb(field, move scratch) }`.
+priv fn custom_check(mut b: std.meta.Builder, c: Callees, field: str, f: std.meta.Def, value: std.meta.Expr) -> std.meta.Expr {
+    let scratch_name: str = "vein_model_scratch"
+    let errors_ty = std.meta.named_ty(mut b, c.errors)
+    let fresh = std.meta.fn_call(mut b, c.new, [])
+    let scratch = std.meta.local(mut b, scratch_name)
+    let run = std.meta.fn_call(mut b, f, [std.meta.read_arg(value), std.meta.inout_arg(scratch)])
+    let errors = std.meta.param(mut b, 1)
+    let name = std.meta.str_lit(mut b, field)
+    let moved = std.meta.local(mut b, scratch_name)
+    let file = std.meta.fn_call(mut b, c.absorb, [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.CallArg { convention: .Move, value: moved }])
+    let body = std.meta.block_stmts(mut b, [run, file])
+    std.meta.let_expr(mut b, scratch_name, errors_ty, fresh, body)
 }

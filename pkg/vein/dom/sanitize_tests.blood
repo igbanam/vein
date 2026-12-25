@@ -1,0 +1,336 @@
+namespace vein.dom
+
+test "the strict policy keeps text only" {
+    assert sanitize("<p>a <b>b</b><script>x</script></p>", Policy.strict()).as_str() == "a b"
+}
+
+test "the strict policy lists no tags, attributes or schemes" {
+    let p = Policy.strict()
+    assert p.tags.len() + p.attrs.len() + p.schemes.len() == 0
+}
+
+test "the basic policy lists the formatting, link, list and image tags" {
+    let want: Vec<str> = [
+        "a", "abbr", "address", "b", "blockquote", "br", "cite", "code", "dd", "del", "dfn", "div",
+        "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "ins", "kbd", "li",
+        "mark", "ol", "p", "pre", "s", "samp", "small", "span", "strong", "sub", "sup", "u", "ul",
+        "var",
+    ]
+    assert Policy.basic().tags == want
+}
+
+test "the basic policy lists its attributes" {
+    let want: Vec<str> = ["href", "src", "alt", "title", "width", "height", "cite", "datetime", "lang", "dir"]
+    assert Policy.basic().attrs == want
+}
+
+test "the basic policy allows http, https and mailto" {
+    let want: Vec<str> = ["http", "https", "mailto"]
+    assert Policy.basic().schemes == want
+}
+
+test "a policy cannot allow script, style attributes or event handlers" {
+    let wide = Policy { tags: ["script", "p", "form"], attrs: ["style", "onclick", "srcdoc", "class"], schemes: ["javascript", "http"] }
+    assert sanitize("<p style=\"x\" onclick=\"y\" class=\"c\">t</p><script>z</script><form>f</form>", wide).as_str() == "<p class=\"c\">t</p>f"
+}
+
+test "a policy cannot allow the other never-kept elements" {
+    let wide = Policy {
+        tags: ["style", "iframe", "object", "embed", "base", "meta", "link", "template", "noscript", "svg", "math", "b"]
+        attrs: ["formaction", "href", "src"]
+        schemes: []
+    }
+    let html = "<style>s</style><iframe>i</iframe><object>o</object><embed><base href=x><meta><link href=x><template>t</template><noscript>n</noscript><svg>v</svg><math>m</math><b formaction=x>k</b>"
+    assert sanitize(html, wide).as_str() == "<b>k</b>"
+}
+
+test "a scheme the policy lists is kept, whatever the policy's letter case" {
+    let p = Policy { tags: ["A"], attrs: ["HREF"], schemes: ["HTTP"] }
+    assert sanitize("<a href=\"http://x.example\">t</a>", p).as_str() == "<a href=\"http://x.example\">t</a>"
+}
+
+test "javascript is refused when the policy lists no schemes" {
+    let p = Policy { tags: ["a"], attrs: ["href"], schemes: [] }
+    assert sanitize("<a href=\"javascript:x\">t</a>", p).as_str() == "<a>t</a>"
+}
+
+test "a relative url is kept when the policy lists no schemes" {
+    let p = Policy { tags: ["a"], attrs: ["href"], schemes: [] }
+    assert sanitize("<a href=\"/a/b?c\">t</a>", p).as_str() == "<a href=\"/a/b?c\">t</a>"
+}
+
+test "every url attribute is checked" {
+    let p = Policy { tags: ["x"], attrs: ["href", "src", "cite", "poster", "data", "background", "action"], schemes: [] }
+    let html = "<x href=\"javascript:1\" src=\"javascript:2\" cite=\"javascript:3\" poster=\"javascript:4\" data=\"javascript:5\" background=\"javascript:6\" action=\"javascript:7\">t</x>"
+    assert sanitize(html, p).as_str() == "<x>t</x>"
+}
+
+test "a name with characters outside letters, digits and - _ : . is never written" {
+    let p = Policy { tags: ["b\"x", "b"], attrs: ["x\"y", "title"], schemes: [] }
+    assert sanitize("<b\"x>t</b\"x><b x\"y=1 title=2>u</b>", p).as_str() == "t<b title=\"2\">u</b>"
+}
+
+test "comments are never written" {
+    let p = Policy { tags: ["b"], attrs: [], schemes: [] }
+    assert sanitize("<b><!-- c -->t</b>", p).as_str() == "<b>t</b>"
+}
+
+test "an element listed by the policy keeps its content even when that content is otherwise dropped" {
+    let p = Policy { tags: ["textarea"], attrs: [], schemes: [] }
+    assert sanitize("<textarea><b>x</b></textarea>", p).as_str() == "<textarea>&lt;b&gt;x&lt;/b&gt;</textarea>"
+}
+
+test "markup too deep to read comes back as text" {
+    // 300 nested <i> under the default depth of 256
+    let deep = nested("i", 300)
+    assert !sanitize(deep, Policy.basic()).as_str().contains("<i>")
+    assert sanitize(deep, Policy.basic()).as_str().starts_with("&lt;i&gt;")
+}
+
+test "markup too deep to read comes back as the whole input written as text" {
+    let deep = "${nested("i", 300)}\"'&"
+    assert sanitize(deep, Policy.basic()).as_str() == "${repeated("&lt;i&gt;", 300)}\"'&amp;"
+}
+
+test "markup too large to read comes back as the whole input written as text" {
+    let big = too_large()
+    assert sanitize(big, Policy.basic()).as_str().starts_with("&lt;b&gt;xxx")
+}
+
+test "markup at the depth limit is kept" {
+    let deep = nested("i", 256)
+    assert sanitize(deep, Policy.basic()).as_str() == "${deep}${closing("i", 256)}"
+}
+
+test "sanitising the output again returns it unchanged" {
+    let once = sanitize("<p><button><p>x<li>y<a href=' java&#9;script:z'>w</a>", Policy.basic()).into_str()
+    assert sanitize(once, Policy.basic()).as_str() == once
+}
+
+test "tags are stripped and references decoded" {
+    assert strip_tags("<p>a &amp; <b>b</b><script>x</script></p>") == "a & b"
+}
+
+test "strip_tags leaves out every element whose whole content is dropped" {
+    let html = "a<style>1</style><iframe>2</iframe><object>3</object><noscript>4</noscript><template>5</template><svg>6</svg><math>7</math><textarea>8</textarea><title>9</title><xmp>10</xmp><plaintext>11</plaintext>"
+    assert strip_tags(html) == "a"
+}
+
+test "strip_tags leaves out the content of noembed, noframes and select" {
+    assert strip_tags("a<noembed>1</noembed><noframes>2</noframes><select><option>3</select>b") == "ab"
+}
+
+test "strip_tags leaves out comments" {
+    assert strip_tags("a<!-- b -->c") == "ac"
+}
+
+test "strip_tags returns nothing for markup it cannot read" {
+    assert strip_tags(nested("b", 300)) == ""
+}
+
+test "strip_tags keeps text that looks like markup once decoded" {
+    assert strip_tags("&lt;script&gt;") == "<script>"
+}
+
+// `count` nested `<name>` start tags.
+priv fn nested(name: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_byte('<')
+        out.push_str(name)
+        out.push_byte('>')
+    }
+    out.into_str_lossy()
+}
+
+// Markup one byte longer than the default `max_bytes`.
+priv fn too_large() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<b>")
+    let limit = Limits {}.max_bytes
+    while out.len() <= limit {
+        out.push_byte('x')
+    }
+    out.into_str_lossy()
+}
+
+test "property: sanitised output is stable, allowed, handler-free and script-free" {
+    verify.property(seed: 15, trials: 500) { mut t =>
+        let x = danger_draw(mut t)
+        holds_for(x, Policy.basic())
+    }
+}
+
+// The four facts every output of `sanitize` keeps: sanitising it again changes nothing; read
+// back, its elements and attributes are the policy's; no attribute name starts with `on`; and it
+// holds no `<script` in any letter case.
+priv fn holds_for(x: str, p: Policy) -> bool {
+    let once = sanitize(x, p).into_str()
+    let twice = sanitize(once, p).into_str()
+    twice == once && only_allowed(once, p) && !contains_ci(once, "<script")
+}
+
+// Reads `html` and answers whether every element and attribute in it is the policy's and no
+// attribute name starts with `on`.
+priv fn only_allowed(html: str, p: Policy) -> bool {
+    let got = (try parse_fragment(html)).ok()
+    let .Some(d) = got else { return false }
+    let stack: Vec<NodeId> = [root(d)]
+    while (try stack.pop()).ok() is .Some(node) {
+        if tag(d, node) is .Some(name) {
+            if !has(p.tags, name) {
+                return false
+            }
+            for a in attrs(d, node) {
+                if !has(p.attrs, a.0) || a.0.starts_with("on") {
+                    return false
+                }
+            }
+        }
+        for child in children(d, node) {
+            stack.push(child)
+        }
+    }
+    true
+}
+
+priv fn contains_ci(s: str, word: str) -> bool {
+    for k in 0..s.len() {
+        if starts_with_ci(s, k, word) {
+            return true
+        }
+    }
+    false
+}
+
+// Text built from the fragments sanitisers are attacked with, and random letters.
+priv fn danger_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "<", ">", "\"", "'", "&", "<script", "</script>", "<svg", "<math", "on", "=", "javascript:",
+        "&#", "&colon;", "<!--", "-->", "<![CDATA[", "\t", "\n", "a", "b", "p", "i", "x", "href",
+        "src", " ", "/", ":", "img", "title", "<a ", "<b>", "</b>", "<p>", "<li>", "<button>",
+        "&#106;", "&#x09;", "1", "<pre>", "<table>", "<textarea>", "<title>", "&quot;", "&#39;",
+    ]
+    let n = t.uint_span(0, 32)
+    let out = ""
+    for _ in 0..n {
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(piece) {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+// `count` end tags `</name>`.
+priv fn closing(name: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_str("</")
+        out.push_str(name)
+        out.push_byte('>')
+    }
+    out.into_str_lossy()
+}
+
+test "a deep list of six hundred thousand items is sanitised" {
+    let out = sanitize(deep_list(600_000), Policy.basic()).into_str()
+    assert out.starts_with("<ul><li><ul><li>")
+}
+
+test "a deep list near the size limit is sanitised" {
+    let out = sanitize(deep_list(838_000), Policy.basic()).into_str()
+    assert out.starts_with("<ul><li><ul><li>")
+}
+
+test "markup too deep to read is unchanged when sanitised again" {
+    let deep = "${nested("i", 300)}a\"b'c&d<e>"
+    let once = sanitize(deep, Policy.basic()).into_str()
+    assert sanitize(once, Policy.basic()).as_str() == once
+}
+
+test "class is not in the basic policy" {
+    assert !has(Policy.basic().attrs, "class")
+}
+
+test "an app that wants class lists it in its own policy" {
+    let p = Policy { tags: ["b"], attrs: ["class"], schemes: [] }
+    assert sanitize("<b class=\"c\">t</b>", p).as_str() == "<b class=\"c\">t</b>"
+}
+
+test "a policy cannot allow frames, applets, portals or the raw-text elements" {
+    let wide = Policy {
+        tags: ["frame", "frameset", "applet", "portal", "xmp", "plaintext", "noembed", "noframes", "b"]
+        attrs: []
+        schemes: []
+    }
+    let html = "<frameset><frame src=x></frameset><applet>a</applet><portal>p</portal><xmp>1</xmp><noembed>2</noembed><noframes>3</noframes><b>k</b><plaintext>4"
+    assert sanitize(html, wide).as_str() == "ap<b>k</b>"
+}
+
+test "a policy cannot allow srcset or ping" {
+    let wide = Policy { tags: ["img", "a"], attrs: ["srcset", "ping", "alt"], schemes: [] }
+    assert sanitize("<img srcset=\"x 2x\" alt=a><a ping=\"/p\">t</a>", wide).as_str() == "<img alt=\"a\"><a>t</a>"
+}
+
+test "a policy cannot allow the javascript, vbscript or data schemes" {
+    let wide = Policy { tags: ["a"], attrs: ["href"], schemes: ["javascript", "vbscript", "data", "http"] }
+    let html = "<a href=\"javascript:x\">1</a><a href=\"vbscript:x\">2</a><a href=\"data:text/html,x\">3</a><a href=\"http://x.example\">4</a>"
+    assert sanitize(html, wide).as_str() == "<a>1</a><a>2</a><a>3</a><a href=\"http://x.example\">4</a>"
+}
+
+test "the further url attributes are checked" {
+    let p = Policy { tags: ["x"], attrs: ["xlink:href", "longdesc", "usemap", "lowsrc", "dynsrc", "manifest", "codebase", "imagesrcset", "alt"], schemes: [] }
+    let html = "<x xlink:href=\"javascript:1\" longdesc=\"javascript:2\" usemap=\"javascript:3\" lowsrc=\"javascript:4\" dynsrc=\"javascript:5\" manifest=\"javascript:6\" codebase=\"javascript:7\" imagesrcset=\"javascript:8\" alt=a>t</x>"
+    assert sanitize(html, p).as_str() == "<x alt=\"a\">t</x>"
+}
+
+test "the further url attributes keep a relative url" {
+    let p = Policy { tags: ["x"], attrs: ["longdesc", "usemap"], schemes: [] }
+    assert sanitize("<x longdesc=\"/d\" usemap=\"#m\">t</x>", p).as_str() == "<x longdesc=\"/d\" usemap=\"#m\">t</x>"
+}
+
+test "the sanitiser's two passes rest on writing then reading its own output giving the same tree" {
+    // `sanitize` returns the allowed tree written, read back and written again. Its idempotence
+    // holds because the reader gives back the same tree for markup the writer wrote; this pins
+    // that on the output of the bypass table.
+    for row in bypass_rows() {
+        let d = parse_fragment(row.1)?
+        assert (row.1.clone(), d.to_html()) == (row.1.clone(), row.1.clone())
+    }
+}
+
+test "property: strip_tags never returns text from inside a dropped-content element" {
+    verify.property(seed: 16, trials: 300) { mut t =>
+        let x = "${danger_draw(mut t)}<script>SECRET</script><style>SECRET</style><svg>SECRET</svg><title>SECRET</title><noframes>SECRET</noframes>${danger_draw(mut t)}"
+        // A drawn piece can move SECRET out of the dropped elements (`<a title=<script>`); the
+        // fact holds for every SECRET the reader leaves inside one.
+        let d = (try parse_fragment(x)).ok()
+        let outside = if d is .Some(doc) { marker_outside_dropped(doc, "SECRET") } else { false }
+        outside || !strip_tags(x).contains("SECRET")
+    }
+}
+
+// `s` written `count` times.
+priv fn repeated(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    out.into_str_lossy()
+}
+
+// Whether a text node holding `marker` lies outside every dropped-content element.
+priv fn marker_outside_dropped(d: Document, marker: str) -> bool {
+    let stack: Vec<(NodeId, bool)> = [(root(d), false)]
+    while (try stack.pop()).ok() is .Some(entry) {
+        let inside = entry.1 || (tag(d, entry.0) is .Some(name) && listed(name, DROPPED_CONTENT))
+        if !inside && text_of(d, entry.0) is .Some(text) && text.contains(marker) {
+            return true
+        }
+        for child in children(d, entry.0) {
+            stack.push((child, inside))
+        }
+    }
+    false
+}
