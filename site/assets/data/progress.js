@@ -33,7 +33,7 @@ export const WAVES = [
 export const PARITY = [
   { area: 'Core', feature: 'Environments, layered settings', vein: 'vein.Env, config loader', wave: '1', status: 'built' },
   { area: 'Core', feature: 'Encrypted credentials, credentials:fetch', vein: 'config/credentials.enc, <app> credentials fetch', wave: '1', status: 'built' },
-  { area: 'Core', feature: 'Initialisers, engines, plugins', vein: 'Explicit wiring in main.blood; a plugin is a package with layers', wave: '2', status: 'building' },
+  { area: 'Core', feature: 'Initialisers, engines, plugins', vein: 'Explicit wiring in main.blood; a plugin is a package with layers', wave: '2b', status: 'building' },
   { area: 'Core', feature: 'Console', vein: 'Scripts and db console', wave: '—', status: 'not-planned' },
   { area: 'Core', feature: 'Local CI (bin/ci)', vein: 'vein ci, config/ci.toml', wave: '3', status: 'planned' },
   { area: 'Core', feature: 'Structured event reporting', vein: 'std.Log targets', wave: '1', status: 'built' },
@@ -68,9 +68,9 @@ export const PARITY = [
   { area: 'Action Pack', feature: 'Redirects, formats, conditional GET, streaming, send_file', vein: 'vein.web helpers over http', wave: '2', status: 'built' },
   { area: 'Action Pack', feature: 'Rate limiting, host authorisation, force TLS, security headers, CSP', vein: 'Pipeline steps', wave: '2', status: 'built' },
   { area: 'Action Pack', feature: 'Markdown responses', vein: 'Format.Markdown', wave: '2', status: 'built' },
-  { area: 'Action Pack', feature: 'API-only mode, CORS, OpenAPI description', vein: 'vein new --api', wave: '2', status: 'building' },
+  { area: 'Action Pack', feature: 'API-only mode, CORS, OpenAPI description', vein: 'vein new --api', wave: '2b', status: 'building' },
 
-  { area: 'Action View', feature: 'Template files, layouts, partials', vein: '.html.vein files compiled by vein.template; hand-written functions allowed', wave: '2', status: 'building' },
+  { area: 'Action View', feature: 'Template files, layouts, partials', vein: '.html.vein files compiled by vein.template; hand-written functions allowed', wave: '2b', status: 'building' },
   { area: 'Action View', feature: 'Helpers, forms', vein: 'vein.html, vein.view', wave: '2', status: 'built' },
   { area: 'Action View', feature: 'Fragment caching', vein: 'vein.view.cached', wave: '2', status: 'built' },
   { area: 'Action View', feature: 'HTML sanitiser', vein: 'vein.dom', wave: '1', status: 'built' },
@@ -108,7 +108,7 @@ export const PARITY = [
   { area: 'Testing', feature: 'Fixtures', vein: 'Typed functions', wave: '2', status: 'built' },
   { area: 'Testing', feature: 'System tests', vein: 'Extension point', wave: 'later', status: 'later' },
 
-  { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2 · 3', status: 'building', note: 'Core in wave 2; the rest in wave 3.' },
+  { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2b · 3', status: 'building', note: 'Core in wave 2b; the rest in wave 3.' },
   { area: 'Tooling', feature: 'Dev server with reload', vein: 'vein dev', wave: '3', status: 'planned' },
   { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'planned' },
 ];

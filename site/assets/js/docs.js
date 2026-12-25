@@ -323,7 +323,14 @@ function buildPalette(slug, fromIndex) {
     if (url.pathname === location.pathname && url.hash) {
       restoreFocus = false;
       dialog.close();
-      const target = document.getElementById(decodeURIComponent(url.hash.slice(1)));
+      const raw = url.hash.slice(1);
+      let id = raw;
+      try {
+        id = decodeURIComponent(raw);
+      } catch {
+        // A malformed escape: look the id up as written.
+      }
+      const target = document.getElementById(id);
       history.pushState(null, '', url.hash);
       if (target) {
         if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
