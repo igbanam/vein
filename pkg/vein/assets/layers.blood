@@ -20,6 +20,86 @@ pub layer Manifest.Live(move table: Table): Manifest {
     }
 }
 
+/// Serves an app's sources as they are on disk, for development. `root` is the app's root:
+/// sources under `<root>/assets`, the import map at `<root>/config/importmap.toml`.
+///
+/// - `path(logical)` is `/assets/<logical>` when that source is a regular file.
+/// - `bytes("/assets/<logical>")` reads that file on every call, with its content type.
+/// - `importmap_json` and `preloads` read the import map on every call, pointing at plain
+///   `/assets/<logical>` paths. A bad import map answers an empty one (these operations cannot
+///   fail; `build` reports the error with its line).
+///
+/// Nothing is cached. Only regular files are served: no symbolic link is followed, at the file
+/// or at any folder on the way, and a name that climbs (see `climbs`) is unknown.
+pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs } {
+    fn path(logical: str) -> Option<str> {
+        if climbs(logical) { return .None }
+        let .Some(_) = dev_source(root, logical) else { return .None }
+        .Some("/assets/$logical")
+    }
+    fn bytes(served: str) -> Option<(Vec<u8>, str)> {
+        let stripped = try std.text.strip_prefix(served, "/assets/")
+        let .Ok(logical) = stripped else { return .None }
+        if climbs(logical) { return .None }
+        let .Some(file) = dev_source(root, logical) else { return .None }
+        let read = try std.sys.Fs.read(file)
+        let .Ok(data) = read else { return .None }
+        .Some((data, content_type_of(logical)))
+    }
+    fn importmap_json() -> str {
+        let map = dev_importmap(root)
+        importmap_json_of(map)
+    }
+    fn preloads() -> Vec<str> {
+        let map = dev_importmap(root)
+        map.preloads.clone()
+    }
+}
+
+// Manifest.Embedded is not declared: contracts 15 gives it `table: [Embedded]`, and 0.0.22
+// refuses a view as the state of a layer of a shareable service (layer_service_mismatch).
+// Pending a lead ruling; see plans/wp/WP-26.md.
+
+// The file `<root>/assets/<logical>` when it and every folder on the way is a real folder or
+// regular file (no symbolic link); `None` otherwise. `logical` must not climb.
+priv fn dev_source(root: str, logical: str) -> Option<str> needs { std.sys.Fs } {
+    let path = join_path(root, "assets")
+    let top = try std.sys.Fs.stat(path)
+    let .Ok(top_stat) = top else { return .None }
+    if top_stat.kind != .Dir { return .None }
+    let segments = logical.split("/")
+    let count = segments.len()
+    let index: u64 = 0
+    for segment in segments {
+        index = index + 1
+        path = join_path(path, segment)
+        let stat = try std.sys.Fs.stat(path)
+        let .Ok(st) = stat else { return .None }
+        let last = index == count
+        if last && st.kind != .File { return .None }
+        if !last && st.kind != .Dir { return .None }
+    }
+    .Some(path)
+}
+
+// The development import map: plain `/assets/<logical>` paths for the sources that exist. A
+// missing or bad import map, or an unreadable source folder, is an empty one.
+priv fn dev_importmap(root: str) -> Importmap needs { std.sys.Fs } {
+    let empty = Importmap { imports: [], preloads: [] }
+    let sources: Vec<str> = []
+    let collected = try collect_files(join_path(root, "assets"), "", 0, mut sources)
+    if collected.is_err() { return empty }
+    let files: Map<str, str> = Map.new()
+    for logical in sources { files.insert(logical.clone(), "/assets/$logical") }
+    let text = try read_importmap_text(join_path(root, "config/importmap.toml"))
+    let .Ok(toml_text) = text else { return empty }
+    let read = try read_importmap(toml_text, files)
+    match move read {
+        .Ok(map) => map,
+        .Err(_) => empty,
+    }
+}
+
 /// Whether a logical or served name is unknown to every layer: it holds a NUL or a backslash,
 /// or a segment between `/`s is empty, `.` or `..`, or starts with `.`. Names a build writes
 /// never do.
