@@ -35,8 +35,10 @@ function start(root, svg, picker, logEl) {
   const badgeText = svg.querySelector('[data-badge-text]');
   const badgeHome = badge?.getAttribute('transform') ?? '';
 
-  // The SVG becomes a group of focusable stages rather than one image.
+  // The SVG becomes a group of focusable stages rather than one image; the status line, not the
+  // static description, now says which request is shown.
   svg.setAttribute('role', 'group');
+  svg.setAttribute('aria-labelledby', 'circ-title');
   const stageEls = new Map();
   for (const s of STAGES) {
     const el = svg.querySelector(`[data-stage="${s.id}"]`);
@@ -299,7 +301,7 @@ function start(root, svg, picker, logEl) {
   current = checked instanceof HTMLInputElement ? checked.value : 'show';
   if (current !== 'show') { idle = false; choose(current); return; }
   settle('show');
-  if (statusEl) statusEl.textContent = describe('show');
+  if (statusEl && statusEl.textContent !== describe('show')) statusEl.textContent = describe('show');
   if (!reduced()) {
     nextRunAt = performance.now() + FIRST_RUN;
     wake();
