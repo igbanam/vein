@@ -1,0 +1,744 @@
+namespace vein.gen
+
+// The scaffold generator: the golden plan for `scaffold("blog", "Post", [title:str, body:str], v)`
+// (the file list, each template, the controller and its actions, the generated tests, each edit),
+// the safety of the templates' holes, and the names it refuses.
+
+/// The version every scaffold test generates at.
+priv const SC_VERSION: i64 = 20261225120000
+
+/// The fields `title:str body:str`.
+priv fn sc_post_fields() -> Vec<Field> {
+    [
+        Field { name: "title", kind: "str", nullable: false, references: .None },
+        Field { name: "body", kind: "str", nullable: false, references: .None },
+    ]
+}
+
+/// The fields of `texts`, each read by `Field.parse`; a text it refuses is left out.
+priv fn sc_fields(texts: [str]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for t in texts {
+        if (try Field.parse(t)) is .Ok(f) { out.push(f) }
+    }
+    out
+}
+
+/// The full-app scaffold of `Post title:str body:str` in `blog`; an empty plan if refused.
+priv fn sc_plan() -> Plan {
+    scaffold("blog", "Post", sc_post_fields(), SC_VERSION) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn sc_text(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// The paths of `plan`'s files, in order.
+priv fn sc_paths(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in plan.files { out.push(f.path.clone()) }
+    out
+}
+
+/// Each edit of `plan` as `path | anchor | insert`, in order.
+priv fn sc_edits(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.edits { out.push("${e.path} | ${e.anchor} | ${e.insert}") }
+    out
+}
+
+/// The operation names of the service declared in `text`: each `fn <name>(` line before the
+/// first `pub layer`, in order.
+priv fn sc_operations(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with("pub layer") { break }
+        let t = line.trim()
+        if t.starts_with("fn ") {
+            let rest = t.replace("fn ", "")
+            out.push(rest.split("(").get_cloned(0) ?? "")
+        }
+    }
+    out
+}
+
+/// Whether `name`'s scaffold is refused with `BadName { name }`.
+priv fn sc_refuses_name(name: str) -> bool {
+    match try scaffold("blog", name, sc_post_fields(), SC_VERSION) {
+        .Err(.BadName { name: n }) => n == name,
+        _ => false,
+    }
+}
+
+/// The templates a full-app scaffold writes, by path.
+priv fn sc_template_paths() -> Vec<str> {
+    [
+        "app/views/posts/index.html.vein",
+        "app/views/posts/show.html.vein",
+        "app/views/posts/new.html.vein",
+        "app/views/posts/edit.html.vein",
+        "app/views/posts/form.html.vein",
+    ]
+}
+
+/// The attributes whose value is a URL (design 9.4): a hole there is refused unless a helper
+/// (`link_to`, `button_to`, `Form.open`) writes the whole tag.
+priv fn sc_url_attributes() -> Vec<str> {
+    ["href", "src", "action", "formaction", "poster", "cite", "data", "background", "srcset", "xlink:href", "ping", "manifest", "codebase", "longdesc", "usemap", "icon"]
+}
+
+/// Each hole of a template's text (`<%= ... %>`) that stands inside a tag, but not inside a
+/// double-quoted attribute value, or inside the double-quoted value of a URL attribute or an
+/// `on...` attribute, as the text before it. Holes in element text pass, as do holes in other
+/// quoted values. Code tags (`<% %>`, `<%# %>`, `<%@ %>`) add no literal text.
+priv fn sc_unsafe_holes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let literal = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '<' && i + 1 < text.len() && text.byte(i + 1) == '%' {
+            let hole = i + 2 < text.len() && text.byte(i + 2) == '='
+            let close = i + 2
+            while close + 1 < text.len() && !(text.byte(close) == '%' && text.byte(close + 1) == '>') {
+                close += 1
+            }
+            if hole {
+                let before = literal.to_str() ?? ""
+                if !sc_hole_is_safe(before) { out.push(before) }
+            }
+            i = close + 2
+            continue
+        }
+        literal.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+/// Whether a hole after the literal text `before` is in element text, or in a double-quoted
+/// value of an attribute that is neither a URL attribute nor an `on...` handler.
+priv fn sc_hole_is_safe(before: str) -> bool {
+    let n = before.len()
+    let open: u64 = 0
+    let shut: u64 = 0
+    let quotes: u64 = 0
+    for k in 0..n {
+        let c = before.byte(k)
+        if c == '<' { open = k + 1 }
+        if c == '>' { shut = k + 1 }
+        if c == '"' && open > shut { quotes += 1 }
+        if c == '<' { quotes = 0 }
+    }
+    if open <= shut { return true }
+    if !before.ends_with("=\"") || quotes % 2 == 0 { return false }
+    let name = std.bytes.Bytes.new()
+    let start = n - 2
+    while start > 0 && before.byte(start - 1) != ' ' {
+        start -= 1
+    }
+    for k in start..(n - 2) { name.push_byte(before.byte(k)) }
+    let attr = name.to_str() ?? ""
+    !sc_url_attributes().contains(attr) && !attr.starts_with("on")
+}
+
+test "a full-app scaffold writes the model, its migration, the controller, five templates and the tests" {
+    assert sc_paths(sc_plan()) == [
+        "app/models/post.blood",
+        "db/migrate/20261225120000_create_posts.blood",
+        "app/controllers/posts.blood",
+        "app/views/posts/index.html.vein",
+        "app/views/posts/show.html.vein",
+        "app/views/posts/new.html.vein",
+        "app/views/posts/edit.html.vein",
+        "app/views/posts/form.html.vein",
+        "app/controllers/posts_tests.blood",
+    ]
+}
+
+test "the scaffold's model and migration are the model generator's" {
+    let model_files = model("blog", "Post", sc_post_fields(), SC_VERSION) ?? plan_empty()
+    assert sc_text(sc_plan(), "app/models/post.blood") == sc_text(model_files, "app/models/post.blood")
+}
+
+test "the scaffold's migration is the model generator's" {
+    let model_files = model("blog", "Post", sc_post_fields(), SC_VERSION) ?? plan_empty()
+    assert sc_text(sc_plan(), "db/migrate/20261225120000_create_posts.blood") == sc_text(model_files, "db/migrate/20261225120000_create_posts.blood")
+}
+
+test "the scaffold adds its migration and its controller at the five anchors" {
+    assert sc_edits(sc_plan()) == [
+        "db/migrations.blood | // vein:migrations | migration_20261225120000(),\n",
+        "app/site.blood | // vein:mounts | @http.mount(path: \"/posts\")\nfn posts(mut r: http.At<Posts.Routes>) -> http.Response\n\n",
+        "app/site.blood | // vein:mount-impls | fn posts(mut r: http.At<Posts.Routes>) -> http.Response { Posts.handle(mut r) }\n\n",
+        "app/site.blood | // vein:controllers | Posts.Live,\n",
+        "app/site.blood | // vein:site-needs | Posts,\n",
+    ]
+}
+
+test "the scaffold's controller answers index, new, show, edit, create, update and destroy" {
+    assert sc_operations(sc_text(sc_plan(), "app/controllers/posts.blood")) == ["index", "new", "show", "edit", "create", "update", "destroy"]
+}
+
+test "the scaffold's controller is the golden text" {
+    assert sc_text(sc_plan(), "app/controllers/posts.blood") == SC_CONTROLLER
+}
+
+test "the index template is the golden text" {
+    assert sc_text(sc_plan(), "app/views/posts/index.html.vein") == SC_INDEX
+}
+
+test "the show template is the golden text" {
+    assert sc_text(sc_plan(), "app/views/posts/show.html.vein") == SC_SHOW
+}
+
+test "the new template is the golden text" {
+    assert sc_text(sc_plan(), "app/views/posts/new.html.vein") == SC_NEW
+}
+
+test "the edit template is the golden text" {
+    assert sc_text(sc_plan(), "app/views/posts/edit.html.vein") == SC_EDIT
+}
+
+test "the form partial is the golden text" {
+    assert sc_text(sc_plan(), "app/views/posts/form.html.vein") == SC_FORM
+}
+
+test "the generated tests are the golden text" {
+    assert sc_text(sc_plan(), "app/controllers/posts_tests.blood") == SC_TESTS
+}
+
+test "no scaffold template has a hole in a tag outside a quoted value or in a url attribute" {
+    let unsafe: Vec<str> = []
+    for path in sc_template_paths() {
+        for before in sc_unsafe_holes(sc_text(sc_plan(), path)) { unsafe.push("$path: $before") }
+    }
+    assert unsafe.is_empty()
+}
+
+test "the hole check refuses an unquoted attribute hole" {
+    assert sc_unsafe_holes("<p class=<%= x %>>").len() == 1
+}
+
+test "the hole check refuses a hole in a quoted href" {
+    assert sc_unsafe_holes("<a href=\"<%= x %>\">y</a>").len() == 1
+}
+
+test "the hole check passes a hole in a quoted id and in element text" {
+    assert sc_unsafe_holes("<li id=\"<%= x %>\"><%= y %></li>").is_empty()
+}
+
+test "no scaffold template writes raw markup" {
+    let raw: u64 = 0
+    for path in sc_template_paths() {
+        if sc_text(sc_plan(), path).contains("raw_trusted") { raw += 1 }
+    }
+    assert raw == 0
+}
+
+test "the scaffold's index sets no validator of its own" {
+    assert !sc_text(sc_plan(), "app/controllers/posts.blood").contains("fresh(")
+}
+
+test "the scaffold orders the index through the model, not an order string" {
+    assert !sc_text(sc_plan(), "app/controllers/posts.blood").contains("sql.frag")
+}
+
+test "the generated tests read the not-found sentence from the app's tests, not a copy" {
+    assert sc_text(sc_plan(), "app/controllers/posts_tests.blood").contains("missing.body.contains(NOT_FOUND_MARKER)")
+}
+
+test "the generated tests declare no error page of their own" {
+    assert !sc_text(sc_plan(), "app/controllers/posts_tests.blood").contains("<!doctype")
+}
+
+test "the scaffold's notes are the model's" {
+    let model_files = model("blog", "Post", sc_post_fields(), SC_VERSION) ?? plan_empty()
+    assert sc_plan().notes == model_files.notes
+}
+
+test "the same scaffold twice is the same plan" {
+    let a = sc_plan()
+    let b = sc_plan()
+    assert sc_paths(a) == sc_paths(b) && sc_edits(a) == sc_edits(b) && sc_text(a, "app/controllers/posts.blood") == sc_text(b, "app/controllers/posts.blood")
+}
+
+test "the scaffold's site edits applied twice leave the file as applied once" {
+    let site = "    // vein:mounts\n    // vein:mount-impls\n            // vein:controllers\n        // vein:site-needs\n"
+    let once = site.clone()
+    for e in sc_plan().edits {
+        if e.path == "app/site.blood" { once = apply_edit(once, e) ?? "" }
+    }
+    let twice = once.clone()
+    for e in sc_plan().edits {
+        if e.path == "app/site.blood" { twice = apply_edit(twice, e) ?? "" }
+    }
+    assert once != site && twice == once
+}
+
+test "a scaffold refuses a name whose plural is its singular" {
+    assert sc_refuses_name("Posts")
+}
+
+test "a scaffold refuses a reserved word" {
+    assert sc_refuses_name("match")
+}
+
+test "a scaffold refuses a path for a name" {
+    assert sc_refuses_name("../x")
+}
+
+test "a scaffold refuses an empty name" {
+    assert sc_refuses_name("")
+}
+
+test "a scaffold refuses a name the app already gives a type" {
+    assert sc_refuses_name("Site")
+}
+
+test "a scaffold refuses a name its views and actions use for a value" {
+    assert sc_refuses_name("Page")
+}
+
+test "a scaffold refuses an id field" {
+    let refused = match try scaffold("blog", "Post", [Field { name: "id", kind: "i64", nullable: false, references: .None }], SC_VERSION) {
+        .Err(.BadField { text }) => text == "id:i64",
+        _ => false,
+    }
+    assert refused
+}
+
+test "a scaffold refuses a kind outside the table" {
+    let refused = match try scaffold("blog", "Post", [Field { name: "price", kind: "decimal", nullable: false, references: .None }], SC_VERSION) {
+        .Err(.BadField { text }) => text == "price:decimal",
+        _ => false,
+    }
+    assert refused
+}
+
+test "a scaffold refuses a bad app name" {
+    let refused = match try scaffold("Blog", "Post", sc_post_fields(), SC_VERSION) {
+        .Err(.BadName { name }) => name == "Blog",
+        _ => false,
+    }
+    assert refused
+}
+
+test "a scaffold of a model with no text field links each row by its id" {
+    let plan = scaffold("blog", "Counter", sc_fields(["views:i64"]), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/views/counters/index.html.vein").contains(r#"vein.view.link_to("Counter ${counter.id}", "/counters/${counter.id}")"#)
+}
+
+test "a scaffold of a model with no text field writes no blank-field test" {
+    let plan = scaffold("blog", "Counter", sc_fields(["views:i64"]), SC_VERSION) ?? plan_empty()
+    assert !sc_text(plan, "app/controllers/counters_tests.blood").contains("can't be blank")
+}
+
+test "a scaffold writes a form control for each kind and none for bytes" {
+    let plan = scaffold("blog", "Gadget", sc_fields(["name:str", "count:i32", "ok:bool", "seen_at:time", "data:bytes", "meta:json"]), SC_VERSION) ?? plan_empty()
+    let form = sc_text(plan, "app/views/gadgets/form.html.vein")
+    assert form.contains("<%= f.text_field(\"name\") %>")
+    assert form.contains("<%= f.text_field(\"count\") %>")
+    assert form.contains("<%= f.check_box(\"ok\") %>")
+    assert form.contains("<%= f.text_field(\"seen_at\") %>")
+    assert form.contains("<%= f.text_area(\"meta\") %>")
+    assert !form.contains("\"data\"")
+}
+
+/// The fields of a model with every kind a scaffold accepts.
+priv fn sc_every_kind() -> Vec<Field> {
+    sc_fields(["name:str", "note:str?", "count:i64", "small:i32", "ok:bool", "ratio:f64", "seen_at:time", "meta:json", "blob:bytes", "author:references"])
+}
+
+test "the every-kind model has ten fields" {
+    assert sc_every_kind().len() == 10
+}
+
+test "a scaffold's create test sends a value for every required field but bytes" {
+    let plan = scaffold("blog", "Gadget", sc_every_kind(), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/gadgets_tests.blood").contains(r#"let sent = b.submit("form", [("gadget[name]", "Hello"), ("gadget[count]", "1"), ("gadget[small]", "1"), ("gadget[ok]", "1"), ("gadget[ratio]", "1.5"), ("gadget[seen_at]", "0"), ("gadget[meta]", "{}"), ("gadget[author_id]", "1")])"#)
+}
+
+test "a scaffold's update test sends a value for every required field but bytes" {
+    let plan = scaffold("blog", "Gadget", sc_every_kind(), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/gadgets_tests.blood").contains(r#"let sent = b.submit("form", [("gadget[name]", "After"), ("gadget[count]", "1"),"#)
+}
+
+test "a scaffold of a model with no text field still sends its required fields" {
+    let plan = scaffold("blog", "Counter", sc_fields(["views:i64"]), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/counters_tests.blood").contains(r#"b.submit("form", [("counter[views]", "1")])"#)
+}
+
+test "a scaffold shows a time as nanoseconds and bytes as a count" {
+    let plan = scaffold("blog", "Gadget", sc_fields(["seen_at:time", "data:bytes", "when_at:time?"]), SC_VERSION) ?? plan_empty()
+    let show = sc_text(plan, "app/views/gadgets/show.html.vein")
+    assert show.contains("<dd class=\"seen_at\"><%= gadget.seen_at.ns %></dd>")
+    assert show.contains("<dd class=\"data\"><%= gadget.data.len() %> bytes</dd>")
+    assert show.contains("<dd class=\"when_at\"><% if gadget.when_at is .Some(t) { %><%= t.ns %><% } %></dd>")
+}
+
+test "a scaffold builds a time patch from the draft's nanoseconds" {
+    let plan = scaffold("blog", "Gadget", sc_fields(["name:str", "seen_at:time", "when_at:time?"]), SC_VERSION) ?? plan_empty()
+    let controller = sc_text(plan, "app/controllers/gadgets.blood")
+    assert controller.contains("seen_at: .Set(vein.record.Time { ns: draft.seen_at })")
+    assert controller.contains("when_at: .Set(if draft.when_at is .Some(ns) { .Some(vein.record.Time { ns }) } else { .None })")
+}
+
+test "a scaffold of a model whose fields all copy passes its draft without cloning it" {
+    let plan = scaffold("blog", "Counter", sc_fields(["views:i64"]), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/counters.blood").contains("match try Counter.create(draft) {")
+}
+
+test "the tests of a scaffold with a reference store their rows with foreign-key checks off" {
+    let plan = scaffold("blog", "Book", sc_fields(["title:str", "author:references"]), SC_VERSION) ?? plan_empty()
+    let tests = sc_text(plan, "app/controllers/books_tests.blood")
+    assert tests.split("        sql.exec_script(\"PRAGMA foreign_keys = OFF\")?\n").len() == 9
+}
+
+test "the tests of an api scaffold with a reference store their rows with foreign-key checks off" {
+    let plan = scaffold("blog", "Book", sc_fields(["title:str", "author:references"]), SC_VERSION, true) ?? plan_empty()
+    let tests = sc_text(plan, "app/controllers/books_tests.blood")
+    assert tests.split("        sql.exec_script(\"PRAGMA foreign_keys = OFF\")?\n").len() == 8
+}
+
+test "the tests of a scaffold with no reference leave foreign-key checks on" {
+    assert !sc_text(sc_plan(), "app/controllers/posts_tests.blood").contains("PRAGMA")
+}
+
+test "a scaffold of a two-word model uses its spaced human name in titles and flashes" {
+    let plan = scaffold("blog", "BlogPost", sc_post_fields(), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/blog_posts.blood").contains("vein.web.Flash.set(\"notice\", \"Blog post created.\")")
+}
+
+/// The golden controller of `scaffold("blog", "Post", [title:str, body:str], v)`.
+priv const SC_CONTROLLER: str = r#"// The posts controller, written by `vein generate scaffold`.
+namespace blog
+
+/// The pages under `/posts`.
+@derive(http.Api)
+pub service Posts {
+    @http.get(path: "/")
+    fn index() -> http.Response
+
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
+    @http.get(path: "/{id}")
+    fn show(id: i64) -> http.Response
+
+    @http.get(path: "/{id}/edit")
+    fn edit(id: i64) -> http.Response
+
+    @http.post(path: "/")
+    @http.request(req)
+    fn create(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.patch(path: "/{id}")
+    @http.request(req)
+    fn update(id: i64, req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.delete(path: "/{id}")
+    fn destroy(id: i64) -> http.Response
+}
+
+pub layer Posts.Live: Posts
+    needs {
+        sql.Db, std.sys.Clock, std.Log, vein.web.Flash, vein.web.Csrf, vein.web.Current,
+        vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest,
+    }
+{
+    fn index() -> http.Response {
+        vein.web.record.reply(try {
+            let posts = Post.newest_first().load()?
+            let page = vein.view.Page.current()
+            vein.web.html(200, views.layouts.application(page, "Posts", views.posts.index(posts)))
+        })
+    }
+
+    fn new() -> http.Response {
+        let page = vein.view.Page.current()
+        let draft = PostDraft { title: "", body: "" }
+        vein.web.html(200, views.layouts.application(page, "New post", views.posts.new(page, draft, vein.model.Errors.new())))
+    }
+
+    fn show(id: i64) -> http.Response {
+        vein.web.record.reply(try {
+            let post = Post.require(id)?
+            let page = vein.view.Page.current()
+            vein.web.html(200, views.layouts.application(page, "Post", views.posts.show(page, post)))
+        })
+    }
+
+    fn edit(id: i64) -> http.Response {
+        vein.web.record.reply(try {
+            let post = Post.require(id)?
+            let page = vein.view.Page.current()
+            let draft = PostDraft { title: post.title.clone(), body: post.body.clone() }
+            vein.web.html(200, views.layouts.application(page, "Edit post", views.posts.edit(page, post.id, draft, vein.model.Errors.new())))
+        })
+    }
+
+    fn create(req: http.Request) -> http.Response fails { http.Answered } {
+        let draft = vein.web.params_at<PostDraft>(req, "post")?
+        match try Post.create(draft.clone()) {
+            .Ok(post) => {
+                vein.web.Flash.set("notice", "Post created.")
+                vein.web.redirect("/posts/${post.id}")
+            },
+            .Err(.Invalid(errors)) => {
+                let page = vein.view.Page.current()
+                vein.web.html(422, views.layouts.application(page, "New post", views.posts.new(page, draft, errors)))
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
+    }
+
+    fn update(id: i64, req: http.Request) -> http.Response fails { http.Answered } {
+        let draft = vein.web.params_at<PostDraft>(req, "post")?
+        let post = match try Post.require(id) {
+            .Ok(p) => p,
+            .Err(e) => return vein.web.record.reply(.Err(e)),
+        }
+        let changes = PostPatch { title: .Set(draft.title.clone()), body: .Set(draft.body.clone()) }
+        match try Post.patch(post, changes) {
+            .Ok(saved) => {
+                vein.web.Flash.set("notice", "Post updated.")
+                vein.web.redirect("/posts/${saved.id}")
+            },
+            .Err(.Invalid(errors)) => {
+                let page = vein.view.Page.current()
+                vein.web.html(422, views.layouts.application(page, "Edit post", views.posts.edit(page, id, draft, errors)))
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
+    }
+
+    fn destroy(id: i64) -> http.Response {
+        vein.web.record.reply(try {
+            let post = Post.require(id)?
+            Post.destroy(post)?
+            vein.web.Flash.set("notice", "Post deleted.")
+            vein.web.redirect("/posts")
+        })
+    }
+}
+"#
+
+/// The golden index template.
+priv const SC_INDEX: str = r#"<%@ params(posts: [blog.Post]) %>
+<h1>Posts</h1>
+<p><%= vein.view.link_to("New post", "/posts/new") %></p>
+<ul class="posts">
+<% for post in posts { %>
+<li id="<%= vein.view.dom_id<blog.Post>(post.id) %>"><%= vein.view.link_to(post.title, "/posts/${post.id}") %></li>
+<% } %>
+</ul>
+"#
+
+/// The golden show template.
+priv const SC_SHOW: str = r#"<%@ params(page: vein.view.Page, post: blog.Post) %>
+<article id="<%= vein.view.dom_id<blog.Post>(post.id) %>">
+<h1>Post</h1>
+<dl>
+<dt>Title</dt>
+<dd class="title"><%= post.title %></dd>
+<dt>Body</dt>
+<dd class="body"><%= post.body %></dd>
+</dl>
+</article>
+<p><%= vein.view.link_to("Edit", "/posts/${post.id}/edit") %> | <%= vein.view.link_to("All posts", "/posts") %></p>
+<%= vein.view.button_to("Delete", "/posts/${post.id}", .Delete, page) %>
+"#
+
+/// The golden new template.
+priv const SC_NEW: str = r#"<%@ params(page: vein.view.Page, draft: blog.PostDraft, errors: vein.model.Errors) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<h1>New post</h1>
+<%= form(page, draft, errors, "/posts", .Post) %>
+<p><%= vein.view.link_to("All posts", "/posts") %></p>
+"#
+
+/// The golden edit template.
+priv const SC_EDIT: str = r#"<%@ params(page: vein.view.Page, id: i64, draft: blog.PostDraft, errors: vein.model.Errors) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<h1>Edit post</h1>
+<%= form(page, draft, errors, "/posts/${id}", .Patch) %>
+<p><%= vein.view.link_to("Show", "/posts/${id}") %> | <%= vein.view.link_to("All posts", "/posts") %></p>
+"#
+
+/// The golden form partial.
+priv const SC_FORM: str = r#"<%@ params(page: vein.view.Page, draft: blog.PostDraft, errors: vein.model.Errors, action: str, method: http.Method) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<% let f = vein.view.Form.new(page, draft, errors) %>
+<%= f.open(action, method) %>
+<%= f.errors() %>
+<p><%= f.label("title") %>
+<%= f.text_field("title") %></p>
+<p><%= f.label("body") %>
+<%= f.text_field("body") %></p>
+<%= f.submit() %>
+<%= f.close() %>
+"#
+
+/// The golden generated tests.
+priv const SC_TESTS: str = r#"namespace blog
+
+// The tests of the posts scaffold, written by `vein generate scaffold`. Each runs under the
+// provide list `app/test_layers.blood` documents; `test_config`, `ready` and `NOT_FOUND_MARKER`
+// are in `app/app_tests.blood`.
+
+/// Stores a post whose title is `label`.
+priv fn seed_post(label: str) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    Post.create(PostDraft { title: label.clone(), body: "Body text" })?
+}
+
+/// How many posts are stored.
+priv fn posts_stored() -> i64 needs { sql.Db } fails { vein.record.Error } {
+    Post.all().count()?
+}
+
+test "the posts index lists a stored post" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Listed")?
+        let b = vein.testing.Browser.new()?
+        let listing = b.get("/posts")
+        assert listing.status == 200
+        assert vein.testing.select(listing, "li#post_${post.id}").text() == "Listed"
+    }
+}
+
+test "a post page shows its title escaped" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("<b>x</b>")?
+        let b = vein.testing.Browser.new()?
+        let shown = b.get("/posts/${post.id}")
+        assert shown.status == 200
+        assert shown.body.contains("&lt;b&gt;x&lt;/b&gt;")
+        assert !shown.body.contains("<b>x</b>")
+    }
+}
+
+test "creating a post through the form redirects to it and flashes once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert sent.status == 303
+        assert sent.redirect() == .Some("/posts/1")
+        let shown = b.follow()
+        assert shown.status == 200
+        assert vein.testing.select(shown, ".flash").text() == "Post created."
+        let again = b.get("/posts/1")
+        assert vein.testing.select(again, ".flash").count() == 0
+        assert posts_stored()? == 1
+    }
+}
+
+test "a post form sent without the token is refused and nothing is written" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        // A session exists first, so the refusal is for the missing token.
+        assert b.get("/posts/new").status == 200
+        let refused = b.post("/posts", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert refused.status == 422
+        assert posts_stored()? == 0
+    }
+}
+
+test "an invalid post shows the form again with its error" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", ""), ("post[body]", "Body text")])
+        assert sent.status == 422
+        assert vein.testing.select(sent, ".errors li").text() == "Title can't be blank"
+        assert posts_stored()? == 0
+    }
+}
+
+test "updating a post through the form redirects to it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Before")?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/${post.id}/edit").status == 200
+        let sent = b.submit("form", [("post[title]", "After"), ("post[body]", "Body text")])
+        assert sent.status == 303
+        assert sent.redirect() == .Some("/posts/${post.id}")
+        let shown = b.follow()
+        assert vein.testing.select(shown, ".flash").text() == "Post updated."
+        assert Post.require(post.id)?.title == "After"
+    }
+}
+
+test "deleting a post redirects to the index and removes it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Doomed")?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/${post.id}").status == 200
+        let sent = b.submit("form", [])
+        assert sent.status == 303
+        assert sent.redirect() == .Some("/posts")
+        assert posts_stored()? == 0
+    }
+}
+
+test "a missing post answers the app's not-found page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let missing = b.get("/posts/99")
+        assert missing.status == 404
+        assert missing.body.contains(NOT_FOUND_MARKER)
+    }
+}
+"#
