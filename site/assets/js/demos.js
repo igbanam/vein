@@ -173,7 +173,7 @@ function routes(stage, article) {
   const status = stage.querySelector('[data-status]');
   const code = article.querySelector('[data-routes-code]');
   let lastParams = ['id'];
-  const announce = debounce((t) => say(status, t), 500);
+  const announce = debounce((t) => say(status, t), 350);
 
   const update = () => {
     const path = input.value;
@@ -241,7 +241,7 @@ function shapes(stage) {
   const ignoredBox = stage.querySelector('[data-out-ignored-box]');
   const outIgnored = stage.querySelector('[data-out-ignored]');
   const status = stage.querySelector('[data-status]');
-  const announce = debounce((t) => say(status, t), 500);
+  const announce = debounce((t) => say(status, t), 350);
 
   const update = () => {
     const pairs = [['post[title]', title.value], ['post[body]', body.value]];
