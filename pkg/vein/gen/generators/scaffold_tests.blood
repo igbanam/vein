@@ -372,6 +372,30 @@ test "a scaffold of a model with no text field still sends its required fields" 
     assert sc_text(plan, "app/controllers/counters_tests.blood").contains(r#"b.submit("form", [("counter[views]", "1")])"#)
 }
 
+test "a scaffold of a model with no text field still orders its index test by time" {
+    let plan = scaffold("blog", "Counter", sc_fields(["views:i64"]), SC_VERSION) ?? plan_empty()
+    let tests = sc_text(plan, "app/controllers/counters_tests.blood")
+    assert tests.contains("        let older = seed_counter()?\n        std.sys.Clock.TestControl.advance(std.time.seconds(60))\n        let newer = seed_counter()?\n")
+    assert tests.contains(r#"sql.exec_script("UPDATE counters SET created_at = created_at + 3600000000000 WHERE id = ${older.id}")?"#)
+    assert tests.contains(r#"assert vein.testing.select(again, "ul.counters li").attr("id") == .Some("counter_${older.id}")"#)
+}
+
+test "a scaffold's foreign-token test sends the token with every required field" {
+    let plan = scaffold("blog", "Gadget", sc_every_kind(), SC_VERSION) ?? plan_empty()
+    assert sc_text(plan, "app/controllers/gadgets_tests.blood").contains(r#"let refused = mine.submit("form", [("authenticity_token", their_token), ("gadget[name]", "Hello"), ("gadget[count]", "1"), ("gadget[small]", "1"), ("gadget[ok]", "1"), ("gadget[ratio]", "1.5"), ("gadget[seen_at]", "0"), ("gadget[meta]", "{}"), ("gadget[author_id]", "1")])"#)
+}
+
+test "a scaffold refuses a name its order and foreign-token tests use for a value" {
+    assert sc_refuses_name("Older") && sc_refuses_name("Newer") && sc_refuses_name("Mine")
+}
+
+test "an api scaffold's tests have no foreign-token or newest-first test" {
+    let plan = scaffold("blog", "Post", sc_post_fields(), SC_VERSION, true) ?? plan_empty()
+    let tests = sc_text(plan, "app/controllers/posts_tests.blood")
+    assert tests != ""
+    assert !tests.contains("another visitor's token") && !tests.contains("newest post first")
+}
+
 test "a scaffold shows a time as nanoseconds and bytes as a count" {
     let plan = scaffold("blog", "Gadget", sc_fields(["seen_at:time", "data:bytes", "when_at:time?"]), SC_VERSION) ?? plan_empty()
     let show = sc_text(plan, "app/views/gadgets/show.html.vein")
@@ -395,7 +419,7 @@ test "a scaffold of a model whose fields all copy passes its draft without cloni
 test "the tests of a scaffold with a reference store their rows with foreign-key checks off" {
     let plan = scaffold("blog", "Book", sc_fields(["title:str", "author:references"]), SC_VERSION) ?? plan_empty()
     let tests = sc_text(plan, "app/controllers/books_tests.blood")
-    assert tests.split("        sql.exec_script(\"PRAGMA foreign_keys = OFF\")?\n").len() == 9
+    assert tests.split("        sql.exec_script(\"PRAGMA foreign_keys = OFF\")?\n").len() == 11
 }
 
 test "the tests of an api scaffold with a reference store their rows with foreign-key checks off" {
@@ -616,6 +640,28 @@ test "the posts index lists a stored post" {
     }
 }
 
+test "the posts index lists the newest post first" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let older = seed_post("Older")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        let newer = seed_post("Newer")?
+        let b = vein.testing.Browser.new()?
+        let listing = b.get("/posts")
+        assert listing.status == 200
+        assert vein.testing.select(listing, "ul.posts li").attr("id") == .Some("post_${newer.id}")
+        // The lower id gets the later time, so only `created_at` can put it first.
+        sql.exec_script("UPDATE posts SET created_at = created_at + 3600000000000 WHERE id = ${older.id}")?
+        let again = b.get("/posts")
+        assert vein.testing.select(again, "ul.posts li").attr("id") == .Some("post_${older.id}")
+    }
+}
+
 test "a post page shows its title escaped" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -667,6 +713,28 @@ test "a post form sent without the token is refused and nothing is written" {
         // A session exists first, so the refusal is for the missing token.
         assert b.get("/posts/new").status == 200
         let refused = b.post("/posts", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert refused.status == 422
+        assert posts_stored()? == 0
+    }
+}
+
+test "a post form sent with another visitor's token is refused and nothing is written" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        // Live randomness: under `Random.Fixed` both visitors would hold the same secret.
+        let theirs = vein.testing.Browser.new()?
+        let their_form = theirs.get("/posts/new")
+        let their_token = vein.testing.select(their_form, "input[name=authenticity_token]").attr("value") ?? ""
+        assert their_token != ""
+        let mine = vein.testing.Browser.new()?
+        // A session of its own exists first, so the refusal is for the token, not a missing session.
+        assert mine.get("/posts/new").status == 200
+        let refused = mine.submit("form", [("authenticity_token", their_token), ("post[title]", "Hello"), ("post[body]", "Body text")])
         assert refused.status == 422
         assert posts_stored()? == 0
     }
