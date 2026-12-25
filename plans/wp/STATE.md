@@ -26,13 +26,15 @@ Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C
 - vein-check checks only workspace members (P20); checksums cover vendored scripts only (P21); `*_spec.blood` files are flagged (P28).
 - git's conflict style here is zdiff3: resolving a conflict also removes the `|||||||` line and the base text up to `=======`.
 - Upgrades follow `docs/upgrading-blood.md` at every wave end (D6).
+- Wave 1 lessons (COMMON.md): private companions callable only in their own file; layers cannot call cross-file methods; tape tests refused under gate 5; linear builders over untrusted input. Implementers keep rulings in their WP note; the lead copies them to the ledger and STATUS at merge (P63).
 
 ## 6. Open for the owner (numbered; never renumber; mark DONE, don't delete)
 
 1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them).
 2. O6 — the Git remote and tag for Vein (owner will say when the repository exists).
 3. O7 — spend or time limit (none assumed).
-. Wave 1 checkpoint — go-ahead for wave 2a; confirm W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse uncountable names; a `NewsIndex`-style service is an owner call for WP-38), W1-22 (`sign`/`encrypt` fail above 1 MiB), and the zone symlink limit (alias zones such as `UTC` on Linux).
+4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
+5. Wave 1 checkpoint — go-ahead for wave 2a; confirm W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse uncountable names; a `NewsIndex`-style service is an owner call for WP-38), W1-22 (`sign`/`encrypt` fail above 1 MiB), and the zone symlink limit (alias zones such as `UTC` on Linux).
 
 ## 7. Open items carried into later waves
 
