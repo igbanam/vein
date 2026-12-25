@@ -37,7 +37,7 @@ test derives from it.
 | WP-25b | 2a | todo | design | | | vein.view forms. Depends on WP-25a. Hand-off from WP-12: password fields are never prefilled from `Fields.field_text` (`Form.password_field`, P69). `plans/wp_map.yml` keeps one `WP-25` entry for WP-25a and WP-25b. |
 | WP-26 | 2a | todo | design | | | vein.assets. Depends on WP-02, WP-12. Hand-off from W1-11 (helpers for `link href` and `script src` values) is met in WP-25a (`meta_tag`, `link_to`, `is_safe_url`, P79); nothing is left for WP-26. |
 | WP-27 | 2a | done | design | w2/wp-27-jobs (merged 0e00fd9) | | vein.job core. Depends on WP-02. Hand-off from P58: `vein.job.Id.parse` (P68, with `Id.to_i64`), and `perform_next` (P82). Ruling P66: `sql.sqlite` is a test dependency. |
-| WP-28 | 2a | todo | design | | | vein.mail core. Depends on WP-02, WP-12, WP-13. Hand-offs from WP-13 (final review): dot-stuffing and line limits for 7bit/8bit/binary bodies; a fresh random boundary seed per message; `encode_word` for non-ASCII header values. |
+| WP-28 | 2a | done | design | w2/wp-28-mail (merged a644b0f) | | vein.mail core. Depends on WP-02, WP-12, WP-13. Hand-offs from WP-13 (final review): dot-stuffing and line limits for 7bit/8bit/binary bodies; a fresh random boundary seed per message; `encode_word` for non-ASCII header values. |
 | WP-29 | 2a | todo | design | | | vein.mail.smtp. Depends on WP-02. |
 | WP-2B | 2a | todo | design | | | vein.testing. Depends on WP-02, WP-12, WP-14a, WP-14b, WP-22, WP-23b, WP-27 (P82 `perform_next`). Names shared with the pipeline: P80. |
 | WP-2C | 2a | todo | design | | | vein.web.record bridge. Depends on WP-02, WP-20b, WP-22 (the plan's schedule; work-packages 6 said WP-23). Ruling P83: `vein.model` is a dependency of `vein.web.record`. |

@@ -346,3 +346,11 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1 (minors from two approving reviews): leases clamped to [1 s, 24 h]; queue/key over 255 bytes refused in `enqueue`; control bytes stripped from logged job names; failed retry writes logged at Warn; memory claim applies `max_attempts`.
 - Deferred minors: PostgreSQL statements unrun (WP-3A); SQLite one-second lease resolution (documented); `queue` log field names the claimed-from list; 255-byte caps only in `enqueue` (not `Queue.push`); 17 upstream symbols for the exit.
 - Review: task review approved; integrity review approved; minors round re-reviewed clean. Gates: job 89/89, fuzz 60 s, gate 5 tape blocked, 6 mutations + model mutant caught.
+
+## WP-28 (wave 2a Task 13: vein.mail)
+
+- Rulings in `plans/wp/WP-28.md`, accepted: `To` omitted when empty; custom header names restricted to letters, digits and `-`; inline attachments without HTML are demoted to mixed; `Message.encode` fuzzed natively (3000 trials) because the tape engine refuses `std.enc.push_hex`.
+- Lead W2-12: no address in any error value (`Address.parse` fails `BadAddress { text: "" }`; contracts 24 outranks the brief's 100-character cut). W2-13: quoted-printable never starts a line with `.` — fixed in `vein.mime` (lead-authorised edit to the WP-13 package), lines ≤ 76. W2-14: `subject` logged with control bytes replaced and a 200-character cap; `transport` stays constant. W2-17: the pre-build size estimate is a lower bound.
+- Fix round 1: attachment types reduced to `type/subtype` (`multipart/*`, `message/*` become octet-stream); reserved headers add `Sender`, `Return-Path`, `Received`, `Delivered-To`, `X-Original-To`, `Resent-*`; unique inline `Content-ID`s; `Delivery.File` creates files exclusively and is documented as development only; property counts successes.
+- Deferred to the wave exit: a `Delivery.name()` seam for the `transport` log field (owner/lead decision); `Delivery.File` permissions follow the umask (no mode on 0.0.22); a leading dot reaching `finish` fails `Transport` (unreachable).
+- Review: task review and security review each one Important (address in errors; 78-character lines) fixed in rounds 1/1b (sonnet); security re-review clean. Gates: mail+mime 196/196, fuzz 60 s, gate 5 tape blocked, 17 mutations caught.
