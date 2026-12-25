@@ -129,3 +129,9 @@ Each guard removed alone, `blood test pkg/vein/web/pipeline/`, then restored (tr
 - Docs: `Config.filter_parameters` (paths are not filtered), `Config.compress` (BREACH), `ServeOptions.workers` (SIGKILL of the parent leaves workers), `finish` (overflow 500 keeps other cookies).
 - Mutations (each restored): `q=0` precedence dropped fails the gzip tests; bare-field filter dropped fails the `passwordX` test.
 - `first_exit` records a child as reaped only when `try_wait` read its exit (`reaped_pid`, tested); a failed poll still ends supervision but the child is signalled.
+
+## Final review fixes
+
+- W2-32: `finish_early(req, reply, config)` in `pipeline/early.blood` — absent security headers, `X-Request-Id` (the visit's `request_id_from` rule, else 16 random bytes), HSTS when forced and secure, CSP for HTML with `'nonce-{nonce}'` removed, one `vein.web.request` record (`log_request_fields`, shared with `finish`). `needs` gained `std.sys.Random` beyond the ruling's `{ Clock, Log }` (fresh id). Seam test's `one_visit` calls it.
+- W2-31: `serve` logs `Warn` on `vein.web.serve` when `force_tls` has no trusted proxy (`tls_redirects_everything`, tested); `Config.force_tls` doc names health probes.
+- W2-38: `finish` adds `Cache-Control: private, no-cache` when absent (a 304 keeps its page's own; `finish_early` adds none).

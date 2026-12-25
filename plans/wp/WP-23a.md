@@ -115,3 +115,8 @@ after each run).
 - Docs: `redirect` (other port counts as this site), `rate_limit` (`key` is a program constant), `Config.hosts` (no port; `.well-known/` goes through a route).
 - Fuzz property test: half the draws use `hosts: []` and `force_tls: false`; seed kept.
 - Mutation: immutable branch forced to `no-cache` fails "a public file named by its digest under assets is cached for a year"; TLS path check removed fails "a target that is not a path is not redirected to a location".
+
+## Final review fixes
+
+- W2-22 completed (final review C 1, 2): immutable only when the LAST segment under `assets/` is `<stem>-<16 lowercase hex>` with an optional `.<ext>` (nested and extensionless names included), for `asset_reply` and `public_reply`; a `Manifest.Dev` name answers `no-cache`. Test fixture renamed to a 16-hex digest. Mutation: `is_digested_asset` accepting any name fails the `Manifest.Dev` test.
+- W2-33: `rate_limit` doc says without a trusted proxy every client shares one counter per key; documented, not logged.

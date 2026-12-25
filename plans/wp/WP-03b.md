@@ -155,3 +155,11 @@ Each removed alone, `blood test examples/blog/`, then restored (files compared e
 | M2 `Flash.set` in `create` | "creating a post through the form redirects to it and flashes once" |
 | M3 the `visit.refusal()` check in `Site.Web` | "a post without the token is refused before the action runs" |
 | M4 the newest-first order in `index` | "the index lists the posts, newest first" |
+
+## Final review fixes
+
+- `Site.Web` finishes `before_routing` replies with `finish_early` (W2-32); test "a refused host gets the security headers and is logged once" (fails without it).
+- CSRF test gets `/posts/new` first (a session exists), so the 422 is for the missing token; new "a post with another visitor's token is refused" (`Random.Live`: `Random.Fixed` would give both browsers one secret); fails with the token comparison dropped.
+- Newest-first test uses `Clock.Test` and gives the lower id the later `created_at`; asserts `FirstSecond`.
+- "a wrong method answers 405": `_method=delete` with a valid token on `/posts`.
+- `test_config` keeps `site_config().hosts` (the browser and `http.call` send `Host: localhost`); stale "sends no host" comments fixed. `serve_site`'s last catch arm says "cannot serve", not "cannot open blog.db".

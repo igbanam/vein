@@ -27,13 +27,12 @@ priv const REFUSED_PAGE: str = "<!doctype html>
 </html>
 "
 
-/// The web settings under test: the app's own, with any host allowed (the test browser sends
-/// none) and a small query budget, so a page that runs away with queries fails its test.
-/// `force_tls` stays off: the test browser speaks plain `http://localhost`, and a `Secure` session
-/// cookie would never come back.
+/// The web settings under test: the app's own (its hosts list `localhost`, the host the test
+/// browser and `http.call` send) with a small query budget, so a page that runs away with queries
+/// fails its test. `force_tls` stays off: the test browser speaks plain `http://localhost`, and a
+/// `Secure` session cookie would never come back.
 priv fn test_config() -> vein.web.Config {
     let c = site_config()
-    c.hosts = []
     c.force_tls = false
     c.query_budget = 100
     c
@@ -94,19 +93,23 @@ priv layer Recording.Log: std.Log, Recording {
 
 test "the index lists the posts, newest first" {
     provide {
-        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
         Site.Web(test_config()),
     } {
         ready()?
-        let _ = seed("First", "one")?
-        let _ = seed("Second", "two")?
+        let first = seed("First", "one")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        let second = seed("Second", "two")?
+        assert first.id < second.id
+        // The lower id gets the later time, so only `created_at` can put it first.
+        sql.exec_script("UPDATE posts SET created_at = created_at + 3600000000000 WHERE id = ${first.id}")?
         let b = vein.testing.Browser.new()?
         let page = b.get("/posts")
         assert page.status == 200
         assert vein.testing.select(page, "ul.posts li a").count() == 2
-        assert vein.testing.select(page, "ul.posts").text() == "SecondFirst"
+        assert vein.testing.select(page, "ul.posts").text() == "FirstSecond"
     }
 }
 
@@ -159,10 +162,69 @@ test "a post without the token is refused before the action runs" {
     } {
         ready()?
         let b = vein.testing.Browser.new()?
-        let refused = b.post("/posts", [("post[title]", "x")])
+        // A session exists first, so the refusal is for the missing token, not the missing session.
+        assert b.get("/posts/new").status == 200
+        let refused = b.post("/posts", [("post[title]", "x"), ("post[body]", "y")])
         assert refused.status == 422
         assert refused.body == REFUSED_PAGE
         assert stored()? == 0
+    }
+}
+
+test "a post with another visitor's token is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let theirs = vein.testing.Browser.new()?
+        let their_form = theirs.get("/posts/new")
+        let their_token = vein.testing.select(their_form, "input[name=authenticity_token]").attr("value") ?? ""
+        assert their_token != ""
+        let mine = vein.testing.Browser.new()?
+        assert mine.get("/posts/new").status == 200
+        let refused = mine.submit("form", [("authenticity_token", their_token), ("post[title]", "x"), ("post[body]", "y")])
+        assert refused.status == 422
+        assert stored()? == 0
+    }
+}
+
+test "a wrong method answers 405" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/new").status == 200
+        // `_method=delete` with a valid token: `DELETE /posts` has no route, `GET` and `POST` do.
+        let wrong = b.submit("form", [("_method", "delete")])
+        assert wrong.status == 405
+        assert stored()? == 0
+    }
+}
+
+test "a refused host gets the security headers and is logged once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), Recording.Log,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let refused = http.call(.Get, "/posts", "Host: evil.example\r\nX-Request-Id: req-blog-1\r\n")
+        assert refused.status == 403
+        assert refused.header("X-Request-Id") == .Some("req-blog-1")
+        assert refused.header("X-Content-Type-Options") == .Some("nosniff")
+        let count: u64 = 0
+        for r in Recording.records() {
+            if r.target == "vein.web.request" { count += 1 }
+        }
+        assert count == 1
     }
 }
 
