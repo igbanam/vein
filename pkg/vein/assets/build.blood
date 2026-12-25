@@ -32,7 +32,10 @@ priv const MAX_DEPTH: u64 = 32
 ///   `{"files":{logical:served},"importmap":{"imports":{name:served}},"preloads":[served]}`,
 ///   keys sorted.
 ///
-/// The same input writes the same bytes. Older digested files are left; `clean` removes them.
+/// Digested files and the manifest are created with mode `0644` (less the process umask; folders
+/// `0755`), so a web server running as another user can read them. A file already there keeps
+/// its mode. The same input writes the same bytes. Older digested files are left; `clean`
+/// removes them.
 /// `files` counts the asset files written and `bytes` their bytes (not the manifest).
 pub fn build(source_dir: str, public_dir: str, importmap_path: str) -> Built needs { std.sys.Fs } fails { Error } {
     let sources: Vec<str> = []
@@ -413,9 +416,30 @@ priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     }
 }
 
+/// Writes `bytes` to `path` with mode `0644` (the process umask may clear bits): `Fs.write`
+/// would create it `0600`, which a web server running as another user cannot read. The bytes go
+/// to a sibling `.tmp` file that is renamed over `path`, so a reader never sees half a file.
 priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    let wrote = try std.sys.Fs.write(path, bytes)
-    if wrote is .Err(e) { fail .Io(e) }
+    let temp = "$path.tmp"
+    let removed = try std.sys.Fs.remove(temp)
+    let _ = removed
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o644)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => fail .Io(e),
+    }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(fd)
+    if wrote is .Err(e) {
+        std.sys.Fs.remove(temp) ?? ()
+        fail .Io(e)
+    }
+    if closed is .Err(e) { fail .Io(e) }
+    let renamed = try std.sys.Fs.rename(temp, path)
+    if renamed is .Err(e) {
+        std.sys.Fs.remove(temp) ?? ()
+        fail .Io(e)
+    }
 }
 
 priv fn make_dir(path: str) needs { std.sys.Fs } fails { Error } {

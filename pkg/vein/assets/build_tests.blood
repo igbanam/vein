@@ -301,3 +301,57 @@ test "a chain of fifty stylesheets in reverse sorted order builds with every ref
         }
     }
 }
+
+// Writes a file with `mode` into `dir` and answers the mode bits it got (the umask may clear some).
+priv fn probe_mode(dir: str, mode: u32) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/probe"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    std.sys.Fs.close(fd)?
+    std.sys.Fs.stat(path)?.mode
+}
+
+// Builds a tiny app under `root` on the real file system and answers the modes of the digested
+// script, the manifest and the `assets` folder.
+priv fn built_modes(root: str) -> (u16, u16, u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/assets")?
+    std.sys.write_text("$root/assets/application.js", APP_JS)?
+    let result = try build("$root/assets", "$root/public", "$root/none.toml")
+    assert result.is_ok()
+    let served = hex_digest(std.bytes.of_str(APP_JS))
+    let script = std.sys.Fs.stat("$root/public/assets/application-$served.js")?.mode
+    let manifest = std.sys.Fs.stat("$root/public/${MANIFEST_NAME}")?.mode
+    let folder = std.sys.Fs.stat("$root/public/assets")?.mode
+    (script, manifest, folder)
+}
+
+/// A scratch folder on the real file system; `MemFs` keeps no permission bits.
+priv const SCRATCH: str = "/tmp/vein-assets-mode-test"
+
+test "built files are readable by the web server's group and others, not only their owner" {
+    provide { std.sys.SystemFs } {
+        let _ = try std.sys.Fs.remove_tree(SCRATCH)
+        std.sys.Fs.make_dir_all(SCRATCH)?
+        let probe = try { probe_mode(SCRATCH, 0o644)? }
+        let built = try { built_modes(SCRATCH)? }
+        let _ = try std.sys.Fs.remove_tree(SCRATCH)
+        // A umask that clears the group and other bits leaves nothing to check.
+        if (probe? & 0o044) != 0o044 { return }
+        let (script, manifest, _) = built?
+        assert (script & 0o777) == 0o644
+        assert (manifest & 0o777) == 0o644
+    }
+}
+
+test "built folders can be entered by the web server's group and others" {
+    provide { std.sys.SystemFs } {
+        let scratch = "$SCRATCH-folders"
+        let _ = try std.sys.Fs.remove_tree(scratch)
+        std.sys.Fs.make_dir_all(scratch)?
+        let probe = try { probe_mode(scratch, 0o644)? }
+        let built = try { built_modes(scratch)? }
+        let _ = try std.sys.Fs.remove_tree(scratch)
+        if (probe? & 0o044) != 0o044 { return }
+        let (_, _, folder) = built?
+        assert (folder & 0o755) == 0o755
+    }
+}

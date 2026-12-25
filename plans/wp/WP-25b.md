@@ -82,3 +82,7 @@ Each guard removed alone in `form.blood`; the named tests failed; the file resto
 ## Left out
 
 - No `id` sanitising: a field name is a template literal, written escaped as given.
+
+## Final review fixes
+
+- `text_field` and `hidden_field` docs: they write the text the model lists; never for a password or secret.
