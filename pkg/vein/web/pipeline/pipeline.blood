@@ -233,12 +233,115 @@ priv fn body_field(req: http.Request, limits: ParamLimits, name: str) -> Option<
 }
 
 /// Cookies, security headers, error pages, ETag, compression, the request log record.
-// pending: WP-23
+///
+/// In order:
+/// 1. The visit closes (`close_visit`). A session too large for its cookie turns the reply into
+///    a bare 500 and writes one `Error` record on `vein.error` with the request id and the size;
+///    the only session cookie sent then removes it.
+/// 2. Each `Set-Cookie` value of the closed visit is added.
+/// 3. A bare 404, 409, 422 or 500 (an empty body, or upstream's own status text) gets a body:
+///    JSON `{"status":n,"code":"...","message":"..."}` for a `Json` request or with
+///    `config.json_errors`; else `<public_dir>/<status>.html`; else a page naming the status.
+/// 4. Security headers the reply does not already have: `X-Content-Type-Options: nosniff`,
+///    `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`,
+///    `X-Request-Id`; for HTML, `Content-Security-Policy` with `{nonce}` replaced by the visit's
+///    nonce; `Strict-Transport-Security` when `force_tls` and the request was secure.
+/// 5. Cross-origin headers from `config.cors`, for an allowed `Origin` only.
+/// 6. A weak `ETag` on a 200 `GET` reply of at most 1 MiB; a matching `If-None-Match` answers 304.
+/// 7. `zstd` or `gzip` for text of at least 1,024 bytes when `config.compress` and the client
+///    accepts it, with `Vary: Accept-Encoding`.
+/// 8. One `Info` record on `vein.web.request`: method, path, route, status, duration, request id,
+///    and the query with the values of `config.filter_parameters` keys replaced.
+///
+/// Every header value written is made safe (`safe_header_value`); the reply's own header lines
+/// and content type lose any CR, LF or NUL that is not a line end.
 pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> http.Response
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Fs, std.Log, SessionStore }
 {
-    assert false
-    let Visit { state } = visit
-    Shared.release_mutex(move state)
-    reply
+    let closed = close_visit(move visit, config)
+    let r = with_clean_headers(move reply)
+    if closed.overflow {
+        log_overflow(closed)
+        r = http.Response.status(500)
+    }
+    for line in closed.set_cookies {
+        r = with_safe_added_header(move r, "Set-Cookie", line)
+    }
+    let json = closed.format == .Json || config.json_errors
+    r = with_error_body(move r, json, config.public_dir)
+    r = with_security_headers(move r, closed, config)
+    r = with_cors(move r, closed, config)
+    r = with_etag(move r, closed.method, closed.if_none_match)
+    r = with_compression(move r, config.compress, closed.accept_encoding)
+    log_request(closed, r.status, config.filter_parameters)
+    r
+}
+
+/// Step 4 of `finish`: the security headers the reply does not already carry.
+priv fn with_security_headers(move reply: http.Response, closed: Closed, config: Config) -> http.Response {
+    let r = with_header_if_absent(move reply, "X-Content-Type-Options", "nosniff")
+    r = with_header_if_absent(move r, "Referrer-Policy", "strict-origin-when-cross-origin")
+    r = with_header_if_absent(move r, "X-Frame-Options", "SAMEORIGIN")
+    if !closed.request_id.is_empty() {
+        r = with_header_if_absent(move r, "X-Request-Id", closed.request_id)
+    }
+    if is_html(r.content_type) && !config.content_security_policy.is_empty() {
+        r = with_header_if_absent(move r, "Content-Security-Policy", with_nonce(config.content_security_policy, closed.nonce))
+    }
+    if config.force_tls && closed.is_secure {
+        r = with_header_if_absent(move r, "Strict-Transport-Security", HSTS)
+    }
+    r
+}
+
+/// The `Strict-Transport-Security` value: two years, subdomains included.
+priv const HSTS: str = "max-age=63072000; includeSubDomains"
+
+/// Whether `content_type` is `text/html`, in any letter case and with any parameters.
+priv fn is_html(content_type: str) -> bool {
+    let semi = content_type.find(";") ?? content_type.len()
+    lower(piece(content_type, 0, semi).trim()) == "text/html"
+}
+
+/// `policy` with every `{nonce}` replaced by `nonce`. Linear in `policy`.
+priv fn with_nonce(policy: str, nonce: str) -> str {
+    let mark = "{nonce}"
+    let out = std.bytes.Bytes.with_capacity(policy.len() + nonce.len())
+    let i: u64 = 0
+    let n = policy.len()
+    while i < n {
+        if policy.byte(i) == '{' && n - i >= mark.len() && piece(policy, i, i + mark.len()) == mark {
+            out.push_str(nonce)
+            i += mark.len()
+        } else {
+            out.push_byte(policy.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Step 5 of `finish`: with `config.cors`, an `Origin` the rules allow gets
+/// `Access-Control-Allow-Origin` (`*` for an uncredentialed wildcard, else the origin itself) and,
+/// with credentials, `Access-Control-Allow-Credentials: true`. A reply that varies by origin (an
+/// explicit list) gets `Vary: Origin` whatever the origin. Headers already present are kept.
+priv fn with_cors(move reply: http.Response, closed: Closed, config: Config) -> http.Response {
+    let .Some(cors) = config.cors else { return reply }
+    let wildcard = !cors.allow_credentials && cors.allow_origins.contains("*")
+    let r = reply
+    if !wildcard {
+        r = with_vary(move r, "Origin")
+    }
+    let .Some(origin) = closed.origin else { return r }
+    if wildcard {
+        return with_header_if_absent(move r, "Access-Control-Allow-Origin", "*")
+    }
+    if origin == "*" || origin == "null" || !cors.allow_origins.contains(origin) {
+        return r
+    }
+    r = with_header_if_absent(move r, "Access-Control-Allow-Origin", origin)
+    if cors.allow_credentials {
+        r = with_header_if_absent(move r, "Access-Control-Allow-Credentials", "true")
+    }
+    r
 }

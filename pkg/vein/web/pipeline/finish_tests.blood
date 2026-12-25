@@ -1,0 +1,381 @@
+namespace vein.web
+
+// Tests of `finish`: each opens a visit on a request, builds a reply and finishes it.
+
+/// One kept log record: its level, target, message and fields as text.
+priv struct LogRecord {
+    priv level: std.log.Level
+    priv target: str
+    priv msg: str
+    priv fields: Vec<(str, str)>
+}
+
+/// The value of `key` in a record, or "".
+priv fn log_field(r: LogRecord, key: str) -> str {
+    for (k, v) in r.fields {
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+/// True when the message or any field of `r` holds `needle`.
+priv fn log_holds(r: LogRecord, needle: str) -> bool {
+    if r.msg.contains(needle) { return true }
+    for (_, v) in r.fields {
+        if v.contains(needle) { return true }
+    }
+    false
+}
+
+/// What `Recording.Log` kept.
+priv service Recording {
+    fn records() -> Vec<LogRecord>
+}
+
+/// A log that keeps every record (upstream has only `std.Log.Null`).
+priv layer Recording.Log: std.Log, Recording {
+    let kept: Shared<Mutex<Vec<LogRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = LogRecord { level, target: target.clone(), msg: msg.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<LogRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The records kept on `target`.
+priv fn records_on(target: str) -> Vec<LogRecord> needs { Recording } {
+    let out: Vec<LogRecord> = []
+    for r in Recording.records() {
+        if r.target == target { out.push(r.clone()) }
+    }
+    out
+}
+
+/// `reply` to `req`, finished under `config` with nothing done in between.
+priv fn finished(move request: http.Request, move reply: http.Response, config: Config) -> http.Response
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log, SessionStore }
+{
+    let visit = Visit.open(request, config)
+    finish(move visit, move reply, config)
+}
+
+/// Every value of the header `name` on `r`, in order (any letter case in the name).
+priv fn header_values(r: http.Response, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let want = lower(name)
+    for line in r.headers.split("\r\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        if lower(piece(line, 0, colon).trim()) == want {
+            out.push(piece(line, colon + 1, line.len()).trim().clone())
+        }
+    }
+    out
+}
+
+/// The body of `r` as bytes.
+priv fn body_bytes(r: http.Response) -> Vec<u8> {
+    match r.body {
+        .Text(t) => std.bytes.of_str(t)
+        .Bytes(b) => b.clone()
+        _ => []
+    }
+}
+
+/// The body of `r` as text.
+priv fn body_text(r: http.Response) -> str {
+    std.text.from_utf8_slice(body_bytes(r)) ?? ""
+}
+
+/// How many CR or LF bytes of `text` are not part of a CRLF pair.
+priv fn bare_breaks(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if c == '\r' || c == '\n' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// An HTML reply with `body`.
+priv fn page(status: u16, body: str) -> http.Response {
+    http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text(body.clone()) }
+}
+
+/// `n` bytes of text.
+priv fn text_of(n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte('a' + (i % 26).to_u8())
+    }
+    out.into_str_lossy()
+}
+
+test "the session cookie and the queued cookies are sent" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let f1 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(f1.share()), Cookies.Live(f1.share()) } {
+            Session.set("user", "42")
+            Cookies.set("theme", "dark", http.CookieOptions {})
+        }
+        let r = finish(move f1, page(200, "<p>hi</p>"), Config {})
+        let lines = header_values(r, "Set-Cookie")
+        assert lines.len() == 2
+        assert (lines.get_cloned(0) ?? "").starts_with("_session=")
+        assert (lines.get_cloned(1) ?? "").starts_with("theme=dark")
+    }
+}
+
+test "a session that overflowed answers 500 and says so in the log" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let big = ""
+        for i in 0..5_000 { big.push("q") }
+        let f2 = Visit.open(get("/", "X-Request-Id: req-overflow-1\r\n"), Config {})
+        let _ = provide { Session.Live(f2.share()) } { Session.set("k", move big) }
+        let r = finish(move f2, page(200, "<p>secret page</p>"), Config {})
+        assert r.status == 500
+        assert !body_text(r).contains("secret page")
+        let lines = header_values(r, "Set-Cookie")
+        assert lines.len() == 1
+        assert (lines.get_cloned(0) ?? "").starts_with("_session=;")
+        assert (lines.get_cloned(0) ?? "").contains("Max-Age=0")
+        let errors = records_on("vein.error")
+        assert errors.len() == 1
+        let e = errors.get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert e.level == .Error
+        assert log_field(e, "request_id") == "req-overflow-1"
+        assert log_field(e, "size").len() > 0
+        assert !log_holds(e, "qqqq")
+    }
+}
+
+test "a bare not-found becomes the app's page, or json for a json request" {
+    let config = Config { public_dir: "/app/public" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        std.sys.Fs.make_dir_all("/app/public")?
+        std.sys.Fs.write("/app/public/404.html", std.bytes.of_str("<h1>Lost?</h1>"))?
+        let html = finished(get("/missing", ""), http.Response.status(404), config)
+        assert html.status == 404
+        assert body_text(html) == "<h1>Lost?</h1>"
+        assert html.content_type.starts_with("text/html")
+        let empty = finished(get("/missing", ""), http.Response.text(404, ""), config)
+        assert body_text(empty) == "<h1>Lost?</h1>"
+        let json = finished(get("/missing", "Accept: application/json\r\n"), http.Response.status(404), config)
+        assert body_text(json).contains("\"code\":\"not_found\"")
+        assert body_text(json).contains("\"status\":404")
+        assert json.content_type.starts_with("application/json")
+        let api = finished(get("/missing", ""), http.Response.status(404), Config { public_dir: "/app/public", json_errors: true })
+        assert body_text(api).contains("\"code\":\"not_found\"")
+        let own = finished(get("/missing", ""), page(404, "<p>no such post</p>"), config)
+        assert body_text(own) == "<p>no such post</p>"
+    }
+}
+
+test "a bare error without a page of its own gets a built-in page naming only its status" {
+    let config = Config { public_dir: "/app/public" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r422 = finished(get("/x", ""), http.Response.status(422), config)
+        assert r422.content_type.starts_with("text/html")
+        assert body_text(r422).contains("422")
+        let r500 = finished(get("/x?token=abc", ""), http.Response.text(500, ""), config)
+        assert body_text(r500).contains("500")
+        assert !body_text(r500).contains("abc")
+        let r409 = finished(get("/x", ""), http.Response.text(409, ""), config)
+        assert body_text(r409).contains("409")
+        let j409 = finished(get("/x", "Accept: application/json\r\n"), http.Response.text(409, ""), config)
+        assert body_text(j409).contains("\"code\":\"conflict\"")
+        let j422 = finished(get("/x", "Accept: application/json\r\n"), http.Response.status(422), config)
+        assert body_text(j422).contains("\"code\":\"unprocessable\"")
+        let j500 = finished(get("/x", "Accept: application/json\r\n"), http.Response.status(500), config)
+        assert body_text(j500).contains("\"code\":\"internal_error\"")
+        let r403 = finished(get("/x", ""), http.Response.status(403), config)
+        assert body_text(r403) == "Forbidden\n"
+    }
+}
+
+test "a bare conflict uses the app's own page when it has one" {
+    let config = Config { public_dir: "/app/public" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        std.sys.Fs.make_dir_all("/app/public")?
+        std.sys.Fs.write("/app/public/409.html", std.bytes.of_str("<h1>Changed meanwhile</h1>"))?
+        let r = finished(get("/x", ""), http.Response.text(409, ""), config)
+        assert body_text(r) == "<h1>Changed meanwhile</h1>"
+    }
+}
+
+test "an html reply carries the security headers and a nonce the page can use" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let f3 = Visit.open(get("/", "X-Request-Id: req-headers-1\r\n"), Config {})
+        let nonce = provide { Csrf.Live(f3.share()) } { Csrf.nonce() }
+        let r = finish(move f3, page(200, "<p>hi</p>"), Config {})
+        assert nonce.len() > 0
+        assert (r.header("Content-Security-Policy") ?? "").contains("nonce-${nonce}")
+        assert !(r.header("Content-Security-Policy") ?? "").contains("{nonce}")
+        assert r.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+        assert r.header("X-Request-Id") == .Some("req-headers-1")
+        let own = page(200, "<p>embed</p>").with_header("X-Frame-Options", "DENY")
+        let kept = finished(get("/", ""), move own, Config {})
+        assert header_values(kept, "X-Frame-Options") == ["DENY"]
+        let text = finished(get("/", ""), http.Response.text(200, "plain"), Config {})
+        assert text.header("Content-Security-Policy") is .None
+        assert text.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "hsts is sent only over tls with tls forced" {
+    let proxied = Config { force_tls: true, trusted_proxies: ["10.0.0.1"] }
+    let secure_headers = "X-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.1\r\n"
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let on = finished(get("/", secure_headers), page(200, "<p>x</p>"), proxied)
+        assert on.header("Strict-Transport-Security") == .Some("max-age=63072000; includeSubDomains")
+        let plain = finished(get("/", ""), page(200, "<p>x</p>"), proxied)
+        assert plain.header("Strict-Transport-Security") is .None
+        let not_forced = finished(get("/", secure_headers), page(200, "<p>x</p>"), Config { trusted_proxies: ["10.0.0.1"] })
+        assert not_forced.header("Strict-Transport-Security") is .None
+    }
+}
+
+test "an allowed origin gets the cross-origin headers and another does not" {
+    let cors = http.CorsConfig { allow_origins: ["https://app.example"], allow_credentials: true }
+    let config = Config { cors: .Some(cors) }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let ok = finished(get("/", "Origin: https://app.example\r\n"), http.Response.text(200, "{}"), config)
+        assert ok.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert ok.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert (ok.header("Vary") ?? "").contains("Origin")
+        let other = finished(get("/", "Origin: https://evil.example\r\n"), http.Response.text(200, "{}"), config)
+        assert other.header("Access-Control-Allow-Origin") is .None
+        let none = finished(get("/", "Origin: https://app.example\r\n"), http.Response.text(200, "{}"), Config {})
+        assert none.header("Access-Control-Allow-Origin") is .None
+        let wild = Config { cors: .Some(http.CorsConfig { allow_origins: ["*"] }) }
+        let any = finished(get("/", "Origin: https://x.example\r\n"), http.Response.text(200, "{}"), wild)
+        assert any.header("Access-Control-Allow-Origin") == .Some("*")
+    }
+}
+
+test "an unchanged page answers not modified" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let first = finished(get("/p", ""), page(200, "<p>same</p>"), Config {})
+        let etag = first.header("ETag") ?? ""
+        assert etag.starts_with("W/\"")
+        assert etag.len() == 20
+        let second = finished(get("/p", "If-None-Match: ${etag}\r\n"), page(200, "<p>same</p>"), Config {})
+        assert second.status == 304
+        assert body_bytes(second).is_empty()
+        let changed = finished(get("/p", "If-None-Match: ${etag}\r\n"), page(200, "<p>new</p>"), Config {})
+        assert changed.status == 200
+        let posted = finished(request_of("POST", "/p", "X-CSRF-Token: none\r\n", ""), page(200, "<p>same</p>"), Config { sessions: false })
+        assert posted.header("ETag") is .None
+        let own = finished(get("/p", ""), page(200, "<p>same</p>").with_header("ETag", "\"v1\""), Config {})
+        assert own.header("ETag") == .Some("\"v1\"")
+    }
+}
+
+test "a large text reply is compressed for a client that accepts it" {
+    let original = text_of(2_000)
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r = finished(get("/", "Accept-Encoding: gzip\r\n"), page(200, original), Config {})
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert (r.header("Vary") ?? "").contains("Accept-Encoding")
+        let plain = std.compress.gzip.decompress(body_bytes(r), 1_000_000)?
+        assert plain == std.bytes.of_str(original)
+        let z = finished(get("/", "Accept-Encoding: gzip, zstd\r\n"), page(200, original), Config {})
+        assert z.header("Content-Encoding") == .Some("zstd")
+        assert std.compress.zstd.decompress(body_bytes(z), 1_000_000)? == std.bytes.of_str(original)
+        let etag_plain = finished(get("/", ""), page(200, original), Config {})
+        assert r.header("ETag") == etag_plain.header("ETag")
+        let small = finished(get("/", "Accept-Encoding: gzip\r\n"), page(200, text_of(500)), Config {})
+        assert small.header("Content-Encoding") is .None
+        let image = http.Response { status: 200, content_type: "image/png", headers: "", body: http.Body.Bytes(std.bytes.of_str(original)) }
+        let png = finished(get("/", "Accept-Encoding: gzip\r\n"), move image, Config {})
+        assert png.header("Content-Encoding") is .None
+        let off = finished(get("/", "Accept-Encoding: gzip\r\n"), page(200, original), Config { compress: false })
+        assert off.header("Content-Encoding") is .None
+        let none = finished(get("/", ""), page(200, original), Config {})
+        assert none.header("Content-Encoding") is .None
+        let refused = finished(get("/", "Accept-Encoding: gzip;q=0\r\n"), page(200, original), Config {})
+        assert refused.header("Content-Encoding") is .None
+    }
+}
+
+test "the request is logged once with its secrets filtered" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let _ = finished(get("/login?email=a%40b.example&page=2&api_token=abc&Password=hunter2", "X-Request-Id: req-log-1\r\n"), page(200, "<p>x</p>"), Config {})
+        let requests = records_on("vein.web.request")
+        assert requests.len() == 1
+        let r = requests.get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert r.level == .Info
+        let params = log_field(r, "params")
+        assert params.contains("page=2")
+        assert params.contains("email=[FILTERED]")
+        assert params.contains("api_token=[FILTERED]")
+        assert params.contains("Password=[FILTERED]")
+        assert !log_holds(r, "a%40b")
+        assert !log_holds(r, "abc")
+        assert !log_holds(r, "hunter2")
+        assert log_field(r, "method") == "GET"
+        assert log_field(r, "path") == "/login"
+        assert log_field(r, "status") == "200"
+        assert log_field(r, "request_id") == "req-log-1"
+        assert log_field(r, "route") == ""
+        assert log_field(r, "duration_ms") == "0"
+    }
+}
+
+test "a filtered key is found through its escapes and brackets" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let _ = finished(get("/s?user%5Bpass%77ord%5D=s3cr3t&q=blood", ""), page(200, "<p>x</p>"), Config {})
+        let r = records_on("vein.web.request").get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert !log_holds(r, "s3cr3t")
+        assert log_field(r, "params").contains("q=blood")
+    }
+}
+
+test "a header value cannot carry a line break" {
+    let config = Config { content_security_policy: "default-src 'self'\r\nSet-Cookie: x=1" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r = finished(get("/", ""), page(200, "<p>x</p>"), config)
+        assert header_values(r, "Set-Cookie").is_empty()
+        assert header_values(r, "Content-Security-Policy").len() == 1
+        let raw = http.Response { status: 200, content_type: "text/plain", headers: "X-Note: a\nSet-Cookie: x=1\r\n", body: http.Body.Text("x") }
+        let own = finished(get("/", ""), move raw, Config {})
+        assert header_values(own, "Set-Cookie").is_empty()
+        assert header_values(own, "X-Note").len() == 1
+        assert bare_breaks(own.headers) == 0
+        let typed = http.Response { status: 200, content_type: "text/html\r\nSet-Cookie: x=1", headers: "", body: http.Body.Text("x") }
+        let t = finished(get("/", ""), move typed, Config {})
+        assert !t.content_type.contains("\n")
+        assert header_values(t, "Set-Cookie").is_empty()
+    }
+}
