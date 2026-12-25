@@ -1,0 +1,174 @@
+namespace veincli
+
+/// The files whose change makes the app's binary stale, besides `*.blood` and `*.vein`.
+priv const LOCK_FILE: str = "package.lock"
+
+/// `vein build [--embed]` in the app at `root`: exit status 0, or 1 after printing why.
+priv fn build_command(root: str, embed: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let app = try { open_app(root)? } catch {
+        e => return report_error(e)
+    }
+    note_allow_local(app)
+    if build_app(app, embed) { 0 } else { 1 }
+}
+
+/// Builds the app's release binary, printing each step; true when it was built.
+///
+/// 1. `views build` (`build_views`); a refused template stops here.
+/// 2. For an app with a `vein.assets` dependency and an `assets` folder:
+///    `vein.assets.build("assets", "public", "config/importmap.toml")` under the app.
+/// 3. Ruling L5a: for an app with `vein.assets`, `gen/assets.blood` gets the empty table, or with
+///    `embed` `vein.assets.embed_source("public", <app>)` after vein's marker line; a
+///    hand-written file there is `Conflict`. `embed` in an app without `vein.assets` is `Failed`.
+/// 4. `blood build <app>.main --release -o <app>` in the app, with the environment of ruling P86
+///    and a 30-minute budget, its output passed through.
+priv fn build_app(app: App, embed: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    if !build_views(app) {
+        return false
+    }
+    let built = try build_steps(app, embed)
+    if built is .Err(e) {
+        report_error(e)
+        return false
+    }
+    true
+}
+
+/// Steps 2 to 4 of `build_app`.
+priv fn build_steps(app: App, embed: bool) needs { std.sys.Fs, std.sys.Stdio, Children } fails { Error } {
+    if embed && !app.manifest.has_assets {
+        fail .Failed { message: "vein build --embed: the app has no vein.assets dependency, so there is nothing to embed" }
+    }
+    if app.manifest.has_assets {
+        build_assets(app)?
+        if embed {
+            embed_assets(app)?
+        } else {
+            write_generated(app.root, [vein.gen.File { path: ASSETS_TABLE_PATH, contents: empty_assets_source(app.name) }])?
+        }
+    }
+    run_ok(keyless_blood_child(["build", "${app.name}.main", "--release", "-o", app.name.clone()], app.root, app.manifest.has_file_source, .Through))?
+    say("build: wrote ${app.name}")
+}
+
+/// `vein.assets.build` over the app's `assets` folder, when it has one.
+priv fn build_assets(app: App) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let source = std.path.join(app.root, "assets")
+    let present = std.sys.Fs.exists(source) catch { e => fail io_error("assets", e) }
+    if !present {
+        say("assets: no assets folder, nothing to build")
+        return
+    }
+    let built = vein.assets.build(source, std.path.join(app.root, "public"), std.path.join(app.root, "config/importmap.toml")) catch {
+        e => fail assets_error(e)
+    }
+    say("assets: ${built.files} files (${built.bytes} bytes) into public/assets")
+}
+
+/// `vein.assets.embed_source("public", <app>)` written to `gen/assets.blood` (ruling L5).
+priv fn embed_assets(app: App) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let text = vein.assets.embed_source(std.path.join(app.root, "public"), app.name) catch {
+        e => fail assets_error(e)
+    }
+    write_generated(app.root, [vein.gen.File { path: ASSETS_TABLE_PATH, contents: "$GENERATED_MARKER\n$text" }])?
+    say("assets: public embedded into $ASSETS_TABLE_PATH")
+}
+
+/// A `vein.assets` failure as `Error`.
+priv fn assets_error(e: vein.assets.Error) -> Error {
+    match e {
+        .Io(failure) => .Io { path: "assets", reason: failure.kind.message() },
+        .BadManifest => .Failed { message: "public/assets/.manifest.json could not be read, or the assets are nested too deep or reference each other in a cycle" },
+        .BadImportmap { at } => .Failed { message: "config/importmap.toml could not be read as an import map (at $at)" },
+    }
+}
+
+/// Builds the app when its binary is missing or older than a source (`binary_is_stale`); true
+/// when a usable binary is there.
+priv fn ensure_built(app: App) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let stale = try binary_is_stale(app)
+    match stale {
+        .Err(e) => {
+            report_error(e)
+            false
+        },
+        .Ok(false) => true,
+        .Ok(true) => {
+            say("build: ${app.name} is missing or older than its sources, building it first")
+            build_app(app, false)
+        },
+    }
+}
+
+/// Whether the binary `<root>/<app>` is missing, or older than some `*.blood` or `*.vein` file or
+/// `package.lock` under the app (names starting with `.` skipped, symbolic links not followed, at
+/// most 32 folders deep). Something other than a file at the binary's path is `Failed`.
+priv fn binary_is_stale(app: App) -> bool needs { std.sys.Fs } fails { Error } {
+    let binary = std.path.join(app.root, app.name)
+    let present = std.sys.Fs.exists(binary) catch { e => fail io_error(app.name, e) }
+    if !present {
+        return true
+    }
+    let st = std.sys.Fs.stat(binary) catch { e => fail io_error(app.name, e) }
+    if st.kind != .File {
+        fail .Failed { message: "${app.name} is not a file; vein builds the app's binary there" }
+    }
+    let newest: Option<std.time.Timestamp> = .None
+    newest_source(app.root, 0, mut newest)?
+    newer_than(newest, st.modified)
+}
+
+/// Whether `newest` (the newest source's time, if any) is after `binary`.
+priv fn newer_than(newest: Option<std.time.Timestamp>, binary: std.time.Timestamp) -> bool {
+    match newest {
+        .None => false,
+        .Some(t) => t.ns > binary.ns,
+    }
+}
+
+/// Raises `newest` to the modification time of each source under `dir`.
+priv fn newest_source(dir: str, depth: u64, mut newest: Option<std.time.Timestamp>) needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_SCAN_DEPTH {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_error(dir, e) }
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => newest_source(full, depth + 1, mut newest)?,
+            .File => {
+                if entry.name.ends_with(".blood") || entry.name.ends_with(".vein") || entry.name == LOCK_FILE {
+                    let st = std.sys.Fs.stat(full) catch { e => fail io_error(full, e) }
+                    let later = match newest {
+                        .None => true,
+                        .Some(t) => st.modified.ns > t.ns,
+                    }
+                    if later {
+                        newest = .Some(st.modified)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Says once, for an app with a `file://` source, that `blood` children get
+/// `BLOOD_PKG_ALLOW_LOCAL=1` (ruling P86).
+priv fn note_allow_local(app: App) needs { std.sys.Stdio } {
+    if app.manifest.has_file_source {
+        say("Setting BLOOD_PKG_ALLOW_LOCAL=1 for blood: the app reads Vein from a file:// source.")
+    }
+}
+
+/// The exit status to answer for a child whose output went through: its own, or 1 when it was
+/// killed by a signal.
+priv fn child_status(finished: Finished) -> u8 {
+    match finished.status {
+        .Code { code } => code,
+        _ => 1,
+    }
+}

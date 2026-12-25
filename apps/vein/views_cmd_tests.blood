@@ -1,0 +1,350 @@
+namespace veincli
+
+// A full app's manifest, in the shape `vein new` writes (one `Dep` per line).
+priv const FULL_MANIFEST: str = "Package {\n    name: \"blog\"\n    entry: \"blog.main\"\n    deps: [\n        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }\n        Dep { name: \"vein\", caps: [.Env, .Fs, .Clock, .Random] }\n        Dep { name: \"vein.assets\", caps: [.Fs] }\n        Dep { name: \"vein.view\", caps: [.Clock] }\n        // vein:deps\n    ]\n    grants: [\n        // vein:grants\n    ]\n}\n"
+
+// An API app's manifest: no `vein.assets`, no `vein.view`.
+priv const API_MANIFEST: str = "Package {\n    name: \"blog\"\n    entry: \"blog.main\"\n    deps: [\n        Dep { name: \"vein\", caps: [.Env, .Fs, .Clock, .Random] }\n        // vein:deps\n    ]\n    grants: [\n        // vein:grants\n    ]\n}\n"
+
+// A full app whose Vein comes from a `file://` URL (ruling P86).
+priv const LOCAL_MANIFEST: str = "Package {\n    name: \"blog\"\n    deps: [\n        Dep { name: \"vein\", source: .Git { url: \"file:///src/vein\", rev: \"0123456789abcdef0123456789abcdef01234567\", path: \"pkg/vein\" }, caps: [.Env] }\n        Dep { name: \"vein.assets\", source: .Git { url: \"file:///src/vein\", rev: \"0123456789abcdef0123456789abcdef01234567\", path: \"pkg/vein/assets\" }, caps: [.Fs] }\n        Dep { name: \"vein.view\", source: .Git { url: \"file:///src/vein\", rev: \"0123456789abcdef0123456789abcdef01234567\", path: \"pkg/vein/view\" }, caps: [.Clock] }\n    ]\n}\n"
+
+priv const SHOW_TEMPLATE: str = "<%@ params(title: str) %>\n<h1><%= title %></h1>\n"
+
+priv const INDEX_TEMPLATE: str = "<%@ params(titles: [str]) %>\n<ul>\n<% for t in titles { %>\n  <li><%= t %></li>\n<% } %>\n</ul>\n"
+
+// The tag opened on line 3 never closes.
+priv const UNCLOSED_TEMPLATE: str = "<%@ params(title: str) %>\n<h1>\n<%= title\n</h1>\n"
+
+/// Writes `text` at `path`, creating its folder.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// A full app at `/app` with two templates under `app/views/posts`.
+priv fn full_app() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/app/package.blood", FULL_MANIFEST)?
+    put("/app/app/views/posts/show.html.vein", SHOW_TEMPLATE)?
+    put("/app/app/views/posts/index.html.vein", INDEX_TEMPLATE)?
+}
+
+priv fn read_at(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+test "views build writes a unit for each views folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert exists_at("/app/gen/views/posts.blood")
+    }
+}
+
+test "views build writes each unit's line map beside it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/views/posts.map").contains("posts/show.html.vein")
+    }
+}
+
+test "views build exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        assert views_command("/app") == 0
+    }
+}
+
+test "views build writes the digest of each template into the digests table" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        let digest = vein.template.digest(SHOW_TEMPLATE)
+        assert read_at("/app/gen/views/digests.blood").contains("TemplateDigest { path: \"posts/show.html.vein\", digest: \"$digest\" }")
+    }
+}
+
+test "the digests table is in the app's views namespace" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/views/digests.blood").contains("\nnamespace blog.views\n")
+    }
+}
+
+test "the digests table lists templates in path order" {
+    assert digests_source("blog", [vein.template.Source { path: "posts/show.html.vein", text: "b" }, vein.template.Source { path: "posts/index.html.vein", text: "a" }]).contains("posts/index.html.vein\", digest: \"${vein.template.digest("a")}\" }\n        TemplateDigest { path: \"posts/show.html.vein\"")
+}
+
+test "an empty digests table is an empty list" {
+    assert digests_source("blog", []).contains("pub fn template_digests() -> Vec<TemplateDigest> {\n    []\n}\n")
+}
+
+test "a template with an unclosed tag names its path and line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/app/views/posts/show.html.vein", UNCLOSED_TEMPLATE)?
+        views_command("/app")
+        assert printed().contains("app/views/posts/show.html.vein:3:")
+    }
+}
+
+test "a template with an unclosed tag exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/app/views/posts/show.html.vein", UNCLOSED_TEMPLATE)?
+        assert views_command("/app") == 1
+    }
+}
+
+test "a template error writes no unit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/app/views/posts/show.html.vein", UNCLOSED_TEMPLATE)?
+        views_command("/app")
+        assert !exists_at("/app/gen/views/posts.blood")
+    }
+}
+
+test "views build removes nothing under gen/views" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/old.blood", "// left from an earlier build\n")?
+        views_command("/app")
+        assert exists_at("/app/gen/views/old.blood")
+    }
+}
+
+test "views build replaces a unit it wrote earlier whose contents differ" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.blood", "$UNIT_MARKER\n// stale\n")?
+        views_command("/app")
+        assert read_at("/app/gen/views/posts.blood").contains("namespace blog.views.posts")
+    }
+}
+
+test "a hand-written unit under gen/views is refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.blood", "// mine\n")?
+        assert views_command("/app") == 1
+    }
+}
+
+test "a hand-written unit under gen/views is left untouched" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.blood", "// mine\n")?
+        views_command("/app")
+        assert read_at("/app/gen/views/posts.blood") == "// mine\n"
+    }
+}
+
+test "a refused hand-written unit stops every write" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.blood", "// mine\n")?
+        views_command("/app")
+        assert !exists_at("/app/gen/views/digests.blood")
+    }
+}
+
+test "a hand-written line map is refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.map", "1\tposts/show.html.vein\t1\n")?
+        assert views_command("/app") == 1
+    }
+}
+
+test "a refused hand-written file is named as not written by vein" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/views/posts.blood", "// mine\n")?
+        views_command("/app")
+        assert printed().contains("gen/views/posts.blood exists and vein did not write it")
+    }
+}
+
+test "a compiled unit starts with vein.template's marker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/views/posts.blood").starts_with("$UNIT_MARKER\n")
+    }
+}
+
+test "a line map starts with vein's marker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/views/posts.map").starts_with("$GENERATED_MARKER\n")
+    }
+}
+
+test "the digests table starts with vein's marker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/views/digests.blood").starts_with("$GENERATED_MARKER\n")
+    }
+}
+
+test "the empty asset table starts with vein's marker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/assets.blood").starts_with("$GENERATED_MARKER\n")
+    }
+}
+
+test "a map's marker line is not read as a row" {
+    assert map_rows("$GENERATED_MARKER\n1\tposts/show.html.vein\t2\n") == "1\tposts/show.html.vein\t2\n"
+}
+
+test "views build leaves an existing asset table" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/gen/assets.blood", "$GENERATED_MARKER\nnamespace blog\n// embedded\n")?
+        views_command("/app")
+        assert read_at("/app/gen/assets.blood").contains("// embedded")
+    }
+}
+
+test "a symbolic link at app/views is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("veincli-views")?
+        defer std.test.TempDir.close_quiet(move t)
+        let outside = std.test.TempDir.with_prefix("veincli-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        put(std.path.join(t.path(), "package.blood"), FULL_MANIFEST)?
+        put(std.path.join(outside.path(), "posts/show.html.vein"), SHOW_TEMPLATE)?
+        std.sys.Fs.make_dir_all(std.path.join(t.path(), "app"))?
+        std.sys.Fs.symlink(outside.path(), std.path.join(t.path(), "app/views"))?
+        assert views_command(t.path()) == 1
+    }
+}
+
+test "a symbolic link at app is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("veincli-views")?
+        defer std.test.TempDir.close_quiet(move t)
+        let outside = std.test.TempDir.with_prefix("veincli-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        put(std.path.join(t.path(), "package.blood"), FULL_MANIFEST)?
+        put(std.path.join(outside.path(), "views/posts/show.html.vein"), SHOW_TEMPLATE)?
+        std.sys.Fs.symlink(outside.path(), std.path.join(t.path(), "app"))?
+        assert views_command(t.path()) == 1
+    }
+}
+
+test "a symbolically linked template under app/views is skipped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("veincli-views")?
+        defer std.test.TempDir.close_quiet(move t)
+        let outside = std.test.TempDir.with_prefix("veincli-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        put(std.path.join(t.path(), "package.blood"), FULL_MANIFEST)?
+        put(std.path.join(t.path(), "app/views/posts/show.html.vein"), SHOW_TEMPLATE)?
+        put(std.path.join(outside.path(), "secret.html.vein"), UNCLOSED_TEMPLATE)?
+        std.sys.Fs.symlink(std.path.join(outside.path(), "secret.html.vein"), std.path.join(t.path(), "app/views/posts/index.html.vein"))?
+        views_command(t.path())
+        assert printed().contains("skipped app/views/posts/index.html.vein")
+    }
+}
+
+test "a file under app/views that is not a template is not compiled" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/app/views/posts/notes.txt", "<%= not a template")?
+        assert views_command("/app") == 0
+    }
+}
+
+test "a hidden folder under app/views is skipped" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/app/views/.cache/broken.html.vein", UNCLOSED_TEMPLATE)?
+        assert views_command("/app") == 0
+    }
+}
+
+test "a template that is not UTF-8 names its path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        std.sys.Fs.write("/app/app/views/posts/bad.html.vein", [0xffu8, 0xfeu8])?
+        views_command("/app")
+        assert printed().contains("app/views/posts/bad.html.vein: is not UTF-8 text")
+    }
+}
+
+test "an app without app/views writes no views" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/app/package.blood", API_MANIFEST)?
+        views_command("/app")
+        assert !exists_at("/app/gen/views/digests.blood")
+    }
+}
+
+test "an app without app/views builds its views with exit 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/app/package.blood", API_MANIFEST)?
+        assert views_command("/app") == 0
+    }
+}
+
+test "views build outside an app exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert views_command("/app") == 1
+    }
+}
+
+test "views build writes an empty asset table for an app with vein.assets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/assets.blood").contains("pub fn embedded() -> Vec<vein.assets.Embedded> {\n    []\n}\n")
+    }
+}
+
+test "the empty asset table is in the app's namespace" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        views_command("/app")
+        assert read_at("/app/gen/assets.blood").contains("\nnamespace blog\n")
+    }
+}
+
+test "views build writes no asset table for an app without vein.assets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/app/package.blood", API_MANIFEST)?
+        views_command("/app")
+        assert !exists_at("/app/gen/assets.blood")
+    }
+}
+
+test "a unit path outside gen/views is refused" {
+    assert !is_views_unit_path("gen/views/../x.blood")
+}
+
+test "a unit path that is not a Blood file is refused" {
+    assert !is_views_unit_path("gen/views/posts.map")
+}
+
+test "a unit path under gen/views is accepted" {
+    assert is_views_unit_path("gen/views/admin/posts.blood")
+}
+
+test "a template error reads as path, line and message" {
+    assert template_error_line(.Unclosed { path: "posts/show.html.vein", line: 3 }).starts_with("app/views/posts/show.html.vein:3: ")
+}
+
+test "a template over the size limit is reported without a line" {
+    assert template_error_line(.BadHeader { path: "posts/big.html.vein", line: 0 }) == "app/views/posts/big.html.vein: template too large (over 1 MiB or 10,000 pieces)"
+}
+
+test "a template path with control bytes is printed with question marks" {
+    assert template_error_line(.BadName { path: "a\u{1b}b.html.vein" }).starts_with("app/views/a?b.html.vein: ")
+}
