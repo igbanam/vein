@@ -1,6 +1,12 @@
 namespace vein.web
 
-/// One uploaded file from a multipart body.
+/// One uploaded file: a multipart part sent with a file name.
+///
+/// `filename` is exactly what the client sent. It is untrusted text, never a path: derive a stored
+/// name yourself. `content_type` is `vein.mime.sniff` of the bytes, or `application/octet-stream`;
+/// the type the client declared is not used. The sniffed type is a hint, not an XSS defence: serve
+/// a stored upload back with `send_file`, which decides between showing and downloading by type,
+/// and store an allow-listed type with it.
 pub struct Upload {
     pub filename: str
     pub content_type: str
@@ -15,17 +21,12 @@ pub struct ParamLimits {
     pub max_bytes: u64 = 8_388_608
 }
 
-/// A type decoded from the parameter tree; `@derive(vein.web.Params)` writes the impl.
-@deriver(vein.web.derive_params)
+/// A type decoded from the parameter tree; `@derive(vein.web.Params)` writes the impl. `decode`
+/// reads the value at `path` and adds an issue to `issues` for each problem, naming the path and
+/// never the value.
+@deriver(vein.web.derive_params, uses: [std.text.join])
 pub trait Params {
     fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self
-}
-
-// pending: WP-24
-@budget(max_steps: 500000)
-pub fn derive_params(s: std.meta.Schema) -> std.meta.DerivePlan {
-    assert false
-    std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-24" }
 }
 
 /// The issue when a request has more pairs than `max_keys`.
@@ -98,16 +99,124 @@ priv fn add_pair(mut pairs: Vec<Pair>, key: str, move leaf: Leaf, limits: ParamL
     pairs.push(Pair { steps, leaf })
 }
 
-/// The request's parameters as `T`; answers 400 when there are issues.
-// pending: WP-24
+/// The request's parameters as `T`, read from the query string and then the body
+/// (`application/x-www-form-urlencoded` or `multipart/form-data`; any other body contributes
+/// nothing). A body value replaces a query value at the same path.
+///
+/// Limits come from `Current.param_limits()` and are checked before the tree is built: a body
+/// longer than `max_bytes` answers 413; more than `max_keys` pairs (query and body together) or a
+/// key nested deeper than `max_depth` answers 400. Any issue answers 400: for a JSON request
+/// `{"status": 400, "code": "bad_params", "errors": [...]}`, otherwise the issues as text lines.
+/// Issues name paths, never values. Each call parses the request again: call it once per action.
 pub fn params<T: Params>(req: http.Request) -> T needs { Current } fails { http.Answered } {
-    assert false
-    fail http.Answered { answer: http.Response.text(500, "pending: WP-24") }
+    params_at(req, "")?
 }
 
-/// As `params`, from the subtree at `root`.
-// pending: WP-24
+/// As `params`, from the subtree at `root` (`"post"` reads `post[title]` as the field `title`;
+/// a `.` in `root` separates steps).
 pub fn params_at<T: Params>(req: http.Request, root: str) -> T needs { Current } fails { http.Answered } {
-    assert false
-    fail http.Answered { answer: http.Response.text(500, "pending: WP-24") }
+    let json = Current.format() is .Json
+    let tree = match try request_tree(req, Current.param_limits()) {
+        .Ok(t) => t
+        .Err(e) => fail http.Answered { answer: refusal(e, json) }
+    }
+    let issues: Vec<str> = []
+    let value: T = Params.decode(tree, root, mut issues)
+    if !issues.is_empty() {
+        fail http.Answered { answer: refusal(.BadParams { issues }, json) }
+    }
+    value
+}
+
+/// The body of a refusal for a JSON request.
+@derive(std.Json)
+priv struct Refusal {
+    priv status: u16
+    priv code: str
+    priv errors: Vec<str>
+}
+
+/// The answer for a refused request: 413 for `TooLarge`, 400 with the issues for `BadParams`.
+priv fn refusal(e: Error, json: bool) -> http.Response {
+    let status = http.Status.status(e)
+    let code: str = if e is .TooLarge { "too_large" } else { "bad_params" }
+    let issues: Vec<str> = match e {
+        .BadParams { issues } => issues.clone()
+        .TooLarge => ["body: larger than allowed"]
+        _ => []
+    }
+    if json {
+        return http.Response.json(status, Refusal { status, code, errors: issues })
+    }
+    let text = std.bytes.Bytes.new()
+    for issue in issues {
+        text.push_str(issue)
+        text.push_byte('\n')
+    }
+    http.Response.text(status, text.into_str_lossy())
+}
+
+/// The tree of a request's query and body within `limits`.
+priv fn request_tree(req: http.Request, limits: ParamLimits) -> ParamTree fails { Error } {
+    let body = req.body_bytes()
+    if body.len() > limits.max_bytes {
+        fail .TooLarge
+    }
+    let pairs: Vec<Pair> = []
+    collect_form(req.query(), mut pairs, limits)?
+    let content_type = req.header("Content-Type") ?? ""
+    let semi = content_type.find(";") ?? content_type.len()
+    let media = lower(piece(content_type, 0, semi).trim())
+    if media == "application/x-www-form-urlencoded" {
+        collect_form(body, mut pairs, limits)?
+    } else if media == "multipart/form-data" {
+        if vein.mime.boundary_of(content_type) is .Some(boundary) {
+            collect_multipart(body, boundary, mut pairs, limits)?
+        } else {
+            fail .BadParams { issues: [MALFORMED] }
+        }
+    }
+    build_tree(pairs)
+}
+
+/// The issue when a multipart body does not parse.
+priv const MALFORMED: str = "params: the multipart body is malformed"
+
+/// Adds the named parts of a multipart body to `pairs`: a part with a file name is a file, any
+/// other a text value (bytes that are not UTF-8 become U+FFFD). Parts without a name are
+/// skipped. More parts than the keys left answers `TOO_MANY_KEYS`.
+priv fn collect_multipart(body: [u8], boundary: str, mut pairs: Vec<Pair>, limits: ParamLimits) fails { Error } {
+    let left = limits.max_keys - std.num.min(pairs.len(), limits.max_keys)
+    let mime_limits = vein.mime.Limits { max_bytes: limits.max_bytes, max_parts: left }
+    let parts = match try vein.mime.parse_multipart(body, boundary, mime_limits) {
+        .Ok(p) => p
+        .Err(.TooManyParts) => fail .BadParams { issues: [TOO_MANY_KEYS] }
+        .Err(_) => fail .BadParams { issues: [MALFORMED] }
+    }
+    for part in parts {
+        let .Some(d) = part.disposition() else { continue }
+        let .Some(name) = d.name else { continue }
+        if name.is_empty() {
+            continue
+        }
+        let bytes = span_bytes(body, part.body)
+        let leaf: Leaf = match d.filename {
+            .Some(filename) => .File(Upload {
+                filename,
+                content_type: vein.mime.sniff(bytes) ?? "application/octet-stream",
+                bytes,
+            })
+            .None => .Text(std.text.from_utf8_lossy(bytes))
+        }
+        add_pair(mut pairs, name, move leaf, limits)?
+    }
+}
+
+/// The bytes of `data` that `span` covers; a span past the end is cut, never a trap.
+priv fn span_bytes(data: [u8], span: std.bytes.Span) -> Vec<u8> {
+    let from = std.num.min(span.off.to_u64(), data.len())
+    let to = std.num.min(from + span.len.to_u64(), data.len())
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    out.push_bytes(data[from..to])
+    out.into_vec()
 }

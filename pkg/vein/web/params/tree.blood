@@ -41,30 +41,36 @@ priv struct Child {
 }
 
 /// A request's parameters (query, URL-encoded and multipart) under the bracket convention.
-/// `Params.decode` reads it by path: `post.title`, `post.tags.0`. It also holds the structural
-/// issues found while building it (`a: both a value and a group`).
+/// `Params.decode` reads it by path: `post.title`, `post.tags.0`. It also holds, sorted, the keys
+/// that were used both as a value and as a group; such a key and everything under it is left
+/// out, and only a decoder that reads there reports it, so an undeclared key never fails a
+/// request.
+///
+/// Each call of `params` or `params_at` parses the request again: call one of them once per
+/// action.
 pub struct ParamTree {
     priv entries: Vec<Entry>
-    priv issues: Vec<str>
+    priv conflicts: Vec<str>
 }
 
 /// The tree of `pairs`, which must already be within the limits. A repeated path keeps its last
 /// value; a path used both as a value and as a group, or as a list and as a group, is left out
-/// with one issue naming it.
+/// and recorded as a conflict.
 priv fn build_tree(pairs: [Pair]) -> ParamTree {
     let entries: Vec<Entry> = []
-    let issues: Vec<str> = []
+    let conflicts: Vec<str> = []
     let all: Vec<u64> = []
     for i in 0..pairs.len() {
         all.push(i)
     }
-    named_children(pairs, all, 0, "", mut entries, mut issues)
+    named_children(pairs, all, 0, "", mut entries, mut conflicts)
     entries.sort_by { a, b => text_order(a.key, b.key) }
-    ParamTree { entries, issues }
+    conflicts.sort()
+    ParamTree { entries, conflicts }
 }
 
 /// Builds the node at `key`: the `members` share their first `depth` steps.
-priv fn build_node(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+priv fn build_node(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut conflicts: Vec<str>) {
     let last_end: Option<u64> = .None
     let names: u64 = 0
     let items: u64 = 0
@@ -79,7 +85,7 @@ priv fn build_node(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut e
         }
     }
     if (last_end is .Some(_) && names + items > 0) || (names > 0 && items > 0) {
-        issues.push("${key}: both a value and a group")
+        conflicts.push(key.clone())
         return
     }
     if last_end is .Some(m) {
@@ -87,14 +93,14 @@ priv fn build_node(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut e
         return
     }
     if names > 0 {
-        named_children(pairs, members, depth, key, mut entries, mut issues)
+        named_children(pairs, members, depth, key, mut entries, mut conflicts)
     } else {
-        listed_children(pairs, members, depth, key, mut entries, mut issues)
+        listed_children(pairs, members, depth, key, mut entries, mut conflicts)
     }
 }
 
 /// Groups `members` by their name step at `depth` and builds each group.
-priv fn named_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+priv fn named_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut conflicts: Vec<str>) {
     let keyed: Vec<Keyed> = []
     for m in members {
         let steps = pairs[m].steps
@@ -113,14 +119,14 @@ priv fn named_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, m
         for i in at..end {
             group.push(keyed[i].member)
         }
-        build_node(pairs, group, depth + 1, child_key(key, key_part(keyed[at].text)), mut entries, mut issues)
+        build_node(pairs, group, depth + 1, child_key(key, key_part(keyed[at].text)), mut entries, mut conflicts)
         at = end
     }
 }
 
 /// Groups `members` by their list step at `depth` (an index text, or a fresh element for each
 /// `[]`), numbers the groups in order of first appearance and builds each.
-priv fn listed_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut issues: Vec<str>) {
+priv fn listed_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, mut entries: Vec<Entry>, mut conflicts: Vec<str>) {
     let keyed: Vec<Keyed> = []
     let children: Vec<Child> = []
     for m in members {
@@ -151,7 +157,7 @@ priv fn listed_children(pairs: [Pair], members: Vec<u64>, depth: u64, key: str, 
     children.sort_by { a, b => number_order(a.first, b.first) }
     let position: u64 = 0
     for c in children {
-        build_node(pairs, c.members.clone(), depth + 1, child_key(key, "$position"), mut entries, mut issues)
+        build_node(pairs, c.members.clone(), depth + 1, child_key(key, "$position"), mut entries, mut conflicts)
         position += 1
     }
 }
@@ -266,4 +272,52 @@ priv fn tree_lines(t: ParamTree) -> Vec<str> {
     }
     lines.sort()
     lines
+}
+
+/// The conflict recorded at `key` or at one of its ancestors.
+priv fn conflict_over(t: ParamTree, key: str) -> Option<str> {
+    if t.conflicts.is_empty() {
+        return .None
+    }
+    let at: u64 = 0
+    let n = key.len()
+    while at <= n {
+        if at == n || key.byte(at) == '.' {
+            let prefix = piece(key, 0, at)
+            if sorted_has(t.conflicts, prefix) {
+                return .Some(prefix)
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The issue of a key used both as a value and as a group.
+priv fn conflict_issue(key: str) -> str {
+    "${key}: both a value and a group"
+}
+
+/// The tree's conflicts as issues, in key order. For tests and the behaviour table.
+priv fn tree_issues(t: ParamTree) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in t.conflicts {
+        out.push(conflict_issue(k))
+    }
+    out
+}
+
+/// Whether the sorted `list` holds `text`, by binary search.
+priv fn sorted_has(list: [str], text: str) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if list[mid] < text {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < list.len() && list[lo] == text
 }
