@@ -673,7 +673,10 @@ H4). `html` is pure. It also supplies the values a hole may take (`html.Render`:
 `html.Html`, `html.Url`, `Option`, `Vec`, …), the escapers, and the combinators Vein uses
 (`html.Html.empty`, `html.Html.concat`, `html.each`, `html.when`). `vein.web.html(status, markup)`
 turns markup into a response at the edge. It builds the `http.Response` directly, with the HTML
-content type and the markup's text as the body. Vein does not use upstream's `http.SafeHtml`.
+content type and the markup's text as the body. Upstream's `http.Response.html` takes the same
+`html.Html`. 0.0.23's `http` has no `SafeHtml`, and neither `http` nor `md` mints `html.Html`
+(H18). Markdown reaches a view as markup only through `vein.view.markdown`, which sanitises it.
+Anywhere else, `md`'s output is a `str` and is escaped.
 
 `vein.html` is small and pure (`caps: []`; first-party dependency `html`). It is the gate in front
 of upstream's engine:
@@ -1196,6 +1199,10 @@ exists for free, for service-to-service calls and for tests.
   marks "flagged": `raw_trusted`, `html.begin`, `html.build`, `html.Buffer`, `Interpolator`,
   custom `html.Render` impls, `namespace html`, and a bare `html"..."` or `html.strict"..."`
   (rulings P61, H13, H13a).
+  - Opting out: a flagged line passes when it ends with `// vein:trusted <reason>`. The reason
+    is required. The comment also works inside a `.vein` code tag. `vein check` prints how many
+    lines were accepted this way, and a `// vein:trusted` with no reason is itself a finding
+    (H19).
 - SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
   non-literal input are flagged.
 - Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.

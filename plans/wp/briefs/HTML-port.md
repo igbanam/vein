@@ -103,8 +103,11 @@ Files: `pkg/vein/html/` (`package.blood`, `markup.blood`, `holes.blood`, `combin
        the decoded-URL scan).
      - `<p title="${html.Html.raw_trusted("<b>")}">` writes `title="&lt;b&gt;"` (kept, escaped).
      - `<p title="${none}">` with `.None` writes `title=""`.
-   - `tools/vein-check/table.blood`: `approved_first_party()` gains `"html"` (design 5), with a
-     test that a `Dep { name: "html", source: .Blood }` passes (H17).
+
+   **Also in step 1** (not a context test): `tools/vein-check/table.blood`'s
+   `approved_first_party()` gains `"html"` (design 5), with a test that a
+   `Dep { name: "html", source: .Blood }` passes (H17). This edits a step 4 file early, because
+   `vein.html`'s manifest needs it.
    - **Decode before the URL scan**: the hole `"'javascript:alert(1)"` in `href` is refused.
      Escaped, it reads `&#39;javascript…`, and without the decode the scan would see `#` first.
    - `html.Url` and `Option<html.Html>` holes in `Text` and in `href`.
@@ -200,7 +203,7 @@ Mutation: in `tag`, drop `is_safe_url`; the `javascript:` link test fails.
 |---|---|---|
 | `vein.gen` | `graph.blood`: 11, `generators/app/site.blood`: 1 (`LAYOUT_TEXT` `content: vein.html.Markup` → `html.Html`), `generators/app/manifest.blood`: 1, tests `app_tests`: 5, `app/api_tests`: 1 | H12: full apps gain `Dep { name: "html", source: .Blood }` with no grant. Check whether `--api` apps name any `html` symbol; if not, they get no `html`. `package_graph()` adds `html` to the rows contracts 1 lists. `VEIN_VERSION = "0.3.0"`. Compile proof: a scratch app in `examples/zzapp/`, deleted before committing. |
 | `tools/vein-check` | `table.blood`: 12, `rules_tests.blood`: 7, `manifest_tests.blood`: 1 | `table.blood` follows contracts 1. `graph_tests` holds it equal to `package_graph()`. |
-| `apps/vein` | `audit.blood`: 9, `views_cmd.blood`: 2, `package.blood`: 1, `scaffold_views_tests.blood`: 9, `check_cmd_tests.blood`: 3 | H13, H13a: the full list is every "flagged" text in the contracts 5 minting table (copied below). Scope: every `.blood` file outside `gen/`, plus the code inside `<%= %>` and `<% %>` tags of every `.vein` template under `app/views` (reuse `template_chunks`'s tag reader; literal template text is not scanned). Findings in templates are `app/views/<path>:<line>: …`. Tests: one finding for each flagged text, in a `.blood` file and in a template code tag. No finding for `vein.html"…"`, for literal template text holding `html"`, for anything in `gen/`, or for the harmless items. Mutations: remove `html"` from the list, and the bare-`html"` test fails; skip `.vein` files, and the template test fails. |
+| `apps/vein` | `audit.blood`: 9, `views_cmd.blood`: 2, `package.blood`: 1, `scaffold_views_tests.blood`: 9, `check_cmd_tests.blood`: 3 | H13, H13a: the full list is every "flagged" text in the contracts 5 minting table (copied below). Scope: every `.blood` file outside `gen/`, plus the code inside `<%= %>` and `<% %>` tags of every `.vein` template under `app/views` (reuse `template_chunks`'s tag reader; literal template text is not scanned). Findings in templates are `app/views/<path>:<line>: …`. Tests: one finding for each flagged text, in a `.blood` file and in a template code tag. No finding for `vein.html"…"`, for literal template text holding `html"`, for anything in `gen/`, or for the harmless items. Mutations: remove `html"` from the list, and the bare-`html"` test fails; skip `.vein` files, and the template test fails. H19, the opt-out: a flagged line passes when it ends with `// vein:trusted <reason>` (a reason of at least one non-space character). `vein check` prints the count of accepted annotations, and `// vein:trusted` without a reason is a finding. Tests: an annotated `html.Html.raw_trusted` line passes; the same line with a bare `// vein:trusted` gives a finding; an annotation inside a `.vein` code tag passes. Mutation: accept the annotation without a reason, and the no-reason test fails. |
 | `examples/blog` | `gen/views/posts.blood`: 10, `layouts.blood`: 2, `home.blood`: 2, `package.blood`: 1 | Regenerate with the new `vein` (`vein views`, then the generators' layout). Add `html` to `package.blood`. The blog's tests and gate 6 pass. |
 
 ### The minting table (H13a; the same table as contracts 5)
@@ -227,6 +230,12 @@ inside `html.build` or `with_buffer` closures, and those two texts are flagged.
 | `json(value)` | harmless: encoded, escaped where rendered | — |
 | `Srcset.new`, `width`, `density` | harmless: built from sealed `Url`s | — |
 | `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | harmless: return `str`/`bool` | — |
+| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`/`finish`, `md.Out.finish` (H18) | harmless: return `str`, which is escaped in a hole; the sanitising helper is `vein.view.markdown` | — |
+| `http.Response.html`, `http.SseWriter.patch_elements`, `http.sse_patch_elements` (H18) | harmless: sinks that take `html.Html`; `http` mints none and has no `SafeHtml` at 0.0.23 | — |
+
+At every toolchain upgrade, reviewers run `blood map '<pkg>.*' --sig | grep -- '-> html\.'` for
+each approved package that depends on `html`. A new hit is a new row: flagged, unless `vein.view`
+gives it a sanitising helper (H18).
 
 ## Other files that mention `vein.html` (no change needed)
 

@@ -391,6 +391,26 @@ pub fn is_safe_url(text: str) -> bool
 | `json(value)` | `Json` | harmless (encoded JSON, escaped in text and attributes) |
 | `Srcset.new`, `width`, `density` | `Srcset` | harmless (built from sealed `Url` values) |
 | `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | `str` / `bool` | harmless (no sealed value) |
+| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`, `md.HtmlStream.finish`, `md.Out.finish` (other first-party packages, H18) | `str` | harmless (a `str` hole is escaped; making it markup needs `raw_trusted`, which is flagged; the sanitising helper is `vein.view.markdown`) |
+| `http.Response.html`, `http.SseWriter.patch_elements`, `http.sse_patch_elements` (H18) | none (they take `html.Html`) | harmless (sinks; 0.0.23's `http` mints no `html` type and has no `SafeHtml`) |
+
+No other approved first-party package depends on `html` at 0.0.23. A future release whose
+package returns an `html` sealed type adds a row: flagged, unless `vein.view` gives it a
+sanitising helper (H18).
+
+**Unchecked paths into a `Text` hole.** The gate escapes every value except `html.Html`, which
+it copies once its output passes the H5a self-check. So the only ways to put markup that no
+Vein check has judged into element text are:
+
+1. any upstream `raw_trusted` (`Html`, `Attr`, `Attrs`, `Css`, `Js`, `Url`, `Buffer`);
+2. a custom `html.Render` impl (writing through `Interpolator.html` or `with_buffer`);
+3. foreign `html.Html` minted by upstream's own writers: bare `html"…"`, `html.strict"…"`,
+   `html.begin`, `html.build`, `html.Buffer`; or by another package, of which there is none at
+   0.0.23 (H18).
+
+`vein check` flags each of these in app code and in `.vein` code tags (P61, H13a). An app opts out
+line by line with `// vein:trusted <reason>` (H19, design 10.1). Vein's own packages and `gen/`
+are exempt.
 
 Tests (H4, H6):
 
