@@ -1,0 +1,208 @@
+namespace vein.web
+
+// The parameter tree: lookups, the round trip of drawn trees, and large inputs.
+
+/// A drawn parameter tree, for the round-trip property.
+priv enum Drawn {
+    Value(str)
+    Group(Vec<Member>)
+    List(Vec<Drawn>)
+}
+
+priv struct Member {
+    priv name: str
+    priv node: Drawn
+}
+
+/// A name for a group member: no brackets, not empty, not only digits.
+priv fn drawn_name(mut t: std.Tape) -> str {
+    let raw = t.utf8(6)
+    let out = std.bytes.Bytes.new()
+    let digits = true
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c != '[' && c != ']' {
+            out.push_byte(c)
+            if !is_digit(c) {
+                digits = false
+            }
+        }
+    }
+    if out.is_empty() || digits {
+        out.push_byte('k')
+    }
+    out.into_str_lossy()
+}
+
+/// A tree of at most `depth` more levels; a group's names are distinct.
+priv fn drawn_node(mut t: std.Tape, depth: u64) -> Drawn {
+    if depth == 0 {
+        return .Value(t.utf8(8))
+    }
+    match t.uint_span(0, 2) {
+        0 => .Value(t.utf8(8))
+        1 => .Group(drawn_members(mut t, depth))
+        _ => {
+            let items: Vec<Drawn> = []
+            let n = t.uint_span(1, 3)
+            for i in 0..n {
+                items.push(drawn_node(mut t, depth - 1))
+            }
+            .List(items)
+        }
+    }
+}
+
+priv fn drawn_members(mut t: std.Tape, depth: u64) -> Vec<Member> {
+    let members: Vec<Member> = []
+    let names: Vec<str> = []
+    let n = t.uint_span(1, 3)
+    for i in 0..n {
+        let name = drawn_name(mut t)
+        if names.contains(name) {
+            continue
+        }
+        names.push(name.clone())
+        members.push(Member { name, node: drawn_node(mut t, depth - 1) })
+    }
+    members
+}
+
+/// Every byte outside `[A-Za-z0-9]` as `%XX`.
+priv fn encoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_alnum(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Writes the pairs of `node` at bracket key `key` into `query`, and its `path=value` lines.
+/// A list of values is written with `[]`, a list of anything else with its index.
+priv fn write_node(node: Drawn, key: str, path: str, mut query: Vec<str>, mut lines: Vec<str>) {
+    match node {
+        .Value(v) => {
+            query.push("${encoded(key)}=${encoded(v)}")
+            lines.push("$path=$v")
+        }
+        .Group(members) => {
+            for m in members {
+                let sub = if key.is_empty() { m.name.clone() } else { "$key[${m.name}]" }
+                let at = if path.is_empty() { m.name.clone() } else { "$path.${m.name}" }
+                write_node(m.node, sub, at, mut query, mut lines)
+            }
+        }
+        .List(items) => {
+            let i: u64 = 0
+            for item in items {
+                let sub = if item is .Value(_) { "$key[]" } else { "$key[$i]" }
+                write_node(item, sub, "$path.$i", mut query, mut lines)
+                i += 1
+            }
+        }
+    }
+}
+
+test "a drawn tree written as a query string parses back to the same tree" {
+    verify.property(seed: 24, trials: 300) { mut t =>
+        let members = drawn_members(mut t, 4)
+        let query: Vec<str> = []
+        let lines: Vec<str> = []
+        write_node(.Group(members), "", "", mut query, mut lines)
+        lines.sort()
+        let text = std.text.join(query, "&")
+        let .Ok(tree) = try query_tree(std.bytes.of_str(text), ParamLimits {}) else { return false }
+        tree_lines(tree) == lines && tree.conflicts.is_empty()
+    }
+}
+
+test "a value, a group and an absent path are told apart" {
+    let tree = query_tree(std.bytes.of_str("a=1&b[c]=2&a.b=3"), ParamLimits {})?
+    assert found_at(tree, "a") is .Value(_)
+    assert found_at(tree, "b") is .Group
+    assert found_at(tree, "b.c") is .Value(_)
+    assert found_at(tree, "c") is .Absent
+    assert found_at(tree, "a.b") is .Absent
+}
+
+test "a path under a conflicting key reports that key" {
+    let tree = query_tree(std.bytes.of_str("p=1&p[a]=2"), ParamLimits {})?
+    let k = match found_at(tree, "p.a.b") {
+        .Conflict(k) => k
+        _ => ""
+    }
+    assert k == "p"
+}
+
+test "a key past the depth limit or its ceiling of 64, or one pair too many, is refused" {
+    let deep = try query_tree(std.bytes.of_str("a[b][c]=1"), ParamLimits { max_depth: 1 })
+    assert deep.is_err()
+    let fits = try query_tree(std.bytes.of_str("a[b]=1"), ParamLimits { max_depth: 1 })
+    assert fits.is_ok()
+    let key = std.bytes.Bytes.new()
+    key.push_str("a")
+    for i in 0..65 {
+        key.push_str("[]")
+    }
+    key.push_str("=1")
+    let ceiling = try query_tree(key.view_of(), ParamLimits { max_depth: 1_000_000 })
+    assert ceiling.is_err()
+    let many = try query_tree(std.bytes.of_str("a=1&b=2&c=3"), ParamLimits { max_keys: 2 })
+    assert many.is_err()
+    let enough = try query_tree(std.bytes.of_str("a=1&&b=2&"), ParamLimits { max_keys: 2 })
+    assert enough.is_ok()
+}
+
+/// `n` keys under one long name, each a group member whose name shares a long prefix with its
+/// siblings: `ppp...p[qqq...q<i>]=<i>`.
+priv fn prefixed_query(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        if i > 0 {
+            out.push_byte('&')
+        }
+        for j in 0..1_000 {
+            out.push_byte('p')
+        }
+        out.push_byte('[')
+        for j in 0..1_000 {
+            out.push_byte('q')
+        }
+        out.push_u64(i)
+        out.push_str("]=")
+        out.push_u64(i)
+    }
+    out.into_vec()
+}
+
+test "large input: a thousand keys sharing a long prefix parse" {
+    let tree = query_tree(prefixed_query(1_000), ParamLimits {})?
+    assert tree.entries.len() == 1_000
+}
+
+test "large input: a hundred keys sharing a long prefix parse" {
+    let tree = query_tree(prefixed_query(100), ParamLimits {})?
+    assert tree.entries.len() == 100
+}
+
+test "large input: a thousand list elements decode in order" {
+    let out = std.bytes.Bytes.new()
+    for i in 0..1_000 {
+        out.push_str("tags[]=")
+        out.push_u64(i)
+        out.push_byte('&')
+    }
+    let tree = query_tree(out.view_of(), ParamLimits {})?
+    let issues: Vec<str> = []
+    let tags: Vec<u64> = Params.decode(tree, "tags", mut issues)
+    assert tags.len() == 1_000
+    assert tags.get_cloned(999) == .Some(999)
+    assert issues.is_empty()
+}
