@@ -285,7 +285,7 @@ function effects(stage, article) {
       ? 'In a test: sql.sqlite.MemoryWith, std.sys.Clock.Test, Keys.Fixed, Queue.Memory and Delivery.Memory.'
       : 'In the app: sql.sqlite.Open, std.sys.Host, Keys.Live, Queue.Db and Delivery.Smtp.');
   };
-  list.addEventListener('tabchange', (e) => show(e.detail.id));
+  list.addEventListener('tabchange', (e) => { stage.classList.add('has-switched'); show(e.detail.id); });
   const selected = list.querySelector('[aria-selected="true"]');
   for (const f of figures) f.hidden = f.dataset.mode !== (selected?.dataset.tab ?? 'main');
 }
