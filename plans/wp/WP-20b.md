@@ -149,3 +149,8 @@ Changes:
 6. `taken`: `values[at]` and `at + 1` replaced by checked `get_view` over `0..len`.
 7. Doc: an empty patch on a locked model answers `require(id)` with no version check (test added).
 8. Re-recorded the `increment` conformance rows (SQL text, parameters, probe) on both dialects.
+
+## Final review fixes
+
+- W2-36: `Table.lock_version` is `BIGINT` on PostgreSQL (SQLite stays `INTEGER`); the PostgreSQL conformance row for the posts migration re-recorded; `Column.Integer` unchanged.
+- WP-3A items for the lead: PG int4 results into i64 (`SELECT 1`, `0 AS primary_key`); `now()` vs `clock_timestamp()` where a model stamps time in SQL; grouped count.

@@ -5,7 +5,8 @@ namespace vein.job
 /// time, enforced by the fencing token; a job enqueued inside a transaction on the same database
 /// is visible if and only if that transaction commits.
 pub service Queue {
-    /// `.None` when `key` is already queued.
+    /// `.None` when `key` is already queued. A keyed job is dropped while a job with that key is
+    /// queued or running (claimed), until that job finishes or fails.
     fn push(move job: Envelope) -> Option<Id> fails { Error }
     /// Atomically claim the next ready job on `queues`, leased for `lease`. The lease is held
     /// between one second and 24 hours (a zero or negative lease is one second): SQLite compares
@@ -45,6 +46,10 @@ priv const MAX_NAME_FIELD_BYTES: u64 = 255
 
 /// Stores `std.json.encode(job)` on `options.queue`; `.None` when `options.key` is already
 /// queued. A payload over one mebibyte fails `Encoding`; a queue name or key over 255 bytes fails `Failed`. Logs `vein.job.enqueue`.
+///
+/// `max_attempts: 0` is stored as 1; a `max_attempts` above `i32::MAX` (the column is int4 on
+/// PostgreSQL) fails `Failed { message: "max_attempts too large" }`. A keyed job is dropped
+/// (`.None`) while a job with that key is queued or running, until that job finishes or fails.
 pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id> needs { Queue, std.Log } fails { Error } {
     let payload = std.json.encode(job)
     if payload.len() > MAX_PAYLOAD_BYTES {
@@ -56,13 +61,20 @@ pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id>
     if options.key is .Some(k) && k.len() > MAX_NAME_FIELD_BYTES {
         fail .Failed { message: "job key too long" }
     }
+    if options.max_attempts > 2147483647 {
+        fail .Failed { message: "max_attempts too large" }
+    }
     let name = job_name(payload)
     let queue = options.queue.clone()
     let run_at = match options.run_at {
         .Some(t) => std.time.format_rfc3339(t),
         .None => "",
     }
-    let id = Queue.push(Envelope { payload, options: options.clone() })?
+    let stored = options.clone()
+    if stored.max_attempts == 0 {
+        stored.max_attempts = 1
+    }
+    let id = Queue.push(Envelope { payload, options: stored })?
     let id_text = match id {
         .Some(i) => "${i.raw}",
         .None => "",

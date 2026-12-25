@@ -37,6 +37,27 @@ test "migrate runs migrations in version order whatever the list order" {
     }
 }
 
+test "a pending migration older than the newest applied is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate([migration_authors()])? == 1
+        let failed = (try migrate([migration_posts(), migration_authors()])).err()
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+        assert !migration_table_present("posts")?
+    }
+}
+
+test "the smallest older pending version is the one named" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let late = Migration.new(5, "late").create_table("late") { mut t => t.text("x") }
+        let a = Migration.new(2, "two").create_table("two") { mut t => t.text("x") }
+        let b = Migration.new(1, "one").create_table("one") { mut t => t.text("x") }
+        let again = Migration.new(5, "late").create_table("late") { mut t => t.text("x") }
+        assert migrate([late])? == 1
+        let failed = (try migrate([again, a, b])).err()
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+    }
+}
+
 test "a repeated version is refused" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let again = Migration.new(1, "again").create_table("other") { mut t => t.text("x") }
@@ -196,15 +217,18 @@ test "a struct that agrees with its table passes" {
 
 test "on PostgreSQL migrate takes the advisory lock inside its transaction first" {
     provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(0)] }] })
         let _ = migrate([migration_posts()])?
         let calls = migration_recorded_calls()
-        assert calls.get_cloned(0) == .Some(.Begin { mode: .Immediate })
-        assert calls.get_cloned(1) == .Some(.TxExec { tx_id: 1, sql: "SELECT pg_advisory_xact_lock(8342001)", params: [] })
+        // Call 0 is the bookkeeping-table probe that the out-of-order check makes.
+        assert calls.get_cloned(1) == .Some(.Begin { mode: .Immediate })
+        assert calls.get_cloned(2) == .Some(.TxExec { tx_id: 1, sql: "SELECT pg_advisory_xact_lock(8342001)", params: [] })
     }
 }
 
 test "on PostgreSQL migrate hands upstream the rendered statements" {
     provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(0)] }] })
         let _ = migrate([migration_posts()])?
         let up = migration_posts().up_sql(.Postgres)?
         let first = up.split(";\n").get_cloned(0) ?? ""
