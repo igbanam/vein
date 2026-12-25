@@ -37,18 +37,34 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     let status = provide { Perform.Live } {
         run_steps(plan(options.pin, workspace, tmp, options.db), options.verbose)
     }
-    match cleanup(status == 0, options.keep) {
-        .Keep => say("vein_accept: --keep: the temporary folder $tmp is kept (remove it when done)"),
+    let removed = match cleanup(options.keep) {
+        .Keep => {
+            say("vein_accept: --keep: the temporary folder $tmp is kept (remove it when done)")
+            true
+        },
         .Remove => {
-            remove_folder(tmp)
-            say("vein_accept: removed the temporary folder $tmp")
+            let gone = remove_folder(tmp)
+            if gone {
+                say("vein_accept: removed the temporary folder $tmp")
+            }
+            gone
         },
     }
+    let result = final_status(status, removed)
+    if result == 0 {
+        say("vein_accept: every step passed")
+    }
+    result
+}
+
+/// The run's exit status: the steps' `status` when one failed; otherwise 1 when the temporary
+/// folder was to be removed and was not (`removed` false; a folder left behind is an outcome the
+/// user must see), and 0 when every step passed and the folder is gone or kept by `--keep`.
+priv fn final_status(status: u8, removed: bool) -> u8 {
     if status != 0 {
         return status
     }
-    say("vein_accept: every step passed")
-    0
+    if removed { 0 } else { 1 }
 }
 
 /// What happens to the temporary folder after a run.
@@ -58,20 +74,22 @@ priv enum Cleanup {
     Remove
 }
 
-/// The temporary folder is removed after every run, passing (`passed`) or not, unless `--keep`
+/// The temporary folder is removed after every run, passing or failing, unless `--keep` (`keep`)
 /// was given (lead ruling W2B-7): disk space is limited, and a failing step's output, the
-/// server's log and the folder's path are already printed.
-priv fn cleanup(passed: bool, keep: bool) -> Cleanup {
-    let _ = passed
+/// server's log and the folder's path are already printed. The run's outcome does not enter.
+priv fn cleanup(keep: bool) -> Cleanup {
     if keep { .Keep } else { .Remove }
 }
 
-/// Removes `dir` and everything in it; a failure is reported on standard error.
-priv fn remove_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+/// Removes `dir` and everything in it; true when it did. A failure is reported on standard error
+/// with the reason and the path, which the user must remove by hand.
+priv fn remove_folder(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let removed = try { std.sys.Fs.remove_tree(dir)? }
     if removed is .Err(std.sys.IoError { kind, .. }) {
-        std.sys.Stdio.eprintln("vein_accept: could not remove $dir: ${kind.message()}")
+        std.sys.Stdio.eprintln("vein_accept: could not remove the temporary folder $dir: ${kind.message()}; remove it by hand")
+        return false
     }
+    true
 }
 
 /// `dir` is `workspace` or inside it.
@@ -125,13 +143,17 @@ priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
 }
 
 /// A new folder `vein-accept-<pid>-<clock>` (mode 0700) in the system's temporary folder, with
-/// `bin` and `apps` inside; refused when it would be inside `workspace`. A folder made only in
-/// part is removed before failing.
+/// `bin` and `apps` inside; refused when it would be inside `workspace`, both paths resolved
+/// (`Fs.resolve`, symbolic links followed) before they are compared. A folder made only in part is
+/// removed before failing.
 priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
         std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
     }
-    if inside_workspace(base, workspace) {
+    let real_workspace = std.sys.Fs.resolve(workspace) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "the workspace $workspace cannot be resolved: ${kind.message()}" }
+    }
+    if inside_workspace(base, real_workspace) {
         fail .Failed { message: "the temporary folder $base is inside the workspace" }
     }
     let tmp = std.path.join(base, "vein-accept-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
