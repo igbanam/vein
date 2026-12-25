@@ -67,7 +67,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.mail` | `pkg/vein/mail` | `.Fs, .Clock, .Random` | `vein.mime`, `vein.html` | |
 | `vein.record` | `pkg/vein/record` | `.Clock, .Random` | `vein.model`, `vein.crypto`, `vein.inflect` | `sql` |
 | `vein.web` | `pkg/vein/web` | http set | `vein.crypto`, `vein.mime`, `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets` | `http` |
-| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record`, `vein.model` | `http`, `sql` |
+| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record`, `vein.model`, `vein.html` | `http`, `sql` |
 | `vein.view` | `pkg/vein/view` | http set | `vein.web`, `vein.html`, `vein.model`, `vein.i18n`, `vein.zone`, `vein.inflect`, `vein.dom`, `vein.cache`, `vein.assets` | `http`, `md`, `decimal` |
 | `vein.cable` | `pkg/vein/cable` | http set | `vein.crypto` | `http`, `sql` |
 | `vein.turbo` | `pkg/vein/turbo` | http set | `vein.web`, `vein.html`, `vein.crypto`, `vein.cable` | `http` |
@@ -96,7 +96,8 @@ Test dependencies (`test_deps`; wave 2a, ruling P66): `verify` is allowed for ev
 races, unique violations and the one-statement claim are proved against a real engine. It is not a
 normal dependency of either. `tools/vein-check` holds this as a per-package list of allowed test
 dependencies. `vein.model` is a dependency of `vein.web.record` (ruling P83): the bridge writes
-`Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`.
+`Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`. `vein.html` is a
+dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.html` template.
 
 ## 2. `vein` (kernel)
 

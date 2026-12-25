@@ -362,3 +362,10 @@ Each spike is a standalone package with a README holding the method and every ra
 - Fix round 1: `embed_source` validates its namespace (dotted identifiers, ≤ 255 bytes); non-ASCII names use `\u{...}` (0.0.22 refuses `\xNN` ≥ 0x80 in text literals; `café.png` compile proof); stylesheets ordered topologically (linear).
 - Deferred minors: `push_str_literal` accepts overlong/surrogate UTF-8 (compile failure, not injection; names come from the file system); `build` holds the whole asset folder in memory; the count of unknown `url(...)` targets is not reported (needs a seam); symlink skipping relies on `stat` being an lstat (MemFs only in tests).
 - Review: one review (Imp: namespace injection, non-ASCII literals) fixed in round 1 (sonnet); re-review clean. Upstream symbols for the exit: `std.json.Cursor` and methods, `std.json.Field.key_str`, `std.json.Kind`, `std.sys.FileKind`. Gates: assets 77/77, blog 6/6.
+
+## WP-2C (wave 2a Task 15: vein.web.record bridge)
+
+- Rulings in `plans/wp/WP-2C.md`, accepted: variant names from exhaustive matches (never `Show`), `Database.<sql variant>` dropping payloads; a JSON request always gets the JSON body, even with diagnostics on.
+- Lead W2-26: `vein.html` declared as a dependency of `vein.web.record` (contracts 1, manifest, `tools/vein-check` table) — the diagnostic page is a `vein.html` template and resolved only through `vein.web` before. Lead W2-23: `finish` (WP-23b) also fills a bare 409.
+- Deferred minors: the `Diagnosing` test layer's path never carries a query, so "query strings stay off the page" rests on `Current.path()` being query-free; `fields_of` O(n²) over issues.
+- Review: one combined task/security review, approved, no fix round. Upstream symbols for the exit: `std.json.push_str`, `std.Log.log`. Gates: bridge 14/14, 3 mutations caught.
