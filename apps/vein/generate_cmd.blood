@@ -11,15 +11,19 @@ priv struct GenerateRequest {
 
 /// `vein generate` in the app at `root`: answers the exit status (0, 1 failure, 2 usage).
 ///
-/// `job`, `mailer`, `channel` and `authentication` answer that they arrive with WP-38 (ruling
-/// P90), exit 1. Otherwise KIND is `model`, `controller`, `resource`, `scaffold` or `migration`
-/// (else usage). The app name comes from `root/package.blood`; `resource` and `scaffold` are
-/// API-only when it has no `vein.view` dependency (P91), and `controller` (which writes views) is
-/// refused there with exit 1 before any generator runs (ruling W2B-5). Fields go through `vein.gen.Field.parse`
-/// and a refused field or name is a usage error. The migration version is `now` in UTC as
-/// `YYYYMMDDhhmmss`. The plan is applied all or nothing (`apply_plan`): a file changed since is
-/// `Conflict` without `--force`, and a missing anchor is `AnchorMissing`; either leaves the app as
-/// it was.
+/// `job`, `mailer`, `channel` and `authentication` answer that they arrive in a later version of
+/// Vein (ruling P90), exit 1. Otherwise KIND is `model`, `controller`, `resource`, `scaffold` or
+/// `migration` (else usage). The app name comes from `root/package.blood`; `resource` and
+/// `scaffold` are API-only when it has no `vein.view` dependency (P91), and `controller` (which
+/// writes views) is refused there with exit 1 before any generator runs (ruling W2B-5). Fields go
+/// through `vein.gen.Field.parse`; a `decimal` or `date` field is refused as not supported yet,
+/// and a refused field or name is a usage error that says why (`field_refusal`, `name_refusal`).
+/// The migration version is `now` in UTC as `YYYYMMDDhhmmss`, or one past the highest version
+/// in `db/migrate` when that is not below it (`next_version`). A planned migration whose name
+/// (`<version>_<name>.blood`) a file in `db/migrate` already has is refused, exit 1, naming that
+/// file; `--force` does not override this (FX-B ruling). The plan is applied all or nothing
+/// (`apply_plan`): a file changed since is `Conflict` without `--force`, and a missing anchor is
+/// `AnchorMissing`; either leaves the app as it was.
 priv fn generate(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Stdio, Planner } {
     let applied = try { generate_steps(request, root, now)? } catch {
         e => return report_error(e)
@@ -32,7 +36,7 @@ priv fn generate(request: GenerateRequest, root: str, now: std.time.Timestamp) -
 priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> Applied needs { std.sys.Fs, Planner } fails { Error } {
     let later: Vec<str> = ["job", "mailer", "channel", "authentication"]
     if later.contains(request.kind) {
-        fail .Failed { message: "generate ${request.kind} arrives with WP-38" }
+        fail .Failed { message: "generate ${request.kind} arrives in a later version of Vein" }
     }
     let .Some(kind) = kind_of(request.kind) else {
         fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold or migration" }
@@ -48,7 +52,10 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     } else {
         for text in request.rest {
             let field = vein.gen.Field.parse(text) catch {
-                _ => fail .Usage { message: "vein generate: field '${printable(text)}' is refused: write name:kind (kinds: str i32 i64 bool f64 time bytes json references; ? for optional)" }
+                _ => fail .Usage { message: field_refusal(text) }
+            }
+            if is_unsupported_kind(field.kind) {
+                fail .Usage { message: field_refusal(text) }
             }
             fields.push(field)
         }
@@ -57,13 +64,15 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     if kind == .Controller && !opened.manifest.has_views {
         fail .Failed { message: "generate controller writes views; an --api app has none: use generate resource" }
     }
-    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: version_at(now), api_only: !opened.manifest.has_views }
+    let existing = migration_files(root)?
+    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views }
     let plan = Planner.generate(spec) catch {
-        vein.gen.Error.BadName { name } => fail .Usage { message: "vein generate: '${printable(name)}' is refused as a name" },
-        vein.gen.Error.BadField { text } => fail .Usage { message: "vein generate: field '${printable(text)}' is refused" },
+        vein.gen.Error.BadName { name } => fail .Usage { message: name_refusal(name) },
+        vein.gen.Error.BadField { text } => fail .Usage { message: field_refusal(text) },
         vein.gen.Error.AnchorMissing { path, anchor } => fail .AnchorMissing { path: path.clone(), anchor: anchor.clone() },
         vein.gen.Error.Conflict { path } => fail .Conflict { path: path.clone() },
     }
+    refuse_taken_migrations(plan, existing)?
     for f in plan.files {
         if is_secret_path(f.path) {
             fail .UnsafePath { path: f.path.clone() }
@@ -107,4 +116,128 @@ priv fn app_manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error }
 priv fn version_at(now: std.time.Timestamp) -> i64 {
     let text = std.time.format_civil(std.time.utc(now), "%Y%m%d%H%M%S")
     std.num.parse_i64(text) ?? 0
+}
+
+/// The folder holding an app's migrations.
+priv const MIGRATE_DIR: str = "db/migrate"
+
+/// The field kinds `Field.parse` reads that the generators do not write yet (ruling P96: `sql`
+/// converts neither).
+priv fn is_unsupported_kind(kind: str) -> bool {
+    kind == "decimal" || kind == "date"
+}
+
+/// The usage message for the field `text`, with the reason it is refused.
+priv fn field_refusal(text: str) -> str {
+    let shown = printable(text)
+    let kind = text.split(":").get_cloned(1) ?? ""
+    let bare = if kind.ends_with("?") { bytes_between(kind, 0, kind.len() - 1) } else { kind }
+    if is_unsupported_kind(bare) {
+        return "vein generate: field '$shown' is refused: $bare fields are not supported yet (Blood's sql converts no $bare type)"
+    }
+    "vein generate: field '$shown' is refused: write name:kind with a lower-case name that is not a reserved word or id, created_at, updated_at or lock_version, each column once (kinds: str i32 i64 bool f64 time bytes json references; ? for optional)"
+}
+
+/// The usage message for the name `name` a generator refused, with the reason. A name that is
+/// ASCII letters, digits and `_` starting with a letter (at most 63 bytes) was refused as a word
+/// Blood reserves, or because its plural is its singular (`vein.gen` cannot route such a model);
+/// `veincli` does not inflect, so the message names both.
+priv fn name_refusal(name: str) -> str {
+    let shown = printable(name)
+    if !is_name_text(name) {
+        return "vein generate: '$shown' is refused as a name: a name is ASCII letters, digits and _, starting with a letter, at most 63 bytes"
+    }
+    "vein generate: '$shown' is refused as a name: it is a word Blood reserves (or Option, Vec, Map, Set, Result, Self, str, bool), or its plural is the same as its singular, so it could not be routed"
+}
+
+/// ASCII letters, digits and `_`, starting with a letter, 1 to 63 bytes.
+priv fn is_name_text(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alpha(b) || (i > 0 && (std.text.is_ascii_digit(b) || b == '_'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// The version and name of the migration file `file` (`<digits>_<name>.blood`, digits fitting an
+/// `i64`); `.None` for any other name.
+priv fn migration_parts(file: str) -> Option<(i64, str)> {
+    if !file.ends_with(".blood") || file.contains("/") {
+        return .None
+    }
+    let .Ok(cut) = try file.find("_") else { return .None }
+    if cut == 0 {
+        return .None
+    }
+    let digits = bytes_between(file, 0, cut)
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(version) = parsed else { return .None }
+    let name = bytes_between(file, cut + 1, file.len() - ".blood".len())
+    if name.is_empty() {
+        return .None
+    }
+    .Some((version, name))
+}
+
+/// The names of the files in `root/db/migrate` (none when the folder is missing).
+priv fn migration_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.join(root, MIGRATE_DIR)
+    let present = std.sys.Fs.exists(dir) catch { e => fail io_error(MIGRATE_DIR, e) }
+    if !present {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_error(MIGRATE_DIR, e) }
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File {
+            out.push(entry.name.clone())
+        }
+    }
+    out
+}
+
+/// The version for a new migration: `now`, or one past the highest version among the migration
+/// files `existing` when that is not below `now`.
+priv fn next_version(now: i64, existing: Vec<str>) -> i64 {
+    let version = now
+    for file in existing {
+        if migration_parts(file) is .Some((v, _)) {
+            if v >= version {
+                version = v.saturating_add(1)
+            }
+        }
+    }
+    version
+}
+
+/// Refuses a planned migration whose name a file in `existing` (another version) already has:
+/// `Failed` naming that file. `--force` does not override this.
+priv fn refuse_taken_migrations(plan: vein.gen.Plan, existing: Vec<str>) fails { Error } {
+    let prefix = "$MIGRATE_DIR/"
+    for f in plan.files {
+        if !f.path.starts_with(prefix) {
+            continue
+        }
+        let planned_file = bytes_between(f.path, prefix.len(), f.path.len())
+        let .Some((_, name)) = migration_parts(planned_file) else { continue }
+        for file in existing {
+            if file == planned_file {
+                continue
+            }
+            if migration_parts(file) is .Some((_, taken)) && taken == name {
+                fail .Failed { message: "$MIGRATE_DIR/${printable(file)} already exists for the migration $name; nothing was written (--force does not replace a migration: remove or rename it yourself)" }
+            }
+        }
+    }
 }
