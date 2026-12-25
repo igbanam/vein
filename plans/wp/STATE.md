@@ -9,15 +9,17 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner checkpoint; `wave-2a` is deleted. No worktrees or task branches remain. On `release`: check ok, lint 0, 1848/1848, `vein_check` pending 42, every probe matches. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
+Wave 2b is open (2026-12-25): trunk `wave-2b` cut from `release` at `68154de`, task branches `w2b/<slug>` in `../vein.worktrees/<slug>`. Task 1 (WP-2A-open, `w2b/wp-2a-open`) applied the seam rulings P84 to P95 and L1, L2 and wrote the briefs `plans/wp/briefs/WP-2A-routes-brief.md` to `WP-2A-blog-brief.md`. The plan is `docs/superpowers/plans/2026-12-25-vein-wave-2b.md` (untracked, gitignored); the SDD ledger is `.superpowers/sdd/2026-12-25-vein-wave-2b/`. Expected `vein_check` pending: 42 after Task 1, 35 at the wave exit.
+
+Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner checkpoint; `wave-2a` is deleted. On `release`: check ok, lint 0, 1848/1848, `vein_check` pending 42, every probe matches. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
 ## 3. Briefs
 
-`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs: `plans/wp/briefs/WP-10-brief.md` to `WP-1B-brief.md` (WP-14 is `WP-14a` and `WP-14b`).
+`plans/wp/briefs/COMMON.md`, `plans/wp/briefs/UPGRADE.md`. Wave 1 briefs: `plans/wp/briefs/WP-10-brief.md` to `WP-1B-brief.md` (WP-14 is `WP-14a` and `WP-14b`). Wave 2b briefs: `plans/wp/briefs/WP-2A-<part>-brief.md` for `routes`, `app`, `api`, `model`, `scaffold`, `cli`, `build`, `accept`, `blog` (Tasks 2 to 10).
 
 ## 4. Order of work
 
-Next: wave 2b (WP-2A, generators and acceptance). The plan is written (`docs/superpowers/plans/2026-12-25-vein-wave-2b.md`, untracked; rulings P84 to P91) and waits for the owner's review; P85 changes design 9.16 and needs confirmation. Hand-offs are on the STATUS rows.
+Now: wave 2b (WP-2A, generators and acceptance), rulings P84 to P95 and L1, L2 in the ledger. Schedule: Task 1 alone; then slot 1 Task 3 → 5 → 6, slot 2 Task 2 → 4 → 9, slot 3 Task 7 → 8; Task 10 after 2 to 9; Task 11 the wave exit (owner checkpoint with two owner steps: push `release` and the tag, then run the published acceptance, P95). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -31,12 +33,13 @@ Next: wave 2b (WP-2A, generators and acceptance). The plan is written (`docs/sup
 ## 6. Open for the owner (numbered; never renumber; mark DONE, don't delete)
 
 1. O4 — client scripts for WebSocket channels, direct uploads and a rich-text editor (decide when wave 3 reaches them). Owner (2026-12-25): the rich-text editor may be an existing JavaScript library, vendored like Turbo and Stimulus; when WP-41 starts, the lead proposes candidates with a recommendation for the owner to pick (adding it changes the approved list, design 5). WebSocket channel and direct-upload scripts remain open.
-2. O6 — the Git remote and tag for Vein. Owner (2026-12-25): keep versions local for now — tags on `release` only, no remote, nothing pushed. Reopen when the owner names a remote.
+2. DONE — O6: the owner named the repository, https://github.com/igbanam/vein (2026-12-25; design D9). The owner pushes `release` and tags; agents never push.
 3. DONE — O7: no spend limit (owner, 2026-12-25). The concurrency cap of three strong agents (D10) still holds.
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
 6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
 7. DONE — wave 2a checkpoint (2026-12-25): the owner said "merge the wave"; W2-34 kept for now, its concerns recorded as a TODO in section 7.
+8. Push the tag `v0.1.0` (or name a commit) and run the published acceptance (`blood run vein_accept.main -- --published --vein-tag v0.1.0`) at the wave 2b checkpoint (P95).
 
 ## 7. Open items carried into later waves
 

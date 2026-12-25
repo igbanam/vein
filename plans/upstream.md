@@ -291,3 +291,77 @@ Ready to file.
   key=value` line per record at `Info` and above on standard error); a kernel `std.Log` layer is
   owed to the generated `main` (design 10.5: readable lines in development, JSON in production).
 - Ruling: WP-03b ruling (`plans/wp/WP-03b.md`); hand-off on the WP-2A row of `plans/STATUS.md`.
+- Superseded for Vein (2026-12-25, ruling P89): the approved first-party `log` package has
+  `log.Stderr(config: Stderr.Config): std.Log, Stderr.Control needs { std.Log, std.sys.Stdio,
+  std.sys.Clock }` (formats `Text`, `Pretty`, `Json`, `Auto`); its text format quotes values with
+  spaces, `"`, `\`, `=` and escapes bytes below 0x20 and 0x7F. Generated apps use it; no kernel log
+  layer is declared. The `std` request (a stock layer in `std` itself) stays worth filing.
+
+## Facts: an app outside any workspace fetching Vein from GitHub (F-P85, wave 2b)
+
+Not friction; the facts rulings P85, P86 and P87 rest on. Probed by the lead and by the WP-2A
+opening task on 2026-12-25, Blood 0.0.22, from scratch folders outside any workspace,
+`BLOOD_PKG_ALLOW_LOCAL` unset.
+
+- Manifest (lead's probe): an app with `toolchain: "0.0.22"`, deps `vein.inflect` and `vein.web` as
+  `Dep { name: "vein.<x>", source: .Git { url: "https://github.com/igbanam/vein.git", rev:
+  "68154dea0b671fd1c9325bdb0dcc3d06de7a5901", path: "pkg/vein/<x>" }, caps: [...] }`, `http` as a
+  direct `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random,
+  .Scheduler] }`, and these nine grants: `vein.web→http→schedule [.Clock]`, `vein.web→http→tls
+  [.Fs]`, `vein.web→http→tls.io [.Fs, .Net]`, `vein.web→vein.assets [.Fs]`, `vein.web→vein.cache
+  [.Clock]`, `vein.web→vein.crypto [.Clock, .Random]`, `vein.web→vein.i18n [.Clock, .Fs]`,
+  `vein.web→vein.i18n→vein.zone [.Clock, .Fs]`, `vein.web→vein.i18n→vein.zone→time [.Fs]`.
+  `blood pkg lock` → "17 verified dependencies"; `blood check`, `test`, `run` and `build` pass.
+  Sibling Vein packages resolve from the same commit. `.Path` sources are refused outside a
+  workspace.
+- A grant on a path that ends at a direct dependency is refused: with `http` direct, `Grant { via:
+  ["vein.web", "http"], ... }` fails "`http` exceeds its package.blood edge: a direct dependency's
+  authority stays on its Dep edge, not a grant". A path may pass through a direct dependency
+  (`vein.web→http→tls`).
+- One grant per indirectly reached package with capabilities is enough, along any path. Opening
+  task probe: an app with `vein.web` (Git, the nine grants above), `http`, `sql`, `sql.sqlite`
+  (`.Blood`) and `Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }` →
+  `blood pkg lock` "19 verified dependencies"; `blood pkg add ... --name vein.record --path
+  pkg/vein/record` then asks only for `vein.record`'s own `Dep` caps — no grant for
+  `vein.record→vein.crypto`, which `vein.web→vein.crypto` already covers. `blood pkg add` lists
+  one grant per package (for `http` as a root it prints `http→schedule`, `http→tls`,
+  `http→tls.io`).
+- First-party direct dependencies need grants for their own capped dependencies unless another
+  grant covers them: `sql.sqlite→bsqlite [.Clock, .Fs, .Stdio]` (as `workspace.blood` already
+  has).
+- `file://` Git sources resolve only with `BLOOD_PKG_ALLOW_LOCAL=1` (earlier probe); HTTPS sources
+  need no variable.
+- Vein: `vein.gen.grants_for` follows these rules (contracts 22); the acceptance tool's
+  `--published` mode proves them again at each checkpoint (P95).
+
+## A dependency's `main` cannot be built from a host package (F-P93, wave 2b)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: a package `host` with `Dep { name: "veincli", source: .Git { url:
+  "https://github.com/igbanam/vein.git", rev: "68154dea0b671fd1c9325bdb0dcc3d06de7a5901", path:
+  "apps/vein" }, caps: [...] }`; `blood build veincli.main` is refused because `veincli.main` does
+  `provide { std.sys.Host }`, and only a root package's `main` may.
+- Wanted: a way to build and install a binary from a Git package (in the manner of `cargo install
+  --git`), or to build a dependency's entry as if it were the root.
+- Vein: `veincli` exposes `pub fn run(args: Vec<str>) -> u8 needs { ... }`; users build `vein`
+  from a two-file host package whose `main` provides `std.sys.Host` and calls `veincli.run`
+  (design 9.16, "Installing `vein`") until WP-44 ships binaries.
+- Ruling: P93.
+
+## `sql` encodes no decimal or date type (WP-2A opening task)
+
+Ready to file.
+
+- Blood 0.0.22.
+- Reproduction: `blood map --sig sql` lists `ToVal`/`FromVal` only for `bool`, the integer and
+  float types, `str`, `Vec<u8>`, `sql.Val` and `Option<T>`. `decimal.Decimal` and `std.time.Date`
+  have neither (`decimal` has no dependencies, so it cannot implement them; `pg.Date` is
+  PostgreSQL-only), so a struct with such a field cannot `@derive(sql.Table)`.
+- Wanted: `ToVal`/`FromVal` for `decimal.Decimal` (text) and `std.time.Date` (ISO text or a day
+  number), or a documented way for a value type outside `sql` to declare its column type.
+- Vein: the WP-2A model generator refuses the field kinds `decimal` and `date` with `BadField`
+  until a Vein value type (like `vein.record.Time`) or upstream support exists (recorded in
+  `plans/wp/WP-2A-open.md` for Task 5).
+- Ruling: WP-2A-open note.

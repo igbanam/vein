@@ -99,6 +99,13 @@ dependencies. `vein.model` is a dependency of `vein.web.record` (ruling P83): th
 `Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`. `vein.html` is a
 dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.html` template.
 
+`vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
+`pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
+capabilities and the Vein then first-party dependencies, followed by the first-party packages'
+own 0.0.22 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+(a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
+together.
+
 ## 2. `vein` (kernel)
 
 ```blood
@@ -144,10 +151,13 @@ pub enum Command {
     Serve(ServeArgs)
     Db(DbCommand)
     Jobs(JobsCommand)
-    Routes
+    Routes(RoutesArgs)
     Credentials(CredentialsCommand)
     Version
 }
+/// `routes [--openapi]`: the route table, or the OpenAPI document (ruling P84).
+@derive(Copy, cli.Command)
+pub struct RoutesArgs { pub openapi: bool = false }
 /// An option left out takes the app's setting.
 @derive(cli.Command)
 pub struct ServeArgs {
@@ -1362,13 +1372,25 @@ pub fn Field.parse(text: str) -> Field fails { Error }          // "title:str", 
 
 pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, pub vein_source: Source }
 @derive(Copy, Eq, Show) pub enum Database { Sqlite, Postgresql }
-pub enum Source { Path { dir: str }, Git { url: str, tag: str } }
+
+// Ruling P85: where a generated app finds Vein.
+pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
+pub const VEIN_VERSION: str = "0.1.0"
+@derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
+@derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
+pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.1.0" } }
+priv fn check_source(source: Source) fails { Error }   // app() calls it first
+
+// Ruling P87: the contracts 1 graph and the grants derived from it.
+@derive(Eq, Show) pub struct PackageRow { pub name: str, pub caps: Vec<str>, pub deps: Vec<str> }
+pub fn package_graph() -> Vec<PackageRow>    // public only for tools/vein-check's equality test
+priv fn grants_for(direct: [str]) -> Vec<(Vec<str>, Vec<str>)>
 
 pub fn app(spec: AppSpec) -> Plan fails { Error }
 pub fn model(app: str, name: str, fields: [Field], version: i64) -> Plan fails { Error }
 pub fn controller(app: str, name: str, actions: [str]) -> Plan fails { Error }
-pub fn resource(app: str, name: str, fields: [Field], version: i64) -> Plan fails { Error }     // model + routes, no views
-pub fn scaffold(app: str, name: str, fields: [Field], version: i64) -> Plan fails { Error }
+pub fn resource(app: str, name: str, fields: [Field], version: i64, api_only: bool = false) -> Plan fails { Error }     // model + routes, no views
+pub fn scaffold(app: str, name: str, fields: [Field], version: i64, api_only: bool = false) -> Plan fails { Error }
 pub fn migration(app: str, name: str, version: i64) -> Plan fails { Error }
 pub fn job(app: str, name: str) -> Plan fails { Error }
 pub fn mailer(app: str, name: str, actions: [str]) -> Plan fails { Error }
@@ -1381,6 +1403,32 @@ pub fn apply_edit(text: str, edit: Edit) -> str fails { Error }
 
 Everything here is pure. The `vein` binary supplies the clock (for migration versions) and does
 all file I/O.
+
+**Sources (ruling P85).** `Git` writes, for every Vein package the app depends on,
+`Dep { name, source: .Git { url, tag: <name> | rev: <id>, path: "pkg/vein/<x>" }, caps }` and a
+`Grant` per package from `grants_for`. `Workspace` (the app is a member of the Vein workspace, as
+`examples/blog` is) writes name-only `Dep`s and no grants. `Local` (contributors: unpushed commits)
+writes `.Git { url: "file://<dir>", rev, path }` and the same grants; `blood` reads it only with
+`BLOOD_PKG_ALLOW_LOCAL=1` (P86). `app` refuses, with `BadName { name: <the value> }` and before
+anything else: a tag outside `[A-Za-z0-9._-]{1,64}`; a rev that is not 40 lowercase hex digits; a
+dir containing `"`, `\` or a control byte, or not starting with `/`; a url that is not `https://`
+followed by at least one byte, with the same character rules.
+
+**Grants (ruling P87).** Blood 0.0.22 asks for one `Grant` per package an app reaches only
+indirectly and that has capabilities, along any path from a direct dependency; a grant whose path
+ends at a direct dependency is refused ("a direct dependency's authority stays on its Dep edge").
+`grants_for(direct)` walks the roots in the order given, each breadth first; the first path to reach
+a package names it. Output is sorted by path, caps sorted by name. For `["vein.web", "http"]` it
+answers the nine grants `blood pkg add` prints (`plans/upstream.md`, F-P85).
+
+**`api_only` (ruling P91).** The `vein` tool passes `true` to `resource` and `scaffold` when the
+app's `package.blood` has no `vein.view` dependency: JSON actions only, no templates.
+
+**`veincli` (ruling P93).** The tool's seam is
+`pub fn veincli.run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }`
+(args without the program name; 0 success, 1 failure, 2 usage error). `veincli.main` only
+provides `std.sys.Host` and calls it; a host package (design 9.16, "Installing `vein`") does the
+same, because only a root package's `main` may provide `std.sys.Host`.
 
 ## 23. Anchors in generated apps
 
