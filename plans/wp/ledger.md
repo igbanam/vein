@@ -432,3 +432,12 @@ Each spike is a standalone package with a README holding the method and every ra
 - Lead W2-30 (seam change): contracts 21 `run_jobs` gains `needs { std.sys.Clock, std.Log }` and calls `vein.job.perform_next` directly (the earlier zero-clock/`Log.Null` workaround dropped job log records).
 - Deferred minors: `vein.web.METHOD_FIELD` unused (a form's hidden `_method` goes out with the other fields); the two `is_https` single-flag mutants are argued equivalent, not proven; untested branches (disabled controls, radio buttons, textarea leading newline).
 - Review: one review (Imp: first `selected` won; failure pass-through untested) fixed in round 1 (opus, resumed implementer); re-review clean. Gates: testing 34/34.
+
+## WP-03b (wave 2a Task 17: the example app on the real packages)
+
+- `examples/blog` runs on `vein.record`, `vein.web` (visit, pipeline, params, bridge), `vein.view` and `vein.testing`; `Site.Web` is design 7's layer as written. Only the four view `stand-in: WP-2A` markers remain.
+- Hand run (Step 3): one process on :4100 answered 200 with the security headers, 404 with `public/404.html`, exit 0 on SIGTERM; `--workers 2` on :4101 started two children, both served, SIGTERM stopped both, parent exit 0. The plan's Step 3 path was wrong (`blood build examples/blog` writes `./blog`).
+- Findings for later waves: `finish`'s body ETag never matches a page carrying a CSRF token or nonce, so HTML pages never 304 unless the action calls `vein.web.fresh`; Vein has no `std.Log` layer but `Null`, so the binary carries its own stderr logger (a kernel logger is owed, with control characters escaped); the binary seals with the bare master key (no credentials file yet).
+- Generator hygiene (hand-off WP-2A): do not reproduce the `sql.frag` order string, the `fresh` ETag on the index (opt-in only; never on pages with a flash), the private `Lines.Log`, the bare master key, the duplicated error-page constants in tests, the collapsed `catch` blocks in `main`; emit `Named`/`Fields` on drafts deliberately.
+- Deferred minors: the newest-first test seeds both posts at one `Clock.Fixed` time, so it proves only the `id DESC` tiebreak.
+- Review: approved, no fix round. Gates: blog 10/10, 4 mutations caught; full trunk 1805/1805, pending 42.
