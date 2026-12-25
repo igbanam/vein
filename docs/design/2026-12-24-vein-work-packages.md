@@ -218,7 +218,7 @@ can start when the wave opens unless its row says otherwise.
 | WP-36 | `pkg/vein/cache/db`, `pkg/vein/cache/redis` | The two cache adapters. |
 | WP-37 | `pkg/vein/record/extras/` | `Enum` derive, `Sealed`, signed ids, `lock()`, bulk insert and upsert, scoped database selection, through and polymorphic association helpers, the deprecated-accessor lint. |
 | WP-38 | `apps/vein`, `pkg/vein/gen/generators/` | `vein dev` (polling watcher, rebuild, restart, asset rebuild; S9 failed as measured, so WP-38 implements the hand-over in `vein dev` and re-measures against the 3 s target on an idle machine, P39), `credentials`, `assets`, `ci`; generators for job, mailer (with the preview table and its development route), channel and authentication; `vein new` copies the vendored scripts and pins them. |
-| WP-39 | Generator templates under `pkg/vein/gen/generators/deploy/` | The generated Dockerfile (copying a prebuilt binary until the owner publishes Vein, open item O6), Kamal config, the health route, drain on `SIGTERM`, trusted-proxy defaults, the "unaudited crypto" notice in generated READMEs. Starts after WP-38 merges. |
+| WP-39 | Generator templates under `pkg/vein/gen/generators/deploy/` | The generated Dockerfile (fetching Vein from `https://github.com/igbanam/vein.git` at the app's tag or commit, P85; O6 closed 2026-12-25), Kamal config, the health route, drain on `SIGTERM`, trusted-proxy defaults, the "unaudited crypto" notice in generated READMEs. Starts after WP-38 merges. |
 
 ### Wave 4: remaining components and hardening
 
