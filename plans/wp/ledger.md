@@ -415,7 +415,7 @@ Each spike is a standalone package with a README holding the method and every ra
 - Lead W2-23: `finish` fills a bare 409. Contracts 24 amended at merge (`size` on `vein.error`; `vein.web.serve` target).
 - Lead fix at merge: the test helper `drawn_query` collided with WP-24's (same namespace); renamed `drawn_log_query`.
 - P41 (Linux SO_REUSEPORT spread) stays open: unmeasurable on this macOS machine; the worker parent is first run by hand in WP-03b.
-- Follow-up minors on a separate branch (W2-29): `Signals.wait` error spin in `supervise`; 304 without `Vary: Accept-Encoding`; `gzip;q=0, *`; signalling reaped children; bare query fields logged in full; compression size cap; docs (path not filtered, SIGKILL leaves workers, BREACH residual, cookies on the overflow 500).
+- Follow-up minors merged (W2-29, 2590e27 + 0775155; re-review clean): `Signals.wait` error spin in `supervise`; 304 without `Vary: Accept-Encoding`; `gzip;q=0, *`; signalling reaped children; bare query fields logged in full; compression size cap; docs (path not filtered, SIGKILL leaves workers, BREACH residual, cookies on the overflow 500).
 - Review: task review approved; security review approved. Gates: web 146/146, 10 mutations caught.
 
 ## WP-29 (wave 2a Task 14: vein.mail.smtp)
