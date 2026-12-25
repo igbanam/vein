@@ -1,27 +1,90 @@
 /// The `vein` command line.
 namespace veincli
 
-/// Runs the `vein` command line and returns its exit status. No command is implemented in this
-/// build: each one is reported on stderr and the status is 1 (2 when no command is given).
+/// Runs the `vein` command line on this process's arguments and returns its exit status.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        std.sys.Stdio.eprintln(refusal(args))
-        if args.is_empty() { 2 } else { 1 }
+        run(std.os.args())
     }
 }
 
-/// The line `vein` prints for `args` while no command is implemented.
-priv fn refusal(args: Vec<str>) -> str {
-    match args.get_view(0) {
-        .Some(command) => "vein: $command is not implemented yet",
-        .None => "usage: vein <command> [args]",
+/// Runs the `vein` command line `args` (without the program name) and returns its exit status:
+/// 0 success, 1 a failure, 2 a usage error (ruling P93). A host package's `main` provides
+/// `std.sys.Host` and calls it with `std.os.args()`, as this package's `main` does.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    provide { Planner.Gen, Children.Live } {
+        dispatch(args)
     }
 }
 
-/// Runs one command and returns its exit status; `main` calls it once commands exist.
-// pending: WP-2A
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    assert false
-    1
+/// The planner `vein` runs: the generators in `vein.gen`.
+priv layer Planner.Gen: Planner {
+    fn app(spec: vein.gen.AppSpec) -> vein.gen.Plan fails { vein.gen.Error } {
+        vein.gen.app(spec)?
+    }
+
+    fn generate(spec: GenerateSpec) -> vein.gen.Plan fails { vein.gen.Error } {
+        generator_plan(spec)?
+    }
+}
+
+/// Runs children with `std.sys.Process.run` (see `Children.run`).
+priv layer Children.Live: Children needs { std.sys.Process, std.sys.Env } {
+    fn run(child: Child) -> Finished fails { Error } {
+        run_child(child)?
+    }
+}
+
+/// Parses `args` and runs the command they name.
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Planner, Children } {
+    let command = cli.parse<Command>(args) catch {
+        u => return cli.report(u)
+    }
+    match command {
+        .New(a) => new_here(a),
+        .Generate(a) => generate(GenerateRequest { kind: a.kind.clone(), name: a.name.clone(), rest: a.words.clone(), force: a.force }, ".", std.sys.Clock.wall()),
+        .About => about("."),
+        .Dev => arrives_later("dev"),
+        .Assets(_) => arrives_later("assets"),
+        .Credentials(_) => arrives_later("credentials"),
+        .Ci => arrives_later("ci"),
+        _ => in_app(command),
+    }
+}
+
+/// `views build`, `build`, `check`, `test`, `db` and `routes` in the app in this process's
+/// folder, resolved with `Fs.resolve(".")` so the app binary's path is absolute; a folder that
+/// cannot be resolved fails the command (exit 1).
+priv fn in_app(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let root = std.sys.Fs.resolve(".") catch {
+        e => return report_error(io_error(".", e))
+    }
+    match command {
+        .Views(.Build) => views_command(root),
+        .Build(a) => build_command(root, a.embed),
+        .Check => check_command(root),
+        .Test(a) => test_command(root, a.words),
+        .Db(sub) => db_command(root, sub),
+        .Routes(a) => routes_command(root, a.openapi),
+        _ => report_error(.Failed { message: "not an app command" }),
+    }
+}
+
+/// `vein new` in this process's folder.
+priv fn new_here(a: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Children, Planner } {
+    let cwd = std.sys.Fs.resolve(".") catch {
+        e => return report_error(io_error(".", e))
+    }
+    let database = match a.database {
+        .Sqlite => vein.gen.Database.Sqlite,
+        .Postgresql => vein.gen.Database.Postgresql,
+    }
+    let flags = SourceFlags { tag: a.vein_tag.clone(), rev: a.vein_rev.clone(), path: a.vein_path.clone() }
+    new_app(NewRequest { name: a.name.clone(), database: database, api: a.api, flags: flags, force: a.force }, cwd)
+}
+
+/// A command this build does not run yet (they arrive with WP-38): says it arrives in a later
+/// version, naming no work package; exit status 1.
+priv fn arrives_later(command: str) -> u8 needs { std.sys.Stdio } {
+    report_error(.Failed { message: "$command arrives in a later version of Vein" })
 }

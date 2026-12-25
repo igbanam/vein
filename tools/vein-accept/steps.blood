@@ -1,0 +1,320 @@
+namespace vein_accept
+
+/// The one error of `vein_accept`.
+pub enum Error {
+    /// The command line is wrong (exit status 2).
+    Usage { message: str }
+    /// The run could not be prepared (exit status 1).
+    Failed { message: str }
+}
+
+/// How `--published` pins Vein on GitHub (ruling P95).
+@derive(Eq)
+priv enum Pin {
+    /// `--vein-rev SHA`.
+    Rev { id: str }
+    /// `--vein-tag TAG`.
+    Tag { name: str }
+}
+
+/// The parsed command line.
+priv struct Options {
+    /// `--published` with its pin; `.None` for the default mode (`--vein-path <workspace>`).
+    pin: Option<Pin>
+    /// `--plan`: print the steps and run nothing.
+    dry_run: bool
+    /// `--verbose`: print every step's output, not only a failing one's.
+    verbose: bool
+    /// `--db DIR`: accepted, not used (`db_note`).
+    db: Option<str>
+    /// `--keep`: keep the temporary folder after the run (lead ruling W2B-7).
+    keep: bool
+}
+
+/// A response a server must give: status 200 and `body_has` in its body.
+@derive(Eq)
+priv struct Probe {
+    path: str
+    body_has: str
+}
+
+/// What a step does.
+@derive(Eq)
+priv enum Action {
+    /// Writes the two-file host package of design 9.16's install recipe into `dir`
+    /// (`host_manifest` with `url` and `pin`, and `HOST_MAIN`).
+    WriteHost { dir: str, url: str, pin: Pin }
+    /// `blood ARGS...` in `cwd`, with `BLOOD_PKG_ALLOW_LOCAL=1` when `allow_local`.
+    Blood { cwd: str, args: Vec<str>, allow_local: bool }
+    /// `VEIN ARGS...` in `cwd`.
+    Vein { vein: str, cwd: str, args: Vec<str> }
+    /// Starts `APP_DIR/APP serve --addr 127.0.0.1 --port 0`, reads the bound port from its
+    /// `vein.web.serve` `listening` record, requests each probe, sends `SIGTERM` and expects exit
+    /// status 0 within the drain time.
+    Serve { app_dir: str, app: str, probes: Vec<Probe> }
+}
+
+/// One step of the run: the line printed for it, and what it does.
+@derive(Eq)
+priv struct Step {
+    title: str
+    action: Action
+}
+
+/// How a step ended, and the output of what it ran.
+priv struct Outcome {
+    passed: bool
+    output: str
+}
+
+/// Performs steps. `Perform.Live` (in `main.blood`) runs them; tests provide a scripted layer.
+priv service Perform {
+    fn step(step: Step) -> Outcome
+}
+
+/// The usage line.
+priv const USAGE: str = "usage: vein_accept [--plan] [--verbose] [--keep] [--db DIR] [--published (--vein-rev SHA | --vein-tag TAG)]"
+
+/// Parses the tool's arguments (without the program name). `--vein-rev` and `--vein-tag` need
+/// `--published` and exclude each other; `--published` needs one of them. A value starting with
+/// `-` or empty is refused, so a flag is never taken for a value.
+priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
+    let published = false
+    let rev: Option<str> = .None
+    let tag: Option<str> = .None
+    let out = Options { pin: .None, dry_run: false, verbose: false, db: .None, keep: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        i += 1
+        if a == "--plan" {
+            out.dry_run = true
+        } else if a == "--verbose" {
+            out.verbose = true
+        } else if a == "--keep" {
+            out.keep = true
+        } else if a == "--published" {
+            published = true
+        } else if a == "--vein-rev" || a == "--vein-tag" || a == "--db" {
+            let value = args.get_cloned(i) ?? ""
+            i += 1
+            if value.is_empty() || value.starts_with("-") {
+                fail usage("$a needs a value")
+            }
+            if a == "--vein-rev" {
+                rev = .Some(value)
+            } else if a == "--vein-tag" {
+                tag = .Some(value)
+            } else {
+                out.db = .Some(value)
+            }
+        } else {
+            fail usage("unknown argument `${printable(a)}`")
+        }
+    }
+    if rev.is_some() && tag.is_some() {
+        fail usage("--vein-rev and --vein-tag exclude each other")
+    }
+    if !published {
+        if rev.is_some() || tag.is_some() {
+            fail usage("--vein-rev and --vein-tag need --published")
+        }
+        return out
+    }
+    if rev is .Some(id) {
+        out.pin = .Some(.Rev { id: id })
+    } else if tag is .Some(name) {
+        out.pin = .Some(.Tag { name: name })
+    } else {
+        fail usage("--published needs --vein-rev SHA or --vein-tag TAG")
+    }
+    out
+}
+
+priv fn usage(message: str) -> Error {
+    .Usage { message: "$message\n$USAGE" }
+}
+
+/// The `vein new` flags that say where the app finds Vein.
+priv fn source_flags(pin: Option<Pin>, workspace: str) -> Vec<str> {
+    match pin {
+        .None => ["--vein-path", workspace.clone()],
+        .Some(.Rev { id }) => ["--vein-rev", id.clone()],
+        .Some(.Tag { name }) => ["--vein-tag", name.clone()],
+    }
+}
+
+/// Where `--published` finds Vein.
+priv const VEIN_URL: str = "https://github.com/igbanam/vein.git"
+
+/// The toolchain the host package pins (Vein's own pin).
+priv const HOST_TOOLCHAIN: str = "0.0.22"
+
+/// The host package's `main.blood` (design 9.16, "Installing `vein`").
+priv const HOST_MAIN: str = "namespace veinhost\n\n/// Runs the `vein` command line.\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        veincli.run(std.os.args())\n    }\n}\n"
+
+/// The host package's `package.blood`: `veinhost`, depending on `veincli` from `url` at `pin`
+/// (`apps/vein`) with the capabilities `veincli.run` needs, and the four grants `blood pkg add`
+/// asks for veincli's capped dependencies on Blood 0.0.22 (probed: `vein`, `vein→config`,
+/// `vein.assets`, `vein.crypto`; FX-B ruling).
+priv fn host_manifest(url: str, pin: Pin) -> str {
+    let pinned = match pin {
+        .Rev { id } => "rev: \"$id\"",
+        .Tag { name } => "tag: \"$name\"",
+    }
+    let out = "/// `veinhost`: builds the `vein` command line (design 9.16, \"Installing `vein`\").\nPackage {\n"
+    out.push("    name: \"veinhost\"\n    entry: \"veinhost.main\"\n    src: \".\"\n    toolchain: \"$HOST_TOOLCHAIN\"\n")
+    out.push("    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]\n    deps: [\n")
+    out.push("        Dep { name: \"veincli\", source: .Git { url: \"$url\", $pinned, path: \"apps/vein\" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }\n")
+    out.push("    ]\n    grants: [\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\"], caps: [.Clock, .Env, .Fs, .Random] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\", \"config\"], caps: [.Env, .Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.assets\"], caps: [.Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.crypto\"], caps: [.Clock, .Random] }\n")
+    out.push("    ]\n}\n")
+    out
+}
+
+/// The line saying `--db DIR` is not used, when it was given: `vein` was built in the workspace
+/// with that store before; the host package is not in a workspace, and `blood build --db` with a
+/// workspace's store builds that workspace instead (probed at gate 8; FX-B ruling).
+priv fn db_note(db: Option<str>) -> Option<str> {
+    let .Some(d) = db else { return .None }
+    .Some("vein_accept: --db ${printable(d)} is not used: the host package builds vein with its own store (a workspace's store would build the workspace)")
+}
+
+/// `url at commit ID` or `url at tag NAME`, for a title.
+priv fn pinned_text(url: str, pin: Pin) -> str {
+    match pin {
+        .Rev { id } => "$url at commit ${printable(id)}",
+        .Tag { name } => "$url at tag ${printable(name)}",
+    }
+}
+
+/// The run (design 9.16, ruling P95): build `vein` as a user installs it (FX-B ruling): a
+/// two-file host package in `TMP/host` depending on `veincli` by a Git source (the default mode:
+/// `file://<workspace>` at its committed HEAD `head`; `--published`: GitHub at the pin), `blood
+/// pkg lock`, `blood build` into `TMP/bin/vein` with the host's own store (`db_note`); then, with
+/// that binary, in `TMP/apps` the full
+/// flow for `blog` and the same for `blogapi --api` (whose server answers `GET /up` only).
+priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step> {
+    let vein = std.path.join(tmp, "bin/vein")
+    let apps = std.path.join(tmp, "apps")
+    let host = std.path.join(tmp, "host")
+    let local = pin.is_none()
+    let url = if local { "file://$workspace" } else { VEIN_URL }
+    let host_pin: Pin = match pin {
+        .None => .Rev { id: head.clone() },
+        .Some(.Rev { id }) => .Rev { id: id.clone() },
+        .Some(.Tag { name }) => .Tag { name: name.clone() },
+    }
+    let build_args: Vec<str> = ["build", "veinhost.main", "-o", vein.clone()]
+    let steps: Vec<Step> = [
+        Step { title: "host: write package.blood and main.blood (veincli from ${pinned_text(url, host_pin)})", action: .WriteHost { dir: host.clone(), url: url.clone(), pin: host_pin } },
+        Step { title: "host: blood pkg lock", action: .Blood { cwd: host.clone(), args: ["pkg", "lock"], allow_local: local } },
+        Step { title: "host: blood build veinhost.main -o $vein", action: .Blood { cwd: host.clone(), args: build_args, allow_local: local } },
+    ]
+    let flags = source_flags(pin, workspace)
+    app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }])
+    app_steps(mut steps, vein, apps, "blogapi", flags, [Probe { path: "/up", body_has: "ok" }])
+    steps
+}
+
+/// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold, `db migrate`,
+/// `check`, `test`, `build`, and the server.
+priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: Vec<str>, probes: Vec<Probe>) {
+    let dir = std.path.join(apps, app)
+    let new_args: Vec<str> = ["new", app.clone()]
+    if app == "blogapi" {
+        new_args.push("--api")
+    }
+    for f in flags {
+        new_args.push(f.clone())
+    }
+    steps.push(vein_step(app, vein, apps, new_args))
+    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"]))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"]))
+    steps.push(vein_step(app, vein, dir, ["check"]))
+    steps.push(vein_step(app, vein, dir, ["test"]))
+    steps.push(vein_step(app, vein, dir, ["build"]))
+    let gets: Vec<str> = []
+    for p in probes {
+        gets.push("GET ${p.path}")
+    }
+    steps.push(Step {
+        title: "$app: serve --addr 127.0.0.1 --port 0; ${std.text.join(gets, ", ")}; SIGTERM",
+        action: .Serve { app_dir: dir.clone(), app: app.clone(), probes: probes.clone() },
+    })
+}
+
+priv fn vein_step(app: str, vein: str, cwd: str, args: Vec<str>) -> Step {
+    Step { title: "$app: vein ${std.text.join(args, " ")}", action: .Vein { vein: vein.clone(), cwd: cwd.clone(), args: args.clone() } }
+}
+
+/// Prints `N/M  title` for each step (the dry run, `--plan`).
+priv fn print_plan(steps: Vec<Step>) needs { std.sys.Stdio } {
+    let n = steps.len()
+    let i: u64 = 0
+    for s in steps {
+        i += 1
+        say("$i/$n  ${s.title}")
+    }
+}
+
+/// Performs `steps` in order, printing one line per step with its duration. Stops at the first
+/// failing step, printing its output on standard error, and answers 1; answers 0 when every step
+/// passed. With `verbose`, each passing step's output is printed too.
+priv fn run_steps(steps: Vec<Step>, verbose: bool) -> u8 needs { Perform, std.sys.Clock, std.sys.Stdio } {
+    let n = steps.len()
+    let i: u64 = 0
+    for s in steps {
+        i += 1
+        let started = std.sys.Clock.now()
+        let outcome = Perform.step(s)
+        let took = duration_text(std.sys.Clock.now().saturating_sub(started))
+        if outcome.passed {
+            say("ok    $i/$n  ${s.title}  ($took)")
+            if verbose && !outcome.output.is_empty() {
+                say(outcome.output)
+            }
+            continue
+        }
+        say("FAIL  $i/$n  ${s.title}  ($took)")
+        std.sys.Stdio.eprintln(outcome.output)
+        std.sys.Stdio.eprintln("vein_accept: step $i failed: ${s.title}")
+        return 1
+    }
+    0
+}
+
+/// `ns` as `N ms` under a second, otherwise `N.D s`.
+priv fn duration_text(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1000 {
+        return "$ms ms"
+    }
+    "${ms / 1000}.${(ms % 1000) / 100} s"
+}
+
+/// Prints `line` and a line feed on standard output; a failed write is reported on standard error.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vein_accept: standard output: ${kind.message()}")
+    }
+}
+
+/// `text` with every byte outside printable ASCII as `?`, for a message.
+priv fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x20 && b < 0x7f {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? ""
+}

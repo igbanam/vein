@@ -1,0 +1,223 @@
+namespace veincli
+
+priv fn file_of(path: str, contents: str) -> vein.gen.File {
+    vein.gen.File { path: path.clone(), contents: contents.clone() }
+}
+
+priv fn plan_of(move files: Vec<vein.gen.File>, move edits: Vec<vein.gen.Edit>) -> vein.gen.Plan {
+    vein.gen.Plan { files: files, edits: edits, notes: [] }
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "<missing>",
+        std.Malformed { .. } => "<malformed>",
+    }
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// The path an apply refused, or "<not refused>" when it did not refuse one.
+priv fn refused_path(root: str, plan: vein.gen.Plan) -> str needs { std.sys.Fs } {
+    match try apply_plan(root, plan, false) {
+        .Err(.UnsafePath { path, .. }) => path.clone(),
+        _ => "<not refused>",
+    }
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return 0 }
+    st.mode & 0o777
+}
+
+test "a plan writes each of its files under the root" {
+    provide { std.sys.MemFs } {
+        apply_plan("app", plan_of([file_of("config/app.toml", "a = 1\n")], []), false)?
+        assert text_at("app/config/app.toml") == "a = 1\n"
+    }
+}
+
+test "a plan with a file that differs on disk writes nothing at all" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/b.txt", "mine\n")?
+        let _result = try apply_plan("app", plan_of([file_of("a.txt", "new\n"), file_of("b.txt", "theirs\n")], []), false)
+        assert !present("app/a.txt")
+    }
+}
+
+test "a file that differs on disk is a conflict naming its path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/b.txt", "mine\n")?
+        let result = try apply_plan("app", plan_of([file_of("a.txt", "new\n"), file_of("b.txt", "theirs\n")], []), false)
+        assert result is .Err(.Conflict { path: "b.txt" })
+    }
+}
+
+test "a conflicting file keeps its contents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/b.txt", "mine\n")?
+        let _result = try apply_plan("app", plan_of([file_of("b.txt", "theirs\n")], []), false)
+        assert text_at("app/b.txt") == "mine\n"
+    }
+}
+
+test "a file whose contents are the same is skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/b.txt", "same\n")?
+        let applied = apply_plan("app", plan_of([file_of("b.txt", "same\n")], []), false)?
+        assert applied.identical == ["b.txt"]
+    }
+}
+
+test "force overwrites a file whose contents differ" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/b.txt", "mine\n")?
+        apply_plan("app", plan_of([file_of("b.txt", "theirs\n")], []), true)?
+        assert text_at("app/b.txt") == "theirs\n"
+    }
+}
+
+test "a path that climbs out with .. is refused" {
+    provide { std.sys.MemFs } {
+        assert refused_path("app", plan_of([file_of("../x.txt", "x")], [])) == "../x.txt"
+    }
+}
+
+test "a path with .. in the middle is refused" {
+    provide { std.sys.MemFs } {
+        assert refused_path("app", plan_of([file_of("a/../../x.txt", "x")], [])) == "a/../../x.txt"
+    }
+}
+
+test "an absolute path is refused" {
+    provide { std.sys.MemFs } {
+        assert refused_path("app", plan_of([file_of("/etc/x.txt", "x")], [])) == "/etc/x.txt"
+    }
+}
+
+test "a path with a backslash is refused" {
+    provide { std.sys.MemFs } {
+        assert refused_path("app", plan_of([file_of("a\\x.txt", "x")], [])) == "a\\x.txt"
+    }
+}
+
+test "a path with a NUL byte is refused" {
+    provide { std.sys.MemFs } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("a")
+        raw.push_byte(0)
+        let path = raw.to_str() ?? "a"
+        assert refused_path("app", plan_of([file_of(path, "x")], [])) == path
+    }
+}
+
+test "an empty path is refused" {
+    provide { std.sys.MemFs } {
+        assert refused_path("app", plan_of([file_of("", "x")], [])) == ""
+    }
+}
+
+test "an edit with an unsafe path is refused" {
+    provide { std.sys.MemFs } {
+        let edit = vein.gen.Edit { path: "../site.blood", anchor: "// vein:mounts", insert: "x\n" }
+        assert refused_path("app", plan_of([], [edit])) == "../site.blood"
+    }
+}
+
+test "a refused path writes none of the plan's other files" {
+    provide { std.sys.MemFs } {
+        let _result = try apply_plan("app", plan_of([file_of("ok.txt", "x"), file_of("../x.txt", "x")], []), false)
+        assert !present("app/ok.txt")
+    }
+}
+
+test "an anchor edit applied twice inserts its lines once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/site.blood", "a\n// vein:mounts\nb\n")?
+        let edit = vein.gen.Edit { path: "site.blood", anchor: "// vein:mounts", insert: "m\n" }
+        apply_plan("app", plan_of([], [vein.gen.Edit { path: edit.path.clone(), anchor: edit.anchor.clone(), insert: edit.insert.clone() }]), false)?
+        apply_plan("app", plan_of([], [edit]), false)?
+        assert text_at("app/site.blood") == "a\nm\n// vein:mounts\nb\n"
+    }
+}
+
+test "an edit whose anchor is missing is reported with the path and anchor" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/site.blood", "a\n")?
+        let edit = vein.gen.Edit { path: "site.blood", anchor: "// vein:mounts", insert: "m\n" }
+        let result = try apply_plan("app", plan_of([], [edit]), false)
+        assert result is .Err(.AnchorMissing { path: "site.blood", anchor: "// vein:mounts" })
+    }
+}
+
+test "an edit whose anchor is missing writes none of the plan's files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.write_text("app/site.blood", "a\n")?
+        let edit = vein.gen.Edit { path: "site.blood", anchor: "// vein:mounts", insert: "m\n" }
+        let _result = try apply_plan("app", plan_of([file_of("new.txt", "n")], [edit]), false)
+        assert !present("app/new.txt")
+    }
+}
+
+test "an edit on a file that is not there is a missing anchor" {
+    provide { std.sys.MemFs } {
+        let edit = vein.gen.Edit { path: "site.blood", anchor: "// vein:mounts", insert: "m\n" }
+        let result = try apply_plan("app", plan_of([], [edit]), false)
+        assert result is .Err(.AnchorMissing { path: "site.blood", anchor: "// vein:mounts" })
+    }
+}
+
+test "an edit applies to a file the same plan writes" {
+    provide { std.sys.MemFs } {
+        let edit = vein.gen.Edit { path: "site.blood", anchor: "// vein:mounts", insert: "m\n" }
+        apply_plan("app", plan_of([file_of("site.blood", "// vein:mounts\n")], [edit]), false)?
+        assert text_at("app/site.blood") == "m\n// vein:mounts\n"
+    }
+}
+
+test "one path planned twice with different contents is a conflict" {
+    provide { std.sys.MemFs } {
+        let result = try apply_plan("app", plan_of([file_of("a.txt", "1"), file_of("a.txt", "2")], []), false)
+        assert result is .Err(.Conflict { path: "a.txt" })
+    }
+}
+
+test "a new file is written with mode 0644" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("veincli-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        apply_plan(t.path(), plan_of([file_of("a.txt", "x")], []), false)?
+        assert mode_of(std.path.join(t.path(), "a.txt")) == 0o644
+    }
+}
+
+test "an executable file is written with mode 0755" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("veincli-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let f = vein.gen.File { path: "bin/run", contents: "x", executable: true }
+        apply_plan(t.path(), plan_of([f], []), false)?
+        assert mode_of(std.path.join(t.path(), "bin/run")) == 0o755
+    }
+}
+
+test "a path through a symbolic link is refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("veincli-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let outside = std.test.TempDir.with_prefix("veincli-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        std.sys.Fs.symlink(outside.path(), std.path.join(t.path(), "config"))?
+        assert refused_path(t.path(), plan_of([file_of("config/a.txt", "x")], [])) == "config/a.txt"
+    }
+}

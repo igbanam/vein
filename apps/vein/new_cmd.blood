@@ -1,0 +1,307 @@
+namespace veincli
+
+/// The longest app name `vein new` takes (as `vein.gen`'s `app_name`).
+priv const APP_NAME_MAX: u64 = 40
+
+/// What `vein new NAME` was asked for.
+priv struct NewRequest {
+    name: str
+    database: vein.gen.Database
+    api: bool
+    flags: SourceFlags
+    force: bool
+}
+
+/// `vein new`: writes a new app into the folder `NAME` under `cwd` (an absolute path), then its
+/// secrets, then locks its dependencies. Answers the exit status: 0, 1 for a failure, 2 for a
+/// usage error.
+///
+/// In order, stopping at the first refusal:
+///
+/// 1. `NAME` must be lower-case ASCII letters, digits and `_`, start with a letter and be at most
+///    40 bytes (it is also a folder name), and not an app folder's or a dependency's name
+///    (`taken_app_name`); `vein.gen.app` refuses reserved words. Usage error.
+/// 2. A folder `NAME` that exists and is not empty is refused, unless `--force` (ruling L1).
+/// 3. The source (`choose_source`); then `Planner.app`. A `BadName` there is a usage error naming
+///    the flag whose value it refused.
+/// 4. A plan that would write `config/master.key` or `config/credentials.enc` is refused, and so is
+///    a folder `ensure_secrets` would refuse (`check_secrets`), so its refusal writes nothing.
+/// 5. The plan is applied all or nothing (`apply_plan`; `--force` replaces files that differ).
+/// 6. `config/master.key` and `config/credentials.enc`, each only when absent (`ensure_secrets`;
+///    never replaced, ruling L1).
+/// 7. `blood pkg lock` in the app (ruling P94), without the master keys, with
+///    `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source (P86) and not at all for `Workspace`. A
+///    failing lock leaves the files, prints how to finish (`lock_new`), and exits 1.
+///
+/// Nothing is written before step 5. No line printed names a secret.
+priv fn new_app(request: NewRequest, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Children, Planner } {
+    let source = try { prepare_new(request, cwd)? } catch {
+        e => return report_error(e)
+    }
+    let target = std.path.join(cwd, request.name)
+    if source is .Local { dir, rev } {
+        say("The app builds against commit ${printable(rev)} of ${printable(dir)}; uncommitted changes there are not included.")
+    }
+    let wrote = try write_new(request, target, source)
+    if wrote is .Err(e) {
+        return report_error(e)
+    }
+    if !lock_new(request, target, source) {
+        return 1
+    }
+    say("")
+    say("Next:")
+    say("  cd ${request.name}")
+    say("  vein generate scaffold Post title:str body:str")
+    say("  vein test")
+    0
+}
+
+/// Steps 1 to 3 of `new_app` that read but write nothing: the source the app will use.
+priv fn prepare_new(request: NewRequest, cwd: str) -> vein.gen.Source needs { std.sys.Fs, Children } fails { Error } {
+    if !is_app_name(request.name) {
+        fail .Usage { message: "vein new: NAME '${printable(request.name)}' is not an app name: lower-case letters, digits and _, starting with a letter, at most $APP_NAME_MAX bytes" }
+    }
+    if taken_app_name(request.name) is .Some(reason) {
+        fail .Usage { message: "vein new: NAME '${request.name}' is refused: $reason" }
+    }
+    let target = std.path.join(cwd, request.name)
+    if is_symlink(target, request.name)? {
+        fail .Failed { message: "${request.name} is a symbolic link; vein new writes only into a real folder; nothing was written" }
+    }
+    if !request.force && !is_empty_or_missing(target, request.name)? {
+        fail .Failed { message: "${request.name} exists and is not empty; nothing was written (--force writes into it and replaces generated files you have edited; it keeps config/master.key and config/credentials.enc)" }
+    }
+    choose_source(request.flags, target)?
+}
+
+/// Steps 3 to 6 of `new_app`: the plan, then the secrets.
+priv fn write_new(request: NewRequest, target: str, source: vein.gen.Source) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Planner } fails { Error } {
+    let spec = vein.gen.AppSpec { name: request.name.clone(), database: request.database, api_only: request.api, vein_source: source_copy(source) }
+    let plan = Planner.app(spec) catch {
+        vein.gen.Error.BadName { name } => fail refused_value(request, name),
+        vein.gen.Error.BadField { text } => fail .Failed { message: "vein new: the generator refused '${printable(text)}'" },
+        vein.gen.Error.AnchorMissing { path, .. } => fail .Failed { message: "vein new: the generator's plan for $path is broken" },
+        vein.gen.Error.Conflict { path } => fail .Conflict { path: path.clone() },
+    }
+    for f in plan.files {
+        if is_secret_path(f.path) {
+            fail .UnsafePath { path: f.path.clone(), link: "" }
+        }
+    }
+    for e in plan.edits {
+        if is_secret_path(e.path) {
+            fail .UnsafePath { path: e.path.clone(), link: "" }
+        }
+    }
+    check_secrets(target)?
+    let applied = apply_plan(target, plan, request.force)?
+    report_applied(applied)
+    for note in plan.notes {
+        say("note: ${printable(note)}")
+    }
+    let written = ensure_secrets(target)?
+    if written.key {
+        say("  create  $MASTER_KEY_PATH (keep it secret; it is never printed)")
+    } else {
+        say("  keep    $MASTER_KEY_PATH (an existing key is never replaced)")
+    }
+    if written.key_loose {
+        std.sys.Stdio.eprintln("vein: warning: $MASTER_KEY_PATH is readable by others (expected mode 0600); run chmod 600 $MASTER_KEY_PATH")
+    }
+    if written.credentials {
+        say("  create  $CREDENTIALS_PATH")
+    } else {
+        say("  keep    $CREDENTIALS_PATH (existing credentials are never replaced)")
+    }
+}
+
+/// Step 7 of `new_app`: `blood pkg lock` in `target`, without the master keys (it runs no app
+/// code). False when it failed, and the user was told how to finish: a `blood` the OS does not
+/// find is named with where to install it; the hint to pin a commit instead of a tag is given only
+/// when `blood` ran and exited nonzero.
+priv fn lock_new(request: NewRequest, target: str, source: vein.gen.Source) -> bool needs { std.sys.Stdio, Children } {
+    let local = source is .Local { .. }
+    if source is .Workspace {
+        return true
+    }
+    if local {
+        say("Setting BLOOD_PKG_ALLOW_LOCAL=1 for blood: the app reads Vein from a file:// source.")
+    }
+    let retry = if local { "BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock" } else { "blood pkg lock" }
+    let finish = "cd ${request.name} && $retry"
+    let child = keyless_blood_child(["pkg", "lock"], target, local, .Through)
+    let ran = try Children.run(child)
+    let finished = match ran {
+        .Ok(f) => f,
+        .Err(.ProgramMissing { program, .. }) => {
+            report_error(.ProgramMissing { program: program.clone(), retry: finish })
+            return false
+        },
+        .Err(e) => {
+            report_error(e)
+            std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: $finish")
+            return false
+        },
+    }
+    if succeeded(finished) {
+        return true
+    }
+    std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(finished.status)}")
+    std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: $finish")
+    if source is .Git { pin: .Tag { name }, .. } {
+        std.sys.Stdio.eprintln("vein: if the tag $name is not published yet, pin a commit instead: vein new ${request.name} --vein-rev <SHA> --force")
+    }
+    false
+}
+
+/// The usage error for a value `vein.gen` refused, naming the flag that gave it.
+priv fn refused_value(request: NewRequest, value: str) -> Error {
+    let shown = printable(value)
+    if value == request.name {
+        return .Usage { message: "vein new: NAME '$shown' is refused: it is a word Blood or Vein reserves" }
+    }
+    if request.flags.tag is .Some(tag) && tag == value {
+        return .Usage { message: "vein new: --vein-tag '$shown' is refused: a tag is 1 to 64 of A-Z a-z 0-9 . _ -" }
+    }
+    if request.flags.rev is .Some(rev) && rev == value {
+        return .Usage { message: "vein new: --vein-rev '$shown' is refused: a commit is 40 lower-case hex digits" }
+    }
+    if request.flags.path.is_some() {
+        return .Usage { message: "vein new: --vein-path '$shown' is refused: an absolute folder without \", \\ or control characters" }
+    }
+    .Usage { message: "vein new: '$shown' is refused" }
+}
+
+/// The top-level folders of a generated app.
+priv const APP_FOLDERS: [str; 6] = ["app", "db", "config", "gen", "public", "assets"]
+
+/// Packages a generated app reaches that `vein.gen.package_graph` does not list: the standard
+/// library and its command-line package.
+priv const UNLISTED_PACKAGES: [str; 2] = ["std", "cli"]
+
+/// Why `name` cannot be an app's name although it has an app name's shape, or `.None`: it is a
+/// top-level folder of every app (the app's namespace would shadow it), or the name of a package
+/// a generated app depends on (every row and dependency of `vein.gen.package_graph`, and
+/// `UNLISTED_PACKAGES`), whose namespace the app's own would collide with.
+priv fn taken_app_name(name: str) -> Option<str> {
+    for folder in APP_FOLDERS {
+        if folder == name {
+            return .Some("every app has a folder of that name (app, db, config, gen, public, assets)")
+        }
+    }
+    for package in UNLISTED_PACKAGES {
+        if package == name {
+            return .Some("a generated app depends on a package of that name")
+        }
+    }
+    for row in vein.gen.package_graph() {
+        if row.name == name || row.deps.contains(name) {
+            return .Some("a generated app depends on a package of that name")
+        }
+    }
+    .None
+}
+
+/// Lower-case ASCII letters, digits and `_`, starting with a letter, 1 to 40 bytes.
+priv fn is_app_name(name: str) -> bool {
+    if name.is_empty() || name.len() > APP_NAME_MAX {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = b >= 'a' && b <= 'z'
+        let ok = letter || (i > 0 && (std.text.is_ascii_digit(b) || b == '_'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `path` itself is a symbolic link (not followed; a dangling one counts).
+priv fn is_symlink(path: str, shown: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let os = std.path.OsPath.from_str(path)
+    let present = std.sys.Fs.exists_os(os) catch { e => fail io_error(shown, e) }
+    if !present {
+        return false
+    }
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch { e => fail io_error(shown, e) }
+    st.kind == .Symlink
+}
+
+/// Whether nothing is at `path`, or an empty folder. A file there is not empty. The caller has
+/// refused a symbolic link at `path` first.
+priv fn is_empty_or_missing(path: str, shown: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let present = std.sys.Fs.exists(path) catch { e => fail io_error(shown, e) }
+    if !present {
+        return true
+    }
+    let st = std.sys.Fs.stat(path) catch { e => fail io_error(shown, e) }
+    if st.kind != .Dir {
+        return false
+    }
+    let entries = std.sys.Fs.list(path) catch { e => fail io_error(shown, e) }
+    entries.is_empty()
+}
+
+/// The two files only `ensure_secrets` writes.
+priv fn is_secret_path(path: str) -> bool {
+    path == MASTER_KEY_PATH || path == CREDENTIALS_PATH
+}
+
+/// A copy of `source`.
+priv fn source_copy(source: vein.gen.Source) -> vein.gen.Source {
+    match source {
+        .Workspace => .Workspace,
+        .Git { url, pin } => .Git { url: url.clone(), pin: pin_copy(pin) },
+        .Local { dir, rev } => .Local { dir: dir.clone(), rev: rev.clone() },
+    }
+}
+
+/// A copy of `pin`.
+priv fn pin_copy(pin: vein.gen.Pin) -> vein.gen.Pin {
+    match pin {
+        .Tag { name } => .Tag { name: name.clone() },
+        .Rev { id } => .Rev { id: id.clone() },
+    }
+}
+
+/// One line per path a plan wrote or left.
+priv fn report_applied(applied: Applied) needs { std.sys.Stdio } {
+    for p in applied.created {
+        say("  create  $p")
+    }
+    for p in applied.replaced {
+        say("  force   $p")
+    }
+    for p in applied.edited {
+        say("  edit    $p")
+    }
+    for p in applied.identical {
+        say("  same    $p")
+    }
+}
+
+/// Prints `line` and a line feed on standard output; a failed write is reported on standard error.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vein: standard output: ${kind.message()}")
+    }
+}
+
+/// Prints `e` on standard error and answers its exit status. A usage message already starts with
+/// the command (`vein new: ...`) and a refused template's report starts with its path; any other
+/// is prefixed `vein: `.
+priv fn report_error(e: Error) -> u8 needs { std.sys.Stdio } {
+    if e is .Usage { message } {
+        std.sys.Stdio.eprintln(message)
+    } else if e is .TemplateRefused { report } {
+        std.sys.Stdio.eprintln(report)
+    } else {
+        std.sys.Stdio.eprintln("vein: ${error_message(e)}")
+    }
+    error_status(e)
+}

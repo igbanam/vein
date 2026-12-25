@@ -139,3 +139,15 @@ concerns`.
 - Test dependencies: `verify` for `vein.record`, `vein.web`, `vein.job`, `vein.mail`, `vein.view`; `sql.sqlite` for `vein.record` and `vein.job` only (P66). Database tests use `sql.Recorder` (exact SQL, both dialects) and `sql.sqlite.Memory` (behaviour).
 - The seam changes of this wave are rulings P65 to P83 (ledger, `## Lead`). Task text fixes names, inputs and expected values; adjust spelling to what `blood check` accepts, never a value.
 - Parsers of untrusted input carry limits, a `fuzz: ...` test and one large-input test; behaviour tables live in `<package>/conformance/<name>_tests.blood`.
+
+## Wave 2b conventions
+
+- `<trunk>` is `wave-2b` and `<prefix>` is `w2b`: `git worktree add ../<repo>.worktrees/<wp-slug> -b w2b/<wp-slug> wave-2b`. The wave is one work package, WP-2A, built in tasks with slugs `wp-2a-<part>` (`open`, `routes`, `app`, `api`, `model`, `scaffold`, `cli`, `build`, `accept`, `blog`); each task's note is `plans/wp/WP-2A-<part>.md`. The lead merges `--no-ff` and removes the worktree and branch as soon as the work is accepted.
+- **Edit files with the edit tool.** No Python, `sed`, `perl` or `cat >>` rewriting of files (a wave 2a lapse, repeated in the opening task). A new file is written with the write tool.
+- Models: implementers and fix rounds that change product code on `claude-agent/opus`; reviewers on `claude-agent/sonnet`; small re-reviews and bookkeeping on `claude-agent/haiku`; the final whole-branch review on `claude-agent/fable`. At most three strong (`opus`) sessions at once, fix rounds included.
+- Tasks 2 to 10 do not edit `plans/wp/ledger.md`, `plans/STATUS.md` or `plans/wp/STATE.md`; rulings go in the task's note as `Ruling: what — why — cost if wrong` (P63).
+- The seam changes of this wave are rulings P84 to P95 and L1, L2 (ledger, `## Wave 2b (lead)`). Task text fixes names, inputs and expected values; adjust spelling to what `blood check` accepts, never a value.
+- Generated code must pass `blood check` and `blood lint` with 0 findings, and the generated app's own tests must pass, the moment it is generated. Tasks that change generator output carry a compile proof (a scratch app in `examples/zzapp/` with the `Workspace` source, deleted before committing).
+- `vein.gen` stays pure (no capabilities): every file it writes and every edit it makes is pinned by a test. Secrets never appear in an error, a log, a printed line or a generated file other than `config/master.key` and `config/credentials.enc`.
+- No `.Git` source inside the Vein workspace. Generated apps outside it name Vein by `.Git` on https://github.com/igbanam/vein.git (design 5, D9). Never push: the owner pushes `release` and tags (P95).
+- Gate 8 (`blood run vein_accept.main`) joins the trunk verifier's gates once WP-2A-accept has merged.

@@ -1,0 +1,234 @@
+namespace vein.gen
+
+/// The names a model's singular or plural must not be in the code a resource or scaffold writes,
+/// because they cannot be renamed: the locals the view functions `vein.template` writes (`b`,
+/// `h`, `out`), the record id and route parameter `id`, the packages and namespaces that code
+/// names, and `invalid` (`invalid_json`, the 422 answer every JSON controller shares, would meet
+/// the model's `<singular>_json`). Every other local the generated controllers and tests name
+/// themselves starts with `_`, which no model name can (ruling FX-A-1).
+priv fn generated_value_names() -> Vec<str> {
+    ["b", "h", "out", "id", "invalid", "views", "vein", "sql", "std", "http", "config", "log"]
+}
+
+/// Checks a resource or scaffold before anything is planned: everything `model_spec` checks, in
+/// its order, then `BadName { name }` for a model whose type or controller name the app already
+/// declares (`app_type_names`), whose singular or plural is a name the generated code cannot
+/// rename (`generated_value_names`; `Views`, say) or is the app's own namespace.
+priv fn scaffold_spec(app: str, name: str, fields: [Field], version: i64) -> ModelSpec fails { Error } {
+    let spec = model_spec(app, name, fields, version)?
+    let taken = app_type_names()
+    let values = generated_value_names()
+    values.push(app.clone())
+    let clash = taken.contains(spec.names.type_name) || taken.contains(spec.names.service) || values.contains(spec.names.singular) || values.contains(spec.names.plural)
+    if clash {
+        fail .BadName { name: name.clone() }
+    }
+    spec
+}
+
+/// The plan for a checked scaffold: the model's plan (`model_plan`), then the HTML controller,
+/// its five templates and its tests with the four site edits; with `api_only` (ruling P91) the
+/// JSON controller, the 422 answer and the JSON tests instead, and no template.
+priv fn scaffold_plan(spec: ModelSpec, api_only: bool) -> Plan fails { Error } {
+    let plan = model_plan(spec)
+    if api_only {
+        plan_merge(mut plan, json_controller_plan(spec, "scaffold"))?
+        plan_merge(mut plan, Plan { files: [json_tests_file(spec)], edits: [], notes: [] })?
+        return plan
+    }
+    let files: Vec<File> = [File { path: "app/controllers/${spec.names.plural}.blood", contents: html_controller_text(spec) }]
+    for f in move scaffold_templates(spec) { files.push(move f) }
+    files.push(html_tests_file(spec))
+    plan_merge(mut plan, Plan { files, edits: site_edits(spec.names.plural, spec.names.service, spec.names.route), notes: [] })?
+    plan
+}
+
+/// The field a scaffold shows as a record's label (the index link, the blank-field test): the
+/// first field that holds text and must be present. `None` when no field does.
+priv fn label_field(spec: ModelSpec) -> Option<Field> {
+    for f in spec.fields {
+        if f.kind == "str" && !f.nullable {
+            return .Some(Field { name: f.name.clone(), kind: f.kind.clone(), nullable: f.nullable, references: f.references.clone() })
+        }
+    }
+    .None
+}
+
+// Whether `f`'s value is copied rather than cloned: every kind but `str`, `json` and `bytes`.
+priv fn field_copies(f: Field) -> bool {
+    !(f.kind == "str" || f.kind == "json" || f.kind == "bytes")
+}
+
+// `f`'s draft value read from the row `row` (also the JSON value of the row): a time as its
+// nanoseconds.
+priv fn draft_value_of_row(f: Field, row: str) -> str {
+    let c = column_name(f)
+    if f.kind == "time" {
+        if f.nullable { return "if ${row}.${c} is .Some(_t) { .Some(_t.ns) } else { .None }" }
+        return "${row}.${c}.ns"
+    }
+    if field_copies(f) { return "${row}.${c}" }
+    "${row}.${c}.clone()"
+}
+
+// `f`'s value copied from `from`, a value of the draft's field types (the draft or the JSON input).
+priv fn copied_value(f: Field, from: str) -> str {
+    let c = column_name(f)
+    if field_copies(f) { return "${from}.${c}" }
+    "${from}.${c}.clone()"
+}
+
+// `f`'s patch value from `from`, a value of the draft's field types: a time built from its
+// nanoseconds.
+priv fn patch_value(f: Field, from: str) -> str {
+    let c = column_name(f)
+    if f.kind == "time" {
+        if f.nullable { return ".Set(if ${from}.${c} is .Some(_ns) { .Some(vein.record.Time { ns: _ns }) } else { .None })" }
+        return ".Set(vein.record.Time { ns: ${from}.${c} })"
+    }
+    ".Set(${copied_value(f, from)})"
+}
+
+// The value a new record's form starts with.
+priv fn blank_value(f: Field) -> str {
+    if f.nullable { return ".None" }
+    match f.kind {
+        "str" => "\"\"",
+        "json" => "\"{}\"",
+        "f64" => "0.0",
+        "bool" => "false",
+        "bytes" => "[]",
+        _ => "0",
+    }
+}
+
+// A sample value a generated test stores in `f`: `label` for the label field.
+priv fn sample_value(f: Field, label: bool) -> str {
+    if label { return "label.clone()" }
+    if f.nullable { return ".None" }
+    match f.kind {
+        "str" => "\"${vein.inflect.humanize(f.name)} text\"",
+        "json" => "\"{}\"",
+        "f64" => "1.5",
+        "bool" => "true",
+        "bytes" => "[]",
+        "time" => "0",
+        _ => "1",
+    }
+}
+
+// `<Type> { a: <a>, b: <b> }` from `name: value` parts.
+priv fn struct_literal(t: str, parts: Vec<str>) -> str {
+    if parts.is_empty() { return "${t} {}" }
+    let joined = std.text.join(parts, ", ")
+    "${t} { ${joined} }"
+}
+
+// The draft a new record's form starts with.
+priv fn blank_draft(spec: ModelSpec) -> str {
+    let parts: Vec<str> = []
+    for f in spec.fields { parts.push("${column_name(f)}: ${blank_value(f)}") }
+    struct_literal("${spec.names.type_name}Draft", parts)
+}
+
+// The draft of the stored record `row`.
+priv fn draft_of_row(spec: ModelSpec, row: str) -> str {
+    let parts: Vec<str> = []
+    for f in spec.fields { parts.push("${column_name(f)}: ${draft_value_of_row(f, row)}") }
+    struct_literal("${spec.names.type_name}Draft", parts)
+}
+
+// The draft built from `from`, a value of the draft's field types (the JSON input).
+priv fn draft_of_input(spec: ModelSpec, from: str) -> str {
+    let parts: Vec<str> = []
+    for f in spec.fields { parts.push("${column_name(f)}: ${copied_value(f, from)}") }
+    struct_literal("${spec.names.type_name}Draft", parts)
+}
+
+// The patch setting every field from `from`; `bytes` fields only `with_bytes` (a form has no
+// control for them, so an HTML update leaves them unchanged).
+priv fn patch_of(spec: ModelSpec, from: str, with_bytes: bool) -> str {
+    let parts: Vec<str> = []
+    for f in spec.fields {
+        if f.kind != "bytes" || with_bytes { parts.push("${column_name(f)}: ${patch_value(f, from)}") }
+    }
+    struct_literal("${spec.names.type_name}Patch", parts)
+}
+
+// The HTML controller of a scaffold (the WP-03b reference app's, without its `fresh` validator
+// and with the order through `newest_first`).
+priv fn html_controller_text(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let s = spec.names.service.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let route = spec.names.route.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let human = spec.names.human.clone()
+    let draft_t = "${t}Draft"
+    let blank = blank_draft(spec)
+    let from_row = draft_of_row(spec, v)
+    let changes = patch_of(spec, "_draft", false)
+    let created = if copy_mark(spec).is_empty() { "_draft.clone()" } else { "_draft" }
+    let at_id = "${route}/${INTERPOLATION_OPEN}"
+    let many = vs.replace("_", " ")
+    let out = "// The ${many} controller, written by `vein generate scaffold`.\nnamespace ${spec.app}\n\n"
+    out.push("/// The pages under `${route}`.\n@derive(http.Api)\npub service ${s} {\n")
+    out.push("    @http.get(path: \"/\")\n    fn index() -> http.Response\n\n")
+    out.push("    @http.get(path: \"/new\")\n    fn new() -> http.Response\n\n")
+    out.push("    @http.get(path: \"/{id}\")\n    fn show(id: i64) -> http.Response\n\n")
+    out.push("    @http.get(path: \"/{id}/edit\")\n    fn edit(id: i64) -> http.Response\n\n")
+    out.push("    @http.post(path: \"/\")\n    @http.request(_req)\n    fn create(_req: http.Request) -> http.Response fails { http.Answered }\n\n")
+    out.push("    @http.patch(path: \"/{id}\")\n    @http.request(_req)\n    fn update(id: i64, _req: http.Request) -> http.Response fails { http.Answered }\n\n")
+    out.push("    @http.delete(path: \"/{id}\")\n    fn destroy(id: i64) -> http.Response\n}\n\n")
+    out.push("pub layer ${s}.Live: ${s}\n    needs {\n")
+    out.push("        sql.Db, std.sys.Clock, std.Log, vein.web.Flash, vein.web.Csrf, vein.web.Current,\n")
+    out.push("        vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest,\n    }\n{\n")
+    out.push("    fn index() -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            let ${vs} = ${t}.newest_first().load()?\n")
+    out.push("            let _page = vein.view.Page.current()\n")
+    out.push("            vein.web.html(200, views.layouts.application(_page, \"${spec.names.human_plural}\", views.${vs}.index(${vs})))\n")
+    out.push("        })\n    }\n\n")
+    out.push("    fn new() -> http.Response {\n        let _page = vein.view.Page.current()\n")
+    out.push("        let _draft = ${blank}\n")
+    out.push("        vein.web.html(200, views.layouts.application(_page, \"New ${one}\", views.${vs}.new(_page, _draft, vein.model.Errors.new())))\n    }\n\n")
+    out.push("    fn show(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            let ${v} = ${t}.require(id)?\n")
+    out.push("            let _page = vein.view.Page.current()\n")
+    out.push("            vein.web.html(200, views.layouts.application(_page, \"${human}\", views.${vs}.show(_page, ${v})))\n")
+    out.push("        })\n    }\n\n")
+    out.push("    fn edit(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            let ${v} = ${t}.require(id)?\n")
+    out.push("            let _page = vein.view.Page.current()\n")
+    out.push("            let _draft = ${from_row}\n")
+    out.push("            vein.web.html(200, views.layouts.application(_page, \"Edit ${one}\", views.${vs}.edit(_page, ${v}.id, _draft, vein.model.Errors.new())))\n")
+    out.push("        })\n    }\n\n")
+    out.push("    fn create(_req: http.Request) -> http.Response fails { http.Answered } {\n")
+    out.push("        let _draft = vein.web.params_at<${draft_t}>(_req, \"${v}\")?\n")
+    out.push("        match try ${t}.create(${created}) {\n")
+    out.push("            .Ok(${v}) => {\n")
+    out.push("                vein.web.Flash.set(\"notice\", \"${human} created.\")\n")
+    out.push("                vein.web.redirect(\"${at_id}${v}.id}\")\n            },\n")
+    out.push("            .Err(.Invalid(_errors)) => {\n                let _page = vein.view.Page.current()\n")
+    out.push("                vein.web.html(422, views.layouts.application(_page, \"New ${one}\", views.${vs}.new(_page, _draft, _errors)))\n            },\n")
+    out.push("            .Err(_e) => vein.web.record.reply(.Err(_e)),\n        }\n    }\n\n")
+    out.push("    fn update(id: i64, _req: http.Request) -> http.Response fails { http.Answered } {\n")
+    out.push("        let _draft = vein.web.params_at<${draft_t}>(_req, \"${v}\")?\n")
+    out.push("        let ${v} = match try ${t}.require(id) {\n")
+    out.push("            .Ok(_found) => _found,\n            .Err(_e) => return vein.web.record.reply(.Err(_e)),\n        }\n")
+    out.push("        let _changes = ${changes}\n")
+    out.push("        match try ${t}.patch(${v}, _changes) {\n")
+    out.push("            .Ok(_saved) => {\n")
+    out.push("                vein.web.Flash.set(\"notice\", \"${human} updated.\")\n")
+    out.push("                vein.web.redirect(\"${at_id}_saved.id}\")\n            },\n")
+    out.push("            .Err(.Invalid(_errors)) => {\n                let _page = vein.view.Page.current()\n")
+    out.push("                vein.web.html(422, views.layouts.application(_page, \"Edit ${one}\", views.${vs}.edit(_page, id, _draft, _errors)))\n            },\n")
+    out.push("            .Err(_e) => vein.web.record.reply(.Err(_e)),\n        }\n    }\n\n")
+    out.push("    fn destroy(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
+    out.push("            let ${v} = ${t}.require(id)?\n")
+    out.push("            ${t}.destroy(${v})?\n")
+    out.push("            vein.web.Flash.set(\"notice\", \"${human} deleted.\")\n")
+    out.push("            vein.web.redirect(\"${route}\")\n")
+    out.push("        })\n    }\n}\n")
+    out
+}

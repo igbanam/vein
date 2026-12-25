@@ -21,6 +21,11 @@ text they mirror:
 | Stand-ins | `stand_ins.blood` | Something Vein wrote only because Blood lacked it, and the words that would reveal an upstream equivalent. |
 | Symbols | `symbols.blood` | An upstream symbol Vein relies on (contracts 25) and the Vein packages that use it. `tools/vein-inventory` names every one in compiling Blood. |
 
+Outside `tools/vein-upstream`, `pkg/vein/gen/graph.blood` copies each first-party package's
+capabilities and dependencies (generated apps' grants, ruling P87). `tools/vein-check` checks
+its Vein rows against `table.blood`, but nothing checks its first-party rows: at every upgrade,
+compare them with what `blood pkg add <name>` prints on the new toolchain.
+
 A **baseline** (`plans/upstream/baseline-<version>.json`) records, for one toolchain: the
 signature of every symbol, what each upstream derive emits for a sample type
 (`derive:<trait>`), the capabilities each first-party package the inventory depends on asks for,
@@ -96,11 +101,19 @@ Run every command from the repository root (or any folder under it), with
    stays.
 6. **Move the pin.** Set `toolchain:` in `workspace.blood`, run `blood pkg update`, merge the
    upgrade work packages, and run the trunk gates and (from the end of wave 2) the acceptance
-   tool. The pin is also written out, as text, in `AGENTS.md` (Invariants),
+   tool. The pin is also the constant `vein.gen.VEIN_TOOLCHAIN` (generated manifests, Dockerfiles
+   and `vein about` read it; a test checks it against `workspace.blood`), and is written out, as
+   text, in `AGENTS.md` (Invariants),
    `plans/wp/briefs/COMMON.md:17` (and its line 19) and work-packages section 9 (its first
    line, and line 30 of that document); change them in the same commit. The tool's tests read
    the pin from `workspace.blood`. The spikes under `tools/vein-upstream/spikes/` pin the
    toolchain they were measured on and are left as they are.
+
+   Re-check, at every upgrade, two things no table covers: `vein check`'s `ok: 0 lint findings`
+   line and the diagnostic format it parses from `blood check`/`blood lint`, and `VALUE_FLAGS` in
+   `apps/vein/test_cmd.blood` (the `blood test` flags that take a value). For 0.0.23: the
+   workspace cache moves to `<cache>/v1/ws/`, and `git worktree remove` does not free it, so
+   delete the old worktrees' entries by hand when disk is short.
 7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
    `plans/upstream/baseline-<new>.json` (the command runs under the workspace pin unless
    `--toolchain` names another, and prints the toolchain it used). Add a dated HANDOVER entry, and put "what changed in

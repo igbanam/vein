@@ -1,0 +1,133 @@
+namespace blog
+
+// The acceptance facts of the hand-written example app (WP-03b) that the generated tests do not
+// cover: the security headers of a page, `finish_early` on a static file and on a refused host,
+// one request log record, and the 405 of a wrong method. Each runs under the provide list
+// `app/test_layers.blood` documents; `test_config` and `ready` are in `app/app_tests.blood`.
+
+/// One kept log record: its target and message.
+priv struct Kept {
+    priv target: str
+    priv msg: str
+}
+
+/// What `Recording.Log` kept.
+priv service Recording {
+    fn records() -> Vec<Kept>
+}
+
+/// A log that keeps the target and message of every record.
+priv layer Recording.Log: std.Log, Recording {
+    let kept: Shared<Mutex<Vec<Kept>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let r = Kept { target: target.clone(), msg: msg.clone() }
+        kept.with_mutex { all => all.push(r) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<Kept> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// How many `vein.web.request` records `Recording.Log` kept.
+priv fn request_records() -> u64 needs { Recording } {
+    let count: u64 = 0
+    for r in Recording.records() {
+        if r.target == "vein.web.request" { count += 1 }
+    }
+    count
+}
+
+test "a page carries its security headers" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let page = b.get("/posts")
+        let policy = page.header("Content-Security-Policy") ?? ""
+        assert policy.contains("script-src 'self' 'nonce-")
+        assert !policy.contains("{nonce}")
+        assert page.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert page.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "a static file gets the security headers and is logged once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), Recording.Log,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        std.sys.Fs.write("public/robots.txt", std.bytes.of_str("User-agent: *\n"))?
+        let file = http.call(.Get, "/robots.txt", "X-Request-Id: req-blog-2\r\n")
+        assert file.status == 200
+        assert file.header("X-Request-Id") == .Some("req-blog-2")
+        assert file.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert file.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+        assert request_records() == 1
+    }
+}
+
+test "a refused host gets the security headers and is logged once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), Recording.Log,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let refused = http.call(.Get, "/posts", "Host: evil.example\r\nX-Request-Id: req-blog-1\r\n")
+        assert refused.status == 403
+        assert refused.header("X-Request-Id") == .Some("req-blog-1")
+        assert refused.header("X-Content-Type-Options") == .Some("nosniff")
+        assert request_records() == 1
+    }
+}
+
+test "one request is logged once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), Recording.Log,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/posts")
+        assert request_records() == 1
+    }
+}
+
+test "a wrong method answers 405" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/posts/new").status == 200
+        // `_method=delete` with a valid token: `DELETE /posts` has no route, `GET` and `POST` do.
+        let wrong = b.submit("form", [("_method", "delete")])
+        assert wrong.status == 405
+        assert Post.all().count()? == 0
+    }
+}

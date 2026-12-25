@@ -1,0 +1,208 @@
+namespace vein.gen
+
+/// The deployment and project files of the full app `app` on `database` with Vein at `source`:
+/// the multi-stage `Dockerfile` (design 9.17), the Kamal `config/deploy.yml`, the app's
+/// `AGENTS.md` and `.gitignore`.
+priv fn deploy_area_files(app: str, database: Database, source: Source) -> Vec<File> {
+    deploy_files_of(app, database, source, false)
+}
+
+/// The deployment and project files of `deploy_area_files`; with `api_only` the `Dockerfile`
+/// copies no compiled views, assets or import map and `AGENTS.md` names none (design 9.18).
+priv fn deploy_files_of(app: str, database: Database, source: Source, api_only: bool) -> Vec<File> {
+    let docker = fill_line(DOCKERFILE_TEXT, "__FETCH__", docker_fetch(source))
+    docker = fill_line(docker, "__DB_VOLUME__", docker_volume(database))
+    docker = fill_line(docker, "__COPY_NOTE__", if api_only { "" } else { "# Run `vein build` before `docker build`: the image copies gen/." })
+    docker = docker.replace("__TOOLCHAIN__", VEIN_TOOLCHAIN)
+    docker = fill_line(docker, "__COPY_GEN__", if api_only { "" } else { "COPY gen gen" })
+    docker = fill_line(docker, "__COPY_ASSETS__", if api_only { "" } else { "COPY assets assets" })
+    docker = fill_line(docker, "__COPY_CONFIG__", if api_only { "COPY config/app.toml config/credentials.enc config/" } else { "COPY config/app.toml config/importmap.toml config/credentials.enc config/" })
+    let deploy = fill_line(DEPLOY_TEXT, "__DB_DEPLOY__", deploy_database(database))
+    let local = match source {
+        .Local { .. } => AGENTS_LOCAL_TEXT,
+        _ => "",
+    }
+    let agents = fill_line(AGENTS_TEXT, "__LOCAL__", local)
+    agents = fill_line(agents, "__WHERE_VIEWS__", if api_only { API_AGENTS_VIEWS_TEXT } else { agents_views_text(source) })
+    agents = fill_line(agents, "__WHERE_PUBLIC__", if api_only { API_AGENTS_PUBLIC_TEXT } else { AGENTS_PUBLIC_TEXT })
+    [
+        File { path: "Dockerfile", contents: with_app_name(docker, app) },
+        File { path: "config/deploy.yml", contents: with_app_name(deploy, app) },
+        File { path: "AGENTS.md", contents: with_app_name(agents, app) },
+        File { path: ".gitignore", contents: gitignore_text(app, source) },
+    ]
+}
+
+/// How the image gets Vein: `blood pkg fetch` from GitHub for a `Git` source; otherwise a note
+/// that the image needs one (a `Local` or `Workspace` app names Vein on this machine).
+priv fn docker_fetch(source: Source) -> str {
+    match source {
+        .Git { .. } => "# Vein and the other packages come from their Git sources in package.lock.\nRUN blood pkg fetch",
+        _ => "# This app finds Vein on the machine that generated it, so the image build needs a Git source:\n# regenerate with `vein new --vein-tag TAG` or `--vein-rev SHA`, or edit package.blood to name\n# https://github.com/igbanam/vein.git, then add `RUN blood pkg fetch` here.",
+    }
+}
+
+/// Where the image keeps the database: a volume for SQLite; nothing for PostgreSQL.
+priv fn docker_volume(database: Database) -> str {
+    match database {
+        .Sqlite => "# The SQLite database lives on a volume (config/deploy.yml mounts one).\nVOLUME /app/db",
+        .Postgresql => "",
+    }
+}
+
+/// The database part of `deploy.yml`: the SQLite volume, or the PostgreSQL URL as a secret.
+priv fn deploy_database(database: Database) -> str {
+    match database {
+        .Sqlite => "volumes:\n  - \"__APP___db:/app/db\"",
+        .Postgresql => "# The database URL is a secret: Kamal passes __PREFIX__DATABASE__URL from .kamal/secrets.\n# Add it under env.secret above.",
+    }
+}
+
+priv const DOCKERFILE_TEXT: str = r#"# The image of __APP__ (design 9.17): build with the pinned Blood toolchain and Clang, run on a
+# small glibc image with the binary, the files it reads at run time and zone data.
+#
+__COPY_NOTE__
+# The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
+
+FROM debian:bookworm-slim AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && rm -rf /var/lib/apt/lists/*
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins.
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v__TOOLCHAIN__/tools/install/install.sh -o /tmp/install.sh \
+ && sh /tmp/install.sh \
+ && /root/.blood/bin/blood toolchain install __TOOLCHAIN__
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /app
+COPY package.blood package.lock main.blood ./
+COPY app app
+COPY db db
+__COPY_GEN__
+__FETCH__
+RUN blood build __APP__.main --release -o /app/bin/__APP__
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /app/bin/__APP__ /app/bin/__APP__
+COPY public public
+__COPY_ASSETS__
+__COPY_CONFIG__
+COPY config/locales config/locales
+__DB_VOLUME__
+ENV VEIN_ENV=production
+EXPOSE 3000
+CMD ["/app/bin/__APP__", "serve"]
+"#
+
+priv const DEPLOY_TEXT: str = r#"# Kamal deploy configuration (https://kamal-deploy.org). Replace the hosts, the registry and the
+# public name. Kamal's proxy terminates TLS (design D2): list its address in
+# web.trusted_proxies of config/app.toml, and the public name in web.hosts.
+service: __APP__
+image: __APP__
+
+servers:
+  web:
+    hosts:
+      - 192.0.2.10
+    cmd: /app/bin/__APP__ serve
+  jobs:
+    hosts:
+      - 192.0.2.10
+    cmd: /app/bin/__APP__ jobs work
+
+proxy:
+  ssl: true
+  host: example.com
+  app_port: 3000
+  # /up passes the host and TLS guards like any route: list the name the health check sends
+  # (or the proxy's address) in web.hosts of config/app.toml.
+  healthcheck:
+    path: /up
+
+registry:
+  username: your-user
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    VEIN_ENV: production
+  secret:
+    - VEIN_MASTER_KEY
+
+__DB_DEPLOY__
+
+builder:
+  arch: amd64
+"#
+
+priv const AGENTS_TEXT: str = r#"# __APP__: agent guide
+
+A Vein app (a Rails-like framework written in Blood). Read this first.
+
+## Commands
+
+- `vein check`: compiles any templates, then `blood check`, `blood lint` and Vein's own checks.
+- `vein test`: compiles any templates, then the app's tests (`blood test`).
+- `vein generate model|controller|resource|scaffold|migration NAME field:type ...`: writes source
+  and edits the files at their `// vein:...` anchors. Keep the anchor comments.
+- `vein db migrate`, `vein routes`, `vein build`: migrate, list the routes, build the binary.
+__LOCAL__
+
+## Where things live
+
+- `main.blood`: the process entry: settings, keys, logging and the admin commands
+  (`__APP__ serve`, `__APP__ db ...`, `__APP__ jobs work`, `__APP__ routes`).
+- `app/site.blood`: the root service `Site` (every route) and `Site.Web`, the request path.
+- `app/controllers/`: one service and its `.Live` layer per controller.
+- `app/models/`: records. `db/migrate/`: one migration per file, listed in `db/migrations.blood`.
+__WHERE_VIEWS__
+- `app/jobs.blood`: the jobs. `app/test_layers.blood`: the provide list every test copies.
+- `config/app.toml`: settings per environment. `config/credentials.enc`: secrets, opened with
+  `config/master.key` or `VEIN_MASTER_KEY`; never commit the key or print it.
+__WHERE_PUBLIC__
+
+Tests are sentences in `*_tests.blood` beside the source they test.
+"#
+
+/// Where a full app's templates live.
+priv const AGENTS_VIEWS_TEXT: str = "- `app/views/`: `.html.vein` templates, compiled into `gen/` (not committed) by `vein views build`."
+
+/// `AGENTS_VIEWS_TEXT`, less "(not committed)" in a member of the Vein workspace, whose ignore
+/// file decides (it commits `examples/blog/gen/`, P88).
+priv fn agents_views_text(source: Source) -> str {
+    match source {
+        .Workspace => AGENTS_VIEWS_TEXT.replace(" (not committed)", ""),
+        _ => AGENTS_VIEWS_TEXT,
+    }
+}
+
+/// An API-only app has no templates (design 9.18).
+priv const API_AGENTS_VIEWS_TEXT: str = "- No views: this is an API-only app (`vein new --api`). Controllers answer JSON from\n  `@derive(std.Json)` types; errors are JSON too. `vein routes --openapi` prints the API, and\n  `/openapi.json` serves it in development."
+
+/// What a full app keeps under `public/` and `assets/`.
+priv const AGENTS_PUBLIC_TEXT: str = "- `public/`: error pages and static files. `assets/`: stylesheets and scripts."
+
+/// What an API-only app keeps under `public/`.
+priv const API_AGENTS_PUBLIC_TEXT: str = "- `public/`: static files (`robots.txt`). Cross-origin rules are `[default.cors]` in\n  `config/app.toml`."
+
+priv const AGENTS_LOCAL_TEXT: str = "\nThis app names Vein on this machine (a `file://` source). `vein` sets\n`BLOOD_PKG_ALLOW_LOCAL=1` on the `blood` it runs; when you run `blood` yourself, set it too:\n`BLOOD_PKG_ALLOW_LOCAL=1 blood test`."
+
+/// The files no app commits: the master key, its databases, its build output, Blood's store, the
+/// binary `vein build` writes at the app's root (`/__APP__`) and the assets it compiles.
+priv const GITIGNORE_TEXT: str = "config/master.key\n*.db\n*.db-wal\n*.db-shm\n/blood-out\n.blood/\n/__APP__\npublic/assets/\n"
+
+/// The `.gitignore` of the app `app` at `source`: `gen/` first, except in a member of the Vein
+/// workspace, whose own ignore file decides (it commits `examples/blog/gen/`, P88, and ignores
+/// the rest).
+priv fn gitignore_text(app: str, source: Source) -> str {
+    let rest = with_app_name(GITIGNORE_TEXT, app)
+    match source {
+        .Workspace => rest,
+        _ => "gen/\n$rest",
+    }
+}

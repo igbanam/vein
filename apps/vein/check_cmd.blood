@@ -1,0 +1,265 @@
+namespace veincli
+
+/// How long `vein check` lets the app's `db check` run.
+priv const DB_CHECK_BUDGET_MINUTES: u64 = 5
+
+/// Warnings for orphaned units: each `gen/views/**/<x>.blood` (not `digests.blood`) that starts
+/// with vein's marker and whose folder `app/views/<x>` holds no template any more. One line per
+/// file, naming it and suggesting removal; nothing is removed. A file without the marker is not
+/// vein's and is not named. A listing that fails is `Io`; a file that cannot be read is skipped.
+priv fn orphan_warnings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let out: Vec<str> = []
+    let gen = std.path.join(root, "gen/views")
+    let present = std.sys.Fs.exists(gen) catch { e => fail io_error("gen/views", e) }
+    if !present {
+        return out
+    }
+    let folders: Vec<str> = []
+    let views = std.path.join(root, VIEWS_DIR)
+    let has_views = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
+    if has_views {
+        for source in collect_templates(root)? {
+            let folder = bytes_between(source.path, 0, last_slash(source.path))
+            if !folders.contains(folder) {
+                folders.push(folder)
+            }
+        }
+    }
+    let units: Vec<str> = []
+    walk_files(gen, "", 0, mut units)?
+    units.sort_by { a, b => std.text.cmp(a, b) }
+    for rel in units {
+        if rel == "digests.blood" {
+            continue
+        }
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(gen, rel))
+        let .Some(t) = text else { continue }
+        if !is_generated_text(t) {
+            continue
+        }
+        let unit = bytes_between(rel, 0, rel.len().saturating_sub(".blood".len()))
+        if !folders.contains(unit) {
+            let shown = printable(unit)
+            out.push("vein: warning: gen/views/$shown.blood has no templates in app/views/$shown any more; remove it and gen/views/$shown.map if they are not needed")
+        }
+    }
+    out
+}
+
+/// The offset of the last `/` in `path`, or 0.
+priv fn last_slash(path: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            at = i
+        }
+    }
+    at
+}
+
+/// `vein check` in the app at `root`. Runs every step, even after one fails, then answers 0 when
+/// all passed and 1 otherwise:
+///
+/// 0. `package.blood` names a Vein package whose source `read_manifest` could read (else
+///    `vein about`, `vein build` and the rest cannot tell where Vein comes from).
+/// 1. `views build` (`build_views`).
+/// 2. `blood check`, and 3. `blood lint` (0 findings: `lint_clean`), each in the app with the
+///    environment of ruling P86 and a 30-minute budget, after a line saying it runs (both are
+///    quiet until they finish). Their output is kept, each location in a
+///    compiled view rewritten to its template line (`rewrite_text` with the units' line maps),
+///    then printed on the stream it came from.
+/// 4. The view audit (`view_audit_findings`).
+/// 5. Literal markup writers outside `gen/` (`builder_findings`, ruling P61).
+/// 6. The anchor check (`anchor_findings`, contracts 23).
+/// 7. For a SQLite app whose database file `db/<app>.db` exists: the binary's `db check`, after
+///    building the app when its binary is missing or stale.
+///
+/// Findings are printed on standard error; the last line names the steps that failed.
+priv fn check_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let app = try { open_app(root)? } catch {
+        e => return report_error(e)
+    }
+    note_allow_local(app)
+    let failed: Vec<str> = []
+    if app.manifest.has_vein && app.manifest.source.is_none() {
+        std.sys.Stdio.eprintln("vein: package.blood names a Vein package, but vein could not read where it comes from: write each Vein dependency on one line as vein new does (no source for a workspace member, or .Git { url, tag or rev, path })")
+        failed.push("vein source")
+    }
+    if !build_views(app) {
+        failed.push("views build")
+    }
+    if !blood_step(app, "check") {
+        failed.push("blood check")
+    }
+    if !blood_step(app, "lint") {
+        failed.push("blood lint")
+    }
+    if !findings_step(try view_audit_findings(app.root)) {
+        failed.push("view audit")
+    }
+    if !findings_step(try builder_findings(app.root)) {
+        failed.push("literal markup")
+    }
+    if !findings_step(try anchor_findings(app.root)) {
+        failed.push("anchors")
+    }
+    if !db_check_step(app) {
+        failed.push("db check")
+    }
+    let orphans = try orphan_warnings(app.root)
+    match orphans {
+        .Ok(lines) => {
+            for line in lines {
+                std.sys.Stdio.eprintln(line)
+            }
+        },
+        .Err(e) => {
+            report_error(e)
+        },
+    }
+    if failed.is_empty() {
+        say("check: ok")
+        return 0
+    }
+    std.sys.Stdio.eprintln("vein: check failed: ${std.text.join(failed, ", ")}")
+    1
+}
+
+/// What `blood lint` is given in the app at `root`, in name order: each top-level `*.blood` file
+/// but `package.blood`, and each top-level folder (dot names skipped, so `.blood/pkgs` is never
+/// named) holding a `.blood` file; the app folder itself when there is none. `blood lint` on the
+/// package reports advice inside the packages it fetched; `vein check` needs 0 findings in the
+/// app's own code.
+priv fn lint_targets(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(root) catch { e => fail io_error(".", e) }
+    let out: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        match entry.kind {
+            .Dir => {
+                let found: Vec<str> = []
+                walk_files(std.path.join(root, entry.name), entry.name, 1, mut found)?
+                if !found.is_empty() {
+                    out.push(entry.name.clone())
+                }
+            },
+            .File => {
+                if entry.name.ends_with(".blood") && entry.name != "package.blood" {
+                    out.push(entry.name.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    if out.is_empty() {
+        return [root.clone()]
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}
+
+/// `blood check <app folder>` or `blood lint <lint_targets>` in the app, its output rewritten
+/// (`rewrite_text`) and printed; true when it exited 0 and, for `lint`, printed no finding. The
+/// arguments keep an app inside a Blood workspace to its own code (lead ruling W2B-6).
+priv fn blood_step(app: App, verb: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    let args: Vec<str> = [verb.clone()]
+    if verb == "lint" {
+        let targets = try { lint_targets(app.root)? } catch {
+            e => {
+                report_error(e)
+                return false
+            }
+        }
+        for t in targets {
+            args.push(t.clone())
+        }
+    } else {
+        args.push(app.root.clone())
+    }
+    let child = keyless_blood_child(args, app.root, app.manifest.has_file_source, .KeepBoth)
+    say("running blood $verb…")
+    let ran = try Children.run(child)
+    let .Ok(finished) = ran else {
+        if ran is .Err(e) {
+            report_error(e)
+        }
+        return false
+    }
+    let both = finished.stdout.clone()
+    both.push(finished.stderr)
+    let maps = load_maps(app.root, units_named(both))
+    write_stream(true, rewrite_text(finished.stdout, maps))
+    write_stream(false, rewrite_text(finished.stderr, maps))
+    if !succeeded(finished) {
+        std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(finished.status)}")
+        return false
+    }
+    if verb == "lint" && !lint_clean(finished.stdout) {
+        std.sys.Stdio.eprintln("vein: blood lint reported findings; vein check needs 0")
+        return false
+    }
+    true
+}
+
+/// Prints each finding on standard error; true when there were none. A step that could not run
+/// (`Err`) is reported and fails.
+priv fn findings_step(found: Result<Vec<str>, Error>) -> bool needs { std.sys.Stdio } {
+    match found {
+        .Err(e) => {
+            report_error(e)
+            false
+        },
+        .Ok(lines) => {
+            for line in lines {
+                std.sys.Stdio.eprintln(line)
+            }
+            lines.is_empty()
+        },
+    }
+}
+
+/// Step 7 of `check_command`; true when it passed or did not apply.
+priv fn db_check_step(app: App) -> bool needs { std.sys.Fs, std.sys.Stdio, Children } {
+    if app.manifest.database != .Some(vein.gen.Database.Sqlite) {
+        return true
+    }
+    let file = "db/${app.name}.db"
+    let present = std.sys.Fs.exists(std.path.join(app.root, file)) catch {
+        e => {
+            report_error(io_error(file, e))
+            return false
+        }
+    }
+    if !present {
+        return true
+    }
+    if !ensure_built(app) {
+        return false
+    }
+    let finished = Children.run(app_child(app, ["db", "check"], .Through, DB_CHECK_BUDGET_MINUTES)) catch {
+        e => {
+            report_error(e)
+            return false
+        }
+    }
+    if !succeeded(finished) {
+        std.sys.Stdio.eprintln("vein: `${app.name} db check` ended with ${exit_text(finished.status)}")
+        return false
+    }
+    true
+}
+
+/// Writes `text` as it is to standard output (`out`) or standard error; a failed write is
+/// reported on standard error.
+priv fn write_stream(out: bool, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(text)
+    let written = if out { try std.sys.Stdio.write_out(bytes) } else { try std.sys.Stdio.write_err_bytes(bytes) }
+    if written is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("vein: writing output: ${kind.message()}")
+    }
+}

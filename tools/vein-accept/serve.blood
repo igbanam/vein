@@ -1,0 +1,309 @@
+namespace vein_accept
+
+/// Nanoseconds in a second.
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// How long the server may take to write its `listening` record: 60 seconds.
+priv const START_BUDGET_NS: u64 = 60_000_000_000
+
+/// How long one request may take, connecting included: 10 seconds.
+priv const REQUEST_BUDGET_NS: u64 = 10_000_000_000
+
+/// How long the server may take to exit after `SIGTERM`: the default drain (5 seconds,
+/// `vein.web.Config.drain`) and 10 seconds more.
+priv const STOP_BUDGET_NS: u64 = 15_000_000_000
+
+/// How long to wait between two reads that found nothing: 20 milliseconds.
+priv const POLL_NS: u64 = 20_000_000
+
+/// The most bytes of a response or of the server's log kept: 1 MiB.
+priv const MAX_KEPT: u64 = 1_048_576
+
+/// The port in the first whole line of `text` that is the `vein.web.serve` `listening` record
+/// (contracts 24): `port=N` in the text format or `"port":N` in JSON. `.None` until that line has
+/// arrived (a line without its line feed is not read), or when N is not a port from 1 to 65535.
+priv fn listening_port(text: str) -> Option<u16> {
+    let lines = text.split("\n")
+    let whole = lines.len().saturating_sub(1)
+    for i in 0..whole {
+        let line = lines.get_cloned(i) ?? ""
+        if !line.contains("vein.web.serve") || !line.contains("listening") {
+            continue
+        }
+        let digits = digits_after(line, "port=")
+        if digits.is_empty() {
+            digits = digits_after(line, "\"port\":")
+        }
+        if digits.is_empty() || digits.len() > 5 {
+            return .None
+        }
+        let n = std.num.parse_u64(digits) ?? 0
+        if n == 0 || n > 65535 {
+            return .None
+        }
+        return .Some(n.to_u16())
+    }
+    .None
+}
+
+/// The ASCII digits right after the first `key` in `line`, or "".
+priv fn digits_after(line: str, key: str) -> str {
+    let parts = line.split(key)
+    let .Some(rest) = parts.get_view(1) else { return "" }
+    let out = std.bytes.Bytes.with_capacity(5)
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' || out.len() > 5 {
+            break
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// The status code in a response's first line (`HTTP/1.1 200 OK`), or `.None`.
+priv fn response_status(text: str) -> Option<u64> {
+    let first = text.split("\r\n").get_cloned(0) ?? ""
+    let words = first.split(" ")
+    let version = words.get_cloned(0) ?? ""
+    let code = words.get_cloned(1) ?? ""
+    if !version.starts_with("HTTP/") || code.len() != 3 {
+        return .None
+    }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    .Some(std.num.parse_u64(code) ?? 0)
+}
+
+/// Everything after the first blank line (`\r\n\r\n`) of a response, or "".
+priv fn response_body(text: str) -> str {
+    let parts = text.split("\r\n\r\n")
+    if parts.len() < 2 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 1..parts.len() {
+        if i > 1 {
+            out.push_str("\r\n\r\n")
+        }
+        out.push_str(parts.get_cloned(i) ?? "")
+    }
+    out.to_str() ?? ""
+}
+
+/// Why `response` does not satisfy `probe` (status 200 and `probe.body_has` in the body), or
+/// `.None` when it does.
+priv fn probe_failure(probe: Probe, response: str) -> Option<str> {
+    let status = response_status(response)
+    let .Some(code) = status else {
+        return .Some("GET ${probe.path} did not answer with an HTTP status line")
+    }
+    if code != 200 {
+        return .Some("GET ${probe.path} answered $code, expected 200")
+    }
+    if !response_body(response).contains(probe.body_has) {
+        return .Some("GET ${probe.path} answered 200 without `${probe.body_has}` in its body")
+    }
+    .None
+}
+
+/// The request sent for `path`: HTTP/1.1, asking the server to close the connection after it.
+priv fn request_text(path: str) -> str {
+    "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+}
+
+/// The `Serve` step: starts `APP_DIR/APP serve --addr 127.0.0.1 --port 0` in `APP_DIR`, waits
+/// for its `listening` record (`START_BUDGET_NS`), requests each probe on `127.0.0.1` at that
+/// port, then sends `SIGTERM` and expects exit status 0 within `STOP_BUDGET_NS`. A server that
+/// outlives a failure or its stop budget is killed (`IoChild.abort`). The server's environment is
+/// `env` (`child_environment`). The output is one line per part, then the server's log.
+priv fn serve_step(app_dir: str, app: str, probes: Vec<Probe>, env: Vec<str>) -> Outcome needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let cmd = std.sys.command(std.path.join(app_dir, app))
+    cmd.args = ["serve", "--addr", "127.0.0.1", "--port", "0"]
+    cmd.cwd = app_dir.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "$app serve could not start: ${kind.message()}" }
+    }
+    let log = std.bytes.Bytes.new()
+    let report: Vec<str> = []
+    let problem = exercise(mut child, mut log, probes, mut report)
+    if problem is .Some(p) {
+        child.abort()
+        report.push(p)
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    let pid = child.pid().to_u64()
+    let started = std.sys.Clock.now()
+    let signalled = try { std.sys.Process.kill(pid, std.os.SIGTERM)? }
+    if signalled is .Err(_) {
+        child.abort()
+        report.push("SIGTERM could not be sent")
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    let waited = try { child.wait_within(STOP_BUDGET_NS)? }
+    let exit = match waited {
+        .Ok(.Some(e)) => e,
+        _ => {
+            child.abort()
+            report.push("$app serve did not exit within ${STOP_BUDGET_NS / NS_PER_SECOND} s of SIGTERM and was killed")
+            return Outcome { passed: false, output: with_log(report, log) }
+        },
+    }
+    let rest = try { child.close()? }
+    if rest is .Ok(output) {
+        push_kept(mut log, output.stderr)
+    }
+    let took = duration_text(std.sys.Clock.now().saturating_sub(started))
+    if !exited_zero(exit) {
+        report.push("$app serve ended with ${exit_text(exit)} after SIGTERM, expected exit status 0")
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    report.push("SIGTERM: exit status 0 after $took")
+    Outcome { passed: true, output: with_log(report, log) }
+}
+
+/// Waits for the port, then requests each probe; a line per part goes to `report`. Answers the
+/// first problem, or `.None`.
+priv fn exercise(mut child: std.sys.IoChild, mut log: std.bytes.Bytes, probes: Vec<Probe>, mut report: Vec<str>) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(port) = await_port(mut child, mut log) else {
+        return .Some("no `vein.web.serve` `listening` record with a port within ${START_BUDGET_NS / NS_PER_SECOND} s")
+    }
+    report.push("listening on 127.0.0.1:$port")
+    for p in probes {
+        drain_stderr(mut child, mut log)
+        let started = std.sys.Clock.now()
+        let response = try { fetch(port, p.path)? }
+        let .Ok(text) = response else {
+            if response is .Err(std.sys.IoError { kind, .. }) {
+                return .Some("GET ${p.path} failed: ${kind.message()}")
+            }
+            return .Some("GET ${p.path} failed")
+        }
+        if probe_failure(p, text) is .Some(why) {
+            report.push(response_head(text))
+            return .Some(why)
+        }
+        report.push("GET ${p.path}: 200 with `${p.body_has}` (${duration_text(std.sys.Clock.now().saturating_sub(started))})")
+    }
+    .None
+}
+
+/// The most reads one drain makes: 64 (each at most one pipe's worth).
+priv const DRAIN_READS: u64 = 64
+
+/// Empties the server's standard error pipe without waiting, so a server that logs a lot never
+/// blocks on a full pipe while a probe waits for it. What is read is kept in `log` up to
+/// `MAX_KEPT` bytes and dropped after that. Stops at end of file, when nothing is ready (`TimedOut`
+/// on a zero wait), on any error, or after `DRAIN_READS` reads.
+priv fn drain_stderr(mut child: std.sys.IoChild, mut log: std.bytes.Bytes) {
+    for _ in 0..DRAIN_READS {
+        let scratch = std.bytes.Bytes.new()
+        let read = try { child.read_stderr_within(mut scratch, 0)? }
+        match read {
+            .Ok(0) => return,
+            .Ok(_) => push_kept(mut log, scratch.to_str() ?? ""),
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Reads the server's standard error into `log` until it holds the `listening` record; `.None`
+/// when the server closes it (exits) or `START_BUDGET_NS` passes first.
+priv fn await_port(mut child: std.sys.IoChild, mut log: std.bytes.Bytes) -> Option<u16> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(START_BUDGET_NS)
+    loop {
+        let text = log.to_str() ?? ""
+        if listening_port(text) is .Some(port) {
+            return .Some(port)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline || log.len() >= MAX_KEPT {
+            return .None
+        }
+        let read = try { child.read_stderr_within(mut log, deadline - now)? }
+        match read {
+            .Ok(0) => return listening_port(log.to_str() ?? ""),
+            .Ok(_) => (),
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// `GET path` on `127.0.0.1:port`; the whole response (at most `MAX_KEPT` bytes), read until the
+/// server closes the connection or `REQUEST_BUDGET_NS` passes (`TimedOut`).
+priv fn fetch(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(REQUEST_BUDGET_NS)
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: port }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (REQUEST_BUDGET_NS / NS_PER_SECOND).to_i64(), nsec: 0 }))?
+    let got = try { read_response(fd, path, deadline)? }
+    std.sys.Net.close(move fd) ?? ()
+    got?
+}
+
+/// Sends the request on `fd` and reads the response (see `fetch`).
+priv fn read_response(fd: std.os.Fd, path: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(request_text(path)))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let into = std.bytes.Bytes.new()
+    loop {
+        if into.len() >= MAX_KEPT {
+            break
+        }
+        let read = try { std.sys.Net.recv_upto(fd, mut into, MAX_KEPT - into.len())? }
+        match read {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline {
+                    fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS.to_i64() })
+            },
+            .Err(e) => fail e,
+        }
+    }
+    into.to_str() ?? ""
+}
+
+/// A response's first line, through `printable`.
+priv fn response_head(text: str) -> str {
+    "answer: ${printable(text.split("\r\n").get_cloned(0) ?? "")}"
+}
+
+/// Appends `more` to `log` while it holds less than `MAX_KEPT` bytes.
+priv fn push_kept(mut log: std.bytes.Bytes, more: str) {
+    if log.len() < MAX_KEPT {
+        log.push_str(more)
+    }
+}
+
+/// The report's lines, then the server's log under a heading.
+priv fn with_log(report: Vec<str>, log: std.bytes.Bytes) -> str {
+    let out = std.text.join(report, "\n")
+    let text = log.to_str() ?? "(the server's log is not UTF-8)"
+    if !text.is_empty() {
+        out.push("\n--- the server's standard error ---\n")
+        out.push(text)
+    }
+    out
+}
+
+/// The process exited with status 0.
+priv fn exited_zero(status: std.sys.Exit) -> bool {
+    status == .Code { code: 0 }
+}
+
+/// How a process ended, for a message.
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}

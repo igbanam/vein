@@ -1,0 +1,124 @@
+namespace veincli
+
+/// What `vein` reads from an app's `package.blood`.
+priv struct Manifest {
+    /// The package name.
+    name: Option<str>
+    /// `sql.sqlite` or `sql.pg` among the dependencies.
+    database: Option<vein.gen.Database>
+    /// `vein.view` among the dependencies (else the app is API-only, ruling P91).
+    has_views: bool
+    /// Where the app finds Vein; `.None` without a Vein dependency, or when no Vein dependency's
+    /// source could be read.
+    source: Option<vein.gen.Source>
+    /// Some dependency is `vein` or `vein.*` (whether or not its source could be read).
+    has_vein: bool
+    /// Some dependency line names a `file://` URL: `blood` needs `BLOOD_PKG_ALLOW_LOCAL=1`
+    /// (ruling P86).
+    has_file_source: bool
+    /// `vein.assets` among the dependencies (ruling L5: `gen/assets.blood` is written).
+    has_assets: bool
+}
+
+/// An app `vein` works on: its folder, its package name (an app name) and its manifest.
+priv struct App {
+    root: str
+    name: str
+    manifest: Manifest
+}
+
+/// The app at `root`: `Failed` when `root/package.blood` is missing, is not UTF-8, names no
+/// package, or names a package that is not an app name (`is_app_name`), since the name becomes a
+/// namespace, a file name and a command argument.
+priv fn open_app(root: str) -> App needs { std.sys.Fs } fails { Error } {
+    let manifest = app_manifest(root)?
+    let .Some(name) = manifest.name else {
+        fail .Failed { message: "package.blood names no package" }
+    }
+    if !is_app_name(name) {
+        fail .Failed { message: "package.blood names the package '${printable(name)}', which is not an app name" }
+    }
+    App { root: root.clone(), name: name.clone(), manifest: manifest }
+}
+
+/// Reads a generated app's manifest text. It is not a Blood parser: it reads the shape `vein new`
+/// writes, where each dependency is one line `Dep { name: "...", source: .Git { url: "...",
+/// tag: "..." | rev: "...", path: "..." }, caps: [...] }` (or without a `source` for a workspace
+/// app). The package name is the first quoted `name:` after `Package`. A line whose text starts
+/// with `//` is skipped. A Vein dependency (`vein` or `vein.*`) with a `.Git` source whose url
+/// starts with `file://` is `Local`, any other `.Git` source is `Git` (tag or commit), and one
+/// without a source is `Workspace`; the first Vein dependency decides. Anything it cannot read
+/// is left out. Linear in the text; never traps.
+priv fn read_manifest(text: str) -> Manifest {
+    let m = Manifest { name: package_name(text), database: .None, has_views: false, source: .None, has_vein: false, has_file_source: false, has_assets: false }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("//") || !trimmed.contains("Dep {") {
+            continue
+        }
+        let .Some(dep) = quoted_after(trimmed, "name:") else { continue }
+        if dep == "vein.view" {
+            m.has_views = true
+        }
+        if dep == "vein.assets" {
+            m.has_assets = true
+        }
+        if quoted_after(trimmed, "url:") is .Some(url) && url.starts_with("file://") {
+            m.has_file_source = true
+        }
+        if dep == "sql.sqlite" && m.database.is_none() {
+            m.database = .Some(.Sqlite)
+        }
+        if dep == "sql.pg" && m.database.is_none() {
+            m.database = .Some(.Postgresql)
+        }
+        let vein_dep = dep == "vein" || dep.starts_with("vein.")
+        if vein_dep {
+            m.has_vein = true
+        }
+        if m.source.is_none() && vein_dep {
+            m.source = dep_source(trimmed)
+        }
+    }
+    m
+}
+
+/// The first quoted `name:` after `Package`, lines starting with `//` skipped.
+priv fn package_name(text: str) -> Option<str> {
+    let kept: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.trim().starts_with("//") {
+            kept.push(line.clone())
+        }
+    }
+    let code = std.text.join(kept, "\n")
+    let .Ok(at) = try code.find("Package") else { return .None }
+    let rest = bytes_between(code, at, code.len())
+    quoted_after(rest, "name:")
+}
+
+/// The source a one-line Vein `Dep` names; `.None` when it names a `.Git` source it cannot read.
+priv fn dep_source(line: str) -> Option<vein.gen.Source> {
+    if !line.contains(".Git {") {
+        return .Some(.Workspace)
+    }
+    let .Some(url) = quoted_after(line, "url:") else { return .None }
+    let rev = quoted_after(line, "rev:")
+    if url.starts_with("file://") {
+        let .Some(id) = rev else { return .None }
+        return .Some(.Local { dir: bytes_between(url, "file://".len(), url.len()), rev: id })
+    }
+    if rev is .Some(id) {
+        return .Some(.Git { url: url, pin: .Rev { id: id.clone() } })
+    }
+    let .Some(tag) = quoted_after(line, "tag:") else { return .None }
+    .Some(.Git { url: url, pin: .Tag { name: tag } })
+}
+
+/// The text between the first pair of double quotes after the first `key` in `text`.
+priv fn quoted_after(text: str, key: str) -> Option<str> {
+    let .Ok(at) = try text.find(key) else { return .None }
+    let .Ok(open) = try text.find_from("\"", at + key.len()) else { return .None }
+    let .Ok(close) = try text.find_from("\"", open + 1) else { return .None }
+    .Some(bytes_between(text, open + 1, close))
+}

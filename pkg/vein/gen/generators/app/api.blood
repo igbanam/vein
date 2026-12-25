@@ -1,0 +1,349 @@
+namespace vein.gen
+
+// An API-only app (`vein new --api`, design 9.18): the full app's files less the views, layouts,
+// templates, assets and import map; sessions, flash and CSRF off; cross-origin rules on, with no
+// origin allowed until one is listed; errors always JSON; the OpenAPI document at `/openapi.json`
+// in development. What it shares with a full app is the full app's text with its tokens filled
+// differently.
+
+/// The dependencies of an API-only app: a full app's less `vein.view` and `vein.assets`, in the
+/// same order (design 9.18; the `vein` tool reads the absence of `vein.view` as "API", P91).
+priv fn api_app_deps(database: Database) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in full_app_deps(database) {
+        if name != "vein.view" && name != "vein.assets" { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The files of a new API-only app `name` (checked by `app_name`) for `spec`.
+priv fn api_files(name: str, spec: AppSpec) -> Plan {
+    let files: Vec<File> = [
+        File { path: "package.blood", contents: manifest_text(name, api_app_deps(spec.database), full_app_test_deps(spec.database), spec.vein_source) },
+        File { path: "main.blood", contents: api_main_text(name, spec.database) },
+        File { path: "public/robots.txt", contents: ROBOTS_TEXT },
+    ]
+    for f in move api_app_area_files(name) { files.push(move f) }
+    for f in move api_config_area_files(name, spec.database) { files.push(move f) }
+    for f in move deploy_files_of(name, spec.database, spec.vein_source, true) { files.push(move f) }
+    Plan {
+        files,
+        edits: [],
+        notes: ["the vein tool writes config/master.key (mode 0600) and config/credentials.enc; they are not in this plan"],
+    }
+}
+
+/// The text of `main.blood` for the API-only app `app` on `database`: a full app's, with the
+/// sessions, JSON-error and cross-origin settings read into `vein.web.Config`, no asset manifest,
+/// and `Site.Web` told to serve `/openapi.json` in development only.
+priv fn api_main_text(app: str, database: Database) -> str {
+    let text = fill_line(MAIN_TEXT, "__SETTINGS_API__", API_SETTINGS)
+    text = fill_line(text, "__WEB_API__", API_WEB_CONFIG)
+    text = fill_line(text, "__SERVE_DOC__", "/// The OpenAPI document is served at `/openapi.json` in development only (design 9.18).")
+    text = fill_line(text, "__SERVE_SITE__", "serve_site(options, settings, web, env == .Development)")
+    text = fill_line(text, "__SITE_DOC__", "/// Serves the site; with `openapi` (development) `Site.Web` also answers `GET /openapi.json`.")
+    text = text.replace("__SITE_PARAM__", ", openapi: bool")
+    text = text.replace("__SITE_NEEDS__", "")
+    text = text.replace("__SITE_ARGS__", "web, openapi")
+    text = fill_line(text, "__DESCRIBE_ASSETS__", "")
+    with_database(text, app, database)
+}
+
+/// The Blood files under `app/` and `db/` of the API-only app `app`: the root service with the
+/// API `Site.Web`, the JSON home, the jobs, the test provide list and tests, the migrations and
+/// seeds. No views.
+priv fn api_app_area_files(app: str) -> Vec<File> {
+    [
+        File { path: "app/site.blood", contents: with_app_name("$SITE_TEXT$API_SITE_WEB_TEXT", app) },
+        File { path: "app/controllers/home.blood", contents: with_app_name(API_HOME_TEXT, app) },
+        File { path: "app/jobs.blood", contents: with_app_name(JOBS_TEXT, app) },
+        File { path: "app/test_layers.blood", contents: with_app_name(API_TEST_LAYERS_TEXT, app) },
+        File { path: "app/app_tests.blood", contents: with_app_name(API_APP_TESTS_TEXT, app) },
+        File { path: "db/migrations.blood", contents: with_app_name(MIGRATIONS_TEXT, app) },
+        File { path: "db/seeds.blood", contents: with_app_name(SEEDS_TEXT, app) },
+    ]
+}
+
+/// The files under `config/` of the API-only app `app`: a full app's less the import map, with
+/// sessions off, JSON errors and the `[default.cors]` table in `config/app.toml`.
+priv fn api_config_area_files(app: str, database: Database) -> Vec<File> {
+    [
+        File { path: "config/app.toml", contents: app_toml_text(app, database, API_TOML_DEFAULT) },
+        File { path: "config/locales/en.yaml", contents: EN_YAML_TEXT },
+        File { path: "config/recurring.toml", contents: with_app_name(RECURRING_TEXT, app) },
+        File { path: "config/ci.toml", contents: CI_TEXT },
+    ]
+}
+
+/// The end of `[default]` in an API-only app's `config/app.toml`, and its `[default.cors]`
+/// table. No origin is allowed until one is listed.
+priv const API_TOML_DEFAULT: str = r#"# An API-only app: no session, flash or CSRF (send a bearer token instead), and every error
+# answered as JSON ({"status", "code", "message"}).
+web.sessions = false
+web.json_errors = true
+
+# Cross-origin requests: the browser origins that may call this API (your frontend's), the
+# methods and headers they may send, and whether cookies go with them. No origin is allowed
+# until you list one; list exact origins rather than a wildcard (one is ignored with credentials).
+[default.cors]
+# allow_origins = ["http://localhost:5173"]
+allow_methods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+allow_headers = "Content-Type, Authorization"
+allow_credentials = false"#
+
+/// The settings only an API-only app has, at the end of `Settings`.
+priv const API_SETTINGS: str = r#"@config.Config(key: "web.sessions")
+pub sessions: bool = false
+@config.Config(key: "web.json_errors")
+pub json_errors: bool = true
+@config.Config(key: "cors.allow_methods")
+pub cors_methods: str = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+@config.Config(key: "cors.allow_headers")
+pub cors_headers: str = "Content-Type, Authorization"
+@config.Config(key: "cors.allow_credentials")
+pub cors_credentials: bool = false"#
+
+/// The fields only an API-only app sets, at the end of `web_config`'s `vein.web.Config`. The
+/// allowed origins are a list setting (`cors.allow_origins`).
+priv const API_WEB_CONFIG: str = r#"sessions: settings.sessions,
+json_errors: settings.json_errors,
+cors: .Some(http.CorsConfig {
+    allow_origins: list_setting(snapshot, "cors.allow_origins"),
+    allow_methods: settings.cors_methods.clone(),
+    allow_headers: settings.cors_headers.clone(),
+    allow_credentials: settings.cors_credentials,
+}),"#
+
+/// `Site.Web` of an API-only app, after `SITE_TEXT`.
+priv const API_SITE_WEB_TEXT: str = r#"
+/// The root layer of an API-only app (design 9.18): answers what needs no routing
+/// (`before_routing`: the host check, the TLS redirect, the cross-origin preflight and `public/`,
+/// finished by `finish_early`), serves the OpenAPI document at `/openapi.json` when `openapi`
+/// (development only), opens the visit (no session, flash or CSRF: `config.sessions` is false),
+/// provides the request layers and the controllers for this one request, dispatches through
+/// `site_router`, and finishes the reply (errors as JSON, security and cross-origin headers, the
+/// log).
+pub layer Site.Web(config: vein.web.Config, openapi: bool): http.App
+    needs {
+        vein.crypto.Keys, vein.web.SessionStore, vein.cache.Store, sql.Db, vein.i18n.Catalog,
+        std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+    }
+    fails { http.RouteConflict }
+{
+    let router: http.Router = site_router()?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        vein.web.catch_all(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // An API-only app has no assets: `before_routing` looks in an empty table.
+        // `vein.web.before_routing` needs a `vein.assets.Manifest`; `vein.assets` is reached through `vein.web` (its grant), not a dependency.
+        let early = provide { vein.assets.Manifest.Embedded([]) } { vein.web.before_routing(mut req, config) }
+        if early is .Some(reply) { return vein.web.finish_early(req, reply, config) }
+        let visit = vein.web.Visit.open(req, config)
+        if visit.refusal() is .Some(refused) { return vein.web.finish(move visit, move refused, config) }
+        if openapi && is_openapi_request(req) {
+            return vein.web.finish(move visit, openapi_reply(), config)
+        }
+        let reply = provide {
+            vein.web.Cookies.Live(visit.share()),
+            vein.web.Current.Live(visit.share()),
+            vein.i18n.Locale.Fixed(visit.locale()),
+            sql.QueryBudget(config.query_budget),
+            // vein:controllers
+            Home.Live,
+            Site.Live,
+            Site.App,
+        } {
+            http.dispatch(router, mut req)
+        }
+        vein.web.finish(move visit, move reply, config)
+    }
+}
+
+/// Whether `req` is `GET /openapi.json`.
+priv fn is_openapi_request(req: http.Request) -> bool {
+    req.method() == .Get && (std.text.from_utf8_slice(req.path()) ?? "") == "/openapi.json"
+}
+
+/// The OpenAPI document of `Site` (what `__APP__ routes --openapi` prints), as JSON.
+priv fn openapi_reply() -> http.Response {
+    http.Response.text(200, vein.web.routes_openapi(Site.contract(), NAME, VERSION)).with_content_type("application/json")
+}
+"#
+
+priv const API_HOME_TEXT: str = r#"// The home answer, mounted at `/`.
+namespace __APP__
+
+/// What `GET /` answers: the app's name.
+@derive(std.Json)
+pub struct About {
+    pub name: str
+}
+
+/// The home controller.
+@derive(http.Api)
+pub service Home {
+    @http.get(path: "/")
+    fn index() -> http.Response
+}
+
+pub layer Home.Live: Home {
+    fn index() -> http.Response { http.Response.json(200, About { name: "__APP__" }) }
+}
+"#
+
+priv const API_TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides (design 9.15).
+//
+// A Blood bundle cannot hold a layer that takes parameters (ruling S6a), so there is no one name
+// for this list: each test copies it. Every service `Site.Web` needs is answered without the
+// network, a shared database or the real file system:
+//
+//     provide {
+//         std.sys.Clock.Fixed,                  // or std.sys.Clock.Test to move time
+//         std.sys.Random.Fixed,
+//         std.sys.MemFs(),
+//         std.Log.Null,                         // or a recording log
+//         vein.crypto.Keys.Fixed,
+//         vein.web.SessionStore.Cookie,         // the visit needs one; with sessions off it stores nothing
+//         vein.cache.Store.Null,
+//         vein.i18n.Catalog.Memory([]),
+//         sql.sqlite.Memory,                    // `ready()` applies migrations()
+//         Site.Web(test_config(), false),       // `true` serves /openapi.json, as in development
+//     } {
+//         ready()?
+//         let b = vein.testing.Browser.new()?
+//         ...
+//     }
+//
+// The request layers (`Cookies.Live`, `Current.Live`), `Locale.Fixed`, `sql.QueryBudget` and the
+// controllers are provided by `Site.Web` itself, per request. `test_config()` and `ready()` are in
+// `app/app_tests.blood`.
+namespace __APP__
+"#
+
+// A block string, not a raw one: it names the test-only `Keys.Fixed`, and `tools/vein-check`
+// reads `"""` and `r"..."` strings as text but not `r#"..."#` ones.
+priv const API_APP_TESTS_TEXT: str = """
+    namespace __APP__
+
+    // The app's own tests: each runs under the provide list `app/test_layers.blood` documents, with
+    // an in-memory database and the migrations applied. Every answer is JSON.
+
+    /// The JSON body of an error answer (design 9.18).
+    @derive(std.Json)
+    priv struct Problem {
+        pub status: u64
+        pub code: str
+        pub message: str
+    }
+
+    /// The web settings under test: the defaults with `localhost` (the host the test browser and
+    /// `http.call` send) as the only host and a small query budget, so an action that runs away
+    /// with queries fails its test. `force_tls` stays off: the test browser speaks plain `http://`.
+    priv fn test_config() -> vein.web.Config {
+        let c = web_config(Settings {}, config.Snapshot.new())
+        c.hosts = ["localhost"]
+        c.force_tls = false
+        c.query_budget = 100
+        c
+    }
+
+    /// Applies the migrations; every test starts here.
+    priv fn ready() needs { sql.Db } fails { vein.record.Error } {
+        let _ = vein.record.migrate(migrations())?
+    }
+
+    test "the health route answers ok" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let up = http.call(.Get, "/up")
+            assert up.status == 200
+        }
+    }
+
+    test "the home answers the app's name as json" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let home = b.get("/")
+            assert std.json.decode<About>(home.body)?.name == "__APP__"
+        }
+    }
+
+    test "the health route and the home set no cookie" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let up = b.get("/up")
+            let home = b.get("/")
+            assert up.header("Set-Cookie") is .None && home.header("Set-Cookie") is .None
+        }
+    }
+
+    test "a missing path answers 404" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let missing = b.get("/nowhere")
+            assert missing.status == 404
+        }
+    }
+
+    test "a missing path answers a json not-found problem" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let missing = b.get("/nowhere")
+            let problem = std.json.decode<Problem>(missing.body)?
+            assert problem.status == 404 && problem.code == "not_found" && !problem.message.is_empty()
+        }
+    }
+
+    test "the openapi document is not served outside development" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            assert b.get("/openapi.json").status == 404
+        }
+    }
+
+    test "the openapi document is served in development" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,
+            vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), true),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let doc = std.json.Value.parse(b.get("/openapi.json").body)?
+            assert (doc.get("info")?.get("title")?.as_str() ?? "") == "__APP__"
+        }
+    }
+
+    """

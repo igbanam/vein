@@ -1,0 +1,201 @@
+namespace blog
+
+// The tests of the posts scaffold, written by `vein generate scaffold`. Each runs under the
+// provide list `app/test_layers.blood` documents; `test_config`, `ready` and `NOT_FOUND_MARKER`
+// are in `app/app_tests.blood`.
+
+/// Stores a post whose title is `label`.
+priv fn seed_post(label: str) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    Post.create(PostDraft { title: label.clone(), body: "Body text" })?
+}
+
+/// How many posts are stored.
+priv fn posts_stored() -> i64 needs { sql.Db } fails { vein.record.Error } {
+    Post.all().count()?
+}
+
+test "the posts index lists a stored post" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Listed")?
+        let _b = vein.testing.Browser.new()?
+        let _listing = _b.get("/posts")
+        assert _listing.status == 200
+        assert vein.testing.select(_listing, "li#post_${post.id}").text() == "Listed"
+    }
+}
+
+test "the posts index lists the newest post first" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _older = seed_post("Older")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        let _newer = seed_post("Newer")?
+        let _b = vein.testing.Browser.new()?
+        let _listing = _b.get("/posts")
+        assert _listing.status == 200
+        assert vein.testing.select(_listing, "ul.posts li").attr("id") == .Some("post_${_newer.id}")
+        // The lower id gets the later time, so only `created_at` can put it first.
+        sql.exec_script("UPDATE posts SET created_at = created_at + 3600000000000 WHERE id = ${_older.id}")?
+        let _again = _b.get("/posts")
+        assert vein.testing.select(_again, "ul.posts li").attr("id") == .Some("post_${_older.id}")
+    }
+}
+
+test "a post page shows its title escaped" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("<b>x</b>")?
+        let _b = vein.testing.Browser.new()?
+        let _shown = _b.get("/posts/${post.id}")
+        assert _shown.status == 200
+        assert _shown.body.contains("&lt;b&gt;x&lt;/b&gt;")
+        assert !_shown.body.contains("<b>x</b>")
+    }
+}
+
+test "creating a post through the form redirects to it and flashes once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/new").status == 200
+        let _sent = _b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert _sent.status == 303
+        assert _sent.redirect() == .Some("/posts/1")
+        let _shown = _b.follow()
+        assert _shown.status == 200
+        assert vein.testing.select(_shown, ".flash").text() == "Post created."
+        let _again = _b.get("/posts/1")
+        assert vein.testing.select(_again, ".flash").count() == 0
+        assert posts_stored()? == 1
+    }
+}
+
+test "a post form sent without the token is refused and nothing is written" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        // A session exists first, so the refusal is for the missing token.
+        assert _b.get("/posts/new").status == 200
+        let _refused = _b.post("/posts", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert _refused.status == 422
+        assert posts_stored()? == 0
+    }
+}
+
+test "a post form sent with another visitor's token is refused and nothing is written" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        // Live randomness: under `Random.Fixed` both visitors would hold the same secret.
+        let _theirs = vein.testing.Browser.new()?
+        let _their_form = _theirs.get("/posts/new")
+        let _their_token = vein.testing.select(_their_form, "input[name=authenticity_token]").attr("value") ?? ""
+        assert _their_token != ""
+        let _mine = vein.testing.Browser.new()?
+        // A session of its own exists first, so the refusal is for the token, not a missing session.
+        assert _mine.get("/posts/new").status == 200
+        let _refused = _mine.submit("form", [("authenticity_token", _their_token), ("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert _refused.status == 422
+        assert posts_stored()? == 0
+    }
+}
+
+test "an invalid post shows the form again with its error" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/new").status == 200
+        let _sent = _b.submit("form", [("post[title]", ""), ("post[body]", "Body text")])
+        assert _sent.status == 422
+        assert vein.testing.select(_sent, ".errors li").text() == "Title can't be blank"
+        assert posts_stored()? == 0
+    }
+}
+
+test "updating a post through the form redirects to it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Before")?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/${post.id}/edit").status == 200
+        let _sent = _b.submit("form", [("post[title]", "After"), ("post[body]", "Body text")])
+        assert _sent.status == 303
+        assert _sent.redirect() == .Some("/posts/${post.id}")
+        let _shown = _b.follow()
+        assert vein.testing.select(_shown, ".flash").text() == "Post updated."
+        assert Post.require(post.id)?.title == "After"
+    }
+}
+
+test "deleting a post redirects to the index and removes it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Doomed")?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/${post.id}").status == 200
+        let _sent = _b.submit("form", [])
+        assert _sent.status == 303
+        assert _sent.redirect() == .Some("/posts")
+        assert posts_stored()? == 0
+    }
+}
+
+test "a missing post answers the app's not-found page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        let _missing = _b.get("/posts/99")
+        assert _missing.status == 404
+        assert _missing.body.contains(NOT_FOUND_MARKER)
+    }
+}

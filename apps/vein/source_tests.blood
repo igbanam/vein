@@ -1,0 +1,199 @@
+namespace veincli
+
+priv const HEAD: str = "0123456789abcdef0123456789abcdef01234567"
+
+priv const WORKSPACE_TEXT: str = "Workspace {\n    members: [\"pkg/**\", \"apps/*\", \"tools/*\", \"examples/*\"]\n    toolchain: \"0.0.22\"\n}\n"
+
+priv fn no_flags() -> SourceFlags {
+    SourceFlags { tag: .None, rev: .None, path: .None }
+}
+
+priv fn path_flag(dir: str) -> SourceFlags {
+    SourceFlags { tag: .None, rev: .None, path: .Some(dir.clone()) }
+}
+
+priv fn with_workspace() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text("/w/workspace.blood", WORKSPACE_TEXT)?
+}
+
+test "no flag chooses the default source" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        assert choose_source(no_flags(), "/home/me/blog")? == vein.gen.Source.default()
+    }
+}
+
+test "--vein-tag chooses the repository at that tag" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        let flags = SourceFlags { tag: .Some("v0.2.0"), rev: .None, path: .None }
+        assert choose_source(flags, "/home/me/blog")? == vein.gen.Source.Git { url: vein.gen.VEIN_REPOSITORY, pin: .Tag { name: "v0.2.0" } }
+    }
+}
+
+test "--vein-rev chooses the repository at that commit" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        let flags = SourceFlags { tag: .None, rev: .Some(HEAD), path: .None }
+        assert choose_source(flags, "/home/me/blog")? == vein.gen.Source.Git { url: vein.gen.VEIN_REPOSITORY, pin: .Rev { id: HEAD } }
+    }
+}
+
+test "--vein-tag and --vein-rev together are a usage error" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        let flags = SourceFlags { tag: .Some("v0.2.0"), rev: .Some(HEAD), path: .None }
+        let result = try choose_source(flags, "/home/me/blog")
+        assert result is .Err(.Usage { .. })
+    }
+}
+
+test "a target that is a member of the workspace at --vein-path is a workspace app" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        with_workspace()?
+        assert choose_source(path_flag("/w"), "/w/examples/blog")? == vein.gen.Source.Workspace
+    }
+}
+
+test "a workspace member runs no child" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        with_workspace()?
+        choose_source(path_flag("/w/"), "/w/examples/blog")?
+        assert Children.RecordedControl.calls().is_empty()
+    }
+}
+
+test "a target outside the folder at --vein-path is a local app at its HEAD" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("$HEAD\n")]) } {
+        with_workspace()?
+        assert choose_source(path_flag("/w"), "/home/me/blog")? == vein.gen.Source.Local { dir: "/w", rev: HEAD }
+    }
+}
+
+test "a local app's commit comes from git rev-parse in the folder" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("$HEAD\n")]) } {
+        with_workspace()?
+        choose_source(path_flag("/w"), "/home/me/blog")?
+        assert Children.RecordedControl.calls() == ["git -C /w rev-parse HEAD @ "]
+    }
+}
+
+test "a target inside the folder that no member glob matches is a local app" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("$HEAD\n")]) } {
+        with_workspace()?
+        assert choose_source(path_flag("/w"), "/w/scratch/blog")? == vein.gen.Source.Local { dir: "/w", rev: HEAD }
+    }
+}
+
+test "a folder with no workspace manifest makes a local app" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("$HEAD\n")]) } {
+        assert choose_source(path_flag("/w"), "/w/examples/blog")? == vein.gen.Source.Local { dir: "/w", rev: HEAD }
+    }
+}
+
+test "a relative --vein-path is read from the folder the app is written into" {
+    provide { std.sys.MemFs, Children.Recorded([]) } {
+        with_workspace()?
+        assert choose_source(path_flag(".."), "/w/examples/blog")? == vein.gen.Source.Workspace
+    }
+}
+
+test "a relative --vein-path outside the workspace is a local app at its HEAD" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("$HEAD\n")]) } {
+        std.sys.Fs.make_dir_all("/home/me/vein")?
+        assert choose_source(path_flag("vein"), "/home/me/blog")? == vein.gen.Source.Local { dir: "/home/me/vein", rev: HEAD }
+    }
+}
+
+test "a git answer that is not a commit id fails" {
+    provide { std.sys.MemFs, Children.Recorded([.Some("fatal: not a git repository\n")]) } {
+        let result = try choose_source(path_flag("/w"), "/home/me/blog")
+        assert result is .Err(.Failed { .. })
+    }
+}
+
+test "a failing git fails the source choice" {
+    provide { std.sys.MemFs, Children.Recorded([.None]) } {
+        let result = try choose_source(path_flag("/w"), "/home/me/blog")
+        assert result is .Err(.Failed { .. })
+    }
+}
+
+// Under a temporary folder: `real/` holding WORKSPACE_TEXT and `real/examples/`, and `link`, a
+// symlink to `real`.
+priv fn linked_workspace(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(base, "real/examples"))?
+    std.sys.write_text(std.path.join(base, "real/workspace.blood"), WORKSPACE_TEXT)?
+    std.sys.Fs.symlink(std.path.join(base, "real"), std.path.join(base, "link"))?
+}
+
+test "a --vein-path through a symlink matches members by its resolved folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Children.Recorded([.Some("$HEAD\n")]) } {
+        let t = std.test.TempDir.with_prefix("veincli-source")?
+        defer std.test.TempDir.close_quiet(move t)
+        linked_workspace(t.path())?
+        let real = std.sys.Fs.resolve(std.path.join(t.path(), "real"))?
+        assert choose_source(path_flag(std.path.join(t.path(), "link")), std.path.join(real, "examples/blog"))? == vein.gen.Source.Workspace
+    }
+}
+
+test "a target reached through a symlink is matched by its resolved path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Children.Recorded([.Some("$HEAD\n")]) } {
+        let t = std.test.TempDir.with_prefix("veincli-source")?
+        defer std.test.TempDir.close_quiet(move t)
+        linked_workspace(t.path())?
+        let real = std.sys.Fs.resolve(std.path.join(t.path(), "real"))?
+        assert choose_source(path_flag(real), std.path.join(t.path(), "link/examples/blog"))? == vein.gen.Source.Workspace
+    }
+}
+
+test "a local app's folder is the resolved --vein-path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Children.Recorded([.Some("$HEAD\n")]) } {
+        let t = std.test.TempDir.with_prefix("veincli-source")?
+        defer std.test.TempDir.close_quiet(move t)
+        linked_workspace(t.path())?
+        let real = std.sys.Fs.resolve(std.path.join(t.path(), "real"))?
+        assert choose_source(path_flag(std.path.join(t.path(), "link")), "/elsewhere/blog")? == vein.gen.Source.Local { dir: real, rev: HEAD }
+    }
+}
+
+test "the member globs of a workspace manifest are read in order" {
+    assert member_globs(WORKSPACE_TEXT) == ["pkg/**", "apps/*", "tools/*", "examples/*"]
+}
+
+test "a manifest whose member list never closes has no members" {
+    assert member_globs("Workspace { members: [\"apps/*\"").is_empty()
+}
+
+test "a manifest without members has no members" {
+    assert member_globs("Workspace { toolchain: \"0.0.22\" }").is_empty()
+}
+
+test "a star matches one folder level" {
+    assert glob_matches("apps/*", "apps/vein")
+}
+
+test "a star does not match two folder levels" {
+    assert !glob_matches("apps/*", "apps/vein/x")
+}
+
+test "a star does not match the folder itself" {
+    assert !glob_matches("apps/*", "apps")
+}
+
+test "a double star matches any depth" {
+    assert glob_matches("pkg/**", "pkg/vein/gen")
+}
+
+test "a glob for another folder does not match" {
+    assert !glob_matches("examples/*", "tools/blog")
+}
+
+test "a star inside a part matches the rest of the part" {
+    assert glob_matches("examples/b*", "examples/blog")
+}
+
+test "a long path against many double stars answers" {
+    let path = "a"
+    for _ in 0..200 {
+        path.push("/a")
+    }
+    assert !glob_matches("**/**/**/**/**/**/**/**/b", path)
+}

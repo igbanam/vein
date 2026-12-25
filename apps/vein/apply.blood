@@ -1,0 +1,228 @@
+namespace veincli
+
+/// The mode of a file a plan creates.
+priv const FILE_MODE: u32 = 0o644
+
+/// The mode of a file a plan creates with `executable`.
+priv const EXECUTABLE_MODE: u32 = 0o755
+
+/// What applying a plan did, by path relative to the app root.
+priv struct Applied {
+    /// Files written that were not there.
+    created: Vec<str>
+    /// Files there with other contents, replaced under `--force`.
+    replaced: Vec<str>
+    /// Files there already with the planned contents, left alone.
+    identical: Vec<str>
+    /// Files an anchored edit changed.
+    edited: Vec<str>
+}
+
+/// The text one path will hold once the plan is applied.
+priv struct Staged {
+    path: str
+    text: str
+    mode: u32
+    /// The file is on disk now.
+    exists: bool
+    /// The text differs from what is on disk (or the file is new): it is written.
+    changed: bool
+    /// The file is on disk with other contents and the plan replaces them (under `--force`).
+    replacing: bool
+    /// An edit changed the text.
+    edited: bool
+}
+
+/// Applies `plan` under `root`, all or nothing.
+///
+/// Every file and edit path must be a plain relative path: not empty, no leading `/`, no `.`,
+/// `..` or empty part, no backslash, no `:` and no control byte (NUL included); and no part of it
+/// that exists under `root` may be a symbolic link. Any other path is `UnsafePath { path, link }`,
+/// `link` naming the part of the path that is a symbolic link when that is the cause. A file
+/// already there with the planned contents is left alone; with other contents it is
+/// `Conflict { path }` unless `force`. Each edit goes through `vein.gen.apply_edit` against the
+/// text the plan leaves (a missing file is `AnchorMissing`). Only when every file and edit has
+/// passed is anything written: parent folders are created, a new file is created with mode 0644
+/// (0755 when `executable`) and refused if it appeared meanwhile, and a replaced or edited file
+/// keeps its mode. A failure while writing stops at that file and is `Io`. Never deletes a file.
+priv fn apply_plan(root: str, plan: vein.gen.Plan, force: bool) -> Applied needs { std.sys.Fs } fails { Error } {
+    for f in plan.files {
+        check_plan_path(root, f.path)?
+    }
+    for e in plan.edits {
+        check_plan_path(root, e.path)?
+    }
+    let staged: Vec<Staged> = []
+    for f in plan.files {
+        stage_file(mut staged, root, f, force)?
+    }
+    for e in plan.edits {
+        stage_edit(mut staged, root, e)?
+    }
+    let applied = Applied { created: [], replaced: [], identical: [], edited: [] }
+    for s in staged {
+        if s.changed {
+            write_staged(root, s)?
+        }
+        if !s.changed {
+            applied.identical.push(s.path.clone())
+        } else if !s.exists {
+            applied.created.push(s.path.clone())
+        } else if s.replacing {
+            applied.replaced.push(s.path.clone())
+        } else {
+            applied.edited.push(s.path.clone())
+        }
+    }
+    applied
+}
+
+/// Refuses `path` unless it is plain and relative (see `apply_plan`) and no part of it under
+/// `root` is a symbolic link.
+priv fn check_plan_path(root: str, path: str) needs { std.sys.Fs } fails { Error } {
+    if !is_plain_relative(path) {
+        fail .UnsafePath { path: path.clone(), link: "" }
+    }
+    let at = root.clone()
+    let rel = ""
+    for part in path.split("/") {
+        at = std.path.join(at, part)
+        rel = if rel.is_empty() { part.clone() } else { "$rel/$part" }
+        let present = std.sys.Fs.exists_os(std.path.OsPath.from_str(at)) catch { e => fail io_error(path, e) }
+        if !present {
+            return
+        }
+        let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(at)) catch { e => fail io_error(path, e) }
+        if st.kind == .Symlink {
+            fail .UnsafePath { path: path.clone(), link: rel }
+        }
+    }
+}
+
+/// Not empty; no leading `/`; parts separated by `/`, none empty, `.` or `..`; no backslash, no
+/// `:` and no control byte.
+priv fn is_plain_relative(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f || b == '\\' || b == ':' {
+            return false
+        }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Records what `f` leaves at its path, refusing a conflict.
+priv fn stage_file(mut staged: Vec<Staged>, root: str, f: vein.gen.File, force: bool) needs { std.sys.Fs } fails { Error } {
+    for s in staged {
+        if s.path == f.path {
+            if s.text != f.contents {
+                fail .Conflict { path: f.path.clone() }
+            }
+            return
+        }
+    }
+    let mode = if f.executable { EXECUTABLE_MODE } else { FILE_MODE }
+    let current = read_existing(root, f.path)?
+    match current {
+        .None => staged.push(Staged { path: f.path.clone(), text: f.contents.clone(), mode: mode, exists: false, changed: true, replacing: false, edited: false }),
+        .Some(.Text(text)) => {
+            let same = text == f.contents
+            if !same && !force {
+                fail .Conflict { path: f.path.clone() }
+            }
+            staged.push(Staged { path: f.path.clone(), text: f.contents.clone(), mode: mode, exists: true, changed: !same, replacing: !same, edited: false })
+        },
+        .Some(.Binary) => {
+            if !force {
+                fail .Conflict { path: f.path.clone() }
+            }
+            staged.push(Staged { path: f.path.clone(), text: f.contents.clone(), mode: mode, exists: true, changed: true, replacing: true, edited: false })
+        },
+    }
+}
+
+/// Records the text `e` leaves at its path: the staged text when the plan writes the file, else
+/// the file on disk.
+priv fn stage_edit(mut staged: Vec<Staged>, root: str, e: vein.gen.Edit) needs { std.sys.Fs } fails { Error } {
+    for s in mut staged {
+        if s.path == e.path {
+            let next = edited_text(s.text, e)?
+            if next != s.text {
+                s.text = next
+                s.changed = true
+                s.edited = true
+            }
+            return
+        }
+    }
+    let current = read_existing(root, e.path)?
+    let text = match current {
+        .None => fail .AnchorMissing { path: e.path.clone(), anchor: e.anchor.clone() },
+        .Some(.Binary) => fail .Io { path: e.path.clone(), reason: "is not UTF-8 text" },
+        .Some(.Text(t)) => t,
+    }
+    let next = edited_text(text, e)?
+    let changed = next != text
+    staged.push(Staged { path: e.path.clone(), text: next, mode: FILE_MODE, exists: true, changed: changed, replacing: false, edited: changed })
+}
+
+/// `vein.gen.apply_edit`, its errors carried over.
+priv fn edited_text(text: str, e: vein.gen.Edit) -> str fails { Error } {
+    vein.gen.apply_edit(text, e) catch {
+        vein.gen.Error.AnchorMissing { path, anchor } => fail .AnchorMissing { path: path.clone(), anchor: anchor.clone() },
+        vein.gen.Error.Conflict { path } => fail .Conflict { path: path.clone() },
+        vein.gen.Error.BadName { .. } | vein.gen.Error.BadField { .. } => fail .Failed { message: "${e.path}: the edit could not be applied" },
+    }
+}
+
+/// What a file on disk holds.
+priv enum OnDisk {
+    Text(str)
+    Binary
+}
+
+/// The file at `path` under `root`, or `.None` when nothing is there. A folder there is `Io`.
+priv fn read_existing(root: str, path: str) -> Option<OnDisk> needs { std.sys.Fs } fails { Error } {
+    let full = std.path.join(root, path)
+    let present = std.sys.Fs.exists(full) catch { e => fail io_error(path, e) }
+    if !present {
+        return .None
+    }
+    let st = std.sys.Fs.stat(full) catch { e => fail io_error(path, e) }
+    if st.kind != .File {
+        fail .Io { path: path.clone(), reason: "is not a file" }
+    }
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { kind, path: p } => fail io_error(path, std.sys.IoError { kind, path: p }),
+        std.Malformed { .. } => return .Some(.Binary),
+    }
+    .Some(.Text(text))
+}
+
+/// Writes one staged file, creating its parent folders.
+priv fn write_staged(root: str, s: Staged) needs { std.sys.Fs } fails { Error } {
+    let full = std.path.join(root, s.path)
+    let parent = std.path.parent(full) ?? root.clone()
+    std.sys.Fs.make_dir_all(parent) catch { e => fail io_error(s.path, e) }
+    if s.exists {
+        std.sys.Fs.write(full, std.bytes.of_str(s.text)) catch { e => fail io_error(s.path, e) }
+    } else {
+        write_new_file(full, s.text, s.mode) catch { e => fail io_error(s.path, e) }
+    }
+}
+
+/// Creates the file `full` with `mode` and writes `text`; a file already there is refused
+/// (`Exists`), so nothing that appeared since the checks is overwritten.
+priv fn write_new_file(full: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(full), .CreateNew, mode)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}

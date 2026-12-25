@@ -1,0 +1,193 @@
+namespace vein_accept
+
+// Cleanup (lead ruling W2B-7)
+
+test "without --keep the temporary folder is removed" {
+    assert cleanup(false) == .Remove
+}
+
+test "--keep keeps the temporary folder" {
+    assert cleanup(true) == .Keep
+}
+
+// `std.sys.MemFs.remove_tree` does not fail (a missing path counts as removed), so the failing
+// removal is covered through `final_status`, not `remove_folder`.
+
+test "removing an existing temporary folder succeeds" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/t/apps")?
+        assert remove_folder("/t")
+    }
+}
+
+test "a removed temporary folder is gone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/t/apps")?
+        remove_folder("/t")
+        assert !(std.sys.Fs.exists("/t") ?? true)
+    }
+}
+
+// The run's exit status
+
+test "every step passing and the folder removed exits 0" {
+    assert final_status(0, true) == 0
+}
+
+test "every step passing but the folder left behind exits 1" {
+    assert final_status(0, false) == 1
+}
+
+test "a failing step keeps the failing status when the folder is removed" {
+    assert final_status(1, true) == 1
+}
+
+test "a failing step keeps the failing status when the folder is left behind" {
+    assert final_status(1, false) == 1
+}
+
+// The temporary folder
+
+test "a temporary folder inside the workspace is refused" {
+    assert inside_workspace("/w/tmp", "/w")
+}
+
+test "the workspace itself as the temporary folder is refused" {
+    assert inside_workspace("/w", "/w")
+}
+
+test "a temporary folder beside the workspace is allowed" {
+    assert !inside_workspace("/var/tmp", "/w")
+}
+
+test "a folder whose name only starts like the workspace's is allowed" {
+    assert !inside_workspace("/wide", "/w")
+}
+
+// Sweeping old temporary folders (exit fix FX-B item 6)
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn at(ns: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ns }
+}
+
+test "a folder of this tool's own name older than a day is swept" {
+    assert is_stale_temp("vein-accept-123-456", at(0), at(DAY_NS + 1))
+}
+
+test "a folder of this tool's own name from today is kept" {
+    assert !is_stale_temp("vein-accept-123-456", at(1), at(DAY_NS))
+}
+
+test "a folder whose name only starts like the tool's is kept" {
+    assert !is_stale_temp("vein-accept-123-456x", at(0), at(DAY_NS * 2))
+}
+
+test "a folder of another tool is kept" {
+    assert !is_stale_temp("my-vein-accept-123-456", at(0), at(DAY_NS * 2))
+}
+
+test "a folder named for the tool without its numbers is kept" {
+    assert !is_stale_temp("vein-accept-", at(0), at(DAY_NS * 2))
+}
+
+test "a folder with one number only is kept" {
+    assert !is_stale_temp("vein-accept-123", at(0), at(DAY_NS * 2))
+}
+
+test "an old folder of the tool's name is removed from the temporary folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp/vein-accept-1-2/apps")?
+        sweep_temps("/tmp", at(DAY_NS * 400))
+        assert !(std.sys.Fs.exists("/tmp/vein-accept-1-2") ?? true)
+    }
+}
+
+test "a file of the tool's name is not removed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/vein-accept-1-2", "x")?
+        sweep_temps("/tmp", at(DAY_NS * 400))
+        assert std.sys.Fs.exists("/tmp/vein-accept-1-2") ?? false
+    }
+}
+
+test "another folder in the temporary folder is not removed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp/keep-me")?
+        sweep_temps("/tmp", at(DAY_NS * 400))
+        assert std.sys.Fs.exists("/tmp/keep-me") ?? false
+    }
+}
+
+// The children's environment (exit fix FX-B item 6)
+
+priv fn parent_env() -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("HOME", "/home/me"), ("VEIN_MASTER_KEY", "k"), ("SHOP_MASTER_KEY", "k"), ("BLOOD_PKG_ALLOW_LOCAL", "1"), ("BLOG_DATABASE", "x"), ("BLOGAPI_PORT", "1"), ("BLOGGER", "kept")]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn has_entry(entries: Vec<str>, prefix: str) -> bool {
+    for e in entries {
+        if e.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+test "a child gets no VEIN_MASTER_KEY" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert !has_entry(child_environment(false), "VEIN_MASTER_KEY=")
+    }
+}
+
+test "a child gets no other master key" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert !has_entry(child_environment(false), "SHOP_MASTER_KEY=")
+    }
+}
+
+test "a child gets no BLOOD_PKG_ALLOW_LOCAL of the parent's" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert !has_entry(child_environment(false), "BLOOD_PKG_ALLOW_LOCAL=")
+    }
+}
+
+test "a child that reads a file source gets BLOOD_PKG_ALLOW_LOCAL=1" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert child_environment(true).contains("BLOOD_PKG_ALLOW_LOCAL=1")
+    }
+}
+
+test "a child gets none of the blog app's settings" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert !has_entry(child_environment(false), "BLOG_")
+    }
+}
+
+test "a child gets none of the blogapi app's settings" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert !has_entry(child_environment(false), "BLOGAPI_")
+    }
+}
+
+test "a child keeps the parent's other variables" {
+    provide { std.sys.Env.Fixed(parent_env()) } {
+        assert child_environment(false).contains("BLOGGER=kept")
+    }
+}
+
+// Budgets and the workspace's commit
+
+test "each step may run for 10 minutes" {
+    assert STEP_BUDGET_NS == 600_000_000_000
+}
+
+test "a commit id is 40 lower-case hex digits" {
+    assert is_commit_id("0123456789abcdef0123456789abcdef01234567")
+}
+
+test "an abbreviated commit is not a commit id" {
+    assert !is_commit_id("0123456")
+}

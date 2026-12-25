@@ -1,0 +1,421 @@
+namespace vein.gen
+
+// The opening of every generated test of a full app: the provide list `app/test_layers.blood`
+// documents. A plain string: it names the test-only `Keys.Fixed` (`tools/vein-check` reads plain
+// and `"""` strings as text).
+priv const HTML_TEST_PROVIDE: str = "    provide {\n        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,\n        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),\n        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,\n        Site.Web(test_config()),\n    } {\n        ready()?\n"
+
+// The opening of every generated test of an API app (Task 4's provide list).
+priv const JSON_TEST_PROVIDE: str = "    provide {\n        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,\n        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Null,\n        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),\n    } {\n        ready()?\n"
+
+// The opening of each generated test: `base`, and for a model with a reference two more lines.
+// The tests store rows whose referenced rows do not exist (the scaffold cannot know how to build
+// them), so, as Rails fixtures do, they switch off SQLite's foreign-key checks; every app's tests
+// run on SQLite (`sql.sqlite.Memory`).
+priv fn test_open(spec: ModelSpec, base: str) -> str {
+    let tables: Vec<str> = []
+    for f in spec.fields {
+        if f.kind == "references" { tables.push(vein.inflect.pluralize(f.name)) }
+    }
+    if tables.is_empty() { return base.clone() }
+    let named = std.text.join(tables, ", ")
+    let out = base.clone()
+    out.push("        // No ${named} row exists here: the foreign-key checks are off, as fixtures load in Rails.\n")
+    out.push("        sql.exec_script(\"PRAGMA foreign_keys = OFF\")?\n")
+    out
+}
+
+// The close of a generated test.
+priv const TEST_CLOSE: str = "    }\n}\n\n"
+
+/// `app/controllers/<plural>_tests.blood` of a full-app scaffold: the index lists a stored
+/// record; the index lists the newest record first (by time, and by `created_at` over the id);
+/// its page shows the label escaped; a create through the form redirects and flashes
+/// once; a post without the token, after a session exists, is refused and writes nothing, and so
+/// is one with another visitor's token (ruling W2B-9); a blank
+/// label answers 422 with its sentence; update and destroy through the forms; a missing record
+/// answers the not-found page, checked by `NOT_FOUND_MARKER` from `app/app_tests.blood` (no copy
+/// of the page). The tests of the label are left out of a model with no label field. Every local a
+/// test names itself starts with `_`, so no model's singular meets it (ruling FX-A-1).
+priv fn html_tests_file(spec: ModelSpec) -> File {
+    File { path: "app/controllers/${spec.names.plural}_tests.blood", contents: html_tests_text(spec) }
+}
+
+/// `app/controllers/<plural>_tests.blood` of an API scaffold: index, show, create (201), a blank
+/// label answering the 422 shape of design 9.18 (`status`, `code`, `message`, `errors` by field),
+/// update, destroy (204) and a missing record (404, a JSON problem). `Problem`, `test_config` and
+/// `ready` are the app's (`app/app_tests.blood`).
+priv fn json_tests_file(spec: ModelSpec) -> File {
+    File { path: "app/controllers/${spec.names.plural}_tests.blood", contents: json_tests_text(spec) }
+}
+
+// `s` as a Blood string literal: `"` and `\` escaped.
+priv fn blood_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+// The helpers both kinds of generated test open with: `seed_<singular>` and `<plural>_stored`.
+priv fn seed_helpers(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let label = label_field(spec)
+    let parts: Vec<str> = []
+    for f in spec.fields {
+        let is_label = label is .Some(l) && l.name == f.name
+        parts.push("${column_name(f)}: ${sample_value(f, is_label)}")
+    }
+    let draft = struct_literal("${t}Draft", parts)
+    let out = ""
+    if label is .Some(l) {
+        out.push("/// Stores a ${one} whose ${l.name.replace("_", " ")} is `label`.\n")
+        out.push("priv fn seed_${v}(label: str) -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    } else {
+        out.push("/// Stores a ${one} with sample values.\n")
+        out.push("priv fn seed_${v}() -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    }
+    out.push("    ${t}.create(${draft})?\n}\n\n")
+    out.push("/// How many ${spec.names.plural.replace("_", " ")} are stored.\n")
+    out.push("priv fn ${spec.names.plural}_stored() -> i64 needs { sql.Db } fails { vein.record.Error } {\n")
+    out.push("    ${t}.all().count()?\n}\n\n")
+    out
+}
+
+// `seed_<singular>("<text>")`, or `seed_<singular>()` for a model with no label field.
+priv fn seed_call(spec: ModelSpec, text: str) -> str {
+    if label_field(spec) is .Some(_) { return "seed_${spec.names.singular}(${blood_literal(text)})" }
+    "seed_${spec.names.singular}()"
+}
+
+// The text a generated test types into `f`'s form control: sample text for `str`, `{}` for
+// `json`, `1` for a whole number or a reference, `1.5` for `f64`, `0` for a time (nanoseconds),
+// `1` for a checked `bool` box. `None` for `bytes`, which has no control.
+priv fn form_sample(f: Field) -> Option<str> {
+    match f.kind {
+        "bytes" => .None,
+        "str" => .Some("${vein.inflect.humanize(f.name)} text"),
+        "json" => .Some("{}"),
+        "f64" => .Some("1.5"),
+        "time" => .Some("0"),
+        _ => .Some("1"),
+    }
+}
+
+// The form fields a generated test sends: a valid value for every field that is not nullable and
+// has a form control (every kind but `bytes`), the label as `label`; nullable fields are left as
+// the form has them. `[]` when there is none.
+priv fn form_pairs(spec: ModelSpec, label: str) -> str {
+    form_pairs_after(spec, label, [])
+}
+
+// `form_pairs` with the pairs `lead` (already Blood text) first.
+priv fn form_pairs_after(spec: ModelSpec, label: str, lead: [str]) -> str {
+    let target = label_field(spec)
+    let pairs: Vec<str> = []
+    for p in lead { pairs.push(p.clone()) }
+    for f in spec.fields {
+        if f.nullable { continue }
+        if form_sample(f) is .Some(sample) {
+            let is_label = target is .Some(l) && l.name == f.name
+            let key = blood_literal("${spec.names.singular}[${column_name(f)}]")
+            let value = if is_label { blood_literal(label) } else { blood_literal(sample) }
+            pairs.push("(${key}, ${value})")
+        }
+    }
+    let joined = std.text.join(pairs, ", ")
+    "[${joined}]"
+}
+
+// The generated tests of a full-app scaffold.
+priv fn html_tests_text(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let many = spec.names.plural.replace("_", " ")
+    let human = spec.names.human.clone()
+    let route = spec.names.route.clone()
+    let at_id = "${route}/${INTERPOLATION_OPEN}${v}.id}"
+    let label = label_field(spec)
+    let open = test_open(spec, HTML_TEST_PROVIDE)
+    let out = "namespace ${spec.app}\n\n"
+    out.push("// The tests of the ${many} scaffold, written by `vein generate scaffold`. Each runs under the\n")
+    out.push("// provide list `app/test_layers.blood` documents; `test_config`, `ready` and `NOT_FOUND_MARKER`\n")
+    out.push("// are in `app/app_tests.blood`.\n\n")
+    out.push(seed_helpers(spec))
+
+    out.push("test \"the ${many} index lists a stored ${one}\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Listed")}?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        let _listing = _b.get(\"${route}\")\n")
+    out.push("        assert _listing.status == 200\n")
+    let listed = if label is .Some(_) { "\"Listed\"" } else { "\"${human} ${INTERPOLATION_OPEN}${v}.id}\"" }
+    out.push("        assert vein.testing.select(_listing, \"li#${v}_${INTERPOLATION_OPEN}${v}.id}\").text() == ${listed}\n")
+    out.push(TEST_CLOSE)
+
+    // Ruling W2B-9: the newer record first, by time (the test clock moves between the two), and
+    // by `created_at` over the `id` tie-break (the lower id is given the later time).
+    let clocked = test_open(spec, HTML_TEST_PROVIDE.replace("std.sys.Clock.Fixed", "std.sys.Clock.Test"))
+    let first_li = "vein.testing.select(_listing, \"ul.${vs} li\").attr(\"id\")"
+    out.push("test \"the ${many} index lists the newest ${one} first\" {\n${clocked}")
+    out.push("        let _older = ${seed_call(spec, "Older")}?\n")
+    out.push("        std.sys.Clock.TestControl.advance(std.time.seconds(60))\n")
+    out.push("        let _newer = ${seed_call(spec, "Newer")}?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        let _listing = _b.get(\"${route}\")\n")
+    out.push("        assert _listing.status == 200\n")
+    out.push("        assert ${first_li} == .Some(\"${v}_${INTERPOLATION_OPEN}_newer.id}\")\n")
+    out.push("        // The lower id gets the later time, so only `created_at` can put it first.\n")
+    out.push("        sql.exec_script(\"UPDATE ${vs} SET created_at = created_at + 3600000000000 WHERE id = ${INTERPOLATION_OPEN}_older.id}\")?\n")
+    out.push("        let _again = _b.get(\"${route}\")\n")
+    out.push("        assert vein.testing.select(_again, \"ul.${vs} li\").attr(\"id\") == .Some(\"${v}_${INTERPOLATION_OPEN}_older.id}\")\n")
+    out.push(TEST_CLOSE)
+
+    if label is .Some(l) {
+        out.push("test \"a ${one} page shows its ${l.name.replace("_", " ")} escaped\" {\n${open}")
+        out.push("        let ${v} = ${seed_call(spec, "<b>x</b>")}?\n")
+        out.push("        let _b = vein.testing.Browser.new()?\n")
+        out.push("        let _shown = _b.get(\"${at_id}\")\n")
+        out.push("        assert _shown.status == 200\n")
+        out.push("        assert _shown.body.contains(\"&lt;b&gt;x&lt;/b&gt;\")\n")
+        out.push("        assert !_shown.body.contains(\"<b>x</b>\")\n")
+        out.push(TEST_CLOSE)
+    }
+
+    out.push("test \"creating a ${one} through the form redirects to it and flashes once\" {\n${open}")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${route}/new\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", ${form_pairs(spec, "Hello")})\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        assert _sent.redirect() == .Some(\"${route}/1\")\n")
+    out.push("        let _shown = _b.follow()\n")
+    out.push("        assert _shown.status == 200\n")
+    out.push("        assert vein.testing.select(_shown, \".flash\").text() == \"${human} created.\"\n")
+    out.push("        let _again = _b.get(\"${route}/1\")\n")
+    out.push("        assert vein.testing.select(_again, \".flash\").count() == 0\n")
+    out.push("        assert ${vs}_stored()? == 1\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a ${one} form sent without the token is refused and nothing is written\" {\n${open}")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        // A session exists first, so the refusal is for the missing token.\n")
+    out.push("        assert _b.get(\"${route}/new\").status == 200\n")
+    out.push("        let _refused = _b.post(\"${route}\", ${form_pairs(spec, "Hello")})\n")
+    out.push("        assert _refused.status == 422\n")
+    out.push("        assert ${vs}_stored()? == 0\n")
+    out.push(TEST_CLOSE)
+
+    // Ruling W2B-9: a token from another visitor's session is refused.
+    let live = test_open(spec, HTML_TEST_PROVIDE.replace("std.sys.Random.Fixed", "std.sys.Random.Live"))
+    let foreign = form_pairs_after(spec, "Hello", ["(\"authenticity_token\", _their_token)"])
+    out.push("test \"a ${one} form sent with another visitor's token is refused and nothing is written\" {\n${live}")
+    out.push("        // Live randomness: under `Random.Fixed` both visitors would hold the same secret.\n")
+    out.push("        let _theirs = vein.testing.Browser.new()?\n")
+    out.push("        let _their_form = _theirs.get(\"${route}/new\")\n")
+    out.push("        let _their_token = vein.testing.select(_their_form, \"input[name=authenticity_token]\").attr(\"value\") ?? \"\"\n")
+    out.push("        assert _their_token != \"\"\n")
+    out.push("        let _mine = vein.testing.Browser.new()?\n")
+    out.push("        // A session of its own exists first, so the refusal is for the token, not a missing session.\n")
+    out.push("        assert _mine.get(\"${route}/new\").status == 200\n")
+    out.push("        let _refused = _mine.submit(\"form\", ${foreign})\n")
+    out.push("        assert _refused.status == 422\n")
+    out.push("        assert ${vs}_stored()? == 0\n")
+    out.push(TEST_CLOSE)
+
+    if label is .Some(l) {
+        let sentence = "${vein.inflect.humanize(l.name)} can't be blank"
+        out.push("test \"an invalid ${one} shows the form again with its error\" {\n${open}")
+        out.push("        let _b = vein.testing.Browser.new()?\n")
+        out.push("        assert _b.get(\"${route}/new\").status == 200\n")
+        out.push("        let _sent = _b.submit(\"form\", ${form_pairs(spec, "")})\n")
+        out.push("        assert _sent.status == 422\n")
+        out.push("        assert vein.testing.select(_sent, \".errors li\").text() == ${blood_literal(sentence)}\n")
+        out.push("        assert ${vs}_stored()? == 0\n")
+        out.push(TEST_CLOSE)
+    }
+
+    out.push("test \"updating a ${one} through the form redirects to it\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Before")}?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${at_id}/edit\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", ${form_pairs(spec, "After")})\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        assert _sent.redirect() == .Some(\"${at_id}\")\n")
+    out.push("        let _shown = _b.follow()\n")
+    out.push("        assert vein.testing.select(_shown, \".flash\").text() == \"${human} updated.\"\n")
+    if label is .Some(l) {
+        out.push("        assert ${t}.require(${v}.id)?.${l.name} == \"After\"\n")
+    }
+    out.push(TEST_CLOSE)
+
+    out.push("test \"deleting a ${one} redirects to the index and removes it\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Doomed")}?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${at_id}\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", [])\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        assert _sent.redirect() == .Some(\"${route}\")\n")
+    out.push("        assert ${vs}_stored()? == 0\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a missing ${one} answers the app's not-found page\" {\n${open}")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        let _missing = _b.get(\"${route}/99\")\n")
+    out.push("        assert _missing.status == 404\n")
+    out.push("        assert _missing.body.contains(NOT_FOUND_MARKER)\n")
+    out.push("    }\n}\n")
+    out
+}
+
+// A sample JSON value a generated API test sends for `f`.
+priv fn json_sample(f: Field) -> str {
+    if f.nullable { return "null" }
+    match f.kind {
+        "str" => "\"${vein.inflect.humanize(f.name)} text\"",
+        "json" => "\"{}\"",
+        "f64" => "1.5",
+        "bool" => "true",
+        "bytes" => "[]",
+        "time" => "0",
+        _ => "1",
+    }
+}
+
+// `<singular>_body`: the JSON object a generated API test sends, the label as `label`.
+priv fn body_helper(spec: ModelSpec) -> str {
+    let v = spec.names.singular.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let label = label_field(spec)
+    let out = ""
+    if label is .Some(l) {
+        out.push("/// A ${one} as JSON, with `label` for its ${l.name.replace("_", " ")} and sample values for the other fields.\n")
+        out.push("priv fn ${v}_body(label: str) -> str {\n")
+    } else {
+        out.push("/// A ${one} as JSON, with sample values.\n")
+        out.push("priv fn ${v}_body() -> str {\n")
+    }
+    out.push("    let out = std.bytes.Bytes.new()\n")
+    let first = true
+    for f in spec.fields {
+        let lead = if first { "{" } else { "," }
+        first = false
+        let c = column_name(f)
+        if label is .Some(l) && l.name == f.name {
+            out.push("    out.push_str(${blood_literal("${lead}\"${c}\":")})\n")
+            out.push("    std.json.push_str(mut out, label)\n")
+        } else {
+            out.push("    out.push_str(${blood_literal("${lead}\"${c}\":${json_sample(f)}")})\n")
+        }
+    }
+    out.push("    out.push_str(\"}\")\n    out.into_str_lossy()\n}\n\n")
+    out
+}
+
+// `<singular>_body("<text>")`, or `<singular>_body()` for a model with no label field.
+priv fn body_call(spec: ModelSpec, text: str) -> str {
+    if label_field(spec) is .Some(_) { return "${spec.names.singular}_body(${blood_literal(text)})" }
+    "${spec.names.singular}_body()"
+}
+
+// The generated tests of an API scaffold.
+priv fn json_tests_text(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let many = spec.names.plural.replace("_", " ")
+    let route = spec.names.route.clone()
+    let at_id = "${route}/${INTERPOLATION_OPEN}${v}.id}"
+    let json_line = "\"Content-Type: application/json\\r\\n\""
+    let label = label_field(spec)
+    let open = test_open(spec, JSON_TEST_PROVIDE)
+    let out = "namespace ${spec.app}\n\n"
+    out.push("// The tests of the ${many} API, written by `vein generate scaffold`. Each runs under the provide\n")
+    out.push("// list `app/test_layers.blood` documents; `test_config`, `ready` and `Problem` are in\n")
+    out.push("// `app/app_tests.blood`.\n\n")
+    if label is .Some(l) {
+        out.push("/// The 422 answer for a ${one} that breaks its rules (design 9.18).\n@derive(std.Json)\n")
+        out.push("priv struct ${t}Invalid {\n    pub status: u64\n    pub code: str\n    pub message: str\n    pub errors: ${t}InvalidFields\n}\n\n")
+        out.push("/// The field of `${t}Invalid.errors` the tests send blank.\n@derive(std.Json)\n")
+        out.push("priv struct ${t}InvalidFields {\n    pub ${l.name}: Vec<str>\n}\n\n")
+    }
+    out.push(body_helper(spec))
+    out.push(seed_helpers(spec))
+    out.push("/// The body of `reply` as text; empty when it is not UTF-8.\n")
+    out.push("priv fn ${vs}_text(reply: http.Response) -> str {\n")
+    out.push("    std.text.from_utf8_slice(reply.body.as_bytes()) ?? \"\"\n}\n\n")
+
+    out.push("test \"the ${many} index lists a stored ${one}\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Listed")}?\n")
+    out.push("        let _reply = http.call(.Get, \"${route}\")\n")
+    out.push("        assert _reply.status == 200\n")
+    out.push("        let _listed = std.json.decode<Vec<${t}Json>>(${vs}_text(_reply))?\n")
+    out.push("        assert _listed.get_view(0) is .Some(_first) && _first.id == ${v}.id\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a ${one} answers its fields\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Shown")}?\n")
+    out.push("        let _reply = http.call(.Get, \"${at_id}\")\n")
+    out.push("        assert _reply.status == 200\n")
+    if label is .Some(l) {
+        out.push("        assert std.json.decode<${t}Json>(${vs}_text(_reply))?.${l.name} == \"Shown\"\n")
+    } else {
+        out.push("        assert std.json.decode<${t}Json>(${vs}_text(_reply))?.id == ${v}.id\n")
+    }
+    out.push(TEST_CLOSE)
+
+    out.push("test \"creating a ${one} answers 201 with the stored ${one}\" {\n${open}")
+    out.push("        let _reply = http.call(.Post, \"${route}\", ${json_line}, ${body_call(spec, "Hello")})\n")
+    out.push("        assert _reply.status == 201\n")
+    out.push("        let _made = std.json.decode<${t}Json>(${vs}_text(_reply))?\n")
+    if label is .Some(l) {
+        out.push("        assert ${t}.require(_made.id)?.${l.name} == \"Hello\"\n")
+    } else {
+        out.push("        assert ${t}.require(_made.id)?.id == _made.id\n")
+    }
+    out.push(TEST_CLOSE)
+
+    if label is .Some(l) {
+        out.push("test \"an invalid ${one} answers 422 with its errors by field\" {\n${open}")
+        out.push("        let _reply = http.call(.Post, \"${route}\", ${json_line}, ${body_call(spec, "")})\n")
+        out.push("        assert _reply.status == 422\n")
+        out.push("        let _problem = std.json.decode<${t}Invalid>(${vs}_text(_reply))?\n")
+        out.push("        assert _problem.status == 422\n")
+        out.push("        assert _problem.code == \"invalid\"\n")
+        out.push("        assert _problem.message == \"The record is invalid.\"\n")
+        out.push("        assert _problem.errors.${l.name} == [\"errors.blank\"]\n")
+        out.push("        assert ${vs}_stored()? == 0\n")
+        out.push(TEST_CLOSE)
+    }
+
+    out.push("test \"updating a ${one} replaces its fields\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Before")}?\n")
+    out.push("        let _reply = http.call(.Put, \"${at_id}\", ${json_line}, ${body_call(spec, "After")})\n")
+    out.push("        assert _reply.status == 200\n")
+    if label is .Some(l) {
+        out.push("        assert ${t}.require(${v}.id)?.${l.name} == \"After\"\n")
+    }
+    out.push(TEST_CLOSE)
+
+    out.push("test \"deleting a ${one} answers 204 and removes it\" {\n${open}")
+    out.push("        let ${v} = ${seed_call(spec, "Doomed")}?\n")
+    out.push("        let _reply = http.call(.Delete, \"${at_id}\")\n")
+    out.push("        assert _reply.status == 204\n")
+    out.push("        assert ${vs}_stored()? == 0\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a missing ${one} answers 404 as json\" {\n${open}")
+    out.push("        let _reply = http.call(.Get, \"${route}/99\")\n")
+    out.push("        assert _reply.status == 404\n")
+    out.push("        assert std.json.decode<Problem>(${vs}_text(_reply))?.code == \"not_found\"\n")
+    out.push("    }\n}\n")
+    out
+}

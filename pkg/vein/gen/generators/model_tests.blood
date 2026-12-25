@@ -1,0 +1,364 @@
+namespace vein.gen
+
+// The model generator: the golden files for `Post title:str body:str? author:references` and the
+// names and fields it refuses.
+
+/// The version every model test generates at.
+priv const POST_VERSION: i64 = 20261225120000
+
+/// The fields `title:str body:str? author:references`.
+priv fn post_fields() -> Vec<Field> {
+    [
+        Field { name: "title", kind: "str", nullable: false, references: .None },
+        Field { name: "body", kind: "str", nullable: true, references: .None },
+        Field { name: "author", kind: "references", nullable: false, references: .Some("author") },
+    ]
+}
+
+/// The plan for the `Post` model of the app `blog`; an empty plan if refused.
+priv fn post_plan() -> Plan {
+    model("blog", "Post", post_fields(), POST_VERSION) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn model_text_of(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// The paths of `plan`'s files, in order.
+priv fn model_paths(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in plan.files { out.push(f.path.clone()) }
+    out
+}
+
+/// How many lines of `text`, trimmed, equal `line`.
+priv fn model_lines_equal(text: str, line: str) -> u64 {
+    let n: u64 = 0
+    for l in text.split("\n") {
+        if l.trim() == line { n += 1 }
+    }
+    n
+}
+
+/// The one edit of `plan` as `path | anchor | insert`; empty unless there is exactly one.
+priv fn only_edit(plan: Plan) -> str {
+    if plan.edits.len() != 1 { return "" }
+    let e = plan.edits.get_view(0)
+    if e is .Some(x) { return "${x.path} | ${x.anchor} | ${x.insert}" }
+    ""
+}
+
+/// The one edit of `plan`; an edit with empty texts unless there is exactly one.
+priv fn the_edit(plan: Plan) -> Edit {
+    if plan.edits.len() == 1 {
+        if plan.edits.get_view(0) is .Some(x) { return Edit { path: x.path.clone(), anchor: x.anchor.clone(), insert: x.insert.clone() } }
+    }
+    Edit { path: "", anchor: "", insert: "" }
+}
+
+/// The fields of a model with one field of each kind the generator writes, nullable or not.
+priv fn every_kind() -> Vec<Field> {
+    let out: Vec<Field> = []
+    for text in ["a:str", "b:i32?", "c:i64", "d:bool?", "e:f64", "f:time?", "g:bytes", "h:json?", "seen_at:time"] {
+        if (try Field.parse(text)) is .Ok(f) { out.push(f) }
+    }
+    out
+}
+
+/// The model file for `Post title:str body:str? author:references`.
+priv const POST_MODEL: str = r#"// The post model, written by `vein generate`.
+namespace blog
+
+/// A stored post.
+@derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)
+@sql.Table(name: "posts")
+@vein.model.Named(singular: "post", plural: "posts")
+pub struct Post {
+    pub id: i64
+    pub title: str
+    pub body: Option<str>
+    pub author_id: i64
+    @sql.Table(sql_type: "BIGINT")
+    pub created_at: vein.record.Time
+    @sql.Table(sql_type: "BIGINT")
+    pub updated_at: vein.record.Time
+}
+
+/// The fields a visitor sends to create a post, under the `post` key of a form. It also answers
+/// `Named` and `Fields` as a post, so a form can be shown again with what was typed.
+@derive(vein.record.Draft, vein.model.Validate, vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "post", plural: "posts")
+pub struct PostDraft {
+    @vein.model.Validate(presence: true)
+    pub title: str
+    pub body: Option<str>
+    pub author_id: i64
+}
+
+/// The fields an update changes; a field left `Unchanged` keeps its value.
+@derive(sql.Patch)
+pub struct PostPatch {
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub body: std.FieldPatch<Option<str>> = .Unchanged
+    pub author_id: std.FieldPatch<i64> = .Unchanged
+}
+
+// `vein.model.Validate` is not derived through `std.FieldPatch` on Blood 0.0.22, so the patch's
+// rules are written here: the draft's rules, for the fields the patch sets.
+impl vein.model.Validate for PostPatch {
+    fn validate(x: PostPatch, mut errors: vein.model.Errors) {
+        if x.title is .Set(v) { errors.presence("title", v) }
+    }
+}
+
+// Write `normalize` here to trim or fold a field before the draft is checked.
+impl vein.model.Normalize for PostDraft {}
+
+/// Stores `draft`, normalised; `Invalid` when it breaks a rule, and then nothing is written.
+pub fn Post.create(move draft: PostDraft) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.model.Normalize.normalize(mut draft)
+    vein.record.create<Post, PostDraft>(draft)?
+}
+
+/// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
+pub fn Post.patch(row: Post, move changes: PostPatch) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.patch<Post, PostPatch>(row, changes)?
+}
+
+/// Deletes `row`; `NotFound` when it is already gone.
+pub fn Post.destroy(row: Post) needs { sql.Db } fails { vein.record.Error } {
+    vein.record.destroy<Post>(row)?
+}
+
+/// Every post, newest first: by `created_at`, then by `id`, both descending.
+pub fn Post.newest_first() -> vein.record.Relation<Post> {
+    vein.record.all<Post>().order(sql.desc(Post.c().created_at)).order(sql.desc(Post.pk()))
+}
+"#
+
+/// The migration file for `Post title:str body:str? author:references`.
+priv const POST_MIGRATION: str = r#"// Creates the posts table, written by `vein generate`.
+namespace blog
+
+/// Creates `posts`: its fields, then `created_at` and `updated_at`.
+pub fn migration_20261225120000() -> vein.record.Migration {
+    vein.record.Migration.new(20261225120000, "create_posts").create_table("posts") { mut t =>
+        t.column("title", .Text, vein.record.ColumnOptions { null: false })
+        t.column("body", .Text, vein.record.ColumnOptions { null: true })
+        t.references("authors", vein.record.ReferenceOptions { null: false })
+        t.timestamps()
+    }
+}
+"#
+
+test "a model writes its model file and its migration" {
+    assert model_paths(post_plan()) == ["app/models/post.blood", "db/migrate/20261225120000_create_posts.blood"]
+}
+
+test "the model file is the golden text" {
+    assert model_text_of(post_plan(), "app/models/post.blood") == POST_MODEL
+}
+
+test "the model's migration file is the golden text" {
+    assert model_text_of(post_plan(), "db/migrate/20261225120000_create_posts.blood") == POST_MIGRATION
+}
+
+test "a model makes exactly the migrations edit" {
+    assert only_edit(post_plan()) == "db/migrations.blood | // vein:migrations | migration_20261225120000(),\n"
+}
+
+test "a model's note says to migrate" {
+    assert post_plan().notes == [
+        "run `vein db migrate` to create the posts table",
+        "posts.author_id references the authors table: a post cannot be stored until that table exists, and on PostgreSQL this migration's CREATE TABLE fails if the authors table's migration comes later",
+    ]
+}
+
+test "the edit adds the migration to the app's list once" {
+    let app_plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
+    let text = model_text_of(app_plan, "db/migrations.blood")
+    let once = apply_edit(text, the_edit(post_plan()))?
+    let twice = apply_edit(once, the_edit(post_plan()))?
+    assert model_lines_equal(twice, "migration_20261225120000(),") == 1
+}
+
+test "the edited list keeps the job queue's migration first" {
+    let app_plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
+    let text = model_text_of(app_plan, "db/migrations.blood")
+    let edited = apply_edit(text, the_edit(post_plan()))?
+    assert edited.contains("\"DROP TABLE vein_jobs\"),\n        migration_20261225120000(),\n        // vein:migrations\n")
+}
+
+test "every time field carries the BIGINT attribute" {
+    let plan = model("blog", "Visit", every_kind(), POST_VERSION)?
+    let text = model_text_of(plan, "app/models/visit.blood")
+    assert text.contains("    @sql.Table(sql_type: \"BIGINT\")\n    pub f: Option<vein.record.Time>\n")
+}
+
+test "a time field that is not nullable carries the BIGINT attribute" {
+    let plan = model("blog", "Visit", every_kind(), POST_VERSION)?
+    let text = model_text_of(plan, "app/models/visit.blood")
+    assert text.contains("    @sql.Table(sql_type: \"BIGINT\")\n    pub seen_at: vein.record.Time\n")
+}
+
+test "the model has one BIGINT attribute per time field and timestamp" {
+    let plan = model("blog", "Visit", every_kind(), POST_VERSION)?
+    let text = model_text_of(plan, "app/models/visit.blood")
+    assert model_lines_equal(text, "@sql.Table(sql_type: \"BIGINT\")") == 4
+}
+
+test "a nullable str field is an Option in the model" {
+    assert model_text_of(post_plan(), "app/models/post.blood").contains("    pub body: Option<str>\n")
+}
+
+test "a nullable str field has a nullable column" {
+    assert model_text_of(post_plan(), "db/migrate/20261225120000_create_posts.blood").contains("t.column(\"body\", .Text, vein.record.ColumnOptions { null: true })")
+}
+
+test "a nullable reference has a nullable reference column" {
+    let fields = [Field { name: "author", kind: "references", nullable: true, references: .Some("author") }]
+    let plan = model("blog", "Post", fields, POST_VERSION)?
+    let text = model_text_of(plan, "db/migrate/20261225120000_create_posts.blood")
+    assert text.contains("t.references(\"authors\", vein.record.ReferenceOptions { null: true })")
+}
+
+test "a nullable reference is an optional key" {
+    let fields = [Field { name: "author", kind: "references", nullable: true, references: .Some("author") }]
+    let plan = model("blog", "Post", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/post.blood").contains("    pub author_id: Option<i64>\n")
+}
+
+test "a time field's draft holds nanoseconds" {
+    let plan = model("blog", "Visit", every_kind(), POST_VERSION)?
+    let text = model_text_of(plan, "app/models/visit.blood")
+    assert text.contains("    // Nanoseconds since the epoch (`vein.record.Time.ns`).\n    pub seen_at: i64\n")
+}
+
+test "a patch with no presence rule derives its Validate" {
+    let fields = [Field { name: "bio", kind: "str", nullable: true, references: .None }]
+    let plan = model("blog", "Profile", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/profile.blood").contains("@derive(sql.Patch, vein.model.Validate)\npub struct ProfilePatch {\n")
+}
+
+test "a patch with no presence rule has no hand-written Validate" {
+    let fields = [Field { name: "views", kind: "i64", nullable: false, references: .None }]
+    let plan = model("blog", "Counter", fields, POST_VERSION)?
+    assert !model_text_of(plan, "app/models/counter.blood").contains("impl vein.model.Validate")
+}
+
+test "a model whose fields all copy derives Copy" {
+    let fields = [Field { name: "views", kind: "i64", nullable: false, references: .None }]
+    let plan = model("blog", "Counter", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/counter.blood").contains("@derive(Copy, sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)\n")
+}
+
+test "a draft whose fields all copy derives Copy" {
+    let fields = [Field { name: "seen_at", kind: "time", nullable: true, references: .None }]
+    let plan = model("blog", "Counter", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/counter.blood").contains("@derive(Copy, vein.record.Draft, vein.model.Validate, vein.web.Params, vein.model.Named, vein.model.Fields)\n")
+}
+
+test "a patch whose fields all copy derives Copy" {
+    let fields = [Field { name: "views", kind: "i64", nullable: false, references: .None }]
+    let plan = model("blog", "Counter", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/counter.blood").contains("@derive(Copy, sql.Patch, vein.model.Validate)\npub struct CounterPatch {\n")
+}
+
+test "a model with a bytes field does not derive Copy" {
+    let fields = [Field { name: "photo", kind: "bytes", nullable: true, references: .None }]
+    let plan = model("blog", "Counter", fields, POST_VERSION)?
+    assert !model_text_of(plan, "app/models/counter.blood").contains("Copy")
+}
+
+test "a json field that is not nullable must be present" {
+    let fields = [Field { name: "meta", kind: "json", nullable: false, references: .None }]
+    let plan = model("blog", "Event", fields, POST_VERSION)?
+    assert model_text_of(plan, "app/models/event.blood").contains("    @vein.model.Validate(presence: true)\n    pub meta: str\n")
+}
+
+test "a nullable str field has no presence rule" {
+    assert !model_text_of(post_plan(), "app/models/post.blood").contains("presence: true)\n    pub body")
+}
+
+test "a two-word model uses its snake and plural forms" {
+    let plan = model("blog", "BlogPost", post_fields(), POST_VERSION)?
+    assert model_paths(plan) == ["app/models/blog_post.blood", "db/migrate/20261225120000_create_blog_posts.blood"]
+}
+
+test "a name whose plural is its singular is refused" {
+    assert (try model("blog", "Posts", post_fields(), POST_VERSION)) is .Err(.BadName { name: "Posts" })
+}
+
+test "a reserved word is refused as a model name" {
+    assert (try model("blog", "match", post_fields(), POST_VERSION)) is .Err(.BadName { name: "match" })
+}
+
+test "an empty model name is refused" {
+    assert (try model("blog", "", post_fields(), POST_VERSION)) is .Err(.BadName { .. })
+}
+
+test "a model name with a path in it is refused" {
+    assert (try model("blog", "../x", post_fields(), POST_VERSION)) is .Err(.BadName { .. })
+}
+
+test "a model for an app name that is not a package name is refused" {
+    assert (try model("Blog", "Post", post_fields(), POST_VERSION)) is .Err(.BadName { name: "Blog" })
+}
+
+test "a duplicate field is refused" {
+    let fields = [
+        Field { name: "title", kind: "str", nullable: false, references: .None },
+        Field { name: "title", kind: "str", nullable: false, references: .None },
+    ]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { text: "title:str" })
+}
+
+test "a field whose column repeats a reference's is refused" {
+    let fields = [
+        Field { name: "author", kind: "references", nullable: false, references: .Some("author") },
+        Field { name: "author_id", kind: "i64", nullable: false, references: .None },
+    ]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { text: "author_id:i64" })
+}
+
+test "a decimal field is refused by the model" {
+    let fields = [Field { name: "price", kind: "decimal", nullable: false, references: .None }]
+    assert (try model("blog", "Item", fields, POST_VERSION)) is .Err(.BadField { text: "price:decimal" })
+}
+
+test "a date field is refused by the model" {
+    let fields = [Field { name: "born", kind: "date", nullable: false, references: .None }]
+    assert (try model("blog", "Person", fields, POST_VERSION)) is .Err(.BadField { text: "born:date" })
+}
+
+test "an id field is refused" {
+    let fields = [Field { name: "id", kind: "i64", nullable: false, references: .None }]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { text: "id:i64" })
+}
+
+test "a field named by a reserved word is refused" {
+    let fields = [Field { name: "match", kind: "str", nullable: false, references: .None }]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { .. })
+}
+
+test "a model with no fields is refused" {
+    assert (try model("blog", "Post", [], POST_VERSION)) is .Err(.BadField { text: "" })
+}
+
+test "a reference whose table does not name it back is refused" {
+    let fields = [Field { name: "data", kind: "references", nullable: false, references: .Some("data") }]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { text: "data:references" })
+}
+
+test "a references field must name itself as the reference" {
+    let fields = [Field { name: "author", kind: "references", nullable: false, references: .Some("writer") }]
+    assert (try model("blog", "Post", fields, POST_VERSION)) is .Err(.BadField { text: "author:references" })
+}
+
+test "a version of one or less is refused" {
+    assert (try model("blog", "Post", post_fields(), 1)) is .Err(.BadName { name: "1" })
+}
