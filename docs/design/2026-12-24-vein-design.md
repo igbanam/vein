@@ -318,8 +318,11 @@ blog/
   main.blood               composition root for the process
   app/
     site.blood             root service Site, its layer, the Site.Web composition root
-    jobs.blood             enum Jobs and Jobs.run
+    jobs.blood             enum Jobs and run_job
     test_layers.blood      the documented provide list tests copy (section 9.15)
+    app_tests.blood        tests of the root service
+    views_fresh_tests.blood  freshness tests of the compiled views (full apps only)
+    controllers/home.blood   the welcome page (full apps)
     controllers/posts.blood
     models/post.blood
     views/layouts/application.html.vein
@@ -337,11 +340,10 @@ blog/
     migrate/20261224120000_create_posts.blood
     migrations.blood       the list of migrations compiled into the binary
     seeds.blood
-    structure.sql          generated schema snapshot, sorted
   assets/                  stylesheets, scripts, images (sources)
   public/                  404.html, 409.html, 422.html, 500.html, robots.txt, built assets
   gen/                     generated Blood source (view functions, asset table, locale table); not committed
-  Dockerfile  config/deploy.yml  AGENTS.md
+  Dockerfile  config/deploy.yml  AGENTS.md  .gitignore
 ```
 
 Namespaces: models, controllers and jobs live in `namespace blog`; views live in
@@ -915,7 +917,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 - The import map is `config/importmap.toml`: logical module name to asset. Vein renders the
   `importmap` script and preload links. Pins are local files; nothing is downloaded.
 - `vendor/hotwire/` holds the Turbo and Stimulus builds with their versions and checksums.
-  `vein new` copies them into the app's `assets/vendor/` and pins them.
+  WP-30 embeds them in the `vein` binary as text constants checked against `SHA256SUMS` and
+  writes them into the app's `assets/vendor/` (P92, G1); no other package copies them.
 - `vein.turbo` renders frames and the stream actions (`append`, `prepend`, `replace`, `update`,
   `remove`, `before`, `after`, `refresh`), answers with the Turbo Stream content type, and
   broadcasts streams over `vein.cable.PubSub`. A page subscribes with Turbo's built-in stream
@@ -1071,18 +1074,51 @@ two-file host package, because only a root package's `main` may provide `std.sys
 
 ```text
 mkdir vein-host && cd vein-host
-# package.blood: Package { name: "veinhost", entry: "veinhost.main", src: ".", toolchain: "0.0.22",
-#   caps: [.Fs, .Env, .Process, .Stdio, .Tty, .Clock, .Random] }
-# main.blood:
-#   namespace veinhost
-#   pub fn main() -> u8 { provide { std.sys.Host } { veincli.run(std.os.args()) } }
-blood pkg add https://github.com/igbanam/vein.git --name veincli --tag v<version> --path apps/vein
-# add the grants that command prints to package.blood, then:
-blood build veinhost.main --release -o vein
 ```
 
-`veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides `std.sys.Host`
-and calls it.
+`package.blood`:
+
+```text
+Package {
+    name: "veinhost"
+    entry: "veinhost.main"
+    src: "."
+    toolchain: "0.0.22"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
+    deps: [
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.1.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+    ]
+    grants: [
+        Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
+        Grant { via: ["veincli", "vein"], caps: [.Clock, .Env, .Fs, .Random] }
+        Grant { via: ["veincli", "vein.assets"], caps: [.Fs] }
+        Grant { via: ["veincli", "vein.crypto"], caps: [.Clock, .Random] }
+    ]
+}
+```
+
+`main.blood`:
+
+```text
+namespace veinhost
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        veincli.run(std.os.args())
+    }
+}
+```
+
+then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
+exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
+`std.sys.Host` and calls it. Replace `v0.1.0` with the release wanted; until that tag is published,
+use `rev: "<commit>"` in place of `tag:`.
+
+Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
+and overwrites files whose contents differ, but keeps an existing `config/master.key` and
+`config/credentials.enc` and prints a line saying so (L1). `vein generate controller` is refused in
+an `--api` app, because its generator writes HTML views; API apps get resources and scaffolds that
+return JSON (W2B-5).
 
 ### 9.17 Deployment
 
@@ -1108,6 +1144,9 @@ proxy is required.
 | Rate limiting, host checks, request log, security headers | On | On |
 
 Cross-origin handling is a pipeline step available to any app; `--api` only turns it on.
+
+An API app is not a dependent of `vein.assets`, yet its root service still needs a `Manifest`: its
+`main` and tests name `vein.assets.Manifest.Embedded([])` through `vein.web`'s grant.
 Because controllers are `@derive(http.Api)` services, a typed Blood client for the same routes
 exists for free, for service-to-service calls and for tests.
 
@@ -1187,11 +1226,14 @@ connection (F10). Version 1 behaviour:
 
 ### 10.5 Observability
 
-`std.Log` is the only logging and event interface. Development logs readable lines to stderr;
-production logs JSON lines. Stable targets: `vein.web.request`, `vein.record.query`,
+Logging and events go through upstream's `log` package (P89: no kernel `std.Log` layer is written;
+the generated `main` provides `log.Stderr`). A generated app logs JSON lines (`log.Stderr` format
+`.Json`) in Production and `.Auto` otherwise (W2B-10), so development reads as text on a terminal.
+Stable targets: `vein.web.request`, `vein.record.query`,
 `vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
 `vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.i18n.missing`,
-`vein.error`; contracts section 24 lists each target's level and fields. `vein.record.slow` is
+`vein.error`; contracts section 24 lists each target's level and fields (request records carry
+`route` there, but it is empty today; hand-off WP-23). `vein.record.slow` is
 not in that table yet: WP-20 adds its row when it wires `sql.SlowLog` (ruling P52). Every record
 within a request carries the request id through a span. Metrics and tracing exporters
 (`metrics`, `otel`) are extension points outside the approved list until those packages mature.

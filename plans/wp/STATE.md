@@ -9,7 +9,7 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-Wave 2b is open (2026-12-25): trunk `wave-2b` cut from `release` at `68154de`, task branches `w2b/<slug>` in `../vein.worktrees/<slug>`. Task 1 (WP-2A-open, `w2b/wp-2a-open`) applied the seam rulings P84 to P95 and L1, L2 and wrote the briefs `plans/wp/briefs/WP-2A-routes-brief.md` to `WP-2A-blog-brief.md`. The plan is `docs/superpowers/plans/2026-12-25-vein-wave-2b.md` (untracked, gitignored); the SDD ledger is `.superpowers/sdd/2026-12-25-vein-wave-2b/`. Expected `vein_check` pending: 42 after Task 1, 35 at the wave exit.
+Wave 2b is at its exit (2026-12-25): all ten tasks are merged into `wave-2b`; the final whole-branch review (three parts, most capable model) returned "With fixes", 0 Critical; the exit fix wave (FX-A code and generators, FX-B CLI and acceptance, FX-C documents) is the live work, then the owner checkpoint (section 6, item 8). The wave opened with trunk `wave-2b` cut from `release` at `68154de`, task branches `w2b/<slug>` in `../vein.worktrees/<slug>`. Task 1 (WP-2A-open, `w2b/wp-2a-open`) applied the seam rulings P84 to P95 and L1, L2 and wrote the briefs `plans/wp/briefs/WP-2A-routes-brief.md` to `WP-2A-blog-brief.md`. The plan is `docs/superpowers/plans/2026-12-25-vein-wave-2b.md` (untracked, gitignored); the SDD ledger is `.superpowers/sdd/2026-12-25-vein-wave-2b/`. Expected `vein_check` pending: 42 after Task 1, 35 at the wave exit.
 
 Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner checkpoint; `wave-2a` is deleted. On `release`: check ok, lint 0, 1848/1848, `vein_check` pending 42, every probe matches. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
@@ -19,7 +19,7 @@ Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner check
 
 ## 4. Order of work
 
-Now: wave 2b (WP-2A, generators and acceptance), rulings P84 to P95 and L1, L2 in the ledger. Schedule: Task 1 alone; then slot 1 Task 3 → 5 → 6, slot 2 Task 2 → 4 → 9, slot 3 Task 7 → 8; Task 10 after 2 to 9; Task 11 the wave exit (owner checkpoint with two owner steps: push `release` and the tag, then run the published acceptance, P95). Hand-offs are on the STATUS rows.
+Next: (1) the owner checkpoint of wave 2b (section 6, item 8); (2) the Blood 0.0.23 upgrade as its own short wave right after it (W2B-12; survey at `plans/upstream/0.0.22-0.0.23/survey.md`, steps 3 to 7 of `docs/upgrading-blood.md`); (3) wave 3. Wave 2b (WP-2A, generators and acceptance) was built in nine tasks after an opening task, rulings P84 to P96, L1 to L6, L5a and W2B-1 to W2B-12 in the ledger. Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -39,7 +39,7 @@ Now: wave 2b (WP-2A, generators and acceptance), rulings P84 to P95 and L1, L2 i
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
 6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
 7. DONE — wave 2a checkpoint (2026-12-25): the owner said "merge the wave"; W2-34 kept for now, its concerns recorded as a TODO in section 7.
-8. Push the tag `v0.1.0` (or name a commit) and run the published acceptance (`blood run vein_accept.main -- --published --vein-tag v0.1.0`) at the wave 2b checkpoint (P95).
+8. Wave 2b checkpoint (P95), owner steps in this order: merge `wave-2b` into `release` (`--no-ff`); tag `v0.1.0` ON THAT MERGE COMMIT; push `release` and the tag (agents never push); run `blood run vein_accept.main -- --published --vein-tag v0.1.0`; build `vein` once from the README recipe (design 9.16). Until the tag exists, `vein new --vein-rev <commit>` pins a commit.
 
 ## 7. Open items carried into later waves
 
@@ -48,7 +48,11 @@ Now: wave 2b (WP-2A, generators and acceptance), rulings P84 to P95 and L1, L2 i
 - P32/P47 (WP-20a): `sql.Table` refuses `std.time.Timestamp`; `vein.record.Time` (contracts 11) is the column type and needs `@sql.Table(sql_type: "BIGINT")` (W2-34; the generator owns it).
 - P35 (WP-40, WP-41): contracts sections for vein.mailbox and vein.richtext.
 - Task 7a: `jobs retry` / `discard` take a job id through `vein.job.Id.parse` (P68, closed); recurring jobs are WP-35.
-- Wave 2b acceptance (WP-2A): first run of the real SMTP transport and `Wire.Tcp`; PostgreSQL statements never ran (WP-3A).
+- First run of the real SMTP transport and `Wire.Tcp` has not happened: SMTP is not in gate 8 (WP-38 or WP-3A owns it); PostgreSQL statements never ran (WP-3A).
+- Wave 2b deferred (exit review): Kamal `/up` exempt from the host and TLS guards (WP-39, WP-23b); JSON-field 422 validation (`Params` for JSON bodies); request log `route=""` (WP-23); `serve --workers` shows `pid=0` and "Unknown error: 0" after a worker stops (WP-23b); offline `vein new` (the lock step needs the network); an assets-free `before_routing` for API apps (WP-23b).
+- WP-17: `credentials_save` writes its `.tmp` with `CreateNew` and mode 0600 (not owned by a todo row).
+- WP-22: `Params` for `Time` (the drafts use i64 nanoseconds) and `vein.web.record.reply` honouring `json_errors`.
+- LEAD: `tools/vein-check` cannot read `r#"…"#` strings.
 - WP-11 brief: `MasterKey.from_secret` derivation (HKDF-SHA-256 planned, P54); `MasterKey` wipe-on-drop comment.
 - WP-12 brief: `Builder.lit` is public and unescaped — add a `vein check` flag outside `gen/`, as for `raw_trusted`.
 - WP-18 brief: `ValidateAttrs` `with:` (design 9.6 promises it; only a comment today).
