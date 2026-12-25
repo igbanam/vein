@@ -9,7 +9,7 @@ unaudited (decision D2): do not use it to protect anything that matters yet.
 
 ## Requirements
 
-- Blood 0.0.22 (the toolchain pin is exact)
+- Blood 0.0.23 (the toolchain pin is exact)
 - Clang
 
 ## Install `vein`
@@ -31,10 +31,10 @@ Package {
     name: "veinhost"
     entry: "veinhost.main"
     src: "."
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.1.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.2.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -64,8 +64,11 @@ blood pkg lock
 blood build veinhost.main -o vein
 ```
 
-Put the resulting `vein` on your `PATH`. Until the tag `v0.1.0` is published, replace
-`tag: "v0.1.0"` with `rev: "<commit>"`.
+Put the resulting `vein` on your `PATH`. Until the tag `v0.2.0` is published, replace
+`tag: "v0.2.0"` with `rev: "<commit>"`.
+
+`blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
+script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.23 without asking.
 
 ## Try it
 
@@ -79,7 +82,7 @@ vein build
 ```
 
 `vein new` fetches Vein's packages from GitHub at the tag matching the `vein` you built. Until the
-tag `v0.1.0` is published, pin a commit with `vein new blog --vein-rev <commit>`.
+tag `v0.2.0` is published, pin a commit with `vein new blog --vein-rev <commit>`.
 
 ## Documents
 

@@ -3,7 +3,7 @@
 Status: frozen at wave 0; the seams it names compile (contracts document)
 Date: 2026-12-24
 Feature reference: Ruby on Rails 8.1.4.1 on Ruby 4.0.10 (the stable releases on this date)
-Toolchain: the Blood 0.0.22 release (`anomalyco/blood`, tag `v0.0.22`), macOS arm64 and Linux.
+Toolchain: the Blood 0.0.23 release (`anomalyco/blood`, tag `v0.0.23`), macOS arm64 and Linux.
 First-party packages resolve to that tag. The local Blood checkout is on a different commit and
 is reading material only: an API counts as available only when it exists in the release. The
 design was first checked on 0.0.19 and re-checked on 0.0.22 the same day; section 10.8 says how
@@ -134,7 +134,7 @@ Rejected.
 | D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code. |
 | D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
 | D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
-| D6 | The toolchain is Blood 0.0.22. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
+| D6 | The toolchain is Blood 0.0.23. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
 | D7 | Development includes a part that, on a trigger, looks through what changed in Blood and adjusts Vein accordingly. It is repository tooling, not part of the framework apps use (section 10.8). |
 | D8 | There is an owner checkpoint after every wave. |
 | D9 | Vein is published at https://github.com/igbanam/vein (owner, 2026-12-25; the folder was renamed from `blood-rails` to `vein` the same day). Apps fetch it by tag or commit as `.Git` dependencies, so an app developer needs no checkout of Vein or Blood. `--vein-path` is a contributor option (ruling P85). The owner pushes `release` and tags; agents never push. |
@@ -288,7 +288,7 @@ foundations stay at `caps: []` or close to it.
 
 ```text
 vein/                              the Vein workspace (this folder, named blood-rails until D9's rename)
-  workspace.blood                  members, toolchain pin "0.0.22", grants
+  workspace.blood                  members, toolchain pin "0.0.23", grants
   AGENTS.md                        rules for agents, 8 KiB limit like upstream
   blood-lint.json                  {"lexicon": true, "allow": ["unused_needs", "unused_fails"]}
   pkg/vein/                        package "vein"
@@ -1083,10 +1083,10 @@ Package {
     name: "veinhost"
     entry: "veinhost.main"
     src: "."
-    toolchain: "0.0.22"
+    toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.1.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.2.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1111,7 +1111,7 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.1.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.2.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target

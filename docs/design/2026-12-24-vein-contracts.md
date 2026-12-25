@@ -102,7 +102,7 @@ dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.h
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
 capabilities and the Vein then first-party dependencies, followed by the first-party packages'
-own 0.0.22 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+own 0.0.23 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
 
@@ -194,7 +194,7 @@ the master key, opens the credentials, and passes `key_ring(credentials)` to `Ke
 
 The payload types are top-level, not `Command.Serve` and so on: a type named like a variant of
 its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `bind` resolve on
-0.0.22 without a `deps` entry.
+0.0.22 and 0.0.23 without a `deps` entry.
 
 The app owns `Settings` (generated, `@derive(config.Config)`) and one function per package that
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
@@ -538,7 +538,7 @@ pub struct ValidateAttrs {
 // A custom check is the attribute key `validate: path.to.fn`, with `fn(value: FieldType, mut errors: Errors)`
 // (ruling W1-13, superseding P60). It is the trait function's name, so it is not a field of `ValidateAttrs`.
 // It runs last, on fresh `Errors`, and its issues are filed under the attributed field with `Errors.absorb`.
-// Not available on generic field types such as `Option<T>` (0.0.22 refuses the attribute).
+// Not available on generic field types such as `Option<T>` (0.0.22 and 0.0.23 refuse the attribute).
 @deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }
@@ -1074,7 +1074,7 @@ pub shareable service Manifest {
 }
 pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
-pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22
+pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22 and 0.0.23
 pub struct Table { priv ... }
 pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
@@ -1383,10 +1383,11 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.1.0"
+pub const VEIN_VERSION: str = "0.2.0"
+pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
-pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.1.0" } }
+pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.2.0" } }
 priv fn check_source(source: Source) fails { Error }   // app() calls it first
 
 // Ruling P87: the contracts 1 graph and the grants derived from it.
@@ -1422,7 +1423,7 @@ anything else: a tag outside `[A-Za-z0-9._-]{1,64}`; a rev that is not 40 lowerc
 dir containing `"`, `\` or a control byte, or not starting with `/`; a url that is not `https://`
 followed by at least one byte, with the same character rules.
 
-**Grants (ruling P87).** Blood 0.0.22 asks for one `Grant` per package an app reaches only
+**Grants (ruling P87).** Blood 0.0.22 and 0.0.23 ask for one `Grant` per package an app reaches only
 indirectly and that has capabilities, along any path from a direct dependency; a grant whose path
 ends at a direct dependency is refused ("a direct dependency's authority stays on its Dep edge").
 `grants_for(direct)` walks the roots in the order given, each breadth first; the first path to reach

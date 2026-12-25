@@ -113,7 +113,9 @@ Run every command from the repository root (or any folder under it), with
    line and the diagnostic format it parses from `blood check`/`blood lint`, and `VALUE_FLAGS` in
    `apps/vein/test_cmd.blood` (the `blood test` flags that take a value). For 0.0.23: the
    workspace cache moves to `<cache>/v1/ws/`, and `git worktree remove` does not free it, so
-   delete the old worktrees' entries by hand when disk is short.
+   delete the old worktrees' entries by hand when disk is short. Done for 0.0.23 (wave 2c,
+   2026-12-25): the pin moved, the output `vein check` parses is unchanged, and `VALUE_FLAGS`
+   gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`.
 7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
    `plans/upstream/baseline-<new>.json` (the command runs under the workspace pin unless
    `--toolchain` names another, and prints the toolchain it used). Add a dated HANDOVER entry, and put "what changed in

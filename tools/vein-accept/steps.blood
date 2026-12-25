@@ -44,10 +44,11 @@ priv enum Action {
     /// Writes the two-file host package of design 9.16's install recipe into `dir`
     /// (`host_manifest` with `url` and `pin`, and `HOST_MAIN`).
     WriteHost { dir: str, url: str, pin: Pin }
-    /// `blood ARGS...` in `cwd`, with `BLOOD_PKG_ALLOW_LOCAL=1` when `allow_local`.
-    Blood { cwd: str, args: Vec<str>, allow_local: bool }
-    /// `VEIN ARGS...` in `cwd`.
-    Vein { vein: str, cwd: str, args: Vec<str> }
+    /// `blood ARGS...` in `cwd`, with `BLOOD_PKG_ALLOW_LOCAL=1` when `allow_local`, and the store
+    /// `store` (`BLOOD_DB`, inside the temporary folder; ruling U3).
+    Blood { cwd: str, args: Vec<str>, allow_local: bool, store: str }
+    /// `VEIN ARGS...` in `cwd`, its `blood` children using the store `store` (`BLOOD_DB`).
+    Vein { vein: str, cwd: str, args: Vec<str>, store: str }
     /// Starts `APP_DIR/APP serve --addr 127.0.0.1 --port 0`, reads the bound port from its
     /// `vein.web.serve` `listening` record, requests each probe, sends `SIGTERM` and expects exit
     /// status 0 within the drain time.
@@ -148,15 +149,15 @@ priv fn source_flags(pin: Option<Pin>, workspace: str) -> Vec<str> {
 priv const VEIN_URL: str = "https://github.com/igbanam/vein.git"
 
 /// The toolchain the host package pins (Vein's own pin).
-priv const HOST_TOOLCHAIN: str = "0.0.22"
+priv const HOST_TOOLCHAIN: str = "0.0.23"
 
 /// The host package's `main.blood` (design 9.16, "Installing `vein`").
 priv const HOST_MAIN: str = "namespace veinhost\n\n/// Runs the `vein` command line.\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        veincli.run(std.os.args())\n    }\n}\n"
 
 /// The host package's `package.blood`: `veinhost`, depending on `veincli` from `url` at `pin`
 /// (`apps/vein`) with the capabilities `veincli.run` needs, and the four grants `blood pkg add`
-/// asks for veincli's capped dependencies on Blood 0.0.22 (probed: `vein`, `vein→config`,
-/// `vein.assets`, `vein.crypto`; FX-B ruling).
+/// asks for veincli's capped dependencies on Blood 0.0.22 and 0.0.23 (probed: `vein`,
+/// `vein→config`, `vein.assets`, `vein.crypto`; FX-B ruling, re-probed on 0.0.23 2026-12-25).
 priv fn host_manifest(url: str, pin: Pin) -> str {
     let pinned = match pin {
         .Rev { id } => "rev: \"$id\"",
@@ -197,10 +198,14 @@ priv fn pinned_text(url: str, pin: Pin) -> str {
 /// pkg lock`, `blood build` into `TMP/bin/vein` with the host's own store (`db_note`); then, with
 /// that binary, in `TMP/apps` the full
 /// flow for `blog` and the same for `blogapi --api` (whose server answers `GET /up` only).
+/// The host and each app build with a store of their own, `TMP/stores/<host|app>`, so removing the
+/// temporary folder frees them (ruling U3).
 priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step> {
     let vein = std.path.join(tmp, "bin/vein")
     let apps = std.path.join(tmp, "apps")
     let host = std.path.join(tmp, "host")
+    let stores = std.path.join(tmp, "stores")
+    let host_store = std.path.join(stores, "host")
     let local = pin.is_none()
     let url = if local { "file://$workspace" } else { VEIN_URL }
     let host_pin: Pin = match pin {
@@ -211,19 +216,20 @@ priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step>
     let build_args: Vec<str> = ["build", "veinhost.main", "-o", vein.clone()]
     let steps: Vec<Step> = [
         Step { title: "host: write package.blood and main.blood (veincli from ${pinned_text(url, host_pin)})", action: .WriteHost { dir: host.clone(), url: url.clone(), pin: host_pin } },
-        Step { title: "host: blood pkg lock", action: .Blood { cwd: host.clone(), args: ["pkg", "lock"], allow_local: local } },
-        Step { title: "host: blood build veinhost.main -o $vein", action: .Blood { cwd: host.clone(), args: build_args, allow_local: local } },
+        Step { title: "host: blood pkg lock", action: .Blood { cwd: host.clone(), args: ["pkg", "lock"], allow_local: local, store: host_store.clone() } },
+        Step { title: "host: blood build veinhost.main -o $vein", action: .Blood { cwd: host.clone(), args: build_args, allow_local: local, store: host_store.clone() } },
     ]
     let flags = source_flags(pin, workspace)
-    app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }])
-    app_steps(mut steps, vein, apps, "blogapi", flags, [Probe { path: "/up", body_has: "ok" }])
+    app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }], stores)
+    app_steps(mut steps, vein, apps, "blogapi", flags, [Probe { path: "/up", body_has: "ok" }], stores)
     steps
 }
 
 /// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold, `db migrate`,
-/// `check`, `test`, `build`, and the server.
-priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: Vec<str>, probes: Vec<Probe>) {
+/// `check`, `test`, `build`, and the server. Each `vein` step uses the store `stores/<app>`.
+priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: Vec<str>, probes: Vec<Probe>, stores: str) {
     let dir = std.path.join(apps, app)
+    let store = std.path.join(stores, app)
     let new_args: Vec<str> = ["new", app.clone()]
     if app == "blogapi" {
         new_args.push("--api")
@@ -231,12 +237,12 @@ priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: V
     for f in flags {
         new_args.push(f.clone())
     }
-    steps.push(vein_step(app, vein, apps, new_args))
-    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"]))
-    steps.push(vein_step(app, vein, dir, ["db", "migrate"]))
-    steps.push(vein_step(app, vein, dir, ["check"]))
-    steps.push(vein_step(app, vein, dir, ["test"]))
-    steps.push(vein_step(app, vein, dir, ["build"]))
+    steps.push(vein_step(app, vein, apps, new_args, store))
+    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"], store))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
+    steps.push(vein_step(app, vein, dir, ["check"], store))
+    steps.push(vein_step(app, vein, dir, ["test"], store))
+    steps.push(vein_step(app, vein, dir, ["build"], store))
     let gets: Vec<str> = []
     for p in probes {
         gets.push("GET ${p.path}")
@@ -247,8 +253,8 @@ priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: V
     })
 }
 
-priv fn vein_step(app: str, vein: str, cwd: str, args: Vec<str>) -> Step {
-    Step { title: "$app: vein ${std.text.join(args, " ")}", action: .Vein { vein: vein.clone(), cwd: cwd.clone(), args: args.clone() } }
+priv fn vein_step(app: str, vein: str, cwd: str, args: Vec<str>, store: str) -> Step {
+    Step { title: "$app: vein ${std.text.join(args, " ")}", action: .Vein { vein: vein.clone(), cwd: cwd.clone(), args: args.clone(), store: store.clone() } }
 }
 
 /// Prints `N/M  title` for each step (the dry run, `--plan`).

@@ -496,6 +496,7 @@ Each spike is a standalone package with a README holding the method and every ra
     match. Decision U6: keep `vein.html` (C3); the owner holds the dependency decision (STATE §6
     item 9).
 - Ruling U12 (lead, binding): the v0.2.0 README says nothing about apps made by v0.1.0 needing `BLOOD_TOOLCHAIN=0.0.22`. Owner: "let v0.2.0 make it unnecessary". The `blood pkg fetch` and `BLOOD_TOOLCHAIN_AUTO` sentences stay only where they help a v0.2.0 user. Cost if wrong: a v0.1.0 user finds the variable in Blood's own error message ("set BLOOD_TOOLCHAIN=0.0.22").
+- Ruling U13 (lead, Task 2 review): `plans/wp/briefs/COMMON.md`'s rule "A layer's `let` step or op cannot call a method defined in another file" stays, marked "(0.0.22; not reproduced on 0.0.23 — keep following it until a probe pins the new behaviour)". Why: Task 2's re-check with a `pub` method did not reproduce it on either release, but no kept probe pins what 0.0.23 allows. Cost if wrong: free functions where a method would do.
 - Owner items (STATE §6, item 9): (a) Blood 0.0.23 ships a first-party `html` package (entities and escaping). `vein.html` stays (C3); adopting upstream's is an owner decision on the dependency list; no action now. (b) Apps made by v0.1.0 pin 0.0.22, which a fresh Blood (0.0.23) refuses unless `BLOOD_TOOLCHAIN=0.0.22` is set, until v0.2.0 is tagged. The owner chose no note (U12); v0.2.0 fixes it.
 
 ## Wave 2b final review and fix wave

@@ -189,7 +189,7 @@ function routes(stage, article) {
     const head = ['@derive(http.Api)', 'pub service Posts {', '    @http.get(path: "/{id}")', '    fn show(id: i64) -> http.Response'];
     const edit = deleted ? [] : ['', `    @http.get(path: "${shownPath}")`, `    fn edit(${params.map((p) => `${p}: i64`).join(', ')}) -> http.Response`];
     const tail = ['}', '', '// app/views/posts/show.blood', 'pub fn show(post: blog.Post) -> vein.html.Markup {',
-      '    vein.html"<a href=\\"${blog.Posts.Url.edit(post.id)}\\">Edit</a>"', '}'];
+      '    vein.html"<a href=\\"${blog.Posts.Http.Url.edit(post.id)}\\">Edit</a>"', '}'];
     const all = [...head, ...edit, ...tail];
     const callLine = all.length - 1;
     const routeLine = 6;
@@ -197,14 +197,14 @@ function routes(stage, article) {
     let problem = null;
     let marks = {};
     if (deleted) {
-      problem = 'app/views/posts/show.blood:2: blog.Posts.Url has no function edit';
+      problem = 'app/views/posts/show.blood:2: blog.Posts.Http.Url has no function edit';
       marks = { [callLine]: 'is-error' };
     } else if (!info.ok) {
       problem = `app/controllers/posts.blood:${routeLine}: ${info.error}`;
       marks = { [routeLine]: 'is-error' };
     } else if (params.length !== 1) {
       const takes = params.length === 0 ? 'takes no arguments' : `takes ${params.length} arguments`;
-      problem = `app/views/posts/show.blood:2: blog.Posts.Url.edit ${takes}, and this call passes 1`;
+      problem = `app/views/posts/show.blood:2: blog.Posts.Http.Url.edit ${takes}, and this call passes 1`;
       marks = { [routeLine + 1]: 'is-live', [callLine]: 'is-error' };
     } else {
       marks = { [routeLine]: 'is-live', [routeLine + 1]: 'is-live', [callLine]: 'is-live' };
@@ -220,7 +220,7 @@ function routes(stage, article) {
     } else {
       const answer = routeUrl('/posts', path, { [params[0]]: 42 });
       url.textContent = answer;
-      if (!quiet) announce(`Posts.Url.edit(post.id) answers ${answer}`);
+      if (!quiet) announce(`Posts.Http.Url.edit(post.id) answers ${answer}`);
     }
   };
   input.addEventListener('input', update);
