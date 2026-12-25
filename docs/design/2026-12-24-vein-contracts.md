@@ -54,9 +54,9 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 |---|---|---|---|---|
 | `vein.inflect` | `pkg/vein/inflect` | none | | |
 | `vein.crypto` | `pkg/vein/crypto` | `.Random, .Clock` | | |
-| `vein.html` | `pkg/vein/html` | none | | |
+| `vein.html` | `pkg/vein/html` | none | | `html` |
 | `vein.mime` | `pkg/vein/mime` | none | | |
-| `vein.dom` | `pkg/vein/dom` | none | `vein.html` | |
+| `vein.dom` | `pkg/vein/dom` | none | `vein.html` | `html` |
 | `vein.zone` | `pkg/vein/zone` | `.Fs, .Clock` | | `time` |
 | `vein` | `pkg/vein` | `.Env, .Fs, .Clock, .Random` | `vein.crypto` | `config`, `toml` |
 | `vein.i18n` | `pkg/vein/i18n` | `.Fs, .Clock` | `vein.zone` | `yaml` |
@@ -64,13 +64,13 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.cache` | `pkg/vein/cache` | `.Clock` | | `cache` |
 | `vein.assets` | `pkg/vein/assets` | `.Fs` | `vein.html` | `toml` |
 | `vein.job` | `pkg/vein/job` | `.Clock, .Process` | | `sql`, `schedule` |
-| `vein.mail` | `pkg/vein/mail` | `.Fs, .Clock, .Random` | `vein.mime`, `vein.html` | |
+| `vein.mail` | `pkg/vein/mail` | `.Fs, .Clock, .Random` | `vein.mime`, `vein.html` | `html` |
 | `vein.record` | `pkg/vein/record` | `.Clock, .Random` | `vein.model`, `vein.crypto`, `vein.inflect` | `sql` |
-| `vein.web` | `pkg/vein/web` | http set | `vein.crypto`, `vein.mime`, `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets` | `http` |
-| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record`, `vein.model`, `vein.html` | `http`, `sql` |
-| `vein.view` | `pkg/vein/view` | http set | `vein.web`, `vein.html`, `vein.model`, `vein.i18n`, `vein.zone`, `vein.inflect`, `vein.dom`, `vein.cache`, `vein.assets` | `http`, `md`, `decimal` |
+| `vein.web` | `pkg/vein/web` | http set | `vein.crypto`, `vein.mime`, `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets` | `http`, `html` |
+| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record`, `vein.model`, `vein.html` | `http`, `sql`, `html` |
+| `vein.view` | `pkg/vein/view` | http set | `vein.web`, `vein.html`, `vein.model`, `vein.i18n`, `vein.zone`, `vein.inflect`, `vein.dom`, `vein.cache`, `vein.assets` | `http`, `md`, `decimal`, `html` |
 | `vein.cable` | `pkg/vein/cable` | http set | `vein.crypto` | `http`, `sql` |
-| `vein.turbo` | `pkg/vein/turbo` | http set | `vein.web`, `vein.html`, `vein.crypto`, `vein.cable` | `http` |
+| `vein.turbo` | `pkg/vein/turbo` | http set | `vein.web`, `vein.html`, `vein.crypto`, `vein.cable` | `http`, `html` |
 | `vein.storage` | `pkg/vein/storage` | http set | `vein.crypto`, `vein.mime` | `http`, `sql`, `image` |
 | `vein.testing` | `pkg/vein/testing` | http set, `.Stdio` | `vein.web`, `vein.html`, `vein.dom`, `vein.job`, `vein.mail` | `http`, `sql`, `sql.sqlite` |
 | `vein.cache.db` | `pkg/vein/cache/db` | `.Clock` | `vein.cache` | `sql` |
@@ -80,7 +80,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.storage.s3` | `pkg/vein/storage/s3` | http set | `vein.storage`, `vein.crypto` | `http` |
 | `vein.mail.smtp` | `pkg/vein/mail/smtp` | `.Clock, .Fs, .Net, .Random` | `vein.mail` | `tls`, `tls.io` |
 | `vein.mailbox` | `pkg/vein/mailbox` | http set | `vein.mail`, `vein.mime`, `vein.storage`, `vein.job` | `http`, `sql` |
-| `vein.richtext` | `pkg/vein/richtext` | http set | `vein.dom`, `vein.html`, `vein.record`, `vein.storage` | `sql` |
+| `vein.richtext` | `pkg/vein/richtext` | http set | `vein.dom`, `vein.html`, `vein.record`, `vein.storage` | `sql`, `html` |
 | `vein.gen` | `pkg/vein/gen` | none | `vein.inflect` | |
 | `vein.template` | `pkg/vein/template` | none | `vein.html` | |
 | `veincli` | `apps/vein` | `.Fs, .Env, .Process, .Stdio, .Tty, .Clock, .Random` | `vein`, `vein.gen`, `vein.template`, `vein.assets`, `vein.crypto`, `vein.html` | |
@@ -98,6 +98,21 @@ normal dependency of either. `tools/vein-check` holds this as a per-package list
 dependencies. `vein.model` is a dependency of `vein.web.record` (ruling P83): the bridge writes
 `Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`. `vein.html` is a
 dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.html` template.
+
+`html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.23 manifest is
+`caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
+first-party dependency of every row that names `html.Html` or another `html` symbol:
+
+- `vein.html` (the gate), `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.view`
+  and `vein.turbo`;
+- `vein.richtext`, allowed now and used when its rendering is written.
+
+These rows keep a `vein.html` edge but get no `html` dependency:
+
+- `vein.template` emits text and names no `html` symbol.
+- `vein.assets` and `vein.testing` keep their unused `vein.html` edge.
+
+`http` and `md` already depended on `html` before wave 2d.
 
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
@@ -296,34 +311,37 @@ through this package. Unkeyed digests may use `std.crypto` or `std.hash` directl
 
 ## 5. `vein.html`
 
+Since wave 2d (rulings H4, H5 and H7), the markup type is upstream's `html.Html` and a hole is any
+`html.Render`. `vein.html` is the gate in front of upstream's engine:
+
+- Its manifest is `caps: []`, with the first-party dependency `html`.
+- It refuses every position listed in design 9.4. That includes the cases upstream's own
+  `html"..."` accepts: code-loading targets with an `https` value; `javascript:` in `longdesc`,
+  `usemap`, `lowsrc`, `dynsrc`, `codebase` and `manifest`; `tel:`; and holes in unquoted values,
+  `srcdoc`, `script`, `style` and raw-text elements.
+- Views, templates and generated code use `vein.html"..."`, never a bare `html"..."`.
+- Upstream replacements for the removed items: `Markup` → `html.Html`; `Hole` → `html.Render`;
+  `escape` → `vein.html"${s}"` or `html.escape_text` (byte-equal); `empty` → `html.Html.empty`;
+  `concat` → `html.Html.concat`; `join` → `html.each`; `when` → `html.when`.
+
 ```blood
 namespace vein.html
-
-/// Text that is safe to send as HTML. Built only by the tagged string, the combinators below,
-/// Vein's helpers, or `raw_trusted`.
-pub struct Markup { priv text: str }
-pub fn Markup.as_str(m: Markup) -> view str
-pub fn Markup.into_str(move m: Markup) -> str
-/// The one escape hatch, for markup this program wrote itself.
-pub fn Markup.raw_trusted(move text: str) -> Markup
-/// `text` with `& < > " '` replaced by entities.
-pub fn escape(text: str) -> Markup
-
-/// A value that may fill a hole in a `vein.html"..."` string.
-pub trait Hole {
-    fn write_hole(x: Self, mut b: Builder)
-}
-// impls: str (also takes `view str` holes), bool, u8..u64, i8..i64, f64, Markup,
-// Option<T: Hole>, Vec<Markup>
 
 pub struct Builder { priv out: std.bytes.Bytes, priv state: Position, priv refused: u32 }
 
 @interpolator
 pub fn begin(holes: u64, static_bytes: u64) -> Builder
-/// Literal text of the template only (ruling P61). `Builder` may gain private fields.
+/// Literal text of the template only (ruling P61). `Builder` may gain private fields. Advances
+/// Vein's scanner and writes the text; literal text never reaches upstream's interpolator (H5).
 pub fn Builder.lit(mut b: Builder, s: str)
-pub fn Builder.val<T: Hole>(mut b: Builder, x: T)
-pub fn Builder.finish(move b: Builder) -> Markup
+/// A refused position writes nothing and counts as refused. Otherwise `x` is rendered by a
+/// one-hole `html.Interpolator`: in data context in `Text`, inside a double-quoted plain
+/// attribute in `AttrValue`. In a URL value, Vein's scheme rule judges the entity-decoded text
+/// first (`html.decode_entities_in(.., .Attribute)`). A borrowed `view str` is not a `Render`;
+/// pass `.to_owned()`.
+pub fn Builder.val<T: html.Render>(mut b: Builder, x: T)
+/// The written bytes, sealed with `html.Html.raw_trusted`.
+pub fn Builder.finish(move b: Builder) -> html.Html
 
 @derive(Copy, Eq, Show)
 pub enum Position { Text, Tag, AttrName, AttrValue { url: bool }, AttrUnquoted, RawText }
@@ -338,13 +356,21 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 /// The hole rule's verdict for a whole URL value (ruling P79): true when `text`, written as the
 /// value of a URL attribute, cannot open a scheme other than `http`, `https` or `mailto` (the same
 /// scan a first-position hole gets). `vein.view.tag` applies it to attributes it writes itself.
+/// Stricter than `html.is_safe_url`, which also admits `tel:` (H4).
 pub fn is_safe_url(text: str) -> bool
-
-pub fn empty() -> Markup
-pub fn join<T>(items: [T], each: T -> Markup from { each } fails E) -> Markup fails E
-pub fn when(condition: bool, move body: Markup) -> Markup
-pub fn concat(parts: [Markup]) -> Markup
 ```
+
+Tests (H4, H6):
+
+- Every test `vein.html` had before wave 2d passes against the gate, with type renames only.
+  One exception: the `view str` hole becomes `.to_owned()`.
+- Tests of the removed functions become tests of their upstream replacements, with the same
+  expected values.
+- A test pins each upstream-looser case (A, B, C) as refused through `vein.html"..."`.
+- A separate test records what a bare `html"..."` writes for those cases, so an upstream change
+  is noticed.
+- The `fuzz:` tape test fuzzes the scanner and `audit`. A native `verify.property` with the same
+  body drives the builder, because the tape engine refuses upstream's interpolator.
 
 ## 6. `vein.mime`
 
@@ -407,9 +433,14 @@ pub fn Document.to_html(d: Document) -> str
 pub struct Policy { pub tags: Vec<str>, pub attrs: Vec<str>, pub schemes: Vec<str> }
 pub fn Policy.basic() -> Policy            // formatting, links, lists, images
 pub fn Policy.strict() -> Policy           // text only
-pub fn sanitize(html: str, policy: Policy) -> vein.html.Markup
+pub fn sanitize(html: str, policy: Policy) -> html.Html
 pub fn strip_tags(html: str) -> str
 ```
+
+These stay Vein's: the parser, tree, selectors, serializer and sanitiser (wave 2d, ruling H9).
+`sanitize` seals the serializer's output with `html.Html.raw_trusted`. Character references may be
+decoded with upstream's `html.decode_entities_in` only if every `vein.dom` test and conformance
+table passes unchanged with it. Otherwise Vein's entity table stays. `vein.dom` depends on `html`.
 
 ## 8. `vein.zone`
 
@@ -881,7 +912,7 @@ pub fn params<T: Params>(req: http.Request) -> T needs { Current } fails { http.
 pub fn params_at<T: Params>(req: http.Request, root: str) -> T needs { Current } fails { http.Answered }
 
 // Responses
-pub fn html(status: u16, move body: vein.html.Markup) -> http.Response
+pub fn html(status: u16, move body: html.Html) -> http.Response
 pub fn redirect(to: str, status: u16 = 303) -> http.Response needs { Current }     // same-site only
 pub fn redirect_to_host(to: str, allowed_hosts: [str], status: u16 = 303) -> http.Response fails { Error }
 pub fn halt(move reply: http.Response) -> http.Answered                             // for `fail vein.web.halt(...)`
@@ -963,6 +994,12 @@ pub fn reply(move outcome: Result<http.Response, vein.record.Error>) -> http.Res
 
 ## 13. `vein.view`
 
+Since wave 2d (ruling H10), every markup value is `html.Html`; nothing else in the seams changed.
+Attributes stay `(str, str)` pairs and URLs stay `str`, checked by `vein.html.is_safe_url` (P79)
+and Vein's position rules. Helpers build markup with `vein.html"..."`. They neither take nor use
+upstream's `html.Attrs`, `html.attr`, `html.Url` or `html.Buffer`, whose attribute policy is looser
+than Vein's.
+
 ```blood
 namespace vein.view
 
@@ -973,42 +1010,42 @@ pub struct Page {
     pub csrf_token: str = ""
     pub nonce: str = ""
     pub flash: Vec<(str, str)> = []
-    priv slots: Vec<(str, vein.html.Markup)>
+    priv slots: Vec<(str, html.Html)>
 }
 pub fn Page.new() -> Page                                                  // mailers and jobs
 pub fn Page.current() -> Page needs { vein.web.Csrf, vein.web.Flash, vein.web.Current }
-pub fn Page.fill(mut p: Page, slot: str, move body: vein.html.Markup)
-pub fn Page.slot(p: Page, slot: str) -> vein.html.Markup
+pub fn Page.fill(mut p: Page, slot: str, move body: html.Html)
+pub fn Page.slot(p: Page, slot: str) -> html.Html
 
-pub fn tag(name: str, attrs: [(str, str)], move body: vein.html.Markup) -> vein.html.Markup
-pub fn void_tag(name: str, attrs: [(str, str)]) -> vein.html.Markup
-pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> vein.html.Markup
-pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup needs { vein.assets.Manifest }
-pub fn stylesheet_link_tag(logical: str) -> vein.html.Markup needs { vein.assets.Manifest }
-pub fn javascript_importmap_tags(page: Page) -> vein.html.Markup needs { vein.assets.Manifest }
-pub fn csrf_meta_tags(page: Page) -> vein.html.Markup
-pub fn meta_tag(name: str, content: str) -> vein.html.Markup                  // both values escaped (P69)
+pub fn tag(name: str, attrs: [(str, str)], move body: html.Html) -> html.Html
+pub fn void_tag(name: str, attrs: [(str, str)]) -> html.Html
+pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> html.Html
+pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> html.Html needs { vein.assets.Manifest }
+pub fn stylesheet_link_tag(logical: str) -> html.Html needs { vein.assets.Manifest }
+pub fn javascript_importmap_tags(page: Page) -> html.Html needs { vein.assets.Manifest }
+pub fn csrf_meta_tags(page: Page) -> html.Html
+pub fn meta_tag(name: str, content: str) -> html.Html                  // both values escaped (P69)
 pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str
 
 pub struct Form { priv ... }
 pub fn Form.new<T: vein.model.Fields + vein.model.Named>(page: Page, model: T, errors: vein.model.Errors) -> Form
-pub fn Form.open(f: Form, action: str, method: http.Method, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn Form.close(f: Form) -> vein.html.Markup
-pub fn Form.label(f: Form, field: str) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn Form.text_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn Form.check_box(f: Form, field: str) -> vein.html.Markup
-pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> vein.html.Markup
-pub fn Form.hidden_field(f: Form, field: str) -> vein.html.Markup
-pub fn Form.file_field(f: Form, field: str) -> vein.html.Markup
+pub fn Form.open(f: Form, action: str, method: http.Method, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn Form.close(f: Form) -> html.Html
+pub fn Form.label(f: Form, field: str) -> html.Html needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
+pub fn Form.text_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn Form.check_box(f: Form, field: str) -> html.Html
+pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> html.Html
+pub fn Form.hidden_field(f: Form, field: str) -> html.Html
+pub fn Form.file_field(f: Form, field: str) -> html.Html
 /// Never prefilled from the model (ruling P69).
-pub fn Form.password_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn Form.submit(f: Form, label: str = "") -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn Form.errors(f: Form) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
+pub fn Form.password_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn Form.submit(f: Form, label: str = "") -> html.Html needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
+pub fn Form.errors(f: Form) -> html.Html needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 
 pub fn error_messages(errors: vein.model.Errors) -> Vec<str> needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn simple_format(text: str) -> vein.html.Markup
+pub fn simple_format(text: str) -> html.Html
 pub fn truncate(text: str, length: u64, omission: str = "...") -> str
 pub fn pluralize(count: i64, singular: str) -> str
 pub fn number_with_delimiter(n: i64) -> str needs { vein.i18n.Catalog, vein.i18n.Locale }
@@ -1017,9 +1054,9 @@ pub fn number_to_human_size(bytes: u64) -> str
 pub fn time_ago_in_words(t: std.time.Timestamp) -> str needs { std.sys.Clock, vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 /// `t` in the current zone, written by the locale's `format` (ruling P69).
 pub fn l(t: std.time.Timestamp, format: str = "default") -> str needs { vein.zone.Zone, vein.i18n.Catalog, vein.i18n.Locale }
-pub fn sanitize(html: str) -> vein.html.Markup
-pub fn markdown(text: str) -> vein.html.Markup
-pub fn cached(key: str, ttl: std.time.Duration, body: () -> vein.html.Markup from { body } fails E) -> vein.html.Markup
+pub fn sanitize(html: str) -> html.Html
+pub fn markdown(text: str) -> html.Html
+pub fn cached(key: str, ttl: std.time.Duration, body: () -> html.Html from { body } fails E) -> html.Html
     needs { vein.cache.Store } fails E
 ```
 
@@ -1097,12 +1134,12 @@ namespace vein.turbo
 pub enum Action { Append, Prepend, Replace, Update, Remove, Before, After, Refresh }
 
 /// `attrs` is a `Vec`: a defaulted slice parameter is refused at each call that omits it (WP-02 ruling).
-pub fn frame(id: str, move body: vein.html.Markup, attrs: Vec<(str, str)> = []) -> vein.html.Markup
-pub fn stream(action: Action, target: str, move body: vein.html.Markup) -> vein.html.Markup
-pub fn respond(streams: [vein.html.Markup]) -> http.Response
+pub fn frame(id: str, move body: html.Html, attrs: Vec<(str, str)> = []) -> html.Html
+pub fn stream(action: Action, target: str, move body: html.Html) -> html.Html
+pub fn respond(streams: [html.Html]) -> http.Response
 /// The Turbo stream-source tag for a signed SSE URL.
-pub fn stream_from(name: str) -> vein.html.Markup needs { vein.crypto.Keys }
-pub fn broadcast(name: str, move stream: vein.html.Markup) needs { vein.cable.PubSub } fails { vein.cable.Error }
+pub fn stream_from(name: str) -> html.Html needs { vein.crypto.Keys }
+pub fn broadcast(name: str, move stream: html.Html) needs { vein.cable.PubSub } fails { vein.cable.Error }
 /// The frame id from the `Turbo-Frame` request header, when present.
 pub fn is_frame_request() -> Option<str> needs { vein.web.Current }
 ```
@@ -1126,13 +1163,13 @@ pub struct Message {
     pub reply_to: Option<Address> = .None
     pub subject: str
     pub text: Option<str> = .None
-    pub html: Option<str> = .None                 // rendered markup, from `Markup.into_str`
+    pub html: Option<str> = .None                 // rendered markup, from `html.Html.into_str`
     pub attachments: Vec<Attachment> = []
     pub headers: Vec<Header> = []
 }
 @derive(std.Json) pub struct Header { pub name: str, pub value: str }
 @derive(std.Json) pub struct Attachment { pub filename: str, pub content_type: str, pub bytes: Vec<u8>, pub inline: bool = false }
-pub fn Message.with_html(move m: Message, move body: vein.html.Markup) -> Message
+pub fn Message.with_html(move m: Message, move body: html.Html) -> Message
 pub fn Message.encode(m: Message, message_id: str, date: std.time.Timestamp) -> Vec<u8> fails { Error }
 
 pub service Delivery { fn deliver(message: Message) fails { Error } }
@@ -1383,11 +1420,11 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.2.0"
+pub const VEIN_VERSION: str = "0.3.0"         // wave 2d (H3); 0.2.0 before
 pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
-pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v0.2.0" } }
+pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v${VEIN_VERSION}" } }
 priv fn check_source(source: Source) fails { Error }   // app() calls it first
 
 // Ruling P87: the contracts 1 graph and the grants derived from it.
@@ -1429,6 +1466,12 @@ ends at a direct dependency is refused ("a direct dependency's authority stays o
 `grants_for(direct)` walks the roots in the order given, each breadth first; the first path to reach
 a package names it. Output is sorted by path, caps sorted by name. For `["vein.web", "http"]` it
 answers the nine grants `blood pkg add` prints (`plans/upstream.md`, F-P85).
+
+**Markup (wave 2d, ruling H12).** A full app's `package.blood` lists
+`Dep { name: "html", source: .Blood }`, with no grant because `html` has no capabilities. Its
+views return `html.Html`, and its layout template takes `content: html.Html`. Generated views
+write through `vein.html` (section 27), never a bare `html"..."`. An `--api` app gets no `html`
+dependency. `package_graph()` adds `html` to the rows section 1 gives it.
 
 **`api_only` (ruling P91).** The `vein` tool passes `true` to `resource` and `scaffold` when the
 app's `package.blood` has no `vein.view` dependency: JSON actions only, no templates.
@@ -1532,7 +1575,7 @@ pub enum Error {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Html, Text }           // ".html.vein" escapes and returns Markup; ".text.vein" and ".md.vein" return str
+pub enum Kind { Html, Text }           // ".html.vein" escapes and returns html.Html; ".text.vein" and ".md.vein" return str
 
 /// One template. `path` is relative to app/views, such as "posts/show.html.vein".
 pub struct Source { pub path: str, pub text: str }
@@ -1558,7 +1601,11 @@ pub fn digest(text: str) -> str
 Template syntax, fixed by this contract: `<%@ params(...) %>` (required, first), `<%@ needs {
 ... } %>`, `<%@ fails { ... } %>`, `<%= expr %>`, `<% statements %>`, `<%# note %>`. A line
 holding only a `<% %>` or `<%# %>` tag emits no text. The generated function calls
-`vein.html.begin`, `Builder.lit`, `Builder.val` and `Builder.finish` directly.
+`vein.html.begin`, `Builder.lit`, `Builder.val` and `Builder.finish` directly. These are the
+`vein.html` gate (section 5), never upstream's `html.begin` (ruling H8). An `.html.vein` function
+returns `html.Html`, and a hole takes any `html.Render`. Positions, `UnsafeHole`, the line map and
+the audit are unchanged by wave 2d. `vein.template` names no `html` symbol. A generated unit
+does, so the app depends on `html` (section 22).
 
 ## 26. `tools/vein-upstream` data
 
