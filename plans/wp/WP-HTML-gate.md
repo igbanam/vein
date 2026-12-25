@@ -20,8 +20,68 @@ test. See the rulings for the one-line additions beyond that.
 
 ## What this step did
 
-(Filled in at the end.)
+- `Builder.val<T: html.Render>`: a refused position writes nothing and counts. Element text is
+  rendered alone by a one-hole `html.Interpolator` and kept only if `audit([out])` is empty;
+  `title`/`textarea` text (the scanner's escapable raw text, outside `svg`/`math`) is rendered in
+  `<textarea>`…`</textarea>` and kept only with no `<`; a quoted value is rendered in
+  `<p title="`…`">` and kept only with no `"`, `<`, `>`; a URL value is then judged by
+  `url_hole_allowed` on `html.decode_entities_in(middle, .Attribute)`. Every render ends with
+  `finish_strict`; any error refuses. Slices are cut by one linear copy (`between`).
+- `finish` seals with `html.Html.raw_trusted`. `lit`, `scan.blood` and `url.blood` unchanged.
+- Removed `markup.blood`, `holes.blood`, `combinators.blood` (`Markup`, `Hole`, `escape`, `empty`,
+  `join`, `when`, `concat`); their tests call `html.escape_text`, `html.Html.empty`,
+  `html.Html.concat`, `html.each` and `html.when` with the same expected values.
+- `package.blood` gains `Dep { name: "html", source: .Blood }`; the root `package.lock` gains the
+  `ref: "refs/tags/v0.0.23"` line on `html` (`blood pkg lock --offline`; nothing else moved).
+- `tools/vein-check`: `approved_first_party()` gains `html`; the `vein.html` row's first-party
+  list gains `html` (contracts 1); two tests.
+- Tests carried over (type renames only, plus H6): builder 51 → 51, audit 10 → 10, contract 8 →
+  8, positions 1 (rows unchanged) → 1, fuzz 3 → 4 (H6(b) adds the builder property). New:
+  `gate_tests.blood` 24, `upstream_tests.blood` 4, `conformance/render_tests.blood` 6. Total 108.
 
 ## Rulings
 
-(Below, as they are taken.)
+Ruling: step 1's gates run in a scratch workspace outside the checkout (its own `BLOOD_DB`; a
+copy of `pkg/vein/html`, and for vein-check also `tools/vein-check`, `pkg/vein/gen`,
+`pkg/vein/inflect`, re-copied before every run; a lock made there with `blood pkg lock
+--offline`) — at 0.0.23 `blood check|test|run <pkg>` loads the whole workspace, which does not
+compile until steps 2 to 4 port the dependents — cost if wrong: a stale copy could pass while the
+tree fails; the copy is refreshed with `rsync --delete` before each run, and step 4's
+whole-workspace gates re-run everything in place.
+
+Ruling: the `vein.html` row gains `html` in `tools/vein-check/table.blood` and in
+`vein.gen.package_graph()` (one line each), beyond the brief's `approved_first_party` change —
+without the row, `vein_check.main -- pkg/vein/html` reports "vein.html may not depend on html"
+(contracts 1 already lists it), and `graph_tests` holds the table equal to `package_graph()`, so
+both move together; vein.gen stays 413/413 — cost if wrong: step 4 owns those files and may
+re-touch the same lines; the other rows are left to step 4.
+
+Ruling: in the self-check table, `Css.raw_trusted("</p><script>")` and
+`Js.raw_trusted("<script>alert(1)")` in element text are written escaped (`&lt;script&gt;…`),
+not refused — upstream's one-hole render with `finish_strict` and no literals text-escapes `Css`
+and `Js`; the Task 1 probe's "verbatim" came from a different render. The safety property holds
+for every cell; the expected outcomes follow what the gate's render does, and one test pins the
+escaped bytes — cost if wrong: none for safety; the brief's mutation "drop the self-check" now
+fails through the unbalanced `Html` row (and two `gate_tests`) only, not the `Js` row.
+
+Ruling: the `textarea` (no `<`) and quoted-value (no `"`, `<`, `>`) self-checks are kept, though
+no test can kill their mutation at 0.0.23 — upstream refuses `Interpolator.lit` inside a hole
+(`DisallowedHole { context: literal }`), skips `with_buffer` outside data context and escapes
+`Interpolator.html` in RCDATA and attributes, so no public path writes those bytes there. Two
+tests with a test-only custom `Render` (`Breakout`, writing through `lit`) pin that such a value
+is refused — cost if wrong: two cheap scans per hole that guard only against an upstream change.
+
+Ruling: the `finish`-for-`finish_strict` mutation in attribute renders is caught by the outcome
+table and "attributes inside a title count as refused", not by the prefix check the brief names —
+upstream's non-strict `finish` drops only the bad hole there (`<p title="">`), so the prefix and
+suffix still match — cost if wrong: none; the mutation is caught.
+
+Ruling: the brief's A tests and its `<p title="${html.Html.raw_trusted("<b>")}">` context test are
+not duplicated — the carried-over fix round 1 tests already assert each A target's exact `=""`
+output, and "markup in an attribute value is escaped" asserts `title="&lt;b&gt;"` — cost if wrong:
+none.
+
+Ruling: the `fuzz:` tape test asserts `audit(chunks).len() <= chunks.len()` (at most one issue per
+hole plus one at the end) — H6(b) leaves it the scanner and `audit` only; the builder's old
+assertions moved verbatim into the native property — cost if wrong: a weaker tape assertion, the
+builder's checks kept under `verify.property` (300 trials per run).
