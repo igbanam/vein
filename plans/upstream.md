@@ -66,3 +66,17 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
 - Vein: documented on `Validate` (not available on `Option<T>` fields); an optional field's
   custom check goes in a hand-written `impl Validate`. Details in `plans/wp/WP-18.md`
   (ruling W1-13).
+
+## An app cannot learn its peer address (WP-23, ruling P78)
+
+Ready to file.
+
+- Blood 0.0.22, `http` first-party package.
+- Report: `http.Request` and `http.RequestMeta` carry no peer (client) address, so an app handler
+  cannot learn who connected, and cannot apply "trust forwarded headers only from known proxies".
+  An app can only choose between believing `X-Forwarded-For` always or never.
+- Wanted: the peer address on `http.RequestMeta` (or `Request`), as text or a socket address.
+- Vein: with `trusted_proxies` empty, forwarded headers are ignored, `Current.remote_addr()` is
+  `""` and the scheme is `http`. With it non-empty, `X-Forwarded-For` is read right to left skipping
+  trusted entries and `X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while
+  directly exposed can be lied to; generated deploys sit behind a proxy (design D2).

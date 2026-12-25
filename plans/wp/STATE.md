@@ -9,7 +9,7 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-None. Wave 1 (WP-10 to WP-1B, WP-14 in two parts) is merged into `release`; `wave-1` is deleted. No worktrees or task branches remain. Wave 2a starts when the owner gives the go-ahead.
+Wave 2a is open (2026-12-25): trunk `wave-2a`, cut from `release`; Task 1 (rulings P65 to P83, test dependencies, briefs for Tasks 2 to 17) is on `w2/open`. Wave 1 (WP-10 to WP-1B, WP-14 in two parts) is merged into `release`; `wave-1` is deleted. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
 ## 3. Briefs
 
@@ -17,7 +17,7 @@ None. Wave 1 (WP-10 to WP-1B, WP-14 in two parts) is merged into `release`; `wav
 
 ## 4. Order of work
 
-Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C after WP-20 and WP-23 (work-packages section 7). Hand-offs are on the STATUS rows.
+Next: wave 2a, Tasks 2 to 17 in the plan's schedule (three slots; work-packages section 7), then the wave exit (Task 18). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -35,7 +35,7 @@ Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C
 3. O7 — spend or time limit (none assumed).
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
-6. Wave 2a — the plan is written (`docs/superpowers/plans/2026-12-25-vein-wave-2a.md`, untracked; rulings P65 to P81, eighteen tasks) and waits for the owner's review. Nothing is executed: no trunk, no worktree. On approval, start at its Task 1.
+6. DONE — wave 2a plan approved and opened (2026-12-25): trunk `wave-2a`; rulings P65 to P83 are in the ledger.
 
 ## 7. Open items carried into later waves
 
