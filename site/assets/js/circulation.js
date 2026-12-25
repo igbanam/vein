@@ -3,7 +3,7 @@
 // the travelling pulse, the stage tooltips and the breathing of the resting vessels.
 // One requestAnimationFrame loop at most, paused when the hero is offscreen or the tab hidden;
 // none at all with reduced motion.
-import { STAGES, routeFor, describe } from './circulation-model.js';
+import { STAGES, routeFor, describe, tipFor } from './circulation-model.js';
 
 const SPEED = 470; // SVG units per second
 const TAIL = 46; // length of the pulse's bright tail
@@ -250,13 +250,14 @@ function start(root, svg, picker, logEl) {
   });
 
   // Tooltips: hover or focus a stage; Escape hides; Enter or Space toggles.
-  let tipFor = null;
+  let tipEl = null;
   function showTip(el) {
     if (!tip) return;
-    const s = STAGES.find((x) => x.id === el.dataset.stage);
-    if (!s) return;
-    if (tipFor && tipFor !== el) tipFor.removeAttribute('data-tip-open');
-    tipFor = el;
+    if (!STAGES.some((x) => x.id === el.dataset.stage)) return;
+    const s = tipFor(el.dataset.stage, current);
+    if (tipEl && tipEl !== el) tipEl.removeAttribute('data-tip-open');
+    if (!tipEl) document.addEventListener('keydown', escapeTip);
+    tipEl = el;
     el.setAttribute('data-tip-open', '');
     tip.replaceChildren();
     const strong = document.createElement('strong');
@@ -279,9 +280,12 @@ function start(root, svg, picker, logEl) {
   function hideTip() {
     if (!tip) return;
     tip.hidden = true;
-    tipFor?.removeAttribute('data-tip-open');
-    tipFor = null;
+    tipEl?.removeAttribute('data-tip-open');
+    tipEl = null;
+    document.removeEventListener('keydown', escapeTip);
   }
+  // WCAG 1.4.13: a tooltip opened by hover closes on Escape wherever focus is.
+  function escapeTip(e) { if (e.key === 'Escape' && tipEl) hideTip(); }
   for (const el of stageEls.values()) {
     el.addEventListener('pointerenter', () => showTip(el));
     el.addEventListener('pointerleave', () => { if (document.activeElement !== el) hideTip(); });
@@ -290,11 +294,10 @@ function start(root, svg, picker, logEl) {
     el.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        if (tipFor === el) hideTip(); else showTip(el);
+        if (tipEl === el) hideTip(); else showTip(el);
       }
     });
   }
-  root.addEventListener('keydown', (e) => { if (e.key === 'Escape' && tipFor) hideTip(); });
 
   // ---------- go ----------
   const checked = picker.querySelector('input[type="radio"]:checked');
