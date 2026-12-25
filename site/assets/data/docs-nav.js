@@ -1,3 +1,4 @@
+// Adding a page: follow docs/website.md ("Adding a docs page"); site/docs/index.html's cards must match.
 // The docs navigation: groups, pages, order. Pure data and helpers (no DOM).
 // The sidebar, the pager, the search crawl and the docs index cards all follow this order.
 // A page lives at docs/<slug>/index.html.
