@@ -1,0 +1,214 @@
+namespace vein.job
+
+/// The test double: jobs kept in memory, for `Queue.MemoryControl` and `vein.testing.run_jobs`.
+/// Each `provide` starts empty. Every job is ready at once (`run_at` is ignored) and a lease never
+/// lapses (`lease` is ignored); the fencing-token rules are those of `Queue.Db`; a job that fails
+/// for good, or is discarded, is dropped.
+pub layer Queue.Memory: Queue, Queue.MemoryControl {
+    let board: Shared<Mutex<Board>> = Shared.new_mutex(Board { next_id: 1, jobs: [] })
+
+    fn push(move job: Envelope) -> Option<Id> fails { Error } {
+        board.with_mutex { b => board_push(mut b, job.clone()) }
+    }
+
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } {
+        board.with_mutex { b => board_claim(mut b, queues) }
+    }
+
+    fn complete(claim: Claim) fails { Error } {
+        if !(board.with_mutex { b => board_complete(mut b, claim) }) {
+            fail .LeaseLost
+        }
+    }
+
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } {
+        if !(board.with_mutex { b => board_retry(mut b, claim) }) {
+            fail .LeaseLost
+        }
+    }
+
+    fn discard(claim: Claim, reason: str) fails { Error } {
+        if !(board.with_mutex { b => board_complete(mut b, claim) }) {
+            fail .LeaseLost
+        }
+    }
+
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {
+        if !(board.with_mutex { b => board_holds(b, claim) }) {
+            fail .LeaseLost
+        }
+    }
+
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {
+        if !(board.with_mutex { b => board_checkpoint(mut b, claim, cursor) }) {
+            fail .LeaseLost
+        }
+    }
+
+    fn pending() -> Vec<Envelope> {
+        board.with_mutex { b => board_pending(b) }
+    }
+
+    fn clear() {
+        board.with_mutex { b => b.jobs.clear() }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Ready,
+    Claimed,
+}
+
+/// One job on the board.
+priv struct Posted {
+    priv id: i64
+    priv envelope: Envelope
+    priv phase: Phase
+    priv token: i64
+    priv attempts: u32
+    priv cursor: Option<Vec<u8>>
+    /// Whether its lease ran out. The memory queue never sets it; the claim model test does,
+    /// to stand for a lease that lapsed.
+    priv lapsed: bool
+}
+
+/// The jobs of one `Queue.Memory`, in push order (so in id order).
+priv struct Board {
+    priv next_id: i64
+    priv jobs: Vec<Posted>
+}
+
+priv fn board_push(mut b: Board, move job: Envelope) -> Option<Id> {
+    if job.options.key is .Some(key) {
+        for p in b.jobs {
+            if p.envelope.options.key == .Some(key.clone()) {
+                return .None
+            }
+        }
+    }
+    let id = b.next_id
+    b.next_id = id.saturating_add(1)
+    b.jobs.push(Posted { id, envelope: job, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false })
+    .Some(Id { raw: id })
+}
+
+/// Whether `p` may be claimed now on `queues`.
+priv fn claimable(p: Posted, queues: [str]) -> bool {
+    let open = p.phase == .Ready || (p.phase == .Claimed && p.lapsed)
+    if !open {
+        return false
+    }
+    for q in queues {
+        if q == p.envelope.options.queue {
+            return true
+        }
+    }
+    false
+}
+
+priv fn board_claim(mut b: Board, queues: [str]) -> Option<Claimed> {
+    let best: Option<u64> = .None
+    let best_priority: i32 = 0
+    for i in 0..b.jobs.len() {
+        let .Some(p) = b.jobs.get_view(i) else {
+            continue
+        }
+        if claimable(p, queues) && (best is .None || p.envelope.options.priority < best_priority) {
+            best = .Some(i)
+            best_priority = p.envelope.options.priority
+        }
+    }
+    let .Some(i) = best else {
+        return .None
+    }
+    let at: u64 = 0
+    for job in mut b.jobs {
+        if at != i {
+            at += 1
+            continue
+        }
+        job.phase = .Claimed
+        job.lapsed = false
+        job.token = job.token.saturating_add(1)
+        job.attempts = job.attempts.saturating_add(1)
+        return .Some(Claimed {
+            claim: Claim { id: Id { raw: job.id }, token: job.token },
+            payload: job.envelope.payload.clone(),
+            attempt: job.attempts,
+            cursor: job.cursor.clone(),
+        })
+    }
+    .None
+}
+
+/// The index of the job `claim` holds, when its token is current.
+priv fn held(b: Board, claim: Claim) -> Option<u64> {
+    for i in 0..b.jobs.len() {
+        if b.jobs.get_view(i) is .Some(p) && p.id == claim.id.raw {
+            if p.phase == .Claimed && p.token == claim.token {
+                return .Some(i)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn board_holds(b: Board, claim: Claim) -> bool {
+    held(b, claim) is .Some(_)
+}
+
+/// Removes the job `claim` holds: it finished, or it failed for good.
+priv fn board_complete(mut b: Board, claim: Claim) -> bool {
+    let .Some(i) = held(b, claim) else {
+        return false
+    }
+    let kept: Vec<Posted> = []
+    for j in 0..b.jobs.len() {
+        if j != i && b.jobs.get_cloned(j) is .Some(p) {
+            kept.push(p)
+        }
+    }
+    b.jobs = kept
+    true
+}
+
+/// Makes the job `claim` holds ready again while attempts remain, else drops it.
+priv fn board_retry(mut b: Board, claim: Claim) -> bool {
+    let .Some(i) = held(b, claim) else {
+        return false
+    }
+    let spent = b.jobs.get_view(i) is .Some(p) && p.attempts >= p.envelope.options.max_attempts
+    if spent {
+        return board_complete(mut b, claim)
+    }
+    for job in mut b.jobs {
+        if job.id == claim.id.raw {
+            job.phase = .Ready
+        }
+    }
+    true
+}
+
+priv fn board_checkpoint(mut b: Board, claim: Claim, cursor: [u8]) -> bool {
+    let .Some(i) = held(b, claim) else {
+        return false
+    }
+    for job in mut b.jobs {
+        if job.id == claim.id.raw {
+            job.cursor = .Some(cursor.to_vec())
+        }
+    }
+    true
+}
+
+priv fn board_pending(b: Board) -> Vec<Envelope> {
+    let out: Vec<Envelope> = []
+    for p in b.jobs {
+        if p.phase == .Ready {
+            out.push(p.envelope.clone())
+        }
+    }
+    out
+}
