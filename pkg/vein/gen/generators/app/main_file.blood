@@ -104,6 +104,9 @@ priv const VERSION: str = "0.1.0"
 priv const USAGE: str = "usage: __APP__ serve [--addr A] [--port P] [--workers N] | __APP__ db create|migrate|rollback|seed|reset|check|console | __APP__ jobs work|failed|retry ID|discard ID | __APP__ routes [--openapi] | __APP__ credentials show|fetch KEY | __APP__ version"
 /// The longest wait, in seconds, before `jobs work` starts again after the database failed.
 priv const MOST_BACKOFF_SECONDS: i64 = 60
+/// The wait, in seconds, before `jobs work` starts again after any other stop, so a job that
+/// fails at once cannot spin the worker.
+priv const RESTART_SECONDS: i64 = 1
 /// The most entries a list setting (`web.hosts`) is read with.
 priv const MOST_LIST_ITEMS: u64 = 256
 
@@ -220,7 +223,9 @@ priv fn run(command: vein.Command) -> u8
 
 /// Serves the site until `SIGTERM` or `SIGINT`. An option given on the command line wins over
 /// the settings. Logs the environment first, at `Warn` when it is development and the address is
-/// not loopback.
+/// not loopback. The assets: the sources on disk in development; else the table compiled into
+/// the binary when there is one (`vein build --embed`); else `public/assets/.manifest.json`, which
+/// `vein build` writes (ruling L5).
 priv fn serve(args: vein.ServeArgs, env: vein.Env, settings: Settings, web: vein.web.Config) -> u8
     needs {
         std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
@@ -236,6 +241,26 @@ priv fn serve(args: vein.ServeArgs, env: vein.Env, settings: Settings, web: vein
     let loopback = options.addr == "localhost" || options.addr.starts_with("127.")
     let level: std.log.Level = if env == .Development && !loopback { .Warn } else { .Info }
     std.Log.log(level, NAME, "starting", [.Str("env", env.name()), .Str("addr", options.addr.clone()), .Uint("port", options.port.to_u64())])
+    let assets = embedded()
+    if env == .Development {
+        provide { vein.assets.Manifest.Dev(".") } { serve_site(options, settings, web) }
+    } else if !assets.is_empty() {
+        provide { vein.assets.Manifest.Embedded(assets) } { serve_site(options, settings, web) }
+    } else {
+        let table = vein.assets.Table.load("public") catch { e => return failed("cannot read the built assets", describe_assets(e)) }
+        provide { vein.assets.Manifest.Live(move table) } { serve_site(options, settings, web) }
+    }
+}
+
+/// Serves the site with the asset manifest `serve` chose: in development the sources on disk;
+/// otherwise the table `vein build --embed` compiled into `gen/assets.blood` (`embedded()`), or
+/// the one `vein build` wrote under `public/assets/`.
+priv fn serve_site(options: vein.web.ServeOptions, settings: Settings, web: vein.web.Config) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+        std.sys.Signals, std.sys.Process, std.sys.Stdio, std.Log, vein.assets.Manifest,__DB_EXTRA__
+    }
+{
     let tables = vein.i18n.Tables.load_dir("config/locales") catch { e => return failed("cannot read config/locales", describe_i18n(e)) }
     try {
         __DB_OPEN__
@@ -244,7 +269,6 @@ priv fn serve(args: vein.ServeArgs, env: vein.Env, settings: Settings, web: vein
             vein.crypto.Keys.Live(move ring),
             __DB_LAYER__,
             vein.web.SessionStore.Cookie,
-            vein.assets.Manifest.Dev("."),
             vein.cache.Store.Memory(vein.cache.Config {}),
             vein.i18n.Catalog.Live(move tables),
             // vein:layers
@@ -326,8 +350,8 @@ priv fn counted(n: u64, what: str) -> str {
 }
 
 /// `jobs work`: runs jobs until `SIGTERM` or `SIGINT`. `vein.job.work` returns on a job's failure
-/// (after recording its retry) and on a queue error; both start it again, a failing database
-/// after a wait that doubles up to a minute (W2-15).
+/// (after recording its retry) and on a queue error; both start it again after a second, a
+/// failing database after a wait that doubles up to a minute (W2-15).
 priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
     needs { __DB_NEEDS__, std.sys.Signals, std.Log }
 {
@@ -358,6 +382,7 @@ priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
             std.sys.Clock.sleep(std.time.seconds(wait))
             wait = std.num.min(wait * 2, MOST_BACKOFF_SECONDS)
         } else {
+            std.sys.Clock.sleep(std.time.seconds(RESTART_SECONDS))
             wait = 1
         }
     }
@@ -472,6 +497,14 @@ priv fn describe_io(e: std.sys.IoError) -> str {
 
 priv fn describe_routes(e: http.RouteConflict) -> str {
     "$e"
+}
+
+priv fn describe_assets(e: vein.assets.Error) -> str {
+    match e {
+        .Io(io) => describe_io(io),
+        .BadManifest => "public/assets/.manifest.json is missing or not valid: run vein build",
+        .BadImportmap { at } => "config/importmap.toml line $at is not valid: fix it and run vein build",
+    }
 }
 
 priv fn describe_i18n(e: vein.i18n.Error) -> str {

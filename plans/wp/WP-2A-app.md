@@ -38,6 +38,11 @@ needs `blood pkg lock` at the workspace root (the lock was restored afterwards).
   `VEIN_MASTER_KEY`, `serve` answered `/up` 200, `/` 200 with the CSRF meta tag, `/nowhere` 404,
   and stopped on `SIGTERM`.
 - `examples/zzapp/` and `tools/zzgen/` deleted before committing.
+- Fix round 1 (L5): the proof also wrote `gen/assets.blood` with an empty `embedded()`, as
+  `vein views build` will. SQLite and PostgreSQL: check ok, lint 0 findings (both configs),
+  3 tests passed. The built binary with `VEIN_ENV=production` and no `public/assets` answered
+  "cannot read the built assets: public/assets/.manifest.json is missing or not valid: run vein
+  build", exit 1.
 
 ## Rulings
 
@@ -47,7 +52,10 @@ needs `blood pkg lock` at the workspace root (the lock was restored afterwards).
 - Ruling: `db/migrations.blood` is `pub fn migrations() -> Vec<vein.record.Migration> needs { sql.Db }`, whose first entry is `Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(sql.Db.dialect()), "DROP TABLE vein_jobs")` — `jobs work` needs the queue table, and a PostgreSQL app's tests run on SQLite, so the dialect is the open database's — cost if wrong: a later change to `schema_sql`'s text changes this migration's checksum (`MigrationMismatch` on upgrade); generated model migrations (timestamps) sort after version 1.
 - Ruling: `db/seeds.blood` is `pub fn seed() {}` and `main` calls `seed()` without `?` — with `needs`/`fails` and an empty body a generated app outside the workspace (no `blood-lint.json`) has `unused_needs`/`unused_fails` findings — cost if wrong: a user who seeds records adds the rows and `?` (the file's comment says so).
 - Ruling: `Settings` (`@derive(config.Config)`) holds scalars only; `web_config(settings, snapshot)` reads `web.hosts` and `web.trusted_proxies` from the snapshot as `key.0`, `key.1`, … (a TOML array, at most 256) or as one comma-separated text (what an environment variable can say) — `config` 0.0.22 decodes `str`, `bool`, `u16`, `u64`, `i64`, `Redacted<str>` and `Option`, not lists — cost if wrong: one function. `config/app.toml` sets each list in one section only, because flattened lists merge item by item.
-- Ruling: `serve` provides `vein.assets.Manifest.Dev(".")` in every environment — no built asset table exists before `vein build` (Task 8) — cost if wrong: Task 8 replaces that one provide line; the Dockerfile copies `assets/`.
+- Ruling L5 (lead, binding; replaces this task's first "`Manifest.Dev` everywhere"): every `vein` command that compiles the app first runs `vein views build`, which always writes `gen/assets.blood` in the app's namespace declaring `pub fn embedded() -> Vec<vein.assets.Embedded>` (empty unless `vein build --embed` fills it through `vein.assets.embed_source`; Task 8's side). The generated `serve` of a full app provides `Manifest.Dev(".")` in development; otherwise `Manifest.Embedded(embedded())` when it is not empty; otherwise `Manifest.Live(vein.assets.Table.load("public")?)`, a failure described by `describe_assets` with "run vein build" and exit 1. The three branches wrap one `serve_site`. `--api` apps (Task 4) have no `vein.assets` dependency and no `gen/assets.blood`, so only the full app's `main_text` emits this.
+- Ruling: `jobs work` sleeps 1 s (`RESTART_SECONDS`) before every restart that is not a database failure, which keeps its capped doubling — a job that fails at once must not spin the worker — cost if wrong: one constant.
+- Ruling: `describe_sql` and `describe_routes` keep `"$e"` — `sql.Error` (0.0.22, `@derive(Copy, Eq, Show)`) has no text payload (only `Syntax { at: u64 }` and `MigrationMismatch { version: i64 }`), so it cannot carry a connection string or password; `http.RouteConflict` carries route patterns and indexes, which are not secret — cost if wrong: a later `sql.Error` with text would need describing by variant.
+- Ruling: `.gitignore` also lists `*.db-wal` and `*.db-shm` (SQLite's write-ahead files beside `db/<app>.db`).
 - Ruling: one `priv fn describe_<type>` per error type (`describe_vein`, `describe_config`, `describe_crypto`, `describe_record`, `describe_job`, `describe_sql`, `describe_io`, `describe_routes`, `describe_i18n`); catches are nested so each `catch` handles one error type — Blood has no overloading, and a `catch` arm cannot bind a whole value of one of several error types — cost if wrong: spelling only.
 - Ruling: a PostgreSQL app opens `sql.pg.Pool.open_url(settings.database)` with a deferred `sql.pg.Pool.close`, provides `sql.pg.Pooled(pool)`, and lists `sql.sqlite` in `test_deps` (its tests use `sql.sqlite.Memory`); `database.url` defaults to `postgres://postgres@localhost/<app>` and the comment says the real URL belongs in the credentials or `<APP>_DATABASE__URL` — `sql.pg.Open` needs a `pg.Config`, and `pg` is not a dependency — cost if wrong: two lines of `main.blood`.
 - Ruling: the SQLite file is `db/<app>.db` (`db/<app>_test.db` in `[test]`) so the brief's `.gitignore` line `*.db` covers it — cost if wrong: none.
@@ -64,6 +72,11 @@ needs `blood pkg lock` at the workspace root (the lock was restored afterwards).
   `package.lock`.
 - `tools/vein-check` (owner of `check_key_use`): it reads `"""` and `r"..."` strings as text but
   not `r#"..."#`; `vein.gen` keeps texts naming `Keys.Fixed` in `"""` strings for that reason.
-- WP-38: see the `Jobs` ruling. Task 8: see the asset manifest ruling. WP-35: `jobs failed|retry|discard`.
+- WP-38: see the `Jobs` ruling. Also: `// vein:layers` is only in `serve`'s provide list
+  (`serve_site`); `db` and `jobs work` have no layer extension point yet, so a generator that adds
+  an app-lifetime service those commands need must add one.
+- Task 8 (L5): `vein views build` always writes `gen/assets.blood` with `pub fn embedded() ->
+  Vec<vein.assets.Embedded>` in the app's namespace; a full app does not compile without it.
+- WP-35: `jobs failed|retry|discard`.
 - Task 9 (`Local` acceptance): confirm the grants needed by `test_deps` (`vein.testing` reaches
   `vein.job`, `vein.mail`, `sql.sqlite`) are what `blood pkg lock` asks for.
