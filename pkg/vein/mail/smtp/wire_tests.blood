@@ -1,0 +1,88 @@
+namespace vein.mail.smtp
+
+// The line buffer `Wire.Tcp` reads replies through. The socket itself is not exercised: package
+// tests open no port (P71).
+
+/// An inbox holding `text`.
+priv fn inbox_of(text: str) -> Inbox {
+    let i = inbox_new()
+    inbox_push(mut i, std.bytes.of_str(text))
+    i
+}
+
+test "a reply line is read up to its line feed" {
+    let i = inbox_of("250 ok\r\n354 go\r\n")
+    assert (inbox_next_line(mut i) ?? .None) == .Some("250 ok")
+    assert (inbox_next_line(mut i) ?? .None) == .Some("354 go")
+    assert (inbox_next_line(mut i) ?? .None) == .None
+    assert inbox_is_empty(i)
+}
+
+test "a line without its end waits for more bytes" {
+    let i = inbox_of("250 o")
+    assert (inbox_next_line(mut i) ?? .Some("x")) == .None
+    inbox_push(mut i, std.bytes.of_str("k\r\n"))
+    assert (inbox_next_line(mut i) ?? .None) == .Some("250 ok")
+}
+
+test "a bare line feed ends a line too" {
+    let i = inbox_of("250 ok\n")
+    assert (inbox_next_line(mut i) ?? .None) == .Some("250 ok")
+}
+
+test "a line over the limit is refused before its end arrives" {
+    let long = ""
+    for _ in 0..5000 { long.push("x") }
+    let i = inbox_of(long)
+    assert (try inbox_next_line(mut i)).err() is .Some(.Transport)
+}
+
+test "a line that is not utf-8 is refused" {
+    let i = inbox_new()
+    inbox_push(mut i, [0x32, 0x35, 0x30, 0x20, 0xFF, 13, 10])
+    assert (try inbox_next_line(mut i)).err() is .Some(.Transport)
+}
+
+test "bytes the server sent past a line are kept" {
+    let i = inbox_of("220 go\r\n250 injected")
+    assert (inbox_next_line(mut i) ?? .None) == .Some("220 go")
+    assert !inbox_is_empty(i)
+}
+
+test "many short lines are read in linear time" {
+    let text = ""
+    for _ in 0..100000 { text.push("250-x\r\n") }
+    let i = inbox_of(text)
+    let n: u64 = 0
+    while (inbox_next_line(mut i) ?? .None) is .Some(_) { n += 1 }
+    assert n == 100000
+}
+
+test "localhost is never resolved: it maps to the two loopback addresses" {
+    let fixed = fixed_addresses("localhost", 25)
+    assert fixed is .Some(_)
+    let addrs = fixed ?? []
+    assert addrs.len() == 2
+    assert (parse_ip("127.0.0.1", 25) ?? addrs[1]) == addrs[0]
+    assert (parse_ip("::1", 25) ?? addrs[0]) == addrs[1]
+}
+
+test "an ip literal loopback host is used as given" {
+    assert (fixed_addresses("127.0.0.1", 25) ?? []).len() == 1
+    assert (fixed_addresses("::1", 25) ?? []).len() == 1
+}
+
+test "any other host is resolved" {
+    assert fixed_addresses("mail.example", 25) is .None
+    assert fixed_addresses("localhost.example", 25) is .None
+}
+
+test "a reply deadline is one step from its start and saturates" {
+    assert deadline_from(100, 50) == 150
+    assert deadline_from(18446744073709551615, 50) == 18446744073709551615
+}
+
+test "a line read after the reply began keeps the reply's deadline" {
+    assert reply_deadline(.Some(150), 400, 50) == 150
+    assert reply_deadline(.None, 400, 50) == 450
+}

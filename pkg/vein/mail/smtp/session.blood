@@ -1,0 +1,179 @@
+namespace vein.mail.smtp
+
+// The SMTP conversation (RFC 5321) for one message. TLS is required unless the host is a
+// loopback name; credentials are sent only on a secure wire (or to a loopback host); errors carry
+// a reply code and nothing a server said.
+
+/// What the client calls itself: an address literal, since an app knows no name the server
+/// could check.
+priv const EHLO: str = "EHLO [127.0.0.1]"
+
+/// Sends one message through `Wire`: greeting, `EHLO`, STARTTLS (unless implicit TLS or a
+/// loopback host), `AUTH` when `config.username` is set, the envelope, the data and `QUIT`.
+/// The message is encoded first, so a message `Message.encode` refuses sends nothing, and every
+/// address on a command line has passed its checks.
+priv fn converse(config: Config, message: vein.mail.Message, message_id: str, date: std.time.Timestamp) needs { Wire } fails { vein.mail.Error } {
+    let encoded = vein.mail.Message.encode(message, message_id, date)?
+    talk(config, message, encoded)?
+}
+
+/// The conversation for `message` already encoded as `encoded`; `converse` without the encoding,
+/// so the tape engine can fuzz it (`Message.encode` is a host effect there on 0.0.22).
+priv fn talk(config: Config, message: vein.mail.Message, encoded: [u8]) needs { Wire } fails { vein.mail.Error } {
+    let loopback = is_loopback(config.host)
+    // A credential that could break out of its line is refused before the first byte is sent.
+    if !config.username.is_empty() && !credentials_clean(config) { fail .Transport }
+    if config.implicit_tls { Wire.secure(config.host)? }
+    expect(read_reply()?, 220)?
+    command(EHLO)?
+    let offered = extensions_of(expect_reply(250)?)
+    if !Wire.is_secure() && !loopback {
+        if !offered.starttls { fail .Transport }
+        command("STARTTLS")?
+        if read_reply()?.code != 220 { fail .Transport }
+        Wire.secure(config.host)?
+        // What the server said in the clear is forgotten (RFC 3207 4.2).
+        command(EHLO)?
+        offered = extensions_of(expect_reply(250)?)
+    }
+    if !config.username.is_empty() {
+        authenticate(config, offered, loopback)?
+    }
+    if offered.size > 0 && encoded.len() > offered.size { fail .TooLarge }
+    command("MAIL FROM:<${message.from.email}>")?
+    expect_code(250)?
+    for email in recipients(message) {
+        command("RCPT TO:<$email>")?
+        expect_success()?
+    }
+    command("DATA")?
+    expect_code(354)?
+    let data = std.bytes.Bytes.with_capacity(encoded.len() + encoded.len() / 64 + 8)
+    dot_stuff(encoded, mut data)
+    data.push_str(".\r\n")
+    Wire.send(data.view_of())?
+    expect_code(250)?
+    let goodbye = try {
+        command("QUIT")?
+        let _ = read_reply()?
+    }
+    // The message is accepted; a failed goodbye changes nothing.
+    if goodbye.is_err() { return }
+}
+
+/// True when neither the username nor the password holds NUL, CR or LF.
+priv fn credentials_clean(config: Config) -> bool {
+    for c in std.bytes.of_str(config.username) {
+        if c == 0 || c == 13 || c == 10 { return false }
+    }
+    for c in std.bytes.of_str(config.password.expose()) {
+        if c == 0 || c == 13 || c == 10 { return false }
+    }
+    true
+}
+
+/// Sends the credentials with `AUTH PLAIN` when offered, else `AUTH LOGIN`, else fails with
+/// `Transport`. Refuses (`Transport`) on a wire that is not secure unless the host is loopback.
+priv fn authenticate(config: Config, offered: Extensions, loopback: bool) needs { Wire } fails { vein.mail.Error } {
+    if !Wire.is_secure() && !loopback { fail .Transport }
+    let password = config.password.expose()
+    if offered.auth_plain {
+        let token = std.bytes.Bytes.new()
+        defer token.zeroize()
+        token.push_byte(0)
+        token.push_str(config.username)
+        token.push_byte(0)
+        token.push_str(password)
+        let line = "AUTH PLAIN "
+        line.push(std.enc.base64_str(token.view_of(), .Standard))
+        command(line)?
+        expect_code(235)?
+    } else if offered.auth_login {
+        command("AUTH LOGIN")?
+        expect_code(334)?
+        let user_bytes = std.bytes.Bytes.new()
+        defer user_bytes.zeroize()
+        user_bytes.push_str(config.username)
+        let pass_bytes = std.bytes.Bytes.new()
+        defer pass_bytes.zeroize()
+        pass_bytes.push_str(password)
+        command(std.enc.base64_str(user_bytes.view_of(), .Standard))?
+        expect_code(334)?
+        command(std.enc.base64_str(pass_bytes.view_of(), .Standard))?
+        expect_code(235)?
+    } else {
+        fail .Transport
+    }
+}
+
+/// Sends `line` and its CRLF. A line holding CR, LF or NUL is `Transport` and is not sent.
+priv fn command(line: str) needs { Wire } fails { vein.mail.Error } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 2)
+    for c in std.bytes.of_str(line) {
+        if c == 13 || c == 10 || c == 0 { fail .Transport }
+        out.push_byte(c)
+    }
+    out.push_str("\r\n")
+    Wire.send(out.view_of())?
+}
+
+/// Reads a reply and checks it has `code`.
+priv fn expect_reply(code: u16) -> Reply needs { Wire } fails { vein.mail.Error } {
+    let r = read_reply()?
+    expect(r, code)?
+    r
+}
+
+/// Reads a reply and checks it has `code`, keeping nothing of it.
+priv fn expect_code(code: u16) needs { Wire } fails { vein.mail.Error } {
+    expect(read_reply()?, code)?
+}
+
+/// Reads a reply and checks it is a success (2xx).
+priv fn expect_success() needs { Wire } fails { vein.mail.Error } {
+    let r = read_reply()?
+    if is_success(r.code) { return }
+    fail refusal(r.code)
+}
+
+/// Checks `r` has `code`: a 4xx or 5xx is `Rejected { code }`, anything else `Transport`.
+priv fn expect(r: Reply, code: u16) fails { vein.mail.Error } {
+    if r.code == code { return }
+    fail refusal(r.code)
+}
+
+/// The error for an unexpected reply code.
+priv fn refusal(code: u16) -> vein.mail.Error {
+    if code >= 400 && code < 600 { .Rejected { code } } else { .Transport }
+}
+
+/// The envelope recipients: every address in `to`, `cc` and `bcc`, each once (compared without
+/// regard to ASCII letter case), in that order.
+priv fn recipients(m: vein.mail.Message) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for list in [m.to.view_of(), m.cc.view_of(), m.bcc.view_of()] {
+        for a in list {
+            if seen.insert(std.text.ascii_lower_str(a.email)) { out.push(a.email.clone()) }
+        }
+    }
+    out
+}
+
+/// Writes `data` to `out` with a `.` added before any line that starts with one (RFC 5321
+/// 4.5.2), ending in CRLF.
+priv fn dot_stuff(data: [u8], mut out: std.bytes.Bytes) {
+    let line_start = true
+    for c in data {
+        if line_start && c == '.' { out.push_byte('.') }
+        out.push_byte(c)
+        line_start = c == 10
+    }
+    if !data.is_empty() && !line_start { out.push_str("\r\n") }
+}
+
+/// True for the names of this machine that are sent without TLS: `localhost`, `127.0.0.1` and
+/// `::1`, exactly.
+priv fn is_loopback(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}

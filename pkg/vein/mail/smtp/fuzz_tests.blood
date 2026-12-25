@@ -1,0 +1,295 @@
+namespace vein.mail.smtp
+
+// Fuzz tests: reply parsing fed arbitrary bytes, and the conversation fed arbitrary replies by a
+// lenient scripted server that checks no credential crosses an insecure wire.
+
+/// A reply-line piece: codes, separators, line ends, extension names, or raw bytes.
+priv fn draw_reply_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(14)
+    if k == 0 { out.push_str("250") }
+    else if k == 1 { out.push_str("-") }
+    else if k == 2 { out.push_str(" ") }
+    else if k == 3 { out.push_str("\r\n") }
+    else if k == 4 { out.push_str("\n") }
+    else if k == 5 { out.push_str("\r") }
+    else if k == 6 { out.push_str("STARTTLS") }
+    else if k == 7 { out.push_str("AUTH PLAIN LOGIN") }
+    else if k == 8 { out.push_str("SIZE 99999999999999999999") }
+    else if k == 9 { out.push_str("535") }
+    else if k == 10 { out.push_byte(t.uint_span(0, 255).to_u8()) }
+    else { out.push_bytes(t.bytes(16)) }
+}
+
+test "fuzz: a reply of arbitrary bytes is parsed or refused, never a trap" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 40)
+    for _ in 0..n { draw_reply_piece(mut t, mut bytes) }
+    let parsed = try parse_reply(bytes.view_of())
+    if parsed is .Ok(r) {
+        assert r.code >= 100 && r.code < 600
+        assert r.lines.len() >= 1 && r.lines.len() <= 100
+        let e = extensions_of(r)
+        assert e.size <= std.u64.MAX
+    }
+    let inbox = inbox_new()
+    inbox_push(mut inbox, bytes.view_of())
+    let reply = Reply { code: 0, lines: [] }
+    loop {
+        let next = try inbox_next_line(mut inbox)
+        let .Ok(.Some(line)) = next else { break }
+        let added = try add_reply_line(mut reply, line)
+        if !(added is .Ok(false)) { break }
+    }
+    assert reply.lines.len() <= 100
+}
+
+/// What the lenient server keeps.
+priv struct LooseState {
+    priv replies: Vec<str>
+    priv at: u64
+    priv pending: Vec<u8>
+    priv secure: bool
+    priv secure_works: bool
+    priv sent: Vec<str>
+}
+
+/// The control surface of `Wire.Loose`.
+priv service Wire.LooseControl {
+    fn sent() -> Vec<str>
+}
+
+/// A lenient scripted server: accepts every line the client sends, answers `replies` in order
+/// (then times out), and upgrades when `secure_works`. It asserts that no `AUTH` line, no
+/// credential and no envelope command is ever sent while the wire is not secure; the hosts its
+/// clients use are never loopback names.
+priv layer Wire.Loose(move replies: Vec<str>, secure_works: bool): Wire, Wire.LooseControl {
+    let state: Shared<Mutex<LooseState>> = loose_state(replies, secure_works)
+
+    fn send(bytes: [u8]) fails { vein.mail.Error } {
+        state.with_mutex { s => loose_send(mut s, bytes) }
+    }
+
+    fn begin_reply() {}
+
+    fn line() -> str fails { vein.mail.Error } {
+        let next: Option<str> = state.with_mutex { s => loose_line(mut s) }
+        let .Some(text) = next else { fail .Timeout }
+        text
+    }
+
+    fn secure(host: str) fails { vein.mail.Error } {
+        let ok: bool = state.with_mutex { s => loose_secure(mut s) }
+        if !ok { fail .Transport }
+    }
+
+    fn is_secure() -> bool {
+        state.with_mutex { s => s.secure }
+    }
+
+    fn sent() -> Vec<str> {
+        state.with_mutex { s => s.sent.clone() }
+    }
+}
+
+/// A fresh lenient server.
+priv fn loose_state(replies: Vec<str>, secure_works: bool) -> Shared<Mutex<LooseState>> {
+    Shared.new_mutex(LooseState { replies: replies.clone(), at: 0, pending: [], secure: false, secure_works, sent: [] })
+}
+
+/// The credential forms of user `ada` with password `hunter2`: plain, `AUTH PLAIN`, `AUTH LOGIN`.
+priv const SECRETS: [str; 3] = ["hunter2", "AGFkYQBodW50ZXIy", "aHVudGVyMg"]
+
+/// Takes the client's bytes, checking each whole line sent in the clear.
+priv fn loose_send(mut s: LooseState, bytes: [u8]) {
+    for b in bytes { s.pending.push(b) }
+    loop {
+        let n = s.pending.len()
+        let end: Option<u64> = loop (i: u64 = 0) {
+            if i + 1 >= n { break .None }
+            if s.pending.get_cloned(i) == .Some(13) && s.pending.get_cloned(i + 1) == .Some(10) { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(e) = end else { break }
+        let text = std.text.from_utf8_slice(s.pending.slice(0, e).view_of()) ?? ""
+        s.pending = s.pending.slice(e + 2, n)
+        if !s.secure {
+            assert !text.starts_with("AUTH")
+            assert !text.starts_with("MAIL FROM")
+            assert !text.starts_with("RCPT TO")
+            assert text != "DATA"
+            for secret in SECRETS { assert !text.contains(secret) }
+        }
+        s.sent.push(text)
+    }
+}
+
+/// The next reply line, or `.None` when the replies ran out.
+priv fn loose_line(mut s: LooseState) -> Option<str> {
+    let next = s.replies.get_cloned(s.at)
+    if next.is_some() { s.at += 1 }
+    next
+}
+
+/// Upgrades when the server allows it.
+priv fn loose_secure(mut s: LooseState) -> bool {
+    if s.secure_works { s.secure = true }
+    s.secure_works
+}
+
+/// A reply line a server might send, or a malformed one.
+priv fn draw_server_line(mut t: std.Tape) -> str {
+    let k = t.pick(20)
+    if k == 0 { "220 hello" }
+    else if k == 1 { "250 ok" }
+    else if k == 2 { "250-STARTTLS" }
+    else if k == 3 { "250-AUTH PLAIN LOGIN" }
+    else if k == 4 { "250 AUTH LOGIN" }
+    else if k == 5 { "250 AUTH PLAIN" }
+    else if k == 6 { "250-SIZE 10" }
+    else if k == 7 { "250 SIZE 99999999" }
+    else if k == 8 { "334 VXNlcm5hbWU6" }
+    else if k == 9 { "235 ok" }
+    else if k == 10 { "354 go" }
+    else if k == 11 { "454 no tls" }
+    else if k == 12 { "535 no" }
+    else if k == 13 { "550 no" }
+    else if k == 14 { "221 bye" }
+    else if k == 15 { "250-x" }
+    else { t.ascii(12) }
+}
+
+/// The message both conversation fuzzers send.
+priv fn fuzz_message() -> vein.mail.Message {
+    vein.mail.Message {
+        from: vein.mail.Address { email: "app@a.example" }
+        to: [vein.mail.Address { email: "ada@b.example" }]
+        bcc: [vein.mail.Address { email: "bob@b.example" }]
+        subject: "Hello"
+        text: .Some("Hi.")
+    }
+}
+
+/// One drawn case: the server's replies, whether its TLS works, and the client's config.
+priv struct Case {
+    priv replies: Vec<str>
+    priv secure_works: bool
+    priv config: Config
+}
+
+/// Draws one case: usually a plausible server that deviates at drawn steps, sometimes
+/// arbitrary lines.
+priv fn draw_case(mut t: std.Tape) -> Case {
+    let replies: Vec<str> = []
+    if t.pick(8) == 0 {
+        let n = t.uint_span(0, 40)
+        for _ in 0..n { replies.push(draw_server_line(mut t)) }
+    } else {
+        draw_step(mut t, mut replies, "220 hello")
+        draw_ehlo(mut t, mut replies)
+        draw_step(mut t, mut replies, "220 go ahead")
+        draw_ehlo(mut t, mut replies)
+        for good in ["334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "235 ok", "250 ok", "250 ok", "250 ok", "354 go", "250 queued", "221 bye"] {
+            draw_step(mut t, mut replies, good)
+        }
+    }
+    let secure_works = t.pick(4) != 0
+    let config = Config { host: "smtp.b.example", implicit_tls: t.pick(4) == 0, username: if t.bool() { "ada" } else { "" }, password: std.Redacted.new("hunter2") }
+    Case { replies, secure_works, config }
+}
+
+/// Usually `good`; else a refusal, a drawn line, a continued reply, or nothing.
+priv fn draw_step(mut t: std.Tape, mut replies: Vec<str>, good: str) {
+    let k = t.pick(10)
+    if k < 6 { replies.push(good.clone()) }
+    else if k == 6 { replies.push(if t.bool() { "451 later" } else { "550 no" }) }
+    else if k == 7 { replies.push(draw_server_line(mut t)) }
+    else if k == 8 {
+        replies.push("250-more")
+        replies.push(good.clone())
+    }
+}
+
+/// An `EHLO` reply offering a drawn set of extensions.
+priv fn draw_ehlo(mut t: std.Tape, mut replies: Vec<str>) {
+    replies.push("250-smtp.b.example")
+    if t.pick(4) != 0 { replies.push("250-STARTTLS") }
+    let auth = t.pick(5)
+    if auth == 1 { replies.push("250-AUTH PLAIN") }
+    else if auth == 2 { replies.push("250-AUTH LOGIN") }
+    else if auth == 3 { replies.push("250-AUTH PLAIN LOGIN") }
+    else if auth == 4 { replies.push("250-AUTH CRAM-MD5") }
+    if t.pick(3) == 0 { replies.push(if t.bool() { "250-SIZE 100" } else { "250-SIZE 100000" }) }
+    replies.push(if t.pick(8) == 0 { draw_server_line(mut t) } else { "250 HELP" })
+}
+
+/// What must hold whatever the server said: a delivery that succeeded named its sender, and a
+/// server whose TLS fails never sees the envelope. (`Wire.Loose` checks the credentials.)
+priv fn check_outcome(c: Case, failure: Option<vein.mail.Error>, sent: Vec<str>) {
+    if failure is .None {
+        assert sent.contains("MAIL FROM:<app@a.example>")
+    }
+    if !c.secure_works {
+        assert !sent.contains("MAIL FROM:<app@a.example>")
+    }
+}
+
+/// The message bytes the server received: the lines between the `DATA` reply and the final
+/// `.`, with one leading dot removed from each (RFC 5321 4.5.2), each ended by CRLF.
+priv fn received_body(sent: Vec<str>) -> str {
+    let out = ""
+    let inside = false
+    for line in sent {
+        if !inside {
+            if line == "DATA" { inside = true }
+            continue
+        }
+        if line == "." { break }
+        if line.starts_with(".") { out.push(line[1..line.len()]) } else { out.push(line) }
+        out.push("\r\n")
+    }
+    out
+}
+
+// The conversation is not tape-fuzzed: on 0.0.22 the tape (VM) engine refuses to provide a layer
+// that holds state (`Wire.Loose`'s `Shared<Mutex>`) as a host effect, and `Message.encode` is a
+// host effect there too (plans/upstream.md). The brief's conversation fuzz is therefore these two
+// native properties over `std.tape.fresh` tapes with fixed seeds.
+
+test "fuzz property: converse against 3000 scripts of arbitrary replies never traps and never sends credentials on an insecure wire" {
+    let x: u64 = 0x2929_2929_2929_2929
+    let reached_envelope: u64 = 0
+    for i in 0..3000 {
+        let t = std.tape.fresh(x + i)
+        let c = draw_case(mut t)
+        provide { Wire.Loose(c.replies.clone(), c.secure_works) } {
+            let failure = (try converse(c.config, fuzz_message(), "<1@a.example>", std.time.Timestamp { ns: 0 })).err()
+            let sent = Wire.LooseControl.sent()
+            if sent.contains("MAIL FROM:<app@a.example>") { reached_envelope += 1 }
+            check_outcome(c, failure, sent)
+        }
+    }
+    // The draws reach deep into the conversation, not only the greeting.
+    assert reached_envelope > 150
+}
+
+test "fuzz property: any message bytes reach the server whole, a leading dot never ending the data early" {
+    let x: u64 = 0x7777_2929_7777_2929
+    for i in 0..2000 {
+        let t = std.tape.fresh(x + i)
+        let body = ""
+        let lines = t.uint_span(0, 6)
+        for _ in 0..lines {
+            let k = t.pick(4)
+            if k == 0 { body.push(".") } else if k == 1 { body.push("..") }
+            body.push(t.ascii(8).replace("\r", " ").replace("\n", " "))
+            body.push("\r\n")
+        }
+        let c = Config { host: "smtp.b.example", implicit_tls: true }
+        let replies: Vec<str> = ["220 hi", "250 ok", "250 ok", "250 ok", "250 ok", "354 go", "250 queued", "221 bye"]
+        provide { Wire.Loose(replies, true) } {
+            let failure = (try talk(c, fuzz_message(), std.bytes.of_str(body))).err()
+            assert failure is .None
+            assert received_body(Wire.LooseControl.sent()) == body
+        }
+    }
+}

@@ -1,0 +1,573 @@
+namespace vein.mail.smtp
+
+// The conversation, against `Wire.Script`: a scripted server that checks every line the client
+// sends and answers the scripted replies. The parser and inbox tests in `reply_tests.blood` and
+// `wire_tests.blood` use no wire, so the "script saw no unexpected line" assertion does not apply there.
+
+/// One step of a scripted server.
+priv enum Step {
+    /// The server sends this line.
+    Server { line: str }
+    /// The client must send exactly this line.
+    Client { line: str }
+    /// The client upgrades the connection to TLS here.
+    Secure
+    /// The client sends the message, up to and including the line `.`.
+    Body
+}
+
+/// What the scripted server saw.
+priv struct Seen {
+    /// Every line the client sent, in order.
+    priv sent: Vec<str>
+    /// The message lines the client sent after `DATA`, without the final `.`.
+    priv body: Vec<str>
+    /// One description per thing the client did that the script did not expect.
+    priv unexpected: Vec<str>
+    /// The host names `secure` was called with.
+    priv secured: Vec<str>
+    /// True when a line starting `AUTH` was sent on a wire that was not secure.
+    priv insecure_auth: bool
+    /// True when every step of the script was used.
+    priv finished: bool
+}
+
+/// The scripted server's state.
+priv struct ScriptState {
+    priv steps: Vec<Step>
+    priv at: u64
+    priv pending: Vec<u8>
+    priv secure: bool
+    priv in_body: bool
+    priv sent: Vec<str>
+    priv body: Vec<str>
+    priv unexpected: Vec<str>
+    priv secured: Vec<str>
+    priv insecure_auth: bool
+}
+
+/// The control surface of `Wire.Script`.
+priv service Wire.ScriptControl {
+    fn seen() -> Seen
+}
+
+/// A scripted server. Each `provide` starts at the first step.
+priv layer Wire.Script(move steps: Vec<Step>): Wire, Wire.ScriptControl {
+    let state: Shared<Mutex<ScriptState>> = script_state(steps)
+
+    fn send(bytes: [u8]) fails { vein.mail.Error } {
+        let ok: bool = state.with_mutex { s => script_send(mut s, bytes) }
+        if !ok { fail .Transport }
+    }
+
+    fn begin_reply() {}
+
+    fn line() -> str fails { vein.mail.Error } {
+        let next: Option<str> = state.with_mutex { s => script_line(mut s) }
+        let .Some(text) = next else { fail .Timeout }
+        text
+    }
+
+    fn secure(host: str) fails { vein.mail.Error } {
+        let ok: bool = state.with_mutex { s => script_secure(mut s, host) }
+        if !ok { fail .Transport }
+    }
+
+    fn is_secure() -> bool {
+        state.with_mutex { s => s.secure }
+    }
+
+    fn seen() -> Seen {
+        state.with_mutex { s => script_seen(s) }
+    }
+}
+
+/// A fresh state for `steps`.
+priv fn script_state(steps: Vec<Step>) -> Shared<Mutex<ScriptState>> {
+    Shared.new_mutex(ScriptState { steps: steps.clone(), at: 0, pending: [], secure: false, in_body: false, sent: [], body: [], unexpected: [], secured: [], insecure_auth: false })
+}
+
+/// What `s` saw so far.
+priv fn script_seen(s: ScriptState) -> Seen {
+    Seen {
+        sent: s.sent.clone()
+        body: s.body.clone()
+        unexpected: s.unexpected.clone()
+        secured: s.secured.clone()
+        insecure_auth: s.insecure_auth
+        finished: s.at == s.steps.len()
+    }
+}
+
+/// Takes `bytes` from the client; false when a complete line was off script.
+priv fn script_send(mut s: ScriptState, bytes: [u8]) -> bool {
+    for b in bytes { s.pending.push(b) }
+    let ok = true
+    loop {
+        let n = s.pending.len()
+        let end: Option<u64> = loop (i: u64 = 0) {
+            if i + 1 >= n { break .None }
+            if s.pending.get_cloned(i) == .Some(13) && s.pending.get_cloned(i + 1) == .Some(10) { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(e) = end else { break }
+        let text = std.text.from_utf8_slice(s.pending.slice(0, e).view_of()) ?? "<not utf-8>"
+        s.pending = s.pending.slice(e + 2, n)
+        if !script_take_line(mut s, text) { ok = false }
+    }
+    ok
+}
+
+/// Checks one line the client sent against the script.
+priv fn script_take_line(mut s: ScriptState, text: str) -> bool {
+    s.sent.push(text.clone())
+    if text.starts_with("AUTH") && !s.secure { s.insecure_auth = true }
+    if s.in_body {
+        if text == "." { s.in_body = false } else { s.body.push(text.clone()) }
+        return true
+    }
+    match s.steps.get_cloned(s.at) {
+        .Some(.Client { line }) => {
+            if line == text {
+                s.at += 1
+                return true
+            }
+            s.unexpected.push("sent `$text`, expected `$line`")
+            false
+        }
+        .Some(.Body) => {
+            s.at += 1
+            s.in_body = true
+            if text == "." { s.in_body = false } else { s.body.push(text.clone()) }
+            true
+        }
+        _ => {
+            s.unexpected.push("sent `$text` at step ${s.at}")
+            false
+        }
+    }
+}
+
+/// The next server line, or `.None` when the script does not answer here.
+priv fn script_line(mut s: ScriptState) -> Option<str> {
+    if s.steps.get_cloned(s.at) is .Some(.Server { line }) {
+        s.at += 1
+        return .Some(line)
+    }
+    s.unexpected.push("read at step ${s.at}")
+    .None
+}
+
+/// Upgrades the scripted wire; false when the script does not upgrade here.
+priv fn script_secure(mut s: ScriptState, host: str) -> bool {
+    s.secured.push(host.clone())
+    if s.steps.get_cloned(s.at) is .Some(.Secure) {
+        s.at += 1
+        s.secure = true
+        return true
+    }
+    s.unexpected.push("secure at step ${s.at}")
+    false
+}
+
+/// True when any line in `lines` starts with `prefix`.
+priv fn any_starts(lines: [str], prefix: str) -> bool {
+    for l in lines {
+        if l.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// The number of lines in `lines` that start with `prefix`.
+priv fn count_starts(lines: [str], prefix: str) -> u64 {
+    let n: u64 = 0
+    for l in lines {
+        if l.starts_with(prefix) { n += 1 }
+    }
+    n
+}
+
+/// A message from the app to Ada and Bob.
+priv fn message() -> vein.mail.Message {
+    vein.mail.Message {
+        from: vein.mail.Address { email: "app@a.example" }
+        to: [vein.mail.Address { email: "ada@b.example" }, vein.mail.Address { email: "bob@b.example" }]
+        subject: "Hello"
+        text: .Some("Hi there.")
+    }
+}
+
+/// The server's account for `ada` with password `hunter2`.
+priv fn config() -> Config {
+    Config { host: "smtp.b.example", username: "ada", password: std.Redacted.new("hunter2") }
+}
+
+/// The server greets, offers STARTTLS and upgrades; after TLS it offers `after`.
+priv fn upgrade(after: str) -> Vec<Step> {
+    [
+        .Server { line: "220 smtp.b.example ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: "250-STARTTLS" }
+        .Server { line: "250 AUTH PLAIN LOGIN" }
+        .Client { line: "STARTTLS" }
+        .Server { line: "220 go ahead" }
+        .Secure
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: after.clone() }
+    ]
+}
+
+/// Appends `more` to `steps`.
+priv fn then(move steps: Vec<Step>, more: [Step]) -> Vec<Step> {
+    for s in more { steps.push(s.clone()) }
+    steps
+}
+
+/// From `MAIL FROM` to `QUIT` for Ada and Bob, every reply a success.
+priv fn envelope() -> Vec<Step> {
+    [
+        .Client { line: "MAIL FROM:<app@a.example>" }
+        .Server { line: "250 ok" }
+        .Client { line: "RCPT TO:<ada@b.example>" }
+        .Server { line: "250 ok" }
+        .Client { line: "RCPT TO:<bob@b.example>" }
+        .Server { line: "250 ok" }
+        .Client { line: "DATA" }
+        .Server { line: "354 go" }
+        .Body
+        .Server { line: "250 queued" }
+        .Client { line: "QUIT" }
+        .Server { line: "221 bye" }
+    ]
+}
+
+/// The fixed message id and date the tests send with.
+priv const ID: str = "<1@a.example>"
+
+/// Runs `converse` for `m` against `steps`: its failure, if any, and what the server saw.
+priv fn run(c: Config, m: vein.mail.Message, move steps: Vec<Step>) -> (Option<vein.mail.Error>, Seen) {
+    provide { Wire.Script(steps) } {
+        let failure = (try converse(c, m, ID, std.time.Timestamp { ns: 0 })).err()
+        (failure, Wire.ScriptControl.seen())
+    }
+}
+
+test "a message is delivered over starttls with plain auth" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, seen) = run(config(), message(), then(steps, envelope()))
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert seen.finished
+    assert seen.secured == ["smtp.b.example"]
+    assert !seen.insecure_auth
+}
+
+test "the message sent is the encoded message" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (_, seen) = run(config(), message(), then(steps, envelope()))
+    let encoded = vein.mail.Message.encode(message(), ID, std.time.Timestamp { ns: 0 }) ?? []
+    let text = std.text.from_utf8(encoded) ?? ""
+    let lines = text.split("\r\n")
+    // The encoded text ends in CRLF, so its split ends with an empty piece.
+    assert lines.slice(0, lines.len() - 1) == seen.body
+}
+
+test "a server without starttls gets no message and no password" {
+    let steps: Vec<Step> = [
+        .Server { line: "220 smtp.b.example ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: "250 AUTH PLAIN" }
+    ]
+    let (failure, seen) = run(config(), message(), steps)
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+    assert !any_starts(seen.sent, "MAIL FROM")
+    assert seen.secured.is_empty()
+}
+
+test "a server without starttls gets no message even when no password is set" {
+    let c = config()
+    c.username = ""
+    let steps: Vec<Step> = [
+        .Server { line: "220 smtp.b.example ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: "250 SIZE 1000000" }
+    ]
+    let (failure, seen) = run(c, message(), steps)
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "MAIL FROM")
+    assert seen.sent == ["EHLO [127.0.0.1]"]
+}
+
+test "a refused starttls ends the delivery" {
+    let steps: Vec<Step> = [
+        .Server { line: "220 smtp.b.example ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: "250-STARTTLS" }
+        .Server { line: "250 AUTH PLAIN" }
+        .Client { line: "STARTTLS" }
+        .Server { line: "454 not now" }
+    ]
+    let (failure, seen) = run(config(), message(), steps)
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert seen.secured.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+    assert !any_starts(seen.sent, "MAIL FROM")
+}
+
+test "what the server offered before tls is forgotten" {
+    let (failure, seen) = run(config(), message(), upgrade("250 SIZE 100000"))
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+    assert !any_starts(seen.sent, "MAIL FROM")
+    assert seen.finished
+}
+
+test "login auth is used when plain is not offered" {
+    let auth: [Step] = [
+        .Client { line: "AUTH LOGIN" }
+        .Server { line: "334 VXNlcm5hbWU6" }
+        .Client { line: "YWRh" }
+        .Server { line: "334 UGFzc3dvcmQ6" }
+        .Client { line: "aHVudGVyMg==" }
+        .Server { line: "235 ok" }
+    ]
+    let (failure, seen) = run(config(), message(), then(then(upgrade("250 AUTH LOGIN"), auth), envelope()))
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert seen.finished
+}
+
+test "a server offering neither plain nor login gets no credentials" {
+    let (failure, seen) = run(config(), message(), upgrade("250 AUTH CRAM-MD5"))
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+    assert !any_starts(seen.sent, "MAIL FROM")
+}
+
+test "a wrong password is rejected with its code" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "535 5.7.8 bad credentials" }])
+    let (failure, seen) = run(config(), message(), steps)
+    assert failure is .Some(.Rejected { code: 535 })
+    assert !any_starts(seen.sent, "MAIL FROM")
+}
+
+test "no username sends no auth" {
+    let c = config()
+    c.username = ""
+    let (failure, seen) = run(c, message(), then(upgrade("250 AUTH PLAIN"), envelope()))
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+}
+
+test "each recipient is named once, blind copies included" {
+    let m = message()
+    m.to = [vein.mail.Address { email: "ada@b.example" }]
+    m.cc = [vein.mail.Address { email: "ada@b.example" }]
+    m.bcc = [vein.mail.Address { email: "bob@b.example" }]
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, seen) = run(config(), m, then(steps, envelope()))
+    assert failure is .None
+    assert count_starts(seen.sent, "RCPT TO") == 2
+    assert seen.unexpected.is_empty()
+}
+
+test "a recipient differing only in letter case is named once" {
+    let m = message()
+    m.to = [vein.mail.Address { email: "ada@b.example" }, vein.mail.Address { email: "bob@b.example" }]
+    m.bcc = [vein.mail.Address { email: "ADA@B.example" }]
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (_, seen) = run(config(), m, then(steps, envelope()))
+    assert count_starts(seen.sent, "RCPT TO") == 2
+}
+
+test "no blind copy appears in the message" {
+    let m = message()
+    m.bcc = [vein.mail.Address { email: "carol@c.example" }]
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let all = then(then(steps, envelope().slice(0, 6)), [.Client { line: "RCPT TO:<carol@c.example>" }, .Server { line: "250 ok" }])
+    let (failure, seen) = run(config(), m, then(all, envelope().slice(6, 12)))
+    assert failure is .None
+    assert !any_starts(seen.body, "Bcc")
+    assert !seen.body.contains("carol@c.example")
+}
+
+test "a line starting with a dot is doubled" {
+    let out = std.bytes.Bytes.new()
+    dot_stuff(std.bytes.of_str(".a\r\nb\r\n..c\r\n.\r\nd.\r\n"), mut out)
+    assert (out.to_str() ?? "") == "..a\r\nb\r\n...c\r\n..\r\nd.\r\n"
+}
+
+test "a message not ending in a line break gets one before the final dot" {
+    let out = std.bytes.Bytes.new()
+    dot_stuff(std.bytes.of_str("a\r\n.b"), mut out)
+    assert (out.to_str() ?? "") == "a\r\n..b\r\n"
+}
+
+test "a temporary refusal after the data carries its code" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let refused = then(then(steps, envelope().slice(0, 9)), [.Server { line: "451 4.3.0 try later" }])
+    let (failure, _) = run(config(), message(), refused)
+    assert failure is .Some(.Rejected { code: 451 })
+}
+
+test "a permanent refusal of a recipient carries its code" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let refused = then(then(steps, envelope().slice(0, 3)), [.Server { line: "550 5.1.1 no such user" }])
+    let (failure, seen) = run(config(), message(), refused)
+    assert failure is .Some(.Rejected { code: 550 })
+    assert !any_starts(seen.sent, "DATA")
+}
+
+test "a refused greeting carries its code" {
+    let (failure, seen) = run(config(), message(), [.Server { line: "554 go away" }])
+    assert failure is .Some(.Rejected { code: 554 })
+    assert seen.sent.is_empty()
+}
+
+test "a message past the server's size is too large before it is offered" {
+    let steps = then(upgrade("250-AUTH PLAIN"), [.Server { line: "250 SIZE 100" }, .Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, seen) = run(config(), message(), steps)
+    assert failure is .Some(.TooLarge)
+    assert !any_starts(seen.sent, "MAIL FROM")
+}
+
+test "a message within the server's size is sent" {
+    let steps = then(upgrade("250-AUTH PLAIN"), [.Server { line: "250 SIZE 1000000" }, .Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, seen) = run(config(), message(), then(steps, envelope()))
+    assert failure is .None
+    assert seen.finished
+}
+
+test "a loopback host may be used without tls" {
+    let c = config()
+    c.host = "localhost"
+    let steps: Vec<Step> = [
+        .Server { line: "220 localhost ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-localhost" }
+        .Server { line: "250 AUTH PLAIN" }
+        .Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }
+        .Server { line: "235 ok" }
+    ]
+    let (failure, seen) = run(c, message(), then(steps, envelope()))
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert seen.secured.is_empty()
+}
+
+test "every loopback name is plain and nothing else is" {
+    assert is_loopback("localhost")
+    assert is_loopback("127.0.0.1")
+    assert is_loopback("::1")
+    assert !is_loopback("localhost.example")
+    assert !is_loopback("127.0.0.2")
+    assert !is_loopback("LOCALHOST.")
+}
+
+test "implicit tls secures the connection before the greeting" {
+    let c = config()
+    c.implicit_tls = true
+    c.port = 465
+    let steps: Vec<Step> = [
+        .Secure
+        .Server { line: "220 smtp.b.example ESMTP" }
+        .Client { line: "EHLO [127.0.0.1]" }
+        .Server { line: "250-smtp.b.example" }
+        .Server { line: "250 AUTH PLAIN" }
+        .Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }
+        .Server { line: "235 ok" }
+    ]
+    let (failure, seen) = run(c, message(), then(steps, envelope()))
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert seen.secured == ["smtp.b.example"]
+}
+
+test "a failed quit is ignored" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, _) = run(config(), message(), then(steps, envelope().slice(0, 11)))
+    assert failure is .None
+}
+
+test "a message encode refuses is refused before anything is sent" {
+    let m = message()
+    m.to = [vein.mail.Address { email: "not an address" }]
+    let (failure, seen) = run(config(), m, [])
+    assert failure is .Some(.BadAddress { .. })
+    assert seen.sent.is_empty()
+}
+
+test "credentials are refused on an insecure wire whatever the server offers" {
+    let offered = Extensions { starttls: false, auth_plain: true, auth_login: true, size: 0 }
+    let (failure, seen) = provide { Wire.Script([]) } {
+        ((try authenticate(config(), offered, false)).err(), Wire.ScriptControl.seen())
+    }
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert seen.sent.is_empty()
+}
+
+test "a command holding a line break or a nul is not sent" {
+    for bad in ["RCPT TO:<a@b.example>\r\nDATA", "MAIL FROM:<a@b.example>\n", "AUTH \u{0}"] {
+        let (failure, seen) = provide { Wire.Script([]) } { ((try command(bad)).err(), Wire.ScriptControl.seen()) }
+        assert failure is .Some(.Transport)
+        assert seen.unexpected.is_empty()
+    }
+}
+
+test "a command holding a line break sends nothing" {
+    let seen = provide { Wire.Script([]) } {
+        let _ = try command("RCPT TO:<a@b.example>\r\nDATA")
+        Wire.ScriptControl.seen()
+    }
+    assert seen.sent.is_empty()
+}
+
+test "a greeting line over 4096 bytes ends the delivery" {
+    let long = "220 "
+    for _ in 0..4093 { long.push("x") }
+    let (failure, seen) = run(config(), message(), [.Server { line: long }])
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert seen.sent.is_empty()
+}
+
+test "a server that stops answering mid-reply ends the delivery" {
+    let steps: Vec<Step> = [.Server { line: "220-smtp.b.example" }]
+    let (failure, _) = run(config(), message(), steps)
+    assert failure is .Some(.Timeout)
+}
+
+test "a username holding a nul, cr or lf sends nothing" {
+    for bad in ["ada\u{0}x", "ada\rx", "ada\nx"] {
+        let c = config()
+        c.username = bad.clone()
+        let (failure, seen) = run(c, message(), then(upgrade("250 AUTH PLAIN"), []))
+        assert failure is .Some(.Transport)
+        assert seen.unexpected.is_empty()
+        assert !any_starts(seen.sent, "AUTH")
+        assert seen.sent.is_empty()
+    }
+}
+
+test "a password holding a nul sends no auth" {
+    let c = config()
+    c.password = std.Redacted.new("hun\u{0}ter2")
+    let (failure, seen) = run(c, message(), then(upgrade("250 AUTH PLAIN"), []))
+    assert failure is .Some(.Transport)
+    assert seen.unexpected.is_empty()
+    assert !any_starts(seen.sent, "AUTH")
+    assert seen.sent.is_empty()
+}

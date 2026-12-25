@@ -1,0 +1,497 @@
+namespace vein.mail.smtp
+
+/// The connection to one SMTP server, as the conversation sees it (ruling P71). Tests provide a
+/// scripted layer; `Wire.Tcp` is the real one.
+priv service Wire {
+    /// Sends `bytes` as they are.
+    fn send(bytes: [u8]) fails { vein.mail.Error }
+    /// Starts a reply: its lines share one time limit, so a server cannot hold a reply open by
+    /// sending a line at a time.
+    fn begin_reply()
+    /// One reply line without its line end; every reply read must be preceded by `begin_reply`; `Timeout` or `Transport`.
+    fn line() -> str fails { vein.mail.Error }
+    /// Upgrades this connection to TLS, verifying the server's certificate against `host`.
+    fn secure(host: str) fails { vein.mail.Error }
+    /// True once `secure` succeeded.
+    fn is_secure() -> bool
+}
+
+/// The longest line the inbox holds before refusing it: a reply line and its CRLF.
+priv const INBOX_LINE_MAX: u64 = 4098
+
+/// Bytes read from the server and not yet taken as lines. Lines are taken from `start`; the
+/// buffer is compacted once the taken part passes half of it, so reading is linear.
+priv struct Inbox {
+    priv bytes: Vec<u8>
+    priv start: u64
+}
+
+/// An empty inbox.
+priv fn inbox_new() -> Inbox {
+    Inbox { bytes: [], start: 0 }
+}
+
+/// Adds bytes read from the server.
+priv fn inbox_push(mut i: Inbox, bytes: [u8]) {
+    for b in bytes { i.bytes.push(b) }
+}
+
+/// True when no byte is waiting.
+priv fn inbox_is_empty(i: Inbox) -> bool {
+    i.start >= i.bytes.len()
+}
+
+/// The next whole line without its line end (LF, or CRLF), or `.None` when its end has not
+/// arrived. A line over 4,098 bytes, ended or not, or one that is not UTF-8, is `Transport`.
+priv fn inbox_next_line(mut i: Inbox) -> Option<str> fails { vein.mail.Error } {
+    let n = i.bytes.len()
+    let at = i.start
+    let end: Option<u64> = loop (k: u64 = at) {
+        if k >= n || k - at > INBOX_LINE_MAX { break .None }
+        if i.bytes.get_cloned(k) == .Some(10) { break .Some(k) }
+        continue(k + 1)
+    }
+    let .Some(lf) = end else {
+        if n - at > INBOX_LINE_MAX { fail .Transport }
+        return .None
+    }
+    let stop = if lf > at && i.bytes.get_cloned(lf - 1) == .Some(13) { lf - 1 } else { lf }
+    let line = try { std.text.from_utf8_slice(i.bytes[at..stop])? } catch { std.Malformed { .. } => fail .Transport }
+    i.start = lf + 1
+    if i.start * 2 > n {
+        i.bytes = i.bytes.slice(i.start, n)
+        i.start = 0
+    }
+    .Some(line)
+}
+
+/// The largest chunk read from the socket at once.
+priv const READ_CHUNK: u64 = 4096
+
+/// The largest chunk of plaintext written to TLS at once.
+priv const TLS_WRITE_CHUNK: u64 = 16384
+
+/// The socket under a `Wire.Tcp`: plain TCP, TLS over it, or gone.
+priv linear enum Socket {
+    Plain { fd: std.os.Fd }
+    Tls { stream: tls.io.Stream }
+    Closed
+}
+
+/// The state of a `Wire.Tcp`: its socket, the reply bytes not yet read as lines, and the time
+/// limit of each step in nanoseconds.
+priv struct Link {
+    priv socket: Socket
+    priv inbox: Inbox
+    priv step_ns: u64
+    /// The deadline of the reply being read, set by `begin_reply`.
+    priv reply_by: Option<u64>
+}
+
+/// The real wire: resolves `config.host`, connects to `config.port` within `config.timeout`, and
+/// gives each read, write and TLS handshake the same limit (`Timeout`). Name resolution and
+/// connection failures are `Transport`; nothing about the host, the address or the server's
+/// words is kept in an error. `secure` verifies the server's certificate for `host` against the
+/// system trust roots (`tls.TrustStore.system`), and refuses (`Transport`) when the server sent
+/// bytes past its STARTTLS reply before the handshake, which would otherwise be read as if they
+/// came over TLS. The connection is closed when the `provide` ends.
+///
+/// Not exercised by package tests, which open no port (ruling P71): its first run against a real
+/// server is wave 2b's acceptance.
+priv layer Wire.Tcp(config: Config): Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+    let link: Shared<Mutex<Link>> = dial(config)?
+    defer hang_up(move link)
+
+    fn send(bytes: [u8]) fails { vein.mail.Error } {
+        link_send(link, bytes)?
+    }
+
+    fn begin_reply() {
+        link_begin_reply(link)
+    }
+
+    fn line() -> str fails { vein.mail.Error } {
+        link_line(link)?
+    }
+
+    fn secure(host: str) fails { vein.mail.Error } {
+        link_secure(link, host)?
+    }
+
+    fn is_secure() -> bool {
+        link.with_mutex { l => l.socket is .Tls { .. } }
+    }
+}
+
+/// `true` when `err` means the socket would block.
+priv fn would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock { return true }
+    if err.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+/// The step limit of `config` in nanoseconds; a limit of zero or less is one nanosecond.
+priv fn step_ns_of(config: Config) -> u64 {
+    if config.timeout.ns <= 0 { 1 } else { config.timeout.ns.to_u64() }
+}
+
+/// A monotonic deadline `step_ns` from now.
+priv fn deadline_after(step_ns: u64) -> u64 needs { std.sys.Clock } {
+    deadline_from(std.sys.Clock.now(), step_ns)
+}
+
+/// The monotonic time `step_ns` after `now`, saturating.
+priv fn deadline_from(now: u64, step_ns: u64) -> u64 {
+    std.u64.saturating_add(now, step_ns)
+}
+
+/// The deadline of a line read: the one its reply began with, else one step from `now`.
+priv fn reply_deadline(began: Option<u64>, now: u64, step_ns: u64) -> u64 {
+    if began is .Some(d) { d } else { deadline_from(now, step_ns) }
+}
+
+/// Opens the connection `Wire.Tcp` talks over.
+priv fn dial(config: Config) -> Shared<Mutex<Link>> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { vein.mail.Error } {
+    let step_ns = step_ns_of(config)
+    let deadline = deadline_after(step_ns)
+    let addrs: Vec<std.sys.SocketAddr> = addresses_of(config.host, config.port)?
+    for addr in addrs {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Timeout }
+        let left = deadline - now
+        let limit = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let dialed: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(limit))?) } catch { std.sys.IoError { .. } => .None }
+        match move dialed {
+            .Some(fd) => {
+                let blocking: bool = try { std.sys.Net.set_nonblocking(fd, true)?; false } catch { std.sys.IoError { .. } => true }
+                if blocking {
+                    std.sys.Net.close_quiet(move fd)
+                    fail .Transport
+                }
+                return Shared.new_mutex(Link { socket: .Plain { fd }, inbox: inbox_new(), step_ns, reply_by: .None })
+            }
+            .None => {}
+        }
+    }
+    fail .Transport
+}
+
+/// The addresses of a host that is never resolved (W2-28): `localhost` is `127.0.0.1` then `::1`
+/// (RFC 6761), an IP literal is itself. Any other host is `.None`: it is resolved.
+priv fn fixed_addresses(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> {
+    if host == "localhost" {
+        let out: Vec<std.sys.SocketAddr> = []
+        if parse_ip("127.0.0.1", port) is .Some(a) { out.push(a) }
+        if parse_ip("::1", port) is .Some(a) { out.push(a) }
+        return .Some(out)
+    }
+    if parse_ip(host, port) is .Some(addr) { return .Some([addr]) }
+    .None
+}
+
+/// The socket addresses for `host`: `fixed_addresses` when it has them, else what `std.sys.Dns`
+/// answers. No answer is `Transport`.
+priv fn addresses_of(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { vein.mail.Error } {
+    if fixed_addresses(host, port) is .Some(fixed) { return fixed }
+    let names: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => fail .Transport }
+    let out: Vec<std.sys.SocketAddr> = []
+    for name in names {
+        if parse_ip(name, port) is .Some(addr) { out.push(addr) }
+    }
+    if out.is_empty() { fail .Transport }
+    out
+}
+
+/// `text` as an IPv4 or IPv6 socket address, or `.None`.
+priv fn parse_ip(text: str, port: u16) -> Option<std.sys.SocketAddr> {
+    if (try std.sys.Ipv4Addr.parse(text)) is .Ok(v4) { return .Some(std.sys.SocketAddr.v4(v4, port)) }
+    if (try std.sys.Ipv6Addr.parse(text)) is .Ok(v6) { return .Some(std.sys.SocketAddr.v6(v6, port)) }
+    .None
+}
+
+/// Takes the socket out of `link`, leaving `Closed`.
+priv fn take_socket(link: Shared<Mutex<Link>>) -> Socket {
+    link.with_mutex { l => std.mem.replace(mut l.socket, .Closed) }
+}
+
+/// Puts `socket` back into `link`, closing whatever was there (nothing, in practice).
+priv fn put_socket(link: Shared<Mutex<Link>>, move socket: Socket) needs { std.sys.Net } {
+    let old: Socket = link.with_mutex { l => std.mem.replace(mut l.socket, move socket) }
+    close_socket(move old)
+}
+
+/// The step limit of `link`.
+priv fn step_of(link: Shared<Mutex<Link>>) -> u64 {
+    link.with_mutex { l => l.step_ns }
+}
+
+/// Closes the connection when the `provide` ends: a TLS close alert when secure, then the
+/// socket. The link is never shared, so it always unwraps.
+priv fn hang_up(move link: Shared<Mutex<Link>>) needs { std.sys.Net } {
+    close_socket(take_socket(link))
+    loop (cur: Shared<Mutex<Link>> = move link) {
+        match move Shared.try_unwrap_mutex(move cur) {
+            .Ok(l) => {
+                let Link { socket, inbox: _, step_ns: _, reply_by: _ } = move l
+                break close_socket(move socket)
+            }
+            .Err(still) => continue(move still)
+        }
+    }
+}
+
+/// Closes `socket`: a TLS close alert when secure, then the descriptor.
+priv fn close_socket(move socket: Socket) needs { std.sys.Net } {
+    match move socket {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Tls { stream } => { let _ = stream.shutdown_write().close() }
+        .Closed => {}
+    }
+}
+
+/// How a wait for a socket ended.
+@derive(Copy, Eq)
+priv enum Wait {
+    /// The socket is ready.
+    Ready
+    /// The deadline passed first.
+    Late
+    /// The poller failed.
+    Broken
+}
+
+/// The error for a wait that did not end `Ready`.
+priv fn wait_error(w: Wait) -> vein.mail.Error {
+    if w == .Late { .Timeout } else { .Transport }
+}
+
+/// Waits until the socket `fd` is ready for `want`, or the deadline.
+priv fn wait_ready(fd: std.os.BorrowedFd, want: std.sys.Interest, deadline: u64) -> Wait needs { std.sys.Poll, std.sys.Clock } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poll) = opened else { return .Broken }
+    defer close_poller(mut poll)
+    let registered = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)
+    if registered.is_err() { return .Broken }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Late }
+        events.clear()
+        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
+        match waited {
+            .Ok(n) => if n > 0 { return .Ready }
+            .Err(err) => if !err.is_interrupted() { return .Broken }
+        }
+    }
+    .Broken
+}
+
+/// Closes a poller, ignoring failure.
+priv fn close_poller(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// `Wire.send` over `link`.
+priv fn link_send(link: Shared<Mutex<Link>>, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+    let deadline = deadline_after(step_of(link))
+    let socket = take_socket(link)
+    let (back, result): (Socket, Result<(), vein.mail.Error>) = socket_send(move socket, bytes, deadline)
+    put_socket(link, move back)
+    if result is .Err(e) { fail e }
+}
+
+/// Writes all of `bytes` before `deadline`, giving the socket back.
+priv fn socket_send(move socket: Socket, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move socket {
+        .Plain { fd } => {
+            let r = try plain_send(fd, bytes, deadline)
+            (.Plain { fd }, r)
+        }
+        .Tls { stream } => tls_send(move stream, bytes, deadline)
+        .Closed => (.Closed, .Err(.Transport))
+    }
+}
+
+/// Writes all of `bytes` to a plain socket before `deadline`.
+priv fn plain_send(fd: std.os.Fd, bytes: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+    let empty: [u8; 0] = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let moved: Option<u64> = try { .Some(std.sys.Net.send_vectored2(fd, bytes[at..], empty)?) } catch {
+            err => if err.is_interrupted() { .Some(0) } else if would_block(err) { .None } else { fail .Transport }
+        }
+        match moved {
+            .Some(n) => at += std.num.min<u64>(n, bytes.len() - at)
+            .None => {
+                let w = wait_ready(fd.borrow(), std.sys.Interest.of(.Writable), deadline)
+                if w != .Ready { fail wait_error(w) }
+            }
+        }
+    }
+}
+
+/// Writes all of `bytes` over TLS before `deadline`, then drains the ciphertext.
+priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (s: tls.io.Stream = move stream, at: u64 = 0) {
+        let blocked: bool = if at < bytes.len() {
+            let end = at + std.num.min<u64>(TLS_WRITE_CHUNK, bytes.len() - at)
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = s.write(bytes[at..end])
+            match flow {
+                .Moved { n } => {
+                    if n == 0 { break (.Tls { stream: next }, .Err(.Transport)) }
+                    continue(next, at + std.num.min<u64>(n, bytes.len() - at))
+                }
+                .Blocked => { s = next; true }
+                .Ended => break (.Tls { stream: next }, .Err(.Transport))
+                .Failed { .. } => break (.Tls { stream: next }, .Err(.Transport))
+            }
+        } else {
+            match s.flush() {
+                .Done => break (.Tls { stream: s }, .Ok(()))
+                .Pending => true
+                .Failed { .. } => break (.Tls { stream: s }, .Err(.Transport))
+            }
+        }
+        if blocked {
+            let w = wait_ready(s.borrow_fd(), std.sys.Interest.of(.Writable), deadline)
+            if w != .Ready { break (.Tls { stream: s }, .Err(wait_error(w))) }
+        }
+        continue(s, at)
+    }
+}
+
+/// `Wire.begin_reply` over `link`: one deadline for every line of the reply that starts now.
+priv fn link_begin_reply(link: Shared<Mutex<Link>>) needs { std.sys.Clock } {
+    let by = deadline_after(step_of(link))
+    link.with_mutex { l => l.reply_by = .Some(by) }
+}
+
+/// `Wire.line` over `link`: the next line, reading from the socket until one is whole, within the
+/// deadline of the reply it belongs to.
+priv fn link_line(link: Shared<Mutex<Link>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+    let began: Option<u64> = link.with_mutex { l => l.reply_by }
+    let deadline = reply_deadline(began, std.sys.Clock.now(), step_of(link))
+    loop {
+        let next: Result<Option<str>, vein.mail.Error> = link.with_mutex { l => try inbox_next_line(mut l.inbox) }
+        match next {
+            .Ok(.Some(text)) => return text
+            .Ok(.None) => {}
+            .Err(e) => fail e
+        }
+        let socket = take_socket(link)
+        let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+        let (back, result): (Socket, Result<(), vein.mail.Error>) = socket_read(move socket, mut chunk, deadline)
+        put_socket(link, move back)
+        if result is .Err(e) { fail e }
+        link.with_mutex { l => inbox_push(mut l.inbox, chunk.view_of()) }
+    }
+    ""
+}
+
+/// Reads some bytes into `chunk` before `deadline`, giving the socket back. The peer closing is
+/// `Transport`.
+priv fn socket_read(move socket: Socket, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move socket {
+        .Plain { fd } => {
+            let r = try plain_read(fd, mut chunk, deadline)
+            (.Plain { fd }, r)
+        }
+        .Tls { stream } => tls_read(move stream, mut chunk, deadline)
+        .Closed => (.Closed, .Err(.Transport))
+    }
+}
+
+/// Reads at least one byte from a plain socket before `deadline`.
+priv fn plain_read(fd: std.os.Fd, mut chunk: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut chunk, READ_CHUNK)?) } catch {
+            err => if err.is_interrupted() || would_block(err) { .None } else { fail .Transport }
+        }
+        match got {
+            .Some(0) => fail .Transport
+            .Some(_) => return
+            .None => {
+                let w = wait_ready(fd.borrow(), std.sys.Interest.of(.Readable), deadline)
+                if w != .Ready { fail wait_error(w) }
+            }
+        }
+    }
+}
+
+/// Reads at least one byte of plaintext over TLS before `deadline`.
+priv fn tls_read(move stream: tls.io.Stream, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (s: tls.io.Stream = move stream) {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut chunk)
+        match flow {
+            .Moved { .. } => break (.Tls { stream: next }, .Ok(()))
+            .Ended => break (.Tls { stream: next }, .Err(.Transport))
+            .Failed { .. } => break (.Tls { stream: next }, .Err(.Transport))
+            .Blocked => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let w = wait_ready(next.borrow_fd(), want, deadline)
+                if w != .Ready { break (.Tls { stream: next }, .Err(wait_error(w))) }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// `Wire.secure` over `link`: the TLS 1.3 client handshake on the plain socket, verifying the
+/// certificate for `host` against the system roots. Bytes already waiting in the inbox (sent
+/// in the clear past the STARTTLS reply) refuse the upgrade.
+priv fn link_secure(link: Shared<Mutex<Link>>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+    let clean: bool = link.with_mutex { l => inbox_is_empty(l.inbox) }
+    if !clean { fail .Transport }
+    let step_ns = step_of(link)
+    let deadline = deadline_after(step_ns)
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { _ => fail .Transport }
+    let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch { _ => fail .Transport }
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let drawn: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail .Transport }
+    let random = std.bytes.Bytes.from_vec(move drawn)
+    defer random.zeroize()
+    if random.len() != 32 { fail .Transport }
+    let _ = std.slice.copy_bytes(mut seed, random.view_of())
+    let socket = take_socket(link)
+    let fd: std.os.Fd = match move socket {
+        .Plain { fd } => fd
+        other => {
+            put_socket(link, move other)
+            fail .Transport
+        }
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let hs = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), now_ms, step_ns / 1_000_000 + 1)
+    let opened: Result<tls.io.Stream, vein.mail.Error> = loop (h: tls.io.Handshake = move hs) {
+        let step: Result<tls.io.Drive, tls.io.HandshakeError> = try h.drive(std.sys.Clock.now() / 1_000_000)
+        match move step {
+            .Err(.Timeout) => break .Err(.Timeout)
+            .Err(_) => break .Err(.Transport)
+            .Ok(.Open { stream }) => break .Ok(stream)
+            .Ok(.Waiting { hs: next }) => {
+                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                let w = wait_ready(next.borrow_fd(), want, deadline)
+                if w != .Ready {
+                    next.close()
+                    break .Err(wait_error(w))
+                }
+                continue(next)
+            }
+        }
+    }
+    match move opened {
+        .Ok(stream) => put_socket(link, .Tls { stream })
+        .Err(e) => fail e
+    }
+}
+
+/// One delivery over `Wire.Tcp`: a fresh message id and the wall-clock date, a connection, the
+/// conversation. Here because a private layer is provided only in its own file (Blood 0.0.22).
+priv fn deliver_over_tcp(config: Config, message: vein.mail.Message) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+    let id = message_id(message.from.email)?
+    let date = std.sys.Clock.wall()
+    provide { Wire.Tcp(config) } {
+        converse(config, message, id, date)?
+    }
+}
