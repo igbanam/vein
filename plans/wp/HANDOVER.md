@@ -55,3 +55,11 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - The owner asked for the wave 2a plan. It is at `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked): eighteen tasks, lead rulings P65 to P81, WP-20, WP-23 and WP-25 each in two parts, and the example app moved onto the real packages by hand as the wave's acceptance (WP-03b).
 - Probed before writing: `sql.sqlite` resolves as a test dependency of `vein.record` and an in-memory database runs there (P66); upstream gives an app no peer address (P78); `serve` can read neither its arguments nor the environment (P81).
 - Nothing is executed. Execution waits for the owner's review of the plan.
+
+## 2026-12-25 — wave 2a executed; waiting for the owner checkpoint
+
+- The owner approved the wave 2a plan and asked for execution (subagent-driven, lead-orchestrated). Pre-flight added P82 (`vein.job.perform_next`), P83 (`vein.model` edge for `vein.web.record`) and W2-4.
+- All 17 tasks merged into `wave-2a` (WP-20a/20b/21 record, WP-22/23a/23b/24 web, WP-25a/25b view, WP-26 assets, WP-27 jobs, WP-28/29 mail, WP-2C bridge, WP-2B testing, WP-03b the example app on the real packages). Each had a task review, security-sensitive ones a second security review, and most one fix round; every merge verified on the trunk.
+- Lead rulings W2-1 to W2-40 in the SDD ledger; seam changes made during execution: W2-21 (`Manifest.Embedded(Vec)`), W2-26 (`vein.html` edge), W2-30 (`run_jobs` needs), W2-32 (`finish_early`); contracts and design amended.
+- Exit: upstream symbols (134 added) and the baseline re-recorded; fuzz and memory gates pass; `blood update`: 0.0.22 current. Final whole-branch review in four parts (no Critical), one fix wave in four parts, one scoped re-review (clean after a lead correction to `plans/upstream.md`).
+- Trunk `wave-2a` at 29c21e3: check ok, lint 0, 1848/1848, pending 42, probes match. Not merged into `release`: waiting for the owner (D8).

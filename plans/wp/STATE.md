@@ -9,7 +9,7 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-Wave 2a (trunk `wave-2a`, cut from `release`): all 17 tasks are merged into `wave-2a`. The final whole-branch review is done: four parts (A web edge, B data, C output, D app/tools/docs), each "With fixes", no Critical. The final fix wave is in progress (rulings W2-31 to W2-38 in the ledger): four fixers on `w2/fix-fa` to `w2/fix-fd`, merged into `wave-2a` when each passes its gates. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
+Wave 2a (trunk `wave-2a`, cut from `release`, head 29c21e3): all 17 tasks, the exit bookkeeping (upstream symbols, baseline), the final whole-branch review (four parts, "With fixes", no Critical) and its one fix wave (four parts, rulings W2-31 to W2-40) are merged; the scoped re-review is clean after a lead correction. Gates green: check, lint 0, 1848/1848, pending 42, probes match; fuzz and memory gates pass; Blood 0.0.22 current. No worktrees or task branches remain. Waiting for the owner checkpoint (D8). Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
 ## 3. Briefs
 
@@ -17,7 +17,7 @@ Wave 2a (trunk `wave-2a`, cut from `release`): all 17 tasks are merged into `wav
 
 ## 4. Order of work
 
-Next: finish the fix wave and merge the four fix branches into `wave-2a`; then the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`) and start wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
+Next: the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`) and start wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 
@@ -48,6 +48,6 @@ Next: finish the fix wave and merge the four fix branches into `wave-2a`; then t
 - WP-11 brief: `MasterKey.from_secret` derivation (HKDF-SHA-256 planned, P54); `MasterKey` wipe-on-drop comment.
 - WP-12 brief: `Builder.lit` is public and unescaped — add a `vein check` flag outside `gen/`, as for `raw_trusted`.
 - WP-18 brief: `ValidateAttrs` `with:` (design 9.6 promises it; only a comment today).
-- WP-2A brief: `examples/blog` lacks the `// vein:migrations` and `// vein:layers` anchors (contracts 23).
 - LEAD before wave 2: naming consistency (`vein.job.WorkerConfig` vs `Config`; three wrapped-error styles); keyed-crypto rule does not follow `use` aliases; vein-check and vein-upstream parsers duplicated (P51); baseline capture cannot record non-`pub` service operations.
 - LEAD at the wave 1 upgrade: a rehearsal against an old toolchain shows "predates it; re-record" for symbols that toolchain never had; grant findings are Unrouted (LEAD routes them).
+- Wave 2a parked minors (W2-40; wave 2b): `vein.assets.build` leaves a `.tmp` when `close` fails, and its doc says an existing file keeps its mode (rename replaces it with 0644); `finish_early` doc says a request id up to 200 characters (64); the out-of-order migration check runs before the migrator lock; the 413 measures only a buffered body. Other wave 2a deferred minors are in `plans/wp/ledger.md` per WP.
