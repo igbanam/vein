@@ -109,3 +109,8 @@ Each guard removed alone; the named tests failed; the guard restored (tree clean
 - Change 4: `markdown` doc says raw HTML is shown as text and the result is sanitised with `Policy.basic`.
 - Change 5: private helper comments use `//` in `tags.blood`.
 - Hand-off for WP-25b: `Form.open` must apply the same same-site rule for its token field (W2-24).
+
+## Final review fixes
+
+- `cached` doc: a cached fragment must not hold `Form.open`, `button_to`, `csrf_meta_tags` or `javascript_importmap_tags` (per-visitor token, per-request nonce).
+- `javascript_importmap_tags` writes `import "application"` only when the import map has an `"application":` entry (two tests); doc says so.
