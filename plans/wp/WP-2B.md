@@ -87,3 +87,7 @@ remains.
 - The stale "pending until WP-2B" comments in `contract_tests.blood` are gone.
 - The two `is_https` single-flag mutants are equivalent: the jar refuses a `Secure` cookie set
   over plain http either way.
+
+## Final review fixes
+
+- Final review A 3: `Browser` sends `Origin: http://localhost` on every request but `GET` and `HEAD`; tested ("a post carries the site's origin and a get does not").
