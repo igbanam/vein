@@ -1,0 +1,160 @@
+namespace vein.mail
+
+/// The longest text `Address.parse` reads, in bytes. A longer text is refused before it is read.
+priv const ADDRESS_TEXT_MAX: u64 = 1_024
+
+/// The longest local part (RFC 5321), in bytes.
+priv const LOCAL_MAX: u64 = 64
+
+/// The longest domain (RFC 5321), in bytes.
+priv const DOMAIN_MAX: u64 = 255
+
+@derive(std.Json)
+pub struct Address {
+    pub email: str
+    pub name: str = ""
+}
+
+/// An address from `a@b.example`, `Name <a@b.example>` or `"Quoted, Name" <a@b.example>`.
+///
+/// Spaces and tabs around the text are ignored. In a quoted name, `\"` and `\\` stand for `"`
+/// and `\`. The email has exactly one `@`, a local part of 1 to 64 bytes and a domain of 1 to
+/// 255, and only printable ASCII outside `< > , ; " \ ( ) [ ] :` (so no space, control byte or
+/// non-ASCII byte: no SMTPUTF8). A display name holds no control byte; an unquoted one also no
+/// `" < > , ; @ \ ( ) [ ] :`. Anything else, and any text over 1 KiB, is
+/// `BadAddress { text: "" }`: a refused address is never repeated in an error (contracts 24).
+pub fn Address.parse(text: str) -> Address fails { Error } {
+    if text.len() > ADDRESS_TEXT_MAX { fail bad_address(text) }
+    let data = std.bytes.of_str(text)
+    let start: u64 = 0
+    let end = data.len()
+    while start < end && is_blank(at(data, start)) { start += 1 }
+    while end > start && is_blank(at(data, end - 1)) { end -= 1 }
+    if start == end { fail bad_address(text) }
+    if at(data, start) == '"' {
+        return parse_quoted(data, start, end) ?? fail bad_address(text)
+    }
+    let lt = start
+    while lt < end && at(data, lt) != '<' { lt += 1 }
+    if lt == end {
+        let email = span(data, start, end)
+        if !is_email(email) { fail bad_address(text) }
+        return Address { email: text_of_span(email) }
+    }
+    let name_end = lt
+    while name_end > start && is_blank(at(data, name_end - 1)) { name_end -= 1 }
+    let name = span(data, start, name_end)
+    if !is_bare_name(name) { fail bad_address(text) }
+    let .Some(email) = angle_email(data, lt, end) else { fail bad_address(text) }
+    Address { email: text_of_span(email), name: text_of_span(name) }
+}
+
+/// `"name" <email>` from `data[start..end]`, `start` on the opening quote.
+priv fn parse_quoted(data: [u8], start: u64, end: u64) -> Option<Address> {
+    let name = std.bytes.Bytes.new()
+    let i = start + 1
+    loop {
+        if i >= end { return .None }
+        let c = at(data, i)
+        if c == '"' { break }
+        if c == '\\' {
+            if i + 1 >= end { return .None }
+            name.push_byte(at(data, i + 1))
+            i += 2
+        } else {
+            name.push_byte(c)
+            i += 1
+        }
+    }
+    let lt = i + 1
+    while lt < end && is_blank(at(data, lt)) { lt += 1 }
+    if lt >= end || at(data, lt) != '<' { return .None }
+    let email = angle_email(data, lt, end)?
+    if !is_display_name(name.view_of()) { return .None }
+    let name_text = try { name.into_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(Address { email: text_of_span(email), name: name_text })
+}
+
+/// The email between `data[lt]` (a `<`) and the last byte before `end` (a `>`), when valid.
+priv fn angle_email(data: [u8], lt: u64, end: u64) -> Option<[u8]> {
+    if end < lt + 2 || at(data, end - 1) != '>' { return .None }
+    let email = span(data, lt + 1, end - 1)
+    if !is_email(email) { return .None }
+    .Some(email)
+}
+
+/// A refusal; it carries no part of `text`, which may be someone's address.
+priv fn bad_address(_text: str) -> Error {
+    .BadAddress { text: "" }
+}
+
+/// True when `a` would pass `Address.parse` as written: its email is valid and its name holds
+/// no control byte. `Message.encode` asks this of every address; a hand-built one is not trusted.
+priv fn is_valid_address(a: Address) -> bool {
+    is_email(std.bytes.of_str(a.email)) && is_display_name(std.bytes.of_str(a.name))
+}
+
+/// One `@`, a local part of 1 to 64 bytes, a domain of 1 to 255, and only allowed bytes.
+priv fn is_email(email: [u8]) -> bool {
+    let ats: u64 = 0
+    let at_index: u64 = 0
+    for i in 0..email.len() {
+        let c = at(email, i)
+        if c == '@' {
+            ats += 1
+            at_index = i
+        } else if !is_email_byte(c) {
+            return false
+        }
+    }
+    if ats != 1 { return false }
+    let local = at_index
+    let domain = email.len() - at_index - 1
+    local >= 1 && local <= LOCAL_MAX && domain >= 1 && domain <= DOMAIN_MAX
+}
+
+/// Printable ASCII other than the bytes that delimit or quote an address.
+priv fn is_email_byte(c: u8) -> bool {
+    if c <= 32 || c >= 127 { return false }
+    !(c == '<' || c == '>' || c == ',' || c == ';' || c == '"' || c == '\\' || c == '(' || c == ')' || c == '[' || c == ']' || c == ':')
+}
+
+/// A display name with no control byte.
+priv fn is_display_name(name: [u8]) -> bool {
+    for c in name {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// An unquoted display name: no control byte and none of the bytes that need quoting.
+priv fn is_bare_name(name: [u8]) -> bool {
+    if !is_display_name(name) { return false }
+    for c in name {
+        if c == '"' || c == '<' || c == '>' || c == ',' || c == ';' || c == '@' || c == '\\' || c == '(' || c == ')' || c == '[' || c == ']' || c == ':' { return false }
+    }
+    true
+}
+
+priv fn is_blank(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// `data[i]`, or 0 past the end.
+priv fn at(data: [u8], i: u64) -> u8 {
+    if i < data.len() { data[i] } else { 0 }
+}
+
+/// `data[from..to]` clamped to `data`.
+priv fn span(data: [u8], from: u64, to: u64) -> [u8] {
+    let hi = if to < data.len() { to } else { data.len() }
+    let lo = if from < hi { from } else { hi }
+    data[lo..hi]
+}
+
+/// Bytes as text; every caller cuts at ASCII bytes or character starts, so they are UTF-8.
+priv fn text_of_span(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_str() ?? ""
+}

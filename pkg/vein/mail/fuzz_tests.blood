@@ -1,0 +1,175 @@
+namespace vein.mail
+
+// Fuzz tests: `Address.parse` and `Message.encode`, fed pieces of address and header syntax
+// mixed with raw text.
+
+/// A piece of address syntax, or raw text.
+priv fn draw_address_piece(mut t: std.Tape, mut out: str) {
+    let k = t.pick(14)
+    if k == 0 { out.push("<") }
+    else if k == 1 { out.push(">") }
+    else if k == 2 { out.push("\"") }
+    else if k == 3 { out.push("\\") }
+    else if k == 4 { out.push("@") }
+    else if k == 5 { out.push(" ") }
+    else if k == 6 { out.push("\r\n") }
+    else if k == 7 { out.push(",") }
+    else if k == 8 { out.push("a@b.example") }
+    else if k == 9 { out.push("Ada ") }
+    else if k == 10 { out.push("Bcc: ") }
+    else if k == 11 { out.push("é") }
+    else { out.push(t.utf8(12)) }
+}
+
+/// Text made of address pieces.
+priv fn draw_address_text(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 16)
+    for _ in 0..n { draw_address_piece(mut t, mut out) }
+    out
+}
+
+/// An address, valid or not.
+priv fn draw_address(mut t: std.Tape) -> Address {
+    if t.bool() {
+        return Address { email: "ada@b.example", name: draw_address_text(mut t) }
+    }
+    Address { email: draw_address_text(mut t), name: draw_address_text(mut t) }
+}
+
+/// Header-ish text: line breaks, colons, encoded-word markers and raw text.
+priv fn draw_field(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(10)
+        if k == 0 { out.push("\r\n") }
+        else if k == 1 { out.push("\n") }
+        else if k == 2 { out.push("\r") }
+        else if k == 3 { out.push(": ") }
+        else if k == 4 { out.push("=?UTF-8?B?") }
+        else if k == 5 { out.push(".") }
+        else if k == 6 { out.push("Bcc") }
+        else { out.push(t.utf8(20)) }
+    }
+    out
+}
+
+/// True when every CR in `bytes` is followed by LF and every LF follows a CR.
+priv fn has_only_crlf(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == '\r' && (i + 1 >= bytes.len() || bytes[i + 1] != '\n') { return false }
+        if c == '\n' && (i == 0 || bytes[i - 1] != '\r') { return false }
+    }
+    true
+}
+
+/// A parse either gives an address `encode` accepts or refuses with `BadAddress`.
+priv fn is_sound_outcome(r: Result<Address, Error>) -> bool {
+    match r {
+        .Ok(a) => is_valid_address(a)
+        .Err(e) => e is .BadAddress { .. }
+    }
+}
+
+test "fuzz: Address.parse never traps" (seed: u64, mut t: std.Tape) {
+    let text = draw_address_text(mut t)
+    assert is_sound_outcome(try Address.parse(text))
+}
+
+/// A message whose every field is drawn from the tape.
+priv fn draw_header_name(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(4)
+        if k == 0 { out.push("-") }
+        else if k == 1 { out.push("Bcc") }
+        else if k == 2 { out.push("X") }
+        else { out.push("a1") }
+    }
+    out
+}
+
+priv fn draw_message(mut t: std.Tape) -> Message {
+    let m = Message {
+        from: draw_address(mut t)
+        to: t.vec(3) { mut t => draw_address(mut t) }
+        cc: t.vec(2) { mut t => draw_address(mut t) }
+        bcc: t.vec(2) { mut t => draw_address(mut t) }
+        subject: draw_field(mut t)
+        text: if t.bool() { .Some(draw_field(mut t)) } else { .None }
+        html: if t.bool() { .Some(draw_field(mut t)) } else { .None }
+        attachments: t.vec(2) { mut t => Attachment { filename: draw_field(mut t), content_type: draw_field(mut t), bytes: t.bytes(40), inline: t.bool() } }
+        headers: t.vec(3) { mut t => Header { name: draw_header_name(mut t), value: draw_field(mut t) } }
+    }
+    if t.bool() { m.reply_to = .Some(draw_address(mut t)) }
+    m
+}
+
+/// `a` with a valid email and its name's control bytes dropped.
+priv fn made_valid(a: Address) -> Address {
+    Address { email: "ada@b.example", name: without_controls(a.name) }
+}
+
+/// True when `bytes` are ASCII, CRLF-only, no line is over 998 bytes or starts with `.`, no
+/// header line is named `Bcc`, and no quoted-printable body line passes 76 characters.
+priv fn is_sendable(bytes: [u8]) -> bool {
+    if !has_only_crlf(bytes) { return false }
+    for b in bytes {
+        if b >= 128 { return false }
+    }
+    // Header lines may be long; a body line (base64 or quoted-printable) holds at most 76.
+    let in_header = true
+    for line in lines_of(bytes) {
+        if line.is_empty() { in_header = false }
+        else if line.starts_with("--") { in_header = true }
+        else if !in_header && line.len() > 76 { return false }
+        if line.len() > 998 || line.starts_with(".") { return false }
+        if in_header && std.text.ascii_lower_str(line).starts_with("bcc:") { return false }
+    }
+    true
+}
+
+// `Message.encode` itself cannot run under the tape engine on 0.0.22: `vein.mime`'s boundary
+// uses `std.enc.push_hex`, which the VM refuses as a host effect (plans/upstream.md). The
+// builders it runs before `vein.mime` are fuzzed here; the whole of `encode` is driven by the
+// same draws in the native property below.
+test "fuzz: the header and body builders never trap" (seed: u64, mut t: std.Tape) {
+    let m = draw_message(mut t)
+    let _ = try check_addresses(m)
+    let _ = address_list(m.to)
+    for h in m.headers {
+        if is_custom_header_allowed(h) { let _ = custom_value(h.value) }
+    }
+    let _ = body_entity(m)
+    let _ = is_message_id(draw_field(mut t))
+    if (try finish(t.bytes(200))) is .Ok(out) {
+        assert !lines_of(out).any { line => line.starts_with(".") }
+    }
+}
+
+test "encode never traps on arbitrary field text and never writes a bare CR or LF in a header" {
+    let ok: u64 = 0
+    verify.property(seed: 28, trials: 3000) { mut t =>
+        let m = draw_message(mut t)
+        // Most draws keep the addresses valid, so the rest of the message reaches the encoder.
+        if t.pick(4) != 0 {
+            m.from = made_valid(m.from)
+            m.to = [made_valid(m.from)]
+            m.cc = []
+            m.bcc = []
+            m.reply_to = .None
+        }
+        let id = if t.pick(4) != 0 { "<seed@b.example>" } else { draw_field(mut t) }
+        match try m.encode(id, date()) {
+            .Ok(bytes) => {
+                ok += 1
+                is_sendable(bytes)
+            }
+            .Err(_) => true
+        }
+    }
+    assert ok * 2 > 3000
+}

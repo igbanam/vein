@@ -104,3 +104,13 @@ Ready to file.
   `""` and the scheme is `http`. With it non-empty, `X-Forwarded-For` is read right to left skipping
   trusted entries and `X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while
   directly exposed can be lied to; generated deploys sit behind a proxy (design D2).
+
+## `std.enc.push_hex` is refused by the tape (VM) engine (WP-28)
+
+- Blood 0.0.22.
+- Reproduction: `test "fuzz: x" (seed: u64, mut t: std.Tape) { let s = "x"; std.enc.push_hex(mut s, t.bytes(5), 0); assert s.len() >= 1 }`,
+  then `blood test --fuzz 1s -k fuzz <dir>`: refused, "host effects require native execution".
+  `std.crypto.sha256`, `std.enc.base64_str`, `Vec.sort` and `Bytes.push_u64_be` run.
+- Vein: `vein.mime.Entity.encode_into` picks boundaries with `push_hex`, so no tape test can call
+  it (`vein.mail`'s `Message.encode` among them). `vein.mail` fuzzes its own builders and drives
+  the whole encoder through a native 3000-trial `verify.property` instead.
