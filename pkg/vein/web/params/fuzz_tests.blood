@@ -1,0 +1,74 @@
+namespace vein.web
+
+// Fuzz tests of the parameter parsers. The tape VM refuses upstream's request reader paths that
+// carry host effects, so these drive the collectors and the tree directly.
+
+/// Text built from pieces of the bracket grammar, or arbitrary bytes.
+priv fn drawn_query(mut t: std.Tape) -> Vec<u8> {
+    if t.bool() {
+        return t.bytes(512)
+    }
+    let pieces: Vec<str> = ["post", "[", "]", "title", "views", "published", "summary", "tags", "comments", "cover", "0", "7", "body", "%5B", "%5D", "=", "&", "+", "%FF", "%", "%2", ".", "s3cr3t", "a", "[]"]
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 64)
+    for i in 0..n {
+        out.push_str(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "")
+    }
+    out.into_vec()
+}
+
+/// Limits from the tape, small enough to be reached.
+priv fn drawn_limits(mut t: std.Tape) -> ParamLimits {
+    ParamLimits { max_depth: t.uint_span(0, 9), max_keys: t.uint_span(0, 40), max_bytes: t.uint_span(0, 4_096) }
+}
+
+test "fuzz: a query string of arbitrary bytes never traps" (seed: u64, mut t: std.Tape) {
+    let query = drawn_query(mut t)
+    let limits = drawn_limits(mut t)
+    let .Ok(tree) = try query_tree(query, limits) else { return }
+    let lines = tree_lines(tree)
+    assert lines.len() + tree.conflicts.len() <= limits.max_keys
+}
+
+test "fuzz: a multipart body of arbitrary bytes never traps" (seed: u64, mut t: std.Tape) {
+    let body = std.bytes.Bytes.new()
+    if t.bool() {
+        body.push_bytes(t.bytes(1_024))
+    } else {
+        let parts = t.uint_span(0, 6)
+        for i in 0..parts {
+            body.push_str("--XyZzy\r\nContent-Disposition: form-data; name=\"")
+            body.push_bytes(drawn_query(mut t))
+            body.push_str("\"")
+            if t.bool() {
+                body.push_str("; filename=\"")
+                body.push_str(t.utf8(12))
+                body.push_str("\"")
+            }
+            body.push_str("\r\n\r\n")
+            body.push_bytes(t.bytes(64))
+            body.push_str("\r\n")
+        }
+        if t.bool() {
+            body.push_str("--XyZzy--\r\n")
+        }
+    }
+    let limits = drawn_limits(mut t)
+    let pairs: Vec<Pair> = []
+    let .Ok(_) = try collect_multipart(body.view_of(), "XyZzy", mut pairs, limits) else { return }
+    assert pairs.len() <= limits.max_keys
+    let tree = build_tree(pairs)
+    let _ = tree_lines(tree)
+}
+
+test "fuzz: decoding into PostParams never traps" (seed: u64, mut t: std.Tape) {
+    let query = drawn_query(mut t)
+    let .Ok(tree) = try query_tree(query, ParamLimits {}) else { return }
+    let issues: Vec<str> = []
+    let p: PostParams = Params.decode(tree, "post", mut issues)
+    let _ = p.title.len()
+    for issue in issues {
+        // An issue names a path; only a key could carry the marker, never a value.
+        assert issue.contains(": ")
+    }
+}
