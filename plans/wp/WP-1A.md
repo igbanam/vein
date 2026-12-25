@@ -113,3 +113,47 @@ The `fuzz:` test cannot run under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood tes
 (`allocator checks require native execution`: tape tests run on the VM). This is the friction
 WP-11 recorded in `plans/upstream.md` on the trunk; the other 57 tests run and pass under the
 allocator checks.
+
+## Final fix wave (FB)
+
+### `apply_edit` once across interleaved edits
+
+Before, the block counted as present only when it stood directly above the anchor, so insert A,
+then insert B at the same anchor, then re-apply A added A a second time (interleaved
+generators). Rule chosen: the block is present when its lines stand together, in order, anywhere
+in the anchor's block. The anchor's block is the lines above the anchor up to (not including)
+the nearest non-blank line whose indentation does not start with the anchor's, or the start of
+the file. Every edit at an anchor inserts inside that block (its lines carry the anchor's
+indentation or are blank), so every earlier insert at the anchor is still inside it.
+
+Ruling: the window is the anchor's indentation block, not "lines earlier edits produced" — the
+text does not record which lines an edit wrote, and the block contains all of them — cost if
+wrong: a block that a person wrote by hand inside the same block counts as present and is not
+inserted again (idempotence over duplication); for an anchor at column 0 the window is the whole
+file above it.
+
+Tests: the interleaved case (one line and several lines with a blank line), a block whose lines
+are split up (inserted again), an identical line in another `service` (does not count). Gate 7:
+going back to "directly above" fails the two interleaved tests; making the window the whole
+file fails the "outside the anchor's block" test.
+
+### Deferred minors
+
+- A CRLF file whose anchor is the last line with no newline: the inserted lines take CR from the
+  line before the anchor (`line_ending`).
+- `edit.anchor` is trimmed before matching; an anchor that is empty once trimmed is
+  `AnchorMissing` (it would otherwise match every blank line).
+
+### Reserved words: `let` names
+
+Checked again at 0.0.22 in a scratch workspace (deleted afterwards): `let <w> = 1` and
+`pub fn f(<w>: i64) -> i64 { 1 }` for the 64 lexer words plus `Self`, with
+`blood check --all-errors`. Refused as a `let` name but accepted as a parameter: `is`,
+`provide`, `try`. Refused in both positions but missing from the first list: `recur`. All four
+are added (30 words). `true`/`false` parse as `let` patterns (refused later as
+`untyped_literal`) and were already reserved. `Self` was not refused as a parameter in this run;
+it stays reserved because a type or field named `Self` cannot work.
+
+Ruling: the reserved list is the words 0.0.22 refuses as a parameter name or a `let` name —
+generated code binds field names in both positions — cost if wrong: a field named `try`, `is`,
+`provide` or `recur` that once passed is now `BadField`.
