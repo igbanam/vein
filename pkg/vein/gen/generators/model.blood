@@ -1,0 +1,206 @@
+namespace vein.gen
+
+/// A model the generators may write: the app's package name, the model's names, its checked
+/// fields in the order given, and the version of the migration that creates its table. Built
+/// only by `model_spec`; `resource` and `scaffold` (Task 6) start from one too.
+priv struct ModelSpec {
+    app: str
+    names: Names
+    fields: Vec<Field>
+    version: i64
+}
+
+/// Checks a model before anything is planned, in this order: the app name (`app_name`), the
+/// version (`check_version`), the model name (`names_of`, and `BadName { name }` when its plural
+/// equals its singular, ruling W1-21: such a model could not be routed), then the fields. Fields:
+/// none at all is `BadField { text: "" }`; each must read back the same through `Field.parse`
+/// (so a name, kind or `references` that `parse` would not give is refused), have a kind in the
+/// kind table (`decimal` and `date` are refused, ruling P96), name a reference whose plural
+/// singularises back to it (`Table.references` names the column from the singular), and store in
+/// a column no earlier field uses. A refused field is `BadField { text: field_text(field) }`.
+priv fn model_spec(app: str, name: str, fields: [Field], version: i64) -> ModelSpec fails { Error } {
+    let package = app_name(app)?
+    check_version(version)?
+    let names = names_of(name)?
+    if names.plural == names.singular {
+        fail .BadName { name: name.clone() }
+    }
+    if fields.is_empty() {
+        fail .BadField { text: "" }
+    }
+    let checked: Vec<Field> = []
+    let columns: Vec<str> = []
+    for field in fields {
+        let text = field_text(field)
+        let parsed = try Field.parse(text)
+        if parsed is .Ok(f) {
+            if !same_field(f, field) {
+                fail .BadField { text: text.clone() }
+            }
+            let _ = kind_row(f)?
+            if f.kind == "references" && vein.inflect.singularize(vein.inflect.pluralize(f.name)) != f.name {
+                fail .BadField { text: text.clone() }
+            }
+            let column = column_name(f)
+            if columns.contains(column) {
+                fail .BadField { text: text.clone() }
+            }
+            columns.push(column)
+            checked.push(f)
+        } else {
+            fail .BadField { text: text.clone() }
+        }
+    }
+    ModelSpec { app: package, names, fields: checked, version }
+}
+
+/// A migration version the tool may write: above 1, which is the job queue's migration in every
+/// new app. Anything else is `BadName { name: "<version>" }`.
+priv fn check_version(version: i64) fails { Error } {
+    if version <= 1 {
+        fail .BadName { name: "$version" }
+    }
+}
+
+// Whether two fields say the same thing.
+priv fn same_field(a: Field, b: Field) -> bool {
+    a.name == b.name && a.kind == b.kind && a.nullable == b.nullable && a.references == b.references
+}
+
+/// The plan for a checked model: the model file, the migration that creates its table, the line
+/// that adds that migration at `// vein:migrations`, a note to migrate, and a note per reference
+/// naming the table it needs (a pure generator cannot see the app's tables; an insert into a
+/// table whose referenced table is missing fails).
+priv fn model_plan(spec: ModelSpec) -> Plan {
+    let notes: Vec<str> = ["run `vein db migrate` to create the ${spec.names.plural} table"]
+    let one = spec.names.singular.replace("_", " ")
+    for f in spec.fields {
+        if f.kind == "references" {
+            notes.push("${spec.names.plural}.${column_name(f)} references the ${vein.inflect.pluralize(f.name)} table: a $one cannot be stored until that table exists")
+        }
+    }
+    Plan {
+        files: [model_file(spec), create_migration_file(spec)],
+        edits: [migrations_edit(spec.version)],
+        notes,
+    }
+}
+
+/// `app/models/<singular>.blood`: the model, its draft and patch, `Normalize` for the draft, and
+/// the companions `create`, `patch`, `destroy` and `newest_first`.
+priv fn model_file(spec: ModelSpec) -> File {
+    File { path: "app/models/${spec.names.singular}.blood", contents: model_text(spec) }
+}
+
+// The model file's text.
+priv fn model_text(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let one = spec.names.singular.replace("_", " ")
+    let named = "@vein.model.Named(singular: \"${spec.names.singular}\", plural: \"${spec.names.plural}\")\n"
+    let out = "// The $one model, written by `vein generate`.\nnamespace ${spec.app}\n\n"
+    out.push("/// A stored ${one}.\n")
+    out.push("@derive(${copy_mark(spec)}sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)\n")
+    out.push("@sql.Table(name: \"${spec.names.plural}\")\n")
+    out.push(named)
+    out.push("pub struct ${t} {\n    pub id: i64\n")
+    for f in spec.fields {
+        let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
+        if f.kind == "time" {
+            out.push("    @sql.Table(sql_type: \"BIGINT\")\n")
+        }
+        out.push("    pub ${column_name(f)}: ${row.blood_type}\n")
+    }
+    out.push("    @sql.Table(sql_type: \"BIGINT\")\n    pub created_at: vein.record.Time\n")
+    out.push("    @sql.Table(sql_type: \"BIGINT\")\n    pub updated_at: vein.record.Time\n}\n\n")
+    out.push(draft_text(spec, t, one, named))
+    out.push(patch_text(spec, t))
+    out.push(companions_text(t, one))
+    out
+}
+
+// `Copy, ` when every field of the model, its draft and its patch copies (no `str`, `json` or
+// `bytes` field), else nothing: lint flags a struct of copying values left unmarked.
+priv fn copy_mark(spec: ModelSpec) -> str {
+    for f in spec.fields {
+        if f.kind == "str" || f.kind == "json" || f.kind == "bytes" {
+            return ""
+        }
+    }
+    "Copy, "
+}
+
+// Whether a field must be present: a field that is not nullable and holds text (`str`, `json`).
+priv fn needs_presence(f: Field) -> bool {
+    !f.nullable && (f.kind == "str" || f.kind == "json")
+}
+
+// The draft struct.
+priv fn draft_text(spec: ModelSpec, t: str, one: str, named: str) -> str {
+    let out = "/// The fields a visitor sends to create a $one, under the `${spec.names.singular}` key of a form. It also answers\n"
+    out.push("/// `Named` and `Fields` as a $one, so a form can be shown again with what was typed.\n")
+    out.push("@derive(${copy_mark(spec)}vein.record.Draft, vein.model.Validate, vein.web.Params, vein.model.Named, vein.model.Fields)\n")
+    out.push(named)
+    out.push("pub struct ${t}Draft {\n")
+    for f in spec.fields {
+        let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
+        if needs_presence(f) {
+            out.push("    @vein.model.Validate(presence: true)\n")
+        }
+        if f.kind == "time" {
+            out.push("    // Nanoseconds since the epoch (`vein.record.Time.ns`).\n")
+        }
+        out.push("    pub ${column_name(f)}: ${row.draft_type}\n")
+    }
+    out.push("}\n\n")
+    out
+}
+
+// The patch struct and its `Validate`: hand-written when a field must be present (the deriver
+// does not look through `std.FieldPatch` on 0.0.22), derived when there is no rule to check.
+priv fn patch_text(spec: ModelSpec, t: str) -> str {
+    let rules: Vec<str> = []
+    for f in spec.fields {
+        if needs_presence(f) {
+            let c = column_name(f)
+            rules.push("        if x.$c is .Set(v) { errors.presence(\"$c\", v) }\n")
+        }
+    }
+    let out = "/// The fields an update changes; a field left `Unchanged` keeps its value.\n"
+    let validate = if rules.is_empty() { ", vein.model.Validate" } else { "" }
+    out.push("@derive(${copy_mark(spec)}sql.Patch$validate)\n")
+    out.push("pub struct ${t}Patch {\n")
+    for f in spec.fields {
+        let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
+        out.push("    pub ${column_name(f)}: std.FieldPatch<${row.blood_type}> = .Unchanged\n")
+    }
+    out.push("}\n\n")
+    if !rules.is_empty() {
+        out.push("// `vein.model.Validate` is not derived through `std.FieldPatch` on Blood 0.0.22, so the patch's\n")
+        out.push("// rules are written here: the draft's rules, for the fields the patch sets.\n")
+        out.push("impl vein.model.Validate for ${t}Patch {\n")
+        out.push("    fn validate(x: ${t}Patch, mut errors: vein.model.Errors) {\n")
+        for r in rules { out.push(r) }
+        out.push("    }\n}\n\n")
+    }
+    out
+}
+
+// `Normalize` for the draft and the model's companions (contracts 11).
+priv fn companions_text(t: str, one: str) -> str {
+    let out = "// Write `normalize` here to trim or fold a field before the draft is checked.\n"
+    out.push("impl vein.model.Normalize for ${t}Draft {}\n\n")
+    out.push("/// Stores `draft`, normalised; `Invalid` when it breaks a rule, and then nothing is written.\n")
+    out.push("pub fn ${t}.create(move draft: ${t}Draft) -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    out.push("    vein.model.Normalize.normalize(mut draft)\n")
+    out.push("    vein.record.create<${t}, ${t}Draft>(draft)?\n}\n\n")
+    out.push("/// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.\n")
+    out.push("pub fn ${t}.patch(row: ${t}, move changes: ${t}Patch) -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    out.push("    vein.record.patch<${t}, ${t}Patch>(row, changes)?\n}\n\n")
+    out.push("/// Deletes `row`; `NotFound` when it is already gone.\n")
+    out.push("pub fn ${t}.destroy(row: ${t}) needs { sql.Db } fails { vein.record.Error } {\n")
+    out.push("    vein.record.destroy<${t}>(row)?\n}\n\n")
+    out.push("/// Every $one, newest first: by `created_at`, then by `id`, both descending.\n")
+    out.push("pub fn ${t}.newest_first() -> vein.record.Relation<${t}> {\n")
+    out.push("    vein.record.all<${t}>().order(sql.desc(${t}.c().created_at)).order(sql.desc(${t}.pk()))\n}\n")
+    out
+}
