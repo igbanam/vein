@@ -1,0 +1,98 @@
+namespace vein.testing
+
+// A job that enqueues `left` more after itself.
+@derive(Copy, std.Json)
+priv struct Chain {
+    pub left: i64
+}
+
+// A job that always enqueues another.
+@derive(Copy, std.Json)
+priv struct Echo {
+    pub n: i64
+}
+
+test "running the queue runs what the jobs enqueue too" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Chain { left: 1 })?
+        let ran = run_jobs { move job: Chain, mut _steps =>
+            if job.left > 0 {
+                let _ = vein.job.enqueue(Chain { left: job.left - 1 })?
+            }
+        }?
+        assert ran == 2
+    }
+}
+
+test "running the queue reads every queue a pending job names" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Chain { left: 0 })?
+        vein.job.enqueue(Chain { left: 0 }, vein.job.Options { queue: "mailers" })?
+        let ran = run_jobs { move _job: Chain, mut _steps => {} }?
+        assert ran == 2
+        assert vein.job.Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "an empty queue runs nothing" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        let ran = run_jobs { move _job: Chain, mut _steps => {} }?
+        assert ran == 0
+    }
+}
+
+test "jobs that enqueue for ever are stopped" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        vein.job.enqueue(Echo { n: 1 })?
+        let stopped: Option<vein.job.Error> = .None
+        let _: u64 = run_jobs { move job: Echo, mut _steps =>
+            let _ = vein.job.enqueue(Echo { n: job.n })?
+        } catch {
+            e => {
+                stopped = .Some(e)
+                0u64
+            },
+        }
+        assert stopped is .Some(.Failed { .. })
+    }
+}
+
+test "sent mail is what the memory delivery kept" {
+    provide { vein.mail.Delivery.Memory } {
+        let m = vein.mail.Message {
+            from: vein.mail.Address { email: "app@example.com" }
+            to: [vein.mail.Address { email: "ada@example.com", name: "Ada" }]
+            subject: "Welcome"
+        }
+        vein.mail.Delivery.deliver(m)?
+        let got = sent()
+        assert got.len() == 1
+        assert got.get_view(0) is .Some(m) && m.subject == "Welcome"
+    }
+}
+
+// The failure a failing job raises.
+@derive(Copy, Eq, Show)
+priv enum Boom {
+    Boom,
+}
+
+priv fn explode(move _job: Chain, mut _steps: vein.job.Steps) fails { Boom } {
+    fail Boom.Boom
+}
+
+test "a failing job's failure passes through, and the job is pending again" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        let _ = vein.job.enqueue(Chain { left: 0 })?
+        let boomed: bool = false
+        let _: u64 = run_jobs(explode) catch {
+            Boom.Boom => {
+                boomed = true
+                0u64
+            },
+            _ => ?,
+        }
+        assert boomed
+        assert vein.job.Queue.MemoryControl.pending().len() == 1
+    }
+}

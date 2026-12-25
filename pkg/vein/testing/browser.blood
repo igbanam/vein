@@ -2,38 +2,419 @@ namespace vein.testing
 
 /// A request session over the app under test: keeps cookies, follows redirects and submits
 /// forms, so a test reads like a visit.
+///
+/// The browser's site is `http://localhost`. Each request sends the jar's cookies for its path
+/// and stores every `Set-Cookie` it gets back by the jar's own rules, so a `Secure` cookie is
+/// not sent back over this plain site, as in a real browser. Nothing is added to a request: no
+/// CSRF token, no `_method`; a form's hidden fields carry those when the page has them.
 pub struct Browser {
     priv jar: http.CookieJar
     priv last: Option<Reply>
+    // The path of the last request, without its query: where a form with no action goes.
+    priv at: str
 }
 
-// pending: WP-2B
+/// The host the browser's site answers as.
+priv const SITE_HOST: str = "localhost"
+
+/// The site's origin, as a `Location` or a form `action` may spell it.
+priv const SITE_ORIGIN: str = "http://localhost"
+
+/// The `Content-Type` of a posted form.
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+/// A browser with an empty jar and no reply yet.
 pub fn Browser.new() -> Browser needs { std.sys.Random } fails { std.sys.IoError } {
-    assert false
-    Browser { jar: http.CookieJar.new()?, last: .None }
+    Browser { jar: http.CookieJar.new()?, last: .None, at: "/" }
 }
 
-// pending: WP-2B
+/// Requests `target` (a path, with a query if any) with `GET`.
 pub fn Browser.get(mut b: Browser, target: str) -> Reply needs { http.App, std.sys.Clock } {
-    assert false
-    Reply { status: 0, body: "", headers: [] }
+    visit(mut b, .Get, target, "", false)
 }
 
-// pending: WP-2B
+/// Posts `form` to `target`, URL-encoded, in the order given. It adds nothing: a test of the
+/// CSRF check posts without a token on purpose.
 pub fn Browser.post(mut b: Browser, target: str, form: [(str, str)]) -> Reply needs { http.App, std.sys.Clock } {
-    assert false
-    Reply { status: 0, body: "", headers: [] }
+    visit(mut b, .Post, target, form_encode(form), true)
 }
 
 /// Fill and submit the form matching `form_css` on the last reply, including its hidden fields.
-// pending: WP-2B
+///
+/// The first form `form_css` matches is read as a browser would: every named, enabled `input`
+/// except unchecked check boxes and radio buttons and the button types (`submit`, `button`,
+/// `reset`, `image`) and `file`; for each `select`, its last `option` marked `selected`, else
+/// its first `option` (a `select` with no option sends nothing); each `textarea`'s text, less
+/// one leading newline. `button` elements are left out. `fields` are applied as `with_fields`
+/// says: a name the form has takes the first value given (further values follow it), a name it
+/// lacks is appended once per pair. The pairs go to the
+/// form's `action` (the last request's path when it has none; an action on another site is not
+/// followed) by its `method`: `get` puts them in the query in place of the action's own, anything
+/// else posts them URL-encoded.
+///
+/// No matching form answers `Reply { status: 0, body: "no form matches <css>" }`; an action on
+/// another site answers status 0 with `form action leaves the site`.
 pub fn Browser.submit(mut b: Browser, form_css: str, fields: [(str, str)]) -> Reply needs { http.App, std.sys.Clock } {
-    assert false
-    Reply { status: 0, body: "", headers: [] }
+    let page = match b.last {
+        .Some(r) => r.body.clone(),
+        .None => "",
+    }
+    let .Some(form) = read_form(page, form_css) else {
+        return refusal("no form matches ${form_css}")
+    }
+    let pairs = with_fields(form.pairs, fields)
+    let action = if form.action.is_empty() { b.at.clone() } else { form.action.clone() }
+    let .Some(target) = site_target(action, b.at) else {
+        return refusal("form action leaves the site")
+    }
+    if form.get {
+        let encoded = form_encode(pairs)
+        let path = path_of(target)
+        let full = if encoded.is_empty() { path } else { "${path}?${encoded}" }
+        visit(mut b, .Get, full, "", false)
+    } else {
+        visit(mut b, .Post, target, form_encode(pairs), true)
+    }
 }
 
-// pending: WP-2B
+/// Requests the `Location` of the last reply when it is a 3xx to this site, with `GET`; answers
+/// the last reply again otherwise (a 3xx to another site, or not a 3xx). One step: a test that
+/// expects a chain calls it again. With no reply yet it answers status 0 and `nothing to follow`.
 pub fn Browser.follow(mut b: Browser) -> Reply needs { http.App, std.sys.Clock } {
-    assert false
-    Reply { status: 0, body: "", headers: [] }
+    let .Some(last) = b.last.clone() else {
+        return refusal("nothing to follow")
+    }
+    let .Some(location) = last.redirect() else {
+        return last
+    }
+    match site_target(location, b.at) {
+        .Some(target) => visit(mut b, .Get, target, "", false),
+        .None => last,
+    }
+}
+
+/// Sends one request through `http.call` with the jar's cookies, keeps every `Set-Cookie` it
+/// gets back, and remembers the reply and the path.
+priv fn visit(mut b: Browser, method: http.Method, target: str, body: str, form: bool) -> Reply
+    needs { http.App, std.sys.Clock }
+{
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let path = path_of(target)
+    let headers = std.text.with_capacity(64)
+    if b.jar.cookie_header(SITE_HOST, path, false, now) is .Some(cookies) {
+        headers.push("Cookie: ")
+        headers.push(cookies)
+        headers.push("\r\n")
+    }
+    if form {
+        headers.push("Content-Type: ")
+        headers.push(FORM_TYPE)
+        headers.push("\r\n")
+    }
+    let reply = reply_of(http.call(method, target, headers, body))
+    for value in header_values(reply, "Set-Cookie") {
+        let _ = b.jar.store_set_cookie(SITE_HOST, path, false, value, now)
+    }
+    b.at = path
+    b.last = .Some(reply.clone())
+    reply
+}
+
+/// `target` without its query or fragment.
+priv fn path_of(target: str) -> str {
+    let end = std.text.find_byte_from(target, 0, |c: u8| -> bool { c == '?' || c == '#' }) ?? target.len()
+    let .Some(path) = std.text.get_view(target, 0, end) else { return target.clone() }
+    path.to_owned()
+}
+
+/// The path on this site that `link` names, read against the path `at`; `.None` for a link to
+/// another site. `http://localhost` and absolute paths are this site; `//host` and `/\host` are
+/// not (a browser reads both as another host); a link with a scheme is not; any other link is
+/// relative to the folder of `at`.
+priv fn site_target(link: str, at: str) -> Option<str> {
+    if std.text.starts_with(link, SITE_ORIGIN) {
+        let rest: str = match std.text.get_view(link, SITE_ORIGIN.len(), link.len()) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        if rest.is_empty() {
+            return .Some("/")
+        }
+        if !std.text.starts_with(rest, "/") {
+            return .None
+        }
+        return site_target(rest, at)
+    }
+    if std.text.starts_with(link, "//") || std.text.starts_with(link, "/\\") {
+        return .None
+    }
+    if std.text.starts_with(link, "/") {
+        return .Some(link.clone())
+    }
+    if has_scheme(link) {
+        return .None
+    }
+    let cut = match try std.text.rfind(at, "/") {
+        .Ok(i) => i + 1,
+        .Err(_) => 0,
+    }
+    let folder = std.text.get_view(at, 0, cut) ?? ""
+    if std.text.starts_with(folder, "/") {
+        .Some("${folder}${link}")
+    } else {
+        .Some("/${folder}${link}")
+    }
+}
+
+/// Whether `link` starts with a URL scheme: a `:` before any `/`, `?` or `#`.
+priv fn has_scheme(link: str) -> bool {
+    let end = std.text.find_byte_from(link, 0, |c: u8| -> bool { c == ':' || c == '/' || c == '?' || c == '#' }) ?? link.len()
+    end < link.len() && link.byte(end) == ':'
+}
+
+/// `pairs` URL-encoded as `application/x-www-form-urlencoded`, in order.
+priv fn form_encode(pairs: [(str, str)]) -> str {
+    let out = std.text.with_capacity(64)
+    let first = true
+    for (name, value) in pairs {
+        if !first {
+            out.push("&")
+        }
+        first = false
+        std.enc.push_percent(mut out, name, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    out
+}
+
+/// The pairs a form collected with `fields` applied. A name the form has: every control of that
+/// name takes the first value given for it, and the further values given for it follow the last
+/// such control, in the order given. A name the form lacks: every pair given with it is appended,
+/// in the order given, so `[("tag[]", "a"), ("tag[]", "b")]` sends both.
+priv fn with_fields(pairs: Vec<(str, str)>, fields: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    for (name, value) in pairs {
+        at += 1
+        out.push((name.clone(), given(fields, name) ?? value.clone()))
+        if !has_name_from(pairs, at, name) {
+            let first = true
+            for (k, v) in fields {
+                if k == name {
+                    if !first {
+                        out.push((k.clone(), v.clone()))
+                    }
+                    first = false
+                }
+            }
+        }
+    }
+    for (name, value) in fields {
+        if !has_name(pairs, name) {
+            out.push((name.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+/// Whether a pair at index `from` or later in `pairs` is named `name`.
+priv fn has_name_from(pairs: Vec<(str, str)>, from: u64, name: str) -> bool {
+    loop (i: u64 = from) {
+        let .Some(pair) = pairs.get_view(i) else { break false }
+        if pair.0 == name {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+/// The first value `fields` gives for `name`.
+priv fn given(fields: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in fields {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_name(pairs: [(str, str)], name: str) -> bool {
+    for (k, _) in pairs {
+        if k == name {
+            return true
+        }
+    }
+    false
+}
+
+/// What submitting a form sends, before the given fields are applied.
+priv struct FormRead {
+    priv get: bool
+    priv action: str
+    priv pairs: Vec<(str, str)>
+}
+
+/// What kind of control an element is.
+@derive(Copy, Eq)
+priv enum Control {
+    None,
+    Input,
+    Select,
+    Choice,
+    Text,
+}
+
+/// Reads the first form `css` matches in `page`; `.None` when there is none, or when the page or
+/// the selector is one `vein.dom` refuses.
+///
+/// Every list `vein.dom` answers is in document order and a form's descendants are one run of
+/// the document, so one pass over every element, with a cursor into each list, finds the form,
+/// its run and each control's kind.
+priv fn read_form(page: str, css: str) -> Option<FormRead> {
+    let .Ok(doc) = try vein.dom.parse(page) else { return .None }
+    let .Ok(forms) = try doc.select(css) else { return .None }
+    let .Some(form) = forms.get_view(0) else { return .None }
+    let .Ok(inside) = try doc.select("${css} *") else { return .None }
+    let .Ok(all) = try doc.select("*") else { return .None }
+    let .Ok(inputs) = try doc.select("input") else { return .None }
+    let .Ok(selects) = try doc.select("select") else { return .None }
+    let .Ok(choices) = try doc.select("select option") else { return .None }
+    let .Ok(texts) = try doc.select("textarea") else { return .None }
+    let pairs: Vec<(str, str)> = []
+    let open = OpenSelect { name: "", value: "", any: false, live: false }
+    let (ii, si, ci, ti, di): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let entered = false
+    for node in all {
+        let kind: Control = if is_at(inputs, ii, node) {
+            ii += 1
+            .Input
+        } else if is_at(selects, si, node) {
+            si += 1
+            .Select
+        } else if is_at(choices, ci, node) {
+            ci += 1
+            .Choice
+        } else if is_at(texts, ti, node) {
+            ti += 1
+            .Text
+        } else {
+            .None
+        }
+        let within = is_at(inside, di, node)
+        if within {
+            di += 1
+        }
+        if !entered {
+            entered = node == form
+            continue
+        }
+        if !within {
+            break
+        }
+        if kind != .None && kind != .Choice {
+            close_select(mut open, mut pairs)
+        }
+        let name = owned_attr(doc, node, "name")
+        let enabled = doc.attr(node, "disabled") is .None
+        match kind {
+            .Input => {
+                if !name.is_empty() && enabled {
+                    if input_value(doc, node) is .Some(value) {
+                        pairs.push((name, value))
+                    }
+                }
+            },
+            .Select => {
+                open = OpenSelect { name, value: "", any: false, live: enabled }
+            },
+            .Choice => {
+                if open.live {
+                    let value = match doc.attr(node, "value") {
+                        .Some(v) => v.to_owned(),
+                        .None => collapse(doc.text(node)),
+                    }
+                    let selected = doc.attr(node, "selected") is .Some(_)
+                    // The last selected option wins; with none selected, the first.
+                    if !open.any || selected {
+                        open.value = value
+                    }
+                    open.any = true
+                }
+            },
+            .Text => {
+                if !name.is_empty() && enabled {
+                    pairs.push((name, less_leading_newline(doc.text(node))))
+                }
+            },
+            .None => {},
+        }
+    }
+    close_select(mut open, mut pairs)
+    let method = std.text.ascii_lower_str(owned_attr(doc, form, "method"))
+    .Some(FormRead { get: method == "get", action: owned_attr(doc, form, "action"), pairs })
+}
+
+/// A `select` whose options are being read.
+priv struct OpenSelect {
+    priv name: str
+    priv value: str
+    priv any: bool
+    // Named and enabled: it sends a value once it has an option.
+    priv live: bool
+}
+
+/// Sends the open select's value when it has one, and closes it.
+priv fn close_select(mut open: OpenSelect, mut pairs: Vec<(str, str)>) {
+    if open.live && open.any && !open.name.is_empty() {
+        pairs.push((open.name.clone(), open.value.clone()))
+    }
+    open.live = false
+}
+
+/// What an `input` sends: `.None` for the button types, `file`, and an unchecked check box or
+/// radio button; a checked one without a value sends `on`.
+priv fn input_value(doc: vein.dom.Document, node: vein.dom.NodeId) -> Option<str> {
+    let kind = std.text.ascii_lower_str(owned_attr(doc, node, "type"))
+    if kind == "submit" || kind == "button" || kind == "reset" || kind == "image" || kind == "file" {
+        return .None
+    }
+    if kind == "checkbox" || kind == "radio" {
+        if doc.attr(node, "checked") is .None {
+            return .None
+        }
+        return .Some(match doc.attr(node, "value") {
+            .Some(v) => v.to_owned(),
+            .None => "on",
+        })
+    }
+    .Some(owned_attr(doc, node, "value"))
+}
+
+/// The attribute `name` of `node`, `""` when it has none.
+priv fn owned_attr(doc: vein.dom.Document, node: vein.dom.NodeId, name: str) -> str {
+    match doc.attr(node, name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+/// Whether the element at `at` in `list` is `node`.
+priv fn is_at(list: Vec<vein.dom.NodeId>, at: u64, node: vein.dom.NodeId) -> bool {
+    match list.get_view(at) {
+        .Some(n) => n == node,
+        .None => false,
+    }
+}
+
+/// `text` trimmed, each run of white space inside it one space: an option's label as its value.
+priv fn collapse(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+/// `text` less one leading newline (`\n` or `\r\n`), as a browser reads a `textarea`.
+priv fn less_leading_newline(text: str) -> str {
+    let skip: u64 = if std.text.starts_with(text, "\r\n") { 2 } else if std.text.starts_with(text, "\n") { 1 } else { 0 }
+    let .Some(rest) = std.text.get_view(text, skip, text.len()) else { return text.clone() }
+    rest.to_owned()
 }
