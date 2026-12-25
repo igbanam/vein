@@ -66,6 +66,25 @@ export function routeFor(id) {
   };
 }
 
+// A reply made before routing has no visit: it finishes through finish_early, which adds the
+// security headers and the request id and writes one log record (design 9.8).
+const FINISH_EARLY = { label: 'Finish early · headers · request id', code: 'vein.web.finish_early(req, reply, config)' };
+
+/**
+ * What a stage's tooltip shows while a given request is on display.
+ * @param {string} stageId
+ * @param {string} requestId
+ * @returns {{label: string, code: string}}
+ */
+export function tipFor(stageId, requestId) {
+  const s = STAGES.find((x) => x.id === stageId);
+  if (!s) throw new RangeError(`no such stage: ${String(stageId)}`);
+  if (stageId === 'finish' && Object.hasOwn(ROUTES, requestId) && ROUTES[requestId].stop === 'static') {
+    return { ...FINISH_EARLY };
+  }
+  return { label: s.label, code: s.code };
+}
+
 /**
  * The one-line status a reader hears: "GET /posts/999 → 404 Not Found at Model".
  * @param {string} id

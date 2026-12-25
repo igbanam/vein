@@ -9,7 +9,7 @@ export function escapeText(s) {
 }
 
 // Design 9.4: attributes whose value is a URL, and positions that run or load code.
-const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction']);
+const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href']);
 const CODE_PAIRS = new Set([
   'script src', 'script href', 'base href', 'object data', 'embed src', 'iframe src',
   'frame src', 'link href', 'meta content', 'animate to', 'animate from', 'animate values',
