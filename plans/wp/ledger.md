@@ -500,6 +500,108 @@ Each spike is a standalone package with a README holding the method and every ra
 - Owner items (STATE §6, item 9): (a) Blood 0.0.23 ships a first-party `html` package (entities and escaping). `vein.html` stays (C3); adopting upstream's is an owner decision on the dependency list; no action now. (b) Apps made by v0.1.0 pin 0.0.22, which a fresh Blood (0.0.23) refuses unless `BLOOD_TOOLCHAIN=0.0.22` is set, until v0.2.0 is tagged. The owner chose no note (U12); v0.2.0 fixes it.
 - Ruling U14 (lead, exit fix wave): the public install page `site/docs/installation/index.html` drops "You cannot install Vein yet … no version has been tagged" and "Needs wave 2b and a tagged version" and gives the README's install recipe (host package with `toolchain: "0.0.23"`, `tag: "v0.2.0"`, the four grants, `main.blood`, `blood pkg lock`, `blood build veinhost.main -o vein`) and the try-it commands, matching the README; the rest of `site/` is swept for claims wave 2b made false. Why: wave 2b is merged into `release` and the README already documents the install. Cost if wrong: a page that names a tag not yet published (it says, like the README, to use `rev:` until then).
 
+## Wave 2d (upstream html, lead)
+
+- 2026-12-25: Wave 2d opened on trunk `wave-2d`, cut from `release` at 82c39e2 (`v0.2.0`, Blood 0.0.23). Task prefix `w2d`. Owner: "also adopt the first party html from Blood". That puts `html` on the approved list (design 5) and closes STATE §6 item 9(a). Plan rulings: H1 (amended below), H2 (`html` is pure, so C3's reason holds in spirit), H3 (`VEIN_VERSION = "0.3.0"`).
+- Task 1 (WP-HTML-open) probe, upstream `html` 0.1.0 at `refs/tags/v0.0.23` (commit f3fc22cb):
+  - The manifest is `caps: []`, with no `ffi` and no C.
+  - Vein's escaping, URL and position table was re-run through bare `html"..."`. Upstream is looser than `vein.html` in four groups:
+    - A: code-loading and document-base targets accept an https hole.
+    - B: `javascript:` is written into `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase` and `manifest`.
+    - C: `tel:` passes.
+    - D: unquoted and single-quoted values, `srcdoc`, quoted JS and CSS strings, and raw-text element bodies are escaped where Vein refuses.
+  - Upstream is stricter on: attribute-name holes, malformed templates (it returns `Html.empty()`), `style` and `srcset` holes, and framework `on` attributes.
+  - The Task 1 report has the full table.
+- Ruling H1 (amended by H4): upstream `html` is the engine and the markup type, as planned, but `vein.html` is not removed. It stays as a thin gate (H4). Why: upstream lets through what `vein.html` refuses (A to D). Cost if wrong: a gate to keep in step with upstream.
+- Ruling H4 (lead, binding): Option 1 combined with Option 3.
+  - (1) `html.Html` replaces `vein.html.Markup`, and `html.Render` replaces `vein.html.Hole`. Upstream escapers and combinators replace Vein's where they are equal.
+  - (2) `vein.html` stays as a thin gate:
+    - (a) `Position`, `Issue` and `audit`: the static scanner, unchanged.
+    - (b) the `vein.html"..."` interpolator. Its `Builder` wraps `html.Interpolator`, runs Vein's scanner on each literal chunk and refuses every position `vein.html` refuses today. A, B, C and D all stay refused exactly as now; relaxing C or D later is an explicit owner choice. It produces `html.Html`.
+    - Views, templates and generated code write `vein.html"..."`, never bare `html"..."`.
+  - (3) `vein check` flags bare `html"..."` and `html.strict"..."`, and upstream `raw_trusted` (`Html`, `Attr`, `Attrs`, `Css`, `Js`, `Buffer`), in app code outside `gen/`, as P61 does for `Builder.lit`.
+  - (4) A and B are reported upstream as two "Ready to file" entries in `plans/upstream.md`. C and D are policy differences and get one combined note.
+  - (5) Every existing `vein.html` test passes against the gate. New tests pin each A, B and C case as refused through `vein.html"..."`. A separate test documents what bare `html"..."` does, so an upstream change is noticed.
+  - Cost if wrong: two scanners per template, and `vein check` must police bare `html"..."`.
+- Ruling H5: how the gate wraps upstream.
+  - Vein's `Builder` owns the output bytes. `lit` writes the literal and advances Vein's scanner, unchanged.
+  - `val<T: html.Render>` decides by Vein's position first:
+    - A refused position writes nothing and counts.
+    - In `Text`, the value is rendered by a one-hole `html.Interpolator` in data context (`str` text-escaped, `html.Html` copied).
+    - In a double-quoted value, the value is rendered by a one-hole `html.Interpolator` inside a quoted plain attribute (`<p title="…">`), attribute-escaped, and the prefix is cut off.
+    - In a URL value, Vein's scheme scan runs on `html.decode_entities_in(<that text>, .Attribute)`, so it sees the raw value, before the escaped text is written.
+  - `finish` seals the bytes with `html.Html.raw_trusted`.
+  - Why not feed literals to the inner interpolator as well? A probe (Task 1 report, section 2) shows upstream rewrites or blanks the whole template in at least 13 of today's exact-output tests:
+    - tag-name hole (`<x-invalid>`) and attribute-name hole (whole template empty);
+    - the double-escaped script, svg `title`, svg `script`, `foreignObject` and `</math>` rows (whole template empty);
+    - a refused scheme keeping its literal bytes, entity colons and split schemes (`about:invalid`);
+    - a literal `&` in a URL (`&amp;`).
+  - H4(5) wants those tests unchanged, so the gate cannot hand literals to upstream.
+  - Proof: a scratch copy of `pkg/vein/html` built this way passed 71 of its 73 tests with only type renames (`Markup`→`html.Html`, `Hole.write_hole(x, mut b)`→`b.val(x)`). The other two are in H6.
+  - Cost if wrong: upstream's stricter context rules (`style` and `srcset` holes, framework `on` attributes) are not gained through `vein.html"..."`. Today's documented limits stay. Adopting them is a later lead choice.
+- Ruling H6: the two tests that cannot carry over byte for byte.
+  - (a) "every listed hole type renders as element text" passes a `view str` hole. `html.Render` refuses a borrowed view (`view_escapes` in `Interpolator.val`; upstream's docs say to pass `to_owned()`). That hole becomes `text.to_owned()`; every other assertion is kept. `vein.html` no longer takes `view str` holes, and contracts 5 says so.
+  - (b) The tape test "fuzz: the scanner never traps and the builder keeps every literal byte in order" is refused on the VM once the builder reaches upstream ("host effects require native execution"; a new row in the `plans/upstream.md` tape entry). The `fuzz:` test keeps fuzzing `audit` and the scanner, which are pure. A native `verify.property` with the same body drives the builder. Gate 5 is unchanged.
+  - Tests of removed functions (`escape`, `empty`, `join`, `when`, `concat`) become tests of their upstream replacements with the same expected values (H7).
+  - Cost if wrong: one test line, and a property in place of a tape for the builder.
+- Ruling H7: the final public surface of `vein.html`.
+  - Kept: `begin` (`@interpolator`), `Builder` (`lit`, `val<T: html.Render>`, `finish -> html.Html`), `Position`, `Issue`, `audit`, `is_safe_url`. Vein's `is_safe_url` stays because upstream's admits `tel:` (H4 C). `vein.view` uses it for attributes it writes itself (P79).
+  - Removed: `Markup` (use `html.Html`), `Hole` (use `html.Render`), `escape` (use `vein.html"${s}"` for markup, or `html.escape_text`, byte-equal, for text), `empty` (`html.Html.empty()`), `concat` (`html.Html.concat`), `join` (`html.each`, same map-then-concat; upstream's `html.join` is a separator join), and `when` (`html.when(cond, { => body })`, lazy, same output).
+  - `vein.html` gains the first-party dependency `html`.
+  - Cost if wrong: about 70 call sites of `escape`, `empty` and `concat` are renamed.
+- Ruling H8: `vein.template` compiles onto the gate, not onto upstream.
+  - Generated functions still call `vein.html.begin`, `Builder.lit`, `Builder.val` and `Builder.finish`. Only the return type changes to `html.Html`, and a layout's `body`/`content` parameter becomes `html.Html`.
+  - Hole positions, `UnsafeHole`, `.map` line mapping and `audit` are unchanged, because the scanner is unchanged.
+  - Template holes take any `html.Render`.
+  - `vein.template` itself names no `html` symbol and gains no dependency.
+  - Cost if wrong: none beyond the type name.
+- Ruling H9: `vein.dom` keeps its parser, tree, selectors and sanitiser.
+  - `sanitize` returns `html.Html`: the serializer's output, sealed with `html.Html.raw_trusted` inside `vein.dom`.
+  - Entity decoding moves to `html.decode_entities_in` only if every `vein.dom` entity, parse and sanitiser test and the conformance table pass unchanged with it. Otherwise `entities.blood` stays and the port note says which test differed.
+  - `vein.dom` gains `html`.
+  - Cost if wrong: a second entity table kept.
+- Ruling H10: `vein.view`'s seams change only the markup type: `vein.html.Markup` becomes `html.Html` everywhere in contracts 13.
+  - Attribute parameters stay `[(str, str)]`/`Vec<(str, str)>`, and URLs stay `str`, still checked by Vein (`vein.html.is_safe_url`, P79). Helpers do not take `html.Attrs` or `html.Url` in this wave: upstream's attribute policy is looser than Vein's (A, B), so accepting them would route around the gate.
+  - Helpers build markup with `vein.html"..."`. They never use `html.Buffer`, `Attrs` or `attr`.
+  - `html.Url` and `Attrs` values may still fill holes, which Vein's positions judge.
+  - Cost if wrong: apps cannot pass upstream's typed attributes to helpers yet.
+- Ruling H11: the other packages are a type rename onto `html.Html`, with `html` added to their first-party dependencies:
+  - `vein.mail`: `Message.with_html` takes `html.Html`; `Message.html` stays `Option<str>`.
+  - `vein.turbo`: `frame`, `stream`, `respond`, `stream_from`, `broadcast`.
+  - `vein.web`: `html(status, body: html.Html)`.
+  - `vein.web.record`: the diagnostic page.
+  - `vein.richtext`: rendering returns `html.Html` when its work package writes it; the dependency is allowed now.
+  - `vein.testing` and `vein.assets` name no markup type: no change, and their unused `vein.html` edge stays. The port brief notes it.
+  - Encodings are byte-identical, because escaping is byte-equal (probe E). Mail HTML parts and Turbo stream bodies keep their goldens.
+  - Cost if wrong: none.
+- Ruling H12: `vein.gen` and generated apps.
+  - Generated `.html.vein` templates are unchanged apart from layouts: `content: vein.html.Markup` becomes `content: html.Html`.
+  - Full apps' `package.blood` gains `Dep { name: "html", source: .Blood }` with no grant, because `html` has no capabilities. `--api` apps get no `html`.
+  - `examples/blog` is regenerated.
+  - `package_graph()` and `tools/vein-check/table.blood` add `html` to the rows of contracts 1. The first-party `html` row already exists (`http` and `md` depend on it).
+  - `VEIN_VERSION` is `0.3.0` (H3).
+  - Cost if wrong: one generated dependency line.
+- Ruling H13: the P61 scan (`apps/vein/audit.blood`, `builder_calls`) adds these texts:
+  - `html"` and `html.strict"`, counted only when the character before `html` is not `.` or an identifier character, so `vein.html"` is not counted;
+  - `html.begin(`, `html.strict.begin(`, `html.build(` and `html.Buffer`.
+  - It already matches `raw_trusted` (every upstream `*.raw_trusted`) and `.lit(`. Same scope: every `.blood` file outside `gen/`, `//` comments skipped.
+  - Cost if wrong: a false positive on a string literal holding `html"`, as with today's text search.
+- Ruling H14: documents.
+  - The design (C3, 5, 6.3, 8, 9.4, 10.1, 10.8) and contracts (1, 5, 7, 12 `vein.web.html`, 13, 16, 17, 22, 27) describe the gate.
+  - `tools/vein-upstream` retires the "HTML escaping" stand-in row, because upstream overtook it; its table test now says no stand-in names `vein.html`. Calls C3 (F15, F3) stand.
+  - The upstream symbols `vein.html` and the ported packages name are reported by Task 2 and added by the lead at merge (P48): contracts 25, `symbols()`, the inventory and the baseline.
+  - Cost if wrong: none.
+- Ruling H15: the port is cut into package groups (`plans/wp/briefs/HTML-port.md`). This amends Task 1's first split, which put `vein.view` in G2.
+  - `vein.view` depends on `vein.dom` (`text.blood:166`, `sanitize`), and `vein.testing` depends on `vein.dom` and `vein.mail`. Neither can build until G1 has ported `vein.dom`, so both move to a third step.
+  - Order:
+    - (1) `vein.html` alone.
+    - (2) In parallel: G1 = `vein.dom`, then `vein.richtext`, plus `vein.mail`; G2 = `vein.template`, plus `vein.web`, then `vein.web.record` and `vein.turbo`.
+    - (3) `vein.view`, `vein.testing` and `vein.assets`; the last two have manifest-only or no changes.
+    - (4) `vein.gen`, `apps/vein`, `examples/blog`, in that order.
+  - Once step 1 removes `Markup`, the dependents do not compile until they are ported. The port therefore runs on an integration branch `w2d/html-port` cut from `wave-2d`: step 1 commits there, G1 and G2 branch from it and merge back, and steps 3 and 4 follow. The branch merges into `wave-2d` once, when the whole workspace is green. Each step leaves its own packages green.
+  - G1 and G2 share no file.
+  - Cost if wrong: the trunk waits for the whole port, as one merge.
+
 ## Wave 2b final review and fix wave
 
 - The final whole-branch review ran in three parts on the most capable model (base `68154de`): A (generators and models), B (CLI and build), C (documents and install). All three returned "With fixes", 0 Critical.
