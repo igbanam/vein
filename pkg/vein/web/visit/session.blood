@@ -1,0 +1,274 @@
+namespace vein.web
+
+// The session and the flash: read from the encrypted session cookie when the visit opens,
+// changed by `Session.Live` and `Flash.Live`, written back when it closes.
+//
+// Cookie value: `vein.crypto.encrypt("vein.web.session", payload, expires_at: now + session_ttl)`,
+// where the payload is the JSON of `SessionPayload`. A cookie that does not decrypt is no session.
+
+priv const SESSION_PURPOSE: str = "vein.web.session"
+/// A session cookie value longer than this is not decrypted: it is no session.
+priv const SESSION_COOKIE_READ_MAX: u64 = 8_192
+/// A session cookie value longer than this is not written (`Closed.overflow`).
+priv const SESSION_COOKIE_WRITE_MAX: u64 = 4_000
+priv const SESSION_ID_BYTES: u64 = 16
+priv const CSRF_SECRET_BYTES: u64 = 32
+
+/// One session value or flash message.
+@derive(std.Json)
+priv struct SessionEntry {
+    priv key: str
+    priv value: str
+}
+
+/// What the session cookie seals.
+@derive(std.Json)
+priv struct SessionPayload {
+    priv id: str
+    /// The CSRF secret, base64url.
+    priv csrf: str
+    /// The flash for the next request.
+    priv flash: Vec<SessionEntry>
+    /// The data, when the store does not keep it.
+    priv data: Vec<SessionEntry>
+}
+
+/// What `SessionStore.save` keeps for a session.
+@derive(std.Json)
+priv struct StoredSession {
+    priv data: Vec<SessionEntry>
+}
+
+/// Reads the session cookie into `s`: its id, CSRF secret, flash and data, and the data the
+/// store keeps for it. Anything that does not decrypt, decode or check out leaves no session.
+priv fn open_session(mut s: Visit.State, config: Config)
+    needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
+{
+    if !config.sessions {
+        return
+    }
+    let .Some(value) = http.Cookie.get(s.cookie_header, config.session_cookie) else { return }
+    if value.len() > SESSION_COOKIE_READ_MAX {
+        return
+    }
+    let .Ok(plain) = try vein.crypto.decrypt(SESSION_PURPOSE, value) else { return }
+    let .Ok(text) = try std.text.from_utf8_slice(plain) else { return }
+    let .Ok(payload) = try std.json.decode<SessionPayload>(text) else { return }
+    let .Some(secret) = b64url_decode(payload.csrf) else { return }
+    if !is_session_id(payload.id) || secret.len() != CSRF_SECRET_BYTES {
+        return
+    }
+    s.session_id = payload.id.clone()
+    s.csrf_secret = secret
+    s.flash_in = pairs_of(payload.flash)
+    s.data = pairs_of(payload.data)
+    if SessionStore.load(s.session_id) is .Some(bytes) {
+        s.data = stored_pairs(bytes)
+        s.in_store = true
+    }
+    // What arrived is dropped at close, so a flash that arrived rewrites the cookie.
+    s.session_dirty = !s.flash_in.is_empty()
+}
+
+/// Whether `id` has the shape of an id this package makes: 22 base64url characters.
+priv fn is_session_id(id: str) -> bool {
+    if id.len() != 22 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(is_alnum(c) || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pairs_of(entries: [SessionEntry]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in entries {
+        out.push((e.key.clone(), e.value.clone()))
+    }
+    out
+}
+
+priv fn entries_of(pairs: [(str, str)]) -> Vec<SessionEntry> {
+    let out: Vec<SessionEntry> = []
+    for p in pairs {
+        out.push(SessionEntry { key: p.0.clone(), value: p.1.clone() })
+    }
+    out
+}
+
+/// The data a store kept; bytes that do not decode are no data.
+priv fn stored_pairs(bytes: [u8]) -> Vec<(str, str)> {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return [] }
+    let .Ok(stored) = try std.json.decode<StoredSession>(text) else { return [] }
+    pairs_of(stored.data)
+}
+
+/// Makes a session when there is none: a new id and a new CSRF secret.
+priv fn ensure_session(mut s: Visit.State) {
+    if !s.session_id.is_empty() {
+        return
+    }
+    s.session_id = new_session_id(mut s, "")
+    let id = s.session_id.clone()
+    s.csrf_secret = derive_prefix(mut s, "csrf-secret", id, CSRF_SECRET_BYTES)
+    s.session_dirty = true
+}
+
+/// A new session id: 16 bytes derived from the visit's seed (and the id it replaces), base64url.
+priv fn new_session_id(mut s: Visit.State, replacing: str) -> str {
+    std.enc.base64_str(derive_prefix(mut s, "session-id", replacing, SESSION_ID_BYTES), .UrlNoPad)
+}
+
+priv fn session_id(s: Visit.State) -> str {
+    s.session_id.clone()
+}
+
+priv fn session_get(s: Visit.State, key: str) -> Option<str> {
+    for p in s.data {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn session_set(mut s: Visit.State, key: str, move value: str) {
+    if !s.sessions {
+        return
+    }
+    ensure_session(mut s)
+    let kept: Vec<(str, str)> = []
+    for p in s.data {
+        if p.0 != key {
+            kept.push(p.clone())
+        }
+    }
+    kept.push((key.clone(), move value))
+    s.data = kept
+    s.data_changed = true
+    s.session_dirty = true
+}
+
+priv fn session_remove(mut s: Visit.State, key: str) -> Option<str> {
+    let found = session_get(s, key)
+    if found is .None {
+        return .None
+    }
+    let kept: Vec<(str, str)> = []
+    for p in s.data {
+        if p.0 != key {
+            kept.push(p.clone())
+        }
+    }
+    s.data = kept
+    s.data_changed = true
+    s.session_dirty = true
+    found
+}
+
+/// Session fixation defence (sign-in and sign-out): the old id leaves the store, the session gets
+/// a new id and a new CSRF secret, and its data is dropped. The flash is kept.
+priv fn session_reset(mut s: Visit.State) {
+    if !s.sessions || s.session_id.is_empty() {
+        return
+    }
+    let old = s.session_id.clone()
+    s.retired_ids.push(old.clone())
+    s.session_id = new_session_id(mut s, old)
+    let id = s.session_id.clone()
+    s.csrf_secret = derive_prefix(mut s, "csrf-secret", id, CSRF_SECRET_BYTES)
+    s.data = []
+    s.in_store = false
+    s.data_changed = true
+    s.session_dirty = true
+}
+
+priv fn flash_set(mut s: Visit.State, kind: str, move message: str) {
+    if !s.sessions {
+        return
+    }
+    ensure_session(mut s)
+    s.flash_next.push((kind.clone(), move message))
+    s.session_dirty = true
+}
+
+priv fn flash_now(mut s: Visit.State, kind: str, move message: str) {
+    s.flash_now.push((kind.clone(), move message))
+}
+
+/// What the previous request set, then this request's `now` entries.
+priv fn flash_messages(s: Visit.State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in s.flash_in {
+        out.push(p.clone())
+    }
+    for p in s.flash_now {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// The session cookie for a closing visit, if it must be written: retires old ids, saves changed
+/// data, and seals the payload. Too large a value sets `overflow` and writes nothing.
+priv fn close_session(mut s: Visit.State, config: Config, mut overflow_bytes: u64) -> Option<str>
+    needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
+{
+    if !s.sessions {
+        return .None
+    }
+    for old in s.retired_ids {
+        SessionStore.remove(old)
+    }
+    if s.session_id.is_empty() || !(s.session_dirty || s.data_changed) {
+        return .None
+    }
+    let ttl = config.session_ttl
+    if s.data_changed {
+        let stored = std.json.encode(StoredSession { data: entries_of(s.data) })
+        SessionStore.save(s.session_id, std.bytes.of_str(stored), ttl)
+        s.in_store = SessionStore.load(s.session_id) is .Some(_)
+    }
+    let payload = SessionPayload {
+        id: s.session_id.clone(),
+        csrf: std.enc.base64_str(s.csrf_secret, .UrlNoPad),
+        flash: entries_of(s.flash_next),
+        data: if s.in_store { [] } else { entries_of(s.data) },
+    }
+    let plain = std.bytes.of_str(std.json.encode(payload))
+    let now = std.sys.Clock.wall()
+    let expires = std.time.add(now, ttl) ?? now
+    let .Ok(value) = try vein.crypto.encrypt(SESSION_PURPOSE, plain, vein.crypto.SignOptions { expires_at: .Some(expires) }) else {
+        overflow_bytes = plain.len()
+        return .None
+    }
+    if value.len() > SESSION_COOKIE_WRITE_MAX {
+        overflow_bytes = value.len()
+        return .None
+    }
+    let options = http.CookieOptions {
+        http_only: true,
+        secure: s.origin.is_secure || config.force_tls,
+        same_site: .Lax,
+        path: "/",
+        max_age: .Some(seconds_of(ttl)),
+    }
+    http.Cookie.format(config.session_cookie, value, options)
+}
+
+/// Whole seconds in `d`; zero for a negative duration.
+priv fn seconds_of(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 {
+        return 0
+    }
+    d.ns.to_u64() / 1_000_000_000
+}
+
+/// Strict base64url without padding; `None` for anything else.
+priv fn b64url_decode(text: str) -> Option<Vec<u8>> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec_with(std.bytes.of_str(text), .UrlNoPad, .Strict) else { return .None }
+    .Some(bytes)
+}

@@ -1,0 +1,301 @@
+namespace vein.web
+
+priv const OLD_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const NEW_KEY: str = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
+
+/// A rotation list of master keys from hex the test wrote; anything else traps.
+priv fn ring_of(hexes: Vec<str>) -> Vec<vein.crypto.MasterKey> {
+    let keys = Vec.new_linear<vein.crypto.MasterKey>()
+    for h in hexes {
+        let k = vein.crypto.MasterKey.from_hex(h) catch {
+            _ => {
+                assert false
+                return keys
+            }
+        }
+        keys.push_linear(k)
+    }
+    keys
+}
+
+/// `text` with one character changed at `at`.
+priv fn flipped(text: str, at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if i == at { if c == 'A' { 'B' } else { 'A' } } else { c })
+    }
+    out.into_str_lossy()
+}
+
+priv fn session_header(value: str) -> str {
+    "Cookie: _session=$value\r\n"
+}
+
+test "a request that touches nothing gets no cookie" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v1 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v1.share()), Flash.Live(v1.share()), Cookies.Live(v1.share()), Csrf.Live(v1.share()), Current.Live(v1.share()) } { Current.path() }
+        let closed = close_visit(move v1, Config {})
+        assert closed.set_cookies.is_empty()
+        let v2 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v2.share()), Flash.Live(v2.share()), Cookies.Live(v2.share()), Csrf.Live(v2.share()), Current.Live(v2.share()) } { (Session.get("user"), Flash.messages(), Session.id()) }
+        let read = close_visit(move v2, Config {})
+        assert read.set_cookies.is_empty()
+    }
+}
+
+test "a value set in one request is read in the next" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v3 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v3.share()), Flash.Live(v3.share()), Cookies.Live(v3.share()), Csrf.Live(v3.share()), Current.Live(v3.share()) } { Session.set("user", "42") }
+        let first = close_visit(move v3, Config {})
+        assert first.set_cookies.len() == 1
+        let jar = carry([], first.set_cookies)
+        let v4 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let seen = provide { Session.Live(v4.share()), Flash.Live(v4.share()), Cookies.Live(v4.share()), Csrf.Live(v4.share()), Current.Live(v4.share()) } { (Session.get("user"), Session.id()) }
+        let second = close_visit(move v4, Config {})
+        assert seen.0 == .Some("42")
+        assert seen.1.len() == 22
+        assert second.set_cookies.is_empty()
+    }
+}
+
+test "a value removed from the session is gone next request" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v5 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v5.share()), Flash.Live(v5.share()), Cookies.Live(v5.share()), Csrf.Live(v5.share()), Current.Live(v5.share()) } { Session.set("user", "42") }
+        let first = close_visit(move v5, Config {})
+        let jar = carry([], first.set_cookies)
+        let v6 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let removed = provide { Session.Live(v6.share()), Flash.Live(v6.share()), Cookies.Live(v6.share()), Csrf.Live(v6.share()), Current.Live(v6.share()) } { Session.remove("user") }
+        let second = close_visit(move v6, Config {})
+        assert removed == .Some("42")
+        let jar2 = carry(jar, second.set_cookies)
+        let v7 = Visit.open(get("/", cookie_header(jar2)), Config {})
+        let seen = provide { Session.Live(v7.share()), Flash.Live(v7.share()), Cookies.Live(v7.share()), Csrf.Live(v7.share()), Current.Live(v7.share()) } { Session.get("user") }
+        let _ = close_visit(move v7, Config {})
+        assert seen is .None
+    }
+}
+
+test "the session cookie is http-only, lax, and secure only over tls" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v8 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v8.share()), Flash.Live(v8.share()), Cookies.Live(v8.share()), Csrf.Live(v8.share()), Current.Live(v8.share()) } { Session.set("user", "42") }
+        let plain = close_visit(move v8, Config {})
+        let line = plain.set_cookies.get_cloned(0) ?? ""
+        assert line.starts_with("_session=v1.")
+        assert line.contains("; HttpOnly")
+        assert line.contains("; SameSite=Lax")
+        assert line.contains("; Path=/")
+        assert line.contains("; Max-Age=1209600")
+        assert !line.contains("Secure")
+        let v9 = Visit.open(get("/", ""), Config { force_tls: true })
+        let _ = provide { Session.Live(v9.share()), Flash.Live(v9.share()), Cookies.Live(v9.share()), Csrf.Live(v9.share()), Current.Live(v9.share()) } { Session.set("user", "42") }
+        let forced = close_visit(move v9, Config { force_tls: true })
+        assert (forced.set_cookies.get_cloned(0) ?? "").contains("; Secure")
+        let proxied = Config { trusted_proxies: ["10.0.0.1"] }
+        let v10 = Visit.open(get("/", "X-Forwarded-Proto: https\r\n"), proxied)
+        let _ = provide { Session.Live(v10.share()), Flash.Live(v10.share()), Cookies.Live(v10.share()), Csrf.Live(v10.share()), Current.Live(v10.share()) } { Session.set("user", "42") }
+        let tls = close_visit(move v10, proxied)
+        assert (tls.set_cookies.get_cloned(0) ?? "").contains("; Secure")
+    }
+}
+
+test "a forged, truncated or expired cookie is an empty session" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v11 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v11.share()), Flash.Live(v11.share()), Cookies.Live(v11.share()), Csrf.Live(v11.share()), Current.Live(v11.share()) } { Session.set("k", "secret") }
+        let first = close_visit(move v11, Config {})
+        let value = cookie_value(first.set_cookies, "_session") ?? ""
+        let v12 = Visit.open(get("/", session_header(value)), Config {})
+        let good = provide { Session.Live(v12.share()), Flash.Live(v12.share()), Cookies.Live(v12.share()), Csrf.Live(v12.share()), Current.Live(v12.share()) } { Session.get("k") }
+        let _ = close_visit(move v12, Config {})
+        assert good == .Some("secret")
+        let v13 = Visit.open(get("/", session_header(flipped(value, 10))), Config {})
+        let forged = provide { Session.Live(v13.share()), Flash.Live(v13.share()), Cookies.Live(v13.share()), Csrf.Live(v13.share()), Current.Live(v13.share()) } { Session.get("k") }
+        let _ = close_visit(move v13, Config {})
+        assert forged is .None
+        let v14 = Visit.open(get("/", session_header(piece(value, 0, value.len() - 10))), Config {})
+        let cut = provide { Session.Live(v14.share()), Flash.Live(v14.share()), Cookies.Live(v14.share()), Csrf.Live(v14.share()), Current.Live(v14.share()) } { Session.get("k") }
+        let _ = close_visit(move v14, Config {})
+        assert cut is .None
+        let v15 = Visit.open(get("/", session_header("v1.%%%;")), Config {})
+        let garbage = provide { Session.Live(v15.share()), Flash.Live(v15.share()), Cookies.Live(v15.share()), Csrf.Live(v15.share()), Current.Live(v15.share()) } { Session.get("k") }
+        let _ = close_visit(move v15, Config {})
+        assert garbage is .None
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_209_601))
+        let v16 = Visit.open(get("/", session_header(value)), Config {})
+        let expired = provide { Session.Live(v16.share()), Flash.Live(v16.share()), Cookies.Live(v16.share()), Csrf.Live(v16.share()), Current.Live(v16.share()) } { (Session.get("k"), Session.id()) }
+        let _ = close_visit(move v16, Config {})
+        assert expired.0 is .None
+        assert expired.1 == ""
+    }
+}
+
+test "a session cookie longer than 8 KiB is no session" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let long = "v1."
+        for i in 0..9_000 { long.push("A") }
+        let v17 = Visit.open(get("/", session_header(long)), Config {})
+        let seen = provide { Session.Live(v17.share()), Flash.Live(v17.share()), Cookies.Live(v17.share()), Csrf.Live(v17.share()), Current.Live(v17.share()) } { Session.get("k") }
+        let _ = close_visit(move v17, Config {})
+        assert seen is .None
+    }
+}
+
+test "a cookie sealed under a retired key is an empty session, and under a rotated key still reads" {
+    let first = provide { vein.crypto.Keys.Live(ring_of([OLD_KEY])), std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v18 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v18.share()), Flash.Live(v18.share()), Cookies.Live(v18.share()), Csrf.Live(v18.share()), Current.Live(v18.share()) } { Session.set("k", "old") }
+        let closed = close_visit(move v18, Config {})
+        closed.set_cookies
+    }
+    let old_jar = carry([], first)
+    let rotated = provide { vein.crypto.Keys.Live(ring_of([NEW_KEY, OLD_KEY])), std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v19 = Visit.open(get("/", cookie_header(old_jar)), Config {})
+        let seen = provide { Session.Live(v19.share()), Flash.Live(v19.share()), Cookies.Live(v19.share()), Csrf.Live(v19.share()), Current.Live(v19.share()) } {
+            let k = Session.get("k")
+            Session.set("k2", "new")
+            k
+        }
+        let closed = close_visit(move v19, Config {})
+        assert seen == .Some("old")
+        closed.set_cookies
+    }
+    let new_jar = carry(old_jar, rotated)
+    provide { vein.crypto.Keys.Live(ring_of([NEW_KEY])), std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v20 = Visit.open(get("/", cookie_header(old_jar)), Config {})
+        let retired = provide { Session.Live(v20.share()), Flash.Live(v20.share()), Cookies.Live(v20.share()), Csrf.Live(v20.share()), Current.Live(v20.share()) } { Session.get("k") }
+        let _ = close_visit(move v20, Config {})
+        assert retired is .None
+        let v21 = Visit.open(get("/", cookie_header(new_jar)), Config {})
+        let resealed = provide { Session.Live(v21.share()), Flash.Live(v21.share()), Cookies.Live(v21.share()), Csrf.Live(v21.share()), Current.Live(v21.share()) } { (Session.get("k"), Session.get("k2")) }
+        let _ = close_visit(move v21, Config {})
+        assert resealed.0 == .Some("old")
+        assert resealed.1 == .Some("new")
+    }
+}
+
+test "resetting the session changes its id and forgets its data" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v22 = Visit.open(get("/", ""), Config {})
+        let old_id = provide { Session.Live(v22.share()), Flash.Live(v22.share()), Cookies.Live(v22.share()), Csrf.Live(v22.share()), Current.Live(v22.share()) } {
+            Session.set("user", "42")
+            Session.id()
+        }
+        let first = close_visit(move v22, Config {})
+        let jar = carry([], first.set_cookies)
+        let v23 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let after = provide { Session.Live(v23.share()), Flash.Live(v23.share()), Cookies.Live(v23.share()), Csrf.Live(v23.share()), Current.Live(v23.share()) } {
+            Session.reset()
+            (Session.id(), Session.get("user"))
+        }
+        let second = close_visit(move v23, Config {})
+        assert after.0 != old_id
+        assert after.0 != ""
+        assert after.1 is .None
+        let jar2 = carry(jar, second.set_cookies)
+        let v24 = Visit.open(get("/", cookie_header(jar2)), Config {})
+        let next = provide { Session.Live(v24.share()), Flash.Live(v24.share()), Cookies.Live(v24.share()), Csrf.Live(v24.share()), Current.Live(v24.share()) } { (Session.id(), Session.get("user")) }
+        let _ = close_visit(move v24, Config {})
+        assert next.0 == after.0
+        assert next.1 is .None
+    }
+}
+
+test "a session too large for a cookie is reported, not truncated" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let big = ""
+        for i in 0..5_000 { big.push("x") }
+        let v25 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v25.share()), Flash.Live(v25.share()), Cookies.Live(v25.share()), Csrf.Live(v25.share()), Current.Live(v25.share()) } {
+            Session.set("k", move big)
+            Cookies.set("theme", "dark", http.CookieOptions {})
+        }
+        let closed = close_visit(move v25, Config {})
+        assert closed.overflow
+        assert closed.overflow_bytes > 4_000
+        assert cookie_value(closed.set_cookies, "_session") is .None
+        assert cookie_value(closed.set_cookies, "theme") == .Some("dark")
+    }
+}
+
+test "the cache store keeps the data out of the cookie" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, vein.cache.Store.Memory(vein.cache.Config {}), SessionStore.Cache } {
+        let data = ""
+        for i in 0..3_000 { data.push("d") }
+        let v26 = Visit.open(get("/", ""), Config {})
+        let old_id = provide { Session.Live(v26.share()), Flash.Live(v26.share()), Cookies.Live(v26.share()), Csrf.Live(v26.share()), Current.Live(v26.share()) } {
+            Session.set("k", data.clone())
+            Session.id()
+        }
+        let first = close_visit(move v26, Config {})
+        let value = cookie_value(first.set_cookies, "_session") ?? ""
+        assert value.len() > 0
+        assert value.len() < 300
+        assert vein.cache.Store.read("vein.web.session:$old_id") is .Some(_)
+        let jar = carry([], first.set_cookies)
+        let v27 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let seen = provide { Session.Live(v27.share()), Flash.Live(v27.share()), Cookies.Live(v27.share()), Csrf.Live(v27.share()), Current.Live(v27.share()) } { Session.get("k") }
+        let _ = close_visit(move v27, Config {})
+        assert seen == .Some(data)
+        let v28 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let _ = provide { Session.Live(v28.share()), Flash.Live(v28.share()), Cookies.Live(v28.share()), Csrf.Live(v28.share()), Current.Live(v28.share()) } { Session.reset() }
+        let _ = close_visit(move v28, Config {})
+        assert vein.cache.Store.read("vein.web.session:$old_id") is .None
+    }
+}
+
+test "a flash set now is seen next request and not the one after" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v29 = Visit.open(get("/", ""), Config {})
+        let here = provide { Session.Live(v29.share()), Flash.Live(v29.share()), Cookies.Live(v29.share()), Csrf.Live(v29.share()), Current.Live(v29.share()) } {
+            Flash.set("notice", "Saved")
+            Flash.now("alert", "Now")
+            Flash.messages()
+        }
+        let first = close_visit(move v29, Config {})
+        assert here == [("alert", "Now")]
+        let jar = carry([], first.set_cookies)
+        let v30 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let next = provide { Session.Live(v30.share()), Flash.Live(v30.share()), Cookies.Live(v30.share()), Csrf.Live(v30.share()), Current.Live(v30.share()) } { Flash.messages() }
+        let second = close_visit(move v30, Config {})
+        assert next == [("notice", "Saved")]
+        let jar2 = carry(jar, second.set_cookies)
+        let v31 = Visit.open(get("/", cookie_header(jar2)), Config {})
+        let after = provide { Session.Live(v31.share()), Flash.Live(v31.share()), Cookies.Live(v31.share()), Csrf.Live(v31.share()), Current.Live(v31.share()) } { Flash.messages() }
+        let _ = close_visit(move v31, Config {})
+        assert after.is_empty()
+    }
+}
+
+test "a flash that arrived is dropped even when nobody read it" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v32 = Visit.open(get("/", ""), Config {})
+        let _ = provide { Session.Live(v32.share()), Flash.Live(v32.share()), Cookies.Live(v32.share()), Csrf.Live(v32.share()), Current.Live(v32.share()) } { Flash.set("notice", "Saved") }
+        let first = close_visit(move v32, Config {})
+        let jar = carry([], first.set_cookies)
+        let v33 = Visit.open(get("/", cookie_header(jar)), Config {})
+        let _ = provide { Session.Live(v33.share()), Flash.Live(v33.share()), Cookies.Live(v33.share()), Csrf.Live(v33.share()), Current.Live(v33.share()) } { Current.path() }
+        let second = close_visit(move v33, Config {})
+        let jar2 = carry(jar, second.set_cookies)
+        let v34 = Visit.open(get("/", cookie_header(jar2)), Config {})
+        let after = provide { Session.Live(v34.share()), Flash.Live(v34.share()), Cookies.Live(v34.share()), Csrf.Live(v34.share()), Current.Live(v34.share()) } { Flash.messages() }
+        let _ = close_visit(move v34, Config {})
+        assert after.is_empty()
+    }
+}
+
+test "an api-only app keeps no session" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v35 = Visit.open(get("/", ""), Config { sessions: false })
+        let _ = provide { Session.Live(v35.share()), Flash.Live(v35.share()), Cookies.Live(v35.share()), Csrf.Live(v35.share()), Current.Live(v35.share()) } {
+            Session.set("user", "42")
+            Flash.set("notice", "Saved")
+        }
+        let closed = close_visit(move v35, Config { sessions: false })
+        assert cookie_value(closed.set_cookies, "_session") is .None
+    }
+}
