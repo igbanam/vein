@@ -14,23 +14,353 @@ pub fn catch_all(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     }
 }
 
+/// The `Cache-Control` of a digested asset: a year, never revalidated.
+priv const ASSET_CACHE_CONTROL: str = "public, max-age=31536000, immutable"
+/// The `Cache-Control` of a public file: kept, but revalidated on every use.
+priv const PUBLIC_CACHE_CONTROL: str = "no-cache"
+
 /// Host check, TLS redirect, cross-origin preflight, static files, method override. `Some` is a
 /// response to send now. `finish` adds the cross-origin headers to every other response.
-// pending: WP-23
+///
+/// In order, the first that applies answers:
+/// 1. `config.hosts` is not empty and the request's host is not listed (an entry starting with
+///    `.` lists the domain and its subdomains): 403. A missing or malformed `Host` is not listed.
+/// 2. `config.force_tls` and the request is not secure (only a trusted proxy can say it is, ruling
+///    P78): a redirect to `https://<host><target>`, 301 for `GET` and `HEAD` and 307 otherwise;
+///    400 with no usable host.
+/// 3. `config.cors` is set and the request is a preflight: upstream's `cors_preflight` answer.
+/// 4. A `GET` or `HEAD` whose path passes the static path rule (`static_path`): the asset the
+///    `Manifest` holds for it (200), else a regular file under `config.public_dir` through
+///    `http.serve_file` (ranges and conditional requests by upstream). A digested name
+///    (`is_digested_asset`) is cached for a year, any other `Cache-Control: no-cache`. Both carry
+///    `X-Content-Type-Options: nosniff`; pass the answer to `finish_early` for the rest. Folders
+///    are never served; a path the rule refuses, or no such file, goes on to routing.
+/// 5. A `POST` whose URL-encoded or multipart body (at most `config.params.max_bytes`, and
+///    `config.params.max_keys` parts) has a `_method` field of `put`, `patch` or `delete` in any
+///    letter case becomes that method, and goes on to routing (ruling P77).
 pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, vein.assets.Manifest }
 {
-    assert false
+    if guard_reply(req, config) is .Some(reply) {
+        return .Some(reply)
+    }
+    let method = req.method()
+    if method == .Get || method == .Head {
+        let .Some(rel) = static_path(req.path()) else { return .None }
+        if asset_reply(rel) is .Some(reply) {
+            return .Some(reply)
+        }
+        return public_reply(req, rel, config)
+    }
+    override_method(mut req, config.params)
+    .None
+}
+
+/// Steps 1 to 3 of `before_routing`: the host guard, the TLS redirect and the preflight.
+priv fn guard_reply(req: http.Request, config: Config) -> Option<http.Response> {
+    let origin = origin_of(req, config)
+    if !config.hosts.is_empty() && !host_listed(origin.host, config.hosts) {
+        return .Some(http.Response.status(403))
+    }
+    if config.force_tls && !origin.is_secure {
+        return .Some(tls_redirect(req, origin.host))
+    }
+    if config.cors is .Some(cors) {
+        if req.cors_preflight(cors) is .Some(reply) {
+            return .Some(reply)
+        }
+    }
+    .None
+}
+
+/// Step 5 of `before_routing`: a `POST` naming another method in its body becomes that method.
+priv fn override_method(mut req: http.Request, limits: ParamLimits) {
+    if req.method() != .Post {
+        return
+    }
+    if overridden_method(req, limits) is .Some(m) {
+        req.head.method = m
+    }
+}
+
+/// Whether `host` is one of `hosts` (in any case), or under an entry that starts with `.`
+/// (`.blog.example` lists `blog.example` and `www.blog.example`). `""` is never listed.
+priv fn host_listed(host: str, hosts: [str]) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    for entry in hosts {
+        let e = lower(entry.trim())
+        if e.starts_with(".") {
+            let base = piece(e, 1, e.len())
+            if !base.is_empty() && (host == base || under_suffix(host, e)) {
+                return true
+            }
+        } else if !e.is_empty() && host == e {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `host` ends with `suffix` (which starts with `.`) and the byte before the suffix is
+/// not a `.`, so `.example.com` does not list `..example.com`.
+priv fn under_suffix(host: str, suffix: str) -> bool {
+    if !host.ends_with(suffix) {
+        return false
+    }
+    let before = host.len() - suffix.len()
+    before == 0 || host.byte(before - 1) != '.'
+}
+
+/// The redirect to the `https` form of `req`: 301 for `GET` and `HEAD`, 307 otherwise (the method
+/// and body are kept); 400 when there is no usable host or the target is not text.
+priv fn tls_redirect(req: http.Request, host: str) -> http.Response {
+    if host.is_empty() {
+        return http.Response.status(400)
+    }
+    let .Ok(path) = try std.text.from_utf8_slice(req.path()) else { return http.Response.status(400) }
+    let .Ok(query) = try std.text.from_utf8_slice(req.query()) else { return http.Response.status(400) }
+    // A target that is not an origin-form path (`*`, an absolute URL) has no `https` form here.
+    if !path.starts_with("/") {
+        return http.Response.status(400)
+    }
+    let method = req.method()
+    let status: u16 = if method == .Get || method == .Head { 301 } else { 307 }
+    let location = if query.is_empty() { "https://${host}${path}" } else { "https://${host}${path}?${query}" }
+    with_safe_header(http.Response.status(status), "Location", location)
+}
+
+/// The asset the `Manifest` holds at `/<rel>`: 200, `nosniff`, cached for a year when `rel` is a
+/// digested name (`is_digested_asset`), else revalidated on every use (`Manifest.Dev` serves
+/// sources under their own names).
+priv fn asset_reply(rel: str) -> Option<http.Response> needs { vein.assets.Manifest } {
+    let .Some((bytes, content_type)) = vein.assets.Manifest.bytes("/${rel}") else { return .None }
+    let reply = http.Response {
+        status: 200
+        content_type: safe_header_value(content_type)
+        headers: ""
+        body: http.Body.Bytes(bytes)
+    }
+    let cache = if is_digested_asset(rel) { ASSET_CACHE_CONTROL } else { PUBLIC_CACHE_CONTROL }
+    reply = with_safe_header(move reply, "Cache-Control", cache)
+    .Some(with_safe_header(move reply, "X-Content-Type-Options", "nosniff"))
+}
+
+/// The regular file `rel` (a `static_path` result) under `config.public_dir`, through upstream's
+/// `http.serve_file` (no index file, no trailing-slash redirect); `None` when upstream answers 404,
+/// so routing gets the request.
+priv fn public_reply(req: http.Request, rel: str, config: Config) -> Option<http.Response> needs { std.sys.Fs } {
+    if config.public_dir.is_empty() {
+        return .None
+    }
+    let cache = if is_digested_asset(rel) { ASSET_CACHE_CONTROL } else { PUBLIC_CACHE_CONTROL }
+    let options = http.FileOptions {
+        index: .None
+        cache_control: .Some(cache)
+        redirect_trailing_slash: false
+    }
+    let reply = http.serve_file(std.path.OsPath.from_str(config.public_dir), encoded_path(rel), req, options)
+    if reply.status == 404 {
+        return .None
+    }
+    .Some(with_safe_header(move reply, "X-Content-Type-Options", "nosniff"))
+}
+
+/// Whether `rel` is under `assets/` and its last segment is `<stem>-<16 lowercase hex digits>`,
+/// optionally followed by `.<ext>`: the names `vein.assets.build` writes, nested folders and
+/// extensionless files included (rulings W2-22, final review C).
+priv fn is_digested_asset(rel: str) -> bool {
+    if !rel.starts_with("assets/") {
+        return false
+    }
+    let slash = rel.rfind("/") ?? 0
+    let name = piece(rel, slash + 1, rel.len())
+    if is_digested_stem(name) {
+        return true
+    }
+    let .Ok(dot) = try name.rfind(".") else { return false }
+    dot + 1 < name.len() && is_digested_stem(piece(name, 0, dot))
+}
+
+/// Whether `stem` is `<one or more bytes>-<16 lowercase hex digits>`.
+priv fn is_digested_stem(stem: str) -> bool {
+    if stem.len() < 18 {
+        return false
+    }
+    let hex_start = stem.len() - 16
+    if stem.byte(hex_start - 1) != '-' {
+        return false
+    }
+    for i in hex_start..stem.len() {
+        let c = stem.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// The method a `POST` body's `_method` field names: `put`, `patch` or `delete` in any letter
+/// case. Read from a URL-encoded or multipart body within `limits`; `None` for anything else.
+priv fn overridden_method(req: http.Request, limits: ParamLimits) -> Option<http.Method> {
+    let .Some(value) = body_field(req, limits, METHOD_FIELD) else { return .None }
+    match lower(value) {
+        "put" => .Some(.Put)
+        "patch" => .Some(.Patch)
+        "delete" => .Some(.Delete)
+        _ => .None
+    }
+}
+
+/// The first field `name` of a URL-encoded or multipart body (not a file part), when the body is
+/// at most `limits.max_bytes` and has at most `limits.max_keys` parts.
+priv fn body_field(req: http.Request, limits: ParamLimits, name: str) -> Option<str> {
+    let body = req.body_bytes()
+    if body.is_empty() || body.len() > limits.max_bytes {
+        return .None
+    }
+    let content_type = req.header("Content-Type") ?? ""
+    let semi = content_type.find(";") ?? content_type.len()
+    let media = lower(piece(content_type, 0, semi).trim())
+    if media == "application/x-www-form-urlencoded" {
+        let .Ok(text) = try std.text.from_utf8_slice(body) else { return .None }
+        return form_field(text, name)
+    }
+    if media != "multipart/form-data" {
+        return .None
+    }
+    let .Some(boundary) = vein.mime.boundary_of(content_type) else { return .None }
+    let mime_limits = vein.mime.Limits { max_bytes: limits.max_bytes, max_parts: limits.max_keys }
+    let .Ok(parts) = try vein.mime.parse_multipart(body, boundary, mime_limits) else { return .None }
+    for part in parts {
+        let .Some(d) = part.disposition() else { continue }
+        if d.name == .Some(name.clone()) && d.filename is .None {
+            return .Some(span_text(body, part.body))
+        }
+    }
     .None
 }
 
 /// Cookies, security headers, error pages, ETag, compression, the request log record.
-// pending: WP-23
+///
+/// In order:
+/// 1. The visit closes (`close_visit`). A session too large for its cookie turns the reply into
+///    a bare 500 and writes one `Error` record on `vein.error` with the request id and the size;
+///    the only session cookie sent then removes it.
+/// 2. Each `Set-Cookie` value of the closed visit is added.
+/// 3. A bare 404, 409, 422 or 500 (an empty body, or upstream's own status text) gets a body:
+///    JSON `{"status":n,"code":"...","message":"..."}` for a `Json` request or with
+///    `config.json_errors`; else `<public_dir>/<status>.html`; else a page naming the status.
+/// 4. Security headers the reply does not already have: `X-Content-Type-Options: nosniff`,
+///    `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`,
+///    `X-Request-Id`; for HTML, `Content-Security-Policy` with `{nonce}` replaced by the visit's
+///    nonce; `Strict-Transport-Security` when `force_tls` and the request was secure; and
+///    `Cache-Control: private, no-cache` when the reply sets no `Cache-Control` (ruling W2-38: a
+///    shared cache never keeps a page, the browser revalidates it; a 304 keeps what its page set).
+/// 5. Cross-origin headers from `config.cors`, for an allowed `Origin` only.
+/// 6. A weak `ETag` on a 200 `GET` reply of at most 1 MiB; a matching `If-None-Match` answers 304.
+/// 7. `zstd` or `gzip` for text of at least 1,024 bytes when `config.compress` and the client
+///    accepts it, up to 8 MiB, with `Vary: Accept-Encoding` (a 304 keeps it).
+/// 8. One `Info` record on `vein.web.request`: method, path, route, status, duration, request id,
+///    and the query with the values of `config.filter_parameters` keys replaced.
+///
+/// Every header value written is made safe (`safe_header_value`); the reply's own header lines
+/// and content type lose any CR, LF or NUL that is not a line end.
+///
+/// On a session overflow the 500 still sends the request's other queued cookies.
 pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> http.Response
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Fs, std.Log, SessionStore }
 {
-    assert false
-    let Visit { state } = visit
-    Shared.release_mutex(move state)
-    reply
+    let closed = close_visit(move visit, config)
+    let r = with_clean_headers(move reply)
+    if closed.overflow {
+        log_overflow(closed)
+        r = http.Response.status(500)
+    }
+    for line in closed.set_cookies {
+        r = with_safe_added_header(move r, "Set-Cookie", line)
+    }
+    let json = closed.format == .Json || config.json_errors
+    r = with_error_body(move r, json, config.public_dir)
+    r = with_security_headers(move r, closed, config)
+    r = with_header_if_absent(move r, "Cache-Control", DYNAMIC_CACHE_CONTROL)
+    r = with_cors(move r, closed, config)
+    r = with_compression_vary(move r, config.compress)
+    r = with_etag(move r, closed.method, closed.if_none_match)
+    r = with_compression(move r, config.compress, closed.accept_encoding)
+    log_request(closed, r.status, config.filter_parameters)
+    r
+}
+
+/// Step 4 of `finish`: the security headers the reply does not already carry.
+priv fn with_security_headers(move reply: http.Response, closed: Closed, config: Config) -> http.Response {
+    let r = with_header_if_absent(move reply, "X-Content-Type-Options", "nosniff")
+    r = with_header_if_absent(move r, "Referrer-Policy", "strict-origin-when-cross-origin")
+    r = with_header_if_absent(move r, "X-Frame-Options", "SAMEORIGIN")
+    if !closed.request_id.is_empty() {
+        r = with_header_if_absent(move r, "X-Request-Id", closed.request_id)
+    }
+    if is_html(r.content_type) && !config.content_security_policy.is_empty() {
+        r = with_header_if_absent(move r, "Content-Security-Policy", with_nonce(config.content_security_policy, closed.nonce))
+    }
+    if config.force_tls && closed.is_secure {
+        r = with_header_if_absent(move r, "Strict-Transport-Security", HSTS)
+    }
+    r
+}
+
+/// The `Cache-Control` of a reply the app sent without one (ruling W2-38).
+priv const DYNAMIC_CACHE_CONTROL: str = "private, no-cache"
+
+/// The `Strict-Transport-Security` value: two years, subdomains included.
+priv const HSTS: str = "max-age=63072000; includeSubDomains"
+
+/// Whether `content_type` is `text/html`, in any letter case and with any parameters.
+priv fn is_html(content_type: str) -> bool {
+    let semi = content_type.find(";") ?? content_type.len()
+    lower(piece(content_type, 0, semi).trim()) == "text/html"
+}
+
+/// `policy` with every `{nonce}` replaced by `nonce`. Linear in `policy`.
+priv fn with_nonce(policy: str, nonce: str) -> str {
+    let mark = "{nonce}"
+    let out = std.bytes.Bytes.with_capacity(policy.len() + nonce.len())
+    let i: u64 = 0
+    let n = policy.len()
+    while i < n {
+        if policy.byte(i) == '{' && n - i >= mark.len() && piece(policy, i, i + mark.len()) == mark {
+            out.push_str(nonce)
+            i += mark.len()
+        } else {
+            out.push_byte(policy.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Step 5 of `finish`: with `config.cors`, an `Origin` the rules allow gets
+/// `Access-Control-Allow-Origin` (`*` for an uncredentialed wildcard, else the origin itself) and,
+/// with credentials, `Access-Control-Allow-Credentials: true`. A reply that varies by origin (an
+/// explicit list) gets `Vary: Origin` whatever the origin. Headers already present are kept.
+priv fn with_cors(move reply: http.Response, closed: Closed, config: Config) -> http.Response {
+    let .Some(cors) = config.cors else { return reply }
+    let wildcard = !cors.allow_credentials && cors.allow_origins.contains("*")
+    let r = reply
+    if !wildcard {
+        r = with_vary(move r, "Origin")
+    }
+    let .Some(origin) = closed.origin else { return r }
+    if wildcard {
+        return with_header_if_absent(move r, "Access-Control-Allow-Origin", "*")
+    }
+    if origin == "*" || origin == "null" || !cors.allow_origins.contains(origin) {
+        return r
+    }
+    r = with_header_if_absent(move r, "Access-Control-Allow-Origin", origin)
+    if cors.allow_credentials {
+        r = with_header_if_absent(move r, "Access-Control-Allow-Credentials", "true")
+    }
+    r
 }

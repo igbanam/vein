@@ -67,7 +67,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.mail` | `pkg/vein/mail` | `.Fs, .Clock, .Random` | `vein.mime`, `vein.html` | |
 | `vein.record` | `pkg/vein/record` | `.Clock, .Random` | `vein.model`, `vein.crypto`, `vein.inflect` | `sql` |
 | `vein.web` | `pkg/vein/web` | http set | `vein.crypto`, `vein.mime`, `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets` | `http` |
-| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record` | `http`, `sql` |
+| `vein.web.record` | `pkg/vein/web/record` | http set | `vein.web`, `vein.record`, `vein.model`, `vein.html` | `http`, `sql` |
 | `vein.view` | `pkg/vein/view` | http set | `vein.web`, `vein.html`, `vein.model`, `vein.i18n`, `vein.zone`, `vein.inflect`, `vein.dom`, `vein.cache`, `vein.assets` | `http`, `md`, `decimal` |
 | `vein.cable` | `pkg/vein/cable` | http set | `vein.crypto` | `http`, `sql` |
 | `vein.turbo` | `pkg/vein/turbo` | http set | `vein.web`, `vein.html`, `vein.crypto`, `vein.cable` | `http` |
@@ -89,6 +89,15 @@ The exact capability lists are confirmed in WP-00 by `blood pkg add --dry-run` f
 first-party dependency; where upstream asks for more than shown, the manifest follows upstream
 and this table is corrected. `sql.sqlite` and `sql.pg` are dependencies of the app, not of Vein
 packages, except `vein.testing` (SQLite in memory) and `vein.cable.pg`.
+
+Test dependencies (`test_deps`; wave 2a, ruling P66): `verify` is allowed for every package.
+`sql.sqlite` is allowed as a test dependency of `vein.record` and `vein.job` only, with
+`test_caps` `.Clock, .Random, .Fs, .Stdio` (record) and `.Clock, .Process, .Fs, .Stdio` (job): lock
+races, unique violations and the one-statement claim are proved against a real engine. It is not a
+normal dependency of either. `tools/vein-check` holds this as a per-package list of allowed test
+dependencies. `vein.model` is a dependency of `vein.web.record` (ruling P83): the bridge writes
+`Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`. `vein.html` is a
+dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.html` template.
 
 ## 2. `vein` (kernel)
 
@@ -141,7 +150,14 @@ pub enum Command {
 }
 /// An option left out takes the app's setting.
 @derive(cli.Command)
-pub struct ServeArgs { pub addr: Option<str> = .None, pub port: Option<u16> = .None, pub workers: Option<u64> = .None }
+pub struct ServeArgs {
+    pub addr: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub workers: Option<u64> = .None
+    /// Internal (ruling P81): set by a parent `serve` on each worker process it starts. Declared
+    /// `@cli.Command(hidden: true)`, so `--worker N` is left out of the help text.
+    @cli.Command(hidden: true) pub worker: Option<u64> = .None
+}
 @derive(Copy, cli.Command)
 pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
 /// `jobs retry ID` and `jobs discard ID`; the id `all` means every failed job (ruling P58).
@@ -308,6 +324,11 @@ pub struct Issue { pub at: u64, pub position: Position }
 /// The hole positions a template's literal chunks imply; any position other than `Text` or
 /// `AttrValue` is an issue. The run-time builder uses the same state machine.
 pub fn audit(chunks: [str]) -> Vec<Issue>
+
+/// The hole rule's verdict for a whole URL value (ruling P79): true when `text`, written as the
+/// value of a URL attribute, cannot open a scheme other than `http`, `https` or `mailto` (the same
+/// scan a first-position hole gets). `vein.view.tag` applies it to attributes it writes itself.
+pub fn is_safe_url(text: str) -> bool
 
 pub fn empty() -> Markup
 pub fn join<T>(items: [T], each: T -> Markup from { each } fails E) -> Markup fails E
@@ -568,6 +589,17 @@ pub struct ModelAttrs {
 /// Row metadata beyond `sql.Table`. Requires `Self: sql.Table + sql.Row`.
 @deriver(vein.record.derive_model, attrs: vein.record.ModelAttrs,
          outputs: ["default", "fn {T}.all", "fn {T}.require"])
+// Ruling P76: the probe passed; `fn {T}.all` and `fn {T}.require` are derived.
+//
+// Rulings from the wave 2a final review:
+// - W2-34: `Time.from_val` also reads a canonical decimal `.Text`, so a TEXT-typed column never
+//   makes rows unreadable. `check_schema` cannot see `Model` bounds, so the generator owns the
+//   `@sql.Table(sql_type: "BIGINT")` attribute on `Time` fields; the deriver does not refuse a
+//   missing one.
+// - W2-35: `migrate` detects a pending migration older than the newest applied one and fails
+//   `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older than the newest
+//   applied" }` with the version named; `migrate` and `pending` say so.
+// - W2-36: `lock_version` is BIGINT on PostgreSQL; `Column.Integer` stays INTEGER.
 pub trait Model {
     fn id(x: Self) -> i64
     fn has_timestamps() -> bool
@@ -575,6 +607,11 @@ pub trait Model {
     fn lock_version(x: Self) -> i64
     fn unique_field(index: str) -> Option<str>
 }
+
+// Unique violations (ruling P74): `sql.Error.UniqueViolation` names no index. `create` and `patch`
+// turn one into `Invalid` with `Taken`: with one declared unique index (`ModelAttrs.unique`), on its
+// field; with several, on each declared field whose value already exists (one indexed lookup per
+// field); with none found, `Database(.UniqueViolation)`. A composite index blames only its named field.
 
 /// The insert shape of a model: column names and values.
 @deriver(vein.record.derive_draft)
@@ -609,6 +646,7 @@ pub fn Relation.none<T>(move r: Relation<T>) -> Relation<T>
 pub fn Relation.to_query<T: sql.Table>(r: Relation<T>) -> sql.Query
 
 pub fn Relation.load<T: sql.Table + sql.Row>(r: Relation<T>) -> Vec<T> needs { sql.Db } fails { Error }
+/// With no order, orders by the primary key ascending (ruling P75).
 pub fn Relation.first<T: sql.Table + sql.Row>(r: Relation<T>) -> Option<T> needs { sql.Db } fails { Error }
 pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { Error }
 pub fn Relation.exists<T: sql.Table>(r: Relation<T>) -> bool needs { sql.Db } fails { Error }
@@ -755,6 +793,8 @@ pub service Current {
     fn is_secure() -> bool
     fn header(name: str) -> Option<str>
     fn diagnostics() -> bool
+    /// The parameter limits of this app (`Config.params`); `params` reads them (ruling P65).
+    fn param_limits() -> ParamLimits
 }
 
 /// One request's state. Opened before dispatch, closed by `finish`.
@@ -797,6 +837,28 @@ pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Resp
 /// Cookies, security headers, error pages, ETag, compression, the request log record.
 pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> http.Response
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Fs, std.Log, SessionStore }
+/// The tail of the pipeline for a reply `before_routing` returned (ruling W2-32): the security
+/// headers (nosniff, Referrer-Policy, X-Frame-Options, X-Request-Id, HSTS when secure and
+/// `force_tls`, a CSP for HTML with the nonce source removed) and one `vein.web.request` log
+/// record. No cookies, no session, no error page.
+/// `std.sys.Random` draws a fresh request id when the client sent none that passes the rule.
+pub fn finish_early(req: http.Request, move reply: http.Response, config: Config) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.Log }
+// Rulings from the wave 2a final review:
+// - W2-23: `finish` also fills a bare 409 (the bridge answers `Stale` with an empty HTML body): JSON
+//   code `conflict`, else `<public_dir>/409.html`, else the built-in page.
+// - W2-31: `serve` logs `Warn` at start when `force_tls` is on and `trusted_proxies` is empty (every
+//   request would redirect); health probes must come through the proxy.
+// - W2-38: the visit's replies get `Cache-Control: private, no-cache` when they set none; a body
+//   over `max_bytes` is refused 413 by `Visit.refusal` before the CSRF 422.
+// - Immutable assets (W2-22): a file whose last path segment is `<stem>-<16 lowercase hex>[.<ext>]`
+//   under `assets/` gets the one-year immutable `Cache-Control`; nested folders and extensionless
+//   names match too.
+
+// The names the pipeline, the view helpers and the test browser share (ruling P80).
+pub const CSRF_FIELD: str = "authenticity_token"
+pub const CSRF_HEADER: str = "X-CSRF-Token"
+pub const METHOD_FIELD: str = "_method"
 
 // Parameters
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
@@ -805,8 +867,8 @@ pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub 
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }
 pub struct ParamTree { priv ... }
-pub fn params<T: Params>(req: http.Request) -> T fails { http.Answered }          // 400 on issues
-pub fn params_at<T: Params>(req: http.Request, root: str) -> T fails { http.Answered }
+pub fn params<T: Params>(req: http.Request) -> T needs { Current } fails { http.Answered }          // 400 on issues
+pub fn params_at<T: Params>(req: http.Request, root: str) -> T needs { Current } fails { http.Answered }
 
 // Responses
 pub fn html(status: u16, move body: vein.html.Markup) -> http.Response
@@ -822,12 +884,38 @@ pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response n
 /// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
 /// `workers` above 1: that many processes binding the port with SO_REUSEPORT (one process takes
 /// every connection on macOS; Linux spread unmeasured until WP-23, ruling P41).
-pub struct ServeOptions { pub addr: str = "127.0.0.1", pub port: u16 = 3000, pub workers: u64 = 1 }
+pub struct ServeOptions {
+    pub addr: str = "127.0.0.1"
+    pub port: u16 = 3000
+    pub workers: u64 = 1
+    /// Ruling P81: set by a parent on each child. A process with `worker` set binds with
+    /// `SO_REUSEPORT` and starts nothing.
+    pub worker: Option<u64> = .None
+    /// The arguments a parent passes to each child, followed by `--worker <n>`. A process with
+    /// `workers` above 1 and no `worker` starts each child as its own binary with these.
+    pub worker_args: Vec<str> = []
+}
 pub fn serve(options: ServeOptions, config: Config)
     needs { http.Exchange, http.Ticker, http.SseHub,
             std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.Log }
     fails { std.sys.IoError, http.RouteConflict }
 ```
+
+`serve` cannot see the environment (`vein.web` does not depend on the kernel; ruling P70). It logs
+its address at `Info`, and at `Warn` when `config.diagnostics` is on and the address is not
+loopback; the generated `main` logs the environment. Upstream gives an app no peer address
+(ruling P78, `plans/upstream.md`): with `trusted_proxies` empty, forwarded headers are ignored,
+`Current.remote_addr()` is `""` and the scheme is `http`; with it non-empty, `X-Forwarded-For` is
+read right to left skipping trusted entries and `X-Forwarded-Proto` is believed. Method override
+reads `_method` (`METHOD_FIELD`) from a POST body, URL-encoded or multipart, within the parameter
+limits (ruling P77).
+
+Private to the package (ruling P67; `visit.blood`, written by WP-22, called by WP-23): `Origin
+{ remote_addr, host, is_secure }` with `origin_of(req, config) -> Origin`, and `Closed` (the
+`Set-Cookie` values, the overflow flag and size, request id, nonce, method, path, query, remote
+address, format, scheme, `Origin` header, `If-None-Match`, `Accept-Encoding` and the open time) with
+`close_visit(move visit, config) -> Closed needs { vein.crypto.Keys, std.sys.Clock, SessionStore }`.
+All fields are `priv`: another file of the namespace reads them.
 
 `serve` runs upstream's `BoundServer.run_on_signals` with `http.WorkerLane.None` and
 `http.PipeLane.None`. The root is an `http.Exchange` because an `http.App` cannot hold a stream
@@ -882,6 +970,7 @@ pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup 
 pub fn stylesheet_link_tag(logical: str) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn javascript_importmap_tags(page: Page) -> vein.html.Markup needs { vein.assets.Manifest }
 pub fn csrf_meta_tags(page: Page) -> vein.html.Markup
+pub fn meta_tag(name: str, content: str) -> vein.html.Markup                  // both values escaped (P69)
 pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str
 
 pub struct Form { priv ... }
@@ -895,6 +984,8 @@ pub fn Form.check_box(f: Form, field: str) -> vein.html.Markup
 pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> vein.html.Markup
 pub fn Form.hidden_field(f: Form, field: str) -> vein.html.Markup
 pub fn Form.file_field(f: Form, field: str) -> vein.html.Markup
+/// Never prefilled from the model (ruling P69).
+pub fn Form.password_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> vein.html.Markup
 pub fn Form.submit(f: Form, label: str = "") -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 pub fn Form.errors(f: Form) -> vein.html.Markup needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 
@@ -906,6 +997,8 @@ pub fn number_with_delimiter(n: i64) -> str needs { vein.i18n.Catalog, vein.i18n
 pub fn number_to_currency(amount: decimal.Decimal) -> str needs { vein.i18n.Catalog, vein.i18n.Locale }
 pub fn number_to_human_size(bytes: u64) -> str
 pub fn time_ago_in_words(t: std.time.Timestamp) -> str needs { std.sys.Clock, vein.i18n.Catalog, vein.i18n.Locale, std.Log }
+/// `t` in the current zone, written by the locale's `format` (ruling P69).
+pub fn l(t: std.time.Timestamp, format: str = "default") -> str needs { vein.zone.Zone, vein.i18n.Catalog, vein.i18n.Locale }
 pub fn sanitize(html: str) -> vein.html.Markup
 pub fn markdown(text: str) -> vein.html.Markup
 pub fn cached(key: str, ttl: std.time.Duration, body: () -> vein.html.Markup from { body } fails E) -> vein.html.Markup
@@ -963,7 +1056,7 @@ pub shareable service Manifest {
 }
 pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
-pub layer Manifest.Embedded(table: [Embedded]): Manifest                // only if spike S3 passes
+pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22
 pub struct Table { priv ... }
 pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
@@ -971,7 +1064,7 @@ pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
 @derive(Copy) pub struct Built { pub files: u64, pub bytes: u64 }
 pub fn build(source_dir: str, public_dir: str, importmap_path: str) -> Built needs { std.sys.Fs } fails { Error }
 pub fn clean(public_dir: str, keep: u64) needs { std.sys.Fs } fails { Error }
-/// Blood source declaring an `[Embedded]` table for `Manifest.Embedded`.
+/// Blood source declaring a `Vec<Embedded>` table (`pub fn embedded()`) for `Manifest.Embedded`.
 pub fn embed_source(public_dir: str, r#namespace: str) -> str needs { std.sys.Fs } fails { Error }
 ```
 
@@ -1047,6 +1140,9 @@ namespace vein.job
 pub enum Error { Database(sql.Error), Encoding, LeaseLost, Timeout, Failed { message: str } }
 
 @derive(Copy, Eq, Hash, Show) pub struct Id { priv raw: i64 }
+/// P58 carries a job id as text; another package cannot read the private field (ruling P68).
+pub fn Id.parse(text: str) -> Id fails { Error }
+pub fn Id.to_i64(id: Id) -> i64
 
 pub struct Options {
     pub queue: str = "default"
@@ -1086,9 +1182,20 @@ pub struct WorkerConfig {
     pub poll: std.time.Duration = std.time.seconds(1)
     pub shutdown: std.time.Duration = std.time.seconds(25)
 }
-/// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`.
+/// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`. A failing job
+/// is retried first (ruling W2-15), and then its failure `E` ends `work`; `work` also returns on a
+/// queue error (`Error`). The caller restarts it: the generated `jobs work` does, with back-off
+/// for `Error.Database`.
 pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
     needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
+
+/// Claims one job on `queues` and runs it; false when there was none (ruling P82). A failure of
+/// `run` retries the job first, then passes through (ruling W2-15). `work` loops over it and a
+/// failure of `run`, after the retry is recorded, ends `work`; the caller restarts it.
+/// `vein.testing.run_jobs` loops it until false. `Steps` has private fields, so only this package
+/// can build the value `run` takes.
+pub fn perform_next<J: std.Json>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
+    needs { Queue, std.sys.Clock, std.Log } fails { Error, E }
 
 /// Resumable steps inside one job (continuations).
 pub struct Steps { priv ... }
@@ -1230,7 +1337,7 @@ pub fn Selection.text(s: Selection) -> str
 pub fn Selection.attr(s: Selection, name: str) -> Option<str>
 
 pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
-    needs { vein.job.Queue, vein.job.Queue.MemoryControl } fails { vein.job.Error, E }
+    needs { vein.job.Queue, vein.job.Queue.MemoryControl, std.sys.Clock, std.Log } fails { vein.job.Error, E }   // W2-30
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
 
@@ -1293,7 +1400,7 @@ all file I/O.
 
 | Target | Level | Fields |
 |---|---|---|
-| `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered) |
+| `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered); also written by `finish_early` for early replies (W2-32) |
 | `vein.record.query` | Debug | `sql`, `duration_ms`, `rows` |
 | `vein.job.enqueue` | Info | `job`, `queue`, `id`, `run_at` |
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
@@ -1302,7 +1409,8 @@ all file I/O.
 | `vein.storage` | Info | `op`, `key`, `bytes` |
 | `vein.cable` | Debug | `op`, `topic`, `count` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
-| `vein.error` | Error | `request_id`, `error`, `route` |
+| `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
+| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |
 
 Recipient addresses, parameter values matching the filter list, and secrets never appear in
 any field.
@@ -1331,7 +1439,14 @@ packages. The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upst
 | `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13); `vein.model`: `Matcher.compile`, `Matcher.matches`, `CompileOptions`, `Refused` |
 | `yaml` | `parse`, `Doc` (`root_id`, `kind`, `first_child`, `next_child`, `resolve`, `as_str`, `scalar_style`), `NodeId`, `NodeKind`, `ScalarStyle`, `Error` (`vein.i18n`) |
 | `cache`, `bind` | `cache.Cache` (`new`, `get_at`, `put_at`, `put_with_ttl`, `remove_at`, `clear`, `with_get_mut_at`), `Config`, `MAX_ENTRIES`, `Error`; `bind.reader`, `finished`, `Reader`, `TooLarge` (`vein.cache`) |
-| `schedule`, `md`, `image`, `redis`, `ratelimit`, `tls`, `tls.io`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
+| `http` (wave 2a) | `vein.web`: `Cookie.get`, `Cookie.format`, `SameSite`, `request_header`, `Request.header`, `method`, `path`, `query`, `body_bytes`, `head`, `cors_preflight`, `FileOptions`, `Response.with_header`, `with_added_header`, `header`, `parse_date`, `parse_ip`, `Ip`, `LOOPBACK`, `ServerConfig`, `ServerHandle` (`port`, `release`), `BoundServer.bind`, `WorkerLane.None`, `PipeLane.None`; `vein.testing`: `CookieJar.new`, `cookie_header`, `store_set_cookie`, and `Request.header` |
+| `sql` (wave 2a) | `vein.record`: `column`, `frag`, `ident`, `exec`, `ColumnDef`, `Record`, `Update` (`new`, `set`, `where_eq`, `set_count`, `returning_opt`, `exec`), `load_many_chunked_with_key`; `vein.job`: `frag`, `list` |
+| `std.json`, `std.Log` (wave 2a) | `json.Bad`, `json.Cursor` (`new`, `field`, `next_field`, `next_elem`, `kind`, `raw`, `as_str`, `opt_str`), `json.Field` (`key_str`), `json.Kind` (`vein.assets` reads its manifest; `vein.job` reads envelopes), `json.encode`, `json.decode` (`vein.job`, `vein.web`), `json.push_str` (`vein.web`, `vein.web.record`); `Log.log` (`vein.job`, `vein.mail`, `vein.web`, `vein.web.record`) |
+| `std.sys`, `std.os`, `std.sync`, `std.time`, `std.crypto`, `std.path`, `std.meta`, `std.Redacted` (wave 2a) | `vein.web`: `sys.Signal` (`number`), `sys.spawn_io`, `IoChild` (`pid`, `try_wait`, `close_exit`), `Command`, `SpawnOptions`, `Stream`, `StdinMode`, `Exit`, `path.OsPath.from_str`, and `meta.check_target_non_linear`, `trait_call`, `quote_record`; `vein.mail.smtp`: `Net.close_quiet`, `DnsError`, `Poll.register_fd`, `SocketAddr` (`v4`, `v6`), `Ipv4Addr`/`Ipv6Addr` (`parse`), `Interest` (`of`, `with`), `InterestFlag`, `Token`, `Poller`, `PollEvent`, `IoError.is_interrupted`, `os.Fd.borrow`, `os.BorrowedFd`, `os.Timespec`, `os.EAGAIN`, `sync.Shared.try_unwrap_mutex`, `Redacted.expose`; `vein.assets`: `sys.FileKind`; `vein.job`: `time.format_rfc3339`; `vein.mail`: `time.at_offset`, `os.Errno`; `vein.view`: `time.between`; `vein.record`: `crypto.SipKey.random`, `os.Errno` |
+| `tls`, `tls.io` (wave 2a) | `vein.mail.smtp`: `tls.ClientConfig`, `ServerName` (`parse`), `BadServerName`, `TrustStore` (`system`), `Error`; `tls.io.Handshake` (`client`, `drive`, `close`, `wants_write`, `borrow_fd`), `Drive`, `HandshakeError`, `Stream` (`read`, `write`, `flush`, `wants_write`, `borrow_fd`, `shutdown_write`), `Shutdown` (`close`), `Flow`, `Flush` |
+| service operations (wave 2a) | Operations of the listed `std.sys` services that the signature baseline cannot record, because `blood show --sig` prints them without `pub` and `parse_signatures` keeps only `pub` lines: `Signals.open`, `wait`, `close`, `Process.kill`, `self_path`, `Net.connect`, `set_nonblocking`, `send_vectored2`, `recv_upto`, `Dns.resolve`, `Poll.open`, `wait`, `close`, `Random.bytes`, `Clock.now`, `Clock.wall`. The inventory calls each, so a removal or re-signing fails to compile; `symbols()` lists the service itself, and the table's reverse check covers the operation by prefix. Users: `vein.web` (`Signals`, `Process`), `vein.mail.smtp` (`Net`, `Dns`, `Poll`, `Random`, `Clock`), `vein.view` (`Clock.wall`) |
+| `md`, `decimal` (wave 2a) | `vein.view`: `md.to_html`, `decimal.Rounding`, `Decimal.round_dp_with`, `Decimal.to_str` |
+| `schedule`, `image`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
 The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.

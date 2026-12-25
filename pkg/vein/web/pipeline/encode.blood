@@ -1,0 +1,159 @@
+namespace vein.web
+
+// ETag and compression for `finish` (steps 6 and 7).
+
+/// The largest body `finish` gives an `ETag`: 1 MiB.
+priv const ETAG_MAX_BODY: u64 = 1_048_576
+/// The smallest body `finish` compresses.
+priv const COMPRESS_MIN_BODY: u64 = 1_024
+/// The largest body `finish` compresses: 8 MiB. A larger one is sent as it is.
+priv const COMPRESS_MAX_BODY: u64 = 8_388_608
+/// How much of `Accept-Encoding` is read, and how many of its entries.
+priv const ACCEPT_ENCODING_READ_MAX: u64 = 4_096
+priv const ACCEPT_ENCODING_MAX_ENTRIES: u64 = 64
+
+/// The body of `reply` as bytes, or `None` for a body with no bytes (`Empty`, `SizedEmpty`).
+priv fn reply_bytes(reply: http.Response) -> Option<Vec<u8>> {
+    match reply.body {
+        .Text(t) => .Some(std.bytes.of_str(t))
+        .Bytes(b) => .Some(b.clone())
+        _ => .None
+    }
+}
+
+/// The weak tag of `body`: `W/"<first 16 hex digits of its SHA-256>"`.
+priv fn weak_etag(body: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(body))
+    "W/\"${piece(hex, 0, 16)}\""
+}
+
+/// Step 6: a 200 reply to a `GET` with a body of at most 1 MiB and no `ETag` gets a weak one; a
+/// matching `If-None-Match` turns it into a 304 with no body (its other headers kept).
+priv fn with_etag(move reply: http.Response, method: http.Method, if_none_match: Option<str>) -> http.Response {
+    if reply.status != 200 || method != .Get || reply.header("ETag") is .Some(_) {
+        return reply
+    }
+    let .Some(bytes) = reply_bytes(reply) else { return reply }
+    if bytes.len() > ETAG_MAX_BODY {
+        return reply
+    }
+    let tag = weak_etag(bytes)
+    reply = with_safe_header(move reply, "ETag", tag)
+    if if_none_match is .Some(list) {
+        if etag_listed(list, tag) {
+            reply.status = 304
+            reply.content_type = ""
+            reply.body = http.Body.Empty
+        }
+    }
+    reply
+}
+
+/// Whether `content_type` names text worth compressing: `text/*`, JSON, JavaScript, XML, SVG.
+priv fn is_compressible(content_type: str) -> bool {
+    let semi = content_type.find(";") ?? content_type.len()
+    let media = lower(piece(content_type, 0, semi).trim())
+    media.starts_with("text/")
+        || media == "application/json" || media.ends_with("+json")
+        || media == "application/javascript" || media == "application/ecmascript"
+        || media == "application/xml" || media.ends_with("+xml")
+}
+
+/// Whether a status carries a body that may be compressed: not 1xx, 204, 206 (a range of the
+/// identity bytes) or 304.
+priv fn may_compress_status(status: u16) -> bool {
+    status >= 200 && status != 204 && status != 206 && status != 304
+}
+
+/// The coding to use for a client sending `accept`: `zstd` when it accepts zstd, else `gzip`
+/// when it accepts gzip (or `*`), else `None`. A `q` of zero refuses a coding. Reads at most
+/// 4,096 bytes and 64 entries.
+priv fn chosen_coding(accept: str) -> Option<str> {
+    if accept.is_empty() || accept.len() > ACCEPT_ENCODING_READ_MAX {
+        return .None
+    }
+    // Each coding is `None` when unnamed, `Some(true)` when accepted, `Some(false)` when refused
+    // with `q=0`. A named coding wins over `*`.
+    let zstd: Option<bool> = .None
+    let gzip: Option<bool> = .None
+    let star: Option<bool> = .None
+    let seen: u64 = 0
+    for entry in accept.split(",") {
+        if seen >= ACCEPT_ENCODING_MAX_ENTRIES {
+            break
+        }
+        seen += 1
+        let semi = entry.find(";") ?? entry.len()
+        let coding = lower(piece(entry, 0, semi).trim())
+        let ok = !q_is_zero(piece(entry, semi, entry.len()))
+        if coding == "zstd" {
+            zstd = .Some(ok)
+        } else if coding == "gzip" || coding == "x-gzip" {
+            gzip = .Some(ok)
+        } else if coding == "*" {
+            star = .Some(ok)
+        }
+    }
+    if zstd == .Some(true) { return .Some("zstd") }
+    let gzip_ok = match gzip {
+        .Some(ok) => ok
+        .None => star == .Some(true)
+    }
+    if gzip_ok { return .Some("gzip") }
+    .None
+}
+
+/// Step 7: with `enabled`, a reply of at least 1,024 bytes of text-like content and no
+/// `Content-Encoding` is compressed with the coding the client accepts (`zstd` first), and every
+/// such reply gets `Vary: Accept-Encoding`, compressed or not.
+priv fn with_compression(move reply: http.Response, enabled: bool, accept: str) -> http.Response {
+    if !enabled || !may_compress_status(reply.status) || reply.header("Content-Encoding") is .Some(_) {
+        return reply
+    }
+    if !is_compressible(reply.content_type) {
+        return reply
+    }
+    let .Some(bytes) = reply_bytes(reply) else { return reply }
+    if bytes.len() < COMPRESS_MIN_BODY {
+        return reply
+    }
+    reply = with_vary(move reply, "Accept-Encoding")
+    if bytes.len() > COMPRESS_MAX_BODY {
+        return reply
+    }
+    let .Some(coding) = chosen_coding(accept) else { return reply }
+    let packed = if coding == "zstd" { std.compress.zstd.compress(bytes) } else { std.compress.gzip.compress(bytes) }
+    reply.body = http.Body.Bytes(packed)
+    with_safe_header(move reply, "Content-Encoding", coding)
+}
+
+/// Before the 304 conversion (step 6): a reply that step 7 would consider gets
+/// `Vary: Accept-Encoding` now, so a 304 that drops its body keeps the header.
+priv fn with_compression_vary(move reply: http.Response, enabled: bool) -> http.Response {
+    if !enabled || !may_compress_status(reply.status) || reply.header("Content-Encoding") is .Some(_) {
+        return reply
+    }
+    if !is_compressible(reply.content_type) {
+        return reply
+    }
+    let .Some(bytes) = reply_bytes(reply) else { return reply }
+    if bytes.len() < COMPRESS_MIN_BODY {
+        return reply
+    }
+    with_vary(move reply, "Accept-Encoding")
+}
+
+/// `reply` with `token` in its `Vary` header, added once.
+priv fn with_vary(move reply: http.Response, token: str) -> http.Response {
+    let .Some(current) = reply.header("Vary") else {
+        return with_safe_header(move reply, "Vary", token)
+    }
+    let want = lower(token)
+    for part in current.split(",") {
+        let p = lower(part.trim())
+        if p == want || p == "*" {
+            return reply
+        }
+    }
+    with_safe_header(move reply, "Vary", "${current}, ${token}")
+}

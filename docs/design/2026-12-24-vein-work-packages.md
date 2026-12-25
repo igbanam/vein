@@ -183,18 +183,21 @@ can start when the wave opens unless its row says otherwise.
 
 | WP | Paths | Scope | Named risks |
 |---|---|---|---|
-| WP-20 | `pkg/vein/record` (`model/`, `relation/`, facade, manifest) | `Model` and `Draft` derives; `create`, `patch` with optimistic locking, `destroy`, `require`, `touch`, `increment`; unique-violation mapping; timestamps; `Relation` with all builders and terminals; `belongs_to`, `has_many`, `has_one`, `preload`. Recorder tests for emitted SQL on both dialects. | SQL injection through relation fragments; ordering of `first`; the lock-version race (mutation-checked). |
+| WP-20a | `pkg/vein/record` (`relation/`) | `Relation` with all builders and terminals; `first` orders by the primary key (P75); `belongs_to`, `has_many`, `has_one`, `preload`. Recorder tests for emitted SQL on both dialects. | SQL injection through relation fragments; ordering of `first`. |
+| WP-20b | `pkg/vein/record` (`model/`, facade, manifest) | `Model` and `Draft` derives (outputs subject to P76); `create`, `patch` with optimistic locking, `destroy`, `require`, `touch`, `increment`; unique-violation mapping (P74); timestamps. Tested over `sql.Recorder` and `sql.sqlite.Memory` (P66). Starts after WP-20a. | The lock-version race (mutation-checked); unique violation mapping. |
 | WP-21 | `pkg/vein/record/schema/` | Migration DSL, `up_sql` and `down_sql` per dialect, `migrate`, `rollback`, `pending`, the migrator lock, `structure`, `check_schema`. | Irreversible operations; partial failure mid-migration; dialect type mapping. |
 | WP-22 | `pkg/vein/web` (`visit/`, facade, manifest) | `Visit.open`, the request layers `Session.Live`, `Flash.Live`, `Cookies.Live`, `Csrf.Live`, `Current.Live` and their `.Memory` doubles, sessions with `SessionStore.Cookie` and `.Cache`, flash lifetime, cookie jars, CSRF tokens and check. A model check for flash and session behaviour. | Session fixation; token masking; cookie overflow; key rotation. |
-| WP-23 | `pkg/vein/web/pipeline/` | `catch_all`; `before_routing` (host guard, TLS redirect, cross-origin preflight, static files through upstream's `http.serve_file`, method override); `finish` (cookies, headers, error pages, ETag, compression, the log record); `html`, `redirect`, `Format`, `fresh`, `rate_limit`, `send_file`; `serve` with signals and worker processes. | Open redirects; host header attacks; path traversal; header injection; proxy trust. |
+| WP-23a | `pkg/vein/web/pipeline/` | `catch_all`; `before_routing` (host guard, TLS redirect, cross-origin preflight, static files through upstream's `http.serve_file`, method override from the form body, P77); proxy trust (P78). Calls `origin_of` (P67). Starts after WP-22. | Open redirects; host header attacks; path traversal; header injection; proxy trust. |
+| WP-23b | `pkg/vein/web/pipeline/` | `finish` (cookies, headers, error pages, ETag, compression, the log record; calls `close_visit`, P67); `html`, `redirect`, `Format`, `fresh`, `rate_limit`, `send_file`; `serve` with signals and worker processes (P70, P81). Starts after WP-23a. | Header injection; leaking error detail; worker processes. |
 | WP-24 | `pkg/vein/web/params/` | The bracket parser with limits, `ParamTree`, the `Params` derive, uploads through `vein.mime`, 400 answers. Fuzz and a conformance table. | Hash flooding; deep nesting; scalar-versus-nested key confusion. |
-| WP-25 | `pkg/vein/view` | `Page`, tag and link helpers, `Form`, `error_messages`, text, number and date helpers, `sanitize`, `markdown`, `cached`. Golden tests of rendered markup. | Escaping in every helper; the CSRF field always present; locale-dependent formats. |
+| WP-25a | `pkg/vein/view` | `Page`, tag and link helpers (including `meta_tag`, and the `link href` and `script src` helpers WP-26 hands off), `error_messages`, text, number and date helpers (`l`), `sanitize`, `markdown`, `cached`. Golden tests of rendered markup. | Escaping in every helper; locale-dependent formats. |
+| WP-25b | `pkg/vein/view` | `Form`, including `password_field`; the CSRF field always present. Starts after WP-25a. | Escaping; the CSRF field always present; password inputs never prefilled. |
 | WP-26 | `pkg/vein/assets` | `build`, `clean`, digests, stylesheet URL rewriting, `Manifest.Dev` and `.Live`, the import map, preload tags; `embed_source` and `Manifest.Embedded` only if S3 passed. | Cache headers; path traversal; digest stability. |
 | WP-27 | `pkg/vein/job` (core files) | `Queue.Db`, `Queue.Memory`, `Queue.Null`, `enqueue`, `work`, retries with back-off, the failed set, graceful shutdown, `schema_sql`. A model check for the claim and lease protocol; a mutation check on the fencing token. | Double execution; lost jobs on crash; lease expiry versus slow jobs; the clock source. |
 | WP-28 | `pkg/vein/mail` (not `smtp/`) | `Message`, `encode`, `Delivery.File`, `.Log`, `.Null`, `.Memory`, `deliver`. | Header injection; address parsing; attachment encoding. |
 | WP-29 | `pkg/vein/mail/smtp` | The SMTP client: greeting, `EHLO`, STARTTLS and implicit TLS, `AUTH PLAIN` and `LOGIN`, dot-stuffing, timeouts, transient versus permanent errors. Tested against an in-process scripted server over the simulated network. | Downgrade on a failed STARTTLS; credential logging; line length limits. |
-| WP-2B | `pkg/vein/testing` | `Browser`, `select`, job and mail helpers. Starts after WP-22 and WP-23 merge. | Cookie handling that differs from the real pipeline; redirect loops. |
-| WP-2C | `pkg/vein/web/record` | `reply`: the status for each record failure, HTML and JSON answers, the diagnostic page, the log record. Starts after WP-20 and WP-23 merge. | Leaking error detail in production; wrong status for a failure. |
+| WP-2B | `pkg/vein/testing` | `Browser`, `select`, job and mail helpers. Starts after WP-22, WP-23b and WP-27 merge (WP-27 for `perform_next`, P82). | Cookie handling that differs from the real pipeline; redirect loops. |
+| WP-2C | `pkg/vein/web/record` | `reply`: the status for each record failure, HTML and JSON answers, the diagnostic page, the log record. Starts after WP-20b and WP-22 merge (it needs no part of WP-23). | Leaking error detail in production; wrong status for a failure. |
 
 ### Wave 2b: generators and acceptance (after every wave 2a package has merged)
 
@@ -238,8 +241,11 @@ wave 0    WP-00 -> WP-01 -> WP-02 -> WP-03 -> WP-04 -> owner go-ahead
           WP-05 after WP-02, alongside WP-03 and WP-04
 wave 1    WP-10 .. WP-19 in parallel, at most three at once;  WP-18 (Named) and WP-1A after WP-10;
           WP-1B after WP-12;  WP-17 after WP-11;  WP-14b after WP-14a
-wave 2a   WP-20 WP-21 WP-22 WP-23 WP-24 WP-25 WP-26 WP-27 WP-28 WP-29 in parallel
-          WP-2B after WP-22, WP-23;  WP-2C after WP-20, WP-23
+wave 2a   Task 1 (open the wave) first, alone; then at most three at once, each task after its dependencies:
+          WP-20a -> WP-20b -> WP-25a -> WP-25b;  WP-22 -> WP-23a -> WP-23b -> WP-2B;
+          WP-21 -> WP-27 -> WP-24 (after WP-22) -> WP-26 -> WP-28 -> WP-29 -> WP-2C (after WP-22);
+          WP-2B after WP-23b and WP-27;  WP-25a after WP-22;  then WP-03b (the example app) after all of them
+          (the plan's schedule, `docs/superpowers/plans/2026-12-25-vein-wave-2a.md`)
 wave 2b   WP-2A after all of wave 2a
 wave 3    WP-31 .. WP-38 in parallel;  WP-30 after WP-34;  WP-39 after WP-38
 wave 4    WP-40 WP-41 WP-42 in parallel;  then WP-3A, WP-43, WP-44 one at a time

@@ -1,0 +1,107 @@
+namespace vein.web
+
+/// A cookie header from the tape: arbitrary text, or pairs whose values look like messages so the
+/// crypto paths are reached.
+priv fn drawn_cookie_header(mut t: std.Tape) -> str {
+    if t.bool() {
+        return t.utf8(1_024)
+    }
+    let out = ""
+    let pairs = t.uint_span(0, 8)
+    for i in 0..pairs {
+        let name = if t.bool() { "_session" } else { t.ascii(12) }
+        let value = match t.uint_span(0, 3) {
+            0 => "v1.${t.ascii(200)}"
+            1 => "v1.${t.ascii(120)}.${t.ascii(43)}"
+            2 => t.ascii(40)
+            _ => t.utf8(40)
+        }
+        out.push("$name=$value; ")
+    }
+    out
+}
+
+// The tape VM refuses `Shared<Mutex>` (a host effect), so these tests drive the visit's state
+// functions directly: `open_state` is everything `Visit.open` does but the lock.
+
+test "fuzz: a cookie header of arbitrary bytes opens a visit without a trap" (seed: u64, mut t: std.Tape) {
+    let header = drawn_cookie_header(mut t)
+    let name = t.ascii(12)
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed, SessionStore.Cookie } {
+        // The state as `Visit.open` fills it, for header text upstream's reader would refuse.
+        let s = blank_state()
+        s.sessions = true
+        s.cookie_header = header.clone()
+        open_cookies(mut s, Config {})
+        open_session(mut s, Config {})
+        let _ = cookie_get(s, name)
+        let _ = cookie_get_signed(s, name)
+        let _ = cookie_get_encrypted(s, name)
+        let _ = session_get(s, name)
+        let _ = flash_messages(s)
+        // Text the tape chose never decrypts under the key: there is no session.
+        assert s.session_id.is_empty()
+        // And through upstream's reader, when it takes the header.
+        if parsed_request("GET", "/", "Cookie: $header\r\n", "") is .Some(req) {
+            let opened = open_state(req, Config {}, seed_bytes())
+            let _ = cookie_get(opened, name)
+            let _ = session_get(opened, name)
+            assert !opened.refused
+        }
+    }
+}
+
+test "fuzz: origin_of and the format reader never trap on arbitrary headers" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(512)
+    let other = t.ascii(256)
+    let trusted: Vec<str> = [t.ascii(15), "10.0.0.1"]
+    assert host_from(text).len() <= text.len()
+    assert host_from(other).len() <= other.len()
+    let _ = client_from(text, trusted)
+    let _ = client_from(other, trusted)
+    let _ = first_value_is(text, "https")
+    assert request_id_from(.Some(text.clone()), [1, 2, 3]).len() <= 64
+    let _ = format_from(text, .Some(other.clone()))
+    let _ = format_from(other, .Some(text.clone()))
+    let _ = origin_host(text)
+    let _ = first_segment(text)
+    let _ = media_format(text)
+    let headers = "Host: $other\r\nX-Forwarded-For: $other\r\nX-Forwarded-Proto: $other\r\nAccept: $other\r\n"
+    if parsed_request("GET", "/", headers, "") is .Some(req) {
+        let _ = origin_of(req, Config {})
+        let _ = origin_of(req, Config { trusted_proxies: trusted })
+    }
+}
+
+test "fuzz: a token of arbitrary text is refused without a trap" (seed: u64, mut t: std.Tape) {
+    let token = if t.bool() { t.ascii(86) } else { t.utf8(200) }
+    let body = t.bytes(512)
+    // A token that unmasks gives exactly 32 bytes; anything else gives `None` (no bytes). Reaching
+    // this line is also the check that unmasking never traps.
+    let unmasked = (unmask(token) ?? []).len()
+    assert unmasked == 0 || unmasked == 32
+    let text = std.text.from_utf8_slice(body) ?? token.clone()
+    let requests: Vec<(str, str)> = [
+        ("X-CSRF-Token: $token\r\n", ""),
+        ("Content-Type: application/x-www-form-urlencoded\r\n", "authenticity_token=$token&$text"),
+        ("Content-Type: multipart/form-data; boundary=XyZ\r\n", "--XyZ\r\nContent-Disposition: form-data; name=\"authenticity_token\"\r\n\r\n$token\r\n--XyZ--\r\n$text"),
+    ]
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed, SessionStore.Cookie } {
+        for r in requests {
+            if parsed_request("POST", "/posts", r.0, r.1) is .Some(req) {
+                // A session whose secret the tape cannot know (the chance it unmasks to it is 2^-256).
+                let s = open_state(req, Config {}, seed_bytes())
+                s.sessions = true
+                s.csrf_secret = seed_bytes()
+                assert !csrf_passes(s, req, Config {})
+            }
+        }
+    }
+}
+
+/// A fixed seed for `open_state`.
+priv fn seed_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(7) }
+    out
+}

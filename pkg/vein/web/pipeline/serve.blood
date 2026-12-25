@@ -1,19 +1,45 @@
 namespace vein.web
 
-/// Where and how `serve` listens. `workers` above 1 starts that many processes binding the port
-/// with `SO_REUSEPORT`. macOS sends every new connection to one of them (ruling S4); whether
-/// Linux spreads them is unmeasured until WP-23 measures it (ruling P41).
+/// Where and how `serve` listens.
 pub struct ServeOptions {
+    /// An IPv4 address or `localhost`.
     pub addr: str = "127.0.0.1"
     pub port: u16 = 3000
+    /// Above 1 (with `worker_args`), that many processes binding the port with `SO_REUSEPORT`.
+    /// Workers run in their own process groups: if the parent is killed with `SIGKILL` the
+    /// workers keep running, so the supervisor (systemd with `KillMode=control-group`, a
+    /// container) must own their cleanup.
+    /// macOS sends every new connection to one of them (ruling S4); whether Linux spreads them
+    /// is unmeasured on Linux (ruling P41, still open).
     pub workers: u64 = 1
+    /// Set by a parent on each child it starts: this process is worker number `n`, binds with
+    /// `SO_REUSEPORT` and starts nothing (ruling P81).
+    pub worker: Option<u64> = .None
+    /// The arguments a parent passes to each child, followed by `--worker <n>` (ruling P81).
+    pub worker_args: Vec<str> = []
 }
 
 /// Run the server for the provided root `http.Exchange`, honouring signals. An app without live
 /// updates provides `http.Exchange.FromApp` over its `http.App`; an app with them provides its
 /// `Site.Root` (design 7), which answers the cable's streams and hands the rest to the app. The
 /// server tick is `http.Ticker`; `http.SseHub` holds the live streams (ruling S4).
-// pending: WP-23
+///
+/// The process serves when `options.worker` is set (binding with `SO_REUSEPORT`) or `workers` is
+/// at most 1. It binds `options.addr:options.port` (an IPv4 address or `localhost`; an IPv6
+/// address cannot be bound on this toolchain and fails `IoError` `Invalid`), logs the address on
+/// `vein.web.serve` at `Info` (`Warn` when `config.diagnostics` is on and the address is not
+/// loopback, ruling P70), and runs until `SIGTERM` or `SIGINT`, then stops accepting and drains
+/// for `config.drain`. With `config.force_tls` and no `config.trusted_proxies` it first logs a
+/// `Warn` on `vein.web.serve`: no request can be seen as secure, so every one is redirected
+/// (ruling W2-31).
+///
+/// With `workers` above 1 and no `worker` (ruling P81) the process binds nothing: it starts
+/// `workers` children, each this program with `options.worker_args` and `--worker <n>`, sharing
+/// its environment and output streams. `SIGTERM` or `SIGINT` is passed on to each child, and
+/// each is waited for. A failed wait for signals is treated as a stop request: it is logged
+/// once at `Error`, the children are stopped and `serve` fails with that error. A child that exits by itself is logged at `Error`; the others are then
+/// stopped and `serve` fails `IoError`: restarting is the supervisor's job. An empty
+/// `worker_args` is logged at `Warn` and served by this one process.
 pub fn serve(options: ServeOptions, config: Config)
     needs {
         http.Exchange, http.Ticker, http.SseHub,
@@ -21,5 +47,303 @@ pub fn serve(options: ServeOptions, config: Config)
     }
     fails { std.sys.IoError, http.RouteConflict }
 {
-    assert false
+    if tls_redirects_everything(config) {
+        std.Log.log(.Warn, SERVE_TARGET, "force_tls without trusted_proxies: every request is redirected; health probes must come through the proxy", [])
+    }
+    match serve_role(options) {
+        .Server { reuseport } => run_server(options, config, reuseport)?
+        .Alone => {
+            std.Log.log(.Warn, SERVE_TARGET, "several workers need worker arguments; serving in one process", [
+                .Uint("workers", options.workers),
+            ])
+            run_server(options, config, false)?
+        }
+        .Parent => supervise(options)?
+    }
+}
+
+/// The log target of `serve`.
+priv const SERVE_TARGET: str = "vein.web.serve"
+/// How long the parent waits for a signal before it looks at its children again.
+priv const SUPERVISE_POLL_NS: u64 = 200_000_000
+
+/// What this process does under `serve` (ruling P81).
+@derive(Copy, Eq, Show)
+priv enum ServeRole {
+    /// Bind and serve; `reuseport` when this process is one of several workers.
+    Server { reuseport: bool }
+    /// Start `workers` children and wait for them.
+    Parent
+    /// Several workers were asked for without the arguments to start them: serve alone.
+    Alone
+}
+
+/// The role of a process started with `options`: a worker (`worker` set) always serves with
+/// `SO_REUSEPORT`; `workers` at most 1 serves alone; more is a parent, unless `worker_args` is
+/// empty.
+priv fn serve_role(options: ServeOptions) -> ServeRole {
+    if options.worker is .Some(_) {
+        return .Server { reuseport: true }
+    }
+    if options.workers <= 1 {
+        return .Server { reuseport: false }
+    }
+    if options.worker_args.is_empty() {
+        return .Alone
+    }
+    .Parent
+}
+
+/// Whether `addr` names this machine only: `localhost`, `127.0.0.0/8` or `::1`.
+priv fn is_loopback(addr: str) -> bool {
+    if lower(addr) == "localhost" {
+        return true
+    }
+    match http.parse_ip(addr) {
+        .Some(.V4 { addr: bits }) => (bits >> 24) == 127
+        .Some(.V6 { hi, lo }) => hi == 0 && lo == 1
+        .None => false
+    }
+}
+
+/// The IPv4 address `http.ServerConfig.addr` takes for `addr` (`localhost` is `127.0.0.1`);
+/// `None` for an IPv6 address or anything else.
+priv fn bind_addr(addr: str) -> Option<u32> {
+    if lower(addr) == "localhost" {
+        return .Some(http.LOOPBACK)
+    }
+    match http.parse_ip(addr) {
+        .Some(.V4 { addr: bits }) => .Some(bits)
+        _ => .None
+    }
+}
+
+/// The level `serve` logs its address at (ruling P70): `Warn` when diagnostics are on and the
+/// address reaches beyond this machine, else `Info`.
+priv fn address_level(addr: str, diagnostics: bool) -> std.log.Level {
+    if diagnostics && !is_loopback(addr) { .Warn } else { .Info }
+}
+
+/// The arguments of worker `n`: `worker_args`, then `--worker` and `n`.
+priv fn worker_argv(worker_args: [str], n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in worker_args {
+        out.push(a.clone())
+    }
+    out.push("--worker")
+    out.push("$n")
+    out
+}
+
+/// `drain` in whole milliseconds; `0` for a span that is not positive.
+priv fn drain_ms(drain: std.time.Duration) -> u64 {
+    if drain.ns <= 0 {
+        return 0
+    }
+    drain.ns.to_u64() / 1_000_000
+}
+
+/// Bind and serve until `SIGTERM` or `SIGINT`, then drain.
+priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
+    needs {
+        http.Exchange, http.Ticker, http.SseHub,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.Log,
+    }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let .Some(addr) = bind_addr(options.addr) else {
+        std.Log.log(.Error, SERVE_TARGET, "the address is not an IPv4 address or localhost", [.Str("addr", options.addr)])
+        fail std.sys.IoError { kind: .Invalid, path: options.addr.clone() }
+    }
+    let server_config = http.ServerConfig {
+        addr: addr
+        port: options.port
+        reuseport: reuseport
+        drain_ms: drain_ms(config.drain)
+    }
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let (server, handle) = http.BoundServer.bind(move server_config)?
+    let port = handle.port()
+    handle.release()
+    std.Log.log(address_level(options.addr, config.diagnostics), SERVE_TARGET, "listening", [
+        .Str("addr", options.addr),
+        .Uint("port", port.to_u64()),
+        .Uint("worker", options.worker ?? 0),
+    ])
+    provide { http.WorkerLane.None, http.PipeLane.None } {
+        http.BoundServer.run_on_signals(move server, watcher)?
+    }
+}
+
+/// The parent of `options.workers` workers: start them, pass `SIGTERM` or `SIGINT` on, and stop
+/// them all when one exits by itself (then fail).
+priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let children = Vec.new_linear<std.sys.IoChild>()
+    let started = try {
+        for n in 1..options.workers + 1 {
+            children.push_linear(std.sys.spawn_io(worker_command(program, options.worker_args, n), inherited())?)
+        }
+    }
+    if started is .Err(e) {
+        stop_children(move children, std.sys.Signal.Term.number(), .None)
+        std.Log.log(.Error, SERVE_TARGET, "a worker could not be started", [.Str("program", program)])
+        fail e
+    }
+    std.Log.log(.Info, SERVE_TARGET, "workers started", [.Uint("workers", options.workers)])
+    let signal = std.sys.Signal.Term
+    let exited: Option<std.sys.Exit> = .None
+    let reaped: Option<u64> = .None
+    let wait_error: Option<std.sys.IoError> = .None
+    loop {
+        let waited = try { std.sys.Signals.wait(watcher, .Some(SUPERVISE_POLL_NS))? }
+        match wait_decision(waited) {
+            .Stop { failed } => {
+                if waited is .Ok(.Some(s)) {
+                    signal = s
+                }
+                if failed {
+                    if waited is .Err(e) {
+                        wait_error = .Some(e)
+                    }
+                }
+                break
+            }
+            .Poll => ()
+        }
+        let (polled, found, found_pid) = first_exit(move children)
+        children = polled
+        exited = found
+        reaped = found_pid
+        if exited is .Some(_) {
+            break
+        }
+    }
+    stop_children(move children, signal.number(), reaped)
+    if wait_error is .Some(e) {
+        std.Log.log(.Error, SERVE_TARGET, "waiting for signals failed; the workers were stopped", [
+            .Str("program", program),
+        ])
+        fail e
+    }
+    if exited is .Some(exit) {
+        std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
+            .Str("exit", exit_text(exit)),
+        ])
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: program.clone() }
+    }
+}
+
+/// What the parent does after one wait for a signal.
+@derive(Copy, Eq, Show)
+priv enum WaitDecision {
+    /// Stop the children; `failed` when the wait itself failed (the error is returned).
+    Stop { failed: bool }
+    /// Nothing arrived: look at the children and wait again.
+    Poll
+}
+
+/// A signal ends the wait loop, and so does a failed wait: a wait that keeps failing would
+/// otherwise spin without sleeping.
+priv fn wait_decision(waited: Result<Option<std.sys.Signal>, std.sys.IoError>) -> WaitDecision {
+    match waited {
+        .Ok(.Some(_)) => .Stop { failed: false }
+        .Ok(.None) => .Poll
+        .Err(_) => .Stop { failed: true }
+    }
+}
+
+/// The command for worker `n`: this program with `worker_args` and `--worker <n>`, its
+/// environment and output streams inherited.
+priv fn worker_command(program: str, worker_args: [str], n: u64) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone()
+        args: worker_argv(worker_args, n)
+        cwd: ""
+        stdout: .Inherit
+        stderr: .Inherit
+        timeout_ns: 0
+    }
+}
+
+/// Spawn options for a worker: both output streams inherited, no input, its own process group so
+/// a terminal's `SIGINT` reaches only the parent, which passes it on.
+priv fn inherited() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: true
+        reset_sigpipe: true
+    }
+}
+
+/// The children, how the first one found to have exited ended, and its process id (already
+/// reaped by the check, so it must not be signalled).
+priv fn first_exit(move children: Vec<std.sys.IoChild>) -> (Vec<std.sys.IoChild>, Option<std.sys.Exit>, Option<u64>) {
+    let kept = Vec.new_linear<std.sys.IoChild>()
+    let found: Option<std.sys.Exit> = .None
+    let found_pid: Option<u64> = .None
+    for child in move children {
+        if found is .None {
+            let pid = child.pid().to_u64()
+            let polled = try { child.try_wait()? }
+            found = match polled {
+                .Ok(.Some(exit)) => .Some(exit)
+                .Ok(.None) => .None
+                .Err(_) => .Some(std.sys.Exit.Unknown)
+            }
+            if found is .Some(_) {
+                found_pid = reaped_pid(polled, pid)
+            }
+        }
+        kept.push_linear(move child)
+    }
+    (kept, found, found_pid)
+}
+
+/// `pid` when `polled` read the child's exit (so it is reaped and must not be signalled); `None`
+/// for a failed poll, where the child may still be alive.
+priv fn reaped_pid(polled: Result<Option<std.sys.Exit>, std.sys.IoError>, pid: u64) -> Option<u64> {
+    match polled {
+        .Ok(.Some(_)) => .Some(pid)
+        _ => .None
+    }
+}
+
+/// Send `signal` to every child except `reaped` (a child whose exit was already observed: its
+/// process id may belong to another process by now), then wait for each to exit. A signal that
+/// fails is logged at `Debug`; a wait that fails is logged.
+priv fn stop_children(move children: Vec<std.sys.IoChild>, signal: i32, reaped: Option<u64>) needs { std.sys.Process, std.Log } {
+    let signalled = Vec.new_linear<std.sys.IoChild>()
+    for child in move children {
+        let pid = child.pid()
+        if reaped != .Some(pid.to_u64()) {
+            std.sys.Process.kill(pid.to_u64(), signal) catch {
+                std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid.to_u64())])
+            }
+        }
+        signalled.push_linear(move child)
+    }
+    for child in move signalled {
+        let pid = child.pid()
+        let _ = child.close_exit() catch {
+            std.sys.IoError { .. } => {
+                std.Log.log(.Warn, SERVE_TARGET, "a worker could not be waited for", [.Uint("pid", pid.to_u64())])
+                std.sys.Exit.Unknown
+            }
+        }
+    }
+}
+
+/// An exit status as text for the log: `code 1`, `signal 9` or `unknown`.
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "unknown"
+    }
 }

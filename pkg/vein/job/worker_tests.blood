@@ -1,0 +1,370 @@
+namespace vein.job
+
+@derive(std.Json)
+priv struct Greet {
+    priv job: str
+    priv name: str
+}
+
+priv fn greet(move name: str) -> Greet {
+    Greet { job: "greet", name }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Boom {
+    Boom,
+}
+
+// One log record as the recording layer kept it, every field as text.
+@derive(Eq, Show)
+priv struct Rec {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service RecLogRead {
+    fn records() -> Vec<Rec>
+}
+
+// A `std.Log` that keeps every event, for asserting on what was logged.
+priv layer RecLog: std.Log, RecLogRead {
+    let state: std.sync.Mutex<Vec<Rec>> = std.sync.Mutex.new<Vec<Rec>>([])
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept.push((k.to_owned(), v.to_owned())),
+                .Int(k, v) => kept.push((k.to_owned(), "$v")),
+                .Uint(k, v) => kept.push((k.to_owned(), "$v")),
+                .Float(k, v) => kept.push((k.to_owned(), "$v")),
+                .Bool(k, v) => kept.push((k.to_owned(), "$v")),
+            }
+        }
+        let rec = Rec { level, target: target.clone(), fields: kept }
+        state.with(|mut recs: Vec<Rec>| -> () { recs.push(rec.clone()) })
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn records() -> Vec<Rec> {
+        state.with(|mut recs: Vec<Rec>| -> Vec<Rec> { recs.clone() })
+    }
+}
+
+// The records logged at `target`.
+priv fn logged(target: str) -> Vec<Rec> needs { RecLogRead } {
+    let out: Vec<Rec> = []
+    for r in RecLogRead.records() {
+        if r.target == target {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+// The value of field `key` in `rec`, or `""`.
+priv fn field(rec: Rec, key: str) -> str {
+    for (k, v) in rec.fields {
+        if k == key {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+priv fn only(recs: Vec<Rec>) -> Rec fails { NotFound } {
+    if recs.len() != 1 {
+        fail NotFound {}
+    }
+    recs.get_cloned(0) ?? Rec { level: .Trace, target: "", fields: [] }
+}
+
+priv fn run_ok(move job: Greet, mut steps: Steps) {}
+
+priv fn run_boom(move job: Greet, mut steps: Steps) fails { Boom } {
+    fail .Boom
+}
+
+test "the worker runs a job and completes it" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Term)
+        }?
+        let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Info
+        assert field(rec, "outcome") == "ok"
+        assert field(rec, "job") == "greet"
+        assert field(rec, "queue") == "default"
+        assert field(rec, "id") == "1"
+        assert field(rec, "attempt") == "1"
+        assert field(rec, "duration_ms") == "0"
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "the worker stops claiming at a signal and finishes the job in hand" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        enqueue(greet("grace"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Int)
+        }?
+        assert logged("vein.job.perform").len() == 1
+        assert Queue.MemoryControl.pending().len() == 1
+    }
+}
+
+test "perform_next answers false when nothing is queued" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        assert !perform_next(["default"], std.time.seconds(300), run_ok)?
+        assert logged("vein.job.perform").is_empty()
+    }
+}
+
+test "perform_next runs one job and completes it" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        enqueue(greet("ada"))?
+        enqueue(greet("grace"))?
+        assert perform_next(["default"], std.time.seconds(300), run_ok)?
+        assert Queue.MemoryControl.pending().len() == 1
+    }
+}
+
+test "perform_next hands the job its decoded value" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        enqueue(greet("ada"))?
+        let seen: Vec<str> = []
+        perform_next(["default"], std.time.seconds(300)) { move job: Greet, mut _steps: Steps =>
+            seen.push(job.name.clone())
+        }?
+        assert seen == ["ada"]
+    }
+}
+
+test "a failing job is retried, and its failure passes through" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        enqueue(greet("ada"))?
+        let failed: bool = false
+        let _ = perform_next(["default"], std.time.seconds(300), run_boom) catch {
+            Boom.Boom => {
+                failed = true
+                false
+            },
+            _ => ?,
+        }
+        assert failed
+        assert Queue.MemoryControl.pending().len() == 1
+        let rec = only(logged("vein.job.perform"))?
+        assert field(rec, "outcome") == "retried"
+    }
+}
+
+// Design 9.10 and P82 want the worker to go on after a failing job. On 0.0.22 a generic function
+// cannot catch its callback's open `fails E` row, only forward it, so `work` returns the job's
+// failure once its retry is recorded (see plans/wp/WP-27.md). This test pins that behaviour.
+test "a failing job ends the worker with its failure, its retry recorded" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        enqueue(greet("grace"))?
+        let failed: bool = false
+        work(WorkerConfig {}, run_boom) catch {
+            Boom.Boom => failed = true,
+            _ => ?,
+        }
+        assert failed
+        assert field(only(logged("vein.job.perform"))?, "outcome") == "retried"
+        assert Queue.MemoryControl.pending().len() == 2
+    }
+}
+
+test "the worker closes its signal watcher when a job fails" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        let failed: bool = false
+        work(WorkerConfig {}, run_boom) catch {
+            Boom.Boom => failed = true,
+            _ => ?,
+        }
+        assert failed
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "the worker closes its signal watcher when it stops" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Term)
+        }?
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "a failing job is retried with a growing delay" {
+    let id = Id { raw: 7 }
+    assert backoff(id, 1) < backoff(id, 5)
+    assert backoff(id, 5) < backoff(id, 9)
+    assert backoff(id, 30) <= std.time.seconds(4500)
+    assert backoff(id, std.u32.MAX) <= std.time.seconds(4500)
+}
+
+test "a delay is its base plus at most a quarter more" {
+    for n in 1..200 {
+        let raw = n.to_i64()
+        let d = backoff(Id { raw }, 3)
+        assert d >= std.time.seconds(8)
+        assert d <= std.time.seconds(10)
+    }
+}
+
+test "the jitter differs between jobs" {
+    let a = backoff(Id { raw: 1 }, 10)
+    let differs: bool = false
+    for n in 2..50 {
+        let raw = n.to_i64()
+        if backoff(Id { raw }, 10) != a {
+            differs = true
+        }
+    }
+    assert differs
+}
+
+test "a payload that does not decode is discarded, not retried" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        Queue.push(Envelope { payload: "{\"job\":\"greet\",\"nom\":1}", options: Options {} })?
+        assert perform_next(["default"], std.time.seconds(300), run_ok)?
+        assert Queue.MemoryControl.pending().is_empty()
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Warn
+        assert field(rec, "outcome") == "discarded"
+        assert field(rec, "job") == "greet"
+    }
+}
+
+test "a lease lost on the way out is logged at Warn and the worker goes on" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        enqueue(greet("ada"))?
+        let r = perform_next(["default"], std.time.seconds(300)) { move _job: Greet, mut steps: Steps =>
+            let _ = try Queue.discard(steps.claim, "taken away")
+        }?
+        assert r
+        let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Warn
+        assert field(rec, "outcome") == "lease lost"
+    }
+}
+
+test "enqueue stores the job's JSON and logs it" {
+    provide { Queue.Memory, RecLog } {
+        let id = some(enqueue(greet("ada"), Options { queue: "mail" })?)?
+        let ready = Queue.MemoryControl.pending()
+        assert ready.len() == 1
+        assert (ready.get_cloned(0) ?? Envelope { payload: "", options: Options {} }).payload == std.json.encode(greet("ada"))
+        let rec = only(logged("vein.job.enqueue"))?
+        assert rec.level == .Info
+        assert field(rec, "job") == "greet"
+        assert field(rec, "queue") == "mail"
+        assert field(rec, "id") == "${id.to_i64()}"
+        assert field(rec, "run_at") == ""
+    }
+}
+
+test "enqueue logs a job it did not push again with no id" {
+    provide { Queue.Memory, RecLog } {
+        enqueue(greet("ada"), Options { key: .Some("k") })?
+        assert enqueue(greet("ada"), Options { key: .Some("k") })? is .None
+        let recs = logged("vein.job.enqueue")
+        assert recs.len() == 2
+        assert field(recs.get_cloned(1) ?? Rec { level: .Trace, target: "", fields: [] }, "id") == ""
+    }
+}
+
+test "enqueue refuses a payload past a mebibyte" {
+    provide { Queue.Memory, RecLog } {
+        assert (try enqueue(greet("x".repeat(1 << 20)))).err() is .Some(.Encoding)
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "enqueue takes a payload of exactly a mebibyte" {
+    provide { Queue.Memory, RecLog } {
+        let overhead = std.json.encode(greet("")).len()
+        let fits = greet("x".repeat((1 << 20) - overhead))
+        assert std.json.encode(fits).len() == 1 << 20
+        assert enqueue(fits)? is .Some(_)
+    }
+}
+
+test "a job name with control bytes is logged with spaces" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, RecLog } {
+        Queue.push(Envelope { payload: "{\"job\":\"a\\u0001b\\nc\",\"name\":\"x\"}", options: Options {} })?
+        perform_next(["default"], std.time.seconds(300), run_ok)?
+        assert field(only(logged("vein.job.perform"))?, "job") == "a b c"
+    }
+}
+
+// A queue that hands out one job and cannot record its retry.
+priv layer StuckQueue: Queue {
+    fn push(move job: Envelope) -> Option<Id> fails { Error } { .None }
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } {
+        .Some(Claimed { claim: Claim { id: Id { raw: 9 }, token: 1 }, payload: std.json.encode(greet("ada")), attempt: 1, cursor: .None })
+    }
+    fn complete(claim: Claim) fails { Error } {}
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } { fail .Timeout }
+    fn discard(claim: Claim, reason: str) fails { Error } {}
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {}
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {}
+}
+
+test "a retry that cannot be written is logged once at Warn, and the job's failure still passes" {
+    provide { StuckQueue, std.sys.Clock.Fixed, RecLog } {
+        let failed: bool = false
+        let _ = perform_next(["default"], std.time.seconds(300), run_boom) catch {
+            Boom.Boom => {
+                failed = true
+                false
+            },
+            _ => ?,
+        }
+        assert failed
+        let rec = only(logged("vein.job.perform"))?
+        assert rec.level == .Warn
+        assert field(rec, "outcome") == "retry_failed"
+        assert field(rec, "id") == "9"
+    }
+}
+
+test "enqueue refuses a queue name past 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        let err = (try enqueue(greet("x"), Options { queue: "q".repeat(256) })).err()
+        assert err is .Some(.Failed { message: "queue name too long" })
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "enqueue takes a queue name of 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        assert enqueue(greet("x"), Options { queue: "q".repeat(255) })? is .Some(_)
+    }
+}
+
+test "enqueue refuses a key past 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        let err = (try enqueue(greet("x"), Options { key: .Some("k".repeat(256)) })).err()
+        assert err is .Some(.Failed { message: "job key too long" })
+        assert Queue.MemoryControl.pending().is_empty()
+    }
+}
+
+test "enqueue takes a key of 255 bytes" {
+    provide { Queue.Memory, RecLog } {
+        assert enqueue(greet("x"), Options { key: .Some("k".repeat(255)) })? is .Some(_)
+    }
+}

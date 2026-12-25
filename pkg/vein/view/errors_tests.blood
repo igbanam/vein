@@ -1,0 +1,133 @@
+namespace vein.view
+
+// One log record's target, as the recording layer kept it.
+priv service FormLogRead {
+    fn targets() -> Vec<str>
+}
+
+// A `std.Log` that keeps the target of every event, for asserting that nothing was logged.
+priv layer FormLog: std.Log, FormLogRead {
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept = target.clone()
+        state.with(|mut all: Vec<str>| -> () { all.push(kept.clone()) })
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn targets() -> Vec<str> {
+        state.with(|mut all: Vec<str>| -> Vec<str> { all.clone() })
+    }
+}
+
+priv fn blank_and_short() -> vein.model.Errors {
+    let errors = vein.model.Errors.new()
+    errors.insert("title", .Blank)
+    errors.insert("body", .TooShort { min: 3 })
+    errors
+}
+
+priv fn every_kind() -> vein.model.Errors {
+    let errors = vein.model.Errors.new()
+    errors.insert("title", .Blank)
+    errors.insert("title", .TooShort { min: 3 })
+    errors.insert("title", .TooLong { max: 80 })
+    errors.insert("slug", .Invalid)
+    errors.insert("slug", .Taken)
+    errors.insert("state", .NotInList)
+    errors.insert("stars", .OutOfRange)
+    errors.insert("password_confirmation", .Mismatch)
+    errors.insert("author_id", .Custom { key: "errors.custom.banned" })
+    errors
+}
+
+test "errors read as sentences in the reader's language" {
+    provide { vein.i18n.Catalog.Memory([]), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(blank_and_short()) == ["Title can't be blank", "Body is too short (minimum is 3 characters)"]
+    }
+    let pt = vein.i18n.Tag.parse("pt")?
+    let catalog: Vec<(str, str, str)> = [
+        ("pt", "errors.messages.blank", "não pode ficar em branco"),
+        ("pt", "attributes.post.title", "Título"),
+    ]
+    let errors = vein.model.Errors.new()
+    errors.insert("title", .Blank)
+    provide { vein.i18n.Catalog.Memory(catalog), vein.i18n.Locale.Fixed(pt), std.Log.Null } {
+        let out = Form.new(form_page(), a_post(), errors).errors()
+        assert out.as_str().contains("<li>Título não pode ficar em branco</li>")
+    }
+}
+
+test "every kind has an English default" {
+    provide { vein.i18n.Catalog.Memory([]), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(every_kind()) == [
+            "Title can't be blank",
+            "Title is too short (minimum is 3 characters)",
+            "Title is too long (maximum is 80 characters)",
+            "Slug is invalid",
+            "Slug has already been taken",
+            "State is not included in the list",
+            "Stars is out of range",
+            "Password confirmation doesn't match",
+            "Author errors.custom.banned",
+        ]
+    }
+}
+
+test "a translated message fills in its count" {
+    let catalog: Vec<(str, str, str)> = [("en", "errors.messages.too_short", "needs %{count} or more")]
+    provide { vein.i18n.Catalog.Memory(catalog), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(blank_and_short()) == ["Title can't be blank", "Body needs 3 or more"]
+    }
+}
+
+test "a custom key is looked up as written" {
+    let errors = vein.model.Errors.new()
+    errors.insert("title", .Custom { key: "errors.custom.banned" })
+    let catalog: Vec<(str, str, str)> = [("en", "errors.custom.banned", "is banned")]
+    provide { vein.i18n.Catalog.Memory(catalog), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(errors) == ["Title is banned"]
+    }
+}
+
+test "a standalone message reads the attribute name without a model" {
+    let catalog: Vec<(str, str, str)> = [("en", "attributes.title", "Heading")]
+    provide { vein.i18n.Catalog.Memory(catalog), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(blank_and_short()).get_cloned(0) == .Some("Heading can't be blank")
+    }
+}
+
+test "a message is found in the locale's fallback" {
+    let tables = vein.i18n.Tables.from_entries([
+        ("pt", "errors.messages.blank", "não pode ficar em branco"),
+        ("pt", "attributes.post.title", "Título"),
+    ])
+    let pt_br = vein.i18n.Tag.parse("pt-BR")?
+    let errors = vein.model.Errors.new()
+    errors.insert("title", .Blank)
+    provide { vein.i18n.Catalog.Live(tables), vein.i18n.Locale.Fixed(pt_br), std.Log.Null } {
+        let out = Form.new(form_page(), a_post(), errors).errors()
+        assert out.as_str().contains("<li>Título não pode ficar em branco</li>")
+    }
+}
+
+test "a missing translation logs nothing" {
+    provide { vein.i18n.Catalog.Memory([]), vein.i18n.Locale.Default, FormLog } {
+        let f = Form.new(form_page(), a_post(), every_kind())
+        let _ = error_messages(every_kind())
+        let _ = f.errors()
+        let _ = f.label("title")
+        let _ = f.submit()
+        assert FormLogRead.targets().is_empty()
+    }
+}
+
+test "no issues answer no sentences" {
+    provide { vein.i18n.Catalog.Memory([]), vein.i18n.Locale.Default, std.Log.Null } {
+        assert error_messages(vein.model.Errors.new()).is_empty()
+    }
+}

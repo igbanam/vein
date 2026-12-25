@@ -130,3 +130,12 @@ concerns`.
   **Never push.** Never commit secrets.
 - **Never print the environment or any secret** (`env`, `printenv`, `.env` files).
 - Reply to the lead with only the report shape above. Detail belongs in the ledger and the WP note.
+
+## Wave 2a conventions
+
+- `<trunk>` is `wave-2a` and `<prefix>` is `w2`: `git worktree add ../<repo>.worktrees/<wp-slug> -b w2/<wp-slug> wave-2a`. The lead merges `--no-ff` and removes the worktree and branch as soon as the work is accepted.
+- The cap of three strong sessions counts fix rounds: the lead counts live strong sessions before every dispatch, and a fix round waits for a free slot.
+- Tasks 2 to 17 do not edit `plans/wp/ledger.md`, `plans/STATUS.md` or `plans/wp/STATE.md`; rulings go in the task's note `plans/wp/<WP>.md` as `Ruling: what — why — cost if wrong` (P63).
+- Test dependencies: `verify` for `vein.record`, `vein.web`, `vein.job`, `vein.mail`, `vein.view`; `sql.sqlite` for `vein.record` and `vein.job` only (P66). Database tests use `sql.Recorder` (exact SQL, both dialects) and `sql.sqlite.Memory` (behaviour).
+- The seam changes of this wave are rulings P65 to P83 (ledger, `## Lead`). Task text fixes names, inputs and expected values; adjust spelling to what `blood check` accepts, never a value.
+- Parsers of untrusted input carry limits, a `fuzz: ...` test and one large-input test; behaviour tables live in `<package>/conformance/<name>_tests.blood`.

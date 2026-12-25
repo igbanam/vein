@@ -14,6 +14,26 @@
 - Ruling P63: implementers write rulings in their own note `plans/wp/<WP>.md`; the lead copies them into this ledger and updates `plans/STATUS.md` at merge — twelve branches appending to two shared files conflicted on every merge in wave 0 — cost if wrong: lead bookkeeping per merge.
 - Ruling P64: WP-17 starts after WP-11 merges — the kernel's credentials functions call `MasterKey.open`, `seal`, `from_hex` and `from_secret`, pending until WP-11 — cost if wrong: the kernel waits for one merge.
 - 2026-12-24: Wave 1 opened on trunk `wave-1`. `verify` added as a test dependency of inflect, crypto, html, mime, dom, zone, gen and template (one lockfile line; no grant needed).
+- 2026-12-25: Wave 2a opened on trunk `wave-2a` (Task 1). Pre-flight: expected pending after Task 1 is 194 (186 plus eight pending stubs).
+- Ruling P65: `vein.web.Current` gains `fn param_limits() -> ParamLimits`; `params` and `params_at` gain `needs { Current }` — `Config.params` (P50) had no path to `params(req)`: an `http.Request` carries no app state — cost if wrong: two signatures and one operation.
+- Ruling P66: `sql.sqlite` is a test dependency of `vein.record` and `vein.job`, with `test_caps: [.Clock, .Random, .Fs, .Stdio]` (job: `.Clock, .Process, .Fs, .Stdio`); `tools/vein-check` allows it there — lock-version races, unique violations and the one-statement claim are only proved against a real engine; probed: it resolves and runs; `sql.sqlite` is already on the approved list — cost if wrong: two manifests change back.
+- Ruling P67: inside `vein.web`, WP-22 provides two private free functions that WP-23 calls: `origin_of(req, config) -> Origin` and `close_visit(move visit, config) -> Closed`; their shapes are fixed in `visit.blood` — three work packages share one package and one hidden state — cost if wrong: the shapes change inside the package only.
+- Ruling P68: `vein.job.Id.parse(text: str) -> Id fails { Error }` and `Id.to_i64(id: Id) -> i64` — P58 carries the job id as text; another package cannot read the private field (F18) — cost if wrong: two functions.
+- Ruling P69: `vein.view` gains `meta_tag(name, content) -> Markup`, `l(t, format = "default") -> str needs { Zone, Catalog, Locale }` and `Form.password_field(f, field, attrs)` — hand-offs W1-11, P52 and the wave 1 review (password inputs are never prefilled) — cost if wrong: three functions.
+- Ruling P70: `vein.web.serve` cannot see the environment (`vein.web` does not depend on the kernel): it logs its address at `Info`, and at `Warn` when `config.diagnostics` is on and the address is not loopback; the generated `main` (WP-2A) logs the environment — replaces the P57 hand-off wording, which asked `serve` for something it cannot know — cost if wrong: one log line moves.
+- Ruling P71: `vein.mail.smtp` talks through a private service `Wire` (`send`, `line`, `secure`); tests provide a scripted `Wire` layer; the real TCP and TLS layer is covered by a gate recorded as blocked (no SMTP server here) — `std.sys.Net` has only `Net.Live` on 0.0.22, and package tests open no port — cost if wrong: the transport is first exercised in wave 2b's acceptance run.
+- Ruling P72: WP-20, WP-23 and WP-25 are each cut in two tasks (a, b) — each is more than one implementer round — cost if wrong: three extra merges.
+- Ruling P73: Task 17 moves `examples/blog` onto the real packages by hand, as the wave's acceptance (brief `WP-03b`); WP-2A regenerates the app in wave 2b — cross-package failures should surface before the generators bake the shapes in — cost if wrong: some hand-written code is replaced in 2b.
+- Ruling P74: a unique violation becomes `Invalid` with `Taken`: with one declared unique index, on its field; with several, on each declared field whose value already exists (one indexed lookup per field); with none found, `Database(.UniqueViolation)` — `sql.Error.UniqueViolation` names no index — cost if wrong: a composite index blames only its named field.
+- Ruling P75: `Relation.first` with no order orders by the primary key ascending; design 9.7's "refused in debug builds, logged in release" is removed — Blood 0.0.22 gives code no way to read the build mode (wave 1, P57) — cost if wrong: none; this is the deterministic Rails default.
+- Ruling P76: the `Model` deriver's outputs `fn {T}.all` and `fn {T}.require` are probed first (S5c left parameters, `fails` and generic returns unverified); if refused, they leave `outputs`, the generator writes them, and contracts 11 says so — design call C8's stated fallback — cost if wrong: two one-line functions are generated instead of derived.
+- Ruling P77: method override reads `_method` from a POST body, URL-encoded or multipart, within the parameter limits — S2 left "reading `_method` from a form body" to WP-23 — cost if wrong: a multipart body is scanned twice (override, then `params`).
+- Ruling P78: upstream gives an app no peer address: with `trusted_proxies` empty, forwarded headers are ignored, `remote_addr` is `""` and the scheme is `http`; with it non-empty, `X-Forwarded-For` is read right to left skipping trusted entries and `X-Forwarded-Proto` is believed — `http.Request` and `http.RequestMeta` carry no peer on 0.0.22 (recorded in `plans/upstream.md`) — cost if wrong: an app that sets `trusted_proxies` while directly exposed can be lied to; the generated deploy config sits behind a proxy (D2).
+- Ruling P79: `vein.html` gains `pub fn is_safe_url(text: str) -> bool`: the hole rule's verdict for a whole value — `vein.view.tag` writes attributes it cannot route through a template hole, and must apply the same rule — cost if wrong: one function.
+- Ruling P80: `vein.web` gains `pub const CSRF_FIELD: str = "authenticity_token"`, `CSRF_HEADER: str = "X-CSRF-Token"` and `METHOD_FIELD: str = "_method"` — the pipeline, the view helpers and the test browser must agree on three names — cost if wrong: three constants.
+- Ruling P81: `vein.web.ServeOptions` gains `worker: Option<u64> = .None` and `worker_args: Vec<str> = []`; the kernel's `ServeArgs` gains `worker: Option<u64> = .None` (`--worker N`, hidden from the help text with `@cli.Command(hidden: true)`, checked by a test mutation); a process with `worker` set binds with `SO_REUSEPORT` and starts nothing; a process with `workers` above 1 and no `worker` starts each child as its own binary with `worker_args` followed by `--worker <n>` — `serve` needs neither `std.sys.Env` nor its own arguments, and `std.sys.Command.env` replaces the whole environment, so a child could not be told it is a worker and would start workers itself — cost if wrong: two fields and one hidden option; with `workers` at 1 nothing changes.
+- Ruling P82: `vein.job` gains `perform_next<J: std.Json>(queues, lease, run) -> bool needs { Queue, std.sys.Clock, std.Log } fails { Error, E }`: claim one job and run it; false when there was none; a failure of `run` retries the job first, then passes through; `work` loops over it; `vein.testing.run_jobs` loops it until false — `Steps` has private fields, so `vein.testing` could not build the value `run` takes (found in the pre-flight scan) — cost if wrong: one function.
+- Ruling P83: `vein.model` becomes a dependency of `vein.web.record` (contracts 1 row, manifest, `vein-check` table) — Task 15 writes `Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key` — cost if wrong: one internal edge, not a new external dependency.
 
 ## WP-02 (Task 6: inflect, crypto, html, mime, dom, zone)
 
@@ -296,3 +316,137 @@ Each spike is a standalone package with a README holding the method and every ra
 - FB: `vein.zone.add` with only hours or nanoseconds adds a fixed length (the fold hour returned the same instant); `Zones.System` answers `UTC` without a file; a scalar under a locale tag is refused on its own file; `*` honours `q=0`; the template keyword list is the 26 words 0.0.22 refuses; `apply_edit` stays idempotent across interleaved edits at one anchor; `try`, `is`, `provide`, `recur` reserved; the settings snapshot no longer holds `secret_key_base*`; the key-file tests run under a 022 umask and skip the refusal under 077 (0.0.22 has no chmod).
 - FC: COMMON.md carries the wave's four lessons; every open hand-off is on its receiving STATUS row; contracts 2, 4, 14, 25 updated; vein-check skips block and raw strings and extends the reserved-purpose rule to the message helpers and `MasterKey.seal`/`open`.
 - W1-21 (for WP-2A): `resource`/`scaffold` refuse a name whose plural equals its singular; `controller` uses the name given.
+
+## WP-20a (wave 2a Task 2: vein.record relations and reads)
+
+- Rulings in `plans/wp/WP-20a.md`, accepted: `to_query` writes an offset with no limit as `LIMIT <i64 max>`; aggregates run over the relation as a subquery keeping order, limit and offset; `sum` and `average` cast to `BIGINT` and `DOUBLE PRECISION` (PostgreSQL answers `NUMERIC` otherwise).
+- Ruling W2-6 (lead): `limit` and `offset` are bound parameters; the global constraint outranks the plan's parameter-count wording.
+- Hand-offs: WP-20b/WP-21/WP-2A — `@derive(sql.Table)` types a `Time` field `TEXT` unless it carries `@sql.Table(sql_type: "BIGINT")`. WP-3A — grouped `count`/`each_batch` select the key under `GROUP BY` (PostgreSQL rejects).
+- Deferred minors: SQLite behaviour tests not seen RED first (mutations stand in); property omits joins/group/select_columns; `EachBatch` note abbreviates `<columns>`; PostgreSQL texts unrun (WP-3A).
+- Review: task review approved; security review one Important (limit/offset digits) fixed in round 1 (sonnet); re-review clean. Gates: record 61/61, blog 6/6, pending 164.
+
+## WP-21 (wave 2a Task 4: vein.record schema and migrations)
+
+- Rulings in `plans/wp/WP-21.md`, accepted: `migrate` wraps the whole upstream `sql.migrate` call in one `tx_write` (a failure undoes the whole call — lead ruling W2-8); the key column `id` is written bare; `rollback` runs inverse statements one at a time (a multi-statement `down` fails loudly — W2-8); SQLite `check_schema` reads `PRAGMA table_info` built with `sql.ident` (the engine refuses `pragma_table_info(?)`); `structure()` leaves out `sqlite_` objects; PostgreSQL `structure()` rebuilds `CREATE TABLE` from `information_schema`; `check_schema` also reports undeclared live columns.
+- Limits documented: SQLite `add_reference` with `null: false` on an existing table; generated index names over 63 bytes need `options.name`.
+- Deferred minors: `interval`/`point` test asserts `!= "integer"` (weak); `int4range` still classes integer; `script`'s `else { continue }` silent on an unreachable path; PostgreSQL statements unrun (WP-3A).
+- Review: one Important (test name collision with WP-20a) and three minors fixed in round 1 (sonnet); re-review clean. Upstream symbols to add at the wave exit: `sql.exec`, `sql.column`, `sql.frag`, `sql.ident`, `sql.ColumnDef`. Gates: record 60/60, blog 6/6.
+
+## WP-22 (wave 2a Task 5: vein.web visits, sessions, cookies, flash, CSRF)
+
+- Rulings in `plans/wp/WP-22.md`, accepted: ids, CSRF secrets, pads, nonce and generated request id derive by SHA-256 from one 32-byte random seed per visit with a counter and length-prefixed labels (lead W2-9); `Session.id()` creates nothing; a read-only session writes no cookie (no sliding expiry, lead W2-10); forwarded-header edge cases; CSRF origin check compares hosts only; token from `X-CSRF-Token` then the body field within limits; a private bounded URL-encoded reader (the fuzz engine refuses `http.Form.parse`); `Accept` bounded and read in written order; `Set-Cookie` through upstream `http.Cookie.format`; session payload is JSON of a private struct; 8 KiB session read limit; fuzz tests drive state functions without the lock.
+- Fix round 1 (security review): CSRF exemption by whole path segment; signed/encrypted cookies under one constant purpose `vein.web.cookie` with the length-prefixed name in the payload (lead W2-11); signed cookies expire from `max_age`; overflow queues a session-cookie removal.
+- Deferred minors (wave exit): `expiry_of` multiplies an app-set `max_age` unchecked (huge values trap); stale purpose doc at `services.blood:33`; fuzz never reaches sealing (upstream.md); bundled multi-fact tests.
+- Review: task review approved; security review two Important fixed in round 1 (sonnet); security re-review clean. Gates: web 63/63, blog 6/6, fuzz 60 s, 11 mutations caught.
+
+## WP-27 (wave 2a Task 12: vein.job queues, fenced claims and the worker)
+
+- Rulings in `plans/wp/WP-27.md`, accepted (see the note for the full list): the `ON CONFLICT` target names the partial index predicate; `max_attempts` returned by the claim; `Id.parse` refuses a leading zero and more than 19 bytes; queue failure paths never mask the job's own failure.
+- Lead W2-15: Blood 0.0.22 cannot catch a callback's open `fails E` in a generic function, so `work` records the retry and returns `E`; callers (the generated `jobs work`, WP-2A; the example app, WP-03b) restart it. Lead W2-16: a job failed for good frees its dedup key.
+- Fix round 1 (minors from two approving reviews): leases clamped to [1 s, 24 h]; queue/key over 255 bytes refused in `enqueue`; control bytes stripped from logged job names; failed retry writes logged at Warn; memory claim applies `max_attempts`.
+- Deferred minors: PostgreSQL statements unrun (WP-3A); SQLite one-second lease resolution (documented); `queue` log field names the claimed-from list; 255-byte caps only in `enqueue` (not `Queue.push`); 17 upstream symbols for the exit.
+- Review: task review approved; integrity review approved; minors round re-reviewed clean. Gates: job 89/89, fuzz 60 s, gate 5 tape blocked, 6 mutations + model mutant caught.
+
+## WP-28 (wave 2a Task 13: vein.mail)
+
+- Rulings in `plans/wp/WP-28.md`, accepted: `To` omitted when empty; custom header names restricted to letters, digits and `-`; inline attachments without HTML are demoted to mixed; `Message.encode` fuzzed natively (3000 trials) because the tape engine refuses `std.enc.push_hex`.
+- Lead W2-12: no address in any error value (`Address.parse` fails `BadAddress { text: "" }`; contracts 24 outranks the brief's 100-character cut). W2-13: quoted-printable never starts a line with `.` — fixed in `vein.mime` (lead-authorised edit to the WP-13 package), lines ≤ 76. W2-14: `subject` logged with control bytes replaced and a 200-character cap; `transport` stays constant. W2-17: the pre-build size estimate is a lower bound.
+- Fix round 1: attachment types reduced to `type/subtype` (`multipart/*`, `message/*` become octet-stream); reserved headers add `Sender`, `Return-Path`, `Received`, `Delivered-To`, `X-Original-To`, `Resent-*`; unique inline `Content-ID`s; `Delivery.File` creates files exclusively and is documented as development only; property counts successes.
+- Deferred to the wave exit: a `Delivery.name()` seam for the `transport` log field (owner/lead decision); `Delivery.File` permissions follow the umask (no mode on 0.0.22); a leading dot reaching `finish` fails `Transport` (unreachable).
+- Review: task review and security review each one Important (address in errors; 78-character lines) fixed in rounds 1/1b (sonnet); security re-review clean. Gates: mail+mime 196/196, fuzz 60 s, gate 5 tape blocked, 17 mutations caught.
+
+## WP-26 (wave 2a Task 11: vein.assets)
+
+- Rulings in `plans/wp/WP-26.md`, accepted (8): among them `preloads()` and `vein:preloads` answer served paths (a `modulepreload` link needs an href); the JSON writer escapes `<`, `>`, `&`, U+2028/9 for `<script type="importmap">`; a bad import map writes nothing.
+- Lead W2-21 (seam change): `Manifest.Embedded(table: Vec<Embedded>)` — a slice cannot be a `shareable` layer's state on 0.0.22; contracts 15 amended.
+- Fix round 1: `embed_source` validates its namespace (dotted identifiers, ≤ 255 bytes); non-ASCII names use `\u{...}` (0.0.22 refuses `\xNN` ≥ 0x80 in text literals; `café.png` compile proof); stylesheets ordered topologically (linear).
+- Deferred minors: `push_str_literal` accepts overlong/surrogate UTF-8 (compile failure, not injection; names come from the file system); `build` holds the whole asset folder in memory; the count of unknown `url(...)` targets is not reported (needs a seam); symlink skipping relies on `stat` being an lstat (MemFs only in tests).
+- Review: one review (Imp: namespace injection, non-ASCII literals) fixed in round 1 (sonnet); re-review clean. Upstream symbols for the exit: `std.json.Cursor` and methods, `std.json.Field.key_str`, `std.json.Kind`, `std.sys.FileKind`. Gates: assets 77/77, blog 6/6.
+
+## WP-2C (wave 2a Task 15: vein.web.record bridge)
+
+- Rulings in `plans/wp/WP-2C.md`, accepted: variant names from exhaustive matches (never `Show`), `Database.<sql variant>` dropping payloads; a JSON request always gets the JSON body, even with diagnostics on.
+- Lead W2-26: `vein.html` declared as a dependency of `vein.web.record` (contracts 1, manifest, `tools/vein-check` table) — the diagnostic page is a `vein.html` template and resolved only through `vein.web` before. Lead W2-23: `finish` (WP-23b) also fills a bare 409.
+- Deferred minors: the `Diagnosing` test layer's path never carries a query, so "query strings stay off the page" rests on `Current.path()` being query-free; `fields_of` O(n²) over issues.
+- Review: one combined task/security review, approved, no fix round. Upstream symbols for the exit: `std.json.push_str`, `std.Log.log`. Gates: bridge 14/14, 3 mutations caught.
+
+## WP-23a (wave 2a Task 6: vein.web before routing and responses)
+
+- Rulings in `plans/wp/WP-23a.md`, accepted: static paths are re-encoded before `http.serve_file` (it decodes `%XX` itself; no decode-twice); `before_routing` is cut into steps for the tape test, with a `verify.property` over the whole function under `MemFs`; a `.well-known/` folder is never served statically (dot rule; serve it from a route); same host on another port counts as this site.
+- Lead W2-22: public files `assets/<stem>-<16 lowercase hex>.<ext>` get the immutable one-year `Cache-Control` (the shape `vein.assets.build` writes; `Manifest.Live` leaves bytes on disk).
+- Fix round 1: W2-22; TLS redirect answers 400 unless the target starts with `/` (only `OPTIONS *` reaches it); `.example.com` does not match `..example.com`; shadowed guards commented; docs on `rate_limit` key, `Config.hosts`, `.well-known/`.
+- Deferred minors: two mutants survive by design (`..` shadowed by the dot rule, `@` by `host_from`; M1b/M5b prove the shadowing rules are covered); `Cache-Control` on 304/206 depends on upstream applying `FileOptions.cache_control`; PDF inline without a sandbox CSP; `body_field` takes the first `_method`.
+- Review: task review approved; security review approved; fix round 1 (sonnet) re-reviewed clean. Gates: web 108/108, fuzz 60 s, gate 5 tape blocked.
+
+## WP-25a (wave 2a Task 9: vein.view pages, tags and text)
+
+- Rulings in `plans/wp/WP-25a.md`, accepted: refused tags and URL attributes extended to match the template builder (strictly more refusing); `markdown` shows raw HTML as text (`md` escapes it) and then sanitises with `Policy.basic`; the brief's `<strong>` expectation after a leading `<script>` line is impossible in CommonMark — the input and its no-`<script` assertion stay, `<strong>` is tested inline.
+- Lead W2-24: `button_to` fails closed (unsafe action or any control byte → empty markup) and writes the CSRF token only for same-site actions (single leading `/`, or relative; a leading space is not same-site). Lead W2-25: `_method` lowercase throughout `vein.view`. `srcset`, `imagesrcset`, `xml:base`, `is` refused by `tag`.
+- Hand-off WP-25b: `Form.open` applies the W2-24 same-site rule to its token field.
+- Deferred minors: `style` attribute escaped, not validated (documented); the property test varies values only, not names; `cached` key unvalidated (store key only).
+- Review: task review approved; security review two Important (`button_to` token leak, `action=""`) fixed in round 1; round 1 re-review found a control-byte bypass, fixed in round 2 (sonnet); re-review clean. Gates: view 82/82, property 300/300, 13 mutations caught.
+
+## WP-20b (wave 2a Task 3: vein.record models and writes)
+
+- Rulings in `plans/wp/WP-20b.md`, accepted: P76 probe passed — `fn {T}.all` and `{T}.require` stay deriver outputs; the `Model` deriver cannot see `@sql.Table(sql_type:)` on 0.0.22, so a `Time` field without `BIGINT` is not refused (`check_schema` reports it; WP-2A hand-off); unique indexes are read from the database only on a violation (`sqlite_master` on SQLite; the engine refuses `pragma_index_list`); `patch` binds old and old+1 versions (`sql.Update` has no expression `SET`); `vein.model.Validate` cannot check `FieldPatch` fields, so patch structs need a hand-written `Validate` (WP-18 hand-off).
+- Lead W2-18: `tools/vein-check` allows exactly `std.crypto.SipKey.random`. W2-19: unique violations attributed only when a lookup confirms it; `patch` recovers its set columns from its own rendered `SET` (values from bound parameters) and excludes its own row; best-effort documented. W2-20: `increment` guards the range in the statement and answers `Database(.Constraint)` when the row would overflow.
+- Deferred minors: `patched_taken` depends on `sql.Update.build` rendering `"col" = ?` (tests assert `Invalid`, so a format change is caught); LIKE match on `CREATE UNIQUE INDEX` is whitespace-sensitive (safe fallback); three fix-round tests passed before the fix (regression pins).
+- Review: task review approved; security review two Important (row-poisoning increment, unconfirmed attribution) fixed in round 1 (sonnet); security re-review clean. Gates: record 169/169, vein-check 86/86, 12 mutations caught.
+
+## WP-24 (wave 2a Task 8: vein.web parameters)
+
+- Rulings in `plans/wp/WP-24.md`, accepted: extra issue texts (`not a value`, `not a list`, `not a file`, limit and malformed-body messages); `max_depth` capped at 64 (recursive build); a key that is both a value and a group is reported only where a declared field reads (so undeclared keys never fail a request); `[]` keys in query and body both append; public `Params` impls on std types (an app impl for a std type would be an orphan anyway).
+- Lead W2-27: the query string is bounded by `max_bytes` (414 before decoding).
+- Fix round 1 (security review): query bound; `key_steps` stops past the depth limit before building the step vector; numeric text capped (32 bytes, 64 for `f64`) and non-finite `f64` refused; no per-level step-vector copies.
+- Deferred minors (wave exit): upload bytes copied up to 3–5× (bounded by `max_bytes`); derive untried from another namespace until WP-03b; Step 5 tests not RED first.
+- Review: task review approved; security review two Important fixed in round 1 (sonnet); security re-review clean. Gates: web 97/97, fuzz 60 s (27k cases), gate 5 tape blocked, 14 mutations caught; 1,000 keys parse in ~40 ms (linear).
+
+## WP-25b (wave 2a Task 10: vein.view forms and error messages)
+
+- Rulings in `plans/wp/WP-25b.md`, accepted: labels fall back through `attributes.<field>` between `attributes.<param_key>.<field>` and `humanize` (so `error_messages`, which has no model, reads it); `password_field` also drops a `value` given in `attrs`; the test-only `Post` in `contract_tests.blood` replaced (name clash with the brief's).
+- Lead W2-24/W2-25 applied to `Form.open` through the same helpers as `button_to` (no divergence).
+- Hand-off WP-14a (`vein.dom`): the parser keeps the line feed right after `<textarea>`; the HTML spec drops it.
+- Deferred minors (wave exit): `Form.close` writes `</form>` after a refused `open` (fails safe: detaches later fields); `Form` keeps every listed field's text, so `hidden_field("password")` would write it (document on `hidden_field`/`text_field`).
+- Review: task review approved; security review approved; no fix round. Gates: view 125/125, 8 mutations caught.
+
+## WP-23b (wave 2a Task 7: vein.web finish and serve)
+
+- Rulings in `plans/wp/WP-23b.md`, accepted: an overflowing session writes one `vein.error` record with `size` and the reply becomes `Response.status(500)` (filled with the 500 page; the removal line and other queued cookies still sent); "bare" includes upstream's `Response.status(n)` text, so the CSRF 422 gets the app's page; `serve` logs on `vein.web.serve`; `serve` binds IPv4 or `localhost` only (upstream `ServerConfig.addr` is a `u32`; recorded in `plans/upstream.md`); the signal watcher opens before the bind; workers run in their own process groups.
+- Lead W2-23: `finish` fills a bare 409. Contracts 24 amended at merge (`size` on `vein.error`; `vein.web.serve` target).
+- Lead fix at merge: the test helper `drawn_query` collided with WP-24's (same namespace); renamed `drawn_log_query`.
+- P41 (Linux SO_REUSEPORT spread) stays open: unmeasurable on this macOS machine; the worker parent is first run by hand in WP-03b.
+- Follow-up minors merged (W2-29, 2590e27 + 0775155; re-review clean): `Signals.wait` error spin in `supervise`; 304 without `Vary: Accept-Encoding`; `gzip;q=0, *`; signalling reaped children; bare query fields logged in full; compression size cap; docs (path not filtered, SIGKILL leaves workers, BREACH residual, cookies on the overflow 500).
+- Review: task review approved; security review approved. Gates: web 146/146, 10 mutations caught.
+
+## WP-29 (wave 2a Task 14: vein.mail.smtp)
+
+- Rulings in `plans/wp/WP-29.md`, accepted: loopback hosts are never upgraded to TLS even when STARTTLS is offered (documented: credentials to a loopback server travel in the clear); conversation fuzzing as two native seeded properties (the tape engine refuses a stateful layer); `Delivery.Smtp` provides the private `Wire.Tcp` through a function in `wire.blood` (a `priv` layer is providable only in its own file); `SIZE` compared before dot-stuffing.
+- Lead P71 applied (scripted `Wire`; the real TCP/TLS gate recorded as blocked). Lead W2-28: a loopback name is never resolved (`localhost` → 127.0.0.1, ::1).
+- Fix rounds 1/1b (minors from two approving reviews): per-reply deadline (`Wire.begin_reply`); NUL/CR/LF in credentials refused before anything is sent; AUTH LOGIN byte buffers wiped; every scripted `Transport` test asserts no unexpected line.
+- Deferred to the wave exit and 2b acceptance: `Wire.Tcp` (sockets, TLS handshake, the STARTTLS buffered-plaintext guard) type-checked, never run; `str` copies of secrets and `Config.password` cannot be wiped on 0.0.22; bare LF accepted as a reply line end.
+- Review: task review approved; security review approved (STARTTLS stripping fails closed, buffered-plaintext guard correct, certificate verified with SNI). Gates: smtp 69/69, reply fuzz 167k cases, 15 mutations caught; real-transport gate blocked.
+
+## WP-2B (wave 2a Task 16: vein.testing)
+
+- Rulings in `plans/wp/WP-2B.md`, accepted: off-site detection conservative (`//host`, `/\host`, schemes, `localhost.evil`, `@` read as another site); refused bodies and selectors match nothing; the last `selected` option wins (browser rule); duplicate `submit` field names are all sent (first value to each existing control, extras after).
+- Lead W2-30 (seam change): contracts 21 `run_jobs` gains `needs { std.sys.Clock, std.Log }` and calls `vein.job.perform_next` directly (the earlier zero-clock/`Log.Null` workaround dropped job log records).
+- Deferred minors: `vein.web.METHOD_FIELD` unused (a form's hidden `_method` goes out with the other fields); the two `is_https` single-flag mutants are argued equivalent, not proven; untested branches (disabled controls, radio buttons, textarea leading newline).
+- Review: one review (Imp: first `selected` won; failure pass-through untested) fixed in round 1 (opus, resumed implementer); re-review clean. Gates: testing 34/34.
+
+## WP-03b (wave 2a Task 17: the example app on the real packages)
+
+- `examples/blog` runs on `vein.record`, `vein.web` (visit, pipeline, params, bridge), `vein.view` and `vein.testing`; `Site.Web` is design 7's layer as written. Only the four view `stand-in: WP-2A` markers remain.
+- Hand run (Step 3): one process on :4100 answered 200 with the security headers, 404 with `public/404.html`, exit 0 on SIGTERM; `--workers 2` on :4101 started two children, both served, SIGTERM stopped both, parent exit 0. The plan's Step 3 path was wrong (`blood build examples/blog` writes `./blog`).
+- Findings for later waves: `finish`'s body ETag never matches a page carrying a CSRF token or nonce, so HTML pages never 304 unless the action calls `vein.web.fresh`; Vein has no `std.Log` layer but `Null`, so the binary carries its own stderr logger (a kernel logger is owed, with control characters escaped); the binary seals with the bare master key (no credentials file yet).
+- Generator hygiene (hand-off WP-2A): do not reproduce the `sql.frag` order string, the `fresh` ETag on the index (opt-in only; never on pages with a flash), the private `Lines.Log`, the bare master key, the duplicated error-page constants in tests, the collapsed `catch` blocks in `main`; emit `Named`/`Fields` on drafts deliberately.
+- Deferred minors: the newest-first test seeds both posts at one `Clock.Fixed` time, so it proves only the `id DESC` tiebreak.
+- Review: approved, no fix round. Gates: blog 10/10, 4 mutations caught; full trunk 1805/1805, pending 42.
+
+## Wave 2a final review and fix wave
+
+- Final whole-branch review on the most capable model in four parts over `3a825f4..96e45fe` (A web edge, B data, C output, D app/tools/docs): each "With fixes", no Critical.
+- Lead rulings W2-31 to W2-39 (SDD ledger): `serve` warns when `force_tls` has no trusted proxies; `vein.web.finish_early` for early replies (security headers, `X-Request-Id`, one log record; needs Clock, Random, Log); rate limiting without proxies documented, not logged; `Time.from_val` reads canonical decimal text; out-of-order migrations refused with the version named; `lock_version` BIGINT on PostgreSQL; SMTP DATA chunked at 64 KiB with a 10-minute final-reply wait; `Cache-Control: private, no-cache` default and 413 before the CSRF 422; asset mode tests on real `/tmp`.
+- One fix wave in four parts on disjoint paths (FA web/testing/blog, FB record/job, FC view/assets/mail/smtp, FD documents/plans/vein-check `test_caps`), merged; one scoped re-review: every finding addressed except a now-wrong `plans/upstream.md` entry, corrected by the lead.
+- Parked (deferred to wave 2b or later, rulings in the SDD ledger): `build.blood` leaves a `.tmp` when `close` fails; `build` doc says an existing file keeps its mode (rename replaces it with 0644); `finish_early` doc says a request id up to 200 characters (the limit is 64); the out-of-order check runs before the migrator lock (a concurrent migrator gets upstream's bare `Usage`); the 413 measures `body_bytes()` (streamed bodies unchecked).
+- Gates on the merged trunk: check ok, lint 0, 1848/1848, `vein_check` pending 42, every probe matches; fuzz 60 s across web, mail, smtp, job, assets, mime; memory gate 741/741 (15 tape tests refused, known limit); `blood update`: 0.0.22 current.
+- Owner at the wave 2a checkpoint: keep W2-34 for now; its concerns (text timestamps sort and compare as strings; the leniency hides a missing `BIGINT` attribute) are a TODO in `plans/wp/STATE.md` section 7 — make `from_val` strict, add a Model-aware schema check, generator emits the attribute, upstream column-type hook.

@@ -1,0 +1,262 @@
+namespace vein.testing
+
+// The page `GET /form` answers: two forms, the first with a hidden field, a text input, a check
+// box left unchecked, a select, a textarea and a button.
+priv const FORM_PAGE: str = "<html><body>
+<form id=\"new\" action=\"/form\" method=\"post\">
+<input type=\"hidden\" name=\"authenticity_token\" value=\"tok123\">
+<input type=\"text\" name=\"post[title]\" value=\"\">
+<input type=\"checkbox\" name=\"post[draft]\" value=\"1\">
+<select name=\"post[kind]\"><option value=\"note\">Note</option><option value=\"essay\">Essay</option></select>
+<textarea name=\"post[body]\">Some text</textarea>
+<button type=\"submit\" name=\"commit\" value=\"Save\">Save</button>
+</form>
+<form id=\"search\" action=\"/find?page=2\" method=\"get\">
+<input type=\"search\" name=\"q\" value=\"old\">
+<input type=\"checkbox\" name=\"all\" value=\"yes\" checked>
+<select name=\"sort\"><option value=\"new\">New</option><option value=\"top\" selected>Top</option></select>
+</form>
+<form id=\"pick\" action=\"/find\" method=\"get\"><select name=\"s\"><option value=\"a\">A</option><option value=\"b\" selected>B</option><option value=\"c\" selected>C</option></select></form>
+<form id=\"off\" action=\"https://evil.example/\" method=\"post\"><input name=\"y\" value=\"1\"></form>
+<form id=\"bare\" method=\"post\"><input name=\"x\" value=\"1\"></form>
+</body></html>"
+
+// A small app with the routes a visit needs.
+priv layer Demo.App: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/form", 1)?
+        b.add(.Post, "/form", 2)?
+        b.add(.Get, "/done", 3)?
+        b.add(.Get, "/loop", 4)?
+        b.add(.Get, "/find", 5)?
+        b.add(.Get, "/away", 6)?
+        b.add(.Get, "/sneak", 7)?
+        b.add(.Get, "/sub/hop", 8)?
+        b.add(.Get, "/sub/page", 9)?
+        b.add(.Get, "/full", 10)?
+        b.add(.Get, "/origin", 11)?
+        b.add(.Post, "/origin", 12)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id() {
+            1 => http.Response.text(200, FORM_PAGE.clone()).with_content_type("text/html; charset=utf-8"),
+            2 => {
+                let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+                http.Response.text(303, body)
+                    .with_header("Location", "/done")
+                    .with_added_header("Set-Cookie", "seen=yes; Path=/; HttpOnly; SameSite=Lax")
+                    .with_added_header("Set-Cookie", "vault=x; Path=/; Secure")
+            },
+            3 => {
+                let cookie = req.header("Cookie") ?? "none"
+                http.Response.text(200, "cookie: ${cookie}")
+            },
+            4 => http.Response.text(302, "again").with_header("Location", "/loop"),
+            5 => {
+                let query = std.text.from_utf8_slice(req.query()) ?? ""
+                http.Response.text(200, "query: ${query}")
+            },
+            6 => http.Response.text(302, "away").with_header("Location", "https://evil.example/"),
+            7 => http.Response.text(302, "sneak").with_header("Location", "//evil.example/x"),
+            8 => http.Response.text(302, "hop").with_header("Location", "page"),
+            9 => http.Response.text(200, "sub page"),
+            10 => http.Response.text(302, "full").with_header("Location", "http://localhost/find?x=1"),
+            11 | 12 => http.Response.text(200, "origin: ${req.header("Origin") ?? "none"}"),
+            _ => http.Response.text(404, "not found"),
+        }
+    }
+}
+
+test "a visit keeps its cookies" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.post("/form", [("a", "b")])
+        let done = b.follow()
+        assert done.body == "cookie: seen=yes"
+    }
+}
+
+test "a post carries the site's origin and a get does not" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        assert b.post("/origin", []).body == "origin: http://localhost"
+        assert b.get("/origin").body == "origin: none"
+    }
+}
+
+test "a secure cookie is not sent back to the plain site" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.post("/form", [])
+        assert !b.get("/done").body.contains("vault")
+    }
+}
+
+test "posting sends the pairs url-encoded and adds no field" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let r = b.post("/form", [("post[title]", "Hi there"), ("n", "a&b")])
+        assert r.body == "post%5Btitle%5D=Hi+there&n=a%26b"
+    }
+}
+
+test "submitting a form sends its hidden fields with the ones given" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#new", [("post[title]", "Hi")])
+        assert r.body.contains("authenticity_token=tok123")
+        assert r.body.contains("post%5Btitle%5D=Hi")
+        assert r.body.contains("post%5Bkind%5D=note")
+        assert r.body.contains("post%5Bbody%5D=Some+text")
+        assert !r.body.contains("draft")
+        assert !r.body.contains("commit")
+    }
+}
+
+test "submitting a form keeps the order of its controls" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#new", [("post[title]", "Hi"), ("extra", "1")])
+        assert r.body == "authenticity_token=tok123&post%5Btitle%5D=Hi&post%5Bkind%5D=note&post%5Bbody%5D=Some+text&extra=1"
+    }
+}
+
+test "a get form puts its fields in the query" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#search", [("q", "blood")])
+        assert r.body == "query: q=blood&all=yes&sort=top"
+    }
+}
+
+test "a form with no action goes to the last request's path" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#bare", [])
+        assert r.body == "x=1"
+    }
+}
+
+test "a form that is not on the page answers status 0" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#missing", [])
+        assert r.status == 0
+        assert r.body == "no form matches form#missing"
+    }
+}
+
+test "following a redirect takes one step" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/loop")
+        let r = b.follow()
+        assert r.status == 302
+    }
+}
+
+test "following what is not a redirect answers the last reply again" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/find?q=1")
+        let r = b.follow()
+        assert r.body == "query: q=1"
+    }
+}
+
+test "a redirect off the site is not followed" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/away")
+        let r = b.follow()
+        assert r.body == "away"
+    }
+}
+
+test "a reply's header ignores letter case" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let r = b.get("/form")
+        assert r.header("content-type") == .Some("text/html; charset=utf-8")
+    }
+}
+
+test "a reply's redirect is the location of a 3xx" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let r = b.get("/loop")
+        assert r.redirect() == .Some("/loop")
+    }
+}
+
+test "a reply that is not a 3xx has no redirect" {
+    let r = Reply { status: 200, body: "", headers: [("Location", "/elsewhere")] }
+    assert r.redirect() is .None
+}
+
+test "a protocol-relative redirect is another site and is not followed" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/sneak")
+        let r = b.follow()
+        assert r.body == "sneak"
+    }
+}
+
+test "the last selected option of a select is the one sent" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#pick", [])
+        assert r.body == "query: s=c"
+    }
+}
+
+test "given fields with repeated names are all sent" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#search", [("tag[]", "a"), ("q", "x"), ("tag[]", "b"), ("q", "y")])
+        assert r.body == "query: q=x&q=y&all=yes&sort=top&tag%5B%5D=a&tag%5B%5D=b"
+    }
+}
+
+test "a relative redirect is read against the last path's folder" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/sub/hop")
+        assert b.follow().body == "sub page"
+    }
+}
+
+test "a redirect to http://localhost is this site" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/full")
+        assert b.follow().body == "query: x=1"
+    }
+}
+
+test "a form whose action leaves the site is not sent" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let _ = b.get("/form")
+        let r = b.submit("form#off", [])
+        assert r.status == 0
+        assert r.body == "form action leaves the site"
+    }
+}
+
+test "following before any reply answers status 0" {
+    provide { Demo.App, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let b = Browser.new()?
+        let r = b.follow()
+        assert r.status == 0
+        assert r.body == "nothing to follow"
+    }
+}

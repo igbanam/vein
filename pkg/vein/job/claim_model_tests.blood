@@ -1,0 +1,297 @@
+namespace vein.job
+
+// A model of one job, two workers and a clock, checked against the board behind `Queue.Memory`
+// (`memory.blood`). The model is the spec of the fencing token: each claim makes a new token
+// current; a write on a claim takes only when its token is current; an `expire` lets the job be
+// claimed again while its first holder still thinks it holds it.
+
+/// The most claims a walk makes, which bounds the token and so the state space.
+priv const MAX_CLAIMS: u8 = 3
+
+/// Where the job is.
+priv const READY: u8 = 0
+priv const CLAIMED: u8 = 1
+priv const DONE: u8 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv struct JobState {
+    priv phase: u8
+    /// The current token: the number of claims so far.
+    priv token: u8
+    /// Whether the current claim's lease ran out.
+    priv lapsed: bool
+    /// The token each worker holds, 0 for none.
+    priv held0: u8
+    priv held1: u8
+    /// How many times the job was completed.
+    priv completed: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClaimAct {
+    Claim(u8),
+    Complete(u8),
+    Retry(u8),
+    Expire,
+}
+
+@derive(Copy)
+priv struct ClaimModel {}
+
+priv fn held_by(s: JobState, w: u8) -> u8 {
+    if w == 0 { s.held0 } else { s.held1 }
+}
+
+priv fn with_held(s: JobState, w: u8, token: u8) -> JobState {
+    let next = s
+    if w == 0 { next.held0 = token } else { next.held1 = token }
+    next
+}
+
+priv fn claim_step(s: JobState, a: ClaimAct) -> Option<JobState> {
+    match a {
+        .Claim(w) => {
+            let open = s.phase == READY || (s.phase == CLAIMED && s.lapsed)
+            if !open || s.token >= MAX_CLAIMS || held_by(s, w) != 0 {
+                return .None
+            }
+            let next = with_held(s, w, s.token + 1)
+            next.phase = CLAIMED
+            next.token = s.token + 1
+            next.lapsed = false
+            .Some(next)
+        },
+        .Complete(w) => {
+            let t = held_by(s, w)
+            if t == 0 {
+                return .None
+            }
+            let next = with_held(s, w, 0)
+            if s.phase == CLAIMED && t == s.token {
+                next.phase = DONE
+                next.lapsed = false
+                next.completed = s.completed + 1
+            }
+            .Some(next)
+        },
+        .Retry(w) => {
+            let t = held_by(s, w)
+            if t == 0 {
+                return .None
+            }
+            let next = with_held(s, w, 0)
+            if s.phase == CLAIMED && t == s.token {
+                next.phase = READY
+                next.lapsed = false
+            }
+            .Some(next)
+        },
+        .Expire => {
+            if s.phase != CLAIMED || s.lapsed {
+                return .None
+            }
+            let next = s
+            next.lapsed = true
+            .Some(next)
+        },
+    }
+}
+
+impl verify.Model<JobState, ClaimAct> for ClaimModel {
+    fn init(m: Self, mut out: Vec<JobState>) {
+        out.push(JobState { phase: READY, token: 0, lapsed: false, held0: 0, held1: 0, completed: 0 })
+    }
+    fn actions(m: Self, s: JobState, mut out: Vec<ClaimAct>) {
+        for w in 0..2 {
+            let worker = w.to_u8()
+            if held_by(s, worker) == 0 && s.token < MAX_CLAIMS {
+                out.push(.Claim(worker))
+            } else if held_by(s, worker) != 0 {
+                out.push(.Complete(worker))
+                out.push(.Retry(worker))
+            }
+        }
+        out.push(.Expire)
+    }
+    fn step(m: Self, s: JobState, a: ClaimAct) -> Option<JobState> {
+        claim_step(s, a)
+    }
+    fn check(m: Self, s: JobState, mut broken: Vec<verify.FailureId>) {
+        let live: u8 = 0
+        if s.phase == CLAIMED && s.held0 == s.token && s.token != 0 { live += 1 }
+        if s.phase == CLAIMED && s.held1 == s.token && s.token != 0 { live += 1 }
+        if live > 1 {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("two current holders")))
+        }
+        if s.completed > 1 {
+            broken.push(verify.FailureId.invariant("complete", verify.FailureKind.Custom("completed twice")))
+        }
+        if (s.phase == DONE) != (s.completed == 1) {
+            broken.push(verify.FailureId.invariant("complete", verify.FailureKind.Custom("done without completion")))
+        }
+    }
+}
+
+impl verify.Named<ClaimAct> for ClaimModel {
+    fn action_name(m: Self, a: ClaimAct) -> str {
+        match a {
+            .Claim(w) => "claim $w",
+            .Complete(w) => "complete $w",
+            .Retry(w) => "retry $w",
+            .Expire => "expire",
+        }
+    }
+}
+
+/// The board behind `Queue.Memory`, driven by two workers. `unfenced` plants the mutation the
+/// fencing token exists to stop: a complete that takes the job by id whatever its token.
+priv struct BoardSut {
+    priv board: Board
+    priv held0: Option<Claim>
+    priv held1: Option<Claim>
+    priv last_token: i64
+    priv completed: u8
+    priv unfenced: bool
+}
+
+priv fn fresh_board() -> Board {
+    let b = Board { next_id: 1, jobs: [] }
+    let _ = board_push(mut b, Envelope { payload: "{}", options: Options { max_attempts: 100 } })
+    b
+}
+
+priv fn sut_held(sut: BoardSut, w: u8) -> Option<Claim> {
+    if w == 0 { sut.held0 } else { sut.held1 }
+}
+
+priv fn sut_set_held(mut sut: BoardSut, w: u8, claim: Option<Claim>) {
+    if w == 0 { sut.held0 = claim } else { sut.held1 = claim }
+}
+
+priv fn token_of(claim: Option<Claim>) -> u8 {
+    match claim {
+        .Some(c) => if c.token > 0 && c.token < 256 { c.token.to_u8() } else { 255 },
+        .None => 0,
+    }
+}
+
+/// A complete with no fencing: removes the job with the claim's id, whoever holds it.
+priv fn complete_unfenced(mut b: Board, claim: Claim) -> bool {
+    let kept: Vec<Posted> = []
+    let removed: bool = false
+    for p in b.jobs {
+        if p.id == claim.id.raw {
+            removed = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    b.jobs = kept
+    removed
+}
+
+impl verify.Sut<JobState, ClaimAct> for BoardSut {
+    fn reset(mut sut: Self) {
+        sut.board = fresh_board()
+        sut.held0 = .None
+        sut.held1 = .None
+        sut.last_token = 0
+        sut.completed = 0
+    }
+    fn apply(mut sut: Self, a: ClaimAct) fails { verify.Refused } {
+        match a {
+            .Claim(w) => {
+                let .Some(got) = board_claim(mut sut.board, ["default"]) else {
+                    fail verify.Refused {}
+                }
+                sut.last_token = got.claim.token
+                sut_set_held(mut sut, w, .Some(got.claim))
+            },
+            .Complete(w) => {
+                let .Some(c) = sut_held(sut, w) else {
+                    fail verify.Refused {}
+                }
+                let took = if sut.unfenced { complete_unfenced(mut sut.board, c) } else { board_complete(mut sut.board, c) }
+                if took {
+                    sut.completed += 1
+                }
+                sut_set_held(mut sut, w, .None)
+            },
+            .Retry(w) => {
+                let .Some(c) = sut_held(sut, w) else {
+                    fail verify.Refused {}
+                }
+                let _ = board_retry(mut sut.board, c)
+                sut_set_held(mut sut, w, .None)
+            },
+            .Expire => {
+                let lapsed: bool = false
+                for job in mut sut.board.jobs {
+                    if job.phase == .Claimed && !job.lapsed {
+                        job.lapsed = true
+                        lapsed = true
+                    }
+                }
+                if !lapsed {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+    fn observe(sut: Self) -> JobState {
+        let phase: u8 = DONE
+        let lapsed: bool = false
+        let token: i64 = sut.last_token
+        if sut.board.jobs.get_view(0) is .Some(job) {
+            phase = if job.phase == .Claimed { CLAIMED } else { READY }
+            lapsed = job.phase == .Claimed && job.lapsed
+            token = job.token
+        }
+        JobState {
+            phase,
+            token: if token >= 0 && token < 256 { token.to_u8() } else { 255 },
+            lapsed,
+            held0: token_of(sut.held0),
+            held1: token_of(sut.held1),
+            completed: sut.completed,
+        }
+    }
+}
+
+priv fn board_sut(unfenced: bool) -> BoardSut {
+    BoardSut { board: fresh_board(), held0: .None, held1: .None, last_token: 0, completed: 0, unfenced }
+}
+
+test "the claim model keeps one current holder and completes a job at most once" {
+    let sp = verify.spec<ClaimModel, JobState, ClaimAct>(ClaimModel {})
+    let found = sp.try_explore(.{ name: "claim" })
+    assert found.verdict is verify.Proof.Proved { .. }
+    assert found.space.states_len() > 20
+}
+
+test "the claim model reaches a stale complete" {
+    // A walk where worker 0's lease lapses, worker 1 claims, and worker 0 completes late.
+    let s0 = JobState { phase: READY, token: 0, lapsed: false, held0: 0, held1: 0, completed: 0 }
+    let s1 = claim_step(s0, .Claim(0)) ?? s0
+    let s2 = claim_step(s1, .Expire) ?? s0
+    let s3 = claim_step(s2, .Claim(1)) ?? s0
+    let s4 = claim_step(s3, .Complete(0)) ?? s0
+    assert s4.phase == CLAIMED
+    assert s4.completed == 0
+    assert s4.held1 == s4.token
+}
+
+test "the memory queue's board conforms to the claim model" {
+    let sp = verify.spec<ClaimModel, JobState, ClaimAct>(ClaimModel {})
+    let found = sp.try_explore(.{ name: "claim" })
+    let sut = board_sut(false)
+    sp.conform(found.space, mut sut, .{ name: "claim" })
+}
+
+test "a complete without its token check breaks the claim model" {
+    let sp = verify.spec<ClaimModel, JobState, ClaimAct>(ClaimModel {})
+    let found = sp.try_explore(.{ name: "claim" })
+    let sut = board_sut(true)
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "claim" })
+    verify.breaks("unfenced complete", proof, .{ kind: .Some(verify.FailureKind.ConformDrift) }).assert_caught()
+}

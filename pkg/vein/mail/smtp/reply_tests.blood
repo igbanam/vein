@@ -1,0 +1,116 @@
+namespace vein.mail.smtp
+
+/// `text` as bytes.
+priv fn b(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "a one-line reply gives its code and text" {
+    let r = parse_reply(b("250 ok\r\n")) ?? Reply { code: 0, lines: [] }
+    assert r.code == 250
+    assert r.lines == ["ok"]
+}
+
+test "a reply of several lines ends at the line with a space" {
+    let r = parse_reply(b("250-smtp.b.example\r\n250-STARTTLS\r\n250 SIZE 10\r\n")) ?? Reply { code: 0, lines: [] }
+    assert r.code == 250
+    assert r.lines == ["smtp.b.example", "STARTTLS", "SIZE 10"]
+}
+
+test "a bare code is a whole reply" {
+    let r = parse_reply(b("354\r\n")) ?? Reply { code: 0, lines: [] }
+    assert r.code == 354
+}
+
+test "a code that is not three digits is refused" {
+    for bad in ["25 ok\r\n", "2500 ok\r\n", "2x0 ok\r\n", "abc\r\n", "\r\n", "-250 ok\r\n", "650 ok\r\n", "099 ok\r\n"] {
+        assert (try parse_reply(b(bad))).err() is .Some(.Transport)
+    }
+}
+
+test "a code followed by anything but a space or a hyphen is refused" {
+    assert (try parse_reply(b("250ok\r\n"))).err() is .Some(.Transport)
+}
+
+test "lines of one reply with different codes are refused" {
+    assert (try parse_reply(b("250-a\r\n251 b\r\n"))).err() is .Some(.Transport)
+}
+
+test "a reply that never ends is refused" {
+    assert (try parse_reply(b("250-a\r\n250-b\r\n"))).err() is .Some(.Transport)
+}
+
+test "bytes after the last line are refused" {
+    assert (try parse_reply(b("250 a\r\n250 b\r\n"))).err() is .Some(.Transport)
+}
+
+test "a line over 4096 bytes is refused" {
+    let long = "250 "
+    for _ in 0..4093 { long.push("x") }
+    assert (try parse_reply(b("$long\r\n"))).err() is .Some(.Transport)
+}
+
+test "a line of 4096 bytes is read" {
+    let long = "250 "
+    for _ in 0..4092 { long.push("x") }
+    assert (try parse_reply(b("$long\r\n"))).is_ok()
+}
+
+test "a reply of more than 100 lines is refused" {
+    let text = ""
+    for _ in 0..100 { text.push("250-x\r\n") }
+    text.push("250 x\r\n")
+    assert (try parse_reply(b(text))).err() is .Some(.Transport)
+}
+
+test "a reply of 100 lines is read" {
+    let text = ""
+    for _ in 0..99 { text.push("250-x\r\n") }
+    text.push("250 x\r\n")
+    assert (try parse_reply(b(text))).is_ok()
+}
+
+test "a large reply is refused quickly" {
+    let text = ""
+    for _ in 0..200000 { text.push("250-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n") }
+    assert (try parse_reply(b(text))).err() is .Some(.Transport)
+}
+
+test "the extensions are read from an ehlo reply" {
+    let r = parse_reply(b("250-smtp.b.example greets you\r\n250-STARTTLS\r\n250-AUTH PLAIN LOGIN\r\n250 SIZE 35882577\r\n")) ?? Reply { code: 0, lines: [] }
+    let e = extensions_of(r)
+    assert e.starttls
+    assert e.auth_plain
+    assert e.auth_login
+    assert e.size == 35882577
+}
+
+test "extension names are read in any case" {
+    let r = parse_reply(b("250-x\r\n250-starttls\r\n250 auth=login\r\n")) ?? Reply { code: 0, lines: [] }
+    let e = extensions_of(r)
+    assert e.starttls
+    assert e.auth_login
+    assert !e.auth_plain
+}
+
+test "the greeting line names no extension" {
+    let r = parse_reply(b("250-STARTTLS\r\n250 SIZE 10\r\n")) ?? Reply { code: 0, lines: [] }
+    let e = extensions_of(r)
+    assert !e.starttls
+    assert e.size == 10
+}
+
+test "a size with no number or a bad number sets no limit" {
+    for line in ["250 SIZE", "250 SIZE x", "250 SIZE 99999999999999999999999"] {
+        let r = parse_reply(b("250-x\r\n$line\r\n")) ?? Reply { code: 0, lines: [] }
+        assert extensions_of(r).size == 0
+    }
+}
+
+test "an extension is a whole word" {
+    let r = parse_reply(b("250-x\r\n250-STARTTLSX\r\n250 AUTH PLAINX XLOGIN\r\n")) ?? Reply { code: 0, lines: [] }
+    let e = extensions_of(r)
+    assert !e.starttls
+    assert !e.auth_plain
+    assert !e.auth_login
+}

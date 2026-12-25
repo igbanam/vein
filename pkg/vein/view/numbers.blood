@@ -1,29 +1,239 @@
 namespace vein.view
 
-/// `n` with the locale's thousands delimiter.
-// pending: WP-25
+// The unit of 1,024^e bytes, for `e` from 1 to 6.
+priv fn size_unit(e: u64) -> str {
+    match e {
+        1 => "KB"
+        2 => "MB"
+        3 => "GB"
+        4 => "TB"
+        5 => "PB"
+        _ => "EB"
+    }
+}
+
+// The keys of `time_ago_in_words`, under `datetime.distance_in_words.`.
+priv const DISTANCE_KEY: str = "datetime.distance_in_words."
+
+/// `n` with the locale's thousands delimiter: digits grouped by three with
+/// `number.format.delimiter` (current locale, then its fallbacks; `,` when none has it).
 pub fn number_with_delimiter(n: i64) -> str needs { vein.i18n.Catalog, vein.i18n.Locale } {
-    assert false
-    ""
+    let delimiter = setting("number.format.delimiter", ",")
+    let digits = std.bytes.Bytes.with_capacity(20)
+    digits.push_i64(n)
+    let text = digits.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(28)
+    if n < 0 {
+        out.push_byte('-')
+        push_grouped(mut out, text, 1, text.len(), delimiter)
+    } else {
+        push_grouped(mut out, text, 0, text.len(), delimiter)
+    }
+    out.into_str_lossy()
 }
 
-/// `amount` in the locale's currency format.
-// pending: WP-25
+/// `amount` in the locale's currency format: `-` for a negative amount, then
+/// `number.currency.format.unit` (`$`), the whole part grouped with `number.format.delimiter`
+/// (`,`), `number.format.separator` (`.`) and two decimals. Settings are looked up in the current
+/// locale, then its fallbacks. Rounds half away from zero ("$0.01" for 0.005); an amount that
+/// rounds to zero has no sign. An amount too large to round to two places (above about 7.9e26)
+/// has its decimals cut, not rounded.
 pub fn number_to_currency(amount: decimal.Decimal) -> str needs { vein.i18n.Catalog, vein.i18n.Locale } {
-    assert false
-    ""
+    let unit = setting("number.currency.format.unit", "$")
+    let delimiter = setting("number.format.delimiter", ",")
+    let separator = setting("number.format.separator", ".")
+    let rounded = amount.round_dp_with(2, .HalfAwayFromZero) catch { std.Overflow { .. } => amount }
+    let text = rounded.to_str()
+    let n = text.len()
+    let from: u64 = if n > 0 && text.byte(0) == '-' { 1 } else { 0 }
+    let point = from
+    while point < n && text.byte(point) != '.' {
+        point += 1
+    }
+    let cents = std.bytes.Bytes.with_capacity(2)
+    let zero = true
+    for i in from..n {
+        let c = text.byte(i)
+        if c >= '1' && c <= '9' { zero = false }
+        if i > point && i <= point + 2 { cents.push_byte(c) }
+    }
+    while cents.len() < 2 {
+        cents.push_byte('0')
+    }
+    let out = std.bytes.Bytes.with_capacity(n.saturating_add(16))
+    if from == 1 && !zero { out.push_byte('-') }
+    out.push_str(unit)
+    if point == from { out.push_byte('0') } else { push_grouped(mut out, text, from, point, delimiter) }
+    out.push_str(separator)
+    out.push_bytes(cents.view_of())
+    out.into_str_lossy()
 }
 
-/// "1.2 MB".
-// pending: WP-25
+/// The size of `bytes` in words, in steps of 1,024: "0 Bytes", "1 Byte", "1023 Bytes", "1.21 KB",
+/// "1.5 MB", up to "EB".
+///
+/// Keeps at most three significant digits, rounding half up, with trailing zeros dropped; from
+/// 1,000 of a unit the value is rounded to tens ("1020 KB"), as Rails does. Exact integer
+/// arithmetic; nothing here can overflow.
 pub fn number_to_human_size(bytes: u64) -> str {
-    assert false
-    ""
+    let out = std.bytes.Bytes.with_capacity(12)
+    if bytes < 1024 {
+        out.push_u64(bytes)
+        out.push_str(if bytes == 1 { " Byte" } else { " Bytes" })
+        return out.into_str_lossy()
+    }
+    let e: u64 = 1
+    while e < 6 && (bytes >> (10 * (e + 1))) > 0 {
+        e += 1
+    }
+    let shift = 10 * e
+    let mask = (1u64 << shift) - 1
+    let half = 1u64 << (shift - 1)
+    let whole = bytes >> shift
+    let rest = bytes & mask
+    // The value is `whole + rest / 2^shift`, with `whole` from 1 to 1,023. `scaled` is it rounded
+    // to `decimals` places, times 10^decimals.
+    let decimals: u64 = 0
+    let scaled: u64 = 0
+    if whole >= 1000 {
+        let tail = ((whole % 10) << shift) | rest
+        scaled = (whole / 10) * 10
+        if tail >= (5u64 << shift) { scaled += 10 }
+    } else if whole >= 100 {
+        scaled = whole
+        if rest >= half { scaled += 1 }
+    } else {
+        decimals = if whole >= 10 { 1 } else { 2 }
+        let left = rest
+        scaled = whole
+        for _ in 0..decimals {
+            left = left * 10
+            scaled = scaled * 10 + (left >> shift)
+            left = left & mask
+        }
+        if left >= half { scaled += 1 }
+    }
+    let unit_size: u64 = if decimals == 2 { 100 } else if decimals == 1 { 10 } else { 1 }
+    out.push_u64(scaled / unit_size)
+    let fraction = scaled % unit_size
+    if fraction > 0 {
+        out.push_byte('.')
+        if decimals == 2 && fraction < 10 { out.push_byte('0') }
+        out.push_u64(if decimals == 2 && fraction % 10 == 0 { fraction / 10 } else { fraction })
+    }
+    out.push_byte(' ')
+    out.push_str(size_unit(e))
+    out.into_str_lossy()
 }
 
-/// "3 minutes", "about 2 hours", from `t` to now.
-// pending: WP-25
+/// "3 minutes", "about 2 hours", from `t` to now (`std.sys.Clock.wall()`); a `t` in the future
+/// reads the same as one as far in the past.
+///
+/// | Distance | Words (key under `datetime.distance_in_words.`) |
+/// |---|---|
+/// | under 30 s | "less than a minute" (`less_than_x_minutes`, 1) |
+/// | under 90 s | "1 minute" (`x_minutes`, 1) |
+/// | under 45 min | "N minutes" (`x_minutes`, minutes rounded) |
+/// | under 90 min | "about 1 hour" (`about_x_hours`, 1) |
+/// | under 24 h | "about N hours" (`about_x_hours`, hours rounded) |
+/// | under 42 h | "1 day" (`x_days`, 1) |
+/// | under 30 d | "N days" (`x_days`, days rounded) |
+/// | under 45 d | "about 1 month" (`about_x_months`, 1) |
+/// | under 365 d | "N months" (`x_months`, 30-day months rounded) |
+/// | otherwise | "about N years" (`about_x_years`, whole 365-day years) |
+///
+/// Rounding is half up. The words come from the catalog through `vein.i18n.t_count` when the
+/// current locale or a fallback has the key (its plural form or `other`); otherwise from the
+/// English text above, so a missing key is never logged.
 pub fn time_ago_in_words(t: std.time.Timestamp) -> str needs { std.sys.Clock, vein.i18n.Catalog, vein.i18n.Locale, std.Log } {
-    assert false
-    ""
+    let span = std.time.between(t, std.sys.Clock.wall())
+    let ns = if span.ns >= 0 { span.ns } else if span.ns == std.i64.MIN { std.i64.MAX } else { 0 - span.ns }
+    let s = ns / 1_000_000_000
+    let minute: i64 = 60
+    let hour: i64 = 3_600
+    let day: i64 = 86_400
+    if s < 30 { return distance("less_than_x_minutes", 1, "less than a minute", "less than %{count} minutes") }
+    if s < 90 { return distance("x_minutes", 1, "1 minute", "%{count} minutes") }
+    if s < 45 * minute { return distance("x_minutes", rounded(s, minute), "1 minute", "%{count} minutes") }
+    if s < 90 * minute { return distance("about_x_hours", 1, "about 1 hour", "about %{count} hours") }
+    if s < 24 * hour { return distance("about_x_hours", rounded(s, hour), "about 1 hour", "about %{count} hours") }
+    if s < 42 * hour { return distance("x_days", 1, "1 day", "%{count} days") }
+    if s < 30 * day { return distance("x_days", rounded(s, day), "1 day", "%{count} days") }
+    if s < 45 * day { return distance("about_x_months", 1, "about 1 month", "about %{count} months") }
+    if s < 365 * day { return distance("x_months", rounded(s, 30 * day), "1 month", "%{count} months") }
+    distance("about_x_years", s / (365 * day), "about 1 year", "about %{count} years")
+}
+
+// `s` divided by `unit`, rounded half up; `s` is at most `i64.MAX / 1e9`, so the sum cannot
+// overflow.
+priv fn rounded(s: i64, unit: i64) -> i64 { (s + unit / 2) / unit }
+
+// The words for `n` under `datetime.distance_in_words.<key>`: from the catalog when it has
+// them, else `one` for 1 and `other` with `%{count}` replaced.
+priv fn distance(key: str, n: i64, one: str, other: str) -> str needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } {
+    let full = std.bytes.Bytes.new()
+    full.push_str(DISTANCE_KEY)
+    full.push_str(key)
+    let full_key = full.into_str_lossy()
+    if has_count_text(full_key, n) { return vein.i18n.t_count(full_key, n) }
+    if n == 1 { return one.clone() }
+    let count = std.bytes.Bytes.with_capacity(20)
+    count.push_i64(n)
+    other.replace("%{count}", count.into_str_lossy())
+}
+
+// True when `vein.i18n.t_count(key, n)` would find a text: `<key>.<form>` or `<key>.other` in
+// the current locale or one of its fallbacks.
+priv fn has_count_text(key: str, n: i64) -> bool needs { vein.i18n.Catalog, vein.i18n.Locale } {
+    let locale = vein.i18n.Locale.current()
+    let form = joined(key, plural_name(vein.i18n.Catalog.plural(locale, n)))
+    let other = joined(key, "other")
+    let tags: Vec<vein.i18n.Tag> = [locale.clone()]
+    for f in vein.i18n.Catalog.fallbacks(locale) {
+        tags.push(f.clone())
+    }
+    for tag in tags {
+        if vein.i18n.Catalog.lookup(tag, form) is .Some(_) { return true }
+        if vein.i18n.Catalog.lookup(tag, other) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn joined(key: str, part: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len().saturating_add(part.len()).saturating_add(1))
+    out.push_str(key)
+    out.push_byte('.')
+    out.push_str(part)
+    out.into_str_lossy()
+}
+
+// The CLDR keyword of a category, as locale files spell it.
+priv fn plural_name(p: vein.i18n.Plural) -> str {
+    match p {
+        .Zero => "zero"
+        .One => "one"
+        .Two => "two"
+        .Few => "few"
+        .Many => "many"
+        .Other => "other"
+    }
+}
+
+// The setting `key` from the current locale, then its fallbacks, else `fallback`.
+priv fn setting(key: str, fallback: str) -> str needs { vein.i18n.Catalog, vein.i18n.Locale } {
+    let locale = vein.i18n.Locale.current()
+    if vein.i18n.Catalog.lookup(locale, key) is .Some(v) { return v }
+    for f in vein.i18n.Catalog.fallbacks(locale) {
+        if vein.i18n.Catalog.lookup(f, key) is .Some(v) { return v }
+    }
+    fallback.clone()
+}
+
+// Appends the ASCII digits `text[from..to]`, with `delimiter` before each group of three
+// counted from the right.
+priv fn push_grouped(mut out: std.bytes.Bytes, text: str, from: u64, to: u64, delimiter: str) {
+    for i in from..to {
+        if i > from && (to - i) % 3 == 0 { out.push_str(delimiter) }
+        out.push_byte(text.byte(i))
+    }
 }

@@ -1,6 +1,11 @@
 namespace vein.record
 
 /// One schema change, written as a chain of operations.
+///
+/// Every operation renders SQL for SQLite or PostgreSQL (`up_sql`) and knows its inverse
+/// (`down_sql`). Table, column and index names must be `[a-z_][a-z0-9_]*` and at most 63 bytes,
+/// else rendering fails `Database(.Usage)`; names are written through `sql.ident`. A migration
+/// holds no values: nothing in it comes from a request.
 pub struct Migration {
     pub version: i64
     pub name: str
@@ -21,80 +26,278 @@ priv enum Op {
     Execute { up: str, down: str }
 }
 
-// pending: WP-21
+/// An empty migration. `version` orders it (a timestamp such as `20261224120000`); `name` is
+/// recorded in the bookkeeping table.
 pub fn Migration.new(version: i64, name: str) -> Migration {
-    assert false
-    Migration { version, name, ops: [] }
+    Migration { version, name: name.clone(), ops: [] }
 }
 
-// pending: WP-21
+/// `CREATE TABLE name`, with the key `id` first and then the columns `define` declares.
+/// Inverse: `DROP TABLE`.
 pub fn Migration.create_table(move m: Migration, name: str, define: (mut Table) -> ()) -> Migration {
-    assert false
+    let t = Table { ops: [] }
+    define(mut t)
+    m.ops.push(Op.CreateTable { name: name.clone(), define: move t })
     m
 }
 
-// pending: WP-21
+/// `DROP TABLE name`. It has no inverse: `down_sql` fails `Irreversible`.
 pub fn Migration.drop_table(move m: Migration, name: str) -> Migration {
-    assert false
+    m.ops.push(Op.DropTable { name: name.clone() })
     m
 }
 
-// pending: WP-21
+/// `ALTER TABLE table ADD COLUMN`. `options.default_expr` is the developer's SQL, copied as
+/// written: never build it from request data. Inverse: drop the column (and its unique index).
 pub fn Migration.add_column(move m: Migration, table: str, name: str, kind: Column, options: ColumnOptions = ColumnOptions {}) -> Migration {
-    assert false
+    m.ops.push(Op.AddColumn { table: table.clone(), name: name.clone(), kind, options: options_copy(options) })
     m
 }
 
-// pending: WP-21
+/// `ALTER TABLE table DROP COLUMN`. Inverse: the column comes back nullable, without its data.
 pub fn Migration.remove_column(move m: Migration, table: str, name: str, kind: Column) -> Migration {
-    assert false
+    m.ops.push(Op.RemoveColumn { table: table.clone(), name: name.clone(), kind })
     m
 }
 
-// pending: WP-21
+/// `ALTER TABLE table RENAME COLUMN from TO to`. Inverse: renamed back.
 pub fn Migration.rename_column(move m: Migration, table: str, from: str, to: str) -> Migration {
-    assert false
+    m.ops.push(Op.RenameColumn { table: table.clone(), from: from.clone(), to: to.clone() })
     m
 }
 
-// pending: WP-21
+/// Sets a column's null rule (PostgreSQL). Inverse: the rule flipped. SQLite cannot change a
+/// null rule in place: rendering for SQLite fails `SchemaMismatch`; rebuild the table with
+/// `execute` instead.
 pub fn Migration.change_column_null(move m: Migration, table: str, name: str, null: bool) -> Migration {
-    assert false
+    m.ops.push(Op.ChangeColumnNull { table: table.clone(), name: name.clone(), null })
     m
 }
 
-// pending: WP-21
+/// `CREATE [UNIQUE] INDEX`, named `options.name` or `index_<table>_on_<c1>_and_<c2>`.
+/// No columns is `Database(.Usage)`. A generated name longer than 63 bytes is refused with
+/// `Database(.Usage)` too: pass `options.name` then. Inverse: `DROP INDEX`.
 pub fn Migration.add_index(move m: Migration, table: str, columns: [str], options: IndexOptions = IndexOptions {}) -> Migration {
-    assert false
+    m.ops.push(Op.AddIndex { table: table.clone(), columns: names_copy(columns), options: IndexOptions { unique: options.unique, name: options.name.clone() } })
     m
 }
 
-// pending: WP-21
+/// `DROP INDEX index_<table>_on_<c1>_and_<c2>`. It carries no options, so its inverse brings
+/// back a plain index: to drop a unique or custom-named index, use `execute` with both texts.
 pub fn Migration.remove_index(move m: Migration, table: str, columns: [str]) -> Migration {
-    assert false
+    m.ops.push(Op.RemoveIndex { table: table.clone(), columns: names_copy(columns) })
     m
 }
 
-// pending: WP-21
+/// Adds a `<singular of to>_id` column referencing `to`, as `Table.references` does.
+/// Inverse: drop its index and the column. On SQLite a `NOT NULL` reference cannot be added to
+/// an existing table (SQLite refuses a not-null column without a default); use
+/// `options.null` or create the table with it. The inverse drops a foreign-key column, which
+/// SQLite may refuse; for such a rollback use `execute` with a table rebuild instead.
 pub fn Migration.add_reference(move m: Migration, table: str, to: str, options: ReferenceOptions = ReferenceOptions {}) -> Migration {
-    assert false
+    m.ops.push(Op.AddReference { table: table.clone(), to: to.clone(), options })
     m
 }
 
-// pending: WP-21
+/// The developer's own SQL, copied as written: `up` when migrating, `down` when rolling back.
+/// Never build either text from request data. An empty `down` makes the migration
+/// irreversible.
 pub fn Migration.execute(move m: Migration, up: str, down: str) -> Migration {
-    assert false
+    m.ops.push(Op.Execute { up: up.clone(), down: down.clone() })
     m
 }
 
-// pending: WP-21
+/// The statements that apply the migration, each ended by `;` and a line feed.
+/// Fails `Database(.Usage)` for a dialect other than SQLite and PostgreSQL or a name that is
+/// not a plain identifier, and `SchemaMismatch` for a change SQLite cannot make.
 pub fn Migration.up_sql(m: Migration, dialect: sql.Dialect) -> str fails { Error } {
-    assert false
-    ""
+    checked_dialect(dialect)?
+    let out: Vec<str> = []
+    for op in m.ops {
+        op_up(op, dialect, mut out)?
+    }
+    script(out)
 }
 
-// pending: WP-21
+/// The statements that undo the migration: the inverse of each operation, newest first.
+/// Fails `Irreversible { version }` when an operation has no inverse (`drop_table`, an
+/// `execute` with an empty `down`), and as `up_sql` does otherwise.
 pub fn Migration.down_sql(m: Migration, dialect: sql.Dialect) -> str fails { Error } {
-    assert false
-    ""
+    script(down_statements(m, dialect)?)
+}
+
+// The inverse statements of `m`, newest operation first, one statement per entry.
+priv fn down_statements(m: Migration, dialect: sql.Dialect) -> Vec<str> fails { Error } {
+    checked_dialect(dialect)?
+    let out: Vec<str> = []
+    let i = m.ops.len()
+    while i > 0 {
+        i -= 1
+        op_down(m.ops[i], m.version, dialect, mut out)?
+    }
+    out
+}
+
+// Each statement followed by `;` and a line feed. Trailing whitespace and one trailing `;` of
+// a statement (an `execute` text may carry its own) are dropped first, so no `;;` appears.
+priv fn script(statements: [str]) -> str {
+    let out = ""
+    for s in statements {
+        let t = std.text.trim(s)
+        if t.ends_with(";") {
+            let .Some(head) = std.text.get_view(t, 0, t.len() - 1) else { continue }
+            out.push(head)
+        } else {
+            out.push(t)
+        }
+        out.push(";\n")
+    }
+    out
+}
+
+priv fn names_copy(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        out.push(n.clone())
+    }
+    out
+}
+
+priv fn op_up(op: Op, dialect: sql.Dialect, mut out: Vec<str>) fails { Error } {
+    match op {
+        .CreateTable { name, define } => create_table_up(name, define, dialect, mut out)?,
+        .DropTable { name } => {
+            let s = "DROP TABLE "
+            s.push(quoted(name, dialect)?)
+            out.push(s)
+        },
+        .AddColumn { table, name, kind, options } => {
+            let s = alter_table_sql(table, dialect)?
+            s.push("ADD COLUMN ")
+            s.push(column_sql(name, kind, options.null, options.default_expr, dialect)?)
+            out.push(s)
+            if options.unique {
+                out.push(create_index_sql(table, [name.clone()], true, "", dialect)?)
+            }
+        },
+        .RemoveColumn { table, name, .. } => out.push(drop_column_sql(table, name, dialect)?),
+        .RenameColumn { table, from, to } => out.push(rename_column_sql(table, from, to, dialect)?),
+        .ChangeColumnNull { table, name, null } => out.push(null_rule_sql(table, name, null, dialect)?),
+        .AddIndex { table, columns, options } => out.push(create_index_sql(table, columns, options.unique, options.name, dialect)?),
+        .RemoveIndex { table, columns } => out.push(drop_index_sql(table, columns, "", dialect)?),
+        .AddReference { table, to, options } => {
+            let s = alter_table_sql(table, dialect)?
+            s.push("ADD COLUMN ")
+            s.push(reference_sql(to, options, dialect)?)
+            out.push(s)
+            if options.index {
+                out.push(create_index_sql(table, [reference_column(to)], false, "", dialect)?)
+            }
+        },
+        .Execute { up, .. } => out.push(up.clone()),
+    }
+}
+
+priv fn op_down(op: Op, version: i64, dialect: sql.Dialect, mut out: Vec<str>) fails { Error } {
+    match op {
+        .CreateTable { name, .. } => {
+            let s = "DROP TABLE "
+            s.push(quoted(name, dialect)?)
+            out.push(s)
+        },
+        .DropTable { .. } => fail .Irreversible { version },
+        .AddColumn { table, name, options, .. } => {
+            if options.unique {
+                out.push(drop_index_sql(table, [name.clone()], "", dialect)?)
+            }
+            out.push(drop_column_sql(table, name, dialect)?)
+        },
+        .RemoveColumn { table, name, kind } => {
+            let s = alter_table_sql(table, dialect)?
+            s.push("ADD COLUMN ")
+            s.push(column_sql(name, kind, true, "", dialect)?)
+            out.push(s)
+        },
+        .RenameColumn { table, from, to } => out.push(rename_column_sql(table, to, from, dialect)?),
+        .ChangeColumnNull { table, name, null } => out.push(null_rule_sql(table, name, !null, dialect)?),
+        .AddIndex { table, columns, options } => out.push(drop_index_sql(table, columns, options.name, dialect)?),
+        .RemoveIndex { table, columns } => out.push(create_index_sql(table, columns, false, "", dialect)?),
+        .AddReference { table, to, options } => {
+            let column = reference_column(to)
+            if options.index {
+                out.push(drop_index_sql(table, [column.clone()], "", dialect)?)
+            }
+            out.push(drop_column_sql(table, column, dialect)?)
+        },
+        .Execute { down, .. } => {
+            if down.trim().is_empty() {
+                fail .Irreversible { version }
+            }
+            out.push(down.clone())
+        },
+    }
+}
+
+// `CREATE TABLE "name" (id ..., columns...)`, then the unique and reference indexes in the
+// order the block declared them.
+priv fn create_table_up(name: str, define: Table, dialect: sql.Dialect, mut out: Vec<str>) fails { Error } {
+    let s = "CREATE TABLE "
+    s.push(quoted(name, dialect)?)
+    s.push(" (")
+    s.push(key_column(dialect))
+    let indexes: Vec<str> = []
+    for op in define.ops {
+        s.push(", ")
+        match op {
+            .AddColumn { name: column, kind, options, .. } => {
+                if column == "id" {
+                    fail .Database(.Usage)
+                }
+                s.push(column_sql(column, kind, options.null, options.default_expr, dialect)?)
+                if options.unique {
+                    indexes.push(create_index_sql(name, [column.clone()], true, "", dialect)?)
+                }
+            },
+            .AddReference { to, options, .. } => {
+                s.push(reference_sql(to, options, dialect)?)
+                if options.index {
+                    indexes.push(create_index_sql(name, [reference_column(to)], false, "", dialect)?)
+                }
+            },
+            _ => fail .Database(.Usage),
+        }
+    }
+    s.push(")")
+    out.push(s)
+    for i in indexes {
+        out.push(i.clone())
+    }
+}
+
+priv fn drop_column_sql(table: str, name: str, dialect: sql.Dialect) -> str fails { Error } {
+    let s = alter_table_sql(table, dialect)?
+    s.push("DROP COLUMN ")
+    s.push(quoted(name, dialect)?)
+    s
+}
+
+priv fn rename_column_sql(table: str, from: str, to: str, dialect: sql.Dialect) -> str fails { Error } {
+    let s = alter_table_sql(table, dialect)?
+    s.push("RENAME COLUMN ")
+    s.push(quoted(from, dialect)?)
+    s.push(" TO ")
+    s.push(quoted(to, dialect)?)
+    s
+}
+
+// PostgreSQL only; SQLite fails `SchemaMismatch`.
+priv fn null_rule_sql(table: str, name: str, null: bool, dialect: sql.Dialect) -> str fails { Error } {
+    if dialect is .Sqlite {
+        fail .SchemaMismatch { table: table.clone(), detail: SQLITE_NULL_RULE }
+    }
+    let s = alter_table_sql(table, dialect)?
+    s.push("ALTER COLUMN ")
+    s.push(quoted(name, dialect)?)
+    s.push(if null { " DROP NOT NULL" } else { " SET NOT NULL" })
+    s
 }

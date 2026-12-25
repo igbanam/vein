@@ -1,0 +1,90 @@
+namespace vein.web
+
+// Error bodies for `finish` (step 3): a bare 404, 409, 422 or 500 gets a body.
+
+/// Whether `status` is one whose bare reply `finish` fills: 404, 409 (ruling W2-23), 422, 500.
+priv fn has_error_page(status: u16) -> bool {
+    status == 404 || status == 409 || status == 422 || status == 500
+}
+
+/// Whether `reply` says nothing beyond its status: an empty body, or exactly upstream's own
+/// `http.Response.status(n)` text (`Not Found\n`), which every bare refusal in `http` and in
+/// this package sends.
+priv fn is_bare(reply: http.Response) -> bool {
+    match reply.body {
+        .Empty => true
+        .SizedEmpty(_) => true
+        .Text(t) => t.is_empty() || http.Response.status(reply.status).body == http.Body.Text(t.clone())
+        .Bytes(b) => b.is_empty()
+    }
+}
+
+/// `reply` with an error body when it is a bare 404, 409, 422 or 500; otherwise `reply`. The
+/// body is JSON when `json` is set; else `<public_dir>/<status>.html` when it can be read; else a
+/// built-in page naming only the status. The reply's headers are kept.
+priv fn with_error_body(move reply: http.Response, json: bool, public_dir: str) -> http.Response
+    needs { std.sys.Fs }
+{
+    if !has_error_page(reply.status) || !is_bare(reply) {
+        return reply
+    }
+    let status = reply.status
+    if json {
+        reply.content_type = "application/json"
+        reply.body = http.Body.Text(error_json(status))
+        return reply
+    }
+    reply.content_type = "text/html; charset=utf-8"
+    reply.body = match app_page(status, public_dir) {
+        .Some(bytes) => http.Body.Bytes(bytes)
+        .None => http.Body.Text(builtin_page(status))
+    }
+    reply
+}
+
+/// `{"status":n,"code":"...","message":"..."}` for an error status; fixed text only.
+priv fn error_json(status: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":$status,\"code\":")
+    std.json.push_str(mut out, error_code(status))
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, error_message(status))
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// The JSON `code` for an error status.
+priv fn error_code(status: u16) -> str {
+    match status {
+        404 => "not_found"
+        409 => "conflict"
+        422 => "unprocessable"
+        _ => "internal_error"
+    }
+}
+
+/// The JSON `message` and page title for an error status.
+priv fn error_message(status: u16) -> str {
+    match status {
+        404 => "Not Found"
+        409 => "Conflict"
+        422 => "Unprocessable Content"
+        _ => "Internal Server Error"
+    }
+}
+
+/// The app's own page `<public_dir>/<status>.html`, when `public_dir` is set and the file reads.
+priv fn app_page(status: u16, public_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if public_dir.is_empty() {
+        return .None
+    }
+    let path = if public_dir.ends_with("/") { "${public_dir}${status}.html" } else { "${public_dir}/${status}.html" }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    .Some(bytes)
+}
+
+/// A page naming only the status: no request data, no error detail.
+priv fn builtin_page(status: u16) -> str {
+    let title = "${status} ${error_message(status)}"
+    "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>${title}</title></head><body><h1>${title}</h1></body></html>\n"
+}

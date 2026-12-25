@@ -1,0 +1,153 @@
+namespace vein.job
+
+// The statements `Queue.Db` sends, per dialect, recorded once from a first run (listed in
+// plans/wp/WP-27.md). A change to a statement fails these tests.
+
+priv fn sqlite_statements() -> Vec<str> {
+    [
+        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES (?, ?, ?, COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000000000), 0, ?, ?, 'ready', 0, '', CAST(strftime('%s','now') AS INTEGER) * 1000000000) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
+        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = (SELECT id FROM vein_jobs WHERE queue IN (?, ?) AND ((state = 'ready' AND run_at <= CAST(strftime('%s','now') AS INTEGER) * 1000000000) OR (state = 'claimed' AND lease_until < CAST(strftime('%s','now') AS INTEGER) * 1000000000)) ORDER BY priority, id LIMIT 1) RETURNING id, token, payload, attempts, max_attempts, cursor",
+        "DELETE FROM vein_jobs WHERE id = ? AND token = ? AND state = 'claimed'",
+        "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ?, lease_until = NULL, last_error = ?, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE CAST(strftime('%s','now') AS INTEGER) * 1000000000 END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = ? AND token = ? AND state = 'claimed'",
+        "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = ?, failed_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000, dedup_key = NULL WHERE id = ? AND token = ? AND state = 'claimed'",
+        "UPDATE vein_jobs SET lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = ? AND token = ? AND state = 'claimed'",
+        "UPDATE vein_jobs SET cursor = ? WHERE id = ? AND token = ? AND state = 'claimed'",
+    ]
+}
+
+priv fn postgres_statements() -> Vec<str> {
+    [
+        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES ($1, $2, $3, COALESCE($4, (extract(epoch from now()) * 1000000000)::bigint), 0, $5, $6, 'ready', 0, '', (extract(epoch from now()) * 1000000000)::bigint) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
+        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = (extract(epoch from now()) * 1000000000)::bigint + $1 WHERE id = (SELECT id FROM vein_jobs WHERE queue IN ($2, $3) AND ((state = 'ready' AND run_at <= (extract(epoch from now()) * 1000000000)::bigint) OR (state = 'claimed' AND lease_until < (extract(epoch from now()) * 1000000000)::bigint)) ORDER BY priority, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, token, payload, attempts, max_attempts, cursor",
+        "DELETE FROM vein_jobs WHERE id = $1 AND token = $2 AND state = 'claimed'",
+        "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = (extract(epoch from now()) * 1000000000)::bigint + $1, lease_until = NULL, last_error = $2, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE (extract(epoch from now()) * 1000000000)::bigint END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = $3 AND token = $4 AND state = 'claimed'",
+        "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $1, failed_at = (extract(epoch from now()) * 1000000000)::bigint, dedup_key = NULL WHERE id = $2 AND token = $3 AND state = 'claimed'",
+        "UPDATE vein_jobs SET lease_until = (extract(epoch from now()) * 1000000000)::bigint + $1 WHERE id = $2 AND token = $3 AND state = 'claimed'",
+        "UPDATE vein_jobs SET cursor = $1 WHERE id = $2 AND token = $3 AND state = 'claimed'",
+    ]
+}
+
+/// A wall clock no statement may carry: 2023-11-14T22:13:20.123456789Z.
+priv const WORKER_WALL_NS: i64 = 1700000000123456789
+
+/// A worker clock far from the database's, so a time that leaked from it would show.
+priv layer Skewed.Clock: std.sys.Clock {
+    fn now() -> u64 { WORKER_WALL_NS.to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: WORKER_WALL_NS } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+/// One statement as the recorder saw it.
+priv struct Sent {
+    priv text: str
+    priv params: Vec<sql.Val>
+}
+
+/// Every statement `Queue.Db` sends for push, claim, complete, retry, discard, extend and
+/// checkpoint, in that order.
+priv fn sent_by_each_operation(dialect: sql.Dialect) -> Vec<Sent> {
+    provide { Skewed.Clock, sql.Recorder(dialect), Queue.Db } {
+        let claim = Claim { id: Id { raw: 7 }, token: 3 }
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_exec(1)
+        let _ = try Queue.push(Envelope { payload: "{}", options: Options { key: .Some("k") } })
+        let _ = try Queue.claim(["default", "mail"], std.time.seconds(300))
+        let _ = try Queue.complete(claim)
+        let _ = try Queue.retry(claim, std.time.seconds(4), "boom")
+        let _ = try Queue.discard(claim, "gone")
+        let _ = try Queue.extend(claim, std.time.seconds(60))
+        let _ = try Queue.checkpoint(claim, [1])
+        let out: Vec<Sent> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .Exec { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+priv fn texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sent_by_each_operation(dialect) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+/// The part of `text` after its last `WHERE`, or `""` when it has none.
+priv fn last_where(text: str) -> str {
+    let at: Option<u64> = .None
+    let from: u64 = 0
+    loop {
+        match try text.find_from(" WHERE ", from) {
+            .Ok(i) => {
+                at = .Some(i)
+                from = i + 1
+            },
+            .Err(_) => break,
+        }
+    }
+    match at {
+        .Some(i) => text[i..text.len()],
+        .None => "",
+    }
+}
+
+test "the queue's SQLite statements are the recorded ones" {
+    assert texts(.Sqlite) == sqlite_statements()
+}
+
+test "the queue's PostgreSQL statements are the recorded ones" {
+    assert texts(.Postgres) == postgres_statements()
+}
+
+test "every write on a claim names its token in its WHERE" {
+    let all: Vec<str> = []
+    for t in texts(.Sqlite).slice(2, 7) { all.push(t.clone()) }
+    for t in texts(.Postgres).slice(2, 7) { all.push(t.clone()) }
+    assert all.len() == 10
+    for t in all {
+        assert last_where(t).contains(" token = ")
+    }
+}
+
+test "the PostgreSQL claim skips rows another worker has locked" {
+    assert (texts(.Postgres).get_cloned(1) ?? "").contains("FOR UPDATE SKIP LOCKED")
+}
+
+test "the SQLite claim is one statement without a row lock" {
+    assert !(texts(.Sqlite).get_cloned(1) ?? "FOR UPDATE").contains("FOR UPDATE")
+}
+
+test "no statement carries a time from the worker's clock" {
+    let dialects: Vec<sql.Dialect> = [.Sqlite, .Postgres]
+    for d in dialects {
+        for s in sent_by_each_operation(d) {
+            for v in s.params {
+                assert v.as_i64() != .Some(WORKER_WALL_NS)
+            }
+        }
+    }
+}
+
+test "every time a statement sets or compares is the database's" {
+    for t in texts(.Sqlite) {
+        assert !t.contains("lease_until = ?")
+        assert !t.contains("lease_until < ?")
+        assert !t.contains("run_at <= ?")
+        assert !t.contains("failed_at = ?")
+    }
+    for t in texts(.Postgres) {
+        assert !t.contains("lease_until = $")
+        assert !t.contains("lease_until < $")
+        assert !t.contains("run_at <= $")
+        assert !t.contains("failed_at = $")
+    }
+}

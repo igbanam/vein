@@ -1,0 +1,89 @@
+namespace vein.record
+
+test "a time round-trips through a timestamp" {
+    let t = std.time.Timestamp { ns: 1_766_620_800_000_000_000 }
+    assert Time.from_timestamp(t).to_timestamp() == t
+}
+
+test "a time keeps the timestamp's nanoseconds" {
+    let t = std.time.Timestamp { ns: -42 }
+    assert Time.from_timestamp(t).ns == -42
+}
+
+test "now is the clock's wall time" {
+    provide { std.sys.Clock.Fixed } {
+        assert Time.now().ns == std.sys.Clock.wall().ns
+    }
+}
+
+test "a time is stored as a 64-bit integer" {
+    let v = Time { ns: 1_766_620_800_000_000_000 }.to_val()?
+    assert v == sql.Val.Int(1_766_620_800_000_000_000)
+}
+
+test "a 64-bit integer reads back as a time" {
+    let t: Time = Time.from_val(sql.Val.Int(7))?
+    assert t == Time { ns: 7 }
+}
+
+test "a value that is not an integer does not read as a time" {
+    let r = try Time.from_val(sql.Val.Text("2026-12-25"))
+    assert r.err() == .Some(sql.Error.Decode)
+}
+
+test "a canonical decimal text reads as a time" {
+    assert Time.from_val(sql.Val.Text("1766620800000000000"))? == Time { ns: 1_766_620_800_000_000_000 }
+    assert Time.from_val(sql.Val.Text("-42"))? == Time { ns: -42 }
+    assert Time.from_val(sql.Val.Text("0"))? == Time { ns: 0 }
+}
+
+test "a text that is not a canonical i64 does not read as a time" {
+    assert (try Time.from_val(sql.Val.Text("007"))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text("-0"))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text("+5"))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text(""))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text("-"))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text("1 2"))).err() == .Some(sql.Error.Decode)
+    assert (try Time.from_val(sql.Val.Text("9223372036854775808"))).err() == .Some(sql.Error.Decode)
+}
+
+test "the largest and smallest i64 text read as times" {
+    assert Time.from_val(sql.Val.Text("9223372036854775807"))?.ns == 9_223_372_036_854_775_807
+    assert Time.from_val(sql.Val.Text("-9223372036854775808"))?.ns == -9_223_372_036_854_775_807 - 1
+}
+
+// A model whose `Time` fields lack `sql_type: "BIGINT"`: `create_table_sql` makes them TEXT.
+@derive(sql.Table, Eq, Show, vein.record.Model, vein.model.Named)
+@sql.Table(name: "stamps")
+@vein.record.Model(timestamps: true, lock: true)
+priv struct Stamp {
+    pub id: i64
+    pub label: str
+    pub created_at: Time
+    pub updated_at: Time
+    pub lock_version: i64
+}
+
+@derive(vein.record.Draft, vein.model.Validate)
+priv struct StampDraft {
+    pub label: str
+}
+
+test "a time in a TEXT column is written and read back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(Stamp.create_table_sql(.Sqlite))?
+        let s: Stamp = create(StampDraft { label: "a" })?
+        assert s.label == "a"
+        let back: Stamp = require(s.id)?
+        assert back.created_at == s.created_at
+    }
+}
+
+test "a time binds as one integer parameter" {
+    let q = sql.begin(1, 8)
+    q.lit("x = ")
+    q.val(Time { ns: 9 })
+    let (text, params) = q.finish().build(.Sqlite)?
+    assert text == "x = ?"
+    assert params == [sql.Val.Int(9)]
+}

@@ -1,0 +1,102 @@
+namespace vein.web
+
+// The static path rule: which request paths may name a file under a root. Shared by
+// `before_routing` (public files) and `send_file` (stored files); Task 7 reuses it.
+
+/// The longest raw path the rule reads; a longer one is no static path.
+priv const STATIC_PATH_MAX: u64 = 4_096
+
+/// The file a request path names under a root, relative and decoded: `/assets/app.css` is
+/// `assets/app.css`. The path is percent-decoded once; `None` (so routing gets the request) for
+/// a path longer than 4,096 bytes, a malformed escape, a `..` segment or any segment starting
+/// with `.`, an empty segment (a folder, `//`, a trailing `/`), a backslash, a NUL or other
+/// control byte, bytes that are not UTF-8, or an empty result. One leading `/` is optional.
+/// Linear in the path; never traps.
+priv fn static_path(target_path: [u8]) -> Option<str> {
+    let n = target_path.len()
+    if n == 0 || n > STATIC_PATH_MAX {
+        return .None
+    }
+    let decoded = std.bytes.Bytes.with_capacity(n)
+    // 0: plain; 1: after `%`; 2: after `%` and one hex digit.
+    let escape: u8 = 0
+    let high: u8 = 0
+    for b in target_path {
+        if escape == 0 {
+            if b == '%' {
+                escape = 1
+            } else {
+                decoded.push_byte(b)
+            }
+        } else if !is_hex(b) {
+            return .None
+        } else if escape == 1 {
+            high = hex_value(b)
+            escape = 2
+        } else {
+            decoded.push_byte((high << 4) | hex_value(b))
+            escape = 0
+        }
+    }
+    if escape != 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    let first = true
+    for b in decoded.view_of() {
+        if first {
+            first = false
+            if b == '/' {
+                continue
+            }
+        }
+        if b < 0x20 || b == 0x7f || b == '\\' {
+            return .None
+        }
+        out.push_byte(b)
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(out.view_of()) else { return .None }
+    for segment in text.split("/") {
+        if !segment_allowed(segment) {
+            return .None
+        }
+    }
+    .Some(text)
+}
+
+/// Whether one decoded segment may name part of a file path: not empty (a folder, `//`, a
+/// trailing `/`, or nothing at all), not `..`, and not starting with `.`.
+priv fn segment_allowed(segment: str) -> bool {
+    if segment.is_empty() {
+        return false
+    }
+    // Kept although the dot rule below also refuses it, so this rule stays correct if that one changes.
+    if segment == ".." {
+        return false
+    }
+    if segment.starts_with(".") {
+        return false
+    }
+    true
+}
+
+/// `relative` (a result of `static_path`) as the raw path upstream's `http.serve_file` reads:
+/// a leading `/` and each segment percent-encoded, so upstream's one decoding gives back exactly
+/// the segments the rule accepted. Every byte but `/` and the unreserved set (`A-Z a-z 0-9 - . _ ~`)
+/// is written `%XX`. Linear in `relative`.
+priv fn encoded_path(relative: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(relative.len() + 1)
+    out.push_byte('/')
+    for i in 0..relative.len() {
+        let c = relative.byte(i)
+        if c == '/' || is_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}

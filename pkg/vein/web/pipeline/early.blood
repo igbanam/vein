@@ -1,0 +1,88 @@
+namespace vein.web
+
+// Replies `before_routing` answered (ruling W2-32): no visit was opened, so `finish` cannot run.
+
+/// Finishes a reply `before_routing` answered (ruling W2-32): `if before_routing(mut req, config)
+/// is .Some(reply) { return finish_early(req, reply, config) }`.
+///
+/// It adds, each only when the reply does not carry it already: `X-Content-Type-Options:
+/// nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`,
+/// `X-Request-Id` (the client's id when it is 1 to 200 letters, digits, `_` and `-`, as the visit
+/// reads it; else 16 fresh random bytes in hex), `Strict-Transport-Security` when
+/// `config.force_tls` and the request is secure, and for an HTML reply
+/// `config.content_security_policy` with its `'nonce-{nonce}'` sources removed (an early reply
+/// has no nonce to give a page). No `Cache-Control` is added: a static file carries its own.
+///
+/// Then one `Info` record on `vein.web.request`, as `finish` writes it: method, path, an empty
+/// route, status, duration, request id and the filtered query. Every header value written is
+/// made safe (`safe_header_value`).
+pub fn finish_early(req: http.Request, move reply: http.Response, config: Config) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.Log }
+{
+    let opened_ns = std.sys.Clock.now()
+    let origin = origin_of(req, config)
+    let request_id = request_id_from(req.header("X-Request-Id"), fresh_id_bytes())
+    let r = with_clean_headers(move reply)
+    r = with_header_if_absent(move r, "X-Content-Type-Options", "nosniff")
+    r = with_header_if_absent(move r, "Referrer-Policy", "strict-origin-when-cross-origin")
+    r = with_header_if_absent(move r, "X-Frame-Options", "SAMEORIGIN")
+    r = with_header_if_absent(move r, "X-Request-Id", request_id)
+    if is_html(r.content_type) && !config.content_security_policy.is_empty() {
+        r = with_header_if_absent(move r, "Content-Security-Policy", without_nonce(config.content_security_policy))
+    }
+    if config.force_tls && origin.is_secure {
+        r = with_header_if_absent(move r, "Strict-Transport-Security", HSTS)
+    }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    log_request_fields(req.method(), path, query, request_id, opened_ns, r.status, config.filter_parameters)
+    r
+}
+
+/// 16 bytes from the OS random source for a fresh request id; when it cannot answer, the clock's
+/// reading (a request id is a label, not a secret).
+priv fn fresh_id_bytes() -> Vec<u8> needs { std.sys.Random, std.sys.Clock } {
+    std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => std.bytes.of_str("${std.sys.Clock.now()}")
+    }
+}
+
+/// The source an early reply cannot honour.
+priv const NONCE_SOURCE: str = "'nonce-{nonce}'"
+
+/// `policy` without its `'nonce-{nonce}'` sources, each with the spaces before it. Spaces are
+/// held back until the next byte that is kept, so a dropped source takes them along. Linear in
+/// `policy`.
+priv fn without_nonce(policy: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(policy.len())
+    let n = policy.len()
+    let mark = NONCE_SOURCE.len()
+    let i: u64 = 0
+    let spaces: u64 = 0
+    while i < n {
+        let c = policy.byte(i)
+        if c == ' ' {
+            spaces += 1
+            i += 1
+            continue
+        }
+        if c == '\'' && n - i >= mark && piece(policy, i, i + mark) == NONCE_SOURCE {
+            spaces = 0
+            i += mark
+            continue
+        }
+        for _ in 0..spaces {
+            out.push_byte(' ')
+        }
+        spaces = 0
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Whether `config` makes every request a redirect (ruling W2-31): TLS forced and no trusted
+/// proxy, so no request can ever be seen as secure.
+priv fn tls_redirects_everything(config: Config) -> bool {
+    config.force_tls && config.trusted_proxies.is_empty()
+}

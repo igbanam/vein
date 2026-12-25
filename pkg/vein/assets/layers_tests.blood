@@ -1,0 +1,249 @@
+namespace vein.assets
+
+// A source tree for `Manifest.Dev("/app")`, with a credentials file beside it.
+priv fn write_dev_app() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app/assets/img")?
+    std.sys.Fs.make_dir_all("/app/config")?
+    std.sys.write_text("/app/assets/app.css", "a")?
+    std.sys.write_text("/app/assets/application.js", "b")?
+    std.sys.write_text("/app/config/importmap.toml", "preload = [\"application\"]\n[imports]\napplication = \"application.js\"\n")?
+    std.sys.write_text("/app/config/credentials.enc", "secret")?
+}
+
+priv fn embedded_table() -> Vec<Embedded> {
+    [
+        Embedded { logical: "app.css", served: "/assets/app-0123456789abcdef.css", content_type: "text/css; charset=utf-8", bytes: [0x61u8] }
+        Embedded { logical: "vein:importmap", served: "", content_type: "application/importmap+json", bytes: std.bytes.of_str("{\"imports\":{\"application\":\"/assets/application-0123456789abcdef.js\"}}") }
+        Embedded { logical: "vein:preloads", served: "", content_type: "text/plain; charset=utf-8", bytes: std.bytes.of_str("/assets/application-0123456789abcdef.js\n/assets/b-0123456789abcdef.js\n") }
+    ]
+}
+
+test "the dev manifest serves the source as it is now" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            let first = Manifest.bytes("/assets/app.css")
+            std.sys.write_text("/app/assets/app.css", "c")?
+            let second = Manifest.bytes("/assets/app.css")
+            assert first == .Some(([0x61u8], "text/css; charset=utf-8"))
+            assert second == .Some(([0x63u8], "text/css; charset=utf-8"))
+        }
+    }
+}
+
+test "the dev manifest names a source by its plain path" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.path("app.css") == .Some("/assets/app.css")
+        }
+    }
+}
+
+test "the dev manifest does not name a missing source" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.path("gone.css") is .None
+            assert Manifest.bytes("/assets/gone.css") is .None
+        }
+    }
+}
+
+test "the dev manifest serves only under /assets/" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.bytes("/app.css") is .None
+        }
+    }
+}
+
+test "the dev import map points at plain paths" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.importmap_json() == "{\"imports\":{\"application\":\"/assets/application.js\"}}"
+            assert Manifest.preloads() == ["/assets/application.js"]
+        }
+    }
+}
+
+test "the dev import map is read on every call" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.importmap_json().contains("application")
+            std.sys.write_text("/app/config/importmap.toml", "[imports]\n")?
+            assert Manifest.importmap_json() == "{\"imports\":{}}"
+        }
+    }
+}
+
+test "the dev manifest does not follow a link to a file" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.Fs.symlink("/app/config/credentials.enc", "/app/assets/creds.txt")?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.path("creds.txt") is .None
+            assert Manifest.bytes("/assets/creds.txt") is .None
+        }
+    }
+}
+
+test "the dev manifest does not follow a link to a folder" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.Fs.symlink("/app/config", "/app/assets/conf")?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.bytes("/assets/conf/credentials.enc") is .None
+        }
+    }
+}
+
+test "the dev manifest does not serve dotfiles" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.write_text("/app/assets/.env", "x")?
+        provide { Manifest.Dev("/app") } {
+            assert Manifest.bytes("/assets/.env") is .None
+        }
+    }
+}
+
+test "the live manifest leaves bytes to the pipeline" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        provide { Manifest.Live(Table.load("/app/public")?) } {
+            let served = Manifest.path("app.css") ?? ""
+            assert served.starts_with("/assets/app-")
+            assert Manifest.bytes(served) is .None
+        }
+    }
+}
+
+test "the embedded manifest answers from its table" {
+    provide { Manifest.Embedded(embedded_table()) } {
+        assert Manifest.path("app.css") == .Some("/assets/app-0123456789abcdef.css")
+        assert Manifest.bytes("/assets/app-0123456789abcdef.css") == .Some(([0x61u8], "text/css; charset=utf-8"))
+        assert Manifest.importmap_json() == "{\"imports\":{\"application\":\"/assets/application-0123456789abcdef.js\"}}"
+        assert Manifest.preloads() == ["/assets/application-0123456789abcdef.js", "/assets/b-0123456789abcdef.js"]
+    }
+}
+
+test "the embedded manifest does not name its reserved entries" {
+    provide { Manifest.Embedded(embedded_table()) } {
+        assert Manifest.path("vein:importmap") is .None
+        assert Manifest.bytes("") is .None
+    }
+}
+
+test "an embedded table with no import map has an empty one" {
+    let none: Vec<Embedded> = []
+    provide { Manifest.Embedded(none) } {
+        assert Manifest.importmap_json() == "{\"imports\":{}}"
+        assert Manifest.preloads() == []
+    }
+}
+
+test "embedded source is the same text for the same files" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.Fs.write("/app/assets/img/bg.png", [0x89u8, 0x22u8, 0x24u8, 0x5Cu8, 0x00u8])?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let first = embed_source("/app/public", "blog.assets")?
+        let second = embed_source("/app/public", "blog.assets")?
+        assert first == second
+        assert first.contains("pub fn embedded()")
+        assert first.starts_with("// Generated by vein.assets.embed_source. Do not edit.\nnamespace blog.assets\n")
+    }
+}
+
+test "embedded source escapes quotes, backslashes, dollars and binary bytes" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.Fs.write("/app/assets/img/bg.png", [0x89u8, 0x22u8, 0x24u8, 0x5Cu8, 0x00u8, 0x41u8])?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let source = embed_source("/app/public", "blog.assets")?
+        assert source.contains("bytes: embedded_bytes_of(b\"\\x89\\x22\\x24\\x5c\\x00A\")")
+    }
+}
+
+test "a name that climbs is unknown to every layer" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let names = ["../config/credentials.enc", "a\\b", "a\u{0}b", "img/../../config/credentials.enc"]
+        let climbing = climbing_table()
+        provide { Manifest.Dev("/app") } {
+            for name in names {
+                assert Manifest.path(name) is .None
+                assert Manifest.bytes("/assets/$name") is .None
+            }
+        }
+        provide { Manifest.Live(move climbing) } {
+            for name in names { assert Manifest.path(name) is .None }
+        }
+        provide { Manifest.Embedded(climbing_entries()) } {
+            for name in names {
+                assert Manifest.path(name) is .None
+                assert Manifest.bytes("/assets/$name") is .None
+            }
+        }
+    }
+}
+
+// A table that names every climbing name, as a corrupt manifest could.
+priv fn climbing_table() -> Table {
+    let paths: Map<str, str> = Map.new()
+    for e in climbing_entries() { paths.insert(e.logical.clone(), e.served.clone()) }
+    Table { paths, importmap: "{\"imports\":{}}", preloads: [] }
+}
+
+priv fn climbing_entries() -> Vec<Embedded> {
+    let names = ["../config/credentials.enc", "a\\b", "a\u{0}b", "img/../../config/credentials.enc"]
+    [Embedded { logical: n.clone(), served: "/assets/$n", content_type: "text/plain", bytes: [0x78u8] } for n in names]
+}
+
+test "embedded source accepts a dotted namespace" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let source = embed_source("/app/public", "app.assets")?
+        assert source.contains("namespace app.assets\n")
+    }
+}
+
+test "embedded source refuses a namespace that is not dotted identifiers" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let long = std.bytes.Bytes.new()
+        for _ in 0..256 { long.push_byte('a') }
+        let names = ["", "x\nfn evil() {}", "a..b", "1a", "a-b", ".a", "a.", long.into_str_lossy()]
+        for name in names {
+            let got = try embed_source("/app/public", name)
+            assert got.err() is .Some(.BadManifest)
+        }
+    }
+}
+
+test "embedded source refuses a bad namespace before reading any file" {
+    provide { std.sys.MemFs } {
+        let got = try embed_source("/nowhere", "a-b")
+        assert got.err() is .Some(.BadManifest)
+    }
+}
+
+test "embedded source writes non-ASCII names as unicode escapes" {
+    provide { std.sys.MemFs } {
+        write_dev_app()?
+        std.sys.write_text("/app/assets/caf\u{e9}.png", "x")?
+        build("/app/assets", "/app/public", "/app/config/importmap.toml")?
+        let source = embed_source("/app/public", "blog.assets")?
+        assert source.contains("logical: \"caf\\u{e9}.png\"")
+        assert source.contains("served: \"/assets/caf\\u{e9}-")
+        assert !source.contains("\\xc3")
+    }
+}

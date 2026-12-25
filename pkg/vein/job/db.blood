@@ -1,0 +1,293 @@
+namespace vein.job
+
+/// The queue in the app's database: one table, `vein_jobs` (`schema_sql`).
+///
+/// Every time a lease compares or sets is the database's own clock, so workers on hosts whose
+/// clocks disagree still agree on who holds a job. `claim` is one atomic statement (with
+/// `FOR UPDATE SKIP LOCKED` on PostgreSQL); each claim adds one to the job's fencing token, and
+/// every write on a claim names the token it holds, so a worker whose lease lapsed and was
+/// claimed again gets `LeaseLost` instead of overwriting the new holder. A finished job's row is
+/// deleted (its key is free again); a failed job's row stays, with its reason, and frees its key (the same statement clears it).
+/// A lease is held between one second and 24 hours (SQLite compares times at one-second
+/// resolution); a zero or negative lease is one second.
+/// SQLite and PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
+pub layer Queue.Db: Queue needs { sql.Db } {
+    fn push(move job: Envelope) -> Option<Id> fails { Error } {
+        db_push(move job)?
+    }
+
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } {
+        db_claim(queues, lease)?
+    }
+
+    fn complete(claim: Claim) fails { Error } {
+        db_fenced(complete_sql(sql.Db.dialect(), claim))?
+    }
+
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } {
+        db_fenced(retry_sql(sql.Db.dialect(), claim, after, reason))?
+    }
+
+    fn discard(claim: Claim, reason: str) fails { Error } {
+        db_fenced(discard_sql(sql.Db.dialect(), claim, reason))?
+    }
+
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {
+        db_fenced(extend_sql(sql.Db.dialect(), claim, lease))?
+    }
+
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {
+        db_fenced(checkpoint_sql(sql.Db.dialect(), claim, cursor))?
+    }
+}
+
+/// The shortest lease a claim or extension stores, in nanoseconds: one second, since SQLite
+/// compares times at one-second resolution.
+priv const MIN_LEASE_NS: i64 = 1000000000
+
+/// The longest lease a claim or extension stores, in nanoseconds: 24 hours.
+priv const MAX_LEASE_NS: i64 = 86400000000000
+
+/// `lease` in nanoseconds, held between one second and 24 hours (a zero or negative lease is one
+/// second).
+priv fn lease_ns_of(lease: std.time.Duration) -> i64 {
+    if lease.ns < MIN_LEASE_NS {
+        return MIN_LEASE_NS
+    }
+    if lease.ns > MAX_LEASE_NS {
+        return MAX_LEASE_NS
+    }
+    lease.ns
+}
+
+/// The longest reason a failed job keeps, in characters.
+priv const REASON_CHARS: u64 = 1000
+
+/// The reason a job is failed with when it was claimed past its attempts: every earlier holder
+/// lost its lease.
+priv const LEASE_EXPIRED: str = "lease expired"
+
+@derive(sql.Row, Copy)
+priv struct IdRow {
+    priv id: i64
+}
+
+@derive(sql.Row)
+priv struct ClaimRow {
+    priv id: i64
+    priv token: i64
+    priv payload: str
+    priv attempts: i64
+    priv max_attempts: i64
+    priv cursor: Option<Vec<u8>>
+}
+
+priv fn db_push(move job: Envelope) -> Option<Id> needs { sql.Db } fails { Error } {
+    let q = push_sql(sql.Db.dialect(), job)
+    let row: Option<IdRow> = match try q.returning_opt<IdRow>() {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    match row {
+        .Some(r) => .Some(Id { raw: r.id }),
+        .None => .None,
+    }
+}
+
+/// Claims the next job; a job claimed past its attempts is failed with `lease expired` and the
+/// claim goes on to the next. Each turn fails one row, so the loop ends.
+priv fn db_claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> needs { sql.Db } fails { Error } {
+    if queues.is_empty() {
+        return .None
+    }
+    let dialect = sql.Db.dialect()
+    loop {
+        let row: Option<ClaimRow> = match try claim_sql(dialect, queues, lease).returning_opt<ClaimRow>() {
+            .Ok(r) => r,
+            .Err(e) => fail .Database(e),
+        }
+        let .Some(r) = row else {
+            return .None
+        }
+        let claim = Claim { id: Id { raw: r.id }, token: r.token }
+        if r.attempts > r.max_attempts {
+            // Another worker may have claimed it since: then it is that worker's to fail.
+            match try db_fenced(discard_sql(dialect, claim, LEASE_EXPIRED)) {
+                .Ok(_) => {},
+                .Err(.LeaseLost) => {},
+                .Err(e) => fail e,
+            }
+            continue
+        }
+        return .Some(Claimed { claim, payload: r.payload, attempt: attempt_of(r.attempts), cursor: r.cursor })
+    }
+}
+
+/// Runs a write on a claim; no row changed means the token is no longer current.
+priv fn db_fenced(q: sql.Query) needs { sql.Db } fails { Error } {
+    let changed: i64 = match try q.exec() {
+        .Ok(n) => n,
+        .Err(e) => fail .Database(e),
+    }
+    if changed == 0 {
+        fail .LeaseLost
+    }
+}
+
+/// A row's attempt count as a `u32`, clamped: a row is data, not a reason to trap.
+priv fn attempt_of(n: i64) -> u32 {
+    if n <= 0 {
+        return 0
+    }
+    if n >= 4294967295 {
+        return std.u32.MAX
+    }
+    n.to_u32()
+}
+
+/// `reason` cut to its first `REASON_CHARS` characters, on a character boundary.
+priv fn cut_reason(reason: str) -> str {
+    let count: u64 = 0
+    let end: u64 = 0
+    for c in reason.chars() {
+        if count == REASON_CHARS {
+            // `end` is the byte length of the first REASON_CHARS characters, summed from their
+            // UTF-8 lengths, so it is a character boundary within `reason`.
+            return reason[0..end]
+        }
+        count += 1
+        end += utf8_len(c)
+    }
+    reason.clone()
+}
+
+priv fn utf8_len(c: u32) -> u64 {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// The database's clock in nanoseconds since the Unix epoch, as SQL.
+priv fn now_sql(dialect: sql.Dialect) -> sql.Query {
+    match dialect {
+        .Postgres => sql.frag("(extract(epoch from now()) * 1000000000)::bigint"),
+        _ => sql.frag("CAST(strftime('%s','now') AS INTEGER) * 1000000000"),
+    }
+}
+
+priv fn push_sql(dialect: sql.Dialect, job: Envelope) -> sql.Query {
+    let now = now_sql(dialect)
+    let queue = job.options.queue.clone()
+    let priority = job.options.priority
+    let payload = job.payload.clone()
+    let run_at: Option<i64> = match job.options.run_at {
+        .Some(t) => .Some(t.ns),
+        .None => .None,
+    }
+    let max_attempts = job.options.max_attempts
+    let key = job.options.key.clone()
+    sql"INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES ($queue, $priority, $payload, COALESCE($run_at, $now), 0, $max_attempts, $key, 'ready', 0, '', $now) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id"
+}
+
+priv fn claim_sql(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> sql.Query {
+    let now = now_sql(dialect)
+    let names = sql.list(queues)
+    let lease_ns = lease_ns_of(lease)
+    let lock = match dialect {
+        .Postgres => sql.frag(" FOR UPDATE SKIP LOCKED"),
+        _ => sql.frag(""),
+    }
+    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = (SELECT id FROM vein_jobs WHERE queue IN $names AND ((state = 'ready' AND run_at <= $now) OR (state = 'claimed' AND lease_until < $now)) ORDER BY priority, id LIMIT 1$lock) RETURNING id, token, payload, attempts, max_attempts, cursor"
+}
+
+priv fn complete_sql(dialect: sql.Dialect, claim: Claim) -> sql.Query {
+    let id = claim.id.raw
+    let token = claim.token
+    sql"DELETE FROM vein_jobs WHERE id = $id AND token = $token AND state = 'claimed'"
+}
+
+priv fn retry_sql(dialect: sql.Dialect, claim: Claim, after: std.time.Duration, reason: str) -> sql.Query {
+    let now = now_sql(dialect)
+    let after_ns = after.ns
+    let why = cut_reason(reason)
+    let id = claim.id.raw
+    let token = claim.token
+    sql"UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = $now + $after_ns, lease_until = NULL, last_error = $why, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE $now END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = $id AND token = $token AND state = 'claimed'"
+}
+
+priv fn discard_sql(dialect: sql.Dialect, claim: Claim, reason: str) -> sql.Query {
+    let now = now_sql(dialect)
+    let why = cut_reason(reason)
+    let id = claim.id.raw
+    let token = claim.token
+    sql"UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $why, failed_at = $now, dedup_key = NULL WHERE id = $id AND token = $token AND state = 'claimed'"
+}
+
+priv fn extend_sql(dialect: sql.Dialect, claim: Claim, lease: std.time.Duration) -> sql.Query {
+    let now = now_sql(dialect)
+    let lease_ns = lease_ns_of(lease)
+    let id = claim.id.raw
+    let token = claim.token
+    sql"UPDATE vein_jobs SET lease_until = $now + $lease_ns WHERE id = $id AND token = $token AND state = 'claimed'"
+}
+
+priv fn checkpoint_sql(dialect: sql.Dialect, claim: Claim, cursor: [u8]) -> sql.Query {
+    let saved: Vec<u8> = cursor.to_vec()
+    let id = claim.id.raw
+    let token = claim.token
+    sql"UPDATE vein_jobs SET cursor = $saved WHERE id = $id AND token = $token AND state = 'claimed'"
+}
+
+priv fn schema_sqlite() -> str {
+    """
+    CREATE TABLE vein_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        queue TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        run_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL,
+        dedup_key TEXT,
+        state TEXT NOT NULL DEFAULT 'ready',
+        token INTEGER NOT NULL DEFAULT 0,
+        lease_until INTEGER,
+        cursor BLOB,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        failed_at INTEGER
+    );
+    CREATE INDEX vein_jobs_claim ON vein_jobs (queue, state, priority, id);
+    CREATE UNIQUE INDEX vein_jobs_dedup_key ON vein_jobs (dedup_key) WHERE dedup_key IS NOT NULL;
+    """
+}
+
+priv fn schema_postgres() -> str {
+    """
+    CREATE TABLE vein_jobs (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        queue TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        run_at BIGINT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL,
+        dedup_key TEXT,
+        state TEXT NOT NULL DEFAULT 'ready',
+        token BIGINT NOT NULL DEFAULT 0,
+        lease_until BIGINT,
+        cursor BYTEA,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL,
+        failed_at BIGINT
+    );
+    CREATE INDEX vein_jobs_claim ON vein_jobs (queue, state, priority, id);
+    CREATE UNIQUE INDEX vein_jobs_dedup_key ON vein_jobs (dedup_key) WHERE dedup_key IS NOT NULL;
+    """
+}

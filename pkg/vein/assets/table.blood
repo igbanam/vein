@@ -16,8 +16,130 @@ pub struct Embedded {
     pub bytes: Vec<u8>
 }
 
-// pending: WP-26
+/// The manifest's path under the public folder. Its name starts with a dot, so the static file
+/// rule never serves it.
+priv const MANIFEST_NAME: str = "assets/.manifest.json"
+
+/// The largest manifest `Table.load` reads.
+priv const MANIFEST_MAX_BYTES: u64 = 16_777_216
+
+/// Reads `<public_dir>/assets/.manifest.json`, the file `build` writes. Fails `BadManifest`
+/// when it is missing, larger than 16 MiB, not that JSON shape, or names a served path outside
+/// `/assets/` or a logical or served name that climbs (a `..`, `.` or empty segment, a
+/// backslash or a NUL).
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error } {
-    assert false
-    Table { paths: Map.new(), importmap: "", preloads: [] }
+    let path = join_path(public_dir, MANIFEST_NAME)
+    let stat = try std.sys.Fs.stat(path)
+    let .Ok(st) = stat else { fail .BadManifest }
+    if st.kind != .File || st.len > MANIFEST_MAX_BYTES { fail .BadManifest }
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { fail .BadManifest }
+    parse_manifest(bytes)?
+}
+
+// The table the manifest text `bytes` describes.
+priv fn parse_manifest(bytes: [u8]) -> Table fails { Error } {
+    let root = std.json.Cursor.new(bytes)
+    let files = root.field("files") catch { _ => fail .BadManifest }
+    let paths: Map<str, str> = Map.new()
+    while true {
+        let next = files.next_field() catch { _ => fail .BadManifest }
+        let .Some(field) = next else { break }
+        let logical = field.key_str() catch { _ => fail .BadManifest }
+        let served = field.value.as_str() catch { _ => fail .BadManifest }
+        if climbs(logical) || !is_served_path(served) { fail .BadManifest }
+        paths.insert(move logical, move served)
+    }
+    let importmap_at = root.field("importmap") catch { _ => fail .BadManifest }
+    let kind = importmap_at.kind() catch { _ => fail .BadManifest }
+    if kind != .Object { fail .BadManifest }
+    let raw = importmap_at.raw() catch { _ => fail .BadManifest }
+    let importmap = std.text.from_utf8_slice(raw) catch { _ => fail .BadManifest }
+    let listed = root.field("preloads") catch { _ => fail .BadManifest }
+    let preloads: Vec<str> = []
+    while true {
+        let next = listed.next_elem() catch { _ => fail .BadManifest }
+        let .Some(item) = next else { break }
+        let served = item.as_str() catch { _ => fail .BadManifest }
+        if !is_served_path(served) { fail .BadManifest }
+        preloads.push(move served)
+    }
+    Table { paths, importmap, preloads }
+}
+
+// Whether `served` is `/assets/` followed by a name that does not climb.
+priv fn is_served_path(served: str) -> bool {
+    let stripped = try std.text.strip_prefix(served, "/assets/")
+    let .Ok(rest) = stripped else { return false }
+    !climbs(rest)
+}
+
+// The manifest text: `{"files":{...},"importmap":{"imports":{...}},"preloads":[...]}` and a
+// line feed, `files` sorted by logical name.
+priv fn manifest_text(files: [(str, str)], map: Importmap) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"files\":{")
+    let first = true
+    for pair in files {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_str(mut out, pair.0)
+        out.push_byte(':')
+        push_json_str(mut out, pair.1)
+    }
+    out.push_str("},\"importmap\":")
+    push_imports_json(mut out, map.imports)
+    out.push_str(",\"preloads\":[")
+    first = true
+    for served in map.preloads {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_str(mut out, served)
+    }
+    out.push_str("]}\n")
+    std.bytes.Bytes.into_vec(out)
+}
+
+// Appends `text` as a JSON string that is also safe inside a `<script>` element: `<`, `>`,
+// `&`, U+2028 and U+2029 are written as `\u` escapes, as are control characters.
+priv fn push_json_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        i = i + 1
+        if b == 0xE2u8 && i + 1 < n && text.byte(i) == 0x80u8 && (text.byte(i + 1) == 0xA8u8 || text.byte(i + 1) == 0xA9u8) {
+            out.push_str(if text.byte(i + 1) == 0xA8u8 { "\\u2028" } else { "\\u2029" })
+            i = i + 2
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '<' {
+            out.push_str("\\u003c")
+        } else if b == '>' {
+            out.push_str("\\u003e")
+        } else if b == '&' {
+            out.push_str("\\u0026")
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_DIGITS.byte((b / 16u8).to_u64()))
+            out.push_byte(HEX_DIGITS.byte((b % 16u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+// `dir` and `name` joined by one `/`.
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1 + name.len())
+    out.push_str(dir)
+    if !dir.ends_with("/") && !name.starts_with("/") { out.push_byte('/') }
+    out.push_str(name)
+    out.into_str_lossy()
 }

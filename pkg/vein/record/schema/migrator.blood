@@ -1,35 +1,184 @@
 namespace vein.record
 
 /// Apply every migration not yet applied, in version order; answers how many ran.
-// pending: WP-21
+///
+/// The list is sorted by version (a repeated version is `Database(.Usage)`), each migration is
+/// rendered with `up_sql`, and upstream `sql.migrate` applies them, recording version, name and
+/// checksum in `schema_migrations`. One migrator runs at a time: the whole run is one write
+/// transaction (SQLite's write lock), which on PostgreSQL first takes
+/// `pg_advisory_xact_lock(8342001)`. A migration that fails undoes the whole run, so nothing it
+/// or an earlier migration of the same call wrote stays. An applied migration whose text
+/// changed fails `Database(.MigrationMismatch { version })`.
+///
+/// A pending migration whose version is lower than the newest applied one is refused before
+/// anything runs: `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older
+/// than the newest applied" }`, naming the smallest such `v`. Rails would run it; Vein asks the
+/// team to renumber interleaved migrations. `pending` still lists such a version.
+///
+/// The checksum recorded for each migration is over Vein's rendered SQL, so the pinned
+/// conformance tables are a compatibility surface: a renderer change makes an already applied
+/// migration fail `MigrationMismatch`.
 pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    let dialect = sql.Db.dialect()
+    checked_dialect(dialect)?
+    let list = upstream_list(migrations, dialect)?
+    if list.is_empty() {
+        return 0
+    }
+    refuse_out_of_order(list, dialect)?
+    migrate_locked(list, dialect) catch { e => fail .Database(e) }
 }
 
-/// Undo the last `steps` applied migrations; answers how many were undone.
-// pending: WP-21
+/// Undo the last `steps` applied migrations, newest first; answers how many were undone.
+///
+/// Each undo is its own write transaction (on PostgreSQL holding the migrator lock): it runs
+/// the migration's `down_sql` statements one by one and deletes its bookkeeping row. An applied
+/// version missing from `migrations`, or one without an inverse, fails `Irreversible { version }`;
+/// the undos before it stay undone. An `execute` whose `down` text holds several statements
+/// fails when it runs: give each statement its own `execute`.
 pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fails { Error } {
-    assert false
-    0
+    let dialect = sql.Db.dialect()
+    checked_dialect(dialect)?
+    let applied = applied_versions(dialect)?
+    let done: u64 = 0
+    for version in applied {
+        if done >= steps {
+            break
+        }
+        let statements = down_of(migrations, version, dialect)?
+        undo_locked(version, statements, dialect) catch { e => fail .Database(e) }
+        done += 1
+    }
+    done
 }
 
-/// The versions not yet applied.
-// pending: WP-21
+/// The versions not yet applied, ascending. A version lower than the newest applied is listed
+/// too, but `migrate` refuses it (`SchemaMismatch`, "older than the newest applied").
 pub fn pending(migrations: [Migration]) -> Vec<i64> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    let dialect = sql.Db.dialect()
+    checked_dialect(dialect)?
+    let applied = applied_versions(dialect)?
+    let out: Vec<i64> = []
+    for m in migrations {
+        if !applied.contains(m.version) && !out.contains(m.version) {
+            out.push(m.version)
+        }
+    }
+    out.sort()
+    out
 }
 
-/// The sorted schema snapshot.
-// pending: WP-21
+/// The sorted schema snapshot: one statement per object, each ended by `;` and a line feed.
+///
+/// On SQLite: the stored text of every table, then every index, then views and triggers, each
+/// group by name, read from `sqlite_master` (`schema_migrations` included; SQLite's own
+/// `sqlite_` objects left out, since they cannot be created). On PostgreSQL: a `CREATE TABLE`
+/// per table of the current schema rebuilt from `information_schema.columns` (names, types,
+/// null rules, defaults), then each index definition from `pg_indexes`, by name.
+///
+/// On PostgreSQL the text is for review only: it has no keys, identity, foreign keys or type
+/// parameters, so it is not a script for loading a test database.
 pub fn structure() -> str needs { sql.Db } fails { Error } {
-    assert false
-    ""
+    let dialect = sql.Db.dialect()
+    checked_dialect(dialect)?
+    let statements = live_structure(dialect)?
+    script(statements)
 }
 
 /// Fails `SchemaMismatch` when `T`'s columns differ from its table.
-// pending: WP-21
+///
+/// Compares `T.column_defs()` with the live table by column name, null rule and type class
+/// (integer, real, text, bytes, boolean; SQLite stores a boolean as an integer). Every
+/// difference is one line of `detail`, lines sorted; a table that does not exist is the single
+/// line "the table does not exist".
 pub fn check_schema<T: sql.Table>() needs { sql.Db } fails { Error } {
-    assert false
+    let dialect = sql.Db.dialect()
+    checked_dialect(dialect)?
+    let table = T.table_name()
+    let live = live_columns(table, dialect)?
+    if live.is_empty() {
+        fail .SchemaMismatch { table, detail: "the table does not exist" }
+    }
+    let lines = column_differences(T.column_defs(), live, dialect)
+    if !lines.is_empty() {
+        fail .SchemaMismatch { table, detail: std.text.join(lines, "\n") }
+    }
+}
+
+// The upstream list, sorted by version; a repeated version is `Database(.Usage)`.
+priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
+    let list: Vec<sql.Migration> = []
+    for m in migrations {
+        list.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up_sql(dialect)? })
+    }
+    list.sort_by { a, b => if a.version < b.version { .Less } else if a.version > b.version { .Greater } else { .Equal } }
+    for i in 1..list.len() {
+        if list[i].version == list[i - 1].version {
+            fail .Database(.Usage)
+        }
+    }
+    list
+}
+
+// Fails `SchemaMismatch` naming the smallest pending version that is lower than the newest
+// applied one: upstream `sql.migrate` would refuse it with a bare `Usage`.
+priv fn refuse_out_of_order(list: [sql.Migration], dialect: sql.Dialect) needs { sql.Db } fails { Error } {
+    let applied = applied_versions(dialect)?
+    if applied.is_empty() {
+        return
+    }
+    let newest = applied[0]
+    for m in list {
+        if m.version < newest && !applied.contains(m.version) {
+            fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${m.version} is older than the newest applied" }
+        }
+    }
+}
+
+// The run inside one write transaction, with the migrator lock.
+priv fn migrate_locked(list: [sql.Migration], dialect: sql.Dialect) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { migrate_in_tx(list, dialect)? }
+    }?
+}
+
+priv fn migrate_in_tx(list: [sql.Migration], dialect: sql.Dialect) -> u64 needs { sql.Db } fails { sql.Error } {
+    take_migrator_lock(dialect)?
+    sql.migrate(list)?
+}
+
+// One undo inside one write transaction, with the migrator lock.
+priv fn undo_locked(version: i64, statements: [str], dialect: sql.Dialect) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { undo_in_tx(version, statements, dialect)? }
+    }?
+}
+
+// Runs the inverse statements, then deletes the bookkeeping row; a row already gone (another
+// migrator undid it) fails `NotFound` and the transaction rolls back.
+priv fn undo_in_tx(version: i64, statements: [str], dialect: sql.Dialect) needs { sql.Db } fails { sql.Error } {
+    take_migrator_lock(dialect)?
+    for s in statements {
+        let _ = sql.exec(s, [])?
+    }
+    let deleted = sql"DELETE FROM schema_migrations WHERE version = ${version}".exec()?
+    if deleted != 1 {
+        fail .NotFound
+    }
+}
+
+priv fn take_migrator_lock(dialect: sql.Dialect) needs { sql.Db } fails { sql.Error } {
+    if dialect is .Postgres {
+        let _ = sql.exec(MIGRATOR_LOCK_SQL, [])?
+    }
+}
+
+// The inverse statements of the applied `version`.
+priv fn down_of(migrations: [Migration], version: i64, dialect: sql.Dialect) -> Vec<str> fails { Error } {
+    for m in migrations {
+        if m.version == version {
+            return down_statements(m, dialect)?
+        }
+    }
+    fail .Irreversible { version }
 }

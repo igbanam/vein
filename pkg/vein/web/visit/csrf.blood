@@ -1,0 +1,160 @@
+namespace vein.web
+
+// CSRF tokens and the check `Visit.open` runs (design 9.8).
+//
+// The secret is 32 random bytes kept in the session. A token is
+// `b64url(pad ++ (secret XOR pad))` with a fresh 32-byte pad per call, so no two responses carry
+// the same bytes (masking). A request passes when its token unmasks to the session's secret,
+// compared with `vein.crypto.secure_eq`, and its `Origin` header, if any, names the request's
+// host.
+
+priv const CSRF_TOKEN_TEXT_LEN: u64 = 86
+priv const CSRF_MASK_BYTES: u64 = 32
+
+/// A masked token for the session's secret, making the session when there is none. `""` in an
+/// app without sessions.
+priv fn csrf_token(mut s: Visit.State) -> str {
+    if !s.sessions {
+        return ""
+    }
+    ensure_session(mut s)
+    let pad = derive_prefix(mut s, "csrf-pad", "", CSRF_MASK_BYTES)
+    let raw = std.bytes.Bytes.with_capacity(2 * CSRF_MASK_BYTES)
+    raw.push_bytes(pad)
+    raw.push_bytes(xor_of(s.csrf_secret, pad))
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+/// The secret a token carries: its second half XOR its first. `None` for text that is not 86
+/// base64url characters.
+priv fn unmask(token: str) -> Option<Vec<u8>> {
+    if token.len() != CSRF_TOKEN_TEXT_LEN {
+        return .None
+    }
+    let .Some(raw) = b64url_decode(token) else { return .None }
+    if raw.len() != 2 * CSRF_MASK_BYTES {
+        return .None
+    }
+    let pad: Vec<u8> = []
+    let masked: Vec<u8> = []
+    for b in raw {
+        if pad.len() < CSRF_MASK_BYTES {
+            pad.push(b)
+        } else {
+            masked.push(b)
+        }
+    }
+    .Some(xor_of(masked, pad))
+}
+
+/// `a` XOR `b`, as long as the shorter of the two.
+priv fn xor_of(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        out.push((a.get_cloned(i) ?? 0) ^ (b.get_cloned(i) ?? 0))
+    }
+    out
+}
+
+/// Whether the request passes the CSRF check; `s` holds the session already read.
+priv fn csrf_passes(s: Visit.State, req: http.Request, config: Config) -> bool {
+    if !config.sessions || is_safe_method(s.method) || is_exempt(s.path, config.csrf_exempt_prefixes) {
+        return true
+    }
+    if s.origin_header is .Some(origin) {
+        let host = origin_host(origin)
+        if host.is_empty() || host != s.origin.host {
+            return false
+        }
+    }
+    if s.csrf_secret.len() != CSRF_MASK_BYTES {
+        return false
+    }
+    let header = req.header(CSRF_HEADER) ?? ""
+    let token = if header.is_empty() { body_token(req, config.params) ?? "" } else { header }
+    let .Some(secret) = unmask(token) else { return false }
+    vein.crypto.secure_eq(secret, s.csrf_secret)
+}
+
+priv fn is_safe_method(m: http.Method) -> bool {
+    m == .Get || m == .Head || m == .Options
+}
+
+/// Whether `path` is one of `prefixes` or under one, by whole path segments: `/api` and `/api/`
+/// exempt `/api` and `/api/x`, not `/apiary`. A prefix that does not start with `/` (an empty
+/// one too) exempts nothing; `/` exempts every path.
+priv fn is_exempt(path: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if !p.starts_with("/") {
+            continue
+        }
+        let end = p.len()
+        while end > 0 && p.byte(end - 1) == '/' {
+            end -= 1
+        }
+        let base = piece(p, 0, end)
+        if path == base || path.starts_with("$base/") {
+            return true
+        }
+    }
+    false
+}
+
+/// The host of an `Origin` header (`scheme://host[:port]`), as `host_from` reads it; `""` for
+/// `null` and anything else without `://`.
+priv fn origin_host(origin: str) -> str {
+    let .Ok(at) = try origin.find("://") else { return "" }
+    let start = at + 3
+    let end = start
+    while end < origin.len() && origin.byte(end) != '/' {
+        end += 1
+    }
+    if end != origin.len() {
+        return ""
+    }
+    host_from(piece(origin, start, end))
+}
+
+/// The `authenticity_token` field of a URL-encoded or multipart body within `limits.max_bytes`.
+priv fn body_token(req: http.Request, limits: ParamLimits) -> Option<str> {
+    let body = req.body_bytes()
+    if body.len() > limits.max_bytes {
+        return .None
+    }
+    let content_type = req.header("Content-Type") ?? ""
+    let semi = content_type.find(";") ?? content_type.len()
+    let media = lower(piece(content_type, 0, semi).trim())
+    if media == "application/x-www-form-urlencoded" {
+        let .Ok(text) = try std.text.from_utf8_slice(body) else { return .None }
+        return form_field(text, CSRF_FIELD)
+    }
+    let .Some(boundary) = vein.mime.boundary_of(content_type) else { return .None }
+    let limits_of_mime = vein.mime.Limits { max_bytes: limits.max_bytes, max_parts: limits.max_keys }
+    let .Ok(parts) = try vein.mime.parse_multipart(body, boundary, limits_of_mime) else { return .None }
+    for part in parts {
+        let .Some(d) = part.disposition() else { continue }
+        if d.name == .Some(CSRF_FIELD) && d.filename is .None {
+            return .Some(span_text(body, part.body))
+        }
+    }
+    .None
+}
+
+/// The bytes of `data` that `span` covers, as text; a span past the end is cut, never a trap.
+priv fn span_text(data: [u8], span: std.bytes.Span) -> str {
+    let from = span.off.to_u64()
+    let to = from + span.len.to_u64()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for b in data {
+        if i >= to {
+            break
+        }
+        if i >= from {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}

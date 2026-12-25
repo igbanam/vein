@@ -1,0 +1,478 @@
+namespace vein.web
+
+// Requests for the parameter tests, read by upstream's own request reader.
+
+/// A request of these parts; `headers` is a block of `Name: value\r\n` lines.
+priv fn param_request(method: str, target: str, headers: str, body: [u8]) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\nHost: example.com\r\n")
+    rx.push_str(headers)
+    rx.push_str("Content-Length: ")
+    rx.push_u64(body.len())
+    rx.push_str("\r\n\r\n")
+    rx.push_bytes(body)
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 1_048_576, max_headers: 256, max_body: 33_554_432 }
+    let .Whole { req } = http.next_request_with_limits(rx.view_of(), mut scan, limits) else {
+        assert false
+        return http.Request.from_wire(http.WireRequest { head: http.RequestHead { method: .Get, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: 0, chunked: false, keep_alive: true }, body: std.bytes.Span { off: 0, len: 0 } }, std.bytes.Bytes.new())
+    }
+    http.Request.from_wire(req, move rx)
+}
+
+/// A URL-encoded form POST of `body`.
+priv fn form(body: str) -> http.Request {
+    param_request("POST", "/posts", "Content-Type: application/x-www-form-urlencoded\r\n", std.bytes.of_str(body))
+}
+
+/// One part of a multipart body: a field, or a file when `filename` is set.
+priv struct FormPart {
+    priv name: str
+    priv filename: Option<str>
+    priv content_type: str
+    priv bytes: Vec<u8>
+}
+
+priv fn field_part(name: str, value: str) -> FormPart {
+    FormPart { name: name.clone(), filename: .None, content_type: "", bytes: std.bytes.of_str(value) }
+}
+
+priv fn file_part(name: str, filename: str, content_type: str, bytes: [u8]) -> FormPart {
+    FormPart { name: name.clone(), filename: .Some(filename.clone()), content_type: content_type.clone(), bytes: bytes.to_vec() }
+}
+
+/// The body of a `multipart/form-data` request with boundary `XyZzy`.
+priv fn multipart_body(parts: [FormPart]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        b.push_str("--XyZzy\r\nContent-Disposition: form-data; name=\"${p.name}\"")
+        if p.filename is .Some(f) {
+            b.push_str("; filename=\"$f\"")
+        }
+        b.push_str("\r\n")
+        if !p.content_type.is_empty() {
+            b.push_str("Content-Type: ${p.content_type}\r\n")
+        }
+        b.push_str("\r\n")
+        b.push_bytes(p.bytes)
+        b.push_str("\r\n")
+    }
+    b.push_str("--XyZzy--\r\n")
+    b.into_vec()
+}
+
+priv fn multipart_request(parts: [FormPart]) -> http.Request {
+    param_request("POST", "/posts", "Content-Type: multipart/form-data; boundary=XyZzy\r\n", multipart_body(parts))
+}
+
+/// The text of a response body.
+priv fn answer_text(r: http.Response) -> str {
+    std.text.from_utf8_lossy(r.body.as_bytes())
+}
+
+/// The PNG signature and a little more.
+priv fn png_bytes() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+}
+
+/// A request's context with chosen parameter limits and format.
+priv layer Current.Limited(move limits: ParamLimits, move format: Format): Current {
+    fn request_id() -> str { "test-request" }
+    fn remote_addr() -> str { "" }
+    fn method() -> http.Method { .Post }
+    fn path() -> str { "/posts" }
+    fn host() -> str { "example.com" }
+    fn format() -> Format { format }
+    fn is_secure() -> bool { false }
+    fn header(name: str) -> Option<str> { .None }
+    fn diagnostics() -> bool { false }
+    fn param_limits() -> ParamLimits { limits }
+}
+
+/// The JSON body of a parameter refusal.
+@derive(std.Json)
+priv struct BadParamsBody {
+    priv status: u16
+    priv code: str
+    priv errors: Vec<str>
+}
+
+@derive(vein.web.Params) priv struct CommentParams { pub body: str }
+@derive(vein.web.Params)
+priv struct PostParams {
+    pub title: str
+    pub views: i64
+    pub published: bool
+    pub summary: Option<str>
+    pub tags: Vec<str>
+    pub comments: Vec<CommentParams>
+    pub cover: Option<Upload>
+}
+
+@derive(Copy, vein.web.Params)
+priv struct Scalars {
+    pub small: u8
+    pub signed: i32
+    pub ratio: f64
+    pub count: Option<u64>
+    pub flag: bool
+}
+
+test "a form decodes into its struct" {
+    provide { Current.Memory } {
+        let p: PostParams = params_at(form("post[title]=Hi&post[views]=3&post[published]=on&post[tags][]=a&post[tags][]=b&post[comments][0][body]=x&post[admin]=1"), "post")?
+        assert p.title == "Hi"
+        assert p.views == 3
+        assert p.published
+        assert p.summary is .None
+        assert p.tags == ["a", "b"]
+        assert p.comments.len() == 1
+    }
+}
+
+test "a nested group in a list decodes into its struct" {
+    provide { Current.Memory } {
+        let p: PostParams = params_at(form("post[title]=Hi&post[views]=0&post[comments][4][body]=x&post[comments][2][body]=y"), "post")?
+        assert p.comments.len() == 2
+        assert p.comments[0].body == "x"
+        assert p.comments[1].body == "y"
+    }
+}
+
+test "issues name the field and never the value" {
+    provide { Current.Memory } {
+        let got = try params_at<PostParams>(form("post[views]=s3cr3t&post[published]=s3cr3t"), "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        let text = answer_text(e.answer)
+        assert e.answer.status == 400
+        assert text.contains("post.title: missing")
+        assert text.contains("post.views: not a number")
+        assert text.contains("post.published: not true or false")
+        assert !text.contains("s3cr3t")
+    }
+}
+
+test "an uploaded file carries its bytes and a sniffed type" {
+    provide { Current.Memory } {
+        let req = multipart_request([
+            field_part("post[title]", "Hi"),
+            field_part("post[views]", "1"),
+            file_part("post[cover]", "../a.png", "text/plain", png_bytes()),
+        ])
+        let p: PostParams = params_at(req, "post")?
+        let .Some(cover) = p.cover else {
+            assert false
+            return
+        }
+        assert cover.content_type == "image/png"
+        assert cover.filename == "../a.png"
+        assert cover.bytes == png_bytes()
+        assert p.title == "Hi"
+    }
+}
+
+test "a file whose type is not recognised is octet-stream, whatever the client declared" {
+    provide { Current.Memory } {
+        let req = multipart_request([
+            field_part("post[title]", "Hi"),
+            field_part("post[views]", "1"),
+            file_part("post[cover]", "a.html", "image/png", std.bytes.of_str("plain words")),
+        ])
+        let p: PostParams = params_at(req, "post")?
+        let .Some(cover) = p.cover else {
+            assert false
+            return
+        }
+        assert cover.content_type == "application/octet-stream"
+    }
+}
+
+test "an empty file input is no upload" {
+    provide { Current.Memory } {
+        let req = multipart_request([
+            field_part("post[title]", "Hi"),
+            field_part("post[views]", "1"),
+            file_part("post[cover]", "", "application/octet-stream", []),
+        ])
+        let p: PostParams = params_at(req, "post")?
+        assert p.cover is .None
+    }
+}
+
+test "a body past the size limit answers 413, and too many keys 400" {
+    let small = ParamLimits { max_bytes: 10 }
+    provide { Current.Limited(small, .Html) } {
+        let got = try params_at<PostParams>(form("post[title]=Hello"), "post")
+        assert refusal_status(got) == 413
+    }
+    let few = ParamLimits { max_keys: 2 }
+    provide { Current.Limited(few, .Html) } {
+        let got = try params_at<PostParams>(form("post[title]=a&post[views]=1&post[x]=2"), "post")
+        assert refusal_status(got) == 400
+    }
+    provide { Current.Limited(few, .Html) } {
+        let got = try params_at<PostParams>(param_request("POST", "/posts?a=1&b=2", "Content-Type: application/x-www-form-urlencoded\r\n", std.bytes.of_str("post[title]=a")), "post")
+        assert refusal_status(got) == 400
+    }
+    let shallow = ParamLimits { max_depth: 1 }
+    provide { Current.Limited(shallow, .Html) } {
+        let got = try params_at<PostParams>(form("post[comments][0][body]=x"), "post")
+        assert refusal_status(got) == 400
+    }
+}
+
+test "a multipart body with more parts than keys allowed answers 400" {
+    let few = ParamLimits { max_keys: 2 }
+    provide { Current.Limited(few, .Html) } {
+        let fits = multipart_request([field_part("post[title]", "Hi"), field_part("post[views]", "1")])
+        assert refusal_status(try params_at<PostParams>(fits, "post")) == 0
+        let req = multipart_request([field_part("post[title]", "Hi"), field_part("post[views]", "1"), field_part("c", "3")])
+        let got = try params_at<PostParams>(req, "post")
+        assert refusal_status(got) == 400
+    }
+}
+
+test "a json request gets its issues as json" {
+    provide { Current.Limited(ParamLimits {}, .Json) } {
+        let got = try params_at<PostParams>(form("post[views]=x"), "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert e.answer.status == 400
+        assert e.answer.content_type.starts_with("application/json")
+        let .Ok(body) = try std.json.decode<BadParamsBody>(answer_text(e.answer)) else {
+            assert false
+            return
+        }
+        assert body.status == 400
+        assert body.code == "bad_params"
+        assert body.errors == ["post.title: missing", "post.views: not a number"]
+    }
+}
+
+test "bool reads its words in any case, and an empty value is false" {
+    provide { Current.Memory } {
+        for word in ["1", "true", "ON", "Yes"] {
+            let s: Scalars = params(form("small=1&signed=-2&ratio=0.5&flag=$word"))?
+            assert s.flag
+        }
+        for word in ["0", "FALSE", "off", "No", ""] {
+            let s: Scalars = params(form("small=1&signed=-2&ratio=0.5&flag=$word"))?
+            assert !s.flag
+        }
+    }
+}
+
+test "integers and floats read their type's range, and anything else is not a number" {
+    provide { Current.Memory } {
+        let s: Scalars = params(form("small=255&signed=-2147483648&ratio=-1.25&count=7&flag=1"))?
+        assert s.small == 255
+        assert s.signed == -2_147_483_648
+        assert s.ratio == -1.25
+        assert s.count == .Some(7)
+        let got = try params<Scalars>(form("small=256&signed=2147483648&ratio=x&count=-1&flag=maybe"))
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        let text = answer_text(e.answer)
+        assert text.contains("small: not a number")
+        assert text.contains("signed: not a number")
+        assert text.contains("ratio: not a number")
+        assert text.contains("count: not a number")
+        assert text.contains("flag: not true or false")
+        assert !text.contains("maybe")
+        assert !text.contains("2147483648")
+    }
+}
+
+test "an absent or empty option is none, and an absent list is empty" {
+    provide { Current.Memory } {
+        let p: PostParams = params_at(form("post[title]=Hi&post[views]=1&post[summary]="), "post")?
+        assert p.summary is .None
+        assert p.tags.is_empty()
+        assert p.comments.is_empty()
+        assert !p.published
+        let q: PostParams = params_at(form("post[title]=Hi&post[views]=1&post[summary]=s"), "post")?
+        assert q.summary == .Some("s")
+    }
+}
+
+test "a body value replaces a query value of the same key" {
+    provide { Current.Memory } {
+        let req = param_request("POST", "/posts?post[title]=query&post[views]=1", "Content-Type: application/x-www-form-urlencoded\r\n", std.bytes.of_str("post[title]=body"))
+        let p: PostParams = params_at(req, "post")?
+        assert p.title == "body"
+        assert p.views == 1
+    }
+}
+
+test "a body of another content type contributes nothing" {
+    provide { Current.Memory } {
+        let req = param_request("POST", "/posts?post[views]=1", "Content-Type: application/json\r\n", std.bytes.of_str("post[title]=body"))
+        let got = try params_at<PostParams>(req, "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert answer_text(e.answer).contains("post.title: missing")
+    }
+}
+
+test "a key both a value and a group answers 400 naming it" {
+    provide { Current.Memory } {
+        let got = try params_at<PostParams>(form("post[title]=a&post[title][x]=b&post[views]=1"), "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert e.answer.status == 400
+        assert answer_text(e.answer).contains("post.title: both a value and a group")
+    }
+}
+
+test "a group where a value belongs is not a value, and a value where a list belongs is not a list" {
+    provide { Current.Memory } {
+        let got = try params_at<PostParams>(form("post[title][x]=a&post[views]=1&post[tags]=a"), "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        let text = answer_text(e.answer)
+        assert text.contains("post.title: not a value")
+        assert text.contains("post.tags: not a list")
+    }
+}
+
+test "a text value where a file belongs is not a file" {
+    provide { Current.Memory } {
+        let got = try params_at<PostParams>(form("post[title]=a&post[views]=1&post[cover]=x"), "post")
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert answer_text(e.answer).contains("post.cover: not a file")
+    }
+}
+
+/// The status a refused call answered, or 0 when it decoded.
+priv fn refusal_status<T>(got: Result<T, http.Answered>) -> u16 {
+    match got {
+        .Ok(_) => 0
+        .Err(e) => e.answer.status
+    }
+}
+
+test "an undeclared key never fails a request, even one both a value and a group" {
+    provide { Current.Memory } {
+        let p: PostParams = params_at(form("utm=1&utm[a]=2&post[admin]=1&post[admin][x]=2&post[title]=Hi&post[views]=1"), "post")?
+        assert p.title == "Hi"
+    }
+}
+
+test "a query past the size limit answers 414 without its value" {
+    let small = ParamLimits { max_bytes: 16 }
+    provide { Current.Limited(small, .Html) } {
+        let got = try params_at<PostParams>(param_request("GET", "/posts?post[title]=secretsecretsecret", "", std.bytes.of_str("")), "post")
+        assert refusal_status(got) == 414
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert !answer_text(e.answer).contains("secret")
+    }
+    let exact = ParamLimits { max_bytes: 27 }
+    provide { Current.Limited(exact, .Html) } {
+        let ok = try params_at<PostParams>(param_request("GET", "/posts?post[title]=a&post[views]=1", "", std.bytes.of_str("")), "post")
+        assert refusal_status(ok) == 0
+    }
+}
+
+test "a two megabyte key of empty groups answers 400" {
+    let big = ParamLimits { max_bytes: 4_194_304 }
+    provide { Current.Limited(big, .Html) } {
+        let key = std.bytes.Bytes.new()
+        key.push_str("a")
+        for i in 0..1_048_576 {
+            key.push_str("[]")
+        }
+        key.push_str("=1")
+        let req = param_request("POST", "/posts", "Content-Type: application/x-www-form-urlencoded\r\n", key.view_of())
+        assert refusal_status(try params<Scalars>(req)) == 400
+    }
+}
+
+test "a key at exactly the depth limit still parses" {
+    let lim = ParamLimits { max_depth: 3 }
+    provide { Current.Limited(lim, .Html) } {
+        let got = try params_at<PostParams>(form("post[comments][0][body]=x&post[title]=a&post[views]=1"), "post")
+        assert refusal_status(got) == 0
+    }
+}
+
+test "a depth limit of u64 max still stops at the ceiling of 64" {
+    let lim = ParamLimits { max_depth: 18_446_744_073_709_551_615 }
+    provide { Current.Limited(lim, .Html) } {
+        let key = std.bytes.Bytes.new()
+        key.push_str("a")
+        for i in 0..100 {
+            key.push_str("[b]")
+        }
+        key.push_str("=1")
+        assert refusal_status(try params<Scalars>(form(key.into_str_lossy()))) == 400
+    }
+}
+
+
+@derive(Copy, vein.web.Params) priv struct Signed { pub n: i64 }
+@derive(Copy, vein.web.Params) priv struct Unsigned { pub n: u64 }
+@derive(Copy, vein.web.Params) priv struct Real { pub n: f64 }
+
+test "numbers out of range, too long or not finite are not a number, and never trap" {
+    provide { Current.Limited(ParamLimits {}, .Html) } {
+        for text in ["9223372036854775808", "-9223372036854775809"] {
+            let got = try params<Signed>(form("n=$text"))
+            let .Err(e) = got else {
+            assert false
+            return
+        }
+            assert answer_text(e.answer).contains("n: not a number")
+        }
+        let got = try params<Unsigned>(form("n=18446744073709551616"))
+        let .Err(e) = got else {
+            assert false
+            return
+        }
+        assert answer_text(e.answer).contains("n: not a number")
+        for text in ["1e999", "-1e999"] {
+            let got = try params<Real>(form("n=$text"))
+            let .Err(e) = got else {
+            assert false
+            return
+        }
+            assert e.answer.status == 400
+            assert answer_text(e.answer).contains("n: not a number")
+        }
+        let digits = std.bytes.Bytes.new()
+        for i in 0..1_000_000 {
+            digits.push_byte('7')
+        }
+        let long = digits.into_str_lossy()
+        let a = try params<Signed>(form("n=$long"))
+        let .Err(ea) = a else {
+            assert false
+            return
+        }
+        assert answer_text(ea.answer).contains("n: not a number")
+        let b = try params<Real>(form("n=$long"))
+        let .Err(eb) = b else {
+            assert false
+            return
+        }
+        assert answer_text(eb.answer).contains("n: not a number")
+    }
+}

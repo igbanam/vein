@@ -1,0 +1,104 @@
+namespace vein.web
+
+// The request log record `finish` writes (step 8), and the record of an overflowing session.
+
+/// What replaces a filtered parameter value.
+priv const FILTERED: str = "[FILTERED]"
+
+/// One `Info` record on `vein.web.request` for the finished request (contracts 24). `route` is
+/// empty in this wave. `params` is the query string with each value whose key holds a word of
+/// `filter` replaced (`filtered_query`); body parameters are never logged.
+priv fn log_request(closed: Closed, status: u16, filter: [str]) needs { std.Log, std.sys.Clock } {
+    log_request_fields(closed.method, closed.path, closed.query, closed.request_id, closed.opened_ns, status, filter)
+}
+
+/// The record `log_request` writes, from its parts (`finish_early` has no visit).
+priv fn log_request_fields(method: http.Method, path: str, query: str, request_id: str, opened_ns: u64, status: u16, filter: [str])
+    needs { std.Log, std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let elapsed = if now > opened_ns { now - opened_ns } else { 0 }
+    let duration_ms = elapsed / 1_000_000
+    let params = filtered_query(query, filter)
+    std.Log.log(.Info, "vein.web.request", "request", [
+        .Str("method", method.name()),
+        .Str("path", path),
+        .Str("route", ""),
+        .Uint("status", status.to_u64()),
+        .Uint("duration_ms", duration_ms),
+        .Str("request_id", request_id),
+        .Str("params", params),
+    ])
+}
+
+/// One `Error` record on `vein.error` for a session too large for its cookie: the request id,
+/// the route (the path), the error name and the size. No session data.
+priv fn log_overflow(closed: Closed) needs { std.Log } {
+    std.Log.log(.Error, "vein.error", "session too large for its cookie", [
+        .Str("request_id", closed.request_id),
+        .Str("route", closed.path),
+        .Str("error", "CookieOverflow"),
+        .Uint("size", closed.overflow_bytes),
+    ])
+}
+
+/// `query` with the value of each field whose key, percent-decoded, holds a word of `filter` in
+/// any letter case replaced by `[FILTERED]`. A field with no `=` whose key holds a word is replaced whole; any other key and value is kept as written. Linear in
+/// `query`: one buffer grows.
+priv fn filtered_query(query: str, filter: [str]) -> str {
+    let words: Vec<str> = []
+    for w in filter {
+        words.push(lower(w))
+    }
+    let n = query.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    if n == 0 {
+        return ""
+    }
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < n && query.byte(end) != '&' {
+            end += 1
+        }
+        let eq = at
+        while eq < end && query.byte(eq) != '=' {
+            eq += 1
+        }
+        let filtered = is_filtered_key(lower(form_decode(query, at, eq)), words)
+        if eq >= end && filtered {
+            // A bare field has no value to hide: a filter word in its key hides the whole field.
+            out.push_str(FILTERED)
+        } else {
+            for i in at..eq {
+                out.push_byte(query.byte(i))
+            }
+            if eq < end {
+                out.push_byte('=')
+                if filtered {
+                    out.push_str(FILTERED)
+                } else {
+                    for i in eq + 1..end {
+                        out.push_byte(query.byte(i))
+                    }
+                }
+            }
+        }
+        if end >= n {
+            break
+        }
+        out.push_byte('&')
+        at = end + 1
+    }
+    out.into_str_lossy()
+}
+
+/// Whether `key` (lower-cased) holds one of `words` (lower-cased).
+priv fn is_filtered_key(key: str, words: [str]) -> bool {
+    for w in words {
+        if key.contains(w) {
+            return true
+        }
+    }
+    false
+}

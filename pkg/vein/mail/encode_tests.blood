@@ -1,0 +1,577 @@
+namespace vein.mail
+
+// Test fixtures shared by the encode, delivery and fuzz tests.
+
+/// 2025-12-25 00:00:00 UTC, a Thursday.
+priv fn date() -> std.time.Timestamp {
+    std.time.Timestamp { ns: 1_766_620_800_000_000_000 }
+}
+
+/// A message from the app to Ada with a text body.
+priv fn message() -> Message {
+    message_of("Hello", .Some("Hi there"))
+}
+
+/// A message from the app to Ada with `subject` and `text`.
+priv fn message_of(subject: str, text: Option<str>) -> Message {
+    Message {
+        from: Address { email: "app@b.example", name: "The App" }
+        to: [Address { email: "ada@b.example", name: "Ada" }]
+        subject: subject.clone()
+        text: text.clone()
+    }
+}
+
+/// The bytes as text (lossy only for bytes that are not UTF-8, which encode never writes).
+priv fn text_of(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    b.into_str() ?? ""
+}
+
+/// The lines of `bytes`, split at CRLF.
+priv fn lines_of(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\r' && i + 1 < bytes.len() && bytes[i + 1] == '\n' {
+            out.push(line.into_str() ?? "")
+            line = std.bytes.Bytes.new()
+            i += 2
+        } else {
+            line.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    out.push(line.into_str() ?? "")
+    out
+}
+
+/// The first header of `e` named `name`, any case.
+priv fn header_of(e: vein.mime.Entity, name: str) -> str {
+    for h in e.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// The names of the headers of `e`, in order.
+priv fn header_names(e: vein.mime.Entity) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in e.headers { out.push(h.name.clone()) }
+    out
+}
+
+/// The parts of a multipart entity, or none.
+priv fn parts_of(e: vein.mime.Entity) -> Vec<vein.mime.Entity> {
+    match e.content {
+        .Multipart { parts, .. } => parts.clone()
+        .Leaf { .. } => []
+    }
+}
+
+/// The subtype of a multipart entity, or "".
+priv fn subtype_of(e: vein.mime.Entity) -> str {
+    match e.content {
+        .Multipart { subtype, .. } => subtype.clone()
+        .Leaf { .. } => ""
+    }
+}
+
+/// The decoded body of a leaf, or "".
+priv fn body_of(e: vein.mime.Entity) -> str {
+    match e.content {
+        .Leaf { body } => text_of(body)
+        .Multipart { .. } => ""
+    }
+}
+
+/// The encoded message, parsed back.
+priv fn parsed(m: Message) -> vein.mime.Entity fails { Error, vein.mime.Error } {
+    vein.mime.parse_entity(m.encode("<id@b.example>", date())?)?
+}
+
+test "a subject cannot start a header" {
+    let bytes = message_of("Hi\r\nBcc: spy@evil.example", .Some("Hi there")).encode("<id@b.example>", date())?
+    assert !text_of(bytes).contains("\r\nBcc:")
+    let found = lines_of(bytes).any { l => l.starts_with("Subject:") && l.contains("=?UTF-8?") }
+    assert found
+}
+
+test "a hand-built address with a line break is refused" {
+    let m = message()
+    m.to = [Address { email: "a@b.example\r\nBcc: x@y" }]
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+}
+
+test "a hand-built sender, copy, reply address or blind copy is checked too" {
+    let bad = Address { email: "a@b.example\r\nBcc: x@y" }
+    let a = message()
+    a.from = bad.clone()
+    assert (try a.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+    let b = message()
+    b.cc = [bad.clone()]
+    assert (try b.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+    let c = message()
+    c.reply_to = .Some(bad.clone())
+    assert (try c.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+    let d = message()
+    d.bcc = [bad.clone()]
+    assert (try d.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+}
+
+test "a hand-built display name with a line break is refused" {
+    let m = message()
+    m.to = [Address { email: "ada@b.example", name: "Ada\r\nBcc: x@y.example" }]
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.BadAddress { .. })
+}
+
+test "blind copies are never written" {
+    let m = message()
+    m.bcc = [Address { email: "spy@c.example", name: "Spy" }]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("Bcc")
+    assert !text.contains("spy@c.example")
+}
+
+test "a custom Bcc header is skipped" {
+    let m = message()
+    m.headers = [Header { name: "bcc", value: "spy@c.example" }]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("spy@c.example")
+}
+
+test "a custom header that would replace one encode writes is skipped" {
+    let m = message()
+    m.headers = [
+        Header { name: "From", value: "boss@c.example" }
+        Header { name: "subject", value: "Other" }
+        Header { name: "Content-Type", value: "text/evil" }
+        Header { name: "Content-Transfer-Encoding", value: "7bit" }
+        Header { name: "Message-ID", value: "<forged@c.example>" }
+        Header { name: "Date", value: "never" }
+        Header { name: "To", value: "x@c.example" }
+        Header { name: "Cc", value: "x@c.example" }
+        Header { name: "Reply-To", value: "x@c.example" }
+        Header { name: "MIME-Version", value: "2.0" }
+    ]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("boss@c.example")
+    assert !text.contains("Other")
+    assert !text.contains("text/evil")
+    assert !text.contains("7bit")
+    assert !text.contains("forged")
+    assert !text.contains("never")
+    assert !text.contains("x@c.example")
+    assert !text.contains("2.0")
+}
+
+test "Resent- headers and more envelope headers are skipped" {
+    let m = message()
+    m.headers = [
+        Header { name: "Resent-Bcc", value: "spy@c.example" }
+        Header { name: "resent-to", value: "spy@c.example" }
+        Header { name: "Return-Path", value: "spy@c.example" }
+        Header { name: "Sender", value: "spy@c.example" }
+        Header { name: "Received", value: "spy@c.example" }
+        Header { name: "Delivered-To", value: "spy@c.example" }
+        Header { name: "X-Original-To", value: "spy@c.example" }
+        Header { name: "X-Fine", value: "ok" }
+    ]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("spy@c.example")
+    assert text.contains("X-Fine: ok")
+}
+
+test "a custom header with a line break in its value is skipped" {
+    let m = message()
+    m.headers = [Header { name: "X-Note", value: "a\r\nBcc: spy@c.example" }]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("X-Note")
+    assert !text.contains("spy@c.example")
+}
+
+test "a custom header is written after the standard ones" {
+    let m = message()
+    m.cc = [Address { email: "cc@b.example" }]
+    m.reply_to = .Some(Address { email: "reply@b.example" })
+    m.headers = [Header { name: "X-Mailer", value: "vein" }]
+    let names = header_names(parsed(m)?)
+    assert names == ["Date", "From", "To", "Cc", "Reply-To", "Subject", "Message-ID", "MIME-Version", "X-Mailer", "Content-Type", "Content-Transfer-Encoding"]
+}
+
+test "an empty copy list and no reply address write no header" {
+    let names = header_names(parsed(message())?)
+    assert names == ["Date", "From", "To", "Subject", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"]
+}
+
+test "the date is written in RFC 5322 form, in UTC" {
+    assert header_of(parsed(message())?, "Date") == "Thu, 25 Dec 2025 00:00:00 +0000"
+}
+
+test "the message id is written as given" {
+    assert header_of(parsed(message())?, "Message-ID") == "<id@b.example>"
+}
+
+test "a message id that is not one angle-bracketed token is refused" {
+    for bad in ["", "id@b.example", "<id@b.example", "<id@b.example>\r\nBcc: x@y", "<a b@c>", "<>"] {
+        assert (try message().encode(bad, date())).err() is .Some(.BadAddress { text: "" })
+    }
+}
+
+test "names are quoted and addresses are joined with commas" {
+    let m = message()
+    m.to = [Address { email: "ada@b.example", name: "Lovelace, Ada" }, Address { email: "bob@b.example" }]
+    assert header_of(parsed(m)?, "To") == "\"Lovelace, Ada\" <ada@b.example>, bob@b.example"
+}
+
+test "a quote in a display name is escaped" {
+    let m = message()
+    m.to = [Address { email: "ada@b.example", name: "Ada \"A\"" }]
+    assert header_of(parsed(m)?, "To") == "\"Ada \\\"A\\\"\" <ada@b.example>"
+}
+
+test "the written sender reads back as the same address" {
+    let from = header_of(parsed(message())?, "From")
+    let back = Address.parse(from)?
+    assert back.email == "app@b.example"
+    assert back.name == "The App"
+}
+
+test "text only travels as text/plain in quoted-printable" {
+    let e = parsed(message())?
+    assert header_of(e, "Content-Type") == "text/plain; charset=utf-8"
+    assert header_of(e, "Content-Transfer-Encoding") == "quoted-printable"
+    assert body_of(e) == "Hi there"
+}
+
+test "html only travels as text/html" {
+    let m = message_of("Hello", .None).with_html(vein.html.escape("<b>hi</b>"))
+    let e = parsed(m)?
+    assert header_of(e, "Content-Type") == "text/html; charset=utf-8"
+    assert body_of(e) == "&lt;b&gt;hi&lt;/b&gt;"
+}
+
+test "with_html keeps the rendered markup" {
+    let m = message().with_html(vein.html.escape("a&b"))
+    assert m.html == .Some("a&amp;b")
+}
+
+test "text and html travel as alternatives, text first" {
+    let m = message().with_html(vein.html.escape("hi"))
+    let e = parsed(m)?
+    assert subtype_of(e) == "alternative"
+    let parts = parts_of(e)
+    assert parts.len() == 2
+    assert header_of(parts[0], "Content-Type").starts_with("text/plain")
+    assert header_of(parts[1], "Content-Type").starts_with("text/html")
+    assert body_of(parts[0]) == "Hi there"
+    assert body_of(parts[1]) == "hi"
+}
+
+test "an attachment wraps the message as mixed and round-trips its bytes" {
+    let m = message()
+    m.attachments = [Attachment { filename: "a.bin", content_type: "application/octet-stream", bytes: [0, 255, 46] }]
+    let e = parsed(m)?
+    assert subtype_of(e) == "mixed"
+    let parts = parts_of(e)
+    assert parts.len() == 2
+    assert body_of(parts[0]) == "Hi there"
+    match parts[1].content {
+        .Leaf { body } => assert body == [0u8, 255, 46]
+        .Multipart { .. } => assert false
+    }
+}
+
+test "an attachment is base64 with its filename in the disposition" {
+    let m = message()
+    m.attachments = [Attachment { filename: "notes.txt", content_type: "text/plain", bytes: [104, 105] }]
+    let att = parts_of(parsed(m)?)[1].clone()
+    assert header_of(att, "Content-Transfer-Encoding") == "base64"
+    assert header_of(att, "Content-Disposition") == "attachment; filename=\"notes.txt\""
+    assert header_of(att, "Content-Type") == "text/plain; name=\"notes.txt\""
+}
+
+test "an attachment with an unreadable content type is sent as octet-stream" {
+    let m = message()
+    m.attachments = [Attachment { filename: "x", content_type: "text\r\nBcc: spy@c.example", bytes: [1] }]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("spy@c.example")
+    assert header_of(parts_of(parsed(m)?)[1], "Content-Type").starts_with("application/octet-stream")
+}
+
+test "an attachment's content type is written without parameters" {
+    let m = message()
+    m.attachments = [Attachment { filename: "n.txt", content_type: "text/plain; charset=utf-8; x=\"y\"", bytes: [1] }]
+    assert header_of(parts_of(parsed(m)?)[1], "Content-Type") == "text/plain; name=\"n.txt\""
+}
+
+test "a leaf attachment cannot claim a multipart or message type" {
+    for ct in ["multipart/mixed; boundary=zz", "message/rfc822", "Multipart/Related"] {
+        let m = message()
+        m.attachments = [Attachment { filename: "n.bin", content_type: ct.clone(), bytes: [1] }]
+        assert header_of(parts_of(parsed(m)?)[1], "Content-Type") == "application/octet-stream; name=\"n.bin\""
+    }
+}
+
+test "a non-ascii or quoted filename is encoded and cannot break its header" {
+    let m = message()
+    m.attachments = [Attachment { filename: "a\"\r\nBcc: spy@c.example", content_type: "text/plain", bytes: [1] }]
+    let text = text_of(m.encode("<id@b.example>", date())?)
+    assert !text.contains("\r\nBcc:")
+    assert !text.contains("spy@c.example")
+}
+
+test "inline attachments wrap the html as related, each with a content id" {
+    let m = message().with_html(vein.html.escape("logo"))
+    m.attachments = [Attachment { filename: "logo.png", content_type: "image/png", bytes: [1, 2], inline: true }]
+    let e = parsed(m)?
+    assert subtype_of(e) == "alternative"
+    let related = parts_of(e)[1].clone()
+    assert subtype_of(related) == "related"
+    let parts = parts_of(related)
+    assert parts.len() == 2
+    assert header_of(parts[0], "Content-Type").starts_with("text/html")
+    assert header_of(parts[1], "Content-ID") == "<logo.png>"
+    assert header_of(parts[1], "Content-Disposition") == "inline; filename=\"logo.png\""
+}
+
+test "two inline attachments of one name get distinct content ids" {
+    let m = message().with_html(vein.html.escape("logo"))
+    m.attachments = [
+        Attachment { filename: "logo.png", content_type: "image/png", bytes: [1], inline: true }
+        Attachment { filename: "logo.png", content_type: "image/png", bytes: [2], inline: true }
+    ]
+    let parts = parts_of(parts_of(parsed(m)?)[1])
+    assert parts.len() == 3
+    assert header_of(parts[1], "Content-ID") != header_of(parts[2], "Content-ID")
+}
+
+test "inline and other attachments nest related inside mixed" {
+    let m = message_of("Hello", .None).with_html(vein.html.escape("logo"))
+    m.attachments = [
+        Attachment { filename: "logo.png", content_type: "image/png", bytes: [1], inline: true }
+        Attachment { filename: "terms.pdf", content_type: "application/pdf", bytes: [2] }
+    ]
+    let e = parsed(m)?
+    assert subtype_of(e) == "mixed"
+    let parts = parts_of(e)
+    assert parts.len() == 2
+    assert subtype_of(parts[0]) == "related"
+    assert header_of(parts[1], "Content-Disposition").starts_with("attachment")
+}
+
+test "an inline attachment without html is sent as an ordinary attachment" {
+    let m = message()
+    m.attachments = [Attachment { filename: "logo.png", content_type: "image/png", bytes: [1], inline: true }]
+    let e = parsed(m)?
+    assert subtype_of(e) == "mixed"
+    assert parts_of(e).len() == 2
+}
+
+test "finish passes ASCII lines ended by CRLF" {
+    let ok = try finish(std.bytes.of_str("Subject: hi\r\n\r\nbody\r\n"))
+    assert ok.is_ok()
+}
+
+test "finish refuses a bare LF" {
+    let r = try finish(std.bytes.of_str("Subject: hi\nbody\r\n"))
+    assert r.is_err()
+}
+
+test "finish refuses a bare CR" {
+    let r = try finish(std.bytes.of_str("Subject: hi\rbody\r\n"))
+    assert r.is_err()
+}
+
+test "finish refuses a non-ASCII byte" {
+    let r = try finish(std.bytes.of_str("Subject: h\u{e9}\r\n"))
+    assert r.is_err()
+}
+
+test "a body line of a single dot is not sent raw" {
+    let bytes = message_of("Hello", .Some(".\r\n.\r\n")).encode("<id@b.example>", date())?
+    for line in lines_of(bytes) {
+        assert line != "."
+    }
+}
+
+test "no line of the encoded bytes starts with a dot" {
+    let xs = "x".repeat(74)
+    let m = message_of("Hello", .Some(".a\r\n..b\r\n$xs.y")).with_html(vein.html.escape(".z"))
+    for line in lines_of(m.encode("<id@b.example>", date())?) {
+        assert !line.starts_with(".")
+    }
+}
+
+test "a body that starts with dots still reads back the same" {
+    let e = parsed(message_of("Hello", .Some(".\r\n..")))?
+    assert body_of(e) == ".\r\n.."
+}
+
+test "a long body line is broken, and no line passes 76 characters" {
+    let m = message_of("Hello", .Some("y".repeat(5000)))
+    for line in lines_of(m.encode("<id@b.example>", date())?) {
+        assert line.len() <= 76
+    }
+}
+
+test "a bare line feed in a body becomes a line break" {
+    assert body_of(parsed(message_of("Hello", .Some("a\nb\rc")))?) == "a\r\nb\r\nc"
+}
+
+test "every encoded message ends with a line break" {
+    let plain = message().encode("<id@b.example>", date())?
+    assert text_of(plain).ends_with("\r\n")
+    let mixed = message().with_html(vein.html.escape("x")).encode("<id@b.example>", date())?
+    assert text_of(mixed).ends_with("\r\n")
+}
+
+test "a message with no recipient, or past the size limit, is refused" {
+    let none = message()
+    none.to = []
+    assert (try none.encode("<id@b.example>", date())).err() is .Some(.BadAddress { text: "" })
+    let big = message()
+    big.attachments = [Attachment { filename: "big.bin", content_type: "application/octet-stream", bytes: std.Vec.filled(20 * 1024 * 1024, 0u8) }]
+    assert (try big.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "a message with only blind copies is accepted" {
+    let m = message()
+    m.to = []
+    m.bcc = [Address { email: "hidden@b.example" }]
+    assert (try m.encode("<id@b.example>", date())) is .Ok(_)
+}
+
+test "a message just under the size limit is accepted" {
+    let m = message()
+    m.attachments = [Attachment { filename: "big.bin", content_type: "application/octet-stream", bytes: std.Vec.filled(18 * 1024 * 1024, 0u8) }]
+    assert (try m.encode("<id@b.example>", date())) is .Ok(_)
+}
+
+test "a header line longer than SMTP allows is refused" {
+    let m = message_of("s".repeat(2000), .Some("Hi there"))
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "non-ascii names and subjects are encoded words" {
+    let m = message_of("Olá", .Some("Hi there"))
+    m.to = [Address { email: "jose@b.example", name: "José" }]
+    let lines = lines_of(m.encode("<id@b.example>", date())?)
+    let subject_seen = false
+    let to_seen = false
+    for line in lines {
+        if line.starts_with("Subject: ") {
+            subject_seen = true
+            assert line.contains("=?UTF-8?B?")
+        }
+        if line.starts_with("To: ") {
+            to_seen = true
+            assert line.contains("=?UTF-8?B?")
+        }
+    }
+    assert subject_seen
+    assert to_seen
+}
+
+test "an encoded subject reads back as the subject" {
+    assert vein.mime.decode_words(header_of(parsed(message_of("Olá, mundo", .Some("Hi there")))?, "Subject")) == "Olá, mundo"
+}
+
+test "every encoded byte is ascii" {
+    let m = message_of("Olá", .Some("ünïcode"))
+    m.to = [Address { email: "jose@b.example", name: "José" }]
+    for b in m.encode("<id@b.example>", date())? {
+        assert b < 128
+    }
+}
+
+test "ten thousand recipients encode in one pass" {
+    let m = message()
+    let to: Vec<Address> = []
+    for i in 0..10_000 { to.push(Address { email: "user$i@b.example", name: "User $i" }) }
+    m.to = to
+    let bytes = m.encode("<id@b.example>", date())?
+    let e = vein.mime.parse_entity(bytes, vein.mime.Limits { max_header_bytes: 4_000_000 })?
+    assert header_of(e, "To").starts_with("\"User 0\" <user0@b.example>, ")
+}
+
+/// `text` with CR, LF and NUL as spaces, as a decoded encoded word gives them back.
+priv fn spaced(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c == '\r' || c == '\n' || c == 0 { ' ' } else { c })
+    }
+    out.into_str() ?? ""
+}
+
+/// `text` without its leading and trailing spaces and tabs.
+priv fn trimmed(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    let lo: u64 = 0
+    let hi = data.len()
+    while lo < hi && (data[lo] == ' ' || data[lo] == '\t') { lo += 1 }
+    while hi > lo && (data[hi - 1] == ' ' || data[hi - 1] == '\t') { hi -= 1 }
+    text_of(data[lo..hi])
+}
+
+/// `text` without control bytes, so it is a valid display name.
+priv fn without_controls(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c != 127 { out.push_byte(c) }
+    }
+    out.into_str() ?? ""
+}
+
+/// True when every header name of `e` is one of `allowed`, any case.
+priv fn names_within(e: vein.mime.Entity, allowed: [str]) -> bool {
+    for h in e.headers {
+        let found = false
+        for a in allowed {
+            if std.text.eq_ignore_ascii_case(h.name, a) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+test "any subject, names and text body read back, and no header appears unasked" {
+    verify.property(seed: 28, trials: 200) { mut t =>
+        let subject = t.utf8(120)
+        let body = t.utf8(300)
+        let m = message_of(subject, .Some(body.clone()))
+        m.from.name = without_controls(t.utf8(40))
+        m.to = [Address { email: "ada@b.example", name: without_controls(t.utf8(40)) }]
+        let custom = t.ascii(12)
+        m.headers = [Header { name: custom.clone(), value: t.utf8(30) }]
+        let .Ok(bytes) = try m.encode("<id@b.example>", date()) else { return false }
+        let .Ok(e) = try vein.mime.parse_entity(bytes) else { return false }
+        let got = vein.mime.decode_words(header_of(e, "Subject"))
+        let want = spaced(subject)
+        let subject_ok = got == want || got == trimmed(want)
+        let allowed = ["Date", "From", "To", "Subject", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", custom]
+        subject_ok && body_of(e) == text_of(crlf_lines(body)) && names_within(e, allowed)
+    }
+}
+
+test "a text body that grows past the size limit when encoded is refused" {
+    // 10 MB of two-byte characters is 30 MB of quoted-printable.
+    let m = message_of("Hello", .Some("é".repeat(5_000_000)))
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "custom headers alone past the size limit are refused before encoding" {
+    let m = message()
+    let value = "v".repeat(990)
+    m.headers = std.Vec.filled(28_000, Header { name: "X-Pad", value })
+    assert (try m.encode("<id@b.example>", date())).err() is .Some(.TooLarge)
+}
+
+test "a 9 MB plain text body with short lines encodes" {
+    let m = message_of("Hello", .Some("${"x".repeat(70)}\r\n".repeat(128_000)))
+    assert (try m.encode("<id@b.example>", date())) is .Ok(_)
+}

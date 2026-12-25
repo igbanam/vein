@@ -1,0 +1,110 @@
+namespace vein.web
+
+// A model of the flash, checked against the live layers: requests are runs of the actions
+// `set(kind)`, `now(kind)` and `read`, separated by `next_request`. The model expects `read` to
+// answer what the previous request set, then this request's `now` entries; so a message set in
+// request n is seen in request n + 1 and in no other.
+
+@derive(Copy, Eq)
+priv enum FlashAction { Set(u64), Now(u64), Read }
+
+/// A tape's requests, each a run of actions.
+priv fn draw_requests(mut t: std.Tape) -> Vec<Vec<FlashAction>> {
+    let requests: Vec<Vec<FlashAction>> = []
+    let count = t.uint_span(1, 6)
+    for r in 0..count {
+        let actions: Vec<FlashAction> = []
+        let steps = t.uint_span(0, 6)
+        for a in 0..steps {
+            let kind = t.uint_span(0, 2)
+            let action: FlashAction = match t.uint_span(0, 2) {
+                0 => .Set(kind)
+                1 => .Now(kind)
+                _ => .Read
+            }
+            actions.push(action)
+        }
+        requests.push(actions)
+    }
+    requests
+}
+
+/// Runs the requests against the live layers, carrying the cookies between them; true when every
+/// `read` answered what the model expects.
+priv fn flash_matches_model(requests: [Vec<FlashAction>]) -> bool
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
+{
+    let jar: Vec<(str, str)> = []
+    let arrived: Vec<(str, str)> = []
+    let ok = true
+    let r: u64 = 0
+    for actions in requests {
+        let next: Vec<(str, str)> = []
+        let here: Vec<(str, str)> = []
+        let v = Visit.open(get("/", cookie_header(jar)), Config {})
+        let seen = provide { Flash.Live(v.share()) } { run_actions(actions, r, mut next, mut here, arrived) }
+        let closed = close_visit(move v, Config {})
+        ok = ok && seen
+        jar = carry(jar, closed.set_cookies)
+        arrived = next
+        r += 1
+    }
+    ok
+}
+
+/// One request's actions; true when every `read` matched `arrived` then `here`.
+priv fn run_actions(actions: [FlashAction], r: u64, mut next: Vec<(str, str)>, mut here: Vec<(str, str)>, arrived: [(str, str)]) -> bool
+    needs { Flash }
+{
+    let ok = true
+    let i: u64 = 0
+    for action in actions {
+        let message = "m$r-$i"
+        match action {
+            .Set(k) => {
+                let kind = flash_kind(k)
+                Flash.set(kind, message.clone())
+                next.push((kind, message))
+            }
+            .Now(k) => {
+                let kind = flash_kind(k)
+                Flash.now(kind, message.clone())
+                here.push((kind, message))
+            }
+            .Read => {
+                let expected: Vec<(str, str)> = []
+                for p in arrived { expected.push(p.clone()) }
+                for p in here { expected.push(p.clone()) }
+                ok = ok && Flash.messages() == expected
+            }
+        }
+        i += 1
+    }
+    ok && Flash.messages().len() == arrived.len() + here.len()
+}
+
+priv fn flash_kind(k: u64) -> str {
+    match k {
+        0 => "notice"
+        1 => "alert"
+        _ => "info"
+    }
+}
+
+test "a flash message is seen in the request after the one that set it, and in no other" {
+    verify.property(verify.TrialOptions { seed: 22, trials: 200 }) { mut t =>
+        let requests = draw_requests(mut t)
+        provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+            flash_matches_model(requests)
+        }
+    }
+}
+
+test "the flash model holds over the cache store too" {
+    verify.property(verify.TrialOptions { seed: 23, trials: 100 }) { mut t =>
+        let requests = draw_requests(mut t)
+        provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, vein.cache.Store.Memory(vein.cache.Config {}), SessionStore.Cache } {
+            flash_matches_model(requests)
+        }
+    }
+}

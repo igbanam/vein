@@ -32,10 +32,17 @@ pub fn site_router() -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
-/// The root layer: registers catch-all routes and dispatches each request through `site_router`.
-/// Omitted until their work packages land: `vein.web.before_routing` (WP-23), `vein.web.Visit`
-/// and the request layers it feeds (WP-22), `vein.web.finish` (WP-23).
-pub layer Site.Web: http.App needs { sql.Db } fails { http.RouteConflict } {
+/// The root layer: answers what needs no routing (`before_routing`, finished by `finish_early`:
+/// security headers and the request log), opens the visit, provides
+/// the request layers and the controllers for this one request, dispatches through
+/// `site_router`, and finishes the reply (cookies, security headers, error pages, the log).
+pub layer Site.Web(config: vein.web.Config): http.App
+    needs {
+        vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
+        sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+    }
+    fails { http.RouteConflict }
+{
     let router: http.Router = site_router()?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -43,9 +50,17 @@ pub layer Site.Web: http.App needs { sql.Db } fails { http.RouteConflict } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        // omitted: vein.web.before_routing (WP-23)
-        // omitted: vein.web.Visit and its request layers (WP-22)
+        if vein.web.before_routing(mut req, config) is .Some(early) { return vein.web.finish_early(req, early, config) }
+        let visit = vein.web.Visit.open(req, config)
+        if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
+            vein.web.Session.Live(visit.share()),
+            vein.web.Flash.Live(visit.share()),
+            vein.web.Cookies.Live(visit.share()),
+            vein.web.Csrf.Live(visit.share()),
+            vein.web.Current.Live(visit.share()),
+            vein.i18n.Locale.Fixed(visit.locale()),
+            sql.QueryBudget(config.query_budget),
             // vein:controllers
             Posts.Live,
             Site.Live,
@@ -53,7 +68,6 @@ pub layer Site.Web: http.App needs { sql.Db } fails { http.RouteConflict } {
         } {
             http.dispatch(router, mut req)
         }
-        // omitted: vein.web.finish (WP-23)
-        reply
+        vein.web.finish(move visit, move reply, config)
     }
 }

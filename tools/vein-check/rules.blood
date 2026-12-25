@@ -42,7 +42,7 @@ pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Fi
     let row: Option<Allowed> = .None
     for r in table {
         if r.name == name {
-            row = .Some(Allowed { name: r.name.clone(), folder: r.folder.clone(), caps: r.caps.clone(), vein_deps: r.vein_deps.clone(), first_party: r.first_party.clone() })
+            row = .Some(Allowed { name: r.name.clone(), folder: r.folder.clone(), caps: r.caps.clone(), vein_deps: r.vein_deps.clone(), first_party: r.first_party.clone(), test_first_party: r.test_first_party.clone(), test_caps: r.test_caps.clone() })
         }
     }
     let folder = folder_of(path)
@@ -59,6 +59,11 @@ pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Fi
         } else {
             out.push(finding(.Capability, path, "package $name has no caps list; contracts 1 sets its ceiling"))
         }
+        for cap in manifest.test_caps {
+            if !r.caps.contains(cap.clone()) && !r.test_caps.contains(cap.clone()) {
+                out.push(finding(.Capability, path, "package $name declares .$cap in test_caps, above its ceiling and its test allowance in contracts 1"))
+            }
+        }
     } else if path.starts_with("pkg/") || path.starts_with("apps/") {
         out.push(finding(.UndeclaredDep, path, "package $name has no row in contracts 1"))
     }
@@ -72,9 +77,9 @@ pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Fi
 }
 
 /// Checks one entry of `deps` (or of `test_deps` when `as_test`) of package `name`. `verify` is
-/// approved only as a test dependency (design 5), and as one it is allowed for every package
-/// without a contracts-1 entry; every other test dependency is held to the same rules as a
-/// dependency.
+/// approved only as a test dependency (design 5), and as one it is allowed for every package;
+/// every other test dependency is held to the same rules as a dependency, plus the row's
+/// `test_first_party` list (`sql.sqlite` for `vein.record` and `vein.job`).
 priv fn check_dep(path: str, name: str, dep: ManifestDep, row: Option<Allowed>, as_test: bool) -> Vec<Finding> {
     let out: Vec<Finding> = []
     let approved = approved_first_party()
@@ -98,7 +103,11 @@ priv fn check_dep(path: str, name: str, dep: ManifestDep, row: Option<Allowed>, 
         out.push(finding(.UnapprovedPackage, path, "$dep_name is neither a Vein package nor first-party"))
     }
     if row is .Some(r) {
-        let listed = if is_vein(dep_name) { r.vein_deps.contains(dep_name.clone()) } else { r.first_party.contains(dep_name.clone()) }
+        let listed = if is_vein(dep_name) {
+            r.vein_deps.contains(dep_name.clone())
+        } else {
+            r.first_party.contains(dep_name.clone()) || (as_test && r.test_first_party.contains(dep_name.clone()))
+        }
         if !listed {
             out.push(finding(.UndeclaredDep, path, "$name may not depend on $dep_name, contracts 1"))
         }
@@ -136,7 +145,8 @@ pub fn check_file_name(path: str) -> Vec<Finding> {
 /// That is any `std.crypto` function not on the unkeyed list, and the keyed `std.hash` BLAKE3
 /// modes. A use is a call (`name(`) or the function named as a value (`let f = std.crypto.name`);
 /// a capitalised last segment with no call is a type name (`std.crypto.AeadError`) and is left
-/// alone. Comment lines are skipped.
+/// alone. Comment lines are skipped. The one exception is `std.crypto.SipKey.random`, which
+/// seeds a HashDoS-safe map and protects no data (W2-18).
 pub fn check_source(path: str, text: str) -> Vec<Finding> {
     let out: Vec<Finding> = []
     if path.starts_with("pkg/vein/crypto/") { return out }
@@ -149,7 +159,9 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
         for prefix in ["std.crypto.", "std.hash."] {
             for used in uses_after(line, prefix) {
                 let keyed = if prefix == "std.crypto." { !unkeyed.contains(used.clone()) } else { keyed_hash.contains(used.clone()) }
-                if keyed {
+                // `SipKey.random` seeds a HashDoS-safe map (`std.SecureMap`); it protects no data,
+                // so it is allowed anywhere. `SipKey.from_bytes` and the rest stay flagged (W2-18).
+                if keyed && !(prefix == "std.crypto." && used == "SipKey.random") {
                     out.push(finding(.KeyedCrypto, path, "line $line_no uses $prefix$used; keyed crypto belongs in vein.crypto"))
                 }
             }

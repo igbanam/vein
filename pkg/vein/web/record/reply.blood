@@ -3,10 +3,150 @@ namespace vein.web.record
 /// The response for an action's outcome. On failure: logs the error with the request id and
 /// answers NotFound 404, Invalid 422, Stale 409, anything else 500, as HTML or JSON by the
 /// request's format; a diagnostic page when `Current.diagnostics()`.
-// pending: WP-2C
+///
+/// `Ok(r)` is `r`, untouched and unlogged. A failure logs one `Error` record on `vein.error`
+/// with `request_id`, `route` (the path) and `error`: the variant's name (`Database.<variant>`
+/// for a database failure). No value, SQL text or field content is logged or answered.
+/// A `Json` request gets `{"status":n,"code":"...","message":"..."}`, plus `"errors"` by field
+/// and kind key for `Invalid`. Any other format gets an empty body, so `finish` supplies the
+/// app's page, unless diagnostics are on: then an escaped HTML page naming the variant, the
+/// request id, the method and the path, and for `Invalid` the fields and kind keys. The page
+/// shows no header, parameter, cookie or client address.
 pub fn reply(move outcome: Result<http.Response, vein.record.Error>) -> http.Response
     needs { std.Log, vein.web.Current }
 {
-    assert false
-    http.Response.text(500, "")
+    match outcome {
+        .Ok(r) => r
+        .Err(e) => failed(e)
+    }
+}
+
+/// The response for a failure, logged once.
+priv fn failed(e: vein.record.Error) -> http.Response needs { std.Log, vein.web.Current } {
+    let name = variant_name(e)
+    let request_id = vein.web.Current.request_id()
+    let route = vein.web.Current.path()
+    std.Log.log(.Error, "vein.error", "record failure", [
+        .Str("request_id", request_id),
+        .Str("route", route),
+        .Str("error", name),
+    ])
+    let status = status_of(e)
+    if vein.web.Current.format() == .Json {
+        return json_reply(status, e)
+    }
+    if vein.web.Current.diagnostics() {
+        return vein.web.html(status, diagnostic_page(name, status, e))
+    }
+    http.Response.text(status, "")
+}
+
+/// NotFound 404, Invalid 422, Stale 409, anything else 500.
+priv fn status_of(e: vein.record.Error) -> u16 {
+    match e {
+        .NotFound => 404
+        .Invalid(_) => 422
+        .Stale => 409
+        _ => 500
+    }
+}
+
+/// The JSON `code` for a failure.
+priv fn code_of(e: vein.record.Error) -> str {
+    match e {
+        .NotFound => "not_found"
+        .Invalid(_) => "invalid"
+        .Stale => "stale"
+        _ => "internal_error"
+    }
+}
+
+/// The JSON `message` for a failure: fixed text, never a value.
+priv fn message_of(e: vein.record.Error) -> str {
+    match e {
+        .NotFound => "The record was not found."
+        .Invalid(_) => "The record is invalid."
+        .Stale => "The record was changed by someone else."
+        _ => "Something went wrong."
+    }
+}
+
+/// The variant's name, `Database.<sql variant>` for a database failure; never a payload.
+priv fn variant_name(e: vein.record.Error) -> str {
+    match e {
+        .NotFound => "NotFound"
+        .Invalid(_) => "Invalid"
+        .Stale => "Stale"
+        .Irreversible { .. } => "Irreversible"
+        .SchemaMismatch { .. } => "SchemaMismatch"
+        .Database(s) => "Database.${sql_name(s)}"
+    }
+}
+
+/// The `sql.Error` variant's name; `Syntax` and `MigrationMismatch` drop their payloads.
+priv fn sql_name(e: sql.Error) -> str {
+    match e {
+        .Connection => "Connection"
+        .Busy => "Busy"
+        .Timeout => "Timeout"
+        .UniqueViolation => "UniqueViolation"
+        .ForeignKeyViolation => "ForeignKeyViolation"
+        .Constraint => "Constraint"
+        .Syntax { .. } => "Syntax"
+        .NotFound => "NotFound"
+        .Decode => "Decode"
+        .Transaction => "Transaction"
+        .MigrationMismatch { .. } => "MigrationMismatch"
+        .Usage => "Usage"
+        .Internal => "Internal"
+    }
+}
+
+/// `{"status":n,"code":"...","message":"..."}`, with `"errors"` by field for `Invalid`.
+priv fn json_reply(status: u16, e: vein.record.Error) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":$status,\"code\":")
+    std.json.push_str(mut out, code_of(e))
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message_of(e))
+    if e is .Invalid(errors) {
+        out.push_str(",\"errors\":")
+        push_errors(mut out, errors)
+    }
+    out.push_str("}")
+    http.Response {
+        status
+        content_type: "application/json"
+        headers: ""
+        body: http.Body.Text(out.into_str_lossy())
+    }
+}
+
+/// `{"<field>":["<kind key>",...],...}`, fields in the order they first failed.
+priv fn push_errors(mut out: std.bytes.Bytes, errors: vein.model.Errors) {
+    out.push_str("{")
+    let first = true
+    for field in fields_of(errors) {
+        if !first { out.push_str(",") }
+        first = false
+        std.json.push_str(mut out, field)
+        out.push_str(":[")
+        let first_kind = true
+        for kind in errors.on(field) {
+            if !first_kind { out.push_str(",") }
+            first_kind = false
+            std.json.push_str(mut out, kind.key())
+        }
+        out.push_str("]")
+    }
+    out.push_str("}")
+}
+
+/// Each field with an issue, once, in the order it first failed.
+priv fn fields_of(errors: vein.model.Errors) -> Vec<str> {
+    let seen: Vec<str> = []
+    for issue in errors.items() {
+        if !seen.contains(issue.field) { seen.push(issue.field.clone()) }
+    }
+    seen
 }
