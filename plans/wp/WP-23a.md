@@ -105,3 +105,13 @@ after each run).
 
 - HSTS when `force_tls` is set (design 9.8): a header on every response, so `finish` (WP-23b).
 - `Last-Modified` on `fresh`'s 304.
+
+## Fix round 1
+
+- **W2-22 (lead ruling):** a public file under `assets/` named `<stem>-<16 lowercase hex>.<ext>` is served `Cache-Control: public, max-age=31536000, immutable`, passed through `FileOptions.cache_control` (no header overwrite). Every other public file keeps `no-cache`.
+- `tls_redirect`: 400 unless the path starts with `/` (`*`). The parser turns absolute-form targets into paths, so only `*` is reachable; tested through `OPTIONS *`.
+- `host_listed`: `.example.com` no longer lists `..example.com` (`under_suffix`).
+- Comments on the `..` rule (`paths.blood`) and the `@` check (`responses.blood`): kept as second guards.
+- Docs: `redirect` (other port counts as this site), `rate_limit` (`key` is a program constant), `Config.hosts` (no port; `.well-known/` goes through a route).
+- Fuzz property test: half the draws use `hosts: []` and `force_tls: false`; seed kept.
+- Mutation: immutable branch forced to `no-cache` fails "a public file named by its digest under assets is cached for a year"; TLS path check removed fails "a target that is not a path is not redirected to a location".
