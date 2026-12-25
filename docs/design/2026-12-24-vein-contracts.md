@@ -589,9 +589,17 @@ pub struct ModelAttrs {
 /// Row metadata beyond `sql.Table`. Requires `Self: sql.Table + sql.Row`.
 @deriver(vein.record.derive_model, attrs: vein.record.ModelAttrs,
          outputs: ["default", "fn {T}.all", "fn {T}.require"])
-// Ruling P76: `fn {T}.all` and `fn {T}.require` are probed first (S5c left parameters, `fails` and
-// generic returns unverified); if the deriver refuses them they leave `outputs` and the generator
-// writes them as one-line functions. This section is then amended.
+// Ruling P76: the probe passed; `fn {T}.all` and `fn {T}.require` are derived.
+//
+// Rulings from the wave 2a final review:
+// - W2-34: `Time.from_val` also reads a canonical decimal `.Text`, so a TEXT-typed column never
+//   makes rows unreadable. `check_schema` cannot see `Model` bounds, so the generator owns the
+//   `@sql.Table(sql_type: "BIGINT")` attribute on `Time` fields; the deriver does not refuse a
+//   missing one.
+// - W2-35: `migrate` detects a pending migration older than the newest applied one and fails
+//   `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older than the newest
+//   applied" }` with the version named; `migrate` and `pending` say so.
+// - W2-36: `lock_version` is BIGINT on PostgreSQL; `Column.Integer` stays INTEGER.
 pub trait Model {
     fn id(x: Self) -> i64
     fn has_timestamps() -> bool
@@ -829,6 +837,23 @@ pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Resp
 /// Cookies, security headers, error pages, ETag, compression, the request log record.
 pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> http.Response
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Fs, std.Log, SessionStore }
+/// The tail of the pipeline for a reply `before_routing` returned (ruling W2-32): the security
+/// headers (nosniff, Referrer-Policy, X-Frame-Options, X-Request-Id, HSTS when secure and
+/// `force_tls`, a CSP for HTML with the nonce source removed) and one `vein.web.request` log
+/// record. No cookies, no session, no error page.
+/// Needs `std.sys.Clock` and `std.Log` (plus `std.sys.Random` if the fixer needed it; the merge reconciles).
+pub fn finish_early(req: http.Request, move reply: http.Response, config: Config) -> http.Response
+    needs { std.sys.Clock, std.Log }
+// Rulings from the wave 2a final review:
+// - W2-23: `finish` also fills a bare 409 (the bridge answers `Stale` with an empty HTML body): JSON
+//   code `conflict`, else `<public_dir>/409.html`, else the built-in page.
+// - W2-31: `serve` logs `Warn` at start when `force_tls` is on and `trusted_proxies` is empty (every
+//   request would redirect); health probes must come through the proxy.
+// - W2-38: the visit's replies get `Cache-Control: private, no-cache` when they set none; a body
+//   over `max_bytes` is refused 413 by `Visit.refusal` before the CSRF 422.
+// - Immutable assets (W2-22): a file whose last path segment is `<stem>-<16 lowercase hex>[.<ext>]`
+//   under `assets/` gets the one-year immutable `Cache-Control`; nested folders and extensionless
+//   names match too.
 
 // The names the pipeline, the view helpers and the test browser share (ruling P80).
 pub const CSRF_FIELD: str = "authenticity_token"
@@ -1157,12 +1182,16 @@ pub struct WorkerConfig {
     pub poll: std.time.Duration = std.time.seconds(1)
     pub shutdown: std.time.Duration = std.time.seconds(25)
 }
-/// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`.
+/// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`. A failing job
+/// is retried first (ruling W2-15), and then its failure `E` ends `work`; `work` also returns on a
+/// queue error (`Error`). The caller restarts it: the generated `jobs work` does, with back-off
+/// for `Error.Database`.
 pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
     needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
 /// Claims one job on `queues` and runs it; false when there was none (ruling P82). A failure of
-/// `run` retries the job first, then passes through. `work` loops over it (catching `E`);
+/// `run` retries the job first, then passes through (ruling W2-15). `work` loops over it and a
+/// failure of `run`, after the retry is recorded, ends `work`; the caller restarts it.
 /// `vein.testing.run_jobs` loops it until false. `Steps` has private fields, so only this package
 /// can build the value `run` takes.
 pub fn perform_next<J: std.Json>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
@@ -1371,7 +1400,7 @@ all file I/O.
 
 | Target | Level | Fields |
 |---|---|---|
-| `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered) |
+| `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered); also written by `finish_early` for early replies (W2-32) |
 | `vein.record.query` | Debug | `sql`, `duration_ms`, `rows` |
 | `vein.job.enqueue` | Info | `job`, `queue`, `id`, `run_at` |
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
