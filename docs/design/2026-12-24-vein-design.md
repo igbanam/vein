@@ -42,7 +42,7 @@ not how its source is written, and we write our own code, tests and documentatio
 
 | # | Goal |
 |---|---|
-| G1 | `vein` is a compiled binary with no runtime other than the Blood toolchain it drives. It ships with a small read-only data folder beside it (the vendored scripts and static page templates), the way `blood` ships with its `std-store`. |
+| G1 | `vein` is a compiled, self-contained binary with no runtime other than the Blood toolchain it drives. There is no data folder: everything `vein new` and `vein generate` write is text inside `vein.gen`, and the vendored scripts, when WP-30 adds them, are embedded as text constants checked against `vendor/hotwire/SHA256SUMS` (ruling P92). |
 | G2 | A generated app is a single compiled binary: web server, job worker and admin commands. |
 | G3 | Cover the Rails 8.1 component set (section 9 and the parity matrix in section 12), phased. |
 | G4 | Blood conventions win: the style guide, the Lexicon, effects in signatures, zero `unsafe`. |
@@ -137,7 +137,7 @@ Rejected.
 | D6 | The toolchain is Blood 0.0.22. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
 | D7 | Development includes a part that, on a trigger, looks through what changed in Blood and adjusts Vein accordingly. It is repository tooling, not part of the framework apps use (section 10.8). |
 | D8 | There is an owner checkpoint after every wave. |
-| D9 | Vein is unpublished for now. This folder is renamed from `blood-rails` to `vein` once design and planning are finished, and a GitHub repository is created later; the owner will say when. Until then apps reach Vein through `--vein-path`. |
+| D9 | Vein is published at https://github.com/igbanam/vein (owner, 2026-12-25; the folder was renamed from `blood-rails` to `vein` the same day). Apps fetch it by tag or commit as `.Git` dependencies, so an app developer needs no checkout of Vein or Blood. `--vein-path` is a contributor option (ruling P85). The owner pushes `release` and tags; agents never push. |
 | D11 | Views are template files by default: `app/views/<folder>/<name>.html.vein`, compiled by `vein` into view functions before the build. Writing a view directly as a Blood function stays allowed. Both forms use the same escaping engine. |
 | D12 | `vein new --api` produces an API-only app meant to sit behind a separate frontend (section 9.18). |
 | D10 | The defaults proposed for the other open items stand: no Rails install as a test oracle; MIT licence; at most three strong implementers at once; the first work package downloads the Turbo and Stimulus builds and shows the owner version, source and checksum before committing; no real PostgreSQL, SMTP or S3 endpoint is assumed for gates. |
@@ -153,6 +153,7 @@ Anything not on this list is a decision point: stop and ask the owner.
 | Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256 |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
 | Generated text | Dockerfile, Kamal `deploy.yml`, CI config |
+| Vein itself, in generated apps | `.Git { url: "https://github.com/igbanam/vein.git", tag \| rev, path: "pkg/vein/<x>" }` (D9); never inside the Vein workspace |
 | Forbidden without a new decision | any `.Git` dependency other than Vein itself, any `ffi` block or `allow_ffi`, any C source, any other JavaScript, any network download during build or generation |
 
 A tool in the repository (`tools/vein-check`, written in Blood) reads every `package.blood` and
@@ -1022,7 +1023,7 @@ file without `--force`.
 
 | Command | Does |
 |---|---|
-| `vein new NAME [--database sqlite\|postgresql] [--api] [--vein-path DIR]` | Writes a complete app that builds and passes its tests. |
+| `vein new NAME [--database sqlite\|postgresql] [--api] [--vein-tag TAG \| --vein-rev SHA \| --vein-path DIR] [--force]` | Writes a complete app that builds and passes its tests, then runs `blood pkg lock` in it. |
 | `vein generate model\|controller\|scaffold\|resource\|migration\|job\|mailer\|channel\|authentication ...` | Writes source and edits anchors. Field syntax is `name:type` with Blood type names. |
 | `vein dev` | Polls sources and templates, regenerates views, rebuilds with `blood build --dev`, restarts the app, rebuilds assets. |
 | `vein build [--embed]` | Generates `gen/` (views first), builds assets, runs `blood build` for a release binary. |
@@ -1030,7 +1031,7 @@ file without `--force`.
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
 | `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
-| `vein routes`, `vein about` | Prints the route table from `Site.contract()`; prints versions. |
+| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
 | `vein assets build\|clean` | Section 9.9. |
 | `vein credentials edit\|show` | Section 9.1. |
 | `vein ci` | Runs the steps in `config/ci.toml` in order and reports each (Rails 8.1 local CI). |
@@ -1038,17 +1039,50 @@ file without `--force`.
 `vein generate authentication` writes a sessions controller, a user model with an Argon2id
 password, a password-reset mailer with signed expiring tokens, and rate limiting on sign-in.
 
-The central acceptance test is a Blood tool, `tools/vein-accept`. In a temporary folder it runs
-`vein new blog --vein-path <workspace>`, `vein generate scaffold Post title:str body:str`,
+The central acceptance test is a Blood tool, `tools/vein-accept`. In a temporary folder outside
+the workspace it runs `vein new blog`, `vein generate scaffold Post title:str body:str`,
 `vein db migrate`, `vein check`, `vein test` and `vein build`, then starts the built binary on
-an ephemeral loopback port, requests `GET /posts`, and stops it. It uses the local package
-cache with `--offline`, so it needs no network once WP-00 has fetched the first-party packages.
-The trunk verifier runs it after every merge from the end of wave 2. It is the one place a real
-(loopback) port is opened.
+a loopback port, requests `GET /posts` and `GET /up`, and stops it with `SIGTERM`; then the same
+for `vein new blogapi --api`. It is the one place a real (loopback) port is opened. It has two
+modes (ruling P95):
 
-Until Vein is published (decision D9), apps reach it through `--vein-path`, which writes
-local path dependencies. The vendored scripts and static page templates are read from the data
-folder beside the `vein` binary, or from the workspace when run from source.
+- Default (gate 8; the trunk verifier runs it after every merge from wave 2b on): `vein new` gets
+  `--vein-path <workspace>`, so the app uses a `Local` source at the workspace's committed `HEAD`.
+  Agents never push, so this is all a per-merge gate can see.
+- `--published (--vein-rev SHA | --vein-tag TAG)`: the same flow with the default `Git` source on
+  GitHub (network). The owner runs it after pushing, at the wave checkpoint; agents record it as
+  blocked until then.
+
+**Where an app finds Vein (ruling P85).** A generated app names every Vein package as a `.Git`
+dependency on `https://github.com/igbanam/vein.git` at a tag (`v<version>`, the default) or a
+commit (`--vein-rev SHA`), with `path: "pkg/vein/<x>"` and the `Grant` per indirect package that
+Blood requires; `vein.gen` derives the grants from its copy of the contracts 1 graph (P87).
+`--vein-path DIR` is for contributors: a target inside `DIR`'s workspace becomes a member
+(`Workspace`: name-only dependencies, no grants, as `examples/blog`); any other target gets a
+`Local` source, a `file://DIR` Git URL at the commit `git -C DIR rev-parse HEAD` names (a dirty tree
+is not seen; the printed line says the app builds against that commit). `blood` accepts `file://`
+sources only with `BLOOD_PKG_ALLOW_LOCAL=1`, which the `vein` tool sets on its own `blood` children
+for a `Local` app (P86). `--vein-tag`, `--vein-rev` and `--vein-path` are mutually exclusive.
+`vein new` then runs `blood pkg lock` (P94); a failing lock leaves the files and prints the command
+to retry, and for a tag that `--vein-rev` pins a commit instead.
+
+**Installing `vein` (ruling P93).** Until WP-44 ships prebuilt binaries, `vein` is built from a
+two-file host package, because only a root package's `main` may provide `std.sys.Host`:
+
+```text
+mkdir vein-host && cd vein-host
+# package.blood: Package { name: "veinhost", entry: "veinhost.main", src: ".", toolchain: "0.0.22",
+#   caps: [.Fs, .Env, .Process, .Stdio, .Tty, .Clock, .Random] }
+# main.blood:
+#   namespace veinhost
+#   pub fn main() -> u8 { provide { std.sys.Host } { veincli.run(std.os.args()) } }
+blood pkg add https://github.com/igbanam/vein.git --name veincli --tag v<version> --path apps/vein
+# add the grants that command prints to package.blood, then:
+blood build veinhost.main --release -o vein
+```
+
+`veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides `std.sys.Host`
+and calls it.
 
 ### 9.17 Deployment
 
@@ -1362,7 +1396,7 @@ D10 in section 5. Three things remain open, and none blocks the first two waves.
 | # | Question | Until answered |
 |---|---|---|
 | O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Left out. The lead raises it when wave 3 reaches those features. |
-| O6 | The Git remote and tag apps fetch Vein from. | Apps use `--vein-path`. The generated Dockerfile copies a binary built outside the image, because a Docker build cannot see a local path dependency. The owner will say when the repository exists. |
+| O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
 | O7 | A spend or time limit for the run. | None is assumed. The per-wave checkpoint (D8) is where the owner can stop or redirect. |
 
 Approving this design approves calls C1 to C23 as written, unless you name ones to change.
