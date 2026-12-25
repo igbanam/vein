@@ -123,3 +123,29 @@ Each guard removed alone; the named test failed; restored.
   requires a random key; `SipKey.from_bytes` is flagged the same way and `vein.crypto` offers no
   SipHash key. A hash-flooding seed protects a map, never data; adding `SipKey.random` to the
   allowed list (or a `vein.crypto` helper) clears it. Left for the lead's ruling.
+
+## Fix round 1
+
+Lead rulings (binding):
+
+- **W2-18:** `tools/vein-check` allows exactly `std.crypto.SipKey.random` outside
+  `pkg/vein/crypto/`: it seeds a HashDoS-safe map and protects no data. `SipKey.from_bytes` and
+  every other keyed symbol stay flagged.
+- **W2-19:** a unique violation is attributed only when a lookup confirms it, for one declared
+  field or several; none confirmed is `Database(.UniqueViolation)`. `patch` uses the columns and
+  values the patch sets. Best-effort: the lookups run after the failed statement.
+- **W2-20:** `increment` never stores an out-of-range value: `AND "col" <= ?` (`>= ?` for a
+  negative `by`) bound to the extreme, then one existence probe decides `Constraint` or
+  `NotFound`; `by == i64.MIN` is `Constraint` without a statement. Both dialects behave alike.
+
+Changes:
+
+1. `tools/vein-check/rules.blood`: the `SipKey.random` exception, with a doc line and two tests.
+2. `writes.blood` `taken`: always confirms with `value_exists`; `patch` reads its set columns and
+   values from `Update.build(.Sqlite)` of the patch alone (`patched_taken`) and excludes its own row.
+3. `writes.blood` `increment`/`render_increment`: bound guard, `render_row_exists` probe, docs.
+4. Test: `patch` at `lock_version == i64.MAX` is `Database(.Constraint)`.
+5. `associations.blood` `preload`: reserves at most `min(parent_ids.len(), 1000)` entries.
+6. `taken`: `values[at]` and `at + 1` replaced by checked `get_view` over `0..len`.
+7. Doc: an empty patch on a locked model answers `require(id)` with no version check (test added).
+8. Re-recorded the `increment` conformance rows (SQL text, parameters, probe) on both dialects.

@@ -11,12 +11,15 @@ namespace vein.record
 /// here. When the model has timestamps, `created_at` and `updated_at` are both one `Time.now()`;
 /// when it has a lock, `lock_version` is 0.
 ///
-/// A unique violation becomes `Invalid` with `Taken` (ruling P74): with one declared unique
-/// index, on its field; with several, on each declared field whose value, as the draft gives it,
-/// already exists (one indexed lookup per field); with none found, `Database(.UniqueViolation)`.
-/// The declared indexes are the table's unique indexes (read from the database on this failure
-/// path) that `Model.unique_field` names. If those reads fail, for example inside a PostgreSQL
-/// transaction the violation aborted, the answer is `Database(.UniqueViolation)`.
+/// A unique violation becomes `Invalid` with `Taken` (rulings P74, W2-19): on each declared
+/// field whose value, as the draft gives it, a lookup finds in the table (one indexed lookup per
+/// declared field); with none found, `Database(.UniqueViolation)`. The declared indexes are the
+/// table's unique indexes (read from the database on this failure path) that `Model.unique_field`
+/// names. The attribution is best-effort: the lookups run after the failed statement and can
+/// disagree with it under concurrency, and a violation of an undeclared index, or of a
+/// composite index declared as one field, can blame that field. If a read fails, for example
+/// inside a PostgreSQL transaction the violation aborted, the answer is
+/// `Database(.UniqueViolation)`.
 ///
 /// `create` does not call `vein.model.Normalize` (the bound has none); the generated `T.create`
 /// normalises before it calls this.
@@ -43,7 +46,7 @@ pub fn create<T: Model + sql.Table + sql.Row, D: Draft + vein.model.Validate>(mo
     }
     let q = render_insert<T>(columns, values)
     q.returning_one<T>() catch {
-        sql.Error.UniqueViolation => fail taken<T>(columns, values),
+        sql.Error.UniqueViolation => fail taken<T>(columns, values, .None),
         e => fail Error.Database(e),
     }
 }
@@ -53,16 +56,18 @@ pub fn create<T: Model + sql.Table + sql.Row, D: Draft + vein.model.Validate>(mo
 ///
 /// An invalid patch is `Invalid(errors)` and nothing is written. A patch that writes `id`,
 /// `created_at`, `updated_at` or `lock_version` is `Database(.Usage)`. An empty patch writes
-/// nothing and answers `require(id)`. Otherwise `updated_at` is set to `Time.now()` when the
+/// nothing and answers `require(id)`: a current read, with no version check, since nothing is
+/// written (so a stale row answers the current one). Otherwise `updated_at` is set to `Time.now()` when the
 /// model has timestamps, and with a lock the statement sets `lock_version` to the row's version
 /// plus one under `WHERE id = ? AND lock_version = ?` (the row's version), so of two patches
 /// from the same version only the first writes. No row back is `Stale` for a model with a lock
 /// (the row changed or went away since it was read) and `NotFound` without. A row at version
 /// `std.i64.MAX` cannot be patched: `Database(.Constraint)`.
 ///
-/// A unique violation follows P74 as in `create`, but `patch` has no column list: with one
-/// declared unique index it is `Invalid` with `Taken` on that field; with several it is
-/// `Database(.UniqueViolation)`.
+/// A unique violation follows W2-19 as in `create`, with the columns and values the patch sets
+/// (read from the patch, not the row): `Invalid` with `Taken` on each declared field the patch
+/// sets whose value another row holds (the patched row itself is excluded); with none found,
+/// `Database(.UniqueViolation)`. The attribution is best-effort as in `create`.
 pub fn patch<T: Model + sql.Table + sql.Row, P: sql.Patch + vein.model.Validate>(row: T, move changes: P) -> T
     needs { sql.Db, std.sys.Clock } fails { Error } {
     validated(changes)?
@@ -88,7 +93,7 @@ pub fn patch<T: Model + sql.Table + sql.Row, P: sql.Patch + vein.model.Validate>
         db_value(try u.where_eq("lock_version", sql.Val.Int(version)))?
     }
     let stored: Option<T> = u.returning_opt<T>() catch {
-        sql.Error.UniqueViolation => fail taken<T>([], []),
+        sql.Error.UniqueViolation => fail patched_taken<T, P>(changes, id),
         e => fail Error.Database(e),
     }
     match move stored {
@@ -135,18 +140,32 @@ pub fn touch<T: Model + sql.Table>(id: i64) needs { sql.Db, std.sys.Clock } fail
 
 /// Atomic `SET column = column + by`.
 ///
-/// One `UPDATE ... SET "column" = "column" + ? WHERE id = ?`; it changes neither `updated_at`
-/// nor `lock_version`. A column of another table, the primary key or a managed column
-/// (`created_at`, `updated_at`, `lock_version`) is `Database(.Usage)`; no such row is
-/// `NotFound`. The sum is the database's: past the 64-bit range PostgreSQL refuses it and
-/// SQLite stores a real, which then reads back as `Database(.Decode)`.
+/// One `UPDATE ... SET "column" = "column" + ? WHERE id = ? AND "column" <= ?` (`>= ?` for a
+/// negative `by`), bound to the largest (smallest) value that stays in the 64-bit range; it
+/// changes neither `updated_at` nor `lock_version`. A column of another table, the primary key
+/// or a managed column (`created_at`, `updated_at`, `lock_version`) is `Database(.Usage)`. When
+/// no row changes, one probe `SELECT 1 ... WHERE id = ?` decides: the row exists, so the sum
+/// would leave the range, `Database(.Constraint)` and nothing is stored (both dialects); no such
+/// row, `NotFound`. `by == std.i64.MIN` is `Database(.Constraint)` with no statement.
 pub fn increment<T: Model + sql.Table>(id: i64, column: sql.Col<i64>, by: i64) needs { sql.Db } fails { Error } {
     let name = column.name()
     if column.table() != sql.Table.table_name<T>() || is_managed(name) || name == sql.Table.pk_column<T>() {
         fail Error.Database(sql.Error.Usage)
     }
-    let changed = db_value(try render_increment<T>(id, name, by).exec())?
+    let bound = if by >= 0 {
+        i64.MAX - by
+    } else {
+        std.i64.checked_sub(i64.MIN, by) catch { _ => fail Error.Database(sql.Error.Constraint) }
+    }
+    if by == i64.MIN {
+        fail Error.Database(sql.Error.Constraint)
+    }
+    let changed = db_value(try render_increment<T>(id, name, by, bound).exec())?
     if changed == 0 {
+        let present = db_value(try render_row_exists<T>(id).scalar_opt<i64>())?
+        if present is .Some {
+            fail Error.Database(sql.Error.Constraint)
+        }
         fail Error.NotFound
     }
 }
@@ -178,34 +197,67 @@ priv fn refuse_managed_patch<P: sql.Patch>(changes: P, table: str) fails { Error
     db_value(try sql.Patch.apply(changes, mut probe))?
 }
 
-// The error a unique violation becomes (ruling P74). `columns` and `values` are the insert's,
-// empty for a patch.
-priv fn taken<T: Model + sql.Table>(columns: [str], values: [sql.Val]) -> Error needs { sql.Db } {
+// The error a unique violation becomes (rulings P74, W2-19): `Taken` on each declared unique
+// field among `columns` whose value in `values` a lookup finds (not counting the row `except`),
+// else `Database(.UniqueViolation)`. `columns` and `values` pair up by position.
+priv fn taken<T: Model + sql.Table>(columns: Vec<str>, values: Vec<sql.Val>, except: Option<i64>) -> Error needs { sql.Db } {
     let violation = Error.Database(sql.Error.UniqueViolation)
     let fields = match try declared_unique_fields<T>() {
         .Ok(found) => found,
         .Err(_) => return violation,
     }
-    if fields.len() == 1 {
-        let errors = vein.model.Errors.new()
-        for field in fields {
-            errors.insert(field, .Taken)
-        }
-        return Error.Invalid(errors)
-    }
     let errors = vein.model.Errors.new()
-    let at: u64 = 0
-    for column in columns {
-        if at < values.len() && fields.contains(column) {
-            match try value_exists<T>(column, values[at]) {
-                .Ok(true) => errors.insert(column, .Taken),
-                .Ok(false) => {},
-                .Err(_) => return violation,
+    for at in 0..columns.len() {
+        if columns.get_cloned(at) is .Some(column) {
+            if values.get_view(at) is .Some(value) {
+                if fields.contains(column.clone()) {
+                    match try value_exists<T>(column, value.to_owned(), except) {
+                        .Ok(true) => errors.insert(column, .Taken),
+                        .Ok(false) => {},
+                        .Err(_) => return violation,
+                    }
+                }
             }
         }
-        at = at + 1
     }
     if errors.is_empty() { violation } else { Error.Invalid(errors) }
+}
+
+// `taken` for a patch: the columns and values the patch sets, read by building the patch alone
+// (against SQLite's text, which writes `"col" = ?` for a bound value and `"col" = NULL` for
+// none) and splitting its `SET` list. A shape this does not recognise names no column, so the
+// answer is `Database(.UniqueViolation)`.
+priv fn patched_taken<T: Model + sql.Table, P: sql.Patch>(changes: P, id: i64) -> Error needs { sql.Db } {
+    let columns: Vec<str> = []
+    let values: Vec<sql.Val> = []
+    if (try patch_sets<P>(changes, sql.Table.table_name<T>())) is .Ok(built) {
+        let (text, bound) = built
+        let from = std.text.find_from(text, " SET ", 0) ?? text.len()
+        let list = if from < text.len() { text[from + 5..text.len()].clone() } else { "" }
+        let next: u64 = 0
+        for item in std.text.split(list, ", ") {
+            let parts = std.text.split(item, " = ")
+            if parts.len() == 2 && parts[1] == "?" {
+                let name = parts[0].trim()
+                if name.len() > 2 && name.starts_with("\"") && name.ends_with("\"") {
+                    if bound.get_cloned(next) is .Some(v) {
+                        columns.push(name[1..name.len() - 1].clone())
+                        values.push(v)
+                    }
+                }
+                next = next.saturating_add(1)
+            }
+        }
+    }
+    taken<T>(columns, values, .Some(id))
+}
+
+// The `SET` text and bound values of `changes` alone, for SQLite.
+priv fn patch_sets<P: sql.Patch>(changes: P, table: str) -> (str, Vec<sql.Val>) fails { sql.Error } {
+    let u = sql.Update.new(table)?
+    sql.Patch.apply(changes, mut u)?
+    u.allow_unbounded()
+    u.build(.Sqlite)?
 }
 
 // The fields of the table's unique indexes that the model declares, each once.
@@ -235,15 +287,22 @@ priv fn render_unique_indexes(table: str) -> sql.Query needs { sql.Db } fails { 
     b.finish()
 }
 
-// Whether some row of `T` has `value` in `column`: `SELECT 1 FROM t WHERE "column" = ? LIMIT ?`.
-priv fn value_exists<T: sql.Table>(column: str, value: sql.Val) -> bool needs { sql.Db } fails { sql.Error } {
-    let b = sql.begin(2, 48)
+// Whether some row of `T` (other than the one whose primary key is `except`) has `value` in
+// `column`: `SELECT 1 FROM t WHERE "column" = ? [AND "pk" <> ?] LIMIT ?`.
+priv fn value_exists<T: sql.Table>(column: str, value: sql.Val, except: Option<i64>) -> bool needs { sql.Db } fails { sql.Error } {
+    let b = sql.begin(3, 64)
     b.lit("SELECT 1 FROM ")
     b.push_ident(sql.Table.table_name<T>())
     b.lit(" WHERE ")
     b.push_ident(column)
     b.lit(" = ")
     b.push_val(value.clone())
+    if except is .Some(id) {
+        b.lit(" AND ")
+        b.push_ident(sql.Table.pk_column<T>())
+        b.lit(" <> ")
+        b.val(id)
+    }
     b.lit(" LIMIT ")
     b.val(1i64)
     b.finish().scalar_opt<i64>()? is .Some
@@ -306,9 +365,10 @@ priv fn render_delete_row<T: sql.Table>(id: i64, version: Option<i64>) -> sql.Qu
     b.finish()
 }
 
-// `UPDATE "t" SET "c" = "c" + ? WHERE "pk" = ?`.
-priv fn render_increment<T: sql.Table>(id: i64, column: str, by: i64) -> sql.Query {
-    let b = sql.begin(2, 48)
+// `UPDATE "t" SET "c" = "c" + ? WHERE "pk" = ? AND "c" <= ?` (`>=` for a negative `by`), the last
+// parameter being `bound`: the extreme the column may hold before the sum.
+priv fn render_increment<T: sql.Table>(id: i64, column: str, by: i64, bound: i64) -> sql.Query {
+    let b = sql.begin(3, 64)
     b.lit("UPDATE ")
     b.push_ident(sql.Table.table_name<T>())
     b.lit(" SET ")
@@ -321,5 +381,23 @@ priv fn render_increment<T: sql.Table>(id: i64, column: str, by: i64) -> sql.Que
     b.push_ident(sql.Table.pk_column<T>())
     b.lit(" = ")
     b.val(id)
+    b.lit(" AND ")
+    b.push_ident(column)
+    b.lit(if by >= 0 { " <= " } else { " >= " })
+    b.val(bound)
+    b.finish()
+}
+
+// `SELECT 1 FROM "t" WHERE "pk" = ? LIMIT ?`.
+priv fn render_row_exists<T: sql.Table>(id: i64) -> sql.Query {
+    let b = sql.begin(2, 48)
+    b.lit("SELECT 1 FROM ")
+    b.push_ident(sql.Table.table_name<T>())
+    b.lit(" WHERE ")
+    b.push_ident(sql.Table.pk_column<T>())
+    b.lit(" = ")
+    b.val(id)
+    b.lit(" LIMIT ")
+    b.val(1i64)
     b.finish()
 }
