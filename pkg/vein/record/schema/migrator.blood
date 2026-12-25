@@ -9,6 +9,15 @@ namespace vein.record
 /// `pg_advisory_xact_lock(8342001)`. A migration that fails undoes the whole run, so nothing it
 /// or an earlier migration of the same call wrote stays. An applied migration whose text
 /// changed fails `Database(.MigrationMismatch { version })`.
+///
+/// A pending migration whose version is lower than the newest applied one is refused before
+/// anything runs: `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older
+/// than the newest applied" }`, naming the smallest such `v`. Rails would run it; Vein asks the
+/// team to renumber interleaved migrations. `pending` still lists such a version.
+///
+/// The checksum recorded for each migration is over Vein's rendered SQL, so the pinned
+/// conformance tables are a compatibility surface: a renderer change makes an already applied
+/// migration fail `MigrationMismatch`.
 pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } {
     let dialect = sql.Db.dialect()
     checked_dialect(dialect)?
@@ -16,6 +25,7 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } 
     if list.is_empty() {
         return 0
     }
+    refuse_out_of_order(list, dialect)?
     migrate_locked(list, dialect) catch { e => fail .Database(e) }
 }
 
@@ -42,7 +52,8 @@ pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fai
     done
 }
 
-/// The versions not yet applied, ascending.
+/// The versions not yet applied, ascending. A version lower than the newest applied is listed
+/// too, but `migrate` refuses it (`SchemaMismatch`, "older than the newest applied").
 pub fn pending(migrations: [Migration]) -> Vec<i64> needs { sql.Db } fails { Error } {
     let dialect = sql.Db.dialect()
     checked_dialect(dialect)?
@@ -64,6 +75,9 @@ pub fn pending(migrations: [Migration]) -> Vec<i64> needs { sql.Db } fails { Err
 /// `sqlite_` objects left out, since they cannot be created). On PostgreSQL: a `CREATE TABLE`
 /// per table of the current schema rebuilt from `information_schema.columns` (names, types,
 /// null rules, defaults), then each index definition from `pg_indexes`, by name.
+///
+/// On PostgreSQL the text is for review only: it has no keys, identity, foreign keys or type
+/// parameters, so it is not a script for loading a test database.
 pub fn structure() -> str needs { sql.Db } fails { Error } {
     let dialect = sql.Db.dialect()
     checked_dialect(dialect)?
@@ -104,6 +118,21 @@ priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.
         }
     }
     list
+}
+
+// Fails `SchemaMismatch` naming the smallest pending version that is lower than the newest
+// applied one: upstream `sql.migrate` would refuse it with a bare `Usage`.
+priv fn refuse_out_of_order(list: [sql.Migration], dialect: sql.Dialect) needs { sql.Db } fails { Error } {
+    let applied = applied_versions(dialect)?
+    if applied.is_empty() {
+        return
+    }
+    let newest = applied[0]
+    for m in list {
+        if m.version < newest && !applied.contains(m.version) {
+            fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${m.version} is older than the newest applied" }
+        }
+    }
 }
 
 // The run inside one write transaction, with the migrator lock.

@@ -128,3 +128,9 @@ EachBatch (size 2, first batch)
   S: <columns> FROM "posts" WHERE ("posts"."id" <= ?) ORDER BY "posts"."id" ASC [2]
   P: the same with $1
 ```
+
+## Final review fixes
+
+- W2-34: `Time.from_val` also reads a canonical decimal `.Text`, so a TEXT `Time` column stays readable (test: create and `require` on a TEXT table); `Time` docs prefer `sql_type: "BIGINT"` (TEXT sorts lexically).
+- Docs: `distinct().sum(col)` sums distinct values; `select_columns(x).distinct().count()` counts distinct primary keys; `each_batch` is two queries per batch without a snapshot (a batch may exceed `size`; no row skipped or repeated).
+- WP-3A items: PG int4 results into i64 (`SELECT 1`, `0 AS primary_key`); grouped `count` on PostgreSQL.
