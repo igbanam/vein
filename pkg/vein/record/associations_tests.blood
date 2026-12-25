@@ -1,0 +1,123 @@
+namespace vein.record
+
+// A child of `Article`.
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "comments")
+priv struct Comment {
+    pub id: i64
+    pub article_id: i64
+    pub body: str
+}
+
+// Three articles (ids 1 to 3); article 1 has comments 3 and 1, article 2 has comment 2, article
+// 3 has none.
+priv fn associations_seed() needs { sql.Db, std.sys.Clock } fails { Error } {
+    db_value(try sql.exec_script(Article.create_table_sql(.Sqlite)))?
+    db_value(try sql.exec_script(Comment.create_table_sql(.Sqlite)))?
+    let _: Article = create(ArticleDraft { title: "One", slug: "one", views: 0 })?
+    let _: Article = create(ArticleDraft { title: "Two", slug: "two", views: 0 })?
+    let _: Article = create(ArticleDraft { title: "Three", slug: "three", views: 0 })?
+    db_value(try sql.exec_script("INSERT INTO comments (id, article_id, body) VALUES (3, 1, 'c'), (1, 1, 'a'), (2, 2, 'b')"))?
+}
+
+priv fn comment_article() -> sql.Col<i64> fails { Error } {
+    db_value(try sql.Col.new<i64>("comments", "article_id"))?
+}
+
+// The number of statements the recorder saw.
+priv fn associations_statements() -> u64 needs { sql.RecorderCtrl } {
+    let n: u64 = 0
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Query { .. } => { n = n + 1 },
+            .Exec { .. } => { n = n + 1 },
+            .Returning { .. } => { n = n + 1 },
+            _ => {},
+        }
+    }
+    n
+}
+
+// The parent ids 1 to `n`.
+priv fn associations_ids(n: i64) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for i in 1..n + 1 {
+        ids.push(i)
+    }
+    ids
+}
+
+// How many statements `preload` sends for the parent ids 1 to `n`.
+priv fn preload_statements(n: i64) -> u64 {
+    provide { sql.Recorder(.Sqlite), std.sys.Random.Fixed } {
+        let ids = associations_ids(n)
+        if (try comment_article()) is .Ok(fk) {
+            let _ = (try preload<Comment>(fk, ids)).err()
+        }
+        associations_statements()
+    }
+}
+
+test "has_many is the parent's children" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        associations_seed()?
+        let fk = comment_article()?
+        assert has_many<Comment>(fk, 1).count()? == 2
+        assert has_many<Comment>(fk, 2).count()? == 1
+        assert has_many<Comment>(fk, 3).count()? == 0
+    }
+}
+
+test "has_one answers the child with the lowest id" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        associations_seed()?
+        let fk = comment_article()?
+        assert has_one<Comment>(fk, 1)? is .Some(c) && c.id == 1
+        assert has_one<Comment>(fk, 3)? is .None
+    }
+}
+
+test "belongs_to answers the parent and a missing parent is not found" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        associations_seed()?
+        assert belongs_to<Article>(2)?.title == "Two"
+        assert (try belongs_to<Article>(99)).err() is .Some(.NotFound)
+    }
+}
+
+test "preload answers each parent's children" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        associations_seed()?
+        let loaded = preload<Comment>(comment_article()?, [1, 2, 3])?
+        assert loaded.get_view(1) is .Some(kids) && kids.len() == 2
+        assert loaded.get_view(2) is .Some(kids) && kids.len() == 1 && kids[0].body == "b"
+        assert !loaded.contains(3)
+    }
+}
+
+test "preload loads three parents in one statement" {
+    assert preload_statements(3) == 1
+}
+
+test "preload loads up to a thousand parents per statement" {
+    assert preload_statements(1000) == 1
+    assert preload_statements(1001) == 2
+}
+
+test "preload of no parents asks nothing" {
+    assert preload_statements(0) == 0
+    provide { sql.Recorder(.Sqlite), std.sys.Random.Fixed } {
+        let loaded = preload<Comment>(comment_article()?, [])?
+        assert loaded.is_empty()
+    }
+}
+
+test "preload refuses a key of another table or one the child lacks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        associations_seed()?
+        let foreign = sql.Col.new<i64>("articles", "article_id")?
+        let missing = sql.Col.new<i64>("comments", "post_id")?
+        assert (try preload<Comment>(foreign, [1])).err() is .Some(.Database(.Usage))
+        assert (try preload<Comment>(missing, [1])).err() is .Some(.Database(.Usage))
+    }
+}

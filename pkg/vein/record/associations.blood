@@ -1,27 +1,104 @@
 namespace vein.record
 
-// pending: WP-20
+// The most parent ids one `preload` statement binds.
+priv const PRELOAD_IDS: u64 = 1000
+
+/// The parent a child points at: `require(id)`, so a missing parent is `NotFound`.
 pub fn belongs_to<T: Model + sql.Table + sql.Row>(id: i64) -> T needs { sql.Db } fails { Error } {
-    assert false
-    fail .NotFound
+    require<T>(id)?
 }
 
-// pending: WP-20
+/// The children whose `foreign_key` is `id`: `all<C>().filter(foreign_key = id)`.
 pub fn has_many<C: sql.Table>(foreign_key: sql.Col<i64>, id: i64) -> Relation<C> {
-    assert false
-    all<C>()
+    all<C>().filter(sql.eq(foreign_key, id))
 }
 
-// pending: WP-20
+/// The first of `has_many(foreign_key, id)`: the child with the lowest primary key (ruling P75),
+/// or `None`.
 pub fn has_one<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, id: i64) -> Option<C> needs { sql.Db } fails { Error } {
-    assert false
-    .None
+    has_many<C>(foreign_key, id).first()?
 }
 
 /// The children of each parent id, loaded in one query.
-// pending: WP-20
+///
+/// Wraps `sql.load_many_chunked_with_key` with a fresh `std.crypto.SipKey` drawn from
+/// `std.sys.Random`, so request-chosen ids cannot degrade the map. Ids are de-duplicated and
+/// bound at most 1,000 per statement (one statement for up to 1,000 parents). No ids answer an
+/// empty map without a query. A parent with no children has no entry; children keep the order
+/// the database returns them in. A `foreign_key` of another table than `C`'s, or one that is not
+/// a column of `C`, is `Database(.Usage)`; a random source that fails is `Database(.Internal)`.
 pub fn preload<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, parent_ids: [i64]) -> std.SecureMap<i64, Vec<C>>
     needs { sql.Db, std.sys.Random } fails { Error } {
-    assert false
-    fail .NotFound
+    let key = std.crypto.SipKey.random() catch { _ => fail Error.Database(sql.Error.Internal) }
+    let table = sql.Table.table_name<C>()
+    let column = foreign_key.name()
+    if foreign_key.table() != table {
+        fail Error.Database(sql.Error.Usage)
+    }
+    let at = sql.Row.columns<C>().index_of(column) catch { _ => fail Error.Database(sql.Error.Usage) }
+    let out = std.SecureMap.with_key_and_capacity<i64, Vec<C>>(key, parent_ids.len())
+    if parent_ids.is_empty() {
+        return out
+    }
+    let loaded = sql.load_many_chunked_with_key<Keyed<C>, i64>(table, column, parent_ids, PRELOAD_IDS, key, |k| keyed_parent(k, at)) catch {
+        e => fail Error.Database(e)
+    }
+    let asked_min = false
+    for id in parent_ids {
+        if id == i64.MIN { asked_min = true }
+    }
+    for parent in loaded.keys() {
+        if parent == i64.MIN && !asked_min {
+            continue
+        }
+        if loaded.remove(parent) is .Some(group) {
+            let children: Vec<C> = []
+            loop {
+                match group.try_pop() {
+                    .Some(kept) => children.push(kept.row),
+                    .None => break,
+                }
+            }
+            children.reverse()
+            out.insert(parent, children)
+        }
+    }
+    out
+}
+
+// A child row with its column values, in `C.columns()` order, so `preload` can read the foreign
+// key of a `C` it knows only through `sql.Row`.
+priv struct Keyed<C> {
+    row: C
+    values: Vec<sql.Val>
+}
+
+impl<C: sql.Row> sql.Row for Keyed<C> {
+    fn columns() -> Vec<str> {
+        sql.Row.columns<C>()
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Keyed<C> fails { sql.Error } {
+        let row: C = sql.Row.from_indexed<C>(r, map)?
+        let values: Vec<sql.Val> = []
+        for i in map {
+            match r.vals.get_cloned(i.to_u64()) {
+                .Some(v) => values.push(v),
+                .None => fail sql.Error.Decode,
+            }
+        }
+        Keyed { row, values }
+    }
+}
+
+// The parent id a kept child points at: its value in column `at`. A value that is not an
+// integer (the database matched it against an integer id, so this does not happen on SQLite or
+// PostgreSQL) files the child under `std.i64.MIN`, dropped unless that id was asked for. The
+// closure cannot fail: the compiler refuses a failing callback into the inlined loader on 0.0.22.
+priv fn keyed_parent<C>(k: Keyed<C>, at: u64) -> i64 {
+    if k.values.get_view(at) is .Some(v) {
+        if v.as_i64() is .Some(id) {
+            return id
+        }
+    }
+    i64.MIN
 }
