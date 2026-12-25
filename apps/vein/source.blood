@@ -1,0 +1,270 @@
+namespace veincli
+
+/// The environment variable `blood` needs to read a `file://` package source (ruling P86).
+priv const ALLOW_LOCAL: str = "BLOOD_PKG_ALLOW_LOCAL"
+
+/// The child processes `vein` runs (`git`, `blood`).
+///
+/// The minimal runner ruling P94 allows until WP-2A Task 8 (`blood_child.blood`) replaces it.
+/// Tests provide a recording layer.
+priv service Children {
+    /// Runs `program` with `args` in the folder `cwd` (this process's folder when empty) and
+    /// answers what it wrote to standard output; its standard error goes to this process's. With
+    /// `allow_local` the child gets this process's environment plus `BLOOD_PKG_ALLOW_LOCAL=1`;
+    /// otherwise it inherits the environment as it is. A child that cannot start, or exits other
+    /// than 0, is `Failed` naming the command and its exit status, never its environment.
+    fn run(program: str, args: Vec<str>, cwd: str, allow_local: bool) -> str fails { Error }
+}
+
+/// See `Children.run`.
+priv fn run_child(program: str, args: Vec<str>, cwd: str, allow_local: bool) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stderr = .Inherit
+    if allow_local {
+        cmd.env = .Some(environment_allowing_local())
+    }
+    let shown = command_line(program, args)
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "`$shown` could not run: ${kind.message()}" },
+        std.sys.Nonzero { output } => fail .Failed { message: "`$shown` ended with ${exit_text(output.status)}" },
+    }
+    output.stdout.clone()
+}
+
+/// This process's environment as `KEY=VALUE` entries (entries that are not UTF-8, and any
+/// `BLOOD_PKG_ALLOW_LOCAL`, left out), then `BLOOD_PKG_ALLOW_LOCAL=1`.
+priv fn environment_allowing_local() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? ""
+        let .Ok(value) = try entry.value.to_str() else { continue }
+        if !key.is_empty() && key != ALLOW_LOCAL {
+            let line = key.clone()
+            line.push("=")
+            line.push(value)
+            out.push(line)
+        }
+    }
+    out.push("$ALLOW_LOCAL=1")
+    out
+}
+
+/// `program args...` for a message.
+priv fn command_line(program: str, args: Vec<str>) -> str {
+    let line = program.clone()
+    for a in args {
+        line.push(" ")
+        line.push(printable(a))
+    }
+    line
+}
+
+/// How a child ended, for a message.
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// The `vein new` flags that choose where the app finds Vein (ruling P94).
+priv struct SourceFlags {
+    /// `--vein-tag TAG`
+    tag: Option<str>
+    /// `--vein-rev SHA`
+    rev: Option<str>
+    /// `--vein-path DIR`
+    path: Option<str>
+}
+
+/// Where the app at the absolute path `target` finds Vein (rulings P85, P94):
+///
+/// - no flag: `Source.default()`;
+/// - `--vein-tag TAG`: `Git` on `VEIN_REPOSITORY` at that tag; `--vein-rev SHA`: at that commit
+///   (both are checked by `vein.gen.app`);
+/// - `--vein-path DIR` (absolute, else `Usage`): `Workspace` when `target` is inside `DIR` and
+///   matches a member glob of `DIR/workspace.blood`; otherwise `Local { dir: DIR, rev }` with `rev`
+///   from `git -C DIR rev-parse HEAD`, which must be 40 lower-case hex digits (`Failed`
+///   otherwise). A dirty tree is not seen.
+///
+/// More than one flag is `Usage`.
+priv fn choose_source(flags: SourceFlags, target: str) -> vein.gen.Source needs { std.sys.Fs, Children } fails { Error } {
+    let given: u64 = 0
+    if flags.tag.is_some() { given += 1 }
+    if flags.rev.is_some() { given += 1 }
+    if flags.path.is_some() { given += 1 }
+    if given > 1 {
+        fail .Usage { message: "vein new: --vein-tag, --vein-rev and --vein-path cannot be combined" }
+    }
+    if flags.tag is .Some(name) {
+        return .Git { url: vein.gen.VEIN_REPOSITORY, pin: .Tag { name: name.clone() } }
+    }
+    if flags.rev is .Some(id) {
+        return .Git { url: vein.gen.VEIN_REPOSITORY, pin: .Rev { id: id.clone() } }
+    }
+    let .Some(given_dir) = flags.path else {
+        return vein.gen.Source.default()
+    }
+    if !given_dir.starts_with("/") {
+        fail .Usage { message: "vein new: --vein-path '${printable(given_dir)}' is not an absolute folder" }
+    }
+    let dir = without_trailing_slash(std.path.normalize(given_dir))
+    if is_workspace_member(dir, std.path.normalize(target))? {
+        return .Workspace
+    }
+    let answer = Children.run("git", ["-C", dir.clone(), "rev-parse", "HEAD"], "", false)?
+    let rev = answer.trim()
+    if !is_commit_id(rev) {
+        fail .Failed { message: "`git -C ${printable(dir)} rev-parse HEAD` did not answer a commit id" }
+    }
+    .Local { dir: dir, rev: rev }
+}
+
+/// `path` without trailing `/` (but `/` stays `/`).
+priv fn without_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    bytes_between(path, 0, end)
+}
+
+/// The bytes of `text` from `from` to `to` (clamped), as text ("" when that is not UTF-8).
+priv fn bytes_between(text: str, from: u64, to: u64) -> str {
+    let end = std.num.min(to, text.len())
+    let out = std.bytes.Bytes.with_capacity(end.saturating_sub(from))
+    for i in from..end {
+        out.push_byte(text.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Exactly 40 lower-case hex digits.
+priv fn is_commit_id(text: str) -> bool {
+    if text.len() != 40 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `target` lies inside `dir` and matches a member glob of `dir/workspace.blood`. No
+/// manifest, or one that is not UTF-8, is no membership.
+priv fn is_workspace_member(dir: str, target: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let prefix = dir.clone()
+    if !prefix.ends_with("/") {
+        prefix.push("/")
+    }
+    if !target.starts_with(prefix) {
+        return false
+    }
+    let rel = without_trailing_slash(bytes_between(target, prefix.len(), target.len()))
+    let manifest = std.path.join(dir, "workspace.blood")
+    let present = std.sys.Fs.exists(manifest) catch { e => fail io_error(manifest, e) }
+    if !present {
+        return false
+    }
+    let text = std.sys.Fs.read_text(manifest) catch {
+        std.sys.IoError { kind, path } => fail io_error(manifest, std.sys.IoError { kind, path }),
+        std.Malformed { .. } => return false,
+    }
+    for glob in member_globs(text) {
+        if glob_matches(glob, rel) {
+            return true
+        }
+    }
+    false
+}
+
+/// The quoted texts in the `members: [...]` list of a workspace manifest, in order; none when the
+/// list is missing or never closes.
+priv fn member_globs(text: str) -> Vec<str> {
+    let .Ok(at) = try text.find("members") else { return [] }
+    let .Ok(open) = try text.find_from("[", at) else { return [] }
+    let out: Vec<str> = []
+    let i = open + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ']' {
+            return out
+        }
+        if b == '"' {
+            let .Ok(close) = try text.find_from("\"", i + 1) else { return [] }
+            out.push(bytes_between(text, i + 1, close))
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+    []
+}
+
+/// Whether the relative path `path` matches `glob`: parts separated by `/`; `**` matches any
+/// number of parts (none included); in any other part `*` matches any run of bytes within the
+/// part. Linear in the product of the part counts.
+priv fn glob_matches(glob: str, path: str) -> bool {
+    let g = glob.split("/")
+    let p = path.split("/")
+    // can[j]: the glob's first i parts match the path's first j parts.
+    let can: Vec<bool> = []
+    can.push(true)
+    for _ in 0..p.len() {
+        can.push(false)
+    }
+    for gi in g {
+        let next: Vec<bool> = []
+        if gi == "**" {
+            let any = false
+            for c in can {
+                any = any || c
+                next.push(any)
+            }
+        } else {
+            next.push(false)
+            for j in 0..p.len() {
+                let before = can.get_cloned(j) ?? false
+                let part = p.get_view(j) ?? ""
+                next.push(before && part_matches(gi, part))
+            }
+        }
+        can = next
+    }
+    can.get_cloned(p.len()) ?? false
+}
+
+/// Whether `part` matches the one-part glob `glob`, where `*` matches any run of bytes.
+priv fn part_matches(glob: str, part: str) -> bool {
+    // can[j]: the glob's first i bytes match the part's first j bytes.
+    let can: Vec<bool> = []
+    can.push(true)
+    for _ in 0..part.len() {
+        can.push(false)
+    }
+    for i in 0..glob.len() {
+        let g = glob.byte(i)
+        let next: Vec<bool> = []
+        if g == '*' {
+            let any = false
+            for c in can {
+                any = any || c
+                next.push(any)
+            }
+        } else {
+            next.push(false)
+            for j in 0..part.len() {
+                let before = can.get_cloned(j) ?? false
+                next.push(before && part.byte(j) == g)
+            }
+        }
+        can = next
+    }
+    can.get_cloned(part.len()) ?? false
+}

@@ -1,0 +1,109 @@
+namespace veincli
+
+/// What `vein generate KIND NAME [WORDS...] [--force]` was asked for.
+priv struct GenerateRequest {
+    kind: str
+    name: str
+    /// Fields (`title:str`) for model, resource and scaffold; actions for controller.
+    rest: Vec<str>
+    force: bool
+}
+
+/// `vein generate` in the app at `root`: answers the exit status (0, 1 failure, 2 usage).
+///
+/// `job`, `mailer`, `channel` and `authentication` answer that they arrive with WP-38 (ruling
+/// P90), exit 1. Otherwise KIND is `model`, `controller`, `resource`, `scaffold` or `migration`
+/// (else usage). The app name comes from `root/package.blood`; `resource` and `scaffold` are
+/// API-only when it has no `vein.view` dependency (P91). Fields go through `vein.gen.Field.parse`
+/// and a refused field or name is a usage error. The migration version is `now` in UTC as
+/// `YYYYMMDDhhmmss`. The plan is applied all or nothing (`apply_plan`): a file changed since is
+/// `Conflict` without `--force`, and a missing anchor is `AnchorMissing`; either leaves the app as
+/// it was.
+priv fn generate(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Stdio, Planner } {
+    let applied = try { generate_steps(request, root, now)? } catch {
+        e => return report_error(e)
+    }
+    report_applied(applied)
+    0
+}
+
+/// The steps of `generate` up to applying the plan.
+priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> Applied needs { std.sys.Fs, Planner } fails { Error } {
+    let later: Vec<str> = ["job", "mailer", "channel", "authentication"]
+    if later.contains(request.kind) {
+        fail .Failed { message: "generate ${request.kind} arrives with WP-38" }
+    }
+    let .Some(kind) = kind_of(request.kind) else {
+        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold or migration" }
+    }
+    let fields: Vec<vein.gen.Field> = []
+    let actions: Vec<str> = []
+    if kind == .Controller {
+        actions = request.rest.clone()
+    } else if kind == .Migration {
+        if !request.rest.is_empty() {
+            fail .Usage { message: "vein generate migration takes a NAME only" }
+        }
+    } else {
+        for text in request.rest {
+            let field = vein.gen.Field.parse(text) catch {
+                _ => fail .Usage { message: "vein generate: field '${printable(text)}' is refused: write name:kind (kinds: str i32 i64 bool f64 time bytes json references; ? for optional)" }
+            }
+            fields.push(field)
+        }
+    }
+    let manifest = app_manifest(root)?
+    let .Some(app) = manifest.name else {
+        fail .Failed { message: "package.blood names no package" }
+    }
+    let spec = GenerateSpec { kind: kind, app: app, name: request.name.clone(), fields: fields, actions: actions, version: version_at(now), api_only: !manifest.has_views }
+    let plan = Planner.generate(spec) catch {
+        vein.gen.Error.BadName { name } => fail .Usage { message: "vein generate: '${printable(name)}' is refused as a name" },
+        vein.gen.Error.BadField { text } => fail .Usage { message: "vein generate: field '${printable(text)}' is refused" },
+        vein.gen.Error.AnchorMissing { path, anchor } => fail .AnchorMissing { path: path.clone(), anchor: anchor.clone() },
+        vein.gen.Error.Conflict { path } => fail .Conflict { path: path.clone() },
+    }
+    for f in plan.files {
+        if is_secret_path(f.path) {
+            fail .UnsafePath { path: f.path.clone() }
+        }
+    }
+    for e in plan.edits {
+        if is_secret_path(e.path) {
+            fail .UnsafePath { path: e.path.clone() }
+        }
+    }
+    apply_plan(root, plan, request.force)?
+}
+
+/// The generator a KIND word names.
+priv fn kind_of(word: str) -> Option<Kind> {
+    match word {
+        "model" => .Some(.Model),
+        "controller" => .Some(.Controller),
+        "resource" => .Some(.Resource),
+        "scaffold" => .Some(.Scaffold),
+        "migration" => .Some(.Migration),
+        _ => .None,
+    }
+}
+
+/// The manifest of the app at `root`; `Failed` when `root/package.blood` is missing.
+priv fn app_manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, "package.blood")
+    let present = std.sys.Fs.exists(path) catch { e => fail io_error("package.blood", e) }
+    if !present {
+        fail .Failed { message: "no package.blood here: run vein in an app's folder" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail io_error("package.blood", std.sys.IoError { kind, path: p }),
+        std.Malformed { .. } => fail .Failed { message: "package.blood is not UTF-8 text" },
+    }
+    read_manifest(text)
+}
+
+/// `now` in UTC as the number `YYYYMMDDhhmmss` (a migration version).
+priv fn version_at(now: std.time.Timestamp) -> i64 {
+    let text = std.time.format_civil(std.time.utc(now), "%Y%m%d%H%M%S")
+    std.num.parse_i64(text) ?? 0
+}
