@@ -1,0 +1,186 @@
+namespace vein.mail
+
+/// One kept log record: its level, target, message and fields as text.
+priv struct Record {
+    priv level: std.log.Level
+    priv target: str
+    priv msg: str
+    priv fields: Vec<(str, str)>
+}
+
+/// The value of `key` in a record, or "".
+priv fn field_of(r: Record, key: str) -> str {
+    for (k, v) in r.fields {
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+/// True when any field of `r` holds `needle`.
+priv fn any_field_holds(r: Record, needle: str) -> bool {
+    if r.msg.contains(needle) { return true }
+    for (_, v) in r.fields {
+        if v.contains(needle) { return true }
+    }
+    false
+}
+
+/// What `Recording.Log` kept.
+priv service Recording {
+    fn records() -> Vec<Record>
+}
+
+/// A log that keeps every record (upstream has only `std.Log.Null`).
+priv layer Recording.Log: std.Log, Recording {
+    let kept: Shared<Mutex<Vec<Record>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = Record { level, target: target.clone(), msg: msg.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<Record> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// A delivery that always fails with `Transport`.
+priv layer Failing: Delivery {
+    fn deliver(message: Message) fails { Error } {
+        fail .Transport
+    }
+}
+
+/// A message to two people.
+priv fn message_to_two() -> Message {
+    let m = message()
+    m.to = [Address { email: "ada@b.example", name: "Ada" }, Address { email: "bob@b.example" }]
+    m
+}
+
+/// The records on `target`.
+priv fn records_on(target: str) -> Vec<Record> needs { Recording } {
+    let out: Vec<Record> = []
+    for r in Recording.records() {
+        if r.target == target { out.push(r.clone()) }
+    }
+    out
+}
+
+test "the file delivery writes one .eml that reads back to the message's subject" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Delivery.File("/mail/out") } {
+        Delivery.deliver(message_of("Welcome aboard", .Some("Hi")))?
+        let entries = std.sys.Fs.list("/mail/out")?
+        assert entries.len() == 1
+        let name = entries[0].name.clone()
+        assert name.ends_with(".eml")
+        let e = vein.mime.parse_entity(std.sys.Fs.read("/mail/out/$name")?)?
+        assert vein.mime.decode_words(header_of(e, "Subject")) == "Welcome aboard"
+    }
+}
+
+test "the file is named after the wall clock and eight random hex digits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Delivery.File("/mail") } {
+        Delivery.deliver(message())?
+        let name = std.sys.Fs.list("/mail")?[0].name.clone()
+        assert name.starts_with("0-")
+        assert name.len() == "0-".len() + 8 + ".eml".len()
+    }
+}
+
+test "the file delivery's message id is sixteen random hex digits at the sender's domain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Delivery.File("/mail") } {
+        Delivery.deliver(message())?
+        let name = std.sys.Fs.list("/mail")?[0].name.clone()
+        let id = header_of(vein.mime.parse_entity(std.sys.Fs.read("/mail/$name")?)?, "Message-ID")
+        assert id.starts_with("<")
+        assert id.ends_with("@b.example>")
+        assert id.len() == 1 + 16 + "@b.example>".len()
+    }
+}
+
+test "the file delivery refuses a bad message and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Delivery.File("/mail") } {
+        let m = message()
+        m.to = [Address { email: "a@b.example\r\nBcc: x@y" }]
+        assert (try Delivery.deliver(m)).err() is .Some(.BadAddress { .. })
+        assert !(std.sys.Fs.exists("/mail") ?? false) || (std.sys.Fs.list("/mail") ?? []).is_empty()
+    }
+}
+
+test "the log delivery logs one info summary without an address" {
+    provide { Recording.Log, Delivery.Log } {
+        Delivery.deliver(message_to_two())?
+        let records = Recording.records()
+        assert records.len() == 1
+        assert records[0].level == .Info
+        assert field_of(records[0], "to_count") == "2"
+        assert !any_field_holds(records[0], "@b.example")
+    }
+}
+
+test "the log delivery refuses a bad message" {
+    provide { Recording.Log, Delivery.Log } {
+        let m = message()
+        m.to = []
+        assert (try Delivery.deliver(m)).err() is .Some(.BadAddress { .. })
+    }
+}
+
+test "deliver logs one record on vein.mail.deliver with to_count 2 and neither address" {
+    provide { Recording.Log, Delivery.Memory } {
+        deliver(message_to_two())?
+        let records = records_on("vein.mail.deliver")
+        assert records.len() == 1
+        assert records[0].level == .Info
+        assert field_of(records[0], "to_count") == "2"
+        assert field_of(records[0], "subject") == "Hello"
+        assert field_of(records[0], "outcome") == "delivered"
+        assert field_of(records[0], "transport") != ""
+        assert !any_field_holds(records[0], "ada@b.example")
+        assert !any_field_holds(records[0], "bob@b.example")
+    }
+}
+
+test "deliver hands the message to the delivery" {
+    provide { Recording.Log, Delivery.Memory } {
+        deliver(message_to_two())?
+        assert Delivery.MemoryControl.sent().len() == 1
+    }
+}
+
+test "a failing delivery logs outcome failed and passes the error on" {
+    provide { Recording.Log, Failing } {
+        assert (try deliver(message_to_two())).err() is .Some(.Transport)
+        let records = records_on("vein.mail.deliver")
+        assert records.len() == 1
+        assert field_of(records[0], "outcome") == "failed"
+    }
+}
+
+test "the null delivery writes and logs nothing" {
+    provide { Recording.Log, Delivery.Null } {
+        Delivery.deliver(message())?
+        assert Recording.records().is_empty()
+    }
+}

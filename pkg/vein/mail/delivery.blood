@@ -34,10 +34,85 @@ pub service Delivery.MemoryControl {
     fn clear()
 }
 
+/// Writes each message to `<dir>/<wall nanoseconds>-<8 random hex digits>.eml`, creating the
+/// folder: the development default. The message id is `<16 random hex digits@<the From
+/// domain>>`, and it seeds the multipart boundaries. A file system or random-source failure is
+/// `Transport`; a message `Message.encode` refuses is refused and nothing is written.
+pub layer Delivery.File(dir: str): Delivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn deliver(message: Message) fails { Error } {
+        write_eml(dir, message)?
+    }
+}
+
+/// Checks each message as `Message.encode` does and logs one `Info` record on `vein.mail` with
+/// `to_count`, `cc_count`, `bcc_count`, `subject` and `bytes`; no address is logged. Sends
+/// nothing.
+pub layer Delivery.Log: Delivery needs { std.Log } {
+    fn deliver(message: Message) fails { Error } {
+        log_summary(message)?
+    }
+}
+
 // vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: vein.mail.smtp.Config): vein.mail.Delivery
 
-/// Delivers `message` and logs it.
-// pending: WP-28
+/// What `deliver` logs as `transport`: `Delivery` names no layer, so every outcome says the same.
+priv const TRANSPORT: str = "delivery"
+
+/// Delivers `message` through `Delivery` and logs one `Info` record on `vein.mail.deliver` with
+/// `to_count`, `subject`, `transport` and `outcome` (`delivered` or `failed`). No address is
+/// logged. A failure is logged, then passed on.
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error } {
-    assert false
+    let to_count = message.to.len()
+    let subject = message.subject.clone()
+    let result = try Delivery.deliver(message)
+    let outcome = if result is .Ok(_) { "delivered" } else { "failed" }
+    std.Log.log(.Info, "vein.mail.deliver", "mail $outcome", [.Uint("to_count", to_count), .Str("subject", subject), .Str("transport", TRANSPORT), .Str("outcome", outcome)])
+    if result is .Err(e) { fail e }
+}
+
+/// The `.eml` file `Delivery.File` writes.
+priv fn write_eml(dir: str, message: Message) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = "<"
+    std.enc.push_hex(mut id, random_bytes(8)?, 8)
+    id.push("@")
+    id.push(domain_of(message.from.email))
+    id.push(">")
+    let bytes = encode_message(message, id, std.sys.Clock.wall())?
+    let name = "${std.sys.Clock.wall().ns}-"
+    std.enc.push_hex(mut name, random_bytes(4)?, 4)
+    name.push(".eml")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/$name", bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail .Transport
+    }
+}
+
+/// `n` random bytes; a source that cannot answer is `Transport`.
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail .Transport }
+    if bytes.len() < n { fail .Transport }
+    bytes
+}
+
+/// What follows the last `@` of `email`.
+priv fn domain_of(email: str) -> str {
+    let data = std.bytes.of_str(email)
+    let i = data.len()
+    while i > 0 && at(data, i - 1) != '@' { i -= 1 }
+    text_of_span(span(data, i, data.len()))
+}
+
+/// The record `Delivery.Log` writes, after the message passed `Message.encode`.
+priv fn log_summary(message: Message) needs { std.Log } fails { Error } {
+    let id = "<log@${domain_of(message.from.email)}>"
+    let bytes = encode_message(message, id, std.time.Timestamp { ns: 0 })?
+    std.Log.log(.Info, "vein.mail", "mail logged", [
+        .Uint("to_count", message.to.len())
+        .Uint("cc_count", message.cc.len())
+        .Uint("bcc_count", message.bcc.len())
+        .Str("subject", message.subject)
+        .Uint("bytes", bytes.len())
+    ])
 }
