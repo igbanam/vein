@@ -601,6 +601,43 @@ Each spike is a standalone package with a README holding the method and every ra
   - Once step 1 removes `Markup`, the dependents do not compile until they are ported. The port therefore runs on an integration branch `w2d/html-port` cut from `wave-2d`: step 1 commits there, G1 and G2 branch from it and merge back, and steps 3 and 4 follow. The branch merges into `wave-2d` once, when the whole workspace is green. Each step leaves its own packages green.
   - G1 and G2 share no file.
   - Cost if wrong: the trunk waits for the whole port, as one merge.
+- Task 1 review, fix round 1 (0 Critical). The gate's spec is made self-checking, and the scan's scope is completed. A scratch probe on 0.0.23 rendered every upstream `Render` type in the gate's two contexts with `finish_strict`; the Task 1 report, fix round 1, has the results.
+- Ruling H5a (amends H5): the gate checks upstream's output before writing it.
+  - (1) The one-hole renders use `Interpolator.finish_strict`. An upstream error refuses the hole: nothing is written and it counts as refused.
+    - In the probe, `Attr` and `Attrs` fail in both contexts (`DisallowedHole { data | attr }`), and `Js` fails in an attribute.
+  - (2) Attribute and URL values are rendered in `<p title="` … `">`.
+    - The output must start with exactly that prefix and end with exactly that suffix.
+    - The middle must hold no `"`, `<` or `>`.
+    - Otherwise the hole is refused.
+  - (3) Text: the render context follows Vein's scanner.
+    - In element text, the value is rendered alone in data context. The output must leave Vein's scanner in `Text` (`audit([out])` is empty). So a value that opens a tag, an attribute value, a comment or a raw-text element and does not close it is refused.
+    - Inside `title` or `textarea` (RCDATA, outside `svg`/`math`), the value is rendered in `<textarea>` … `</textarea>`. That prefix and suffix must match exactly, and the middle must hold no `<`. Upstream text-escapes every value there, `html.Html` included.
+  - (4) A refused position (Tag, AttrName, AttrUnquoted, RawText) renders nothing, so it has no forbidden bytes of its own to check.
+  - Why:
+    - The slice must not trust upstream's output shape.
+    - The probe shows `Html` rendered alone in data context is copied verbatim (`</textarea><script>` stays as is), while bare upstream escapes it inside `<textarea>`.
+    - `Js` and `Css` render verbatim in data context, so a `Js.raw_trusted("<script>")` would otherwise pass.
+  - Stricter than `vein.html` before wave 2d:
+    - unbalanced `html.Html` in element text is refused, where it used to be copied (a documented limit);
+    - `html.Html` in `title` and `textarea` is escaped.
+  - No existing test asserts either (Task 2 confirms with the carried-over tables).
+  - Cost if wrong: one scanner pass over each `Text` hole's output.
+- Ruling H13a (amends H13): the P61 scan covers more.
+  - (1) Scope: every `.blood` file outside `gen/`, and the code inside `<%= %>` and `<% %>` tags of every `.vein` template under `app/views` (literal template text is not scanned). The texts and the `//`-comment rule are the same.
+  - (2) Blood 0.0.23 has no imports (`blood guide language`: "No imports: write `p.thing`"; `blood guide traps`: "No imports"). So the review's `use html.…` item has no form to match. The scan flags instead:
+    - a `namespace html` or `namespace html.` line in app code (an app namespace that shadows the package);
+    - `impl html.Render` and `Render for`, because a custom `Render` impl can write markup through `Interpolator.with_buffer` and `Interpolator.html` without any `raw_trusted`;
+    - `with_buffer(` and `render_into`.
+  - (3) The complete table of upstream items that mint `html.Html`, or a sealed value that renders into it, each marked flagged or harmless, is in contracts 5 and the port brief. It was taken from `blood map 'html.*' --sig` at 0.0.23. Flagged items:
+    - every `*.raw_trusted` (`Html`, `Attr`, `Attrs`, `Css`, `Js`, `Url`, `Buffer`);
+    - `html.begin` and `html"…"`;
+    - `html.strict.begin` and `html.strict"…"`;
+    - `Interpolator` and its writers;
+    - `html.build`, `html.Buffer`, `Buffer.new`, `Buffer.with_capacity`, `Tag`;
+    - custom `Render` impls.
+  - Cost if wrong: a false positive on a string holding one of the texts, as before.
+- Ruling H16: the bare-upstream record test (H4(5)) documents upstream; it does not gate Vein. When an upstream release changes those outputs and the test fails, the fix is to update the recorded outputs and add a ledger note. Relaxing the gate (A to D) is never automatic; it is an owner choice. Cost if wrong: none.
+- Ruling H17: the kept `vein.assets → vein.html` and `vein.testing → vein.html` edges are allowed. `vein-check` (`check_dep`) checks that each declared dependency is listed in contracts 1, and does not report a listed edge that a package does not use. Removing them is not part of this wave. `tools/vein-check/table.blood`'s `approved_first_party()` does not yet list `html`, so step 1 of the port adds it (design 5) with a test. Cost if wrong: two unused manifest lines.
 
 ## Wave 2b final review and fix wave
 
