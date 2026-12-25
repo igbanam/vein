@@ -1,0 +1,188 @@
+namespace vein.assets
+
+/// A stylesheet after its `url(...)` references were rewritten.
+priv struct Rewritten {
+    /// The stylesheet's bytes with every known relative target replaced by its served path.
+    bytes: Vec<u8>
+    /// How many relative targets named no known asset (they are left as written).
+    unknown: u64
+}
+
+/// Rewrites each `url(...)` in `css` whose target is a relative path to a known asset into that
+/// asset's served path. `dir` is the stylesheet's folder under the asset root ("" at the root);
+/// `files` maps logical names to served paths. Targets that are empty, start with `/` (absolute,
+/// `//` included) or `#`, or carry a scheme (`data:`, `http:`, `https:`, any `name:`) are left
+/// alone. A relative target that climbs above the root or names no known asset is left as written
+/// and counted. A `?query` or `#fragment` stays on the rewritten target. An unterminated `url(`
+/// ends the scan; the rest is copied as it is. One pass; the output grows one buffer.
+priv fn rewrite_urls(css: [u8], dir: str, files: Map<str, str>) -> Rewritten {
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let targets: Vec<str> = []
+    let unknown = walk_urls(css, dir, files, mut out, mut targets)
+    Rewritten { bytes: std.bytes.Bytes.into_vec(out), unknown }
+}
+
+/// The logical names of the relative `url(...)` targets in `css`, resolved against `dir`, in
+/// the order written. Targets that climb above the asset root are left out.
+priv fn url_targets(css: [u8], dir: str) -> Vec<str> {
+    let out = std.bytes.Bytes.new()
+    let targets: Vec<str> = []
+    let none: Map<str, str> = Map.new()
+    walk_urls(css, dir, none, mut out, mut targets)
+    targets
+}
+
+// One scan over `css`: copies it into `out` with known targets rewritten, pushes every resolved
+// relative target onto `targets`, and answers the count of unknown relative targets.
+priv fn walk_urls(css: [u8], dir: str, files: Map<str, str>, mut out: std.bytes.Bytes, mut targets: Vec<str>) -> u64 {
+    let n = css.len()
+    let unknown: u64 = 0
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !opens_url(css, i) {
+            i = i + 1
+            continue
+        }
+        let p = i + 4
+        while p < n && is_space(byte_at(css, p)) { p = p + 1 }
+        let quote = byte_at(css, p)
+        let quoted = quote == '"' || quote == '\''
+        if quoted { p = p + 1 }
+        let start = p
+        if quoted {
+            while p < n && byte_at(css, p) != quote && byte_at(css, p) != '\n' { p = p + 1 }
+            if byte_at(css, p) != quote || p >= n { break }
+        } else {
+            while p < n && ends_bare(byte_at(css, p)) == false { p = p + 1 }
+            if p >= n { break }
+        }
+        let end = p
+        match target_of(css, start, end, dir) {
+            .Left => {},
+            .Relative { logical, suffix } => {
+                match files.lookup(logical) {
+                    .Some(served) => {
+                        push_range(mut out, css, copied, start)
+                        out.push_str(served)
+                        out.push_str(suffix)
+                        copied = end
+                    },
+                    .None => unknown = unknown.saturating_add(1),
+                }
+                targets.push(move logical)
+            },
+            .Climbs => unknown = unknown.saturating_add(1),
+        }
+        i = end
+    }
+    push_range(mut out, css, copied, n)
+    unknown
+}
+
+// What one `url(...)` target is.
+priv enum Target {
+    // Not a relative path: absolute, a scheme, a fragment or empty.
+    Left
+    // A relative path resolved to a logical name, and the `?query#fragment` after it.
+    Relative { logical: str, suffix: str }
+    // A relative path that climbs above the asset root, or is not UTF-8.
+    Climbs
+}
+
+// Classifies the target `css[start..end]` of a stylesheet in `dir`.
+priv fn target_of(css: [u8], start: u64, end: u64, dir: str) -> Target {
+    let read = try std.text.from_utf8(bytes_between(css, start, end))
+    let .Ok(text) = read else { return .Climbs }
+    if text.is_empty() || text.starts_with("/") || text.starts_with("#") || has_scheme(text) {
+        return .Left
+    }
+    let cut = start + suffix_start(text)
+    let path_read: Option<str> = try std.text.from_utf8(bytes_between(css, start, cut))
+    let suffix_read: Option<str> = try std.text.from_utf8(bytes_between(css, cut, end))
+    let .Some(path) = path_read else { return .Climbs }
+    let .Some(suffix) = suffix_read else { return .Climbs }
+    match resolve_relative(dir, path) {
+        .Some(logical) => .Relative { logical, suffix },
+        .None => .Climbs,
+    }
+}
+
+// Whether `css` holds `url(` (ASCII case ignored) at `i`.
+priv fn opens_url(css: [u8], i: u64) -> bool {
+    let u = byte_at(css, i) | 0x20u8
+    let r = byte_at(css, i + 1) | 0x20u8
+    let l = byte_at(css, i + 2) | 0x20u8
+    u == 'u' && r == 'r' && l == 'l' && byte_at(css, i + 3) == '('
+}
+
+// Appends `bytes[from..to]` to `out`; bytes past the end are not there to append.
+priv fn push_range(mut out: std.bytes.Bytes, bytes: [u8], from: u64, to: u64) {
+    let end = std.num.min(to, bytes.len())
+    for i in from..end { out.push_byte(byte_at(bytes, i)) }
+}
+
+// A copy of `bytes[from..to]`.
+priv fn bytes_between(bytes: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(to.saturating_sub(from))
+    push_range(mut out, bytes, from, to)
+    std.bytes.Bytes.into_vec(out)
+}
+
+// The byte at `i`, or 0 past the end.
+priv fn byte_at(bytes: [u8], i: u64) -> u8 {
+    if i < bytes.len() { bytes[i] } else { 0u8 }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+// Whether `b` ends an unquoted `url(` target.
+priv fn ends_bare(b: u8) -> bool {
+    b == ')' || is_space(b) || b == '"' || b == '\'' || b == '('
+}
+
+// Whether `text` starts with a URL scheme: a letter, then letters, digits, `+`, `-` or `.`,
+// then `:`, before any `/`.
+priv fn has_scheme(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ':' { return i > 0 }
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let other = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !letter && !(other && i > 0) { return false }
+    }
+    false
+}
+
+// Where the `?query` or `#fragment` of `text` starts, or its length.
+priv fn suffix_start(text: str) -> u64 {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '?' || b == '#' { return i }
+    }
+    text.len()
+}
+
+/// `target` resolved against the folder `dir` under the asset root: `.` and empty segments
+/// drop, `..` climbs one folder. `None` when it climbs above the root or holds a backslash or a
+/// NUL.
+priv fn resolve_relative(dir: str, target: str) -> Option<str> {
+    if target.contains("\\") || target.contains("\u{0}") { return .None }
+    let parts: Vec<str> = []
+    for segment in dir.split("/") {
+        if !segment.is_empty() && segment != "." { parts.push(segment.clone()) }
+    }
+    for segment in target.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            let popped = try parts.pop()
+            if popped.is_err() { return .None }
+            continue
+        }
+        parts.push(segment.clone())
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "/"))
+}

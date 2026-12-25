@@ -1,0 +1,151 @@
+namespace vein.assets
+
+/// An import map read from `config/importmap.toml`, its assets resolved to served paths.
+priv struct Importmap {
+    /// Module name to served path, sorted by module name.
+    imports: Vec<(str, str)>
+    /// The served paths of the preloaded modules, in the order `preload` lists them, once each.
+    preloads: Vec<str>
+}
+
+/// Reads an import map: `[imports]` maps a module name to a logical asset; a top-level
+/// `preload = [names]` lists modules to preload. Every asset is looked up in `files` (logical
+/// name to served path). Fails `BadImportmap { at }` with the 1-based line (0 when it cannot be
+/// found) when the text is not TOML, a top-level key is neither `imports` nor `preload`, an
+/// import is not text or names no known asset, or a preload is not text or names no module.
+/// The TOML reader caps nesting; nothing here recurses.
+priv fn read_importmap(text: str, files: Map<str, str>) -> Importmap fails { Error } {
+    let parsed = try toml.parse(text)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(e) => fail .BadImportmap { at: e.line },
+    }
+    let .Table { entries } = move doc else { fail .BadImportmap { at: 0 } }
+    let imports: Vec<(str, str)> = []
+    let preload_names: Vec<str> = []
+    let preload_at: u64 = 0
+    for entry in move entries {
+        let toml.Entry { key, value } = move entry
+        if key == "imports" {
+            let .Table { entries: modules } = move value else { fail .BadImportmap { at: key_line(text, "", key) } }
+            for module in move modules {
+                let toml.Entry { key: name, value: asset } = move module
+                let at = key_line(text, "imports", name)
+                let .Str { v: logical } = move asset else { fail .BadImportmap { at } }
+                let .Some(served) = files.lookup(logical) else { fail .BadImportmap { at } }
+                imports.push((move name, move served))
+            }
+        } else if key == "preload" {
+            preload_at = key_line(text, "", key)
+            let .Array { items } = move value else { fail .BadImportmap { at: preload_at } }
+            for item in move items {
+                let .Str { v } = move item else { fail .BadImportmap { at: preload_at } }
+                preload_names.push(move v)
+            }
+        } else {
+            fail .BadImportmap { at: key_line(text, "", key) }
+        }
+    }
+    imports.sort_by { a, b => a.0.cmp(b.0) }
+    let preloads: Vec<str> = []
+    for name in preload_names {
+        let served = served_of_module(imports, name)
+        let .Some(path) = served else { fail .BadImportmap { at: preload_at } }
+        if !preloads.contains(path) { preloads.push(move path) }
+    }
+    Importmap { imports, preloads }
+}
+
+/// `{"imports":{name:served,...}}`, sorted by name, escaped for a `<script>` element.
+priv fn importmap_json_of(map: Importmap) -> str {
+    let out = std.bytes.Bytes.new()
+    push_imports_json(mut out, map.imports)
+    out.into_str_lossy()
+}
+
+// Appends `{"imports":{...}}` for `imports` to `out`.
+priv fn push_imports_json(mut out: std.bytes.Bytes, imports: [(str, str)]) {
+    out.push_str("{\"imports\":{")
+    let first = true
+    for pair in imports {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_str(mut out, pair.0)
+        out.push_byte(':')
+        push_json_str(mut out, pair.1)
+    }
+    out.push_str("}}")
+}
+
+// The served path of module `name`.
+priv fn served_of_module(imports: [(str, str)], name: str) -> Option<str> {
+    for pair in imports {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+// The 1-based line where `key` is written in table `section` ("" for the top level), or 0.
+// A top-level key written as a `[key]` header counts.
+priv fn key_line(text: str, section: str, key: str) -> u64 {
+    let line_no: u64 = 0
+    let current = ""
+    for line in text.lines() {
+        line_no = line_no.saturating_add(1)
+        let t = line.trim()
+        if t.starts_with("[") {
+            let name = header_name(t)
+            if section.is_empty() && name == key { return line_no }
+            current = name
+            continue
+        }
+        if current == section && key_of(t) == key { return line_no }
+    }
+    0
+}
+
+// The name inside a `[name]` header line, unquoted.
+priv fn header_name(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ']' { break }
+        if b != '[' { out.push_byte(b) }
+    }
+    unquote(out.into_str_lossy().trim())
+}
+
+// The key a `key = value` line starts with, unquoted; "" for anything else.
+priv fn key_of(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if quote != 0 {
+            if b == quote { return out.into_str_lossy() }
+            out.push_byte(b)
+            continue
+        }
+        if i == 0 && (b == '"' || b == '\'') {
+            quote = b
+            continue
+        }
+        if b == '=' || b == ' ' || b == '\t' { return out.into_str_lossy() }
+        out.push_byte(b)
+    }
+    ""
+}
+
+// `t` without one pair of surrounding quotes.
+priv fn unquote(t: str) -> str {
+    let n = t.len()
+    if n >= 2 {
+        let a = t.byte(0)
+        if (a == '"' || a == '\'') && t.byte(n - 1) == a {
+            let out = std.bytes.Bytes.new()
+            for i in 1..(n - 1) { out.push_byte(t.byte(i)) }
+            return out.into_str_lossy()
+        }
+    }
+    t.clone()
+}
