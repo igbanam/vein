@@ -35,3 +35,8 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Seam changes this wave (lead rulings, contracts updated): P55 mac_matches, P56 MasterKey.wipe, P58 JobRef, P59 end_of_month/load_or_utc, W1-13 validate:/Errors.absorb (P60 superseded), W1-22 sign/encrypt fail above 1 MiB.
 - Trunk green at `ccddec6`: 983/983, lint 0, vein-check 0, pending 186, probes match. `blood update`: 0.0.22 current.
 - Waiting for the owner's go-ahead for wave 2a (D8); then `wave-1` merges into `release`.
+
+## 2026-12-25 — wave 1 merged into release
+
+- Owner: merge `wave-1` into `release`. Merged at `f7da17c`; gates on `release`: 983/983, lint 0, vein-check 0 (pending 186), probes match. `wave-1` deleted.
+- Still open for the owner: go-ahead for wave 2a and confirmation of W1-16, W1-21, W1-22 and the zone symlink limit (STATE item 5).
