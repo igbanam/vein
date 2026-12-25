@@ -39,9 +39,9 @@ Next: wave 2a, Tasks 2 to 17 in the plan's schedule (three slots; work-packages 
 
 ## 7. Open items carried into later waves
 
-- P41 (WP-23): measure connection spread across `serve --workers N` processes on Linux before documenting it as the scaling path.
+- P41 (WP-23b): measure connection spread across `serve --workers N` processes on Linux before documenting it as the scaling path.
 - P39 (WP-38): re-measure the dev loop on an idle machine.
-- P32/P47 (WP-20): `sql.Table` refuses `std.time.Timestamp`; `vein.record.Time` (contracts 11) is the column type, bodies pending WP-20.
+- P32/P47 (WP-20a): `sql.Table` refuses `std.time.Timestamp`; `vein.record.Time` (contracts 11) is the column type, bodies pending WP-20 (Task 2, WP-20a).
 - P35 (WP-40, WP-41): contracts sections for vein.mailbox and vein.richtext.
 - Task 7a: `jobs retry` / `discard` take no job id, and `vein.job.Id` has no public constructor or accessor (decide in the WP-17 brief; WP-35).
 - WP-11 brief: `MasterKey.from_secret` derivation (HKDF-SHA-256 planned, P54); `MasterKey` wipe-on-drop comment.
