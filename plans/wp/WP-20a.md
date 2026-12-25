@@ -44,4 +44,68 @@ Ruling: `sum` is `CAST(COALESCE(SUM(vein_v), 0) AS BIGINT)` and `average` is `CA
 
 ## Recorded SQL
 
-Filled in at Step 3 from real runs (see `conformance/relation_sql_tests.blood`).
+Recorded from real runs under `sql.Recorder(.Sqlite)` (S) and `sql.Recorder(.Postgres)` (P);
+each is asserted in `pkg/vein/record/conformance/relation_sql_tests.blood`.
+
+```text
+Load
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts"
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts"
+FilterLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" WHERE ("title" = ?)
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" WHERE ("title" = $1)
+TwoFiltersLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" WHERE ("title" = ?) AND ("views" > ?)
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" WHERE ("title" = $1) AND ("views" > $2)
+TwoOrdersLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST, "id" DESC NULLS LAST
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST, "id" DESC NULLS LAST
+LimitOffsetLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT 5 OFFSET 10
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT 5 OFFSET 10
+OffsetLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" LIMIT -1 OFFSET 10
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" OFFSET 10
+DistinctColumnsLoad
+  S: SELECT DISTINCT "title" FROM "posts"
+  P: SELECT DISTINCT "title" FROM "posts"
+JoinsGroupLoad
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" JOIN tags ON tags.post_id = posts.id GROUP BY "title"
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" JOIN tags ON tags.post_id = posts.id GROUP BY "title"
+First
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT 1
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "posts"."id" ASC LIMIT 1
+OrderedFirst
+  S: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT 1
+  P: SELECT "posts"."id", "posts"."title", "posts"."views", "posts"."lock_version" FROM "posts" ORDER BY "title" ASC NULLS LAST LIMIT 1
+Count
+  S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts") AS vein_sub
+  P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts") AS vein_sub
+LimitedCount
+  S: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT 5) AS vein_sub
+  P: SELECT COUNT(*) FROM (SELECT "posts"."id" FROM "posts" LIMIT 5) AS vein_sub
+Exists
+  S: SELECT 1 FROM "posts" LIMIT 1
+  P: SELECT 1 FROM "posts" LIMIT 1
+Pluck
+  S: SELECT "posts"."title" FROM "posts"
+  P: SELECT "posts"."title" FROM "posts"
+Sum
+  S: SELECT CAST(COALESCE(SUM(vein_v), 0) AS BIGINT) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+  P: SELECT CAST(COALESCE(SUM(vein_v), 0) AS BIGINT) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+Min
+  S: SELECT MIN(vein_v) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+  P: SELECT MIN(vein_v) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+Max
+  S: SELECT MAX(vein_v) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+  P: SELECT MAX(vein_v) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+Average
+  S: SELECT CAST(AVG(vein_v) AS DOUBLE PRECISION) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+  P: SELECT CAST(AVG(vein_v) AS DOUBLE PRECISION) FROM (SELECT "posts"."views" AS vein_v FROM "posts") AS vein_sub
+UpdateAll
+  S: UPDATE "posts" SET views = views + 1 WHERE ("title" = ?)
+  P: UPDATE "posts" SET views = views + 1 WHERE ("title" = $1)
+DeleteAll
+  S: DELETE FROM "posts" WHERE ("title" = ?)
+  P: DELETE FROM "posts" WHERE ("title" = $1)
+```
