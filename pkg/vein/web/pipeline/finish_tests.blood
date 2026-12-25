@@ -443,3 +443,122 @@ test "a body above 8 MiB is sent uncompressed" {
         assert edge.header("Content-Encoding") == .Some("gzip")
     }
 }
+
+test "a dynamic reply that sets no cache-control is private and revalidated" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r = finished(get("/", ""), page(200, "<p>x</p>"), Config {})
+        assert r.header("Cache-Control") == .Some("private, no-cache")
+        let own = finished(get("/", ""), page(200, "<p>x</p>").with_header("Cache-Control", "public, max-age=60"), Config {})
+        assert header_values(own, "Cache-Control") == ["public, max-age=60"]
+    }
+}
+
+test "a not modified reply keeps the cache-control its page set" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let first = finished(get("/p", ""), page(200, "<p>same</p>").with_header("Cache-Control", "public, max-age=60"), Config {})
+        let etag = first.header("ETag") ?? ""
+        let second = finished(get("/p", "If-None-Match: ${etag}\r\n"), page(200, "<p>same</p>").with_header("Cache-Control", "public, max-age=60"), Config {})
+        assert second.status == 304
+        assert header_values(second, "Cache-Control") == ["public, max-age=60"]
+    }
+}
+
+// Tests of `finish_early`: a reply `before_routing` answered gets the security headers and one
+// request record, with no visit.
+
+/// `reply` answered early to `req`, finished under `config`.
+priv fn finished_early(move request: http.Request, move reply: http.Response, config: Config) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.Log }
+{
+    let req = move request
+    finish_early(req, move reply, config)
+}
+
+test "a static html file answered early gets the security headers and a policy without a nonce" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, vein.assets.Manifest.Embedded([]), Recording.Log } {
+        std.sys.Fs.make_dir_all("/app/public")?
+        std.sys.Fs.write("/app/public/about.html", std.bytes.of_str("<p>about</p>"))?
+        let req = request_of("GET", "/about.html", "X-Request-Id: req-early-1\r\n", "")
+        let early = before_routing(mut req, config) ?? http.Response.status(0)
+        assert early.status == 200
+        let r = finish_early(req, move early, config)
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+        assert r.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert r.header("X-Request-Id") == .Some("req-early-1")
+        let policy = r.header("Content-Security-Policy") ?? ""
+        assert policy.contains("script-src 'self'")
+        assert !policy.contains("nonce-")
+        assert !policy.contains("{nonce}")
+        assert r.header("Cache-Control") == .Some("no-cache")
+    }
+}
+
+test "an early reply without a usable request id gets a fresh one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let r = finished_early(request_of("GET", "/x", "X-Request-Id: bad id!\r\n", ""), http.Response.status(403), Config {})
+        let id = r.header("X-Request-Id") ?? ""
+        assert id.len() == 32
+        assert id != "bad id!"
+    }
+}
+
+test "a host guard refusal is logged once as a request" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, vein.assets.Manifest.Embedded([]), Recording.Log } {
+        let req = request_of("GET", "/p?token=abc&page=2", "Host: evil.example\r\nX-Request-Id: req-early-2\r\n", "")
+        let early = before_routing(mut req, config) ?? http.Response.status(0)
+        let r = finish_early(req, move early, config)
+        assert r.status == 403
+        let requests = records_on("vein.web.request")
+        assert requests.len() == 1
+        let rec = requests.get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert rec.level == .Info
+        assert log_field(rec, "status") == "403"
+        assert log_field(rec, "path") == "/p"
+        assert log_field(rec, "method") == "GET"
+        assert log_field(rec, "route") == ""
+        assert log_field(rec, "request_id") == "req-early-2"
+        assert log_field(rec, "params") == "token=[FILTERED]&page=2"
+    }
+}
+
+test "an early reply keeps its own headers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let own = page(200, "<p>x</p>")
+            .with_header("X-Frame-Options", "DENY")
+            .with_header("Content-Security-Policy", "default-src 'none'")
+            .with_header("X-Request-Id", "from-app")
+        let r = finished_early(get("/", "X-Request-Id: req-early-3\r\n"), move own, Config {})
+        assert header_values(r, "X-Frame-Options") == ["DENY"]
+        assert header_values(r, "Content-Security-Policy") == ["default-src 'none'"]
+        assert header_values(r, "X-Request-Id") == ["from-app"]
+    }
+}
+
+test "an early reply over tls with tls forced carries hsts, and a plain one does not" {
+    let proxied = Config { force_tls: true, trusted_proxies: ["10.0.0.1"] }
+    let secure_headers = "X-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.1\r\n"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let on = finished_early(get("/", secure_headers), http.Response.status(403), proxied)
+        assert on.header("Strict-Transport-Security") == .Some("max-age=63072000; includeSubDomains")
+        let plain = finished_early(get("/", ""), http.Response.status(301), proxied)
+        assert plain.header("Strict-Transport-Security") is .None
+    }
+}
+
+test "an early reply gets no default cache-control and no content security policy unless html" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let r = finished_early(get("/", ""), http.Response.text(200, "plain"), Config {})
+        assert r.header("Cache-Control") is .None
+        assert r.header("Content-Security-Policy") is .None
+    }
+}
+
+test "the nonce source is removed from a policy and nothing else is" {
+    assert without_nonce("default-src 'self'; script-src 'self' 'nonce-{nonce}'") == "default-src 'self'; script-src 'self'"
+    assert without_nonce("script-src 'nonce-{nonce}' 'self'; style-src 'self'") == "script-src 'self'; style-src 'self'"
+    assert without_nonce("default-src 'self'") == "default-src 'self'"
+    assert without_nonce("") == ""
+}
