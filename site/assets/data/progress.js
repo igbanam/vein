@@ -22,10 +22,10 @@ export const STATUS_LABELS = {
 
 export const WAVES = [
   { id: '0', title: 'Groundwork', status: 'built', date: '2026-12-24', summary: 'workspace, spikes, contracts, walking skeleton' },
-  { id: '1', title: 'Foundation', status: 'built', date: '2026-12-25', summary: 'foundation and core packages' },
-  { id: '2a', title: 'The web stack', status: 'built', date: '2026-12-25', summary: 'the web stack' },
-  { id: '2b', title: 'Generators', status: 'building', summary: 'generators, the `vein` command, acceptance' },
-  { id: '3', title: 'Hotwire and storage', status: 'planned', summary: 'Hotwire, storage, cable, dev loop, deploy' },
+  { id: '1', title: 'Building blocks', status: 'built', date: '2026-12-25', summary: 'foundation and core packages' },
+  { id: '2a', title: 'Records to responses', status: 'built', date: '2026-12-25', summary: 'the web stack' },
+  { id: '2b', title: 'Scaffolding', status: 'building', summary: 'generators, the `vein` command, acceptance' },
+  { id: '3', title: 'Live and deployed', status: 'planned', summary: 'Hotwire, storage, cable, dev loop, deploy' },
   { id: '4', title: 'Breadth and release', status: 'planned', summary: 'mailbox, rich text, guide, PostgreSQL and hardening sweeps, release tooling' },
 ];
 
