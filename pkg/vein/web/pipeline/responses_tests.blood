@@ -1,0 +1,200 @@
+namespace vein.web
+
+/// `Current.Memory` with a chosen method and request headers (names compared in any case).
+priv layer Current.Asking(method: http.Method, headers: Vec<(str, str)>): Current {
+    fn request_id() -> str { "test-request" }
+    fn remote_addr() -> str { "127.0.0.1" }
+    fn method() -> http.Method { method }
+    fn path() -> str { "/" }
+    fn host() -> str { "localhost" }
+    fn format() -> Format { .Html }
+    fn is_secure() -> bool { false }
+    fn header(name: str) -> Option<str> {
+        for pair in headers {
+            if lower(pair.0) == lower(name) {
+                return .Some(pair.1.clone())
+            }
+        }
+        .None
+    }
+    fn diagnostics() -> bool { false }
+    fn param_limits() -> ParamLimits { ParamLimits {} }
+}
+
+/// A `GET` (or another method) for `target`, parsed by upstream's own reader.
+priv fn asking(method: str, target: str, headers: str) -> http.Request {
+    request_of(method, target, headers, "")
+}
+
+test "a redirect stays on this site" {
+    provide { Current.Memory } {
+        assert redirect("/posts/1").header("Location") == .Some("/posts/1")
+        assert redirect("/posts/1").status == 303
+        for bad in ["//evil.example", "/\\evil.example", "https://evil.example/", "javascript:alert(1)", "/a\r\nSet-Cookie: x=y", ""] {
+            assert redirect(bad).header("Location") == .Some("/")
+        }
+        assert redirect("http://localhost/ok").header("Location") == .Some("http://localhost/ok")
+        assert redirect("/x", 999).status == 303
+    }
+}
+
+test "a redirect keeps a status meant for redirects" {
+    provide { Current.Memory } {
+        for status in [301u16, 302, 303, 307, 308] {
+            assert redirect("/x", status).status == status
+        }
+        assert redirect("/x", 200).status == 303
+    }
+}
+
+test "a redirect refuses a url that hides another host" {
+    provide { Current.Memory } {
+        for bad in ["http://localhost@evil.example/", "http://evil.example\\@localhost/", "https://localhost.evil.example/", "/\t/evil.example", "http:/localhost/x", "HTTP://evil.example/"] {
+            assert redirect(bad).header("Location") == .Some("/")
+        }
+        assert redirect("https://localhost:3000/ok").header("Location") == .Some("https://localhost:3000/ok")
+        assert redirect("http://LOCALHOST/ok").header("Location") == .Some("http://LOCALHOST/ok")
+    }
+}
+
+test "a redirect to another host needs that host listed" {
+    assert redirect_to_host("https://pay.example/x", ["pay.example"])?.header("Location") == .Some("https://pay.example/x")
+    for bad in ["https://evil.example/", "https://pay.example@evil.example/", "//pay.example/x", "ftp://pay.example/"] {
+        assert (try redirect_to_host(bad, ["pay.example"])).err() is .Some(.Forbidden)
+    }
+}
+
+test "a redirect to another host compares hosts without case or port" {
+    assert redirect_to_host("https://Pay.Example:8443/x", ["pay.example"])?.status == 303
+    assert redirect_to_host("http://pay.example", ["PAY.example"])?.status == 303
+    assert redirect_to_host("https://pay.example/x", ["pay.example"], 302)?.status == 302
+    for bad in ["https://pay.example\r\n/x", "https://user:pw@pay.example/", "https://", "https://pay.example.evil.example/"] {
+        assert (try redirect_to_host(bad, ["pay.example"])).err() is .Some(.Forbidden)
+    }
+}
+
+/// Writes `/up/a.png`, `/up/a.html`, `/up/a.svg`, `/up/notes.txt`, `/up/inner/` and `/secret`.
+priv fn write_uploads() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/up/inner")?
+    std.sys.Fs.write("/up/a.png", std.bytes.of_str("png"))?
+    std.sys.Fs.write("/up/a.html", std.bytes.of_str("<script>alert(1)</script>"))?
+    std.sys.Fs.write("/up/a.svg", std.bytes.of_str("<svg onload=alert(1)>"))?
+    std.sys.Fs.write("/up/notes.txt", std.bytes.of_str("notes"))?
+    std.sys.Fs.write("/up/inner/b.txt", std.bytes.of_str("b"))?
+    std.sys.Fs.write("/secret", std.bytes.of_str("secret"))?
+}
+
+test "a sent file is a download unless its type is safe to show" {
+    provide { std.sys.MemFs } {
+        write_uploads()?
+        let png = send_file("/up", "a.png", asking("GET", "/files/a.png", ""))
+        assert png.status == 200
+        assert png.header("Content-Disposition") is .None
+        assert png.header("X-Content-Type-Options") == .Some("nosniff")
+        let page = send_file("/up", "a.html", asking("GET", "/files/a.html", ""))
+        assert page.header("Content-Disposition") == .Some("attachment")
+        assert page.header("X-Content-Type-Options") == .Some("nosniff")
+        let svg = send_file("/up", "a.svg", asking("GET", "/files/a.svg", ""))
+        assert svg.header("Content-Disposition") == .Some("attachment")
+        assert svg.header("X-Content-Type-Options") == .Some("nosniff")
+        assert send_file("/up", "../secret", asking("GET", "/files/x", "")).status == 404
+    }
+}
+
+test "a sent file never leaves its root" {
+    provide { std.sys.MemFs } {
+        write_uploads()?
+        for bad in ["../secret", "/../secret", "%2e%2e/secret", "inner/../../secret", ".hidden", "inner\\b.txt", "", "inner/", "inner"] {
+            let r = send_file("/up", bad, asking("GET", "/files/x", ""))
+            assert r.status == 404
+            assert r.body != http.Body.Text("secret")
+        }
+        assert send_file("/up", "inner/b.txt", asking("GET", "/files/x", "")).status == 200
+        assert send_file("/up", "notes.txt", asking("GET", "/files/x", "")).header("Content-Disposition") is .None
+    }
+}
+
+test "a refused sent file is a bare 404" {
+    provide { std.sys.MemFs } {
+        write_uploads()?
+        let r = send_file("/up", "../secret", asking("GET", "/files/x", ""))
+        assert r.status == 404
+        assert r.headers == ""
+    }
+}
+
+test "a matching validator answers not modified" {
+    for tag in ["W/\"abc\"", "\"abc\"", "*", "\"x\", W/\"abc\""] {
+        provide { Current.Asking(.Get, [("If-None-Match", tag.clone())]) } {
+            let r = fresh("\"abc\"", .None)
+            assert r is .Some(_)
+            assert (r ?? http.Response.status(200)).status == 304
+            assert (r ?? http.Response.status(200)).header("ETag") == .Some("\"abc\"")
+        }
+    }
+    let modified = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    provide { Current.Asking(.Get, [("if-modified-since", "Fri, 02 Jan 2026 00:00:00 GMT")]) } {
+        assert (fresh("\"abc\"", .Some(modified)) ?? http.Response.status(200)).status == 304
+    }
+}
+
+test "a validator that does not match answers nothing" {
+    let modified = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    provide { Current.Asking(.Get, [("If-None-Match", "\"other\"")]) } {
+        assert fresh("\"abc\"", .Some(modified)) is .None
+    }
+    provide { Current.Asking(.Get, [("If-Modified-Since", "Wed, 31 Dec 2025 00:00:00 GMT")]) } {
+        assert fresh("\"abc\"", .Some(modified)) is .None
+    }
+    provide { Current.Asking(.Get, [("If-None-Match", "\"other\""), ("If-Modified-Since", "Fri, 02 Jan 2026 00:00:00 GMT")]) } {
+        assert fresh("\"abc\"", .Some(modified)) is .None
+    }
+    provide { Current.Asking(.Get, [("If-Modified-Since", "not a date")]) } {
+        assert fresh("\"abc\"", .Some(modified)) is .None
+    }
+    provide { Current.Asking(.Get, []) } {
+        assert fresh("\"abc\"", .Some(modified)) is .None
+    }
+    provide { Current.Asking(.Post, [("If-None-Match", "*")]) } {
+        assert fresh("\"abc\"", .None) is .None
+    }
+}
+
+test "a bare etag is quoted and a weak one compares weakly" {
+    provide { Current.Asking(.Head, [("If-None-Match", "\"abc\"")]) } {
+        assert (fresh("abc", .None) ?? http.Response.status(200)).header("ETag") == .Some("\"abc\"")
+        assert (fresh("W/\"abc\"", .None) ?? http.Response.status(200)).header("ETag") == .Some("W/\"abc\"")
+    }
+}
+
+test "the limit refuses the request after the last allowed one" {
+    provide { std.sys.Clock.Test, vein.cache.Store.Memory(vein.cache.Config {}), Current.Memory } {
+        rate_limit("login", 2, std.time.seconds(60))?
+        rate_limit("login", 2, std.time.seconds(60))?
+        let third = try rate_limit("login", 2, std.time.seconds(60))
+        assert third.clone().err() is .Some(a) && a.answer.status == 429
+        assert (third.err() ?? http.Answered { answer: http.Response.status(200) }).answer.header("Retry-After") == .Some("60")
+        std.sys.Clock.TestControl.advance(std.time.seconds(60))
+        rate_limit("login", 2, std.time.seconds(60))?
+    }
+}
+
+test "the limit counts each key on its own" {
+    provide { std.sys.Clock.Test, vein.cache.Store.Memory(vein.cache.Config {}), Current.Memory } {
+        rate_limit("login", 1, std.time.seconds(60))?
+        rate_limit("signup", 1, std.time.seconds(60))?
+        assert (try rate_limit("login", 1, std.time.seconds(60))).err() is .Some(_)
+    }
+}
+
+test "the limit rounds a part second up in its retry header" {
+    provide { std.sys.Clock.Test, vein.cache.Store.Memory(vein.cache.Config {}), Current.Memory } {
+        rate_limit("x", 0, std.time.millis(1_500)) catch {
+            http.Answered { answer } => {
+                assert answer.header("Retry-After") == .Some("2")
+                return
+            }
+        }
+        assert false
+    }
+}

@@ -1,5 +1,9 @@
 namespace vein.web
 
+/// The most `If-None-Match` bytes and entries `fresh` reads; past them the header does not match.
+priv const VALIDATOR_READ_MAX: u64 = 4_096
+priv const VALIDATOR_MAX_ENTRIES: u64 = 64
+
 /// `body` as an HTML document with `status`.
 pub fn html(status: u16, move body: vein.html.Markup) -> http.Response {
     http.Response {
@@ -10,18 +14,29 @@ pub fn html(status: u16, move body: vein.html.Markup) -> http.Response {
     }
 }
 
-/// A redirect to a path on this site; anything else is refused.
-// pending: WP-23
+/// A redirect to `to` on this site. `to` must start with one `/` (not `//` or `/\`), or be an
+/// `http` or `https` URL with no user-info whose host (port and case aside) is `Current.host()`;
+/// it must hold no control byte. Anything else redirects to `/`. A `status` other than 301, 302,
+/// 303, 307 or 308 is 303.
 pub fn redirect(to: str, status: u16 = 303) -> http.Response needs { Current } {
-    assert false
-    http.Response.text(status, "")
+    let target = if is_site_target(to, Current.host()) { to.clone() } else { "/" }
+    with_safe_header(http.Response.status(redirect_status(status)), "Location", target)
 }
 
-/// A redirect to another host, only when it is one of `allowed_hosts`.
-// pending: WP-23
+/// A redirect to another host: `to` must be an `http` or `https` URL with no user-info and no
+/// control byte whose host, lower-cased and without its port, is one of `allowed_hosts` (compared
+/// in any case). Anything else fails with `Error.Forbidden`. `status` as in `redirect`.
 pub fn redirect_to_host(to: str, allowed_hosts: [str], status: u16 = 303) -> http.Response fails { Error } {
-    assert false
-    http.Response.text(status, "")
+    if has_control(to) {
+        fail .Forbidden
+    }
+    let .Some(host) = url_host(to) else { fail .Forbidden }
+    for allowed in allowed_hosts {
+        if lower(allowed) == host {
+            return with_safe_header(http.Response.status(redirect_status(status)), "Location", to)
+        }
+    }
+    fail .Forbidden
 }
 
 /// Stops the action with `reply`, for `fail vein.web.halt(...)`.
@@ -29,23 +44,180 @@ pub fn halt(move reply: http.Response) -> http.Answered {
     http.Answered { answer: reply }
 }
 
-/// A 304 when the request's validators match `etag` or `modified`.
-// pending: WP-23
+/// A 304 carrying `ETag` when a `GET` or `HEAD` request's validators match: `If-None-Match`
+/// decides when present (`*`, or any listed tag equal to `etag` under the weak comparison);
+/// otherwise `If-Modified-Since` matches when `modified` is not later than it, to the second.
+/// `etag` is written as an `ETag` header value (`"v1"` or `W/"v1"`); bare text is quoted. At
+/// most 4,096 bytes and 64 entries of `If-None-Match` are read. `None` for any other request.
 pub fn fresh(etag: str, modified: Option<std.time.Timestamp>) -> Option<http.Response> needs { Current } {
-    assert false
+    let method = Current.method()
+    if method != .Get && method != .Head {
+        return .None
+    }
+    let tag = quoted_etag(etag)
+    if Current.header("If-None-Match") is .Some(list) {
+        if etag_listed(list, tag) {
+            return .Some(not_modified(tag))
+        }
+        return .None
+    }
+    let .Some(at) = modified else { return .None }
+    let .Some(since_text) = Current.header("If-Modified-Since") else { return .None }
+    let .Some(since) = http.parse_date(since_text) else { return .None }
+    if at.ns / 1_000_000_000 <= since.ns / 1_000_000_000 {
+        return .Some(not_modified(tag))
+    }
     .None
 }
 
-/// Answers 429 once `key` has been seen `limit` times within `per`.
-// pending: WP-23
+/// Answers 429 with `Retry-After` (the seconds of `per`, rounded up) once `key` has been seen
+/// more than `limit` times from this client within `per`. One atomic
+/// `Store.increment("vein.web.rate:<key>:<client address>", 1, per)`: the window starts at the
+/// first hit and is not extended by later ones. With no client address (`Current.remote_addr()`
+/// is `""` without trusted proxies, ruling P78) every client shares the key's one counter.
 pub fn rate_limit(key: str, limit: u64, per: std.time.Duration) needs { vein.cache.Store, Current } fails { http.Answered } {
-    assert false
+    let addr = Current.remote_addr()
+    let count = vein.cache.Store.increment("vein.web.rate:${key}:${addr}", 1, .Some(per))
+    if count <= 0 || count.to_u64() <= limit {
+        return
+    }
+    let reply = with_safe_header(http.Response.status(429), "Retry-After", retry_seconds(per))
+    fail http.Answered { answer: reply }
 }
 
 /// A file from under `root`, with ranges and conditional requests, over upstream's
-/// `http.serve_file`; refuses traversal.
-// pending: WP-23
+/// `http.serve_file`. `relative` must pass the static path rule (`static_path`: no `..` or
+/// dot segment, backslash, control byte, empty segment or folder); otherwise a bare 404. The
+/// reply carries `X-Content-Type-Options: nosniff`, and `Content-Disposition: attachment` unless
+/// its type is `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `text/plain` or
+/// `application/pdf`: a stored HTML or SVG file is downloaded, never shown on this origin.
 pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
-    assert false
-    http.Response.text(404, "")
+    let .Some(rel) = static_path(std.bytes.of_str(relative)) else { return http.Response.status(404) }
+    let options = http.FileOptions { index: .None, redirect_trailing_slash: false }
+    let reply = http.serve_file(std.path.OsPath.from_str(root), encoded_path(rel), req, options)
+    reply = with_safe_header(move reply, "X-Content-Type-Options", "nosniff")
+    if !shows_inline(reply.content_type) {
+        reply = with_safe_header(move reply, "Content-Disposition", "attachment")
+    }
+    reply
+}
+
+/// Whether a `Content-Type` value names a type safe to show on this origin.
+priv fn shows_inline(content_type: str) -> bool {
+    let semi = content_type.find(";") ?? content_type.len()
+    match lower(piece(content_type, 0, semi).trim()) {
+        "image/png" => true
+        "image/jpeg" => true
+        "image/gif" => true
+        "image/webp" => true
+        "text/plain" => true
+        "application/pdf" => true
+        _ => false
+    }
+}
+
+priv fn redirect_status(status: u16) -> u16 {
+    if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 { status } else { 303 }
+}
+
+/// Whether `to` stays on the site whose host is `host`: a path starting with one `/` (not `//` or
+/// `/\`), or an `http` or `https` URL whose host is `host`; never with a control byte.
+priv fn is_site_target(to: str, host: str) -> bool {
+    if to.is_empty() || has_control(to) {
+        return false
+    }
+    if to.byte(0) == '/' {
+        if to.len() == 1 {
+            return true
+        }
+        let second = to.byte(1)
+        return second != '/' && second != '\\'
+    }
+    if url_host(to) is .Some(h) {
+        return !host.is_empty() && h == host
+    }
+    false
+}
+
+/// The host of an absolute `http` or `https` URL (scheme in any case), lower-cased and without
+/// its port, as `host_from` reads it. `None` for any other text, an authority carrying user-info
+/// (`@`), or a host `host_from` refuses (a backslash, for one).
+priv fn url_host(to: str) -> Option<str> {
+    let .Ok(at) = try to.find("://") else { return .None }
+    let scheme = lower(piece(to, 0, at))
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let start = at + 3
+    let end = start
+    while end < to.len() {
+        let c = to.byte(end)
+        if c == '/' || c == '?' || c == '#' {
+            break
+        }
+        if c == '@' {
+            return .None
+        }
+        end += 1
+    }
+    let host = host_from(piece(to, start, end))
+    if host.is_empty() {
+        return .None
+    }
+    .Some(host)
+}
+
+/// `etag` as an `ETag` value: trimmed, quoted when bare; `""` for an empty one.
+priv fn quoted_etag(etag: str) -> str {
+    let t = etag.trim()
+    if t.is_empty() || t.starts_with("\"") || t.starts_with("W/\"") {
+        return t.clone()
+    }
+    "\"${t}\""
+}
+
+/// Whether an `If-None-Match` list holds `*` or a tag weakly equal to `tag`.
+priv fn etag_listed(list: str, tag: str) -> bool {
+    if list.len() > VALIDATOR_READ_MAX {
+        return false
+    }
+    let want = weak_part(tag)
+    let seen: u64 = 0
+    for entry in list.split(",") {
+        if seen >= VALIDATOR_MAX_ENTRIES {
+            return false
+        }
+        seen += 1
+        let e = entry.trim()
+        if e == "*" {
+            return true
+        }
+        if !want.is_empty() && weak_part(e) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// A tag without its `W/` prefix.
+priv fn weak_part(tag: str) -> str {
+    if tag.starts_with("W/") { piece(tag, 2, tag.len()) } else { tag.clone() }
+}
+
+priv fn not_modified(tag: str) -> http.Response {
+    let reply = http.Response.status(304)
+    if tag.is_empty() {
+        return reply
+    }
+    with_safe_header(move reply, "ETag", tag)
+}
+
+/// The whole seconds of `per`, rounded up; `0` for a span that is not positive.
+priv fn retry_seconds(per: std.time.Duration) -> str {
+    if per.ns <= 0 {
+        return "0"
+    }
+    let whole = per.ns / 1_000_000_000
+    let secs = if per.ns % 1_000_000_000 == 0 { whole } else { whole + 1 }
+    "${secs}"
 }
