@@ -17,8 +17,8 @@ test derives from it.
 | WP-11 | 1 | done | design | | | vein.crypto. Depends on WP-04. |
 | WP-12 | 1 | done | design | | | vein.html. Depends on WP-04. |
 | WP-13 | 1 | done | design | | | vein.mime. Depends on WP-04. |
-| WP-14a | 1 | done | design | | | vein.dom parser, selectors, serializer. Depends on WP-04. |
-| WP-14b | 1 | done | design | | | vein.dom sanitiser. Depends on WP-14a; second, security-focused reviewer (P62). |
+| WP-14a | 1 | done | design | | | vein.dom parser, selectors, serializer. Depends on WP-04. `plans/wp_map.yml` keeps one `WP-14` entry for WP-14a and WP-14b. |
+| WP-14b | 1 | done | design | | | vein.dom sanitiser. Depends on WP-14a; second, security-focused reviewer (P62). `plans/wp_map.yml` keeps one `WP-14` entry for WP-14a and WP-14b. |
 | WP-15 | 1 | done | design | | | vein.i18n. Depends on WP-04. |
 | WP-16 | 1 | done | design | | | vein.zone. Depends on WP-04. |
 | WP-17 | 1 | done | design | | | vein kernel files. Depends on WP-04 and WP-11 (P64). |
@@ -29,29 +29,29 @@ test derives from it.
 | WP-20 | 2a | todo | design | | | vein.record core. Depends on WP-02, WP-10, WP-11, WP-18. |
 | WP-21 | 2a | todo | design | | | vein.record schema and migrations. Depends on WP-02, WP-10, WP-11, WP-18. |
 | WP-22 | 2a | todo | design | | | vein.web visit, sessions, CSRF. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. |
-| WP-23 | 2a | todo | design | | | vein.web pipeline. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. Hand-off (P57): `serve` logs the environment when it starts, at `Warn` when it is `Development` and the address is not loopback. Open item (P41): measure SO_REUSEPORT connection spread for `serve --workers` on Linux before documenting it as the scaling path. |
-| WP-24 | 2a | todo | design | | | vein.web params. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. |
-| WP-25 | 2a | todo | design | | | vein.view. Depends on WP-02, WP-10, WP-12, WP-14, WP-15, WP-16, WP-18, WP-19. |
-| WP-26 | 2a | todo | design | | | vein.assets. Depends on WP-02, WP-12. |
-| WP-27 | 2a | todo | design | | | vein.job core. Depends on WP-02. |
-| WP-28 | 2a | todo | design | | | vein.mail core. Depends on WP-02, WP-12, WP-13. |
+| WP-23 | 2a | todo | design | | | vein.web pipeline. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. Hand-off from WP-17/WP-39 review: symlinked zone files are refused upstream (alias names such as `UTC` on Linux; `Zones.System` now answers `UTC` itself). Hand-off (P57): `serve` logs the environment when it starts, at `Warn` when it is `Development` and the address is not loopback. Open item (P41): measure SO_REUSEPORT connection spread for `serve --workers` on Linux before documenting it as the scaling path. |
+| WP-24 | 2a | todo | design | | | vein.web params. Depends on WP-02, WP-11, WP-12, WP-13, WP-15, WP-19. Hand-off from WP-13 (final review): serve uploads with an allow-listed stored type, `nosniff` and `attachment`. |
+| WP-25 | 2a | todo | design | | | vein.view. Depends on WP-02, WP-10, WP-12, WP-14a, WP-14b, WP-15, WP-16, WP-18, WP-19. Hand-offs: from W1-11, `meta_tag` and the csrf, stylesheet and importmap tags go through `escape` + `raw_trusted`; from WP-14b, a `strip_tags` conformance test; from WP-15/WP-16, the `l` helper takes a `Timestamp` and needs `Zone`; from WP-12, password fields are never prefilled from `Fields.field_text`; from WP-10, `Named` with singular == plural collides for route helpers. |
+| WP-26 | 2a | todo | design | | | vein.assets. Depends on WP-02, WP-12. Hand-off from W1-11: helpers for `link href` and `script src` values. |
+| WP-27 | 2a | todo | design | | | vein.job core. Depends on WP-02. Hand-off from P58: `vein.job.Id.parse`. |
+| WP-28 | 2a | todo | design | | | vein.mail core. Depends on WP-02, WP-12, WP-13. Hand-offs from WP-13 (final review): dot-stuffing and line limits for 7bit/8bit/binary bodies; a fresh random boundary seed per message; `encode_word` for non-ASCII header values. |
 | WP-29 | 2a | todo | design | | | vein.mail.smtp. Depends on WP-02. |
-| WP-2B | 2a | todo | design | | | vein.testing. Depends on WP-02, WP-12, WP-14, WP-22, WP-23. |
+| WP-2B | 2a | todo | design | | | vein.testing. Depends on WP-02, WP-12, WP-14a, WP-14b, WP-22, WP-23. |
 | WP-2C | 2a | todo | design | | | vein.web.record bridge. Depends on WP-02, WP-20, WP-23. |
-| WP-2A | 2b | todo | design | | | Generators, veincli and acceptance. Depends on WP-17, WP-1A, WP-1B, WP-20, WP-21, WP-22, WP-23, WP-24, WP-25, WP-26, WP-27, WP-28, WP-29, WP-2B, WP-2C. |
+| WP-2A | 2b | todo | design | | | Generators, veincli and acceptance. Depends on WP-17, WP-1A, WP-1B, WP-20, WP-21, WP-22, WP-23, WP-24, WP-25, WP-26, WP-27, WP-28, WP-29, WP-2B, WP-2C. Hand-offs: from P61, `vein check` flags `Builder.lit`/`begin`/`finish` outside `gen/` and `vein.*`; from WP-1A, a literal disallowed scheme followed by a hole, the `admin/posts` function/namespace clash, call `names_of`/`plan_empty`/`plan_merge`, write `config/master.key` with mode 0600; from W1-21, `resource`/`scaffold` refuse names whose plural equals the singular and `controller` uses the name given. |
 | WP-30 | 3 | todo | design | | | vein.turbo. Depends on WP-2A, WP-11, WP-12, WP-34. |
-| WP-31 | 3 | todo | design | | | vein.storage core. Depends on WP-2A, WP-11, WP-13. |
-| WP-32 | 3 | todo | design | | | vein.storage media. Depends on WP-2A, WP-11, WP-13. |
+| WP-31 | 3 | todo | design | | | vein.storage core. Depends on WP-2A, WP-11, WP-13. Hand-off from WP-13 (final review): serve uploads with an allow-listed stored type, `nosniff` and `attachment`. |
+| WP-32 | 3 | todo | design | | | vein.storage media. Depends on WP-2A, WP-11, WP-13. Hand-off from WP-17 (final review): scrub `VEIN_MASTER_KEY` from child environments. |
 | WP-33 | 3 | todo | design | | | vein.storage.s3. Depends on WP-2A, WP-11. |
 | WP-34 | 3 | todo | design | | | vein.cable and adapters. Depends on WP-2A, WP-11. |
 | WP-35 | 3 | todo | design | | | vein.job recurring, steps, outbox. Depends on WP-2A, WP-27. |
-| WP-36 | 3 | todo | design | | | vein.cache db and redis adapters. Depends on WP-2A, WP-19. |
+| WP-36 | 3 | todo | design | | | vein.cache db and redis adapters. Depends on WP-2A, WP-19. Hand-off from WP-19: match `Store.Memory`'s rulings (ttl <= 0 stores nothing and drops old values; increment-create with ttl <= 0 stores nothing; read the clock under the lock; pin the prefix) and decide which guarantees are seam-level (non-numeric counts as 0, saturation); Redis INCRBY differs. |
 | WP-37 | 3 | todo | design | | | vein.record extras. Depends on WP-2A, WP-20. |
 | WP-38 | 3 | todo | design | | | veincli dev loop and more generators. Depends on WP-2A. |
-| WP-39 | 3 | todo | design | | | Deploy generator templates. Depends on WP-38. Hand-off (P57): the generated Dockerfile and Kamal config set `VEIN_ENV=production`. |
-| WP-40 | 4 | todo | design | | | vein.mailbox. Depends on WP-2A, WP-13, WP-27, WP-28, WP-31. |
-| WP-41 | 4 | todo | design | | | vein.richtext. Depends on WP-2A, WP-12, WP-14, WP-20, WP-31. |
-| WP-42 | 4 | todo | design | | | Guide, agent skill, package READMEs. Depends on WP-39. |
+| WP-39 | 3 | todo | design | | | Deploy generator templates. Depends on WP-38. Hand-off (P57): the generated Dockerfile and Kamal config set `VEIN_ENV=production`. Hand-off from WP-16/WP-17: symlinked zone files are refused upstream (alias names such as `UTC` on Linux; `Zones.System` now answers `UTC` itself). |
+| WP-40 | 4 | todo | design | | | vein.mailbox. Depends on WP-2A, WP-13, WP-27, WP-28, WP-31. Hand-off from WP-13: inbound mail needs a larger `max_header_bytes`. |
+| WP-41 | 4 | todo | design | | | vein.richtext. Depends on WP-2A, WP-12, WP-14a, WP-14b, WP-20, WP-31. |
+| WP-42 | 4 | todo | design | | | Guide, agent skill, package READMEs. Depends on WP-39. Hand-off from WP-16/WP-17: symlinked zone files are refused upstream (alias names such as `UTC` on Linux; `Zones.System` now answers `UTC` itself). |
 | WP-3A | 4 | todo | design | | | PostgreSQL sweep. Depends on WP-40, WP-41, WP-42. |
 | WP-43 | 4 | todo | design | | | Hardening sweep. Depends on WP-3A. |
 | WP-44 | 4 | todo | design | | | Release tooling. Depends on WP-43. |
