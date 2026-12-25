@@ -35,7 +35,7 @@ Vein is a Rails-like web framework written in Blood. Read this file first, then 
 - The dependency graph and capability ceilings are exactly the table in contracts 1.
 - Tooling is written in Blood. The only shell in this plan is commands a person types.
 - No trap reachable from request data: no `v[i]` or unchecked arithmetic on values that come from a request.
-- All paths are relative to the repository root. The folder is renamed from `blood-rails` to `vein` after planning (design D9); nothing here depends on its name.
+- All paths are relative to the repository root. The repository folder is `vein` (renamed from `blood-rails` on 2026-12-25, design D9); nothing here depends on its name.
 - Commit by explicit paths. Never `git add -A`, never push.
 - Stop and ask the owner before anything that changes the approved dependency list or an owner decision (design 5, D1 to D12).
 - **Pending rule** (used from Task 6 on): a function or operation whose real body belongs to a later work package has the comment `// pending: WP-nn` directly above it and the body `assert false` followed by a value of its return type. A deriver that is pending returns `std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-nn" }`. A layer that is pending is not declared at all.

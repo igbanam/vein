@@ -21,8 +21,8 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 
 ## Isolation (your own of everything)
 
-- Names used below: `<repo>` is the repository folder's name (`blood-rails` until it is renamed
-  `vein`, design D9); `<trunk>` is the wave's trunk branch (cut from `release`, merged back into `release` at the wave checkpoint) and `<prefix>` the wave's branch prefix,
+- Names used below: `<repo>` is the repository folder's name (`vein`; it was `blood-rails`
+  until 2026-12-25, design D9); `<trunk>` is the wave's trunk branch (cut from `release`, merged back into `release` at the wave checkpoint) and `<prefix>` the wave's branch prefix,
   both named in your brief (for example `wave-1` and `w1`); `<wp-slug>` is your WP id and a short
   name (for example `wp-12-html`); `<worktree>` is the folder the next line creates.
 - Worktree: from the main checkout, `git worktree add ../<repo>.worktrees/<wp-slug> -b

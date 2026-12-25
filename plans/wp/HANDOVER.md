@@ -45,3 +45,7 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 
 - Owner confirmed W1-16, W1-21, W1-22 and the zone symlink limit.
 - Owner: hold wave 2a; the repository folder is being renamed (design D9). Nothing in the repository depends on the folder name; no worktrees exist.
+
+## 2026-12-25 — repository folder renamed
+
+- The owner moved the repository to `../vein` (design D9). `blood check` and `vein_check` pass there (pending 186). AGENTS.md, COMMON.md and STATE say so. Wave 2a stays on hold until the owner says.

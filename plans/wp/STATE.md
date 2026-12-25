@@ -35,7 +35,7 @@ Next: wave 2a — WP-20 to WP-29 in parallel; WP-2B after WP-22 and WP-23; WP-2C
 3. O7 — spend or time limit (none assumed).
 4. DONE — wave 0 checkpoint: go-ahead for wave 1 and the wave 0 design changes confirmed (2026-12-24).
 5. DONE — wave 1 checkpoint: merged into `release` (2026-12-25); the owner confirmed W1-16 (`class` out of `Policy.basic()`), W1-21 (generators refuse names whose plural equals the singular), W1-22 (`sign`/`encrypt` fail above 1 MiB) and the zone symlink limit.
-6. Wave 2a — on hold at the owner's request (2026-12-25) while the repository folder is renamed (D9: `blood-rails` → `vein`). Resume with the wave 2a plan.
+6. Wave 2a — on hold at the owner's request (2026-12-25). The folder rename (D9) is done: the repository is `../vein`. Resume with the wave 2a plan when the owner says.
 
 ## 7. Open items carried into later waves
 
