@@ -8,6 +8,10 @@ priv service Wire {
     /// Starts a reply: its lines share one time limit, so a server cannot hold a reply open by
     /// sending a line at a time.
     fn begin_reply()
+    /// Starts the reply to the final `.` of a message: like `begin_reply` with the longer limit
+    /// RFC 5321 4.5.3.2 gives a server to accept a message (ten minutes, or the step limit if that
+    /// is longer).
+    fn begin_final_reply()
     /// One reply line without its line end; every reply read must be preceded by `begin_reply`; `Timeout` or `Transport`.
     fn line() -> str fails { vein.mail.Error }
     /// Upgrades this connection to TLS, verifying the server's certificate against `host`.
@@ -89,7 +93,9 @@ priv struct Link {
 }
 
 /// The real wire: resolves `config.host`, connects to `config.port` within `config.timeout`, and
-/// gives each read, write and TLS handshake the same limit (`Timeout`). Name resolution and
+/// gives each read, write and TLS handshake the same limit (`Timeout`). A non-loopback host must
+/// be a DNS name: an IP literal fails the TLS name check. Each resolved address is tried with
+/// the whole remaining connect deadline, and name resolution is outside it. Name resolution and
 /// connection failures are `Transport`; nothing about the host, the address or the server's
 /// words is kept in an error. `secure` verifies the server's certificate for `host` against the
 /// system trust roots (`tls.TrustStore.system`), and refuses (`Transport`) when the server sent
@@ -108,6 +114,10 @@ priv layer Wire.Tcp(config: Config): Wire needs { std.sys.Net, std.sys.Dns, std.
 
     fn begin_reply() {
         link_begin_reply(link)
+    }
+
+    fn begin_final_reply() {
+        link_begin_final_reply(link)
     }
 
     fn line() -> str fails { vein.mail.Error } {
@@ -144,6 +154,16 @@ priv fn deadline_after(step_ns: u64) -> u64 needs { std.sys.Clock } {
 priv fn deadline_from(now: u64, step_ns: u64) -> u64 {
     std.u64.saturating_add(now, step_ns)
 }
+
+/// The time a server has to answer the final `.` of a message: ten minutes (RFC 5321 4.5.3.2),
+/// or `step_ns` when that is longer.
+priv fn final_reply_ns(step_ns: u64) -> u64 {
+    std.num.max<u64>(step_ns, 600_000_000_000)
+}
+
+/// The largest piece of a message written with one `Wire.send`; each piece has its own step
+/// deadline, so a slow link can move a large message as long as it keeps moving.
+priv const DATA_CHUNK: u64 = 65536
 
 /// The deadline of a line read: the one its reply began with, else one step from `now`.
 priv fn reply_deadline(began: Option<u64>, now: u64, step_ns: u64) -> u64 {
@@ -363,6 +383,12 @@ priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], deadline: u64) -> (Soc
 /// `Wire.begin_reply` over `link`: one deadline for every line of the reply that starts now.
 priv fn link_begin_reply(link: Shared<Mutex<Link>>) needs { std.sys.Clock } {
     let by = deadline_after(step_of(link))
+    link.with_mutex { l => l.reply_by = .Some(by) }
+}
+
+/// `Wire.begin_final_reply` over `link`.
+priv fn link_begin_final_reply(link: Shared<Mutex<Link>>) needs { std.sys.Clock } {
+    let by = deadline_after(final_reply_ns(step_of(link)))
     link.with_mutex { l => l.reply_by = .Some(by) }
 }
 

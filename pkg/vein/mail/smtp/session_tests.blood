@@ -30,6 +30,12 @@ priv struct Seen {
     priv insecure_auth: bool
     /// True when every step of the script was used.
     priv finished: bool
+    /// How many times `send` was called after `DATA` was answered with 354, up to the final dot.
+    priv body_sends: u64
+    /// The longest single `send` made while the body was being sent.
+    priv body_send_max: u64
+    /// How many times the client began the long wait for the reply after the final dot.
+    priv final_waits: u64
 }
 
 /// The scripted server's state.
@@ -44,6 +50,9 @@ priv struct ScriptState {
     priv unexpected: Vec<str>
     priv secured: Vec<str>
     priv insecure_auth: bool
+    priv body_sends: u64
+    priv body_send_max: u64
+    priv final_waits: u64
 }
 
 /// The control surface of `Wire.Script`.
@@ -61,6 +70,10 @@ priv layer Wire.Script(move steps: Vec<Step>): Wire, Wire.ScriptControl {
     }
 
     fn begin_reply() {}
+
+    fn begin_final_reply() {
+        state.with_mutex { s => s.final_waits += 1 }
+    }
 
     fn line() -> str fails { vein.mail.Error } {
         let next: Option<str> = state.with_mutex { s => script_line(mut s) }
@@ -84,7 +97,7 @@ priv layer Wire.Script(move steps: Vec<Step>): Wire, Wire.ScriptControl {
 
 /// A fresh state for `steps`.
 priv fn script_state(steps: Vec<Step>) -> Shared<Mutex<ScriptState>> {
-    Shared.new_mutex(ScriptState { steps: steps.clone(), at: 0, pending: [], secure: false, in_body: false, sent: [], body: [], unexpected: [], secured: [], insecure_auth: false })
+    Shared.new_mutex(ScriptState { steps: steps.clone(), at: 0, pending: [], secure: false, in_body: false, sent: [], body: [], unexpected: [], secured: [], insecure_auth: false, body_sends: 0, body_send_max: 0, final_waits: 0 })
 }
 
 /// What `s` saw so far.
@@ -96,11 +109,18 @@ priv fn script_seen(s: ScriptState) -> Seen {
         secured: s.secured.clone()
         insecure_auth: s.insecure_auth
         finished: s.at == s.steps.len()
+        body_sends: s.body_sends
+        body_send_max: s.body_send_max
+        final_waits: s.final_waits
     }
 }
 
 /// Takes `bytes` from the client; false when a complete line was off script.
 priv fn script_send(mut s: ScriptState, bytes: [u8]) -> bool {
+    if s.in_body || s.steps.get_cloned(s.at) is .Some(.Body) {
+        s.body_sends += 1
+        if bytes.len() > s.body_send_max { s.body_send_max = bytes.len() }
+    }
     for b in bytes { s.pending.push(b) }
     let ok = true
     loop {
@@ -434,6 +454,35 @@ test "a refused greeting carries its code" {
     let (failure, seen) = run(config(), message(), [.Server { line: "554 go away" }])
     assert failure is .Some(.Rejected { code: 554 })
     assert seen.sent.is_empty()
+}
+
+test "a large message is sent in chunks of at most 64 KiB and arrives whole" {
+    let big = ""
+    let i: u64 = 0
+    while i < 3000 {
+        big.push("line number ${i} of a long message, padded out to be a good length.\r\n")
+        i += 1
+    }
+    let m = message()
+    m.text = .Some(big)
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (failure, seen) = run(config(), m, then(steps, envelope()))
+    let encoded = vein.mail.Message.encode(m, ID, std.time.Timestamp { ns: 0 }) ?? []
+    assert encoded.len() > 200 * 1024
+    assert failure is .None
+    assert seen.unexpected.is_empty()
+    assert seen.finished
+    assert seen.body_sends >= 4
+    assert seen.body_send_max <= 65536
+    let text = std.text.from_utf8(encoded) ?? ""
+    let lines = text.split("\r\n")
+    assert lines.slice(0, lines.len() - 1) == seen.body
+}
+
+test "the reply after the final dot is waited for with the long deadline" {
+    let steps = then(upgrade("250 AUTH PLAIN"), [.Client { line: "AUTH PLAIN AGFkYQBodW50ZXIy" }, .Server { line: "235 ok" }])
+    let (_, seen) = run(config(), message(), then(steps, envelope()))
+    assert seen.final_waits == 1
 }
 
 test "a message past the server's size is too large before it is offered" {

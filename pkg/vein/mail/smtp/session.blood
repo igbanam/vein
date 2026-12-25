@@ -51,14 +51,25 @@ priv fn talk(config: Config, message: vein.mail.Message, encoded: [u8]) needs { 
     let data = std.bytes.Bytes.with_capacity(encoded.len() + encoded.len() / 64 + 8)
     dot_stuff(encoded, mut data)
     data.push_str(".\r\n")
-    Wire.send(data.view_of())?
-    expect_code(250)?
+    send_chunked(data.view_of())?
+    expect(read_final_reply()?, 250)?
     let goodbye = try {
         command("QUIT")?
         let _ = read_reply()?
     }
     // The message is accepted; a failed goodbye changes nothing.
     if goodbye.is_err() { return }
+}
+
+/// Sends `data` in pieces of at most `DATA_CHUNK` bytes, one `Wire.send` each, so each piece has
+/// its own step deadline.
+priv fn send_chunked(data: [u8]) needs { Wire } fails { vein.mail.Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at + std.num.min<u64>(DATA_CHUNK, data.len() - at)
+        Wire.send(data[at..end])?
+        at = end
+    }
 }
 
 /// True when neither the username nor the password holds NUL, CR or LF.
@@ -84,9 +95,11 @@ priv fn authenticate(config: Config, offered: Extensions, loopback: bool) needs 
         token.push_str(config.username)
         token.push_byte(0)
         token.push_str(password)
-        let line = "AUTH PLAIN "
-        line.push(std.enc.base64_str(token.view_of(), .Standard))
-        command(line)?
+        let line = std.bytes.Bytes.new()
+        defer line.zeroize()
+        line.push_str("AUTH PLAIN ")
+        line.push_str(std.enc.base64_str(token.view_of(), .Standard))
+        command_bytes(line.view_of())?
         expect_code(235)?
     } else if offered.auth_login {
         command("AUTH LOGIN")?
@@ -108,8 +121,15 @@ priv fn authenticate(config: Config, offered: Extensions, loopback: bool) needs 
 
 /// Sends `line` and its CRLF. A line holding CR, LF or NUL is `Transport` and is not sent.
 priv fn command(line: str) needs { Wire } fails { vein.mail.Error } {
+    command_bytes(std.bytes.of_str(line))?
+}
+
+/// `command` for a line held as bytes; the buffer sent is wiped afterwards (it may hold a
+/// credential).
+priv fn command_bytes(line: [u8]) needs { Wire } fails { vein.mail.Error } {
     let out = std.bytes.Bytes.with_capacity(line.len() + 2)
-    for c in std.bytes.of_str(line) {
+    defer out.zeroize()
+    for c in line {
         if c == 13 || c == 10 || c == 0 { fail .Transport }
         out.push_byte(c)
     }
