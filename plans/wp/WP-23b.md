@@ -117,3 +117,15 @@ Each guard removed alone, `blood test pkg/vein/web/pipeline/`, then restored (tr
 
 - `serve` is not run by any package test (it opens a port); Task 17 runs it by hand.
 - Preflight-only CORS headers in `finish` (preflights are answered in `before_routing`).
+
+## Follow-up (W2-29)
+
+- `supervise`: a failed `Signals.wait` is a stop request (logged once at `Error`, children stopped, the error returned); decision in `wait_decision`, tested.
+- `stop_children` skips the child whose exit `first_exit` already observed (its pid may be reused).
+- A 304 carries `Vary: Accept-Encoding` when compression is on and the type is compressible (`with_compression_vary` runs before the ETag step).
+- `chosen_coding`: a coding named with `q=0` stays refused whatever `*` says (`gzip;q=0, *` none; `zstd;q=0, *` gzip).
+- `filtered_query`: a bare field whose decoded key holds a filter word is logged `[FILTERED]`; other bare fields stay as written.
+- Compression cap: a body above 8 MiB is sent uncompressed (still `Vary`).
+- Docs: `Config.filter_parameters` (paths are not filtered), `Config.compress` (BREACH), `ServeOptions.workers` (SIGKILL of the parent leaves workers), `finish` (overflow 500 keeps other cookies).
+- Mutations (each restored): `q=0` precedence dropped fails the gzip tests; bare-field filter dropped fails the `passwordX` test.
+- `first_exit` records a child as reaped only when `try_wait` read its exit (`reaped_pid`, tested); a failed poll still ends supervision but the child is signalled.
