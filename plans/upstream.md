@@ -5,44 +5,19 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
 ## A `std.Tape` test is refused under allocator checks, even with `--engine native`
 
 - Blood 0.0.22.
-- Reproduction: any `test "fuzz: ..." (seed: u64, mut t: std.Tape) { ... }`, then
+- Met by: WP-11 (`vein.crypto`), WP-12 (`vein.html`), WP-13 (`vein.mime`), WP-14a (`vein.dom`),
+  WP-14b (`vein.dom` sanitiser), WP-1A (`vein.gen`), WP-1B (`vein.template`).
+- Reproduction 1: any `test "fuzz: ..." (seed: u64, mut t: std.Tape) { ... }`, then
   `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release --engine native -k fuzz <folder>`:
   `refused ...: allocator checks require native execution` (`pkg/vein/html/fuzz_tests.blood`).
-- Vein: gate 5 reports the tape test as refused by the runner; it runs under gate 4
-  (`--fuzz 60s`, VM) and under gate 1. The other tests of the package pass gate 5.
-
-## A layer does not resolve a method defined in another file (WP-11)
-
-- Blood 0.0.22.
-- Reproduction: in one package, `priv struct R { priv v: Vec<u64> }` and
-  `priv fn R.make() -> R { R { v: [] } }` in `a.blood`; in `b.blood`,
-  `priv shareable service S { fn n() -> u64 }` and
-  `priv layer S.L: S { let r: R = R.make() fn n() -> u64 { r.v.len() } }`. `blood check` refuses
-  the layer: `trait_impl: no trait impl providing 'make' for 'R'`. A method call in an op body
-  (`r.size()` with `R.size` in `a.blood`) is refused the same way (`dot_call: no method`). Both
-  check when the method lives in `b.blood`, and a free function in `a.blood` checks from `b.blood`.
-  When the `let` step's call is refused, a `move` constructor parameter of the layer is also
-  reported as `layer_service_mismatch` (not `Shareable` and `Portable`), which is a cascade.
-- Vein: `vein.crypto` writes the key ring's operations as free functions (`key_ring`,
-  `ring_mac`, `ring_open`, ...) and the password costs as `live_cost()` / `fixed_cost()`.
-
-## Tape-taking tests cannot run under the allocator checks (WP-11)
-
-- Blood 0.0.22.
-- Reproduction: a test `test "fuzz: x" (seed: u64, mut t: std.Tape) { ... }` run with
-  `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release <dir>` (also with `--engine native`)
-  is refused: `allocator checks require native execution`; tape tests run on the VM engine.
-- Vein: gate 5 runs every other test of the package under the checks (including the property
-  test, which drives the same decoders with 300 trials); the `fuzz:` tests run under gate 4.
-
-## Tape-driven tests cannot run under allocator checks
-
-- Blood 0.0.22.
-- Reproduction: a test `test "fuzz: x" (seed: u64, mut t: std.Tape) { assert t.bool() || true }`,
-  then `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release <dir>` (with or without
-  `--engine native`): the test is refused, "allocator checks require native execution".
-- What Vein did instead: gate 5 runs every other test of the package under the memory checks; the
-  `fuzz:` tests run under gate 4 (`--fuzz 60s`) on the VM only. Found in WP-14a (`vein.dom`).
+- Reproduction 2: `test "fuzz: x" (seed: u64, mut t: std.Tape) { assert t.bool() || true }`, then
+  `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release <dir>`, with or without
+  `--engine native`: the same refusal. Tape tests run on the VM engine only.
+- Reproduction 3 (WP-11): the same command on a package's whole test folder; every other test of
+  the package runs and passes, only the tape tests are refused. A property test over the same
+  decoders (300 trials) does run under the checks.
+- Vein: gate 5 (allocator checks) runs every other test of the package; the `fuzz:` tests are
+  reported as refused by the runner and run under gate 4 (`--fuzz 60s`, VM) and gate 1.
 
 ## A tape-taking test cannot provide `std.sys.MemFs` (WP-15)
 
@@ -54,3 +29,40 @@ Entry format: title, Blood version, minimal reproduction, what Vein did instead.
 - Vein: `vein.i18n`'s locale-file fuzz test drives the parser and flattener `Tables.load_dir`
   runs on each file's text (`load_text`) directly; a non-tape test takes 23 fixed hostile texts
   through `std.sys.MemFs` and `load_dir` itself.
+
+## A `priv` function on a type (`priv fn T.name`) is visible only in its own file (WP-11, WP-14a)
+
+- Blood 0.0.22.
+- Met by: WP-11 (`vein.crypto`, called from a layer), WP-14a (`vein.dom`, called from a sibling
+  file, so WP-14b could not use it).
+- Reproduction 1 (WP-11, a layer): in one package, `priv struct R { priv v: Vec<u64> }` and
+  `priv fn R.make() -> R { R { v: [] } }` in `a.blood`; in `b.blood`,
+  `priv shareable service S { fn n() -> u64 }` and
+  `priv layer S.L: S { let r: R = R.make() fn n() -> u64 { r.v.len() } }`. `blood check` refuses
+  the layer: `trait_impl: no trait impl providing 'make' for 'R'`. A method call in an op body
+  (`r.size()` with `R.size` in `a.blood`) is refused the same way (`dot_call: no method`). Both
+  check when the method lives in `b.blood`, and a free function in `a.blood` checks from `b.blood`.
+  When the `let` step's call is refused, a `move` constructor parameter of the layer is also
+  reported as `layer_service_mismatch` (not `Shareable` and `Portable`), which is a cascade.
+- Reproduction 2 (WP-14a, plain functions): `priv fn Document.root(d: Document) -> ...` in
+  `document.blood`, called as `d.root()` or `Document.root(d)` from `sanitize.blood` in the same
+  package: refused with `dot_call` / `trait_impl`. A free `priv fn root(d: Document)` in
+  `document.blood` resolves from `sanitize.blood`.
+- Vein: `vein.crypto` writes the key ring's operations as free functions (`key_ring`,
+  `ring_mac`, `ring_open`, ...) and the password costs as `live_cost()` / `fixed_cost()`;
+  `vein.dom` writes the tree accessors as free `priv fn`s (`root`, `children`, `tag`, `attrs`,
+  `text_of`), recorded as a ruling in `plans/wp/WP-14a.md`.
+
+## An attribute that names a function is refused on a field of generic type (WP-18)
+
+- Blood 0.0.22.
+- Reproduction: a deriver `@deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)`
+  on `pub trait Validate { fn validate(x: Self, mut errors: Errors) }` (the attribute key
+  `validate` is the trait function's name, so the compiler accepts a path and checks its arity).
+  On a struct field `note: Option<str>` with `@vein.model.Validate(validate: path.to.fn)`, for
+  `fn(value: str, mut errors: Errors)` and for `fn(value: Option<str>, mut errors: Errors)`:
+  `rejected derive_attr: generic attribute named type (Validate_for_Reviewer)`, before the
+  deriver runs. The same attribute on a `str` field works.
+- Vein: documented on `Validate` (not available on `Option<T>` fields); an optional field's
+  custom check goes in a hand-written `impl Validate`. Details in `plans/wp/WP-18.md`
+  (ruling W1-13).
