@@ -6,6 +6,9 @@ pub struct ServeOptions {
     pub addr: str = "127.0.0.1"
     pub port: u16 = 3000
     /// Above 1 (with `worker_args`), that many processes binding the port with `SO_REUSEPORT`.
+    /// Workers run in their own process groups: if the parent is killed with `SIGKILL` the
+    /// workers keep running, so the supervisor (systemd with `KillMode=control-group`, a
+    /// container) must own their cleanup.
     /// macOS sends every new connection to one of them (ruling S4); whether Linux spreads them
     /// is unmeasured on Linux (ruling P41, still open).
     pub workers: u64 = 1
@@ -31,7 +34,8 @@ pub struct ServeOptions {
 /// With `workers` above 1 and no `worker` (ruling P81) the process binds nothing: it starts
 /// `workers` children, each this program with `options.worker_args` and `--worker <n>`, sharing
 /// its environment and output streams. `SIGTERM` or `SIGINT` is passed on to each child, and
-/// each is waited for. A child that exits by itself is logged at `Error`; the others are then
+/// each is waited for. A failed wait for signals is treated as a stop request: it is logged
+/// once at `Error`, the children are stopped and `serve` fails with that error. A child that exits by itself is logged at `Error`; the others are then
 /// stopped and `serve` fails `IoError`: restarting is the supervisor's job. An empty
 /// `worker_args` is logged at `Warn` and served by this one process.
 pub fn serve(options: ServeOptions, config: Config)
@@ -180,32 +184,70 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
         }
     }
     if started is .Err(e) {
-        stop_children(move children, std.sys.Signal.Term.number())
+        stop_children(move children, std.sys.Signal.Term.number(), .None)
         std.Log.log(.Error, SERVE_TARGET, "a worker could not be started", [.Str("program", program)])
         fail e
     }
     std.Log.log(.Info, SERVE_TARGET, "workers started", [.Uint("workers", options.workers)])
     let signal = std.sys.Signal.Term
     let exited: Option<std.sys.Exit> = .None
+    let reaped: Option<u64> = .None
+    let wait_error: Option<std.sys.IoError> = .None
     loop {
         let waited = try { std.sys.Signals.wait(watcher, .Some(SUPERVISE_POLL_NS))? }
-        if waited is .Ok(.Some(s)) {
-            signal = s
-            break
+        match wait_decision(waited) {
+            .Stop { failed } => {
+                if waited is .Ok(.Some(s)) {
+                    signal = s
+                }
+                if failed {
+                    if waited is .Err(e) {
+                        wait_error = .Some(e)
+                    }
+                }
+                break
+            }
+            .Poll => ()
         }
-        let (polled, found) = first_exit(move children)
+        let (polled, found, found_pid) = first_exit(move children)
         children = polled
         exited = found
+        reaped = found_pid
         if exited is .Some(_) {
             break
         }
     }
-    stop_children(move children, signal.number())
+    stop_children(move children, signal.number(), reaped)
+    if wait_error is .Some(e) {
+        std.Log.log(.Error, SERVE_TARGET, "waiting for signals failed; the workers were stopped", [
+            .Str("program", program),
+        ])
+        fail e
+    }
     if exited is .Some(exit) {
         std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
             .Str("exit", exit_text(exit)),
         ])
         fail std.sys.IoError { kind: .Other { code: 0 }, path: program.clone() }
+    }
+}
+
+/// What the parent does after one wait for a signal.
+@derive(Copy, Eq, Show)
+priv enum WaitDecision {
+    /// Stop the children; `failed` when the wait itself failed (the error is returned).
+    Stop { failed: bool }
+    /// Nothing arrived: look at the children and wait again.
+    Poll
+}
+
+/// A signal ends the wait loop, and so does a failed wait: a wait that keeps failing would
+/// otherwise spin without sleeping.
+priv fn wait_decision(waited: Result<Option<std.sys.Signal>, std.sys.IoError>) -> WaitDecision {
+    match waited {
+        .Ok(.Some(_)) => .Stop { failed: false }
+        .Ok(.None) => .Poll
+        .Err(_) => .Stop { failed: true }
     }
 }
 
@@ -234,32 +276,41 @@ priv fn inherited() -> std.sys.SpawnOptions {
     }
 }
 
-/// The children, and how the first one found to have exited ended.
-priv fn first_exit(move children: Vec<std.sys.IoChild>) -> (Vec<std.sys.IoChild>, Option<std.sys.Exit>) {
+/// The children, how the first one found to have exited ended, and its process id (already
+/// reaped by the check, so it must not be signalled).
+priv fn first_exit(move children: Vec<std.sys.IoChild>) -> (Vec<std.sys.IoChild>, Option<std.sys.Exit>, Option<u64>) {
     let kept = Vec.new_linear<std.sys.IoChild>()
     let found: Option<std.sys.Exit> = .None
+    let found_pid: Option<u64> = .None
     for child in move children {
         if found is .None {
+            let pid = child.pid().to_u64()
             let polled = try { child.try_wait()? }
             found = match polled {
                 .Ok(.Some(exit)) => .Some(exit)
                 .Ok(.None) => .None
                 .Err(_) => .Some(std.sys.Exit.Unknown)
             }
+            if found is .Some(_) {
+                found_pid = .Some(pid)
+            }
         }
         kept.push_linear(move child)
     }
-    (kept, found)
+    (kept, found, found_pid)
 }
 
-/// Send `signal` to every child, then wait for each to exit. A child that has already exited
-/// cannot be signalled (`ESRCH`), which is expected; a wait that fails is logged.
-priv fn stop_children(move children: Vec<std.sys.IoChild>, signal: i32) needs { std.sys.Process, std.Log } {
+/// Send `signal` to every child except `reaped` (a child whose exit was already observed: its
+/// process id may belong to another process by now), then wait for each to exit. A signal that
+/// fails is logged at `Debug`; a wait that fails is logged.
+priv fn stop_children(move children: Vec<std.sys.IoChild>, signal: i32, reaped: Option<u64>) needs { std.sys.Process, std.Log } {
     let signalled = Vec.new_linear<std.sys.IoChild>()
     for child in move children {
         let pid = child.pid()
-        std.sys.Process.kill(pid.to_u64(), signal) catch {
-            std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid.to_u64())])
+        if reaped != .Some(pid.to_u64()) {
+            std.sys.Process.kill(pid.to_u64(), signal) catch {
+                std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid.to_u64())])
+            }
         }
         signalled.push_linear(move child)
     }

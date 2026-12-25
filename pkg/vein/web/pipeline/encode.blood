@@ -6,6 +6,8 @@ namespace vein.web
 priv const ETAG_MAX_BODY: u64 = 1_048_576
 /// The smallest body `finish` compresses.
 priv const COMPRESS_MIN_BODY: u64 = 1_024
+/// The largest body `finish` compresses: 8 MiB. A larger one is sent as it is.
+priv const COMPRESS_MAX_BODY: u64 = 8_388_608
 /// How much of `Accept-Encoding` is read, and how many of its entries.
 priv const ACCEPT_ENCODING_READ_MAX: u64 = 4_096
 priv const ACCEPT_ENCODING_MAX_ENTRIES: u64 = 64
@@ -70,8 +72,11 @@ priv fn chosen_coding(accept: str) -> Option<str> {
     if accept.is_empty() || accept.len() > ACCEPT_ENCODING_READ_MAX {
         return .None
     }
-    let zstd = false
-    let gzip = false
+    // Each coding is `None` when unnamed, `Some(true)` when accepted, `Some(false)` when refused
+    // with `q=0`. A named coding wins over `*`.
+    let zstd: Option<bool> = .None
+    let gzip: Option<bool> = .None
+    let star: Option<bool> = .None
     let seen: u64 = 0
     for entry in accept.split(",") {
         if seen >= ACCEPT_ENCODING_MAX_ENTRIES {
@@ -80,17 +85,21 @@ priv fn chosen_coding(accept: str) -> Option<str> {
         seen += 1
         let semi = entry.find(";") ?? entry.len()
         let coding = lower(piece(entry, 0, semi).trim())
-        if q_is_zero(piece(entry, semi, entry.len())) {
-            continue
-        }
+        let ok = !q_is_zero(piece(entry, semi, entry.len()))
         if coding == "zstd" {
-            zstd = true
-        } else if coding == "gzip" || coding == "x-gzip" || coding == "*" {
-            gzip = true
+            zstd = .Some(ok)
+        } else if coding == "gzip" || coding == "x-gzip" {
+            gzip = .Some(ok)
+        } else if coding == "*" {
+            star = .Some(ok)
         }
     }
-    if zstd { return .Some("zstd") }
-    if gzip { return .Some("gzip") }
+    if zstd == .Some(true) { return .Some("zstd") }
+    let gzip_ok = match gzip {
+        .Some(ok) => ok
+        .None => star == .Some(true)
+    }
+    if gzip_ok { return .Some("gzip") }
     .None
 }
 
@@ -109,10 +118,29 @@ priv fn with_compression(move reply: http.Response, enabled: bool, accept: str) 
         return reply
     }
     reply = with_vary(move reply, "Accept-Encoding")
+    if bytes.len() > COMPRESS_MAX_BODY {
+        return reply
+    }
     let .Some(coding) = chosen_coding(accept) else { return reply }
     let packed = if coding == "zstd" { std.compress.zstd.compress(bytes) } else { std.compress.gzip.compress(bytes) }
     reply.body = http.Body.Bytes(packed)
     with_safe_header(move reply, "Content-Encoding", coding)
+}
+
+/// Before the 304 conversion (step 6): a reply that step 7 would consider gets
+/// `Vary: Accept-Encoding` now, so a 304 that drops its body keeps the header.
+priv fn with_compression_vary(move reply: http.Response, enabled: bool) -> http.Response {
+    if !enabled || !may_compress_status(reply.status) || reply.header("Content-Encoding") is .Some(_) {
+        return reply
+    }
+    if !is_compressible(reply.content_type) {
+        return reply
+    }
+    let .Some(bytes) = reply_bytes(reply) else { return reply }
+    if bytes.len() < COMPRESS_MIN_BODY {
+        return reply
+    }
+    with_vary(move reply, "Accept-Encoding")
 }
 
 /// `reply` with `token` in its `Vary` header, added once.
