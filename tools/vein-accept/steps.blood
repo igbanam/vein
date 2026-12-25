@@ -41,8 +41,11 @@ priv struct Probe {
 /// What a step does.
 @derive(Eq)
 priv enum Action {
-    /// `blood build [--db DB] veincli.main -o OUT` in the workspace.
-    BuildVein { workspace: str, out: str, db: Option<str> }
+    /// Writes the two-file host package of design 9.16's install recipe into `dir`
+    /// (`host_manifest` with `url` and `pin`, and `HOST_MAIN`).
+    WriteHost { dir: str, url: str, pin: Pin }
+    /// `blood ARGS...` in `cwd`, with `BLOOD_PKG_ALLOW_LOCAL=1` when `allow_local`.
+    Blood { cwd: str, args: Vec<str>, allow_local: bool }
     /// `VEIN ARGS...` in `cwd`.
     Vein { vein: str, cwd: str, args: Vec<str> }
     /// Starts `APP_DIR/APP serve --addr 127.0.0.1 --port 0`, reads the bound port from its
@@ -141,14 +144,73 @@ priv fn source_flags(pin: Option<Pin>, workspace: str) -> Vec<str> {
     }
 }
 
-/// The run (design 9.16, ruling P95): build `vein` from the workspace into `TMP/bin`, then in
-/// `TMP/apps` the full flow for `blog` and the same for `blogapi --api` (whose server answers
-/// `GET /up` only).
-priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, db: Option<str>) -> Vec<Step> {
+/// Where `--published` finds Vein.
+priv const VEIN_URL: str = "https://github.com/igbanam/vein.git"
+
+/// The toolchain the host package pins (Vein's own pin).
+priv const HOST_TOOLCHAIN: str = "0.0.22"
+
+/// The host package's `main.blood` (design 9.16, "Installing `vein`").
+priv const HOST_MAIN: str = "namespace veinhost\n\n/// Runs the `vein` command line.\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        veincli.run(std.os.args())\n    }\n}\n"
+
+/// The host package's `package.blood`: `veinhost`, depending on `veincli` from `url` at `pin`
+/// (`apps/vein`) with the capabilities `veincli.run` needs, and the four grants `blood pkg add`
+/// asks for veincli's capped dependencies on Blood 0.0.22 (probed: `vein`, `vein→config`,
+/// `vein.assets`, `vein.crypto`; FX-B ruling).
+priv fn host_manifest(url: str, pin: Pin) -> str {
+    let pinned = match pin {
+        .Rev { id } => "rev: \"$id\"",
+        .Tag { name } => "tag: \"$name\"",
+    }
+    let out = "/// `veinhost`: builds the `vein` command line (design 9.16, \"Installing `vein`\").\nPackage {\n"
+    out.push("    name: \"veinhost\"\n    entry: \"veinhost.main\"\n    src: \".\"\n    toolchain: \"$HOST_TOOLCHAIN\"\n")
+    out.push("    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]\n    deps: [\n")
+    out.push("        Dep { name: \"veincli\", source: .Git { url: \"$url\", $pinned, path: \"apps/vein\" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }\n")
+    out.push("    ]\n    grants: [\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\"], caps: [.Clock, .Env, .Fs, .Random] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\", \"config\"], caps: [.Env, .Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.assets\"], caps: [.Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.crypto\"], caps: [.Clock, .Random] }\n")
+    out.push("    ]\n}\n")
+    out
+}
+
+/// `url at commit ID` or `url at tag NAME`, for a title.
+priv fn pinned_text(url: str, pin: Pin) -> str {
+    match pin {
+        .Rev { id } => "$url at commit ${printable(id)}",
+        .Tag { name } => "$url at tag ${printable(name)}",
+    }
+}
+
+/// The run (design 9.16, ruling P95): build `vein` as a user installs it (FX-B ruling): a
+/// two-file host package in `TMP/host` depending on `veincli` by a Git source (the default mode:
+/// `file://<workspace>` at its committed HEAD `head`; `--published`: GitHub at the pin), `blood
+/// pkg lock`, `blood build` into `TMP/bin/vein`; then, with that binary, in `TMP/apps` the full
+/// flow for `blog` and the same for `blogapi --api` (whose server answers `GET /up` only).
+priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, db: Option<str>, head: str) -> Vec<Step> {
     let vein = std.path.join(tmp, "bin/vein")
     let apps = std.path.join(tmp, "apps")
+    let host = std.path.join(tmp, "host")
+    let local = pin.is_none()
+    let url = if local { "file://$workspace" } else { VEIN_URL }
+    let host_pin: Pin = match pin {
+        .None => .Rev { id: head.clone() },
+        .Some(.Rev { id }) => .Rev { id: id.clone() },
+        .Some(.Tag { name }) => .Tag { name: name.clone() },
+    }
+    let build_args: Vec<str> = ["build"]
+    if db is .Some(d) {
+        build_args.push("--db")
+        build_args.push(d.clone())
+    }
+    build_args.push("veinhost.main")
+    build_args.push("-o")
+    build_args.push(vein.clone())
     let steps: Vec<Step> = [
-        Step { title: "vein: blood build veincli.main -o $vein", action: .BuildVein { workspace: workspace.clone(), out: vein.clone(), db: db.clone() } },
+        Step { title: "host: write package.blood and main.blood (veincli from ${pinned_text(url, host_pin)})", action: .WriteHost { dir: host.clone(), url: url.clone(), pin: host_pin } },
+        Step { title: "host: blood pkg lock", action: .Blood { cwd: host.clone(), args: ["pkg", "lock"], allow_local: local } },
+        Step { title: "host: blood build veinhost.main -o $vein", action: .Blood { cwd: host.clone(), args: build_args, allow_local: local } },
     ]
     let flags = source_flags(pin, workspace)
     app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }])
