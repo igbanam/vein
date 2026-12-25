@@ -9,7 +9,7 @@ Read this first after a context reset, then the tail of `HANDOVER.md`.
 
 ## 2. Live work
 
-Wave 2a (trunk `wave-2a`, cut from `release`, head 29c21e3): all 17 tasks, the exit bookkeeping (upstream symbols, baseline), the final whole-branch review (four parts, "With fixes", no Critical) and its one fix wave (four parts, rulings W2-31 to W2-40) are merged; the scoped re-review is clean after a lead correction. Gates green: check, lint 0, 1848/1848, pending 42, probes match; fuzz and memory gates pass; Blood 0.0.22 current. No worktrees or task branches remain. Waiting for the owner checkpoint (D8). Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
+Wave 2a is merged into `release` at `5646226` (2026-12-25) after the owner checkpoint; `wave-2a` is deleted. No worktrees or task branches remain. On `release`: check ok, lint 0, 1848/1848, `vein_check` pending 42, every probe matches. Wave 1 is merged into `release`. The wave plan is `docs/superpowers/plans/2026-12-25-vein-wave-2a.md` (untracked, gitignored); per-task briefs are `plans/wp/briefs/WP-20a-brief.md` to `WP-03b-brief.md`.
 
 ## 3. Briefs
 
@@ -17,7 +17,7 @@ Wave 2a (trunk `wave-2a`, cut from `release`, head 29c21e3): all 17 tasks, the e
 
 ## 4. Order of work
 
-Next: the owner checkpoint (D8); then merge `wave-2a` into `release` (`--no-ff`) and start wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
+Next: wave 2b (WP-2A, generators and acceptance). Hand-offs are on the STATUS rows.
 
 ## 5. Rules
 

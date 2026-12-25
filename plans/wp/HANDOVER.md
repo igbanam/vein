@@ -63,3 +63,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Lead rulings W2-1 to W2-40 in the SDD ledger; seam changes made during execution: W2-21 (`Manifest.Embedded(Vec)`), W2-26 (`vein.html` edge), W2-30 (`run_jobs` needs), W2-32 (`finish_early`); contracts and design amended.
 - Exit: upstream symbols (134 added) and the baseline re-recorded; fuzz and memory gates pass; `blood update`: 0.0.22 current. Final whole-branch review in four parts (no Critical), one fix wave in four parts, one scoped re-review (clean after a lead correction to `plans/upstream.md`).
 - Trunk `wave-2a` at 29c21e3: check ok, lint 0, 1848/1848, pending 42, probes match. Not merged into `release`: waiting for the owner (D8).
+
+## 2026-12-25 — wave 2a merged into release
+
+- Owner checkpoint: "merge the wave". W2-34 (`Time.from_val` reads decimal text) kept for now; its concerns recorded as a TODO in STATE section 7.
+- `wave-2a` merged into `release` with `--no-ff` at `5646226`; gates on `release`: check ok, lint 0, 1848/1848, pending 42, probes match. `wave-2a` deleted; no worktrees remain.
+- Next: wave 2b (WP-2A generators, veincli, acceptance) when the owner says; hand-offs are on the WP-2A, WP-3A, WP-18 and WP-14a rows of `plans/STATUS.md`.
