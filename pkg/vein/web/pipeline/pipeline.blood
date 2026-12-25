@@ -14,13 +14,179 @@ pub fn catch_all(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     }
 }
 
+/// The `Cache-Control` of a digested asset: a year, never revalidated.
+priv const ASSET_CACHE_CONTROL: str = "public, max-age=31536000, immutable"
+/// The `Cache-Control` of a public file: kept, but revalidated on every use.
+priv const PUBLIC_CACHE_CONTROL: str = "no-cache"
+
 /// Host check, TLS redirect, cross-origin preflight, static files, method override. `Some` is a
 /// response to send now. `finish` adds the cross-origin headers to every other response.
-// pending: WP-23
+///
+/// In order, the first that applies answers:
+/// 1. `config.hosts` is not empty and the request's host is not listed (an entry starting with
+///    `.` lists the domain and its subdomains): 403. A missing or malformed `Host` is not listed.
+/// 2. `config.force_tls` and the request is not secure (only a trusted proxy can say it is, ruling
+///    P78): a redirect to `https://<host><target>`, 301 for `GET` and `HEAD` and 307 otherwise;
+///    400 with no usable host.
+/// 3. `config.cors` is set and the request is a preflight: upstream's `cors_preflight` answer.
+/// 4. A `GET` or `HEAD` whose path passes the static path rule (`static_path`): the asset the
+///    `Manifest` holds for it (200, cached for a year), else a regular file under
+///    `config.public_dir` through `http.serve_file` (`Cache-Control: no-cache`, ranges and
+///    conditional requests by upstream). Both carry `X-Content-Type-Options: nosniff`. Folders
+///    are never served; a path the rule refuses, or no such file, goes on to routing.
+/// 5. A `POST` whose URL-encoded or multipart body (at most `config.params.max_bytes`, and
+///    `config.params.max_keys` parts) has a `_method` field of `put`, `patch` or `delete` in any
+///    letter case becomes that method, and goes on to routing (ruling P77).
 pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, vein.assets.Manifest }
 {
-    assert false
+    if guard_reply(req, config) is .Some(reply) {
+        return .Some(reply)
+    }
+    let method = req.method()
+    if method == .Get || method == .Head {
+        let .Some(rel) = static_path(req.path()) else { return .None }
+        if asset_reply(rel) is .Some(reply) {
+            return .Some(reply)
+        }
+        return public_reply(req, rel, config)
+    }
+    override_method(mut req, config.params)
+    .None
+}
+
+/// Steps 1 to 3 of `before_routing`: the host guard, the TLS redirect and the preflight.
+priv fn guard_reply(req: http.Request, config: Config) -> Option<http.Response> {
+    let origin = origin_of(req, config)
+    if !config.hosts.is_empty() && !host_listed(origin.host, config.hosts) {
+        return .Some(http.Response.status(403))
+    }
+    if config.force_tls && !origin.is_secure {
+        return .Some(tls_redirect(req, origin.host))
+    }
+    if config.cors is .Some(cors) {
+        if req.cors_preflight(cors) is .Some(reply) {
+            return .Some(reply)
+        }
+    }
+    .None
+}
+
+/// Step 5 of `before_routing`: a `POST` naming another method in its body becomes that method.
+priv fn override_method(mut req: http.Request, limits: ParamLimits) {
+    if req.method() != .Post {
+        return
+    }
+    if overridden_method(req, limits) is .Some(m) {
+        req.head.method = m
+    }
+}
+
+/// Whether `host` is one of `hosts` (in any case), or under an entry that starts with `.`
+/// (`.blog.example` lists `blog.example` and `www.blog.example`). `""` is never listed.
+priv fn host_listed(host: str, hosts: [str]) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    for entry in hosts {
+        let e = lower(entry.trim())
+        if e.starts_with(".") {
+            let base = piece(e, 1, e.len())
+            if !base.is_empty() && (host == base || host.ends_with(e)) {
+                return true
+            }
+        } else if !e.is_empty() && host == e {
+            return true
+        }
+    }
+    false
+}
+
+/// The redirect to the `https` form of `req`: 301 for `GET` and `HEAD`, 307 otherwise (the method
+/// and body are kept); 400 when there is no usable host or the target is not text.
+priv fn tls_redirect(req: http.Request, host: str) -> http.Response {
+    if host.is_empty() {
+        return http.Response.status(400)
+    }
+    let .Ok(path) = try std.text.from_utf8_slice(req.path()) else { return http.Response.status(400) }
+    let .Ok(query) = try std.text.from_utf8_slice(req.query()) else { return http.Response.status(400) }
+    let method = req.method()
+    let status: u16 = if method == .Get || method == .Head { 301 } else { 307 }
+    let location = if query.is_empty() { "https://${host}${path}" } else { "https://${host}${path}?${query}" }
+    with_safe_header(http.Response.status(status), "Location", location)
+}
+
+/// The digested asset the `Manifest` holds at `/<rel>`: 200, cached for a year, `nosniff`.
+priv fn asset_reply(rel: str) -> Option<http.Response> needs { vein.assets.Manifest } {
+    let .Some((bytes, content_type)) = vein.assets.Manifest.bytes("/${rel}") else { return .None }
+    let reply = http.Response {
+        status: 200
+        content_type: safe_header_value(content_type)
+        headers: ""
+        body: http.Body.Bytes(bytes)
+    }
+    reply = with_safe_header(move reply, "Cache-Control", ASSET_CACHE_CONTROL)
+    .Some(with_safe_header(move reply, "X-Content-Type-Options", "nosniff"))
+}
+
+/// The regular file `rel` (a `static_path` result) under `config.public_dir`, through upstream's
+/// `http.serve_file` (no index file, no trailing-slash redirect); `None` when upstream answers 404,
+/// so routing gets the request.
+priv fn public_reply(req: http.Request, rel: str, config: Config) -> Option<http.Response> needs { std.sys.Fs } {
+    if config.public_dir.is_empty() {
+        return .None
+    }
+    let options = http.FileOptions {
+        index: .None
+        cache_control: .Some(PUBLIC_CACHE_CONTROL)
+        redirect_trailing_slash: false
+    }
+    let reply = http.serve_file(std.path.OsPath.from_str(config.public_dir), encoded_path(rel), req, options)
+    if reply.status == 404 {
+        return .None
+    }
+    reply = with_safe_header(move reply, "Cache-Control", PUBLIC_CACHE_CONTROL)
+    .Some(with_safe_header(move reply, "X-Content-Type-Options", "nosniff"))
+}
+
+/// The method a `POST` body's `_method` field names: `put`, `patch` or `delete` in any letter
+/// case. Read from a URL-encoded or multipart body within `limits`; `None` for anything else.
+priv fn overridden_method(req: http.Request, limits: ParamLimits) -> Option<http.Method> {
+    let .Some(value) = body_field(req, limits, METHOD_FIELD) else { return .None }
+    match lower(value) {
+        "put" => .Some(.Put)
+        "patch" => .Some(.Patch)
+        "delete" => .Some(.Delete)
+        _ => .None
+    }
+}
+
+/// The first field `name` of a URL-encoded or multipart body (not a file part), when the body is
+/// at most `limits.max_bytes` and has at most `limits.max_keys` parts.
+priv fn body_field(req: http.Request, limits: ParamLimits, name: str) -> Option<str> {
+    let body = req.body_bytes()
+    if body.is_empty() || body.len() > limits.max_bytes {
+        return .None
+    }
+    let content_type = req.header("Content-Type") ?? ""
+    let semi = content_type.find(";") ?? content_type.len()
+    let media = lower(piece(content_type, 0, semi).trim())
+    if media == "application/x-www-form-urlencoded" {
+        let .Ok(text) = try std.text.from_utf8_slice(body) else { return .None }
+        return form_field(text, name)
+    }
+    if media != "multipart/form-data" {
+        return .None
+    }
+    let .Some(boundary) = vein.mime.boundary_of(content_type) else { return .None }
+    let mime_limits = vein.mime.Limits { max_bytes: limits.max_bytes, max_parts: limits.max_keys }
+    let .Ok(parts) = try vein.mime.parse_multipart(body, boundary, mime_limits) else { return .None }
+    for part in parts {
+        let .Some(d) = part.disposition() else { continue }
+        if d.name == .Some(name.clone()) && d.filename is .None {
+            return .Some(span_text(body, part.body))
+        }
+    }
     .None
 }
 
