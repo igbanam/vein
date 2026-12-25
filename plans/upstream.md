@@ -230,21 +230,22 @@ Ready to file.
   Diagnostics follow `config.diagnostics`, not the build mode.
 - Ruling: P75 (and P57).
 
-## `std.sys.Fs` has no file mode on create (WP-28, WP-26)
+## `std.sys.Fs.write` takes no mode and creates `0600` (WP-26, WP-28)
 
-Ready to file.
+Ready to file (a documentation and convenience report, not a missing capability).
 
 - Blood 0.0.22.
-- Reproduction: `blood show std.sys.Fs.open` prints "permission bits `0644` when it creates the
-  file"; `blood show std.sys.OpenHow` lists the open modes and none takes permission bits. There
-  is no way to create a file `0600`.
-- Wanted: a mode argument on create (or a `chmod`), so secrets and built assets can be written
-  with the right permissions.
-- Vein: `Delivery.File` (development only) creates files new with the umask; `vein.assets.build`
-  writes assets with the default mode (0644); WP-2A must write `config/master.key` with mode 0600
-  (hand-off on its STATUS row) and so needs a way to set the mode after create.
-- Ruling: WP-28 ruling (no 0600 for `Delivery.File`); the `master.key` hand-off on the WP-2A row
-  of `plans/STATUS.md`.
+- Reproduction: write a new file with `std.sys.Fs.write(path, bytes)` on the real file system and
+  stat it: mode `0600` (masked by the umask). `std.sys.Fs.open_mode_os(path: OsPath, how: OpenHow,
+  mode: u32) -> Fd` does take a mode, so `0644` or `0600` is reachable, but only through a file
+  descriptor and an explicit write and close.
+- Wanted: a `mode` argument (or a `write_mode` companion) on `Fs.write`, and a doc line on `write`
+  stating the `0600` default.
+- Vein: `vein.assets.build` writes each file to a temporary name with `open_mode_os(.., 0o644)`
+  and renames it into place (final fix FC), so served assets are readable by another user;
+  `Delivery.File` (development only) keeps `Fs.write`; WP-2A can write `config/master.key` with
+  `open_mode_os(.., 0o600)`.
+- Ruling: W2-39 (the mode tests use real `/tmp` paths: `MemFs` keeps no mode bits).
 
 ## A text literal refuses `\xNN` at 0x80 and above (WP-26)
 
