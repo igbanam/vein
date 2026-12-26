@@ -57,7 +57,7 @@ PF-18, PF-19); design 9.1, 9.16; contracts 1, 11 (W3-12); work-packages WP-38 an
   without a reason shows "no reason given"; a reason is cut at 200 bytes and passed through
   `printable` — W3-12 names no finer rule and a warning never fails the check — cost if wrong:
   a false warning or a missed alias call.
-- Ruling: `config/ci.toml` is read by a small hand-written reader of the TOML subset it needs
+- (Superseded by 38a-toml below.) Ruling: `config/ci.toml` is read by a small hand-written reader of the TOML subset it needs
   (`[[step]]`, `name = "<text>"`, `run = ["<word>", ...]`, basic and literal strings, comments,
   multi-line arrays): `veincli` has no `toml` dependency in contracts 1, and adding one is a
   seam change. Limits: 16 KiB, 50 steps (PF-19), a word or name 1 to 4096 bytes without control
@@ -77,9 +77,8 @@ PF-18, PF-19); design 9.1, 9.16; contracts 1, 11 (W3-12); work-packages WP-38 an
   the file with zeros (`WriteOnlyNoFollow`, `write_at`, `sync`) and removes the folder is
   registered right after the folder is made, so it runs on every exit after that. An unchanged
   text is not re-sealed. The editor's budget is 24 hours (a timeout that loses a person's edit
-  is worse than a long one). Missing credentials start as an empty text. The edited text is not
-  validated (a broken `secret_key_base` shows up at the app's next start) — cost if wrong: a
-  user can save credentials the app refuses; they run `edit` again.
+  is worse than a long one). Missing credentials start as an empty text. (The "not validated"
+  part is superseded by 38a-validate below.)
 - Ruling: `vein dev` keeps its builds and the server log in `<app>/.vein/dev/` (not under
   `std.sys.temp_dir()`): `Ctrl-C` ends `vein dev` without a clean-up hook (veincli has no
   `Signals` capability), so a folder under the app is reused and emptied by the next session
@@ -115,6 +114,87 @@ PF-18, PF-19); design 9.1, 9.16; contracts 1, 11 (W3-12); work-packages WP-38 an
   failed `blood build`, a server that does not start) prints its reason and
   "…; the running app keeps serving" (or "nothing is serving yet") and the loop goes on — the
   brief: "on a build failure the old keeps serving".
+
+## Fix round 1 (review: 2 Important)
+
+- Ruling 38a-validate (lead): `vein credentials edit` checks the saved text with
+  `vein.key_ring` before `credentials_save`; the keys it makes are wiped at once
+  (`Vec.drain_with(..) { k => k.wipe() }`). A refusal prints the issue (keys and the kernel's
+  fixed messages, never a value: `secret_key_base is missing`, `… shorter than 32 bytes`, or each
+  `config.Issue` as `key: message`) and opens the editor again on the same file; a text left
+  unchanged after a refusal aborts without saving (exit 1), and so do an editor that fails and
+  the 20th refused round (`MAX_EDIT_ROUNDS`, my bound so a broken editor cannot loop forever).
+  `config/credentials.enc` is byte-for-byte unchanged on every failure path (tests compare the
+  sealed file's text before and after). Mutation: the check dropped → 8 tests fail, the
+  "old file unchanged" ones among them.
+- Ruling 38a-stdin (lead) — finding: **a child run through `std.sys.Process.run_status` does not
+  get the terminal's standard input.** Evidence at 0.0.23 (`blood show` in this workspace):
+  `std.sys.SystemProcess.run_status` → `std.run_child(cmd)` → `std.started_child_in(cmd, group)`,
+  whose body calls `spawn_child(mut child, cmd, SpawnStdin.Null, group)`: standard input is the
+  null device; `std.sys.Command` has no stdin field. Also from `std.run_child`: "A run with a
+  budget leads its own process group … A run without one stays in the caller's group, so the
+  terminal's Ctrl-C keeps reaching the child" — so a child with a budget (the editor has 24 h)
+  is not in the terminal's foreground group either. So `$EDITOR` (`vi`, `vim -n`) started by
+  `vein credentials edit` reads `/dev/null`: a terminal editor will not work. **Stop-and-report
+  for this point; not changed in this round.** A candidate fix for the lead to rule on:
+  run the editor with `std.sys.spawn_io(cmd, SpawnOptions { stdin: .Inherit, stdout: .Inherit,
+  stderr: .Inherit, own_group: false, reset_sigpipe: true })` and `IoChild.wait` (no budget, so
+  it stays in the foreground group), through a `Children` operation of its own so tests keep the
+  recording runner; that trades the 24-hour budget for a working terminal (a GUI editor with
+  `--wait` works either way). The same finding means every `blood` child with its 30-minute
+  budget runs in its own process group, so a terminal `Ctrl-C` during `vein test` stops `vein`
+  but not `blood` (it then runs on until it finishes or its budget ends) — read from the doc
+  comment, not tried; wave 2b behaviour, recorded here, not changed.
+- Ruling 38a-toml (lead): `veincli` depends on the first-party `toml` package (no capabilities;
+  `apps/vein/package.blood`, `tools/vein-check/table.blood` row and a table test), and
+  `config/ci.toml` is read with `toml.parse` behind the same limits (16 KiB before parsing, 50
+  steps, 1 to 64 words, names and words 1 to 4096 bytes with no control byte). Checked first:
+  `toml.parse` documents a nesting cap; a 16,000-byte `x = [[[[…` is refused with a line, no
+  trap; the `fuzz:` test (alphabet widened with `{ } = . """ ''' \u0000`, dates, `inf`, hex,
+  `[step]`, dotted keys; 80 parts) ran 60 s, 81,597 cases, no trap. Syntax errors keep their
+  line and the parser's message (through `printable`, 200 bytes); structural refusals name the
+  step (`step 2: an unknown key 'shell' (a step has only name and run)`), since `toml.Value`
+  carries no positions. Mutations: step cap, word cap, word length, control bytes — each caught.
+- Ruling 38a-minors (lead):
+  - `edit` first wipes and removes `vein-credentials-*` folders under the temporary base whose
+    modification time is more than 24 hours old (the editor's budget, so no running `edit` can
+    still own one); Blood 0.0.23's `std.sys.Stat` has no owner field, so "owned by the current
+    user" rests on the 0700 mode and the temporary folder's sticky bit (another user's folder
+    cannot be listed or removed and is skipped). A killed `vein credentials edit` leaves its
+    plain file (0600 in a 0700 folder) until an `edit` more than a day later. Mutations: age
+    check removed → "a folder of an edit that may still be running is left" fails; sweep not
+    called → "older than a day … is removed" fails.
+  - The stale `credentials.enc.tmp` messages name the file and say "remove it if no other vein is
+    running" (`vein new`'s check, and `edit` meeting it in `credentials_save`).
+  - `vein dev`'s doc lists its limits: early exit costs the 30 s wait, a later crash is not
+    detected, a second `vein dev` in the app is not locked, a `SIGKILL`ed `vein dev` orphans its
+    server.
+  - The deprecation scan skips lines whose trimmed text starts `fn `, `pub fn ` or `priv fn `
+    (test; mutation caught). Consequence: a call inside a one-line function body
+    (`fn f() -> u8 { old() }`) is not warned about; three tests moved their calls to their own
+    line.
+  - `lock_offline` says "(from the package cache; the first lock failed)".
+  - Reaching the 20,000-file watch cap is said once (`DevState.watch_cap`, `cap_said`; test with
+    a cap of 3; mutation caught).
+
+## Manual checks (owner's checkpoint)
+
+`vein credentials edit` with a terminal editor needs the 38a-stdin fix first; until then step 3
+is expected to fail (the editor reads `/dev/null`), which is the point to confirm.
+
+1. `vein new demo --vein-path <checkout>` outside the workspace; `cd demo`.
+2. `EDITOR=vi vein credentials edit`: expect `vi` to open `…/vein-credentials-<hex>/credentials.toml`
+   showing `secret_key_base = "…"`; add a line `api_token = "x"`, `:wq`; expect
+   `credentials: saved config/credentials.enc`; `vein credentials show` shows the new line;
+   `ls $TMPDIR | grep vein-credentials` shows nothing.
+3. `EDITOR="vim -n" vein credentials edit`: delete the `secret_key_base` line, `:wq`; expect
+   `vein: the credentials were not saved: secret_key_base is missing` and vim opening again;
+   `:q` without changes; expect exit 1 and `config/credentials.enc` unchanged
+   (`shasum config/credentials.enc` before and after).
+4. In step 2, press `Ctrl-C` in another terminal against `vein` (`kill -INT <pid>`) while `vi`
+   is open; afterwards check that `$TMPDIR/vein-credentials-*` holds a plain file (documented),
+   and that a later `vein credentials edit` (after setting the folder's time back a day with
+   `touch -t`) removes it.
 
 ## P39 (dev loop measurement)
 
