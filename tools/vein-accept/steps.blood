@@ -31,11 +31,21 @@ priv struct Options {
     keep: bool
 }
 
-/// A response a server must give: status 200 and `body_has` in its body.
+/// A response a server must give: status `status` and `body_has` in its body.
 @derive(Eq)
 priv struct Probe {
+    /// The target; with `src_of` only the title's text.
     path: str
     body_has: str
+    status: u64 = 200
+    /// A header line the head must hold, compared in lower case (`content-type: text/event-stream`);
+    /// empty for none.
+    head_has: str = ""
+    /// Read the head only and leave the body unread (an event stream does not end).
+    head_only: bool = false
+    /// When not empty, the target is the `src` of the first `<TAG` element named so in the body of
+    /// the previous probe's response (`src_of`).
+    src_of: str = ""
 }
 
 /// What a step does.
@@ -56,6 +66,61 @@ priv enum Action {
     /// `vein.web.serve` `listening` record, requests each probe, sends `SIGTERM` and expects exit
     /// status 0 within the drain time.
     Serve { app_dir: str, app: str, probes: Vec<Probe> }
+    /// Replaces the one occurrence of `find` in the file `path` with `replace` (`edited`): the
+    /// example app's growth by hand (ruling W3-23).
+    Edit { path: str, find: str, replace: str }
+}
+
+/// The text of a generated posts index this run grows from, and what it becomes: the index
+/// listens to the signed stream `posts` (`vein.turbo.stream_from`), so its page carries a stream
+/// path gate 8 can open (W3-23).
+priv const INDEX_PARAMS: str = "<%@ params(posts: [blog.Post]) %>\n"
+priv const INDEX_LIVE: str = "<%@ params(posts: [blog.Post]) %>\n<%@ needs { vein.crypto.Keys } %>\n<%= vein.turbo.stream_from(\"posts\") %>\n"
+
+/// The end of the generated `Posts.Live` needs, and the same with the key ring the signed stream
+/// path needs.
+priv const POSTS_NEEDS: str = "vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest,\n    }"
+priv const POSTS_NEEDS_KEYS: str = "vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest, vein.crypto.Keys,\n    }"
+
+/// `text` with its one occurrence of `find` replaced by `replace`; `.None` when `find` is empty,
+/// missing or found more than once, so an edit never lands in the wrong place.
+priv fn edited(text: str, find: str, replace: str) -> Option<str> {
+    if find.is_empty() {
+        return .None
+    }
+    let parts = text.split(find)
+    if parts.len() != 2 {
+        return .None
+    }
+    let out = parts.get_cloned(0) ?? ""
+    out.push(replace)
+    out.push(parts.get_cloned(1) ?? "")
+    .Some(out)
+}
+
+/// The full app's server probes: `/up`, a cable stream with no token (404), the posts index, and
+/// the signed stream of the index's `turbo-stream-source` (an event stream; its head only)
+/// (ruling W3-23).
+priv fn blog_probes() -> Vec<Probe> {
+    [
+        Probe { path: "/up", body_has: "ok" },
+        Probe { path: "/vein/cable/stream", body_has: "", status: 404 },
+        Probe { path: "/posts", body_has: "<h1>Posts</h1>" },
+        Probe { path: "<turbo-stream-source src>", body_has: "", head_has: "content-type: text/event-stream", head_only: true, src_of: "turbo-stream-source" },
+    ]
+}
+
+/// A probe's text in a title: `GET <path>`, with the status when it is not 200 and the header
+/// it looks for.
+priv fn probe_title(p: Probe) -> str {
+    let out = "GET ${p.path}"
+    if p.status != 200 {
+        out.push(" (${p.status})")
+    }
+    if p.head_has.starts_with("content-type: ") {
+        out.push(" (${p.head_has.split(": ").get_cloned(1) ?? ""})")
+    }
+    out
 }
 
 /// One step of the run: the line printed for it, and what it does.
@@ -282,9 +347,12 @@ priv fn pinned_text(url: str, pin: Pin) -> str {
 /// pkg lock`, `blood build` into `TMP/bin/vein` with the host's own store (`db_note`); then the
 /// adapter app in `TMP/adapters`, which fetches the six adapter packages from the same source and
 /// pin and provides each layer (`blood pkg lock`, `blood check`; Task 20); then, with the `vein`
-/// binary, in `TMP/apps` the full flow for `blog` (with a mailer, so its production delivery
-/// through `vein.mail.smtp` is checked, tested and built) and the same for `blogapi --api` (no
-/// mailer; its server answers `GET /up` only). The host, the adapter app and each app build with
+/// binary, in `TMP/apps` the full flow for `blog` (with a job, a mailer, so its production
+/// delivery through `vein.mail.smtp` is checked, tested and built, authentication, and the posts
+/// index's signed stream written in by hand; its server answers `/up`, 404 for a cable stream
+/// without a token, the posts index, and an event stream for the index's signed stream; ruling
+/// W3-23) and the same for `blogapi --api` (no job, mailer or authentication; its server answers
+/// `GET /up` only). The host, the adapter app and each app build with
 /// a store of their own, `TMP/stores/<host|adapters|app>`, so removing the temporary folder frees
 /// them (ruling U3).
 priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step> {
@@ -312,14 +380,16 @@ priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step>
         Step { title: "adapters: blood check", action: .Blood { cwd: adapters.clone(), args: ["check"], allow_local: local, store: adapters_store.clone() } },
     ]
     let flags = source_flags(pin, workspace)
-    app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }], stores)
+    app_steps(mut steps, vein, apps, "blog", flags, blog_probes(), stores)
     app_steps(mut steps, vein, apps, "blogapi", flags, [Probe { path: "/up", body_has: "ok" }], stores)
     steps
 }
 
-/// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold, a mailer (full
-/// app only: the mailer's previews live in a full app), `db migrate`, `check`, `test`, `build`,
-/// and the server. Each `vein` step uses the store `stores/<app>`.
+/// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold; for the full app
+/// only, a job, a mailer (the mailer's previews live in a full app), authentication and the
+/// posts index's signed stream written in by hand (two `Edit` steps; ruling W3-23); then
+/// `db migrate`, `check`, `test`, `build`, and the server. Each `vein` step uses the store
+/// `stores/<app>`.
 priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: Vec<str>, probes: Vec<Probe>, stores: str) {
     let dir = std.path.join(apps, app)
     let store = std.path.join(stores, app)
@@ -333,7 +403,17 @@ priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: V
     steps.push(vein_step(app, vein, apps, new_args, store))
     steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"], store))
     if app != "blogapi" {
+        steps.push(vein_step(app, vein, dir, ["generate", "job", "Cleanup"], store))
         steps.push(vein_step(app, vein, dir, ["generate", "mailer", "Notifications", "welcome"], store))
+        steps.push(vein_step(app, vein, dir, ["generate", "authentication"], store))
+        steps.push(Step {
+            title: "$app: by hand: app/views/posts/index.html.vein writes vein.turbo.stream_from(\"posts\")",
+            action: .Edit { path: std.path.join(dir, "app/views/posts/index.html.vein"), find: INDEX_PARAMS, replace: INDEX_LIVE },
+        })
+        steps.push(Step {
+            title: "$app: by hand: app/controllers/posts.blood: Posts.Live needs vein.crypto.Keys",
+            action: .Edit { path: std.path.join(dir, "app/controllers/posts.blood"), find: POSTS_NEEDS, replace: POSTS_NEEDS_KEYS },
+        })
     }
     steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
     steps.push(vein_step(app, vein, dir, ["check"], store))
@@ -341,7 +421,7 @@ priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: V
     steps.push(vein_step(app, vein, dir, ["build"], store))
     let gets: Vec<str> = []
     for p in probes {
-        gets.push("GET ${p.path}")
+        gets.push(probe_title(p))
     }
     steps.push(Step {
         title: "$app: serve --addr 127.0.0.1 --port 0; ${std.text.join(gets, ", ")}; SIGTERM",
