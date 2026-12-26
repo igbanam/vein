@@ -1,9 +1,67 @@
 namespace vein.job
 
-// The outbox (ruling W3-10): `Queue.Outbox` (declared by WP-35, `needs { sql.Db }`) stores each
-// pushed job in `vein_job_outbox` inside the app's own transaction, and the relay (`jobs relay`)
-// moves the rows to the real queue with `outbox_take` and `outbox_done`. A relay that stops
-// between the push and `outbox_done` pushes that job again (at-least-once).
+// The outbox (ruling W3-10): `Queue.Outbox` stores each pushed job in `vein_job_outbox` of the
+// app's own database, and the relay (`jobs relay`) moves the rows to the real queue with
+// `outbox_take` and `outbox_done`.
+
+/// A queue that only pushes, into `vein_job_outbox` of the database it is provided over: use it
+/// when the queue lives in another database than the app's records, so a job enqueued in a
+/// transaction is kept if and only if that transaction commits. `push` answers the outbox row's
+/// id (not a job id); every other operation fails `Failed { message: "the outbox only pushes" }`.
+///
+/// A layer binds the database of the place it is provided, so a job joins a transaction only
+/// when `Queue.Outbox` is provided inside it:
+/// `sql.tx_write { mut t => provide { sql.InTx(t.id()), vein.job.Queue.Outbox } { ... } }`.
+///
+/// The relay pushes each row with `Options.key = "vein.outbox:<id>"` and deletes the rows after
+/// (`outbox_done`). Delivery is at least once: a relay that stops between the push and
+/// `outbox_done` pushes those jobs again; the key drops the copy while the first is still queued
+/// or running, but once it has finished the job runs a second time. Rows are kept until relayed.
+pub layer Queue.Outbox: Queue needs { sql.Db } {
+    fn push(move job: Envelope) -> Option<Id> fails { Error } {
+        outbox_push(move job)?
+    }
+
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } {
+        fail only_pushes()
+    }
+
+    fn complete(claim: Claim) fails { Error } {
+        fail only_pushes()
+    }
+
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } {
+        fail only_pushes()
+    }
+
+    fn discard(claim: Claim, reason: str) fails { Error } {
+        fail only_pushes()
+    }
+
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {
+        fail only_pushes()
+    }
+
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {
+        fail only_pushes()
+    }
+
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } {
+        fail only_pushes()
+    }
+
+    fn revive(id: Id) -> bool fails { Error } {
+        fail only_pushes()
+    }
+
+    fn remove(id: Id) -> bool fails { Error } {
+        fail only_pushes()
+    }
+
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } {
+        fail only_pushes()
+    }
+}
 
 /// A job waiting in the outbox: its row id and envelope.
 pub struct Outboxed {
@@ -11,15 +69,120 @@ pub struct Outboxed {
     pub envelope: Envelope
 }
 
-/// Up to `limit` outboxed jobs, oldest first.
-// pending: WP-35
+/// The most rows one `outbox_take` answers.
+priv const MAX_TAKE: u64 = 1000
+
+/// The most ids one delete binds.
+priv const DONE_CHUNK: u64 = 500
+
+/// Up to `limit` outboxed jobs, oldest first (at most 1,000 per call). A row whose stored options
+/// do not read comes back with default options, so one bad row cannot stop the relay.
 pub fn outbox_take(limit: u64) -> Vec<Outboxed> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    let most = if limit < MAX_TAKE { limit } else { MAX_TAKE }
+    if most == 0 {
+        return []
+    }
+    let count = most.to_i64()
+    let rows: Vec<OutboxRow> = match try sql"SELECT id, payload, options FROM vein_job_outbox ORDER BY id LIMIT $count".query_as<OutboxRow>() {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    let out: Vec<Outboxed> = []
+    for r in rows {
+        out.push(Outboxed { id: r.id, envelope: Envelope { payload: r.payload.clone(), options: options_decode(r.options) } })
+    }
+    out
 }
 
-/// Deletes the outbox rows `ids`, once their jobs are pushed.
-// pending: WP-35
+/// Deletes the outbox rows `ids`, once their jobs are pushed. Ids that are not there are ignored.
 pub fn outbox_done(ids: [i64]) needs { sql.Db } fails { Error } {
-    assert false
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = if ids.len() - at > DONE_CHUNK { at + DONE_CHUNK } else { ids.len() }
+        let chunk = sql.list(ids[at..end])
+        match try sql"DELETE FROM vein_job_outbox WHERE id IN $chunk".exec() {
+            .Ok(_) => {},
+            .Err(e) => fail .Database(e),
+        }
+        at = end
+    }
+}
+
+@derive(sql.Row)
+priv struct OutboxRow {
+    priv id: i64
+    priv payload: str
+    priv options: str
+}
+
+@derive(sql.Row, Copy)
+priv struct OutboxId {
+    priv id: i64
+}
+
+priv fn only_pushes() -> Error {
+    Error.Failed { message: "the outbox only pushes" }
+}
+
+priv fn outbox_push(move job: Envelope) -> Option<Id> needs { sql.Db } fails { Error } {
+    let now = now_sql(sql.Db.dialect())
+    let payload = job.payload.clone()
+    let options = options_encode(job.options)
+    let row: Option<OutboxId> = match try sql"INSERT INTO vein_job_outbox (payload, options, created_at) VALUES ($payload, $options, $now) RETURNING id".returning_opt<OutboxId>() {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    match row {
+        .Some(r) => .Some(Id { raw: r.id }),
+        .None => .None,
+    }
+}
+
+/// `Options` as stored in the outbox's `options` column.
+@derive(std.Json)
+priv struct StoredOptions {
+    priv queue: str
+    priv priority: i32
+    priv run_at: Option<i64>
+    priv key: Option<str>
+    priv max_attempts: u32
+    priv concurrency_key: Option<str>
+    priv concurrency_limit: u32
+}
+
+/// The longest options text the outbox reads; longer reads as default options.
+priv const MAX_OPTIONS_BYTES: u64 = 4096
+
+priv fn options_encode(o: Options) -> str {
+    let run_at: Option<i64> = match o.run_at {
+        .Some(t) => .Some(t.ns),
+        .None => .None,
+    }
+    let concurrency_key: Option<str> = match o.concurrency {
+        .Some(c) => .Some(c.key.clone()),
+        .None => .None,
+    }
+    let concurrency_limit: u32 = match o.concurrency {
+        .Some(c) => c.limit,
+        .None => 0,
+    }
+    std.json.encode(StoredOptions { queue: o.queue.clone(), priority: o.priority, run_at, key: o.key.clone(), max_attempts: o.max_attempts, concurrency_key, concurrency_limit })
+}
+
+priv fn options_decode(text: str) -> Options {
+    if text.len() > MAX_OPTIONS_BYTES {
+        return Options {}
+    }
+    let s: StoredOptions = std.json.decode<StoredOptions>(text) catch {
+        _ => return Options {},
+    }
+    let run_at: Option<std.time.Timestamp> = match s.run_at {
+        .Some(ns) => .Some(std.time.Timestamp { ns }),
+        .None => .None,
+    }
+    let concurrency: Option<Concurrency> = match s.concurrency_key {
+        .Some(k) => .Some(Concurrency { key: k.clone(), limit: s.concurrency_limit }),
+        .None => .None,
+    }
+    Options { queue: s.queue.clone(), priority: s.priority, run_at, key: s.key.clone(), max_attempts: s.max_attempts, concurrency }
 }
