@@ -1,6 +1,6 @@
 # WP-30a brief: Task 8: `vein.turbo` (WP-30a)
 
-Task 8 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-30a-turbo`, worktree `../vein.worktrees/wp-30a-turbo`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Task 2.
+Task 8 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-30a`, worktree `../vein.worktrees/wp-30a`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Task 2.
 
 ## Read first, in order
 

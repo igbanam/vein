@@ -1,6 +1,6 @@
 # WP-33 brief: Task 7: `vein.storage.s3` (WP-33)
 
-Task 7 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-33-s3`, worktree `../vein.worktrees/wp-33-s3`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Task 9. Depends on Task 1 only (the `Blobs` service already exists).
+Task 7 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-33`, worktree `../vein.worktrees/wp-33`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Task 9. Depends on Task 1 only (the `Blobs` service already exists).
 
 ## Read first, in order
 

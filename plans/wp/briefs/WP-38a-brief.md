@@ -1,6 +1,6 @@
 # WP-38a brief: Task 10: the `vein` command: dev loop, assets, credentials, CI (WP-38a)
 
-Task 10 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38a-cli`, worktree `../vein.worktrees/wp-38a-cli`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, fourth of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only; Task 14 depends on you.
+Task 10 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38a`, worktree `../vein.worktrees/wp-38a`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, fourth of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only; Task 14 depends on you.
 
 ## Read first, in order
 

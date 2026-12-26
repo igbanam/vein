@@ -1,6 +1,6 @@
 # WP-38c brief: Task 15: the authentication generator (WP-38c)
 
-Task 15 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38c-auth`, worktree `../vein.worktrees/wp-38c-auth`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Task 14; Task 16 follows you.
+Task 15 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38c`, worktree `../vein.worktrees/wp-38c`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Task 14; Task 16 follows you.
 
 ## Read first, in order
 

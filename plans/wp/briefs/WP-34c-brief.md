@@ -1,6 +1,6 @@
 # WP-34c brief: Task 11: `vein.cable.pg` and `vein.cable.redis` (WP-34c)
 
-Task 11 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34c-adapters`, worktree `../vein.worktrees/wp-34c-adapters`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, last of 6 → 5 → 4 → 10 → 11; also after Task 2.
+Task 11 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34c`, worktree `../vein.worktrees/wp-34c`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, last of 6 → 5 → 4 → 10 → 11; also after Task 2.
 
 ## Read first, in order
 

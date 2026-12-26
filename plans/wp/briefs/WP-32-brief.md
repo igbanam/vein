@@ -1,6 +1,6 @@
 # WP-32 brief: Task 9: `vein.storage` media: variants, previews, analysis (WP-32)
 
-Task 9 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-32-media`, worktree `../vein.worktrees/wp-32-media`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Task 3.
+Task 9 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-32`, worktree `../vein.worktrees/wp-32`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Task 3.
 
 ## Read first, in order
 

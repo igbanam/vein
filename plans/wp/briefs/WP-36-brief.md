@@ -1,6 +1,6 @@
 # WP-36 brief: Task 4: `vein.cache.db` and `vein.cache.redis` (WP-36)
 
-Task 4 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-36-cache`, worktree `../vein.worktrees/wp-36-cache`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, third of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only.
+Task 4 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-36`, worktree `../vein.worktrees/wp-36`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, third of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only.
 
 ## Read first, in order
 

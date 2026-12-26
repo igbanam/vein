@@ -1,10 +1,10 @@
 # WP-31b brief: Task 19: direct uploads and the upload script (WP-31b)
 
-Task 19 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-31b-uploads`, worktree `../vein.worktrees/wp-31b-uploads`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Tasks 3, 7, 12 **and 14**; Task 13 follows you.
+Task 19 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-31b`, worktree `../vein.worktrees/wp-31b`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, after Tasks 3, 7, 12 **and 14**; Task 13 follows you.
 
 ## Read first, in order
 
-1. `AGENTS.md` and `plans/wp/briefs/COMMON.md` ("Wave 3 conventions", including the `JsStyle`/`JsProtocol` reading conventions if the lead has added them).
+1. `AGENTS.md` and `plans/wp/briefs/COMMON.md` ("Wave 3 conventions", including the `JsStyle`/`JsProtocol` reading conventions).
 2. This brief.
 3. Your row in `plans/STATUS.md`: WP-31 (31 and 31b share it).
 4. `plans/wp/ledger.md`: "Wave 2d" and "Wave 3 (lead)" (W3-22, W3-27, W3-29, W3-30, W3-32, PF-1, PF-2, PF-5, PF-6, PF-15, PF-24, PF-26, PF-28).

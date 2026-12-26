@@ -1,6 +1,6 @@
 # WP-03c brief: Task 17: the example app grows (WP-03c)
 
-Task 17 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-03c-blog`, worktree `../vein.worktrees/wp-03c-blog`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. `examples/blog` is lead-owned; this task holds it. Starts after Tasks 2 to 16 **and 19, and Task 13** (S12 passed, so channels exist).
+Task 17 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-03c`, worktree `../vein.worktrees/wp-03c`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. `examples/blog` is lead-owned; this task holds it. Starts after Tasks 2 to 16 **and 19, and Task 13** (S12 passed, so channels exist).
 
 ## Read first, in order
 

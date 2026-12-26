@@ -1,6 +1,6 @@
 # WP-31 brief: Task 3: `vein.storage` core and `Files` (WP-31)
 
-Task 3 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-31-storage`, worktree `../vein.worktrees/wp-31-storage`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, first of 3 → 9 → 7 → 19 → 13. Depends on Task 1 only.
+Task 3 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-31`, worktree `../vein.worktrees/wp-31`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, first of 3 → 9 → 7 → 19 → 13. Depends on Task 1 only.
 
 ## Read first, in order
 

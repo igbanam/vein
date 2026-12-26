@@ -1,8 +1,8 @@
 # WP-34b brief: Task 13: WebSocket endpoint, channels and the client script (WP-34b)
 
-Task 13 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34b-sockets`, worktree `../vein.worktrees/wp-34b-sockets`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, last of the chain; after Tasks 2, 14 **and 19** (shared generator files).
+Task 13 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34b`, worktree `../vein.worktrees/wp-34b`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 2, last of the chain; after Tasks 2, 14 **and 19** (shared generator files).
 
-**S12 passed (22/22 recorded runs; `tools/vein-upstream/spikes/websocket/README.md`), so this task runs, W3-31 is not applied, and W3-17 and W3-28 are applied here** (ledger: "W3-17 / W3-28 — applied in Task 13; S12 passed"). The WebSocket seams are not on the trunk yet: you add the pending seams and then implement them, and the lead adds contracts 20's "Cable wire protocol v1" text and contracts 23's `app/channels.blood` text at merge. If the contracts and `tools/vein-check` lists below disagree with your code, the code and `JsProtocol` table win; stop and report the difference.
+**S12 passed (22/22 recorded runs; `tools/vein-upstream/spikes/websocket/README.md`), so this task runs, W3-31 is not applied, and W3-17 and W3-28 are applied here** (ledger: "W3-17 / W3-28 — applied in Task 13; S12 passed"). Contracts 20 already holds W3-17 (the endpoint) and W3-28 ("Cable wire protocol v1"), and contracts 23 the `app/channels.blood` text, all marked "applied by Task 13". The WebSocket seams are not in code yet: you apply W3-17 and W3-28 in code (pending seams first, then bodies), update contracts 20 for the typed `upgrade` parameters, and report any place where the code and the contracts differ (the `tools/vein-check` `JsProtocol` table is the reference for the protocol lists).
 
 ## Read first, in order
 

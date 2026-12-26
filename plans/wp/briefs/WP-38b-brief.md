@@ -1,6 +1,6 @@
 # WP-38b brief: Task 14: generators: job, mailer, API controller; `main` wiring (WP-38b)
 
-Task 14 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38b-generators`, worktree `../vein.worktrees/wp-38b-generators`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Tasks 5, 6, 10 **and 12** (PF-3). Tasks 19 and 13 wait for you (shared generator files).
+Task 14 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-38b`, worktree `../vein.worktrees/wp-38b`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Tasks 5, 6, 10 **and 12** (PF-3). Tasks 19 and 13 wait for you (shared generator files).
 
 ## Read first, in order
 

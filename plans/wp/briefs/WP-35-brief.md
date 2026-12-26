@@ -1,6 +1,6 @@
 # WP-35 brief: Task 6: `vein.job` recurring, steps, concurrency, failed set, outbox (WP-35)
 
-Task 6 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-35-jobs`, worktree `../vein.worktrees/wp-35-jobs`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, first of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only.
+Task 6 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-35`, worktree `../vein.worktrees/wp-35`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, first of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only.
 
 ## Read first, in order
 

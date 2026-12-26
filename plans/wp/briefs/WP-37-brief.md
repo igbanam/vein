@@ -1,6 +1,6 @@
 # WP-37 brief: Task 5: `vein.record` extras (WP-37)
 
-Task 5 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-37-record`, worktree `../vein.worktrees/wp-37-record`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, second of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only; Task 14 depends on you (`db check` calls `check_times`).
+Task 5 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-37`, worktree `../vein.worktrees/wp-37`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 3, second of 6 → 5 → 4 → 10 → 11. Depends on Task 1 only; Task 14 depends on you (`db check` calls `check_times`).
 
 ## Read first, in order
 

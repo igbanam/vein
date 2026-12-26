@@ -1,6 +1,6 @@
 # WP-39 brief: Task 16: deploy generator templates (WP-39)
 
-Task 16 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-39-deploy`, worktree `../vein.worktrees/wp-39-deploy`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, last of the chain, after Task 15 (WP-38 fully merged).
+Task 16 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-39`, worktree `../vein.worktrees/wp-39`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, last of the chain, after Task 15 (WP-38 fully merged).
 
 ## Read first, in order
 

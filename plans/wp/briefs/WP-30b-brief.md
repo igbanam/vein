@@ -1,6 +1,6 @@
 # WP-30b brief: Task 12: generated apps gain Hotwire, live updates and files (WP-30b)
 
-Task 12 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-30b-apps`, worktree `../vein.worktrees/wp-30b-apps`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Tasks 3, 8 **and 9** (PF-3: it provides `Previewer.Tools`).
+Task 12 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-30b`, worktree `../vein.worktrees/wp-30b`, cut from `wave-3` (prefix `w3`). Merged `--no-ff` by the lead. Slot 1, after Tasks 3, 8 **and 9** (PF-3: it provides `Previewer.Tools`).
 
 ## Read first, in order
 

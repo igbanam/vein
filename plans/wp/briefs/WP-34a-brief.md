@@ -1,6 +1,6 @@
 # WP-34a brief: Task 2: `vein.cable` core, SSE and signed streams (WP-34a)
 
-Task 2 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34a-cable`, worktree `../vein.worktrees/wp-34a-cable`, cut from `wave-3` (trunk `wave-3`, prefix `w3`). Merged into `wave-3` with `--no-ff` by the lead. Slot 1, first of the chain 2 → 8 → 12 → 14 → 15 → 16. Depends on Task 1 only.
+Task 2 of `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (the lead gives you the task text). Branch `w3/wp-34a`, worktree `../vein.worktrees/wp-34a`, cut from `wave-3` (trunk `wave-3`, prefix `w3`). Merged into `wave-3` with `--no-ff` by the lead. Slot 1, first of the chain 2 → 8 → 12 → 14 → 15 → 16. Depends on Task 1 only.
 
 ## Read first, in order
 
