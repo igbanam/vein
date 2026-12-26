@@ -335,9 +335,9 @@ priv fn upload_token(req: http.Request) -> str {
 /// (`Site.Web`'s replies already carry them).
 priv fn with_root_headers(mut head: http.ResponseHead) {
     for (name, value) in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "strict-origin-when-cross-origin"), ("X-Frame-Options", "SAMEORIGIN")] {
-        if !head.headers.contains(name) {
-            let _ = try head.headers.set(name, value)
-        }
+        // Fixed, valid names and values: `set` cannot refuse them; if it ever did, the rest are
+        // still tried.
+        if !head.headers.contains(name) && (try head.headers.set(name, value)).is_err() { continue }
     }
 }
 
@@ -665,7 +665,10 @@ priv const APP_TESTS_TEXT: str = """
         let pair = cookie.split(";").get_cloned(0) ?? ""
         let after = (try std.text.split_once(text_of(home), "name=\\"csrf-token\\" content=\\"")).ok()
         let token = match after {
-            .Some(p) => (try std.text.split_once(p.after, "\\"")).ok().map { q => q.before } ?? "",
+            .Some(p) => match (try std.text.split_once(p.after, "\\"")).ok() {
+                .Some(q) => q.before.clone(),
+                .None => "",
+            },
             .None => "",
         }
         "Cookie: $${pair}\\r\\nX-CSRF-Token: $${token}\\r\\n"
@@ -680,7 +683,7 @@ priv const APP_TESTS_TEXT: str = """
         }
     }
 
-    test "a delete under the stored files is not found" {
+    test "a delete under the stored files is refused" {
         provide {
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
@@ -689,7 +692,7 @@ priv const APP_TESTS_TEXT: str = """
             Site.Web(test_config()),
         } {
             ready()?
-            assert http.call(.Delete, "/vein/files/disk/abc", visit_headers()).status == 404
+            assert http.call(.Delete, "/vein/files/disk/abc", visit_headers()).status == 405
         }
     }
 
@@ -734,16 +737,16 @@ priv const APP_TESTS_TEXT: str = """
 
     /// The request `<method> <target>` as the server reads its head (no body).
     priv fn root_request(method: str, target: str) -> Option<http.Request> {
-        sized_request(method, target, 0)
+        bodied_request(method, target, "")
     }
 
-    /// The request `<method> <target>` announcing a body of `length` bytes, as the server reads
-    /// its head (before the body).
-    priv fn sized_request(method: str, target: str, length: u64) -> Option<http.Request> {
+    /// The request `<method> <target>` with `body` and its `Content-Length`, as the server reads it
+    /// (`check_head` reads only the head).
+    priv fn bodied_request(method: str, target: str, body: str) -> Option<http.Request> {
         let rx = std.bytes.Bytes.new()
-        rx.push_str("$$method $$target HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: $$length\\r\\n\\r\\n")
+        rx.push_str("$$method $$target HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: $${body.len()}\\r\\n\\r\\n$$body")
         let scan: u64 = 0
-        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: body.len() }
         if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
             return .Some(http.Request.from_wire(req, move rx))
         }
@@ -858,7 +861,7 @@ priv const APP_TESTS_TEXT: str = """
         } {
             ready()?
             let target = disk_upload_url(5)
-            let got = sized_request("PUT", target, 5)
+            let got = bodied_request("PUT", target, "hello")
             assert got is .Some(_)
             let .Some(req) = move got else { return }
             assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Proceed
@@ -876,7 +879,7 @@ priv const APP_TESTS_TEXT: str = """
         } {
             ready()?
             let target = disk_upload_url(5)
-            let got = sized_request("PUT", target, 104_857_600)
+            let got = bodied_request("PUT", target, "hello!")
             assert got is .Some(_)
             let .Some(req) = move got else { return }
             assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Reply(_)
