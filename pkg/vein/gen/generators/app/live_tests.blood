@@ -91,8 +91,18 @@ test "the file layers are provided outside the site's request provide" {
     assert offset_of(text, "vein.storage.Files.Live,") < offset_of(text, "provide { Site.Web(web), Site.Root, Site.Tick } {")
 }
 
-test "the root needs the site, the hub, the keys and the listeners" {
-    assert lines_equal(live_site(), "needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners }") == 1
+test "the root needs the site, the hub, the keys, the listeners and the clock" {
+    assert lines_equal(live_site(), "needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, std.sys.Clock }") == 1
+}
+
+test "the root writes no log line" {
+    let text = live_site()
+    let root = text[offset_of(text, "pub layer Site.Root")..offset_of(text, "pub layer Site.Tick")].clone()
+    assert !root.contains("std.Log")
+}
+
+test "the root adds the security headers to the heads it sends" {
+    assert lines_equal(live_site(), "fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }") == 1
 }
 
 test "the tick needs the pub-sub, the hub, the listeners and the log" {
@@ -128,8 +138,12 @@ test "the upload route has its own body plan" {
     assert lines_equal(live_site(), "let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }") == 1
 }
 
-test "the upload route is refused before its body is read" {
-    assert lines_equal(live_site(), "if meta.route_id == DISK_UPLOAD_ROUTE { return .Reply(http.Response.status(404)) }") == 1
+test "the upload route without a valid token is refused before its body is read" {
+    assert lines_equal(live_site(), "let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }") == 1
+}
+
+test "the upload route announcing another length is refused before its body is read" {
+    assert lines_equal(live_site(), "if length.trim() != \"$$allowed\" { return .Reply(http.Response.status(422)) }") == 1
 }
 
 test "the files are mounted at the storage package's path" {
@@ -140,8 +154,25 @@ test "the site layer needs the files" {
     assert lines_equal(live_site(), "vein.storage.Files,") == 1
 }
 
-test "only reads are forwarded to the files" {
-    assert lines_equal(live_site(), ".Get | .Head => vein.storage.Files.Http.handle(mut r),") == 1
+test "reads and the two upload writes are forwarded to the files" {
+    assert lines_equal(live_site(), ".Get | .Head | .Post | .Put => vein.storage.Files.Http.handle(mut r),") == 1
+}
+
+test "every other method under the files answers 404" {
+    assert lines_equal(live_site(), "_ => http.Response.status(404),") == 1
+}
+
+test "the application module imports the upload script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/application.js"), "import \"vein/upload\"") == 1
+}
+
+test "a full app's upload script is the embedded script" {
+    let embedded = script_files(["vein_upload"])?
+    assert text_of(blog_plan(.Workspace), "assets/vein/upload.js") == (embedded.get_cloned(0) ?? File { path: "", contents: "" }).contents
+}
+
+test "the import map pins the upload script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "config/importmap.toml"), "\"vein/upload\" = \"vein/upload.js\"") == 1
 }
 
 test "the site's request layer reaches the files through the visit" {
@@ -172,11 +203,23 @@ test "each vein table is created by one migration" {
 }
 
 test "the app's tests provide the files to the site" {
-    assert lines_equal(text_of(blog_plan(.Workspace), "app/app_tests.blood"), "vein.storage.Blobs.Memory, vein.storage.Files.Live,") == 11
+    assert lines_equal(text_of(blog_plan(.Workspace), "app/app_tests.blood"), "vein.storage.Blobs.Memory, vein.storage.Files.Live,") == 20
 }
 
-test "the app's tests write to the files with a csrf token" {
-    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let refused = b.post(\"/vein/files/direct_uploads\", [(vein.web.CSRF_FIELD, token)])")
+test "the app's tests refuse a request for an upload target without the csrf token" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert b.post(vein.storage.DIRECT_UPLOADS_PATH, []).status == 422")
+}
+
+test "the app's tests reach the files with the csrf token" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert b.post(vein.storage.DIRECT_UPLOADS_PATH, [(vein.web.CSRF_FIELD, token)]).status == 400")
+}
+
+test "the app's tests let a valid upload token past the head" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Proceed")
+}
+
+test "the app's tests answer a large forged upload from its head" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let req = http.TestReq.put(\"/vein/files/disk/abc\").header(\"Content-Length\", \"104857600\").body_text(\"short\")")
 }
 
 test "the app's tests refuse the upload route before its body" {
