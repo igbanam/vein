@@ -1,0 +1,73 @@
+// Signing in and out, written by `vein generate authentication`.
+namespace blog
+
+/// The most sign-in attempts from one address in `SIGN_IN_WINDOW_SECONDS`.
+priv const SIGN_IN_LIMIT: u64 = 10
+priv const SIGN_IN_WINDOW_SECONDS: i64 = 180
+
+/// The one message a failed sign-in answers, whether the address is unknown or the password
+/// wrong.
+pub const SIGN_IN_FAILED: str = "Try another email address or password."
+
+/// What a visitor types to sign in, under the `session` key of the form.
+@derive(vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "session", plural: "sessions")
+pub struct SignIn {
+    pub email: str
+    pub password: str
+}
+
+/// The pages under `/session`.
+@derive(http.Api)
+pub service Sessions {
+    /// The sign-in form.
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
+    /// Signs in; at most `SIGN_IN_LIMIT` attempts per address in `SIGN_IN_WINDOW_SECONDS`
+    /// (429 after).
+    @http.post(path: "/")
+    @http.request(_req)
+    fn create(_req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Signs out; only a signed-in visitor gets here.
+    @http.delete(path: "/")
+    fn destroy() -> http.Response fails { http.Answered }
+}
+
+pub layer Sessions.Live: Sessions
+    needs {
+        Authentication, sql.Db, std.Log, vein.crypto.Keys, vein.cache.Store, vein.web.Session,
+        vein.web.Flash, vein.web.Csrf, vein.web.Current, vein.i18n.Catalog, vein.i18n.Locale,
+        vein.assets.Manifest,
+    }
+{
+    fn new() -> http.Response {
+        let _page = vein.view.Page.current()
+        let _form = SignIn { email: "", password: "" }
+        vein.web.html(200, views.layouts.application(_page, "Sign in", views.sessions.new(_page, _form)))
+    }
+
+    fn create(_req: http.Request) -> http.Response fails { http.Answered } {
+        vein.web.rate_limit("sessions.create", SIGN_IN_LIMIT, std.time.seconds(SIGN_IN_WINDOW_SECONDS))?
+        let _form = vein.web.params_at<SignIn>(_req, "session")?
+        match try authenticate(_form.email, _form.password) {
+            .Ok(.Some(user)) => {
+                start_session(user)
+                vein.web.redirect("/")
+            },
+            .Ok(.None) => {
+                vein.web.Flash.set("alert", SIGN_IN_FAILED.clone())
+                vein.web.redirect(SIGN_IN_PATH)
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
+    }
+
+    fn destroy() -> http.Response fails { http.Answered } {
+        let _ = Authentication.require()?
+        end_session()
+        vein.web.Flash.set("notice", "Signed out.")
+        vein.web.redirect(SIGN_IN_PATH)
+    }
+}

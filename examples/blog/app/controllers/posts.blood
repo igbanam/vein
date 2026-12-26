@@ -26,12 +26,38 @@ pub service Posts {
 
     @http.delete(path: "/{id}")
     fn destroy(id: i64) -> http.Response
+
+    /// The post's cover, for the show page's lazy `<turbo-frame id="cover">`.
+    @http.get(path: "/{id}/cover")
+    fn cover(id: i64) -> http.Response
+}
+
+/// What a cover may be: an image is shown as resized variants, a video or a PDF as variants of a
+/// still made by the preview tools (`vein.storage.preview`).
+pub const COVER_TYPES: str = "image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,application/pdf"
+
+/// The cover's two sizes: the `src` and the `400w` entry of its `srcset`, and the `800w` entry.
+pub const SMALL_COVER: vein.storage.Variant = vein.storage.Variant { width: 400, height: 300, fit: .Limit }
+pub const LARGE_COVER: vein.storage.Variant = vein.storage.Variant { width: 800, height: 600, fit: .Limit }
+
+/// How long the cover's signed paths are good for.
+pub const COVER_LINK_LIFETIME: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+
+/// What the cover frame says when the cover cannot be shown.
+pub const COVER_UNAVAILABLE: str = "The cover cannot be shown."
+
+/// The signed id of a cover sent with a post form: `post[cover]`, which the upload script fills
+/// in after the bytes are stored (empty when no file was chosen).
+@derive(vein.web.Params)
+pub struct CoverParams {
+    pub cover: Option<str>
 }
 
 pub layer Posts.Live: Posts
     needs {
         sql.Db, std.sys.Clock, std.Log, vein.web.Flash, vein.web.Csrf, vein.web.Current,
-        vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest,
+        vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest, vein.crypto.Keys,
+        vein.storage.Blobs, vein.storage.Previewer, Authentication,
     }
 {
     fn index() -> http.Response {
@@ -51,8 +77,20 @@ pub layer Posts.Live: Posts
     fn show(id: i64) -> http.Response {
         vein.web.record.reply(try {
             let post = Post.require(id)?
+            let cover_id = if Post.cover(post)? is .Some(blob) { blob.id } else { 0 }
+            // A signed-in reader's page carries the cable's identity token (12 hours), so the
+            // Comments channel knows who sends; an anonymous page carries none.
+            let cable_token = if Authentication.user()? is .Some(reader) { vein.cable.signed_identity("${reader.id}") } else { "" }
             let _page = vein.view.Page.current()
-            vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post)))
+            vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post, cover_id, cable_token)))
+        })
+    }
+
+    fn cover(id: i64) -> http.Response {
+        vein.web.record.reply(try {
+            let post = Post.require(id)?
+            let shown = if Post.cover(post)? is .Some(blob) { cover_markup(blob) } else { vein.html"" }
+            vein.web.html(200, vein.turbo.frame("cover", shown))
         })
     }
 
@@ -67,7 +105,14 @@ pub layer Posts.Live: Posts
 
     fn create(_req: http.Request) -> http.Response fails { http.Answered } {
         let _draft = vein.web.params_at<PostDraft>(_req, "post")?
-        match try Post.create(_draft.clone()) {
+        let cover = match sent_cover(_req)? {
+            .Ok(c) => c,
+            .Err(_errors) => {
+                let _page = vein.view.Page.current()
+                return vein.web.html(422, views.layouts.application(_page, "New post", views.posts.new(_page, _draft, _errors)))
+            },
+        }
+        match try Post.create(_draft.clone(), cover) {
             .Ok(post) => {
                 vein.web.Flash.set("notice", "Post created.")
                 vein.web.redirect("/posts/${post.id}")
@@ -86,8 +131,15 @@ pub layer Posts.Live: Posts
             .Ok(_found) => _found,
             .Err(_e) => return vein.web.record.reply(.Err(_e)),
         }
+        let cover = match sent_cover(_req)? {
+            .Ok(c) => c,
+            .Err(_errors) => {
+                let _page = vein.view.Page.current()
+                return vein.web.html(422, views.layouts.application(_page, "Edit post", views.posts.edit(_page, id, _draft, _errors)))
+            },
+        }
         let _changes = PostPatch { title: .Set(_draft.title.clone()), body: .Set(_draft.body.clone()) }
-        match try Post.patch(post, _changes) {
+        match try Post.patch(post, _changes, cover) {
             .Ok(_saved) => {
                 vein.web.Flash.set("notice", "Post updated.")
                 vein.web.redirect("/posts/${_saved.id}")
@@ -107,5 +159,71 @@ pub layer Posts.Live: Posts
             vein.web.Flash.set("notice", "Post deleted.")
             vein.web.redirect("/posts")
         })
+    }
+}
+
+/// The blob a post form's `post[cover]` names: `.None` when no cover was sent; the form's errors
+/// (`cover` is invalid) when its signed id is forged, expired or names no blob
+/// (`vein.storage.blob_from_signed`), so nothing is attached and nothing is written.
+priv fn sent_cover(req: http.Request) -> Result<Option<vein.storage.Blob>, vein.model.Errors>
+    needs { vein.web.Current, sql.Db, vein.crypto.Keys, std.sys.Clock }
+    fails { http.Answered }
+{
+    let sent = vein.web.params_at<CoverParams>(req, "post")?
+    let .Some(signed) = sent.cover else { return .Ok(.None) }
+    if signed.is_empty() { return .Ok(.None) }
+    match try vein.storage.blob_from_signed(signed) {
+        .Ok(blob) => .Ok(.Some(blob)),
+        .Err(_) => {
+            let errors = vein.model.Errors.new()
+            errors.insert("cover", .Invalid)
+            .Err(errors)
+        },
+    }
+}
+
+/// The cover as an `<img>` of its `SMALL_COVER` variant with a `srcset` of the 400- and 800-wide
+/// variants' signed paths, or a note when it cannot be shown (the failure is logged at `Warn`,
+/// by kind only). The `srcset` is written in a template hole, never through `vein.view.tag`, which
+/// refuses URL lists (ruling PF-27).
+priv fn cover_markup(blob: vein.storage.Blob) -> html.Html
+    needs { vein.storage.Blobs, vein.storage.Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log }
+{
+    let sizes = try { (cover_variant(blob, SMALL_COVER)?, cover_variant(blob, LARGE_COVER)?) }
+    match sizes {
+        .Ok((small, large)) => {
+            let src = vein.storage.signed_path(small, COVER_LINK_LIFETIME)
+            let wide = vein.storage.signed_path(large, COVER_LINK_LIFETIME)
+            views.posts.cover(src, "$src 400w, $wide 800w")
+        },
+        .Err(e) => {
+            std.Log.log(.Warn, "blog.posts", "cover not shown", [.Int("blob", blob.id), .Str("kind", storage_kind(e))])
+            vein.html"<p>${COVER_UNAVAILABLE}</p>"
+        },
+    }
+}
+
+/// The variant `spec` of a cover: of the image itself, or of a still of a video or PDF.
+priv fn cover_variant(blob: vein.storage.Blob, spec: vein.storage.Variant) -> vein.storage.Blob
+    needs { vein.storage.Blobs, vein.storage.Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys }
+    fails { vein.storage.Error }
+{
+    if blob.content_type.starts_with("image/") {
+        return vein.storage.variant(blob, spec)?
+    }
+    vein.storage.preview(blob, spec)?
+}
+
+/// A storage failure's kind, for a log field (never a path, a token or a key).
+priv fn storage_kind(e: vein.storage.Error) -> str {
+    match e {
+        .NotFound => "not_found",
+        .Io => "io",
+        .TooLarge => "too_large",
+        .Integrity => "integrity",
+        .Unavailable { .. } => "unavailable",
+        .Timeout => "timeout",
+        .Database(_) => "database",
+        .Signature(_) => "signature",
     }
 }

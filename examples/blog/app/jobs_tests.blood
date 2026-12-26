@@ -1,0 +1,49 @@
+namespace blog
+
+// The app's jobs under test, on an in-memory database with the migrations applied: the queue is
+// provided inside the transaction, as `enqueue_in` does, so the job joins it.
+
+test "a job enqueued in a transaction that commits is kept" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()), vein.job.Queue.Db } { vein.job.enqueue(Jobs.Ping)? }
+        }?
+        provide { vein.job.Queue.Db } {
+            assert vein.job.Queue.claim(["default"], std.time.seconds(60))? is .Some(_)
+        }
+    }
+}
+
+test "jobs failed writes a control byte of a reason as a question mark" {
+    assert shown("boom\nnext\tend", 80) == "boom?next?end"
+}
+
+test "jobs failed cuts a reason back to a whole character" {
+    assert shown("abé", 3) == "ab"
+}
+
+test "a recurring task's arguments are read as a job that holds its own struct" {
+    assert wrapped_payload("{\"Cleanup\":{\"days\":3}}") == "{\"Cleanup\":{\"0\":{\"days\":3}}}"
+}
+
+test "a payload that is not a job and its arguments is left as it is" {
+    assert wrapped_payload("\"Ping\"") == "\"Ping\""
+}
+
+test "a job enqueued in a transaction that rolls back is not kept" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        // The body fails after the enqueue, so the transaction rolls back.
+        sql.tx_write { mut t =>
+            let _ = provide { sql.InTx(t.id()), vein.job.Queue.Db } { vein.job.enqueue(Jobs.Ping)? }
+            fail vein.job.Error.Failed { message: "roll back" }
+        } catch {
+            vein.job.Error.Failed { message } => assert message == "roll back",
+            _ => ?,
+        }
+        provide { vein.job.Queue.Db } {
+            assert vein.job.Queue.claim(["default"], std.time.seconds(60))? is .None
+        }
+    }
+}

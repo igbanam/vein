@@ -95,20 +95,80 @@ priv fn response_body(text: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Why `response` does not satisfy `probe` (status 200 and `probe.body_has` in the body), or
-/// `.None` when it does.
+/// Why `response` does not satisfy `probe` (status `probe.status`, `probe.head_has` among the
+/// head's lines in lower case, and unless `head_only`, `probe.body_has` in the body), or `.None`
+/// when it does.
 priv fn probe_failure(probe: Probe, response: str) -> Option<str> {
     let status = response_status(response)
     let .Some(code) = status else {
         return .Some("GET ${probe.path} did not answer with an HTTP status line")
     }
-    if code != 200 {
-        return .Some("GET ${probe.path} answered $code, expected 200")
+    if code != probe.status {
+        return .Some("GET ${probe.path} answered $code, expected ${probe.status}")
     }
-    if !response_body(response).contains(probe.body_has) {
-        return .Some("GET ${probe.path} answered 200 without `${probe.body_has}` in its body")
+    if !probe.head_has.is_empty() && !has_head_line(response, probe.head_has) {
+        return .Some("GET ${probe.path} answered $code without `${probe.head_has}` in its head")
+    }
+    if !probe.head_only && !response_body(response).contains(probe.body_has) {
+        return .Some("GET ${probe.path} answered $code without `${probe.body_has}` in its body")
     }
     .None
+}
+
+/// Whether a line of the response's head (before the first blank line), in lower case, starts
+/// with `line`.
+priv fn has_head_line(response: str, line: str) -> bool {
+    let head = response.split("\r\n\r\n").get_cloned(0) ?? ""
+    for l in head.split("\r\n") {
+        if std.text.ascii_lower_str(l).starts_with(line) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the response's head has arrived whole (its blank line is in `text`).
+priv fn head_whole(text: str) -> bool {
+    text.contains("\r\n\r\n")
+}
+
+/// The longest `src` `src_of` takes: 4 KiB.
+priv const MAX_SRC: u64 = 4096
+
+/// The `src` attribute of the first `<TAG` element in `body`, `&amp;` read as `&`: a path of
+/// printable ASCII starting with one `/` (never `//`) and at most `MAX_SRC` bytes; `.None` for
+/// anything else or when there is no such element. Reads `body` once, start to end.
+priv fn src_of(body: str, tag: str) -> Option<str> {
+    let opened = body.split("<$tag ")
+    let element = opened.get_cloned(1) ?? ""
+    let after = element.split("src=\"")
+    if after.len() < 2 {
+        return .None
+    }
+    let rest = after.get_cloned(1) ?? ""
+    // The attribute must belong to this element: no `>` before it.
+    if (after.get_cloned(0) ?? "").contains(">") {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let closed = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '"' {
+            break true
+        }
+        if b == '>' || b < 0x20 || b >= 0x7f || out.len() >= MAX_SRC {
+            return .None
+        }
+        out.push_byte(b)
+    } else {
+        false
+    }
+    let raw = out.to_str() ?? ""
+    let path = raw.replace("&amp;", "&")
+    if !closed || !path.starts_with("/") || path.starts_with("//") {
+        return .None
+    }
+    .Some(path)
 }
 
 /// The request sent for `path`: HTTP/1.1, asking the server to close the connection after it.
@@ -175,10 +235,18 @@ priv fn exercise(mut child: std.sys.IoChild, mut log: std.bytes.Bytes, probes: V
         return .Some("no `vein.web.serve` `listening` record with a port within ${START_BUDGET_NS / NS_PER_SECOND} s")
     }
     report.push("listening on 127.0.0.1:$port")
+    let previous = ""
     for p in probes {
         drain_stderr(mut child, mut log)
+        let target = p.path.clone()
+        if !p.src_of.is_empty() {
+            let .Some(found) = src_of(response_body(previous), p.src_of) else {
+                return .Some("the previous response holds no `<${p.src_of}` with a path in its `src`")
+            }
+            target = found
+        }
         let started = std.sys.Clock.now()
-        let response = try { fetch(port, p.path)? }
+        let response = try { fetch(port, target, p.head_only)? }
         let .Ok(text) = response else {
             if response is .Err(std.sys.IoError { kind, .. }) {
                 return .Some("GET ${p.path} failed: ${kind.message()}")
@@ -189,7 +257,8 @@ priv fn exercise(mut child: std.sys.IoChild, mut log: std.bytes.Bytes, probes: V
             report.push(response_head(text))
             return .Some(why)
         }
-        report.push("GET ${p.path}: 200 with `${p.body_has}` (${duration_text(std.sys.Clock.now().saturating_sub(started))})")
+        report.push("${probe_title(p)}: ${p.status} (${duration_text(std.sys.Clock.now().saturating_sub(started))})")
+        previous = text.clone()
     }
     .None
 }
@@ -236,23 +305,28 @@ priv fn await_port(mut child: std.sys.IoChild, mut log: std.bytes.Bytes) -> Opti
 }
 
 /// `GET path` on `127.0.0.1:port`; the whole response (at most `MAX_KEPT` bytes), read until the
-/// server closes the connection or `REQUEST_BUDGET_NS` passes (`TimedOut`).
-priv fn fetch(port: u16, path: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// server closes the connection or `REQUEST_BUDGET_NS` passes (`TimedOut`). With `head_only`, the
+/// reading stops once the head has arrived whole (`head_whole`) and the connection is closed: an
+/// event stream never ends.
+priv fn fetch(port: u16, path: str, head_only: bool = false) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now().saturating_add(REQUEST_BUDGET_NS)
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: port }
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (REQUEST_BUDGET_NS / NS_PER_SECOND).to_i64(), nsec: 0 }))?
-    let got = try { read_response(fd, path, deadline)? }
+    let got = try { read_response(fd, path, deadline, head_only)? }
     std.sys.Net.close(move fd) ?? ()
     got?
 }
 
 /// Sends the request on `fd` and reads the response (see `fetch`).
-priv fn read_response(fd: std.os.Fd, path: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn read_response(fd: std.os.Fd, path: str, deadline: u64, head_only: bool) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Net.send(fd, std.bytes.of_str(request_text(path)))?
     std.sys.Net.set_nonblocking(fd, true)?
     let into = std.bytes.Bytes.new()
     loop {
         if into.len() >= MAX_KEPT {
+            break
+        }
+        if head_only && head_whole(into.to_str() ?? "") {
             break
         }
         let read = try { std.sys.Net.recv_upto(fd, mut into, MAX_KEPT - into.len())? }
