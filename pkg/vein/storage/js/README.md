@@ -10,8 +10,10 @@ A form field `input[type=file]` carrying `data-direct-upload-url` (the app passe
 files uploaded before the form is submitted. For each file, one at a time, the script computes the
 SHA-256 with `crypto.subtle.digest`, asks the URL for an upload target, sends the bytes there with
 `XMLHttpRequest` (for progress events), and adds a hidden field holding the blob's signed id under
-the file input's name. Then it disables the file input and submits the form. The submit buttons are
-disabled while it uploads and enabled again after an error; an error never submits. The only page
+the file input's name. Then it disables the file input and submits the form. The form's submit buttons (those inside
+it and those naming it with `form="id"`, through `form.elements`) are disabled while it uploads
+and enabled again after an error; a refused, failed, aborted or timed-out request is an error, and
+an error never submits. The only page
 changes it makes are the hidden fields and those `disabled` attributes.
 
 Events bubble from the file input as `CustomEvent`s: `vein:upload:start {file}`,

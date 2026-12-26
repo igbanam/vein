@@ -9,7 +9,6 @@
  */
 
 const FIELDS = "input[type=file][data-direct-upload-url]"
-const BUTTONS = "button[type=submit], button:not([type]), input[type=submit]"
 const watched = new WeakSet()
 const busy = new WeakSet()
 
@@ -51,9 +50,11 @@ function isPending(input) {
 }
 
 function holdButtons(form) {
+  // form.elements also holds buttons outside the form that name it with form="id".
   const held = []
-  for (const button of form.querySelectorAll(BUTTONS)) {
-    if (!button.disabled) {
+  for (const button of Array.from(form.elements)) {
+    const submits = button.type === "submit" || button.type === "image"
+    if (submits && !button.disabled) {
       button.disabled = true
       held.push(button)
     }
@@ -131,6 +132,8 @@ function send(method, url, headers, body, progress) {
       }
     })
     xhr.addEventListener("error", () => reject(failure(0, "network error")))
+    xhr.addEventListener("abort", () => reject(failure(0, "upload aborted")))
+    xhr.addEventListener("timeout", () => reject(failure(0, "upload timed out")))
     xhr.send(body)
   })
 }
