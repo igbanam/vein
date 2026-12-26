@@ -3,14 +3,15 @@ namespace vein.cable.redis
 /// Pub/sub in a Redis server (`config.url`), every key under `config.prefix` (W3-6, PF-10).
 ///
 /// Guarantees:
-/// - Per topic, one sorted set `<prefix><topic>` holds the messages and one counter
-///   `<prefix><topic>:seq` the last sequence given out. `publish` is one `EVAL` of a fixed script
+/// - Per topic, one sorted set `{<prefix><topic>}` holds the messages and one counter
+///   `{<prefix><topic>}:seq` the last sequence given out. The braces are a Redis Cluster hash
+///   tag, so both keys of a topic live in one slot and the one-script publish works on a cluster. `publish` is one `EVAL` of a fixed script
 ///   (`PUBLISH_SCRIPT`), atomic on the server: `INCR` the counter, `ZADD` the message with the new
 ///   sequence as its score, `ZREMRANGEBYRANK` keeping the newest 1,000, `PEXPIRE` the set by 24
 ///   hours. The sequence and the insert happen together, so a reader never skips a message.
 /// - The cursor is the sequence. `poll` is `ZRANGEBYSCORE <key> (<cursor> +inf LIMIT 0 100
 ///   WITHSCORES`: at most 100 messages after the cursor, oldest first, and the sequence of the
-///   last one (or the cursor it was given). `head` is `GET <prefix><topic>:seq`, or 0.
+///   last one (or the cursor it was given). `head` is `GET {<prefix><topic>}:seq`, or 0.
 /// - Each message is stored as its sequence in decimal, `:`, then the payload bytes (a sorted set
 ///   keeps one copy of equal members), and read back by that prefix, never through a
 ///   floating-point score.
@@ -26,8 +27,15 @@ namespace vein.cable.redis
 ///   `store: "redis"`, `error`: a fixed kind, never the URL, the password, a key or a payload).
 ///   A publish whose reply was lost fails `Backend` and is not sent again (the message may be
 ///   stored).
+/// - Back-off (lead ruling 34c-redis-backoff): after a failed call (a connection, protocol or
+///   server error), no call touches the network for a window: one second, doubling after each
+///   failure that follows a window up to thirty seconds, back to one second after a success.
+///   Inside the window `publish` and `head` fail `Backend` at once and `poll` answers its cursor
+///   with nothing new, so a tick over many topics neither stalls nor fails per topic. One `Warn`
+///   per window (the failing call's). A reply of the wrong shape opens no window.
 /// - One connection, opened at the first operation and kept; an operation that fails drops it
-///   and the next one connects again, once. Connect, read and write each wait at most one second.
+///   and the first one after the window connects again, once. Connect, read and write each wait
+///   at most one second.
 ///   No pooling: concurrent callers that find the connection in use each open their own (lead
 ///   ruling 36-pool).
 /// - Replies are read under `reply_limits` (depth 4, at most 256 elements per aggregate, strings
@@ -40,19 +48,20 @@ namespace vein.cable.redis
 /// The URL is read with `std.Redacted.expose` only to build the `redis.Config`.
 pub layer vein.cable.PubSub.Redis(config: Config): vein.cable.PubSub needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
     let target: Option<redis.Config> = target_of(config)
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(open_gate())
     let link: Shared<Mutex<Option<redis.Client>>> = Shared.new_mutex(.None)
     defer hang_up(move link)
 
     fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } {
-        live_publish(link, target, config.prefix, topic, payload)?
+        live_publish(link, target, gate, config.prefix, topic, payload)?
     }
 
     fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { vein.cable.Error } {
-        live_poll(link, target, config.prefix, topic, cursor, mut out)?
+        live_poll(link, target, gate, config.prefix, topic, cursor, mut out)?
     }
 
     fn head(topic: str) -> u64 fails { vein.cable.Error } {
-        live_head(link, target, config.prefix, topic)?
+        live_head(link, target, gate, config.prefix, topic)?
     }
 }
 
@@ -76,6 +85,25 @@ priv const POLL_LIMIT: u64 = 100
 /// The longest decimal `u64`, in bytes.
 priv const DIGITS_MAX: u64 = 20
 
+/// The window after a failed call in which no call reaches the network: one second after a
+/// first failure, doubling after each failure that follows a window, at most thirty; a
+/// successful call resets it (lead ruling 34c-redis-backoff).
+priv const BACKOFF_NS: u64 = 1_000_000_000
+priv const BACKOFF_MAX_NS: u64 = 30_000_000_000
+
+/// The back-off state of one `PubSub.Redis`.
+@derive(Copy)
+priv struct Gate {
+    /// `std.sys.Clock.now` before which calls fail fast; `.None` while calls go through.
+    priv until: Option<u64>
+    /// The length of the last window, 0 after a success.
+    priv wait_ns: u64
+}
+
+priv fn open_gate() -> Gate {
+    Gate { until: .None, wait_ns: 0 }
+}
+
 /// The limits replies are decoded under: nesting depth 4, at most 256 elements in one aggregate,
 /// strings up to 65,600 bytes (a sequence, `:` and a 64 KiB payload), frames up to 8 MiB, lines up
 /// to 64 KiB.
@@ -95,11 +123,16 @@ priv fn target_of(config: Config) -> Option<redis.Config> {
     .Some(c)
 }
 
-/// The key of `topic`'s set: `prefix` then `topic`, as bytes.
+/// The key of `topic`'s set: `{`, `prefix`, `topic`, `}`, as bytes. The braces are a Redis
+/// Cluster hash tag: the counter's key starts with the same tag, so both keys live in one slot
+/// and the publish script may touch both. (Cluster hashes the text between the first `{` and the
+/// first `}` after it; the counter key begins with the set key, so whatever braces the prefix or
+/// topic hold, both keys hash the same text.)
 priv fn set_key(prefix: str, topic: str) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let out: Vec<u8> = ['{']
     for b in std.bytes.of_str(prefix) { out.push(b) }
     for b in std.bytes.of_str(topic) { out.push(b) }
+    out.push('}')
     out
 }
 
@@ -245,26 +278,55 @@ priv fn warn(op: str, error: str) needs { std.Log } {
 
 /// Sends `args` and answers the reply; fails `Backend` (logged) when the wire fails or the
 /// server answers with an error.
-priv fn exchange(op: str, args: [redis.Arg]) -> redis.Value needs { Wire, std.Log } fails { vein.cable.Error } {
+priv fn exchange(gate: Shared<Mutex<Gate>>, op: str, args: [redis.Arg]) -> redis.Value needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    if gate_shut(gate) { fail .Backend }
     let v = match try Wire.call(args) {
         .Ok(v) => v,
         .Err(e) => {
+            close_gate(gate)
             warn(op, fault_name(e))
             fail .Backend
         },
     }
     if v.is_error() {
+        close_gate(gate)
         warn(op, "server")
         fail .Backend
+    }
+    gate.with_mutex { g =>
+        g.until = .None
+        g.wait_ns = 0
     }
     v
 }
 
+/// True while the window after a failed call lasts: no call reaches the network then.
+priv fn gate_shut(gate: Shared<Mutex<Gate>>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    gate.with_mutex { g =>
+        match g.until {
+            .Some(t) => now < t,
+            .None => false,
+        }
+    }
+}
+
+/// Opens a window after a failed call that just returned: one second after a success, else
+/// twice the last window, at most thirty. Only a call outside a window can fail this way, so
+/// each window logs exactly one `Warn` (the caller's).
+priv fn close_gate(gate: Shared<Mutex<Gate>>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    gate.with_mutex { g =>
+        g.wait_ns = if g.wait_ns == 0 { BACKOFF_NS } else { std.num.min<u64>(std.u64.saturating_mul(g.wait_ns, 2), BACKOFF_MAX_NS) }
+        g.until = .Some(std.u64.saturating_add(now, g.wait_ns))
+    }
+}
+
 /// `PubSub.publish` over the wire: one `EVAL` of `PUBLISH_SCRIPT`.
-priv fn wire_publish(prefix: str, topic: str, payload: [u8]) needs { Wire, std.Log } fails { vein.cable.Error } {
+priv fn wire_publish(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, payload: [u8]) needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
     if topic.len() > TOPIC_MAX || payload.len() > PAYLOAD_MAX { fail .TooLarge }
     let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(PUBLISH_SCRIPT), .Str("2"), .Bytes(set_key(prefix, topic)), .Bytes(seq_key(prefix, topic)), .Bytes(payload.to_vec())]
-    let v = exchange("publish", args)?
+    let v = exchange(gate, "publish", args)?
     if published_reply(move v) is .None {
         warn("publish", "reply")
         fail .Backend
@@ -272,9 +334,12 @@ priv fn wire_publish(prefix: str, topic: str, payload: [u8]) needs { Wire, std.L
 }
 
 /// `PubSub.poll` over the wire: one `ZRANGEBYSCORE`.
-priv fn wire_poll(prefix: str, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { Wire, std.Log } fails { vein.cable.Error } {
+priv fn wire_poll(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    // Inside a back-off window a poll answers nothing new, so a tick over many topics does not
+    // stall or fail per topic.
+    if gate_shut(gate) { return cursor }
     let args: Vec<redis.Arg> = [.Str("ZRANGEBYSCORE"), .Bytes(set_key(prefix, topic)), .Str("($cursor"), .Str("+inf"), .Str("LIMIT"), .Str("0"), .Uint(POLL_LIMIT), .Str("WITHSCORES")]
-    let v = exchange("poll", args)?
+    let v = exchange(gate, "poll", args)?
     let .Some(found) = range_reply(move v, cursor) else {
         warn("poll", "reply")
         fail .Backend
@@ -288,8 +353,8 @@ priv fn wire_poll(prefix: str, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -
 }
 
 /// `PubSub.head` over the wire: `GET` of the counter.
-priv fn wire_head(prefix: str, topic: str) -> u64 needs { Wire, std.Log } fails { vein.cable.Error } {
-    let v = exchange("head", [.Str("GET"), .Bytes(seq_key(prefix, topic))])?
+priv fn wire_head(gate: Shared<Mutex<Gate>>, prefix: str, topic: str) -> u64 needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    let v = exchange(gate, "head", [.Str("GET"), .Bytes(seq_key(prefix, topic))])?
     match head_reply(move v) {
         .Some(n) => n,
         .None => {
