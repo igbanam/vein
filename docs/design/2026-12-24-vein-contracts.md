@@ -1106,7 +1106,7 @@ pub fn number_to_human_size(bytes: u64) -> str
 pub fn time_ago_in_words(t: std.time.Timestamp) -> str needs { std.sys.Clock, vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 /// `t` in the current zone, written by the locale's `format` (ruling P69).
 pub fn l(t: std.time.Timestamp, format: str = "default") -> str needs { vein.zone.Zone, vein.i18n.Catalog, vein.i18n.Locale }
-pub fn sanitize(html: str) -> html.Html
+pub fn sanitize(markup: str) -> html.Html  // parameter renamed in wave 2d so it does not shadow the `html` package
 pub fn markdown(text: str) -> html.Html
 pub fn cached(key: str, ttl: std.time.Duration, body: () -> html.Html from { body } fails E) -> html.Html
     needs { vein.cache.Store } fails E
