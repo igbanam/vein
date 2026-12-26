@@ -28,13 +28,16 @@ resumes from its saved cursor.
 hold a live claim (claimed, lease not run out) at once; the others wait. A limit of 0 is stored
 as 1. On SQLite the claim is one statement under the database's write lock. On PostgreSQL the
 claim runs in a transaction that first takes `pg_advisory_xact_lock` on a 64-bit hash of every
-candidate key (recorded SQL; the run against a real server is WP-3A's).
+open key (recorded SQL; untested on a real server, which is WP-3A's). Known limits (ruling
+D45): a key whose first job appears between the lock statement and the claim statement is not
+serialised, so two claims can both take a limit-1 key; and every distinct open key is locked
+on every claim, so many open keys mean many locks per claim. WP-3A restructures the claim.
 
 ## The failed set
 
 A job that exhausts its attempts, or is discarded, stays in `vein_jobs` with state `failed` and
 its reason, and frees its de-duplication key. `Queue.failed` lists at most 100 per call in id
-order; `revive` makes one ready now with its attempts at 0; `remove` deletes one (never a ready
+order; `revive` makes one ready now with its attempts at 0 and keeps its saved cursor; `remove` deletes one (never a ready
 or running job); `trim_failed` deletes those that failed longer ago than a retention. The
 scheduler trims failed jobs older than `ScheduleConfig.failed_retention` (30 days) on its first
 pass and hourly (design 10.3). `Queue.Memory` has no clock: its `failed_at` is the Unix epoch
@@ -52,8 +55,9 @@ not marked done and runs again.
 
 `schedule(tasks)` (the app's `jobs schedule`) pushes each task's job when its cron time comes,
 in UTC. A fire time is recorded in `vein_recurring_runs (task, fire_at)` before the push, so any
-number of schedulers on one database push it **at most once**, never twice. The run row is
-committed first. A push (or run row) that fails is logged at `Warn` on `vein.job` (task and fire
+number of schedulers on one database push it **at most once**, with one exception: a push
+that fails after it committed (an unknown outcome) is treated as failed and pushed again, so
+that fire time can run twice. The run row is committed first. A push (or run row) that fails is logged at `Warn` on `vein.job` (task and fire
 time, never the payload), the row is removed again, and the loop goes on: the same scheduler
 retries that fire time on its next poll while it is still the latest due one (a later due time
 replaces it). A failed pass never ends `schedule`; only `SIGTERM` or `SIGINT` does. A scheduler
@@ -70,17 +74,18 @@ the job as the app's `std.Json` job enum encodes it, `{"<job>": <args>}`.
 When the queue lives in another database than the app's records, provide `Queue.Outbox` inside
 the app's transaction: `push` writes the job to `vein_job_outbox` in the app's database, so it
 is kept if and only if the transaction commits. The relay (`jobs relay`) reads rows with
-`outbox_take`, pushes each into the queue's database with `Options.key = "vein.outbox:<id>"`,
-then deletes them with `outbox_done`.
+`outbox_take`, pushes each into the queue's database, then deletes them with `outbox_done`. The
+relay keeps the job's own de-duplication key when it has one, else uses
+`Options.key = "vein.outbox:<id>"`. Run one relay per outbox: two take the same rows.
 
 Delivery through the outbox is **at least once**. A relay that stops between the push and
 `outbox_done` pushes those jobs again when it restarts: the key drops the copy while the first
-is still queued or running, but once the first has finished the job runs one more time. (The
-relay's key replaces the job's own de-duplication key.)
+is still queued or running, but once the first has finished the job runs one more time.
 
 ## Schema
 
 `schema_sql(dialect)` creates `vein_jobs` (with `concurrency_key` and `concurrency_limit`),
 `vein_recurring_runs` and `vein_job_outbox` for SQLite and PostgreSQL. Apps made by Vein 0.1.0 to
-0.3.0 add the two columns and two tables in a migration of their own (the 0.4.0 release notes give
-the statements).
+0.3.0 run the statements for the two columns and two tables once, by hand, against their
+existing databases before starting the new worker (the 0.4.0 release notes give them); it is
+not a migration the app ships.
