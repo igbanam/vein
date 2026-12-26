@@ -87,17 +87,18 @@ upstream `http.Exchange`, `http.RoutePolicy`, `http.BodyPlan`, `http.CompletedBo
   answered by `Site.Root`, not `Site.Web`, so they carry no security headers and write no
   `vein.web.request` line (the server smoke test shows it) — they reveal nothing and carry no
   body — cost if wrong: a log reader misses refused stream attempts.
-- Ruling previewer: generated apps provide `vein.storage.Previewer.None`, not `Previewer.Tools` as
-  the brief says — `Previewer.Tools needs { .., std.sys.Env, .. }` (32-needs) but `vein.storage`'s
-  ceiling in contracts 1 is the http set, without `.Env`; inside the workspace the compile proof
-  passed, but gate 8's app (a `Local` source, caps from the ceiling) failed `blood build`: "
+- Previewer (blocked, for the lead): generated apps provide `vein.storage.Previewer.Tools` as the
+  brief says, but `Previewer.Tools needs { .., std.sys.Env, .. }` (32-needs) while `vein.storage`'s
+  ceiling in contracts 1 is the http set, without `.Env`. Inside the workspace everything compiles;
+  an app with a Git or Local source does not: gate 8 run 1 failed `blood build` ("
   `vein.storage.Previewer.Tools` needs `std.sys.Env` (`.Env`), which its external package was not
-  granted". Changing a ceiling is the lead's (contracts 1) — cost if wrong: a new app's `preview`
-  and `analyze` of videos and PDFs answer `Unavailable { tool: "none" }` until the lead either adds
-  `.Env` to `vein.storage`'s ceiling (contracts 1, `tools/vein-check/table.blood`,
-  `vein.gen.package_graph`, `pkg/vein/storage/package.blood`) and the generator switches back to
-  `Previewer.Tools` (one line, `FULL_LIVE_LAYERS`, and its test), or `Previewer.Tools` stops
-  needing `Env`.
+  granted"); with `Previewer.None` provided instead (run 2, 25e4e8b, reverted), `blood build`
+  passed but `vein check`'s `blood check` refused the same code inside `vein.storage`
+  (`Previewer.Tools`, `tool_still`, `tool_analyze`, `run_job`), so no full app outside the workspace
+  passes `vein check` whatever it provides. The fix is a ceiling change (contracts 1,
+  `tools/vein-check/table.blood`, `vein.gen.package_graph`'s `vein.storage` row,
+  `pkg/vein/storage/package.blood`, and the `Dep` caps the generator writes) or `Previewer.Tools`
+  without `Env` — the lead's call.
 
 ## Hand-offs
 
