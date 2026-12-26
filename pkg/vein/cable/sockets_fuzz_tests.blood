@@ -4,8 +4,12 @@ namespace vein.cable
 // channel-message reader, the identity reader and the origin check. Gate 4:
 // `blood test --fuzz 60s -k fuzz pkg/vein/cable/`.
 
-/// A piece of client bytes: whole frames (masked or not, any opcode, fragments), frame headers
-/// announcing large payloads, or raw bytes.
+/// The message limit the frame-reader fuzz runs with: small, so fragments and frames past it are
+/// reached with small inputs (the 64 KiB default is the large-input tests' in `frames_tests.blood`).
+priv const FUZZ_MESSAGE_LIMIT: u64 = 1_024
+
+/// A piece of client bytes: whole frames (masked or not, any opcode, final or not), headers
+/// announcing payloads past the limit or of 2^63 bytes, or raw bytes.
 priv fn draw_frame_piece(mut t: std.Tape, mut out: Vec<u8>) {
     let k = t.pick(9)
     let ops: [u8; 6] = [http.WS_OPCODE_TEXT, http.WS_OPCODE_CONTINUATION, http.WS_OPCODE_BINARY, http.WS_OPCODE_PING, http.WS_OPCODE_PONG, http.WS_OPCODE_CLOSE]
@@ -13,9 +17,9 @@ priv fn draw_frame_piece(mut t: std.Tape, mut out: Vec<u8>) {
     if k == 0 { out.push_bytes(client_text(t.ascii(40))) }
     else if k == 1 { out.push_bytes(client_frame(t.pick(2) == 0, op, t.bytes(t.uint_span(0, 200)))) }
     else if k == 2 { out.push_bytes(http.ws_encode_frame(true, op, t.bytes(8), .None).view_of()) }
-    else if k == 3 { out.push_bytes([0x81, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]) }
-    else if k == 4 { out.push_bytes([0x81, 0xfe, 0xff, 0xff]) }
-    else if k == 5 { out.push_bytes(client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("x".repeat(t.uint_span(0, 2) * 33_000)))) }
+    else if k == 3 { out.push_bytes([0x81, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]) }
+    else if k == 4 { out.push_bytes([0x81, 0xfe, 0x04, 0x01, 1, 2, 3, 4]) }
+    else if k == 5 { out.push_bytes(client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("x".repeat(t.uint_span(0, 1_100))))) }
     else if k == 6 { out.push_bytes(client_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}")) }
     else if k == 7 { out.push(t.uint_span(0, 255).to_u8()) }
     else { out.push_bytes(t.bytes(16)) }
@@ -24,15 +28,15 @@ priv fn draw_frame_piece(mut t: std.Tape, mut out: Vec<u8>) {
 test "fuzz: the frame reader never traps, keeps its limit and drops what it read" (seed: u64, mut t: std.Tape) {
     let r = frame_reader([])
     let ok = true
-    for _ in 0..t.uint_span(0, 6) {
+    for _ in 0..t.uint_span(0, 8) {
         let piece: Vec<u8> = []
         draw_frame_piece(mut t, mut piece)
         let before = r.rx.len() + piece.len()
         r.rx.push_bytes(piece)
-        for e in read_frames(mut r, 65_536, t.uint_span(1, 64)) {
-            if e is .Text(bytes) && (bytes.len() > 65_536 || (try std.text.from_utf8_slice(bytes)).is_err()) { ok = false }
+        for e in read_frames(mut r, FUZZ_MESSAGE_LIMIT, t.uint_span(1, 64)) {
+            if e is .Text(bytes) && (bytes.len() > FUZZ_MESSAGE_LIMIT || (try std.text.from_utf8_slice(bytes)).is_err()) { ok = false }
         }
-        if r.rx.len() > before || r.message.len() > 65_536 { ok = false }
+        if r.rx.len() > before || r.message.len() > FUZZ_MESSAGE_LIMIT { ok = false }
     }
     assert ok
 }

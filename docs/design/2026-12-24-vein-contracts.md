@@ -2082,18 +2082,76 @@ connection to the cable.
 ### WebSocket endpoint (W3-17; applied by Task 13)
 
 Spike S12 passed (22 of 22 recorded runs; `tools/vein-upstream/spikes/websocket/README.md`), so
-WebSocket channels stay in version 1 and W3-31 is not applied. Task 13 (WP-34b) adds this seam
-and the wire protocol below; until it merges they are not in the code.
+WebSocket channels stay in version 1 and W3-31 is not applied. Task 13 (WP-34b) added this seam
+and the wire protocol below (as built; `sockets.blood`, `upgrade.blood`, `identity.blood`,
+`wire.blood`, `frames.blood`, `protocol.blood`).
 
 ```blood
 pub const SOCKET_PATH: str = "/vein/cable/socket"
-pub service Sockets { ... }      // adopt, read, write, close; layer Sockets.Memory(limits: SocketLimits)
-pub fn upgrade(meta, req, allowed_origins: [str]) -> Option<http.Outcome>
+@derive(Copy)
+pub struct SocketLimits {
+    pub max_sockets: u64 = 1_024          // one more is closed with 1013
+    pub max_message_bytes: u64 = 65_536   // a larger message (fragments together) closes 1009
+    pub max_subscriptions: u64 = 32       // per socket; one more is rejected
+    pub max_queue_bytes: u64 = 262_144    // queued for one socket; past it the socket closes 1008
+    pub idle_ms: u64 = 60_000             // no frame from the client for this long closes 1001
+}
+pub struct Incoming { pub socket: u64, pub identity: Option<str>, pub id: str, pub channel: str, pub received: Received }
+@derive(Eq, Show) pub enum Received { Subscribe { params: str }, Message { data: str }, Unsubscribe }
+@derive(Eq, Show) pub enum Outgoing {
+    Confirm { stream: Option<str> }        // to Subscribe only; the stream is a PubSub topic of 1 to 512 bytes
+    Reject { reason: str }                 // to Subscribe only; wins over Confirm
+    Reply { data: str }                    // a JSON object, to this subscription alone
+    Broadcast { stream: str, data: str }   // a JSON object, published on the stream
+    Close { reason: str, reconnect: bool } // {"op":"close",...} then a close frame 1000
+}
+pub struct Socket { priv ... }             // one adopted socket, opaque
+pub service Sockets {
+    fn limits() -> SocketLimits
+    fn expect(conn: http.ConnId, identity: Option<str>) -> bool    // from upgrade; false: no room (503)
+    fn room() -> bool
+    fn adopt(conn: http.ConnId, raw: i32, buffered: Vec<u8>) -> bool  // false: past max_sockets, closed 1013 by the next pump
+    fn take() -> Vec<Socket>               // the pump's; put gives back the sockets still open
+    fn put(move sockets: Vec<Socket>)
+    fn refused() -> Vec<i32>
+    fn count() -> u64
+}
+pub layer Sockets.Memory(limits: SocketLimits): Sockets
+pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]) -> Option<http.Outcome>
+    needs { Sockets, vein.crypto.Keys, std.sys.Clock }
 pub fn adopt(move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { Sockets }
 pub fn pump_sockets(mut cursors: Cursors, receive: (Incoming) -> Vec<Outgoing> from { receive } fails E)
     needs { Sockets, PubSub, std.sys.Net, std.sys.Clock, std.Log } fails { E }
 pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys }
 ```
+
+As built (Task 13; rulings in `plans/wp/WP-34b.md`). `upgrade` answers `None` off `SOCKET_PATH`;
+on it, in order: an `Origin` that is not `http://` or `https://` followed by exactly the request's
+`Host` (case-insensitive, port included) and not in `allowed_origins` answers 403 (a missing
+`Origin` and `null` too); a handshake without `Upgrade: websocket`, `Connection: Upgrade`,
+`Sec-WebSocket-Version: 13`, a 16-byte base64 `Sec-WebSocket-Key` or `vein-cable-v1` among the
+offered subprotocols answers 400; a `t` that `signed_identity` did not make answers 403; no room
+answers 503; else `101` with `Sec-WebSocket-Accept` and `Sec-WebSocket-Protocol: vein-cable-v1`,
+the verified identity held in `Sockets` for `adopt` (`upgrade` gained `needs { Sockets,
+vein.crypto.Keys, std.sys.Clock }`: `vein.crypto.verify` needs the clock, and the identity has to
+reach the socket `on_upgrade` adopts). `signed_identity` is `vein.crypto.sign` under
+`vein.cable.identity` with no expiry; an empty identity or one over 1,024 bytes gives `""`; `t`
+is read up to 4 KiB. The app registers `GET SOCKET_PATH` itself (`RoutePolicy { route_kind:
+.Upgrade }`; `routes` above registers only the stream route). `pump_sockets` provides a private
+descriptor service (`Wire.Live`; tests use `Wire.Script`, PF-21) and per tick: closes the refused
+sockets with 1013; reads each socket once without waiting (64 KiB, 1 MiB across sockets, the rest
+first next tick), welcoming a new one; decodes frames (unmasked 1002, binary 1003, over the
+message limit 1009, fragments not UTF-8 1007, ping answered, close echoed); reads each text
+message as a protocol frame (unknown `op` 1003, invalid 1007); rejects a reused id or one past
+`max_subscriptions` without asking the app; hands at most 32 messages per socket and 1,024 in all
+to `receive`, which runs while no socket is held (a failure stops the pump and fails with it; the
+sockets stay); polls at most 64 subscribed streams round-robin (a new stream from now; a payload
+that is not a JSON object is not for sockets and is skipped); pings every 3 s; closes after
+`idle_ms`; writes each socket once (the rest stays queued); a queue that would pass
+`max_queue_bytes` closes the socket 1008 at once (so a burst over the limit in one tick closes even
+a reading client); a closing socket is closed when its queue is written or after 1 s. Answers that
+break the protocol are dropped with a `Warn` (`op: "answer"`); no identity, token or content is
+logged.
 
 Contracts 23 gains `app/channels.blood` with `// vein:channels` and `// vein:channel-arms`. What
 S12 established for Task 13: the tick reads each adopted socket with one
