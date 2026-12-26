@@ -337,17 +337,38 @@ priv fn marker_rows() -> Vec<str> {
         " x /// vein:trusted r ",
         " x // vein:untrusted r ",
         " x //vein:trusted r ",
+        // Both rules count `"` only: a char literal or a block string before the marker changes
+        // the parity the same way on both sides (fails closed: the marker is not counted).
+        " f('\"') // vein:trusted r ",
+        " \"\"\"a\"\"\" // vein:trusted r ",
+        " \"\"\"\na\n\"\"\" // vein:trusted r ",
+        // A marker on an inner line of a two-line hole is cut from that line only.
+        " f(x, // vein:trusted r\n y) ",
+        // Found by the fuzz test: the hole is trimmed before the marker is cut, so the line feed
+        // before a last line holding only the marker stays.
+        " x//////\n\t// vein:trusted ",
     ]
 }
 
-/// The line `vein.template.compile` writes for the hole `body`, as the scan predicts it: the
-/// marker and the spaces before it cut off when `trusted_marker_at` counts it.
+/// The line `vein.template.compile` writes for the hole `body`, as the scan predicts it: the body
+/// trimmed, then on each of its lines (the scan reads a tag line by line) the marker and the spaces
+/// and tabs before it cut off when `trusted_marker_at` counts it. Line feeds are kept.
 priv fn predicted_hole(body: str) -> str {
-    let kept = match trusted_marker_at(body) {
-        .Some(at) => bytes_between(body, 0, at),
-        .None => body.clone(),
+    let kept = std.bytes.Bytes.new()
+    let first = true
+    for line in body.trim().split("\n") {
+        if !first { kept.push_byte('\n') }
+        first = false
+        match trusted_marker_at(line) {
+            .Some(at) => {
+                let end = at
+                while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t') { end -= 1 }
+                kept.push_str(bytes_between(line, 0, end))
+            },
+            .None => kept.push_str(line),
+        }
     }
-    "    b.val(${kept.trim()})\n"
+    "    b.val(${kept.into_str_lossy()})\n"
 }
 
 /// The hole bodies whose compiled line differs from the scan's prediction; a body the compiler
@@ -380,12 +401,32 @@ test "a trusted marker after a closed string is counted" {
     assert trusted_marker_at(" \"a\" // vein:trusted r ") == .Some(5)
 }
 
+// A known disagreement, kept on purpose (WP-HTML-s4, WP-HTML-exit): the scan's tag reader knows
+// only `"` strings, the compiler's lexer also knows raw strings, so a `%>` inside `r#"…"#` ends
+// the tag for the scan and hides the rest of the hole from it. Only the app's author can write
+// this, against their own check; the typed gate (`vein.html`, `html.Html`) is the boundary.
+// Should the two readers ever agree, this test fails and the documents should say so.
+priv const HIDDEN_BY_RAW_STRING: str = "<%@ params(x: str) %>\n<p><%= foo(r#\"a\"b %> c\"#, html.build { b => b.text(x) }) %></p>\n"
+
+test "a raw string holding the tag end hides code from the scan" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/views/posts/hide.html.vein", HIDDEN_BY_RAW_STRING)?
+        assert builder_findings("/app")?.is_empty()
+    }
+}
+
+test "the template compiler reads the same raw string as one hole holding the hidden code" {
+    let units = vein.template.compile("blog", [vein.template.Source { path: "posts/hide.html.vein", text: HIDDEN_BY_RAW_STRING }])?
+    assert units[0].blood.contains("b.val(foo(r#\"a\"b %> c\"#, html.build { b => b.text(x) }))")
+}
+
 test "fuzz: the scan and the template compiler agree on every trusted marker" (seed: u64, mut t: std.Tape) {
-    let pieces: Vec<str> = ["//", " vein:trusted", " r", "\"", "\\", "x", "\t", "/", " ", "a"]
+    let pieces: Vec<str> = ["//", " vein:trusted", " r", "\"", "\\", "x", "\t", "/", " ", "a", "'", "\n"]
     let body = " x"
     let count = t.uint_span(0, 8)
     for _ in 0..count {
-        body.push(pieces.get_cloned(t.uint_span(0, 9)) ?? "")
+        body.push(pieces.get_cloned(t.uint_span(0, 11)) ?? "")
     }
     body.push(" ")
     let text = "<%@ params(x: str) %>\n<p><%=$body%></p>\n"
