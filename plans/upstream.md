@@ -559,11 +559,17 @@ Ready to file.
   `media`): `std.sys.Process.run_status(std.sys.Command { program: "ffmpeg", args: [...], cwd,
   env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"]), stdout: .File { path },
   stderr: .Capture, timeout_ns })`, with `ffmpeg` in `/opt/homebrew/bin`:
-  - the program started with that folder on its own `PATH`: runs, exit 0;
+  - the probe binary started from a shell whose `PATH` holds `/opt/homebrew/bin`: `run_status`
+    returned an `Output` with `status` `code(0)`, `timed_out` false, empty `stderr`, and the
+    output file was byte-identical to the same command typed in the shell (likewise `ffprobe`
+    and `pdftoppm`);
   - the same binary started as `/usr/bin/env PATH=/usr/bin:/bin <binary> ...`: `run_status`
-    fails (not found); the `stdout` file is created anyway, empty.
+    failed with a `std.sys.IoError` for each of the three tools (the probe printed "could not
+    run"; the error's kind was not printed); the `.File` stdout targets (`pipe.png`,
+    `probe.json`) existed afterwards with 0 bytes.
 - `std.sys.Command.env` documents the child's environment; neither it nor `program` says which
-  `PATH` resolves a bare name. The behaviour matches `posix_spawnp` (the caller's environment).
+  `PATH` resolves a bare name. Inference, not read from the source: the lookup is consistent with
+  `posix_spawnp`-style resolution on the caller's environment.
 - Wanted: say so in `Command.program`'s documentation, or resolve a bare name on `env`'s `PATH`
   when `env` is given (as `execvpe` does); and do not create a `Stream.File` target when the
   program never starts.
@@ -578,14 +584,15 @@ Not a bug report. Recorded so that an upstream change to the pieces it rests on 
 
 - Blood 0.0.23, first-party `http`. Spike: `tools/vein-upstream/spikes/websocket/` (README has
   the runs).
-- Result: **PASS**, 12 of 12 recorded runs. An `http.Exchange` root upgrades `GET /ws`, takes the
+- Result: **PASS**, 17 of 17 recorded runs (the last 5 also require the server to answer the
+  client's close frame). An `http.Exchange` root upgrades `GET /ws`, takes the
   `DetachedConn` in `on_upgrade` (`into_fd`), and a layer both the root and the `http.Ticker`
   need keeps the descriptors in a `Shared<Mutex<Vec<…>>>`. The tick (50 ms) switches each one
   non-blocking, reads with `std.sys.Net.recv_upto` (a `WouldBlock` failure matched as
   `std.sys.IoError { kind: .WouldBlock, .. }`), decodes with `http.ws_decode_frame`, writes with
   `http.ws_encode_frame` and `std.sys.Net.send`. Three echoes arrived in order after one tick
-  (49 to 51 ms); `GET /up` was answered throughout (up to 9,057 requests per run, all 200); the
-  worst tick gap was 57 ms, the worst tick body 61 µs. With the descriptor left blocking (negative
+  (49 to 51 ms); `GET /up` was answered throughout (up to 11,034 requests per run, all 200); the
+  worst tick gap was 57 ms, the worst tick body 69 µs. With the descriptor left blocking (negative
   control) one tick blocked the reactor for 30 s.
 - Friction: upstream has no server-side WebSocket connection (only the client `WsClient` and
   `WsConn`), so `vein.cable` writes the loop itself; `std.sys.Net.send` on a non-blocking socket

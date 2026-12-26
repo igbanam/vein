@@ -4,7 +4,7 @@
 > opens a loopback port, so it is a recorded spike run, not a package test (PF-21). It may stop
 > building as Blood changes. Not current guidance.
 
-**Verdict: PASS** (12 of 12 recorded runs, plus 5 earlier runs before the idle phase was added).
+**Verdict: PASS** (17 of 17 recorded runs in batches A to C, plus 5 earlier runs before the idle phase was added).
 WebSocket channels can stay in version 1 (W3-31 does not apply; Task 13 runs).
 
 ## Question
@@ -48,7 +48,9 @@ A standalone package (not a workspace member), pinned to 0.0.23, depending on `h
   socket open and idle while asking `GET /up` back to back (so several ticks find nothing to
   read); then `WsConn.close(1000)`. Per run it prints one line and PASS or FAIL against the
   criteria (echoes `one,two,three` in order; `echo_ms` ≤ 1000, from the first send to the third
-  echo; every `/up` answered 200; `max_tick_gap_ms` ≤ 100).
+  echo; every `/up` answered 200; `max_tick_gap_ms` ≤ 100; exactly one close frame answered by
+  the server). `WsConn.close` returns nothing, so the client side of the close is not observable;
+  the server's count of answered close frames is the check.
 
 ```sh
 # from a scratch copy of this folder, outside the checkout, with its own store
@@ -88,11 +90,24 @@ Batch B (`websocket_spike 5`, the same code, rebuilt from the committed files):
 | 4 | one,two,three | 50 | 8161/8161 | 2 | 52 | 23 | 6 | 1 | 0 |
 | 5 | one,two,three | 49 | 7145/7145 | 1 | 53 | 21 | 6 | 1 | 0 |
 
+Batch C (`websocket_spike 5`, after review: the verdict also requires `closes_answered == 1`):
+
+| run | echoes | echo_ms | `/up` 200 | `/up` max ms | max tick gap ms | max tick body µs | would_block | closes answered | errors |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | one,two,three | 50 | 9057/9057 | 1 | 51 | 54 | 6 | 1 | 0 |
+| 2 | one,two,three | 51 | 9382/9382 | 1 | 52 | 57 | 6 | 1 | 0 |
+| 3 | one,two,three | 50 | 6491/6491 | 0 | 51 | 68 | 6 | 1 | 0 |
+| 4 | one,two,three | 49 | 11034/11034 | 0 | 52 | 38 | 6 | 1 | 0 |
+| 5 | one,two,three | 50 | 7933/7933 | 1 | 54 | 69 | 6 | 1 | 0 |
+
+(Run 5 counted 40 ticks.) Batches A and B were judged without the close criterion; every one of
+their runs also answered exactly one close.
+
 Earlier (before the idle phase; `/up` asked 4 times; same server code): 5 of 5 PASS, `echo_ms`
 49 to 51, max tick gap 51 to 52 ms, max tick body 21 to 80 µs, `would_block` 0.
 
 `echo_ms` ≈ 50 is one tick: the three messages arrive between two ticks and are echoed by the
-next one. The worst tick gap over 12 runs was 57 ms (period 50 ms); the worst tick body 61 µs.
+next one. The worst tick gap over 17 runs was 57 ms (period 50 ms); the worst tick body 69 µs.
 
 ## Negative control (the measurement catches a stall)
 
