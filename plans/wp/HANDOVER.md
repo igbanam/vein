@@ -104,3 +104,8 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Final review in two parts on the most capable model (A security, B the rest): both "With fixes", 0 Critical, no gate bypass found. Exit fix wave: code part (W2D-5: `vein.template` exposes its tags and the scan uses them; minors) and docs part (these records, design/contracts/site/README).
 - Wave 3 plan approved by the owner (2026-12-26); it starts after wave 2 is done.
 - Waiting for the owner (STATE item 11): merge `wave-2d`, tag `v0.3.0` on the merge, push, published acceptance with 0.0.23 first on PATH, build `vein` from the README recipe.
+
+## 2026-12-26 — v0.3.0 released; wave 3 opens
+
+- Owner: "Yes, release and start wave 3". `wave-2d` merged into `release` at e0cd314 (tree identical to the verified 57650e7); `v0.3.0` tagged on it and pushed. Published acceptance from GitHub 17/17 on 0.0.23; the README recipe built `vein 0.3.0`. STATE item 11 DONE.
+- Trunk `wave-3` cut from `release` at e0cd314 in `../vein.worktrees/wave-3`. Plan: `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (approved 2026-12-26). Next: pre-flight scan rulings, then Task 1 (spikes S12/S13, seams, documents, briefs).
