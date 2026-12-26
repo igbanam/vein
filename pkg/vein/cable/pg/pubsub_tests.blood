@@ -19,6 +19,10 @@ priv struct ScriptState {
     priv notify_fails: bool
     /// Every `NOTIFY` sent, as (channel, payload).
     priv notified: Vec<(str, str)>
+    /// The pool has no free connection.
+    priv exhausted: bool
+    /// How long one `listen` takes, in clock nanoseconds.
+    priv listen_ns: u64
 }
 
 /// The control surface of `Wire.Script`.
@@ -28,15 +32,23 @@ priv service Wire.ScriptControl {
     fn drop_notes(n: u64)
     fn refuse(n: u64)
     fn fail_notify()
+    fn exhaust(on: bool)
+    fn slow_listen(ns: u64)
     fn listens() -> u64
     fn taken() -> u64
     fn notified() -> Vec<(str, str)>
 }
 
-priv layer Wire.Script: Wire, Wire.ScriptControl {
-    let state: Shared<Mutex<ScriptState>> = Shared.new_mutex(ScriptState { refusals: 0, listening: false, listens: 0, notes: [], taken: 0, lose: false, dropped: 0, notify_fails: false, notified: [] })
+priv layer Wire.Script: Wire, Wire.ScriptControl needs { ClockControl } {
+    let state: Shared<Mutex<ScriptState>> = Shared.new_mutex(ScriptState { refusals: 0, listening: false, listens: 0, notes: [], taken: 0, lose: false, dropped: 0, notify_fails: false, notified: [], exhausted: false, listen_ns: 0 })
+
+    fn pool_free() -> bool {
+        state.with_mutex { s => !s.exhausted }
+    }
 
     fn listen(channel: str) fails { vein.cable.Error } {
+        let took = state.with_mutex { s => s.listen_ns }
+        ClockControl.advance(took)
         let ok = state.with_mutex { s =>
             s.listens += 1
             if s.refusals > 0 {
@@ -92,6 +104,14 @@ priv layer Wire.Script: Wire, Wire.ScriptControl {
 
     fn fail_notify() {
         state.with_mutex { s => s.notify_fails = true }
+    }
+
+    fn exhaust(on: bool) {
+        state.with_mutex { s => s.exhausted = on }
+    }
+
+    fn slow_listen(ns: u64) {
+        state.with_mutex { s => s.listen_ns = ns }
     }
 
     fn listens() -> u64 {
@@ -545,6 +565,105 @@ test "a refused listen is tried again only after five seconds" {
     }
     assert soon == 1
     assert later == 2
+}
+
+test "a failed listen allows no new attempt until five seconds after it finished" {
+    let (soon, later) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(1)
+        Wire.ScriptControl.slow_listen(4_000_000_000)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(4_999_999_999)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let soon = Wire.ScriptControl.listens()
+        ClockControl.advance(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (soon, Wire.ScriptControl.listens())
+    }
+    assert soon == 1
+    assert later == 2
+}
+
+test "the listen back-off doubles from five seconds to a sixty-second cap" {
+    let seen = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(100)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let seen: Vec<(u64, u64)> = []
+        for wait in [5_000_000_000u64, 10_000_000_000, 20_000_000_000, 40_000_000_000, 60_000_000_000, 60_000_000_000] {
+            ClockControl.advance(wait - 1)
+            let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+            let before = Wire.ScriptControl.listens()
+            ClockControl.advance(1)
+            let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+            seen.push((before, Wire.ScriptControl.listens()))
+        }
+        seen
+    }
+    assert seen == [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]
+}
+
+test "a successful listen resets the back-off to five seconds" {
+    let listens = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(2)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(5_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(10_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        // Listening now; lose it, and refuse the next attempt.
+        Wire.ScriptControl.lose()
+        Wire.ScriptControl.refuse(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(5_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.listens()
+    }
+    assert listens == 5
+}
+
+test "an exhausted pool is not acquired from" {
+    let (listens, n) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.exhaust(true)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (Wire.ScriptControl.listens(), reads())
+    }
+    assert listens == 0
+    assert n == 1
+}
+
+test "an exhausted pool waits out the back-off before the next attempt" {
+    let (soon, later) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.exhaust(true)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.exhaust(false)
+        ClockControl.advance(4_999_999_999)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let soon = Wire.ScriptControl.listens()
+        ClockControl.advance(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (soon, Wire.ScriptControl.listens())
+    }
+    assert soon == 0
+    assert later == 1
+}
+
+test "a topic in a log line is cut to 64 bytes with unprintable bytes as question marks" {
+    let topic = "a\tb\u{1b}c"
+    for _ in 0..100 { topic.push("z") }
+    let lines = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, Kept.Log, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.fail_notify()
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        let _ = try vein.cable.PubSub.publish(topic, std.bytes.of_str("hi"))
+        record_lines()
+    }
+    let shown = "a?b?c"
+    for _ in 0..59 { shown.push("z") }
+    assert lines == ["Level.Warn vein.cable op=notify store=pg topic=$shown"]
 }
 
 test "a refused listen logs a warning" {
