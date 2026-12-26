@@ -44,18 +44,17 @@ priv fn model_lines_equal(text: str, line: str) -> u64 {
     n
 }
 
-/// The one edit of `plan` as `path | anchor | insert`; empty unless there is exactly one.
-priv fn only_edit(plan: Plan) -> str {
-    if plan.edits.len() != 1 { return "" }
-    let e = plan.edits.get_view(0)
-    if e is .Some(x) { return "${x.path} | ${x.anchor} | ${x.insert}" }
-    ""
+/// The edits of `plan`, each as `path | anchor | insert`, in order.
+priv fn model_edits(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in plan.edits { out.push("${x.path} | ${x.anchor} | ${x.insert}") }
+    out
 }
 
-/// The one edit of `plan`; an edit with empty texts unless there is exactly one.
-priv fn the_edit(plan: Plan) -> Edit {
-    if plan.edits.len() == 1 {
-        if plan.edits.get_view(0) is .Some(x) { return Edit { path: x.path.clone(), anchor: x.anchor.clone(), insert: x.insert.clone() } }
+/// The edit of `plan` at `anchor`; an edit with empty texts when there is none.
+priv fn the_edit(plan: Plan, anchor: str) -> Edit {
+    for x in plan.edits {
+        if x.anchor == anchor { return Edit { path: x.path.clone(), anchor: x.anchor.clone(), insert: x.insert.clone() } }
     }
     Edit { path: "", anchor: "", insert: "" }
 }
@@ -124,6 +123,30 @@ pub fn Post.create(move draft: PostDraft) -> Post needs { sql.Db, std.sys.Clock 
     vein.record.create<Post, PostDraft>(draft)?
 }
 
+/// Stores every draft of `drafts`, each normalised first, in one transaction; how many rows were
+/// written. `Invalid` when one breaks a rule, and then nothing is written.
+pub fn Post.insert_all(move drafts: Vec<PostDraft>) -> u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.insert_all<Post, PostDraft>(normalized_post(move drafts))?
+}
+
+/// Stores every draft of `drafts`, each normalised first, updating the row that has the same values
+/// in the columns `unique_by` (a unique index must cover them); how many rows were written.
+/// `Invalid` when one breaks a rule, and then nothing is written.
+pub fn Post.upsert_all(move drafts: Vec<PostDraft>, unique_by: [str]) -> u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.upsert_all<Post, PostDraft>(normalized_post(move drafts), unique_by)?
+}
+
+/// `drafts`, each normalised, in order (`vein.record`'s bulk writes check drafts without normalising).
+priv fn normalized_post(move drafts: Vec<PostDraft>) -> Vec<PostDraft> {
+    let out: Vec<PostDraft> = []
+    for d in move drafts {
+        let draft = move d
+        vein.model.Normalize.normalize(mut draft)
+        out.push(move draft)
+    }
+    out
+}
+
 /// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
 pub fn Post.patch(row: Post, move changes: PostPatch) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
     vein.record.patch<Post, PostPatch>(row, changes)?
@@ -167,8 +190,31 @@ test "the model's migration file is the golden text" {
     assert model_text_of(post_plan(), "db/migrate/20261225120000_create_posts.blood") == POST_MIGRATION
 }
 
-test "a model makes exactly the migrations edit" {
-    assert only_edit(post_plan()) == "db/migrations.blood | // vein:migrations | migration_20261225120000(),\n"
+test "a model makes exactly the migrations edit and the db check edit" {
+    assert model_edits(post_plan()) == [
+        "db/migrations.blood | // vein:migrations | migration_20261225120000(),\n",
+        "main.blood | // vein:models | vein.record.check_times<Post>()?\n",
+    ]
+}
+
+test "the db check edit lands in db check once" {
+    let app_plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
+    let text = model_text_of(app_plan, "main.blood")
+    let once = apply_edit(text, the_edit(post_plan(), "// vein:models"))?
+    let twice = apply_edit(once, the_edit(post_plan(), "// vein:models"))?
+    assert twice.contains("            vein.record.check_times<Post>()?\n            // vein:models\n")
+}
+
+test "the bulk insert normalises every draft before it stores them" {
+    assert model_text_of(post_plan(), "app/models/post.blood").contains("vein.record.insert_all<Post, PostDraft>(normalized_post(move drafts))?")
+}
+
+test "the bulk upsert normalises every draft before it stores them" {
+    assert model_text_of(post_plan(), "app/models/post.blood").contains("vein.record.upsert_all<Post, PostDraft>(normalized_post(move drafts), unique_by)?")
+}
+
+test "the normalising helper normalises each draft" {
+    assert model_text_of(post_plan(), "app/models/post.blood").contains("        let draft = move d\n        vein.model.Normalize.normalize(mut draft)\n        out.push(move draft)\n")
 }
 
 test "a model's note says to migrate" {
@@ -181,16 +227,16 @@ test "a model's note says to migrate" {
 test "the edit adds the migration to the app's list once" {
     let app_plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
     let text = model_text_of(app_plan, "db/migrations.blood")
-    let once = apply_edit(text, the_edit(post_plan()))?
-    let twice = apply_edit(once, the_edit(post_plan()))?
+    let once = apply_edit(text, the_edit(post_plan(), "// vein:migrations"))?
+    let twice = apply_edit(once, the_edit(post_plan(), "// vein:migrations"))?
     assert model_lines_equal(twice, "migration_20261225120000(),") == 1
 }
 
 test "the edited list keeps Vein's own migrations first" {
     let app_plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
     let text = model_text_of(app_plan, "db/migrations.blood")
-    let edited = apply_edit(text, the_edit(post_plan()))?
-    assert edited.contains("DROP TABLE vein_blobs\"),\n        migration_20261225120000(),\n        // vein:migrations\n")
+    let edited = apply_edit(text, the_edit(post_plan(), "// vein:migrations"))?
+    assert edited.contains("\"DROP TABLE vein_variant_records\"),\n        migration_20261225120000(),\n        // vein:migrations\n")
 }
 
 test "every time field carries the BIGINT attribute" {

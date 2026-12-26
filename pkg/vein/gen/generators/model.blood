@@ -68,7 +68,8 @@ priv fn same_field(a: Field, b: Field) -> bool {
 }
 
 /// The plan for a checked model: the model file, the migration that creates its table, the line
-/// that adds that migration at `// vein:migrations`, a note to migrate, and a note per reference
+/// that adds that migration at `// vein:migrations`, the line that checks its time columns in
+/// `db check` at `// vein:models` (ruling W3-21), a note to migrate, and a note per reference
 /// naming the table it needs (a pure generator cannot see the app's tables; an insert into a
 /// table whose referenced table is missing fails).
 priv fn model_plan(spec: ModelSpec) -> Plan {
@@ -81,9 +82,15 @@ priv fn model_plan(spec: ModelSpec) -> Plan {
     }
     Plan {
         files: [model_file(spec), create_migration_file(spec)],
-        edits: [migrations_edit(spec.version)],
+        edits: [migrations_edit(spec.version), models_edit(spec.names.type_name)],
         notes,
     }
+}
+
+/// The line `db check` runs for the model `t` (`main.blood`, `// vein:models`): its `created_at`
+/// and `updated_at` must be integer columns (`vein.record.check_times`, ruling W3-21).
+priv fn models_edit(t: str) -> Edit {
+    Edit { path: "main.blood", anchor: "// vein:models", insert: "vein.record.check_times<${t}>()?\n" }
 }
 
 /// `app/models/<singular>.blood`: the model, its draft and patch, `Normalize` for the draft, and
@@ -114,7 +121,7 @@ priv fn model_text(spec: ModelSpec) -> str {
     out.push("    @sql.Table(sql_type: \"BIGINT\")\n    pub updated_at: vein.record.Time\n}\n\n")
     out.push(draft_text(spec, t, one, named))
     out.push(patch_text(spec, t))
-    out.push(companions_text(t, one))
+    out.push(companions_text(t, one, spec.names.singular))
     out
 }
 
@@ -187,13 +194,31 @@ priv fn patch_text(spec: ModelSpec, t: str) -> str {
 }
 
 // `Normalize` for the draft and the model's companions (contracts 11).
-priv fn companions_text(t: str, one: str) -> str {
+priv fn companions_text(t: str, one: str, snake: str) -> str {
     let out = "// Write `normalize` here to trim or fold a field before the draft is checked.\n"
     out.push("impl vein.model.Normalize for ${t}Draft {}\n\n")
     out.push("/// Stores `draft`, normalised; `Invalid` when it breaks a rule, and then nothing is written.\n")
     out.push("pub fn ${t}.create(move draft: ${t}Draft) -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
     out.push("    vein.model.Normalize.normalize(mut draft)\n")
     out.push("    vein.record.create<${t}, ${t}Draft>(draft)?\n}\n\n")
+    out.push("/// Stores every draft of `drafts`, each normalised first, in one transaction; how many rows were\n")
+    out.push("/// written. `Invalid` when one breaks a rule, and then nothing is written.\n")
+    out.push("pub fn ${t}.insert_all(move drafts: Vec<${t}Draft>) -> u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    out.push("    vein.record.insert_all<${t}, ${t}Draft>(normalized_${snake}(move drafts))?\n}\n\n")
+    out.push("/// Stores every draft of `drafts`, each normalised first, updating the row that has the same values\n")
+    out.push("/// in the columns `unique_by` (a unique index must cover them); how many rows were written.\n")
+    out.push("/// `Invalid` when one breaks a rule, and then nothing is written.\n")
+    out.push("pub fn ${t}.upsert_all(move drafts: Vec<${t}Draft>, unique_by: [str]) -> u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
+    out.push("    vein.record.upsert_all<${t}, ${t}Draft>(normalized_${snake}(move drafts), unique_by)?\n}\n\n")
+    out.push("/// `drafts`, each normalised, in order (`vein.record`'s bulk writes check drafts without normalising).\n")
+    out.push("priv fn normalized_${snake}(move drafts: Vec<${t}Draft>) -> Vec<${t}Draft> {\n")
+    out.push("    let out: Vec<${t}Draft> = []\n")
+    out.push("    for d in move drafts {\n")
+    out.push("        let draft = move d\n")
+    out.push("        vein.model.Normalize.normalize(mut draft)\n")
+    out.push("        out.push(move draft)\n")
+    out.push("    }\n")
+    out.push("    out\n}\n\n")
     out.push("/// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.\n")
     out.push("pub fn ${t}.patch(row: ${t}, move changes: ${t}Patch) -> ${t} needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {\n")
     out.push("    vein.record.patch<${t}, ${t}Patch>(row, changes)?\n}\n\n")

@@ -13,10 +13,14 @@ priv fn full_app_paths() -> Vec<str> {
         "app/app_tests.blood",
         "app/controllers/home.blood",
         "app/jobs.blood",
+        "app/jobs_tests.blood",
+        "app/mailers/previews.blood",
         "app/site.blood",
         "app/test_layers.blood",
         "app/views/home/index.html.vein",
         "app/views/layouts/application.html.vein",
+        "app/views/mail_previews/index.html.vein",
+        "app/views/mail_previews/show.html.vein",
         "app/views_fresh_tests.blood",
         "assets/application.css",
         "assets/application.js",
@@ -299,7 +303,7 @@ test "a sqlite app opens no pool" {
 test "no generated text keeps a placeholder" {
     let found: Vec<str> = []
     for f in blog_pg_plan().files {
-        if f.contents.contains("__APP__") || f.contents.contains("__PREFIX__") || f.contents.contains("__DB_") { found.push(f.path.clone()) }
+        if f.contents.contains("__APP__") || f.contents.contains("__PREFIX__") || f.contents.contains("__DB_") || f.contents.contains("__QUEUE_") || f.contents.contains("__PREPARE_") { found.push(f.path.clone()) }
     }
     for f in blog_plan(.Local { dir: "/v", rev: APP_COMMIT }).files {
         if f.contents.contains("__APP__") || f.contents.contains("__PREFIX__") || f.contents.contains("__DB_") || f.contents.contains("__LOCAL__") || f.contents.contains("__FETCH__") { found.push(f.path.clone()) }
@@ -336,8 +340,11 @@ test "each anchor of contracts 23 is in its file exactly once" {
         ("app/site.blood", "// vein:site-needs"),
         ("app/jobs.blood", "// vein:jobs"),
         ("app/jobs.blood", "// vein:job-arms"),
+        ("app/mailers/previews.blood", "// vein:previews"),
         ("db/migrations.blood", "// vein:migrations"),
         ("main.blood", "// vein:layers"),
+        ("main.blood", "// vein:services"),
+        ("main.blood", "// vein:models"),
         ("package.blood", "// vein:deps"),
         ("package.blood", "// vein:grants"),
     ]
@@ -346,6 +353,97 @@ test "each anchor of contracts 23 is in its file exactly once" {
         if lines_equal(text_of(plan, a.0), a.1) != 1 { wrong.push("${a.0} ${a.1}") }
     }
     assert wrong.is_empty()
+}
+
+test "a git app's lint settings keep its jobs move-only" {
+    assert text_of(blog_plan(tag_source()), "blood-lint.json") == "{\"affine\": [\"blog.Jobs\"]}\n"
+}
+
+test "a local app's lint settings keep its jobs move-only" {
+    assert text_of(blog_plan(.Local { dir: "/v", rev: APP_COMMIT }), "blood-lint.json") == "{\"affine\": [\"blog.Jobs\"]}\n"
+}
+
+test "a workspace app leaves its lint settings to the workspace" {
+    assert !blog_plan(.Workspace).files.any { f => f.path == "blood-lint.json" }
+}
+
+test "the layers anchor is in the provide around the command match" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert text.contains("        // vein:layers\n    } {\n        match command {\n")
+}
+
+test "the app-lifetime provide holds the log and the secrets" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert text.contains("        vein.Secrets.Live(move snapshot),\n        // vein:layers\n")
+}
+
+test "the jobs enum does not derive copy" {
+    assert !text_of(blog_plan(.Workspace), "app/jobs.blood").contains("@derive(Copy")
+}
+
+test "jobs failed, retry and discard are no longer refused" {
+    assert !text_of(blog_plan(.Workspace), "main.blood").contains("not available in this version of Vein")
+}
+
+test "the worker names the app-lifetime services" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, AppServices }\n")
+}
+
+test "a postgresql app opens the queue's pool from its own url" {
+    assert text_of(blog_pg_plan(), "main.blood").contains("let queue_pool = sql.pg.Pool.open_url(queue)?")
+}
+
+test "a postgresql app's queue layer is its pool" {
+    assert text_of(blog_pg_plan(), "main.blood").contains("provide { sql.pg.Pooled(queue_pool), vein.job.Queue.Db } {")
+}
+
+test "a postgresql app's prepare makes no folder" {
+    assert !text_of(blog_pg_plan(), "main.blood").contains("make_dir_all")
+}
+
+test "a postgresql app names its queue database by url" {
+    assert text_of(blog_pg_plan(), "main.blood").contains("@config.Config(key: \"queue.database.url\")")
+}
+
+test "the relay refuses when the queue shares the app's database" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("if settings.queue_database.is_empty() {\n        return failed(\"jobs relay has nowhere to move jobs\"")
+}
+
+test "the relay reads the outbox in the app's database and pushes inside the queue's" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert offset_of(text, "let batch = vein.job.outbox_take(RELAY_BATCH)?") < offset_of(text, "provide { sql.sqlite.Open(queue, .{}), vein.job.Queue.Db } { try push_outboxed(move batch) }")
+}
+
+test "the relay marks the rows done after the nested provide ends" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert offset_of(text, "try push_outboxed(move batch) }") < offset_of(text, "vein.job.outbox_done(ids)?")
+}
+
+test "the usage names every jobs command" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("jobs work|schedule|relay|failed|retry ID|all|discard ID|all")
+}
+
+test "the usage names serve's prepare flag" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("[--workers N] [--prepare]")
+}
+
+test "serve prepares before it builds its options" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert offset_of(text, "let prepared = prepare(settings)") < offset_of(text, "let options = vein.web.ServeOptions")
+}
+
+test "jobs failed shows the reason through the terminal-safe cut" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("$${shown(f.reason, REASON_BYTES)}")
+}
+
+test "the scheduler is given the tasks only after each names a job" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert offset_of(text, "if (try std.json.decode<Jobs>(wrapped)) is .Err(_) {") < offset_of(text, ".Some(tasks)\n}")
+}
+
+test "db check reports pending migrations before it checks the models" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert offset_of(text, "if !waiting.is_empty() { return") < offset_of(text, "// vein:models")
 }
 
 test "a workspace manifest keeps the grants anchor" {
@@ -459,7 +557,7 @@ test "the dockerfile never copies the master key" {
 
 test "the ignore file lists the generated, secret and built files" {
     let text = text_of(blog_plan(tag_source()), ".gitignore")
-    assert text.split("\n") == ["gen/", "config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
+    assert text.split("\n") == ["gen/", "config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
 }
 
 test "a git manifest pins the toolchain vein is built with" {
@@ -509,7 +607,7 @@ test "the ignore file of a local app lists the generated folder" {
 
 test "the ignore file of a workspace app leaves the generated folder to the workspace" {
     let text = text_of(blog_plan(.Workspace), ".gitignore")
-    assert text.split("\n") == ["config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
+    assert text.split("\n") == ["config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
 }
 
 test "the app's own tests check the not-found page by a sentence of it" {
