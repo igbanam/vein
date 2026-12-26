@@ -14,9 +14,9 @@ pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-/// What a walk found, as root-relative paths: every `.blood` file, and every folder holding a
-/// `package.blood`.
-priv struct Tree { priv files: Vec<str>, priv packages: Vec<str> }
+/// What a walk found, as root-relative paths: every `.blood` file, every folder holding a
+/// `package.blood`, and every `.js` file (members or not: the allow-list is by path, W3-22).
+priv struct Tree { priv files: Vec<str>, priv packages: Vec<str>, priv scripts: Vec<str> }
 
 /// Whether `path` is `scope` or inside it.
 priv fn is_within(path: str, scope: str) -> bool {
@@ -38,6 +38,7 @@ priv fn walk(root: str, only: Option<str>, members: [str]) -> Tree needs { std.s
     }
     let files: Vec<str> = []
     let packages: Vec<str> = []
+    let scripts: Vec<str> = []
     while !pending.is_empty() {
         let dir = pending.pop() ?? ""
         let full = std.path.join(root, dir)
@@ -49,6 +50,8 @@ priv fn walk(root: str, only: Option<str>, members: [str]) -> Tree needs { std.s
             } else if entry.kind is .File && entry.name.ends_with(".blood") {
                 if entry.name == "package.blood" { packages.push(dir.clone()) }
                 files.push(rel)
+            } else if entry.kind is .File && entry.name.ends_with(".js") {
+                scripts.push(rel)
             }
         }
     }
@@ -69,7 +72,8 @@ priv fn walk(root: str, only: Option<str>, members: [str]) -> Tree needs { std.s
     let member_packages = [p.clone() for p in packages if is_member(p, members)]
     member_files.sort()
     member_packages.sort()
-    Tree { files: member_files, packages: member_packages }
+    scripts.sort()
+    Tree { files: member_files, packages: member_packages, scripts: scripts }
 }
 
 /// Whether the nearest folder at or above `file` that holds a `package.blood` is a member.
@@ -130,6 +134,20 @@ pub fn run(root: str, only: Option<str>) -> Vec<Finding> needs { std.sys.Fs } fa
             }
         }
     }
+    for path in tree.scripts {
+        for f in move check_script_place(path) { out.push(move f) }
+    }
+    // The two Vein-authored scripts, once they exist: style, protocol and their folder's
+    // `SHA256SUMS` (W3-22, W3-27, W3-30). Until then these checks have nothing to read.
+    for (path, budget) in allowed_scripts() {
+        let wanted = if only is .Some(scope) { is_within(path, scope) } else { true }
+        let full = std.path.join(root, path)
+        if !wanted || !(std.sys.Fs.exists(full)?) { continue }
+        let bytes = std.sys.Fs.read(full)?
+        for f in move check_js_style(path, bytes, budget) { out.push(move f) }
+        for f in move check_js_protocol(path, std.text.from_utf8_lossy(bytes)) { out.push(move f) }
+        for f in move vendor_findings(root, folder_of(path))? { out.push(move f) }
+    }
     let vendor = "vendor/hotwire"
     let wants_vendor = if only is .Some(scope) { is_within(vendor, scope) } else { true }
     if wants_vendor && std.sys.Fs.exists(std.path.join(root, vendor))? {
@@ -139,6 +157,7 @@ pub fn run(root: str, only: Option<str>) -> Vec<Finding> needs { std.sys.Fs } fa
     if std.sys.Fs.exists(map)? {
         let text = read_lossy(map)?
         for f in move check_ownership(text, tree.packages) { out.push(move f) }
+        for f in move check_script_owners(text, tree.files) { out.push(move f) }
         for f in move check_single_owner(text) {
             let wanted = if only is .Some(scope) { is_within(f.path, scope) || is_within(scope, f.path) } else { true }
             if wanted { out.push(move f) }
