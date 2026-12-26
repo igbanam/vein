@@ -1,0 +1,148 @@
+namespace vein.storage
+
+// Signed paths (W3-7, W3-32): `FILES_PATH/<token>/<filename>`.
+//
+// - `token` is `vein.crypto.sign("vein.storage.blob", <blob id, 8 bytes big-endian>,
+//   expires_at: now + expires_in)`, with `expires_in` held between 0 and 7 days. Its text is
+//   URL-safe base64 and dots (`[A-Za-z0-9._-]`).
+// - `filename` is cosmetic: the blob's filename with every byte outside `[A-Za-z0-9._-]`
+//   percent-encoded, a `.` that starts it or follows another `.` written `%2E` (so it is never a
+//   dot segment and never holds `..`), and `file` for an empty name. `Files.show` never uses it to
+//   find anything.
+//
+// So a signed path holds only `[A-Za-z0-9._%/-]`, inside the `[A-Za-z0-9._%/?=-]` of W3-32: no
+// `&`, `,` or white space, and every token of a `srcset` built from signed paths passes the gate.
+
+/// The purpose of blob tokens.
+priv const BLOB_PURPOSE: str = "vein.storage.blob"
+
+/// The longest a signed path lasts: 7 days, in nanoseconds.
+priv const MAX_EXPIRES_NS: i64 = 604_800_000_000_000
+
+/// The longest token text `blob_id_of` reads; `signed_path` writes about 90 bytes.
+priv const MAX_TOKEN_TEXT: u64 = 512
+
+/// The bytes of a `vein.crypto.sign` body before its payload: a 16-byte purpose tag, then the
+/// expiry in nanoseconds since the epoch as 8 big-endian bytes (contracts 4; `messages.blood`).
+priv const SIGNED_EXPIRY_AT: u64 = 16
+
+/// The path under `FILES_PATH` that serves `blob` until `expires_in` from now. A token that
+/// cannot be signed (never for an 8-byte payload) gives a path that answers 404.
+priv fn path_for(blob: Blob, expires_in: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let at = std.time.Timestamp { ns: std.i64.saturating_add(now.ns, held_expiry(expires_in)) }
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_be(id_bits(blob.id))
+    let token = (try vein.crypto.sign(BLOB_PURPOSE, payload.view_of(), vein.crypto.SignOptions { expires_at: .Some(at) })).ok() ?? "-"
+    "$FILES_PATH/$token/${filename_segment(blob.filename)}"
+}
+
+/// `expires_in` in nanoseconds, held between 0 and 7 days.
+priv fn held_expiry(expires_in: std.time.Duration) -> i64 {
+    if expires_in.ns < 0 {
+        return 0
+    }
+    if expires_in.ns > MAX_EXPIRES_NS {
+        return MAX_EXPIRES_NS
+    }
+    expires_in.ns
+}
+
+/// The id written into a token: a negative id (no blob has one) is written as 0, which no blob
+/// has either.
+priv fn id_bits(id: i64) -> u64 {
+    if id < 0 {
+        return 0
+    }
+    id.to_u64()
+}
+
+/// The filename segment of a signed path for `filename` (see the top of this file).
+priv fn filename_segment(filename: str) -> str {
+    if filename.is_empty() {
+        return "file"
+    }
+    let out = std.bytes.Bytes.new()
+    let previous: u8 = '.'
+    for i in 0..filename.len() {
+        let b = filename.byte(i)
+        if b == '.' && previous == '.' {
+            out.push_str("%2E")
+        } else if is_segment_byte(b) {
+            out.push_byte(b)
+        } else {
+            push_escape(mut out, b)
+        }
+        previous = b
+    }
+    out.to_str() ?? "file"
+}
+
+/// Whether `b` is written as itself in a filename segment: `[A-Za-z0-9._-]`.
+priv fn is_segment_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+/// Appends `%XX` for `b`, upper-case hex.
+priv fn push_escape(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+}
+
+/// The blob id a token names. A token longer than 512 bytes, or whose payload is not 8 bytes
+/// holding an id of at most the largest `i64`, is `NotFound`; one `vein.crypto.verify` refuses
+/// (forged, tampered, expired, another purpose) is `Signature`.
+priv fn blob_id_of(token: str) -> i64 needs { vein.crypto.Keys, std.sys.Clock } fails { Error } {
+    if token.len() > MAX_TOKEN_TEXT {
+        fail .NotFound
+    }
+    let payload = vein.crypto.verify(BLOB_PURPOSE, token) catch {
+        e => fail .Signature(e)
+    }
+    if payload.len() != 8 {
+        fail .NotFound
+    }
+    let id: u64 = 0
+    for b in payload {
+        // Eight bytes shift through a `u64`, high byte first; nothing is shifted out.
+        id = (id << 8) | b.to_u64()
+    }
+    if id > std.i64.MAX.to_u64() {
+        fail .NotFound
+    }
+    id.to_i64()
+}
+
+/// The whole seconds before a token expires, 0 when it has or when the text is not a signed
+/// message. It reads the expiry of the signed body; call it only after `blob_id_of` accepted the
+/// token, so the body is authentic.
+priv fn seconds_left(token: str) -> u64 needs { std.sys.Clock } {
+    if token.len() > MAX_TOKEN_TEXT {
+        return 0
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return 0
+    }
+    let body_text = parts.get_cloned(1) ?? ""
+    let body = (try std.enc.base64_decode_vec_with(std.bytes.of_str(body_text), .UrlNoPad, .Strict)).ok() ?? []
+    let expiry: u64 = 0
+    let at: u64 = 0
+    let seen: u64 = 0
+    for b in body {
+        if at >= SIGNED_EXPIRY_AT && at < SIGNED_EXPIRY_AT + 8 {
+            expiry = (expiry << 8) | b.to_u64()
+            seen += 1
+        }
+        at += 1
+    }
+    if seen != 8 {
+        return 0
+    }
+    let now = std.sys.Clock.wall().ns
+    if now < 0 || expiry <= now.to_u64() {
+        return 0
+    }
+    (expiry - now.to_u64()) / 1_000_000_000
+}

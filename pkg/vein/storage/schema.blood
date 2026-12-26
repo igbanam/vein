@@ -1,0 +1,119 @@
+namespace vein.storage
+
+// The storage tables, for the app's generated migration (`schema_sql`):
+//
+// - `vein_blobs`: one row per stored file (`Blob`); `key` is unique.
+// - `vein_attachments`: links from a record (`record`, `record_id`) to a blob under `name`;
+//   one link per (record, record_id, name, blob_id).
+// - `vein_variant_records`: the variant of a blob made for a variant digest (WP-32 fills it);
+//   one per (blob_id, digest).
+//
+// The foreign keys cascade on PostgreSQL. SQLite enforces them only with
+// `PRAGMA foreign_keys = ON`, so `purge` deletes the dependent rows itself and never relies on a
+// cascade. Times are nanoseconds since the Unix epoch.
+
+priv fn schema_sqlite() -> str {
+    """
+    CREATE TABLE vein_blobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        checksum TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE vein_attachments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        record TEXT NOT NULL,
+        record_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        blob_id INTEGER NOT NULL REFERENCES vein_blobs (id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        UNIQUE (record, record_id, name, blob_id)
+    );
+    CREATE INDEX vein_attachments_blob ON vein_attachments (blob_id);
+    CREATE TABLE vein_variant_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        blob_id INTEGER NOT NULL REFERENCES vein_blobs (id) ON DELETE CASCADE,
+        digest TEXT NOT NULL,
+        variant_id INTEGER NOT NULL REFERENCES vein_blobs (id),
+        created_at INTEGER NOT NULL,
+        UNIQUE (blob_id, digest)
+    );
+    CREATE INDEX vein_variant_records_variant ON vein_variant_records (variant_id);
+    """
+}
+
+priv fn schema_postgres() -> str {
+    """
+    CREATE TABLE vein_blobs (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        byte_size BIGINT NOT NULL,
+        checksum TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    );
+    CREATE TABLE vein_attachments (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        record TEXT NOT NULL,
+        record_id BIGINT NOT NULL,
+        name TEXT NOT NULL,
+        blob_id BIGINT NOT NULL REFERENCES vein_blobs (id) ON DELETE CASCADE,
+        created_at BIGINT NOT NULL,
+        UNIQUE (record, record_id, name, blob_id)
+    );
+    CREATE INDEX vein_attachments_blob ON vein_attachments (blob_id);
+    CREATE TABLE vein_variant_records (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        blob_id BIGINT NOT NULL REFERENCES vein_blobs (id) ON DELETE CASCADE,
+        digest TEXT NOT NULL,
+        variant_id BIGINT NOT NULL REFERENCES vein_blobs (id),
+        created_at BIGINT NOT NULL,
+        UNIQUE (blob_id, digest)
+    );
+    CREATE INDEX vein_variant_records_variant ON vein_variant_records (variant_id);
+    """
+}
+
+priv fn insert_blob_sql(key: str, filename: str, content_type: str, byte_size: i64, checksum: str, created_at: i64) -> sql.Query {
+    sql"INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ($key, $filename, $content_type, $byte_size, $checksum, $created_at) RETURNING id, key, filename, content_type, byte_size, checksum, created_at"
+}
+
+priv fn select_blob_sql(id: i64) -> sql.Query {
+    sql"SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $id"
+}
+
+priv fn attach_sql(record: str, record_id: i64, name: str, blob_id: i64, created_at: i64) -> sql.Query {
+    sql"INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES ($record, $record_id, $name, $blob_id, $created_at) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING"
+}
+
+priv fn attached_sql(record: str, record_id: i64, name: str) -> sql.Query {
+    sql"SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_attachments a JOIN vein_blobs b ON b.id = a.blob_id WHERE a.record = $record AND a.record_id = $record_id AND a.name = $name ORDER BY a.id"
+}
+
+priv fn detach_sql(record: str, record_id: i64, name: str) -> sql.Query {
+    sql"DELETE FROM vein_attachments WHERE record = $record AND record_id = $record_id AND name = $name"
+}
+
+/// The variant blobs made from blob `id`.
+priv fn variants_of_sql(id: i64) -> sql.Query {
+    sql"SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = $id ORDER BY v.id"
+}
+
+/// Every variant record that names blob `id`, as the original or as the variant.
+priv fn delete_variant_records_sql(id: i64) -> sql.Query {
+    sql"DELETE FROM vein_variant_records WHERE blob_id = $id OR variant_id = $id"
+}
+
+priv fn delete_attachments_sql(blob_id: i64) -> sql.Query {
+    sql"DELETE FROM vein_attachments WHERE blob_id = $blob_id"
+}
+
+/// Deletes blob `id` and answers the row it deleted, so the caller removes the bytes of the
+/// stored key.
+priv fn delete_blob_sql(id: i64) -> sql.Query {
+    sql"DELETE FROM vein_blobs WHERE id = $id RETURNING id, key, filename, content_type, byte_size, checksum, created_at"
+}
