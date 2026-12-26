@@ -1074,6 +1074,15 @@ pub linear struct Visit { priv state: Shared<Mutex<Visit.State>> }
 pub struct Visit.State { priv ... }
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
+/// `Visit.open` with its own 413 limit (WP-FIX17, ruling F1-seam; wave 3 Task 21): only the 413 of
+/// `Visit.refusal` reads `max_body`; the CSRF body reader, the `_method` override and `params` keep
+/// `config.params.max_bytes`. `Visit.open(req, config)` is `open_within(req, config,
+/// config.params.max_bytes)`. The generated full `Site.Web` opens the visit with
+/// `open_within(req, config, body_limit(req, config))`: 100 MiB for `PUT /vein/files/disk/{token}`
+/// (one path segment after the prefix, the shape `Site.Root` routes with its own 100 MiB plan),
+/// `params.max_bytes` for every other request.
+pub fn Visit.open_within(req: http.Request, config: Config, max_body: u64) -> Visit
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>>
 /// A response to send instead of dispatching: a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response>
@@ -1126,7 +1135,8 @@ pub fn finish_early(req: http.Request, move reply: http.Response, config: Config
 //   worker): the list is not matched against the peer (P78), so forwarded headers are trusted
 //   from every peer and only the proxy may reach the address. CIDR matching is WP-43's.
 // - W2-38: the visit's replies get `Cache-Control: private, no-cache` when they set none; a body
-//   over `max_bytes` is refused 413 by `Visit.refusal` before the CSRF 422.
+//   over `max_bytes` (or over `open_within`'s `max_body`) is refused 413 by `Visit.refusal` before
+//   the CSRF 422.
 // - Immutable assets (W2-22): a file whose last path segment is `<stem>-<16 lowercase hex>[.<ext>]`
 //   under `assets/` gets the one-year immutable `Cache-Control`; nested folders and extensionless
 //   names match too.
@@ -1290,7 +1300,10 @@ pub fn Form.text_area(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.
 pub fn Form.check_box(f: Form, field: str) -> html.Html
 pub fn Form.select(f: Form, field: str, choices: [(str, str)]) -> html.Html
 pub fn Form.hidden_field(f: Form, field: str) -> html.Html
-pub fn Form.file_field(f: Form, field: str) -> html.Html
+/// Attributes follow `void_tag`'s rules (a URL attribute the url check refuses is dropped, as are event handlers
+/// and URL lists). For a direct upload pass `("data-direct-upload-url", vein.storage.DIRECT_UPLOADS_PATH)`
+/// (WP-FIX17, Task 21; `data-direct-upload-url` is an escaped plain value, W3-32).
+pub fn Form.file_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.Html
 /// Never prefilled from the model (ruling P69).
 pub fn Form.password_field(f: Form, field: str, attrs: Vec<(str, str)> = []) -> html.Html
 pub fn Form.submit(f: Form, label: str = "") -> html.Html needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
@@ -1926,7 +1939,11 @@ their kinds, 413 for a body over 4 KiB or a size over 100 MiB, 422 for a value o
 (size 0 included); unknown keys are ignored. The disk target is `PUT FILES_PATH/disk/<token>` with
 the recorded type as `Content-Type`; `disk_upload` answers 404 for a bad token or a gone row, 422
 for another length or checksum, 204 when stored. The disk `PUT` passes the visit, so it carries the
-CSRF header too. `Site.Root.check_head` answers 404 for a disk token that does not verify and 422
+CSRF header too. Direct uploads take up to 100 MiB (WP-FIX17, ruling F1-seam): the generated
+`Site.Web` opens the visit with `Visit.open_within(req, config, body_limit(req, config))`, which
+answers 100 MiB for `PUT /vein/files/disk/{token}` (one segment) and `params.max_bytes` for every
+other request, so the visit's 413 no longer refuses an upload over 8 MiB; a `POST` of 8 MiB + 1 to
+that path and a `PUT` beside it stay 413. `Site.Root.check_head` answers 404 for a disk token that does not verify and 422
 for a `Content-Length` other than its size, before the body. `Blobs.S3.upload_target` (now
 `vein.storage.s3.Blobs`) signs `host`, `content-length`, `content-type` (plain media type, else
 octet-stream) and `x-amz-checksum-sha256`, and hands back `Content-Type` and
@@ -2252,7 +2269,9 @@ JSON object of at most 64 KiB with an `op` field.
   `[A-Za-z][A-Za-z0-9_]{0,63}`; at most 32 subscriptions per socket.
 - The identity token (`signed_identity`) travels as the `token` query parameter of the socket URL
   (so `vein.web.Config.filter_parameters` masks it in logs; valid 12 hours), read by the script
-  from `<meta name="vein-cable-token">`.
+  from `<meta name="vein-cable-token">` at every connect and reconnect (WP-FIX17, ruling cable-token:
+  the consumer keeps the path and `open()` builds the socket URL each time, so a reconnect after a Turbo
+  visit sends the token of the page now shown; an open socket keeps the identity it connected with).
 - Client behaviour: reconnect after a close or error with back-off 0.5 s doubling to 30 s with
   ±20 % jitter, reset after a `confirm` or 10 s connected; a socket with no `ping` for 10 s is treated as dead; every
   live subscription is re-sent after `welcome`; `reconnect: false` stops it.
@@ -2487,13 +2506,20 @@ needs `vein.web.Current, vein.cache.Store` for the upload-target quota (60 per h
 cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
 `create_vein_storage_tables`, written from their `schema_sql`, after the job queue's migration 1
 `vein.job` (PF-4); the test provide lists gain `vein.storage.Blobs.Memory` and
-`vein.storage.Files.Live`. `config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus`
+`vein.storage.Files.Live`, and (WP-FIX17, Task 21) `vein.storage.Previewer.None`, because the full app's
+generated `Site.Web` now needs `vein.storage.Blobs, vein.storage.Previewer` (both are provided once in `main`),
+so a controller that calls `store`, `variant`, `preview` or `analyze` compiles without hand wiring. Migration
+1 (full and API apps) is `Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(..), "DROP TABLE
+vein_jobs").execute("", "DROP TABLE vein_job_outbox").execute("", "DROP TABLE vein_recurring_runs")`, one
+statement per `down` as for storage, and both app kinds carry a test that rolls every migration back
+and migrates again (F4). `Site.Web` opens the visit with `Visit.open_within` (contracts 12; F1). `config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus`
 (Task 12), `vein/upload` (Task 19), `vein/cable` and `channels/consumer` (Task 13); `assets/application.js` imports
 both Hotwire modules, `import "vein/upload"` (Task 19) and runs `window.Stimulus =
 Application.start()`; `assets/vendor/{turbo,stimulus}.js`, `assets/vendor/LICENSE-*` and
 `assets/vein/upload.js` are written from the binary (`script_files`). The generated `.gitignore` gains `/storage/` (anchored since Task 16; where
 `Blobs.Disk` keeps files) and `/tmp/` (where `Previewer.Tools` runs its tools). `--api` apps are
-unchanged (their files are byte-identical, pinned by three digests). The
+unchanged but for migration 1's `down` and its rollback test (their files are otherwise byte-identical,
+pinned by three digests, re-recorded by Task 21). The
 generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
 `// vein:layers` inside that `provide`; `Jobs` no longer derives `Copy` (W3-18). As built (Task 14, WP-38b): that one `provide` is the one in
 `run` (log, `vein.Secrets`, `// vein:layers`); `main` bundles `AppServices` (`// vein:services`) and
@@ -2702,7 +2728,7 @@ in an error value, a log field or a message.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing; the wave 3 exit's P48 tail for Tasks 13, 15, 16, 19, 20 and 21 added 57: 621 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
 `tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
@@ -2732,11 +2758,13 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
 | service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (users `veincli`, and for `run_status` also `vein.storage`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
 | `html` (wave 2d) | The markup type: `Html` (`raw_trusted`, `empty`, `concat`, `into_str`, `as_str`) — users `vein.html`, `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.turbo`, `vein.view`; the engine behind the `vein.html` gate (section 5): `Render`, `begin`, `Interpolator` (`lit`, `val`, `finish_strict`), `Error`, `decode_entities_in`, `DecodeContext` (user `vein.html`); `escape_text`, `escape_attr` (`vein.view`); `each`, `when`, the replacements for the removed `vein.html.join` and `when` (ruling H7; named by `vein.html`'s contract tests). Upstream items Vein's tests name only to probe the gate (`Url`, `Attrs`, `attr`, `Css`, `Js`, `Style`, `Srcset`, `is_safe_url`) are not tracked: a removal fails those tests to compile, and none is part of a Vein signature |
-| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw` (Task 13; `http.WsConn.connect` was used only by Task 13's deleted loopback program). The `image` symbols and `std.sys.Process.run_status` of Task 9 are tracked in the rows below |
+| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. The symbols Task 13 named are tracked in the "wave 3 exit" row below (`http.WsConn.connect` was used only by Task 13's deleted loopback program, and `std.sys.Net.send` is not called). The `image` symbols and `std.sys.Process.run_status` of Task 9 are tracked in the rows below |
 | `http`, `html` (wave 3, Task 8, WP-30a) | `vein.turbo`: `http.Response.html(status: u16, move body: html.Html) -> Response`, `Response.with_content_type`; and as an added user of `html.Html.concat`, `as_str`, `into_str`, `html.decode_entities_in` and `http.Body` |
 | `image`, `std.json`, `std.sys` (wave 3, Task 9, WP-32) | `vein.storage` media: `image.decode(bytes: [u8], caps: Caps) -> Image fails { Error }`, `image.probe(bytes: [u8], caps: Caps) -> Option<Header>`, `Image`, `Header`, `Caps` (`max_pixels`, `max_chunks`), `Format` (`mime`), `Error`, `resize_with_cap`, `png_encode`, `jpeg_encode`, `webp_encode`; `std.json.Cursor.opt_field` and `as_u64`; `std.sys.Env.Empty`, and in tests `Env.Fixed` and `EnvMap.from` (`vein.storage` is an added user of both) |
 | `http`, `std.sync` (wave 3, Task 12, WP-30b) | The generated apps (`vein.gen`): `RoutePolicy`, `BodyPlan`, `RouterBuilder` (`new`, `add` with a policy, `compile`), `ExchangeHeadVerdict`, `StreamCloseReason`, `At.method`; the generated app tests: `TargetMatch`, `ParamSpan`, `Router.match_target_bytes`, `ConnLimits`, `next_request_with_limits`, `Request.from_wire`, `TestServer` (`new`, `get`). `std.sync.Shared.new_mutex` and `Shared.with_mutex` (users `vein.cable`, `vein.cache`, `vein.cache.redis`, `vein.job`, `vein.mail`, `vein.mail.smtp`, `vein.storage`, `vein.web`, `vein.zone`; the listed `std.sync.Shared` and `Mutex` are their types) |
 | service operations (wave 3) | Named by the inventory because the baseline cannot record them (printed without `pub`): `http.Exchange.check_head`, `http.Exchange.routes` (user `vein.gen`; `http.Exchange.handle` is already named by `vein.web`'s row) and, for `vein.storage` (users `vein.storage`, in `Blobs.Disk` and `Previewer.Tools`), `std.sys.Fs.stat_follow_os`, `open_mode_os`, `create_dir_mode`, `remove_tree`, `open`, `read_at`, `stat_fd`, `write_all`, `close` and `resolve` (W3-19b: relative roots resolved through `Fs.resolve`). `std.sys.Fs` and `http.Exchange` are listed above |
+| `http`, `std`, `std.json`, `std.os`, `std.sys`, `std.enc`, `std.num`, `std.text`, `std.crypto` (wave 3 exit, the P48 tail for Tasks 13, 15, 16, 19, 20, 21) | `vein.cable` (sockets and the protocol): `http.DetachedConn` (`into_fd`, `id`), `websocket_accept_key`, `WS_OPCODE_TEXT`, `_CONTINUATION`, `_BINARY`, `_PING`, `_PONG`, `_CLOSE`, `WsFrame`, `ResponseHead` (`new`, `with_header`), `InvalidHeader`; `std.os.from_raw`, `into_raw`; `std.json.Doc` (`parse_with`, `parse_bytes_with`, `root`), `DocNode` (`get`, `as_str`, `is_object`, `raw_bytes`), `ParseOptions`, `push_str_with`, `PutStrOptions` (`vein.job` calls `push_str_with` too). `vein.storage` (direct-upload JSON, checksums): `std.json.Doc` (`parse`, `parse_bytes`, `new`), `DocNode` (`as_u64`, `is_number`, `fields`), `DocFields` (`next`), `DocField` (`key_str`), `std.enc.hex_decode_vec` (also `vein.storage.s3`), and `std.crypto.sha256` as an added user (`vein.storage`, `vein.storage.s3`, `vein.gen`). `vein.web`: `std.os.ESRCH` (`serve` fails when a worker exits by itself). Generated apps and their tests (`vein.gen`): `http.FlightId`, `Response.no_content`, `ClientHeaders` (`contains`, `set`), `TestReq` (`put`, `header`, `body_text`), `TestServer.call`, `TestRes`, `std.sys.Clock.TestControl`; `std.num.parse_u64` (also `vein.mail.smtp`, `vein.template`), `std.text.join` (also `vein.cable`, `vein-accept`) and `std.Redacted.new` (also `vein`, `vein.mail.smtp`, `vein.mailbox`). `http.ClientStubCtrl` is named by `vein.storage.s3`'s tests. |
+| service operations (wave 3 exit) | Named by the inventory because the baseline cannot record them (printed without `pub`): `std.sys.Net.send_from` and `close` (user `vein.cable`; `recv_upto` and `set_nonblocking` are named above), `http.Exchange.on_send` and `on_upgrade` (the generated apps' `Site.Root`), `http.ClientStubCtrl.request_count` (`vein.storage.s3` tests), `std.sys.Clock.TestControl.advance` (generated tests; `TestControl` itself is a `pub` service and is in the baseline) |
 | `schedule`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
