@@ -1,0 +1,161 @@
+namespace vein.job
+
+priv const NIGHTLY: str = """
+[[task]]
+name = "nightly-cleanup"
+cron = "0 3 * * *"
+job = "Cleanup"
+args = { days = 30, label = "old" }
+queue = "maintenance"
+priority = 5
+
+[[task]]
+name = "ping"
+cron = "*/5 * * * *"
+job = "Ping"
+"""
+
+@derive(std.Json)
+priv enum TomlJobs {
+    Ping
+    Cleanup { days: u64, label: str }
+}
+
+priv fn read_fails(text: str) -> str {
+    match try recurring_from_toml(text) {
+        .Ok(_) => "",
+        .Err(.Failed { message }) => message,
+        .Err(_) => "another error",
+    }
+}
+
+test "recurring.toml reads each task's name, cron, queue and priority" {
+    let tasks = recurring_from_toml(NIGHTLY)?
+    assert tasks.len() == 2
+    assert tasks[0].name == "nightly-cleanup"
+    assert tasks[0].cron == "0 3 * * *"
+    assert tasks[0].options.queue == "maintenance"
+    assert tasks[0].options.priority == 5
+}
+
+test "a task's payload is its job with its args, as the app's job enum encodes it" {
+    let tasks = recurring_from_toml(NIGHTLY)?
+    assert tasks[0].payload == "{\"Cleanup\":{\"days\":30,\"label\":\"old\"}}"
+}
+
+test "a task's payload decodes as the app's job enum" {
+    let tasks = recurring_from_toml(NIGHTLY)?
+    let job = std.json.decode<TomlJobs>(tasks[0].payload)?
+    assert job is .Cleanup { days: 30, .. }
+}
+
+test "a task without args, queue or priority gets empty args, the default queue and priority 0" {
+    let tasks = recurring_from_toml(NIGHTLY)?
+    assert tasks[1].payload == "{\"Ping\":{}}"
+    assert tasks[1].options.queue == "default"
+    assert tasks[1].options.priority == 0
+    assert std.json.decode<TomlJobs>(tasks[1].payload)? is .Ping
+}
+
+test "an empty recurring.toml has no tasks" {
+    assert recurring_from_toml("")?.is_empty()
+}
+
+test "a task without a name is refused" {
+    assert read_fails("[[task]]\ncron = \"* * * * *\"\njob = \"Ping\"\n") == "config/recurring.toml: task 1: needs a name"
+}
+
+test "a task without a cron is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\njob = \"Ping\"\n") == "config/recurring.toml: task 1: needs a cron"
+}
+
+test "a task without a job is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"* * * * *\"\n") == "config/recurring.toml: task 1: needs a job"
+}
+
+test "a task whose cron does not parse is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"99 * * * *\"\njob = \"Ping\"\n") == "config/recurring.toml: task 1: cron does not parse"
+}
+
+test "a task with a key recurring.toml does not know is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\"\nevery = 5\n") == "config/recurring.toml: task 1: unknown key every"
+}
+
+test "a top-level key other than task is refused" {
+    assert read_fails("tasks = 1\n") == "config/recurring.toml: unknown key tasks"
+}
+
+test "task must be an array of tables" {
+    assert read_fails("task = 1\n") == "config/recurring.toml: task must be [[task]] tables"
+}
+
+test "two tasks with one name are refused" {
+    let text = "[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\"\n[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\"\n"
+    assert read_fails(text) == "config/recurring.toml: task 2: name a is used twice"
+}
+
+test "a priority that does not fit an i32 is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\"\npriority = 3000000000\n") == "config/recurring.toml: task 1: priority out of range"
+}
+
+test "args that are not a table are refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\"\nargs = [1]\n") == "config/recurring.toml: task 1: args must be a table"
+}
+
+test "a job that is not a name is refused" {
+    assert read_fails("[[task]]\nname = \"a\"\ncron = \"* * * * *\"\njob = \"Ping\\\"}\"\n") == "config/recurring.toml: task 1: job must be a job name"
+}
+
+test "a name over 255 bytes is refused" {
+    let text = "[[task]]\nname = \"${"n".repeat(256)}\"\ncron = \"* * * * *\"\njob = \"Ping\"\n"
+    assert read_fails(text) == "config/recurring.toml: task 1: name over 255 bytes"
+}
+
+test "text that is not TOML is refused with its line" {
+    assert read_fails("[[task]]\nname = \n") == "config/recurring.toml: line 2: not valid TOML"
+}
+
+test "a thousand tasks read" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..1000 {
+        text.push_str("[[task]]\nname = \"t${i}\"\ncron = \"* * * * *\"\njob = \"Ping\"\n")
+    }
+    assert recurring_from_toml(text.to_str()?)?.len() == 1000
+}
+
+test "more than a thousand tasks are refused" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..1001 {
+        text.push_str("[[task]]\nname=\"${i}\"\ncron=\"* * * * *\"\njob=\"P\"\n")
+    }
+    assert text.len() <= 65536
+    assert read_fails(text.to_str()?) == "config/recurring.toml: more than 1000 tasks"
+}
+
+test "a recurring.toml over 64 KiB is refused unread" {
+    let text = "# ${"x".repeat(65536)}\n"
+    assert read_fails(text) == "config/recurring.toml: over 64 KiB"
+}
+
+test "fuzz: any recurring.toml either reads as valid tasks or is refused with a message" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(512) } else { t.ascii(512) }
+    match try recurring_from_toml(text) {
+        .Ok(tasks) => {
+            for task in tasks {
+                assert !task.name.is_empty()
+                assert (try schedule.CronSchedule.parse(task.cron)).is_ok()
+                assert task.payload.starts_with("{\"")
+            }
+        },
+        .Err(e) => assert e is .Failed { .. },
+    }
+}
+
+test "fuzz: a generated task reads back with its fields" (seed: u64, mut t: std.Tape) {
+    let days = t.uint_span(0, 1000000)
+    let priority = t.int_span(-1000, 1000)
+    let text = "[[task]]\nname = \"n\"\ncron = \"*/5 * * * *\"\njob = \"Cleanup\"\nargs = { days = ${days}, label = \"x\" }\npriority = ${priority}\n"
+    let tasks = recurring_from_toml(text)?
+    assert tasks[0].options.priority.to_i64() == priority
+    assert std.json.decode<TomlJobs>(tasks[0].payload)? is .Cleanup { .. }
+}

@@ -23,17 +23,39 @@ pub struct ScheduleConfig {
 /// across every scheduler sharing the database: the run is recorded in `vein_recurring_runs`
 /// (`task`, `fire_at`) before the push (ruling W3-10). Each pass also trims failed jobs and run
 /// records older than `config`'s retentions.
-// pending: WP-35
+///
+/// Exactly: times are UTC, from the scheduler's clock; fire times at or before the scheduler
+/// started are never pushed; fire times missed while no scheduler ran are not back-filled (one
+/// push, for the latest due time); a fire time is pushed at most once (its run row is committed
+/// before the push, and a failed push removes it again; a scheduler that stops between the two
+/// loses that fire time). The first pass trims, then every hour. A pass runs every `config.poll`
+/// (at least 100 ms). `SIGTERM` or `SIGINT` ends the loop after the pass in hand; a cron that
+/// does not parse, or a failure of the queue or the database, ends it with that error (the
+/// caller restarts it). Logs `vein.job.schedule` (`task`, `fire_at`, `outcome`).
 pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
     needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
 {
-    assert false
+    let plan = plan_of(tasks, std.sys.Clock.wall().ns)?
+    let watcher = match try std.sys.Signals.open([.Term, .Int]) {
+        .Ok(w) => w,
+        .Err(_) => fail .Failed { message: "cannot watch for signals" },
+    }
+    defer {
+        let _ = try std.sys.SignalWatcher.close(move watcher)
+    }
+    let poll = if config.poll.ns < MIN_POLL_NS { std.time.nanos(MIN_POLL_NS.to_u64()) } else { config.poll }
+    loop {
+        schedule_pass(mut plan, std.sys.Clock.wall().ns, config)?
+        let stop = match try std.sys.Signals.try_recv(watcher) {
+            .Ok(got) => got is .Some(_),
+            .Err(_) => true,
+        }
+        if stop {
+            break
+        }
+        std.sys.Clock.sleep(poll)
+    }
 }
 
-/// The tasks of `config/recurring.toml`: `[[task]]` tables with `name`, `cron`, `job`, `args`
-/// (an inline table), `queue` and `priority`; at most 1,000 tasks and 64 KiB (ruling W3-25).
-// pending: WP-35
-pub fn recurring_from_toml(text: str) -> Vec<Recurring> fails { Error } {
-    assert false
-    []
-}
+/// The shortest wait between scheduler passes: 100 ms.
+priv const MIN_POLL_NS: i64 = 100000000

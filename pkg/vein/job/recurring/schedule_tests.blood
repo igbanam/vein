@@ -1,0 +1,240 @@
+namespace vein.job
+
+// Times are UTC nanoseconds. The cron "*/5 * * * *" fires at 00:00, 00:05, 00:10, ...
+// 2026-01-01T00:00:00Z is 1767225600 seconds after the epoch.
+
+priv const MIDNIGHT_NS: i64 = 1767225600000000000
+
+priv const SECOND_NS: i64 = 1000000000
+
+/// `minutes:seconds` after midnight on 2026-01-01, in nanoseconds.
+priv fn at(minutes: i64, seconds: i64) -> i64 {
+    MIDNIGHT_NS + (minutes * 60 + seconds) * SECOND_NS
+}
+
+priv fn every_five() -> Recurring {
+    Recurring { name: "report", cron: "*/5 * * * *", payload: "{\"Report\":{}}", options: Options { queue: "reports" } }
+}
+
+priv fn jobs() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_jobs", [])?
+}
+
+priv fn runs() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_recurring_runs", [])?
+}
+
+priv fn fresh_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+test "a task is pushed when its cron time comes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([every_five()], at(0, 30))?
+        schedule_pass(mut plan, at(0, 40), ScheduleConfig {})?
+        assert jobs()? == 0
+        schedule_pass(mut plan, at(5, 10), ScheduleConfig {})?
+        assert jobs()? == 1
+        assert sql.scalar<str>("SELECT payload FROM vein_jobs", [])? == "{\"Report\":{}}"
+        assert sql.scalar<str>("SELECT queue FROM vein_jobs", [])? == "reports"
+    }
+}
+
+test "two schedulers reaching the same fire time push once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let first = plan_of([every_five()], at(0, 30))?
+        let second = plan_of([every_five()], at(1, 0))?
+        schedule_pass(mut first, at(5, 10), ScheduleConfig {})?
+        schedule_pass(mut second, at(5, 10), ScheduleConfig {})?
+        assert jobs()? == 1
+        assert runs()? == 1
+    }
+}
+
+test "a scheduler passing twice within one fire time pushes once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([every_five()], at(0, 30))?
+        schedule_pass(mut plan, at(5, 1), ScheduleConfig {})?
+        schedule_pass(mut plan, at(5, 2), ScheduleConfig {})?
+        assert jobs()? == 1
+    }
+}
+
+test "the next fire time is pushed again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([every_five()], at(0, 30))?
+        schedule_pass(mut plan, at(5, 1), ScheduleConfig {})?
+        schedule_pass(mut plan, at(10, 1), ScheduleConfig {})?
+        assert jobs()? == 2
+    }
+}
+
+test "missed fire times are not back-filled: one push for the latest" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([every_five()], at(0, 30))?
+        schedule_pass(mut plan, at(31, 0), ScheduleConfig {})?
+        assert jobs()? == 1
+        assert sql.scalar<i64>("SELECT fire_at FROM vein_recurring_runs", [])? == at(30, 0)
+    }
+}
+
+test "a fire time before the scheduler started is not pushed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([every_five()], at(5, 30))?
+        schedule_pass(mut plan, at(6, 0), ScheduleConfig {})?
+        assert jobs()? == 0
+    }
+}
+
+test "a missed day of a minutely task pushes once, for the latest minute" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let minutely = Recurring { name: "tick", cron: "* * * * *", payload: "{\"Tick\":{}}", options: Options {} }
+        let plan = plan_of([minutely], at(0, 30))?
+        schedule_pass(mut plan, at(1440, 30), ScheduleConfig {})?
+        assert jobs()? == 1
+        assert sql.scalar<i64>("SELECT fire_at FROM vein_recurring_runs", [])? == at(1440, 0)
+    }
+}
+
+test "the latest fire time does not depend on when each scheduler last looked" {
+    let cron = schedule.CronSchedule.parse("*/5 * * * *")?
+    assert latest_fire(cron, at(0, 30), at(31, 0)) == .Some(at(30, 0))
+    assert latest_fire(cron, at(29, 0), at(31, 0)) == .Some(at(30, 0))
+    assert latest_fire(cron, at(30, 0), at(31, 0)) is .None
+}
+
+test "a task whose cron does not parse is refused before scheduling" {
+    let bad = Recurring { name: "bad", cron: "99 * * * *", payload: "{}", options: Options {} }
+    let r = try plan_of([bad], at(0, 0))
+    assert r.err() is .Some(.Failed { message: "recurring task bad: cron does not parse" })
+}
+
+/// A queue whose `push` always fails, for the scheduler's failure path.
+priv layer Failing.Queue: Queue {
+    fn push(move job: Envelope) -> Option<Id> fails { Error } { fail .Failed { message: "queue down" } }
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } { .None }
+    fn complete(claim: Claim) fails { Error } { fail .LeaseLost }
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } { fail .LeaseLost }
+    fn discard(claim: Claim, reason: str) fails { Error } { fail .LeaseLost }
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } { fail .LeaseLost }
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } { fail .LeaseLost }
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } { [] }
+    fn revive(id: Id) -> bool fails { Error } { false }
+    fn remove(id: Id) -> bool fails { Error } { false }
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } { 0 }
+}
+
+test "a push that fails leaves no run record, so a later pass pushes that fire time" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let failing = plan_of([every_five()], at(0, 30))?
+        let r = provide { Failing.Queue } {
+            try schedule_pass(mut failing, at(5, 10), ScheduleConfig {})
+        }
+        assert r.err() is .Some(.Failed { message: "queue down" })
+        assert runs()? == 0
+        let other = plan_of([every_five()], at(1, 0))?
+        schedule_pass(mut other, at(5, 20), ScheduleConfig {})?
+        assert jobs()? == 1
+    }
+}
+
+test "the first pass trims failed jobs and old run records" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        // Under `Clock.Fixed` the database's now is the epoch.
+        let _ = sql.exec("INSERT INTO vein_jobs (queue, payload, run_at, max_attempts, created_at, state, failed_at) VALUES ('default', '{}', 0, 5, 0, 'failed', -2592000000000001)", [])?
+        let _ = sql.exec("INSERT INTO vein_recurring_runs (task, fire_at) VALUES ('old', ?), ('recent', ?)", [sql.int(at(0, 0) - 604800 * SECOND_NS - 1), sql.int(at(0, 0))])?
+        let plan = plan_of([], at(0, 30))?
+        schedule_pass(mut plan, at(0, 30), ScheduleConfig {})?
+        assert jobs()? == 0
+        assert runs()? == 1
+    }
+}
+
+test "trimming runs hourly, not on every pass" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let plan = plan_of([], at(0, 0))?
+        schedule_pass(mut plan, at(0, 0), ScheduleConfig {})?
+        let _ = sql.exec("INSERT INTO vein_recurring_runs (task, fire_at) VALUES ('old', 0)", [])?
+        schedule_pass(mut plan, at(59, 0), ScheduleConfig {})?
+        assert runs()? == 1
+        schedule_pass(mut plan, at(60, 0), ScheduleConfig {})?
+        assert runs()? == 0
+    }
+}
+
+/// Signals whose watcher has `SIGTERM` waiting the moment it opens, so `schedule` stops after its
+/// first pass.
+priv layer Terming.Signals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let w = std.sys.Signals.open(signals)?
+        std.sys.Signals.Test.inject(.Term)
+        w
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "schedule runs a pass, returns at a signal and closes its watcher" {
+    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, Terming.Signals, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
+        fresh_schema()?
+        let _ = sql.exec("INSERT INTO vein_jobs (queue, payload, run_at, max_attempts, created_at, state, failed_at) VALUES ('default', '{}', 0, 5, 0, 'failed', -2592000000000001)", [])?
+        schedule([every_five()])?
+        assert jobs()? == 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+// The statements a pass sends, per dialect.
+
+priv fn pass_statements(dialect: sql.Dialect) -> Vec<str> fails { Error } {
+    provide { std.sys.Clock.Fixed, sql.Recorder(dialect), Queue.Null, std.Log.Null } {
+        let plan = plan_of([every_five()], at(0, 30))?
+        let _ = try schedule_pass(mut plan, at(5, 10), ScheduleConfig {})
+        let _ = try forget_run("report", at(5, 0))
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params: _ } => out.push(text.clone()),
+                .Exec { sql: text, params: _ } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the scheduler's SQLite statements are the recorded ones" {
+    assert pass_statements(.Sqlite)? == [
+        "INSERT INTO vein_recurring_runs (task, fire_at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING task",
+        "DELETE FROM vein_recurring_runs WHERE fire_at < ?",
+        "DELETE FROM vein_recurring_runs WHERE task = ? AND fire_at = ?",
+    ]
+}
+
+test "the scheduler's PostgreSQL statements are the recorded ones" {
+    assert pass_statements(.Postgres)? == [
+        "INSERT INTO vein_recurring_runs (task, fire_at) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING task",
+        "DELETE FROM vein_recurring_runs WHERE fire_at < $1",
+        "DELETE FROM vein_recurring_runs WHERE task = $1 AND fire_at = $2",
+    ]
+}

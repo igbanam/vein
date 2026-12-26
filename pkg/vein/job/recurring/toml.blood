@@ -1,0 +1,177 @@
+namespace vein.job
+
+/// The most bytes `config/recurring.toml` may hold.
+priv const MAX_RECURRING_BYTES: u64 = 65536
+
+/// The most tasks `config/recurring.toml` may list.
+priv const MAX_TASKS: u64 = 1000
+
+/// The longest task name, job name or queue name, in bytes.
+priv const MAX_TASK_FIELD_BYTES: u64 = 255
+
+/// What every message about `config/recurring.toml` starts with.
+priv const RECURRING_FILE: str = "config/recurring.toml"
+
+/// The tasks of `config/recurring.toml`: `[[task]]` tables with `name`, `cron`, `job`, `args`
+/// (an inline table), `queue` and `priority`; at most 1,000 tasks and 64 KiB (ruling W3-25).
+///
+/// `name`, `cron` and `job` are required; `name` is unique and at most 255 bytes; `cron` must
+/// parse as a `schedule` cron expression (times are UTC); `job` is the name of a variant of the
+/// app's job enum (a letter, then letters, digits or `_`; at most 255 bytes). `args` defaults to
+/// `{}`, `queue` to `"default"`, `priority` to 0 (it must fit an `i32`). The payload is the job as
+/// the app's `std.Json` job enum encodes it: `{"<job>": <args as JSON>}`. Any other key, and
+/// anything else that does not fit, fails `Error.Failed` with a message naming the task by its
+/// place (1-based) and the key, never a value.
+pub fn recurring_from_toml(text: str) -> Vec<Recurring> fails { Error } {
+    if text.len() > MAX_RECURRING_BYTES {
+        fail recurring_error("over 64 KiB")
+    }
+    let doc = toml.parse(text) catch {
+        e => fail recurring_error("line ${e.line}: not valid TOML"),
+    }
+    let .Table { entries } = move doc else {
+        fail recurring_error("not a table")
+    }
+    let out: Vec<Recurring> = []
+    for entry in move entries {
+        let toml.Entry { key, value } = move entry
+        if key != "task" {
+            fail recurring_error("unknown key ${shown_key(key)}")
+        }
+        let .Array { items } = move value else {
+            fail recurring_error("task must be [[task]] tables")
+        }
+        if items.len() > MAX_TASKS {
+            fail recurring_error("more than 1000 tasks")
+        }
+        let place: u64 = 0
+        for item in move items {
+            place += 1
+            let task = task_from(move item, place)?
+            for seen in out {
+                if seen.name == task.name {
+                    fail task_error(place, "name ${shown_key(task.name)} is used twice")
+                }
+            }
+            out.push(task)
+        }
+    }
+    out
+}
+
+/// One `[[task]]` table, the `place`-th.
+priv fn task_from(move item: toml.Value, place: u64) -> Recurring fails { Error } {
+    let .Table { entries } = move item else {
+        fail recurring_error("task must be [[task]] tables")
+    }
+    let name: Option<str> = .None
+    let cron: Option<str> = .None
+    let job: Option<str> = .None
+    let args = "{}"
+    let queue = "default"
+    let priority: i32 = 0
+    for entry in move entries {
+        let toml.Entry { key, value } = move entry
+        if key == "name" {
+            name = .Some(text_field(move value, place, "name")?)
+        } else if key == "cron" {
+            cron = .Some(text_field(move value, place, "cron")?)
+        } else if key == "job" {
+            job = .Some(text_field(move value, place, "job")?)
+        } else if key == "queue" {
+            queue = text_field(move value, place, "queue")?
+        } else if key == "args" {
+            if !(value is .Table { .. }) {
+                fail task_error(place, "args must be a table")
+            }
+            args = toml.encode_json(value, false)
+        } else if key == "priority" {
+            let .Int { v } = value else {
+                fail task_error(place, "priority must be an integer")
+            }
+            if v < -2147483648 || v > 2147483647 {
+                fail task_error(place, "priority out of range")
+            }
+            priority = v.to_i32()
+        } else {
+            fail task_error(place, "unknown key ${shown_key(key)}")
+        }
+    }
+    let .Some(task_name) = name else {
+        fail task_error(place, "needs a name")
+    }
+    let .Some(task_cron) = cron else {
+        fail task_error(place, "needs a cron")
+    }
+    let .Some(job_name) = job else {
+        fail task_error(place, "needs a job")
+    }
+    if task_name.is_empty() {
+        fail task_error(place, "needs a name")
+    }
+    let _ = schedule.CronSchedule.parse(task_cron) catch {
+        _ => fail task_error(place, "cron does not parse"),
+    }
+    if !is_job_name(job_name) {
+        fail task_error(place, "job must be a job name")
+    }
+    let payload = std.bytes.Bytes.with_capacity(job_name.len() + args.len() + 6)
+    payload.push_str("{\"")
+    payload.push_str(job_name)
+    payload.push_str("\":")
+    payload.push_str(args)
+    payload.push_byte('}')
+    let text = payload.to_str() catch { _ => fail task_error(place, "args are not text") }
+    Recurring { name: task_name, cron: task_cron, payload: text, options: Options { queue, priority } }
+}
+
+/// A string field of at most 255 bytes.
+priv fn text_field(move value: toml.Value, place: u64, key: str) -> str fails { Error } {
+    let .Str { v } = move value else {
+        fail task_error(place, "${key} must be a string")
+    }
+    if v.len() > MAX_TASK_FIELD_BYTES {
+        fail task_error(place, "${key} over 255 bytes")
+    }
+    v
+}
+
+/// A letter, then letters, digits or `_`: the name of a variant of the app's job enum, so it
+/// needs no escaping in the payload.
+priv fn is_job_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let ok = letter || (i > 0 && ((b >= '0' && b <= '9') || b == '_'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// A key or name as a message shows it: printable ASCII only, at most 64 bytes, anything else
+/// shown as `?`.
+priv fn shown_key(key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..key.len() {
+        if i >= 64 {
+            out.push_str("...")
+            break
+        }
+        let b = key.byte(i)
+        out.push_byte(if b >= 0x21 && b <= 0x7e { b } else { '?' })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn recurring_error(problem: str) -> Error {
+    Error.Failed { message: "${RECURRING_FILE}: ${problem}" }
+}
+
+priv fn task_error(place: u64, problem: str) -> Error {
+    Error.Failed { message: "${RECURRING_FILE}: task ${place}: ${problem}" }
+}
