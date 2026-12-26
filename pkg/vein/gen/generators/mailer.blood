@@ -1,0 +1,260 @@
+namespace vein.gen
+
+/// The packages a mailer needs that a new app does not have: `vein.mail` for the messages and
+/// `vein.mail.smtp` for production delivery. The `vein` tool adds them to `package.blood` with
+/// `package_text`, which knows the app's source.
+pub fn mailer_packages() -> Vec<str> {
+    ["vein.mail", "vein.mail.smtp"]
+}
+
+/// The plan for a mailer (design 9.11) in a full app: `app/mailers/<snake>.blood` with
+/// `pub struct <Type>Mailer {}` and one companion per action answering a `vein.mail.Message`
+/// (subject from the action, HTML part from `views.<snake>_mailer.<action>`, text part from
+/// `<action>.text.vein`), the two templates per action, a test file, and the shared
+/// `app/mailers/mail.blood` (the same text for every mailer of the app: `MAIL_FROM`,
+/// `preview_of`, `deliver_mail`, `MailDelivery`). Edits: a preview per action at
+/// `// vein:previews`, `Mail(vein.mail.Message)` at `// vein:jobs` and its arm at
+/// `// vein:job-arms`, `vein.mail.Delivery` at `// vein:services` and `MailDelivery(...)` at
+/// `// vein:layers`; each edit applies once, so a second mailer adds only its own lines. The
+/// packages (`mailer_packages`) are not in the plan: the tool adds them (`package_text`).
+/// Refused with `BadName { name }`: a bad app name, a name `names_of` refuses, a type the app
+/// declares, or one whose `<Type>Mailer` it declares. Refused with `BadName { name: <action> }`:
+/// no actions (`""`), an action that is not `[a-z][a-z0-9_]*` of at most 63 bytes, a reserved
+/// word, or an action named twice.
+priv fn mailer_plan(app: str, name: str, actions: [str]) -> Plan fails { Error } {
+    let package = app_name(app)?
+    let names = names_of(name)?
+    let t = "${names.type_name}Mailer"
+    if app_type_names().contains(names.type_name) || app_type_names().contains(t) {
+        fail .BadName { name: name.clone() }
+    }
+    if actions.is_empty() {
+        fail .BadName { name: "" }
+    }
+    let seen: Vec<str> = []
+    for action in actions {
+        if !is_snake_word(action, 63) || is_reserved(action) || seen.contains(action) {
+            fail .BadName { name: action.clone() }
+        }
+        seen.push(action.clone())
+    }
+    let snake = names.singular.clone()
+    let folder = "${snake}_mailer"
+    let files: Vec<File> = [
+        File { path: "app/mailers/$snake.blood", contents: mailer_text(package, t, snake, folder, seen) },
+        File { path: "app/mailers/${snake}_tests.blood", contents: mailer_tests_text(package, t, seen) },
+        File { path: "app/mailers/mail.blood", contents: with_app_name(MAIL_TEXT, package) },
+    ]
+    let edits: Vec<Edit> = []
+    for action in seen {
+        let subject = vein.inflect.humanize(action)
+        files.push(File { path: "app/views/$folder/$action.html.vein", contents: "<%@ params() %>\n<h1>$subject</h1>\n<p>Find me in app/views/$folder/$action.html.vein.</p>\n" })
+        files.push(File { path: "app/views/$folder/$action.text.vein", contents: "<%@ params() %>\n$subject\n\nFind me in app/views/$folder/$action.text.vein.\n" })
+        edits.push(Edit { path: "app/mailers/previews.blood", anchor: "// vein:previews", insert: "preview_of(\"$snake/$action\", $t.$action(preview_address())),\n" })
+    }
+    edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A mail to send from the worker (`deliver_mail`, `app/mailers/mail.blood`).\nMail(vein.mail.Message)\n" })
+    edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".Mail(message) => deliver_mail(move message)?,\n" })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "vein.mail.Delivery,\n" })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Mail: SMTP in production (mail.smtp.* settings), .eml files under tmp/mail otherwise.\nMailDelivery(env == .Production),\n" })
+    Plan {
+        files,
+        edits,
+        notes: [
+            "development mail is written to tmp/mail; /vein/mail previews each mail while web.diagnostics is on",
+            "production sends through SMTP: set mail.smtp.host (and mail.smtp.port, mail.smtp.username) in config/app.toml and mail.smtp.password with vein credentials edit",
+        ],
+    }
+}
+
+// The mailer file.
+priv fn mailer_text(app: str, t: str, snake: str, folder: str, actions: [str]) -> str {
+    let one = snake.replace("_", " ")
+    let out = "// The $one mailer, written by `vein generate mailer`.\nnamespace $app\n\n"
+    out.push("/// The $one mailer: one function per mail, each answering the message. Send it now with\n")
+    out.push("/// `vein.mail.deliver`, or enqueue `Jobs.Mail(message)` inside the transaction that decided it\n")
+    out.push("/// (`enqueue_in`) and the worker sends it once that commits.\n")
+    out.push("@derive(Copy)\npub struct $t {}\n")
+    for action in actions {
+        let subject = vein.inflect.humanize(action)
+        out.push("\n/// The `$action` mail to `to`: its HTML part from `app/views/$folder/$action.html.vein`, its\n")
+        out.push("/// text part from `$action.text.vein`.\n")
+        out.push("pub fn $t.$action(move to: vein.mail.Address) -> vein.mail.Message {\n")
+        out.push("    let message = vein.mail.Message {\n")
+        out.push("        from: vein.mail.Address { email: MAIL_FROM }\n")
+        out.push("        to: [to]\n")
+        out.push("        subject: \"$subject\"\n")
+        out.push("        text: .Some(views.$folder.${action}_text())\n")
+        out.push("    }\n")
+        out.push("    message.with_html(views.$folder.$action())\n}\n")
+    }
+    out
+}
+
+// The mailer's test file: per action, the mail goes to the address given and has an HTML part.
+priv fn mailer_tests_text(app: str, t: str, actions: [str]) -> str {
+    let out = "namespace $app\n\n// The mails of `$t`, built without sending them.\n"
+    for action in actions {
+        let words = action.replace("_", " ")
+        out.push("\ntest \"the $words mail goes to the address it is given\" {\n")
+        out.push("    let message = $t.$action(vein.mail.Address { email: \"ada@example.com\" })\n")
+        out.push("    assert message.to.get_view(0) is .Some(a) && a.email == \"ada@example.com\"\n}\n")
+        out.push("\ntest \"the $words mail has an html part\" {\n")
+        out.push("    let message = $t.$action(vein.mail.Address { email: \"ada@example.com\" })\n")
+        out.push("    assert message.html is .Some(_)\n}\n")
+    }
+    out
+}
+
+/// `app/mailers/mail.blood`: what every mailer of the app shares. The same text for each mailer,
+/// so a second `vein generate mailer` finds it unchanged.
+priv const MAIL_TEXT: str = r#"// Mail for every mailer of the app (design 9.11), written by `vein generate mailer`: the
+// sender, the previews, the worker's delivery and how mail leaves the app.
+namespace __APP__
+
+/// The address every mail comes from. Change it to one your mail server may send as.
+pub const MAIL_FROM: str = "__APP__@example.com"
+
+/// The address the previews at `/vein/mail` build their mail for; nothing is sent to it.
+priv fn preview_address() -> vein.mail.Address {
+    vein.mail.Address { email: "someone@example.com" }
+}
+
+/// The preview of `message` under `name` (`<mailer>/<action>`), as `/vein/mail` shows it.
+pub fn preview_of(name: str, move message: vein.mail.Message) -> MailPreview {
+    MailPreview { name: name.clone(), subject: message.subject.clone(), text: message.text.clone() ?? "", html: message.html.clone() ?? "" }
+}
+
+/// Sends `message`; the worker runs it for `Jobs.Mail`. A delivery that fails is the job's
+/// failure, so the worker retries it; the reason names no address and no server text.
+pub fn deliver_mail(move message: vein.mail.Message) needs { vein.mail.Delivery, std.Log } fails { vein.job.Error } {
+    vein.mail.deliver(move message) catch {
+        vein.mail.Error.BadAddress { .. } => fail .Failed { message: "the mail was not delivered: an address is not valid" },
+        vein.mail.Error.Rejected { code } => fail .Failed { message: "the mail was not delivered: the server answered $code" },
+        vein.mail.Error.Transport => fail .Failed { message: "the mail was not delivered: the server could not be reached" },
+        vein.mail.Error.Timeout => fail .Failed { message: "the mail was not delivered: the server timed out" },
+        vein.mail.Error.TooLarge => fail .Failed { message: "the mail was not delivered: it is too large" },
+    }
+}
+
+/// The setting `key` (settings files, `__PREFIX__*` variables or the credentials), or `""`.
+priv fn mail_setting(key: str) -> str needs { vein.Secrets } {
+    if vein.Secrets.get(key) is .Some(value) { return value.expose().to_owned() }
+    ""
+}
+
+/// The SMTP server production sends through: `mail.smtp.host`, `mail.smtp.port` (587, STARTTLS),
+/// `mail.smtp.implicit_tls` (`true` for port 465), `mail.smtp.username` and
+/// `mail.smtp.password` (keep it in the credentials: `vein credentials edit`).
+priv fn smtp_config() -> vein.mail.smtp.Config needs { vein.Secrets } {
+    let host = mail_setting("mail.smtp.host")
+    vein.mail.smtp.Config {
+        host: if host.is_empty() { "localhost" } else { host }
+        port: std.num.parse_u16(mail_setting("mail.smtp.port")) ?? 587
+        implicit_tls: mail_setting("mail.smtp.implicit_tls") == "true"
+        username: mail_setting("mail.smtp.username")
+        password: std.Redacted.new(mail_setting("mail.smtp.password"))
+    }
+}
+
+/// How mail leaves the app: through SMTP (`smtp_config`, read at each delivery) in production,
+/// else as `.eml` files under `tmp/mail` (open them with a mail client, or see `/vein/mail`).
+pub layer MailDelivery(production: bool): vein.mail.Delivery
+    needs { vein.Secrets, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots }
+{
+    fn deliver(message: vein.mail.Message) fails { vein.mail.Error } {
+        if production {
+            provide { vein.mail.Delivery.Smtp(smtp_config()) } { vein.mail.Delivery.deliver(message)? }
+        } else {
+            provide { vein.mail.Delivery.File("tmp/mail") } { vein.mail.Delivery.deliver(message)? }
+        }
+    }
+}
+"#
+
+/// The text of an app's `package.blood` (`text`) with the Vein packages `packages` added for the
+/// app's `source`: a `Dep` line per package not yet among its dependencies or test dependencies,
+/// in the order given, before `// vein:deps` (as `dep_line` writes it for `source`). For `Git`
+/// and `Local`, the grants follow `grants_for` (ruling P87): a grant line Vein wrote that the
+/// new dependencies make wrong (Blood refuses a grant that ends at a direct dependency) is
+/// removed, and each grant now needed and not there is added before `// vein:grants`; grants the
+/// developer wrote stay. Packages all present: `text` unchanged. A missing anchor is
+/// `AnchorMissing`. It reads only the shape `vein new` writes (one `Dep` per line); linear in the
+/// text; never traps.
+pub fn package_text(text: str, packages: [str], source: Source) -> str fails { Error } {
+    let before = dep_names(text)
+    let added: Vec<str> = []
+    for p in packages {
+        if !before.contains(p) && !added.contains(p) { added.push(p.clone()) }
+    }
+    if added.is_empty() {
+        return text.clone()
+    }
+    let lines = ""
+    for p in added {
+        lines.push(dep_line(p, source))
+        lines.push("\n")
+    }
+    let out = apply_edit(text, Edit { path: "package.blood", anchor: "// vein:deps", insert: lines })?
+    if source is .Workspace {
+        return out
+    }
+    let after = dep_names(out)
+    let old_lines: Vec<str> = [grant_line(g.0, g.1) for g in grants_for(before)]
+    let new_lines: Vec<str> = [grant_line(g.0, g.1) for g in grants_for(after)]
+    let stale: Vec<str> = []
+    for l in old_lines {
+        if !new_lines.contains(l) { stale.push(l.clone()) }
+    }
+    let kept: Vec<str> = []
+    for line in out.split("\n") {
+        if !stale.contains(line.trim()) { kept.push(line.clone()) }
+    }
+    let result = std.text.join(kept, "\n")
+    let missing = ""
+    for l in new_lines {
+        if !has_line(result, l) {
+            missing.push(l)
+            missing.push("\n")
+        }
+    }
+    if missing.is_empty() {
+        return result
+    }
+    apply_edit(result, Edit { path: "package.blood", anchor: "// vein:grants", insert: missing })?
+}
+
+/// The names of the `Dep` lines of a manifest's text, in order (dependencies, then test
+/// dependencies); lines starting with `//` are skipped.
+priv fn dep_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("//") || !t.starts_with("Dep {") { continue }
+        if quoted_value(t, "name: \"") is .Some(name) {
+            if !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// The text between `key` (ending in `"`) and the next `"` in `line`; `.None` when either is
+/// missing.
+priv fn quoted_value(line: str, key: str) -> Option<str> {
+    let .Ok(at) = try line.find(key) else { return .None }
+    let start = at.saturating_add(key.len())
+    let out = std.bytes.Bytes.new()
+    for i in start..line.len() {
+        let b = line.byte(i)
+        if b == '"' { return .Some(out.into_str_lossy()) }
+        out.push_byte(b)
+    }
+    .None
+}
+
+/// Whether a line of `text`, trimmed, is `line`.
+priv fn has_line(text: str, line: str) -> bool {
+    for l in text.split("\n") {
+        if l.trim() == line { return true }
+    }
+    false
+}

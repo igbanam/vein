@@ -14,11 +14,11 @@ Task 14. Read: AGENTS.md, COMMON.md (wave 3 conventions), the brief, STATUS WP-3
 
 ## Rulings
 
-Ruling: the app-lifetime layers sit in a second `provide` inside `run`, around the whole command
-`match`, holding only `// vein:layers` in a new app; the outer `provide` keeps the log and
-`vein.Secrets` — a layer argument at `// vein:layers` may read settings through `vein.Secrets`
-(the mailer's SMTP settings do), which it cannot in the `provide` that provides `Secrets` — cost
-if wrong: one more `provide` level.
+Ruling: the app-lifetime `provide` is the one in `run` around the whole command `match`: the log,
+`vein.Secrets` and `// vein:layers` — 0.0.23 refuses a `provide` with no layer ("expected a
+provided item", probed), so a second level holding only the anchor cannot be written; a layer
+added there reads settings through `vein.Secrets` at run time (the mailer's does) — cost if
+wrong: none.
 
 Ruling: the database stays opened per command (serve, db, each jobs command), not in the
 app-lifetime `provide` — `jobs work` and `jobs schedule` reopen it with back-off after a database
@@ -32,6 +32,12 @@ Ruling: new bundle `pub bundle AppServices = { std.Log, vein.Secrets, // vein:se
 adds its service at `// vein:services` — Blood needs every service named on every function
 between the `provide` and its use; a bundle keeps that to one anchor and is not reported by
 `unused_needs` (probe) — cost if wrong: one more anchor (contracts 23).
+
+Ruling: `run` names one bundle, `pub bundle HostServices = { std.sys.Fs, Env, Clock, Random, Net,
+Dns, Poll, TlsRoots, Signals, Process, Stdio }`, instead of its list — a layer at
+`// vein:layers` (the mailer's SMTP delivery) needs `Dns` and `TlsRoots`, which a SQLite app's
+`run` did not name, and a plain `needs` entry `run` does not reach is an `unused_needs` finding,
+a bundle entry is not (probe) — cost if wrong: none (`main` provides `std.sys.Host`).
 
 Ruling: new anchor `// vein:models` in `main.blood`, inside `db check`; `model`, `resource` and
 `scaffold` insert `vein.record.check_times<T>()?` there (W3-21) — `db check` needs a call per model
@@ -81,9 +87,10 @@ with `// vein:previews`) and the `/vein/mail` controller (`MailPreviews`, 404 un
 wrote would conflict with the second once edited, and they name no `vein.mail` symbol — cost if
 wrong: a new app carries an empty preview page.
 
-Ruling: production delivery is `MailDelivery(production, smtp_config())`, a layer that delivers
-through `Delivery.Smtp(config)` in production and `Delivery.File("tmp/mail")` otherwise;
-`smtp_config` reads `mail.smtp.host|port|username|password|implicit_tls` through `vein.Secrets` —
+Ruling: production delivery is `MailDelivery(production)`, a layer (`needs { vein.Secrets, … }`)
+that delivers through `Delivery.Smtp(smtp_config())` in production and `Delivery.File("tmp/mail")`
+otherwise; `smtp_config` reads `mail.smtp.host|port|username|password|implicit_tls` through
+`vein.Secrets` at each delivery —
 the `Settings` struct has no anchor; the brief asks for `Delivery.File("tmp/mail")` with
 `Delivery.Smtp` from settings in production — cost if wrong: one layer of indirection per message.
 
