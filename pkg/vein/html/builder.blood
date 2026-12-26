@@ -40,6 +40,9 @@ pub struct Builder {
     // The bytes of the URL value `url_raw_id`, literal and hole alike, as written so far.
     priv url_raw: std.bytes.Bytes
     priv url_raw_id: u64
+    // A single-URL value whose scheme a hole's check decided allowed or absent: nothing written
+    // after can change that, so later holes in it are not judged again.
+    priv url_decided_id: u64
 }
 
 @interpolator
@@ -56,6 +59,7 @@ pub fn begin(holes: u64, static_bytes: u64) -> Builder {
         poisoned_value: 0
         url_raw: std.bytes.Bytes.new()
         url_raw_id: 0
+        url_decided_id: 0
     }
 }
 
@@ -77,7 +81,9 @@ pub fn Builder.lit(mut b: Builder, s: str) {
         let in_url = scan_in_url_value(b.scan)
         let id = scan_value_id(b.scan)
         scan_step(mut b.scan, c)
-        if in_url && scan_in_url_value(b.scan) && scan_value_id(b.scan) == id { push_url_raw(mut b, id, c) }
+        if in_url && scan_in_url_value(b.scan) && scan_value_id(b.scan) == id && b.url_decided_id != id {
+            push_url_raw(mut b, id, c)
+        }
         // A literal `&` may begin a character reference that a browser decodes to `:` (`&colon;`,
         // `&#58;`), so after a hole it closes the undecided scheme as disallowed.
         let bad = scan_take_bad_scheme(mut b.scan) || (tracking && c == '&')
@@ -156,7 +162,7 @@ pub fn Builder.val<T: html.Render>(mut b: Builder, x: T) {
 
 /// The written bytes, sealed as `html.Html`.
 pub fn Builder.finish(move b: Builder) -> html.Html {
-    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _, url_raw: _, url_raw_id: _ } = b
+    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _, url_raw: _, url_raw_id: _, url_decided_id: _ } = b
     html.Html.raw_trusted(out.into_str_lossy())
 }
 
@@ -246,9 +252,19 @@ priv fn holds_any(s: str, bytes: str) -> bool {
 // (`&` then `#x6a;…`, `javascript&` then `colon;…`) is seen, and a literal reference cannot end
 // the scheme early (`&#106;ava` then `script:…`) (ruling W2D-3). The scan then continues from
 // that decoded reading, for the literal text that follows.
+//
+// A hole that leaves the value ending in an unterminated character reference (`&` and then only
+// letters, digits and `#`) is refused when the value before that `&` has not decided its scheme:
+// the literal text after the hole may close the reference (`javascript&${"colon"};…`). A hole
+// cannot write a raw `&` (it is escaped), so every reference a hole takes part in begins in the
+// literal text before it, and this check, made at each hole, covers every split.
+//
+// Once a hole's check decides a single-URL value's scheme, nothing written after it can change
+// the decision, so later holes in that value are written without decoding the value again.
 priv fn url_hole_allowed(mut b: Builder, text: str) -> bool {
     let id = scan_value_id(b.scan)
     if b.poisoned_value == id { return false }
+    if b.url_decided_id == id { return true }
     if b.url_raw_id != id {
         b.url_raw.clear()
         b.url_raw_id = id
@@ -256,23 +272,59 @@ priv fn url_hole_allowed(mut b: Builder, text: str) -> bool {
     let joint = std.bytes.Bytes.with_capacity(b.url_raw.len().saturating_add(text.len()))
     joint.push_bytes(b.url_raw.view_of())
     joint.push_str(text)
-    let decoded = html.decode_entities_in(joint.into_str_lossy(), .Attribute)
+    let joint_text = joint.into_str_lossy()
     let trial = scan_url_start(b.scan)
-    if !url_accepts(mut trial, decoded) {
-        if b.url_marked { drop_url_holes(mut b) }
-        b.poisoned_value = id
-        return false
+    if !url_accepts(mut trial, html.decode_entities_in(joint_text, .Attribute)) {
+        return refuse_url_value(mut b, id)
     }
+    if open_reference_decides(b.scan, joint_text) { return refuse_url_value(mut b, id) }
     if !url_open(trial) {
         unmark_url(mut b)
+        if !(b.scan.value is .UrlList) {
+            b.url_decided_id = id
+            b.url_raw.clear()
+        }
     } else if !b.url_marked {
         b.url_marked = true
         b.url_mark = b.out.len()
         b.url_literal.clear()
     }
     b.scan.url = trial
-    b.url_raw.push_str(text)
+    if b.url_decided_id != id { b.url_raw.push_str(text) }
     true
+}
+
+// Refuses the current hole and every later hole of URL value `id`, removing the hole bytes
+// written into it while its scheme was undecided.
+priv fn refuse_url_value(mut b: Builder, id: u64) -> bool {
+    if b.url_marked { drop_url_holes(mut b) }
+    b.poisoned_value = id
+    false
+}
+
+// True when `joint`, a URL value's bytes so far, ends in an unterminated character reference
+// and the value before that reference's `&` has not decided its scheme (or decided it
+// disallowed), so closing the reference could still change the scheme.
+priv fn open_reference_decides(s: Scan, joint: str) -> bool {
+    let .Some(at) = open_reference_start(joint) else { return false }
+    let head = std.bytes.Bytes.with_capacity(at)
+    push_range(mut head, joint, 0, at)
+    let scan = scan_url_start(s)
+    !url_accepts(mut scan, html.decode_entities_in(head.into_str_lossy(), .Attribute)) || url_open(scan)
+}
+
+// Where the unterminated character reference that `s` ends in begins: the last `&` when only
+// ASCII letters, digits and `#` follow it.
+priv fn open_reference_start(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        let c = s.byte(i - 1)
+        if c == '&' { return .Some(i - 1) }
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#'
+        if !word { return .None }
+        i -= 1
+    }
+    .None
 }
 
 // Appends one byte of the URL value `id` to `url_raw`, starting afresh for a new value.
