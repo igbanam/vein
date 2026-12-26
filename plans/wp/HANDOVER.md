@@ -117,3 +117,8 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - 1b (merged 91af453): seams of W3-1..32 (less W3-17/W3-28) as pending stubs; `tick_ms`, `health_path`, kernel arms, `VEIN_VERSION` 0.4.0, `vein-check` rules (raw strings, `.js` allow-list, `JsStyle`, `JsProtocol`, `ScriptOwner`) real. check ok, lint 0, 3003/3003, pending 63, gate 8 17/17.
 - 1c (documents): ledger `## Wave 3 (lead)`; design, contracts and work-packages for wave 3 as built; STATE, STATUS (wave 3 rows with the parts of W3-2), `wp_map.yml` (per-file script owners, hand-over notes), COMMON "Wave 3 conventions"; `http.ConnId` added to `symbols()`, the inventory and the 0.0.23 baseline; the seventeen briefs (1c-briefs).
 - Next: fan-out per the plan's schedule — Task 2 (WP-34a), Task 3 (WP-31), Task 6 (WP-35) first; at most three strong sessions.
+
+## 2026-12-26 — wave 3 Task 20 (adapter layers in their own namespaces)
+
+- Finding (spike S14): Blood 0.0.23 refuses, in a fetched package, any declaration outside `<pkg>`/`<pkg>.*`; workspace builds and gate 8 never saw it, so the six adapter layers were unusable from fetching apps. Owner decision F4: each layer is named after its service inside the adapter's own namespace (`vein.cache.db.Store`, `vein.cache.redis.Store`, `vein.mail.smtp.Delivery`, `vein.storage.s3.Blobs`, `vein.cable.pg.PubSub`, `vein.cable.redis.PubSub`); AGENTS.md amended.
+- Task 20 merged into `wave-3` at 7abc38a (review Approved, no fix round; all 4,519, gate 8 21/21). New `vein check` rule `ForeignNamespace`; gate 8 fetch smoke (steps 4–6); the mailer stopgap is gone. Ledger "Task 20" has the detail and the hand-offs (Task 16: `mail.smtp.*` config keys; Task 18: P48 symbols and doc sweep; lead: `blobs.blood:15` doc text after Task 19).
