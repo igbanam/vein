@@ -1,0 +1,103 @@
+namespace vein.gen
+
+// The generated Kamal files: `config/deploy.yml` and `.kamal/secrets` (design 9.17; Task 16,
+// WP-39). Neither holds a secret: `deploy.yml` names each one under `env.secret`, and
+// `.kamal/secrets` says where Kamal reads it when it runs.
+
+/// `vein.web.Config.drain`'s default, in seconds: Kamal's `drain_timeout` matches it (`vein.gen`
+/// does not depend on `vein.web`, so the number is repeated here).
+priv const DRAIN_SECONDS: u64 = 5
+
+/// `config/deploy.yml` of `app` on `database`: the web role runs the image's command (`serve
+/// --prepare`), a `jobs` role runs `jobs work`, kamal-proxy terminates TLS and probes `/up` on
+/// port 3000, `drain_timeout` is the app's drain time, `VEIN_ENV=production` is clear and
+/// `VEIN_MASTER_KEY` (and on PostgreSQL the database URL) secret, and the volumes are the SQLite
+/// database's and, for a full app, the uploaded files'.
+priv fn deploy_yml_text(app: str, database: Database, api_only: bool) -> str {
+    let text = fill_line(DEPLOY_TEXT, "__DB_SECRET__", match database {
+        .Sqlite => "",
+        .Postgresql => "# The database URL holds a password (database.url, read from __PREFIX__DATABASE__URL).\n- __PREFIX__DATABASE__URL",
+    })
+    text = fill_line(text, "__VOLUMES__", deploy_volumes(database, api_only))
+    text = text.replace("__DRAIN__", "$DRAIN_SECONDS")
+    with_app_name(text, app)
+}
+
+/// The `volumes:` block (and the blank line after it) for `database`; empty when there is none.
+priv fn deploy_volumes(database: Database, api_only: bool) -> str {
+    let lines: Vec<str> = []
+    if database is .Sqlite { lines.push("  - \"__APP___db:/app/db\"") }
+    if !api_only { lines.push("  - \"__APP___storage:/app/storage\"") }
+    if lines.is_empty() {
+        return ""
+    }
+    let list = std.text.join(lines, "\n")
+    "volumes:\n$list\n"
+}
+
+/// `.kamal/secrets` of `app` on `database`: the registry password and the database URL from the
+/// environment, the master key from `config/master.key`, each read when Kamal runs.
+priv fn kamal_secrets_text(app: str, database: Database) -> str {
+    let text = fill_line(SECRETS_TEXT, "__DB_SECRET__", match database {
+        .Sqlite => "",
+        .Postgresql => "# The database URL, with its password: export it before running Kamal.\n__PREFIX__DATABASE__URL=$$__PREFIX__DATABASE__URL",
+    })
+    with_app_name(text, app)
+}
+
+priv const DEPLOY_TEXT: str = r#"# Kamal deploy configuration (https://kamal-deploy.org). Replace the hosts, the registry and the
+# public name (proxy.host here, web.hosts in config/app.toml). No secret is written here: each one
+# named under env.secret is read from .kamal/secrets when Kamal runs.
+service: __APP__
+image: __APP__
+
+servers:
+  web:
+    hosts:
+      - 192.0.2.10
+  jobs:
+    hosts:
+      - 192.0.2.10
+    cmd: ./__APP__ jobs work
+
+proxy:
+  # kamal-proxy terminates TLS (design D2) and forwards plain HTTP to the app on port 3000.
+  ssl: true
+  host: example.com
+  app_port: 3000
+  # The probe comes over plain HTTP with the container's address as Host; the app answers this
+  # path whatever web.hosts and web.force_tls say (vein.web.Config.health_path).
+  healthcheck:
+    path: /up
+
+# Seconds kamal-proxy lets requests finish before the old container is stopped. After SIGTERM the
+# app itself drains for vein.web.Config.drain (5 seconds): change both together.
+drain_timeout: __DRAIN__
+
+registry:
+  username: your-user
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    VEIN_ENV: production
+  secret:
+    - VEIN_MASTER_KEY
+    __DB_SECRET__
+
+__VOLUMES__
+builder:
+  arch: amd64
+"#
+
+priv const SECRETS_TEXT: str = r#"# The secrets Kamal passes to the app (env.secret in config/deploy.yml) and the registry password.
+# Each line reads a secret from your environment or from a file on this machine when Kamal runs
+# (https://kamal-deploy.org/docs/configuration/environment-variables/). This file is committed:
+# never paste a secret itself here.
+KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD
+# The master key opens config/credentials.enc. It stays in config/master.key, which is never
+# committed and never copied into the image.
+VEIN_MASTER_KEY=$(cat config/master.key)
+__DB_SECRET__
+"#

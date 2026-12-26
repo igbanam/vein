@@ -7,9 +7,12 @@ priv const APP_COMMIT: str = "68154dea0b671fd1c9325bdb0dcc3d06de7a5901"
 /// Stimulus with their licences under `assets/vendor/`, W3-15).
 priv fn full_app_paths() -> Vec<str> {
     [
+        ".dockerignore",
         ".gitignore",
+        ".kamal/secrets",
         "AGENTS.md",
         "Dockerfile",
+        "README.md",
         "app/app_tests.blood",
         "app/controllers/home.blood",
         "app/jobs.blood",
@@ -75,7 +78,9 @@ priv fn lines_equal(text: str, line: str) -> u64 {
 }
 
 /// Whether `text` holds `master`, at most one separator (`_`, `.`, `-` or a space), then `key=`,
-/// in any letter case: a master key written into a file.
+/// in any letter case, followed by anything but `$`: a master key written into a file. A value
+/// starting with `$` reads the key from elsewhere when the file is used (`.kamal/secrets`:
+/// `VEIN_MASTER_KEY=$(cat config/master.key)`), so it holds no key.
 priv fn assigns_master_key(text: str) -> bool {
     let lower = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
@@ -86,10 +91,10 @@ priv fn assigns_master_key(text: str) -> bool {
     for i in 0..low.len() {
         if starts_at(low, i, "master") {
             let rest = i + 6
-            if starts_at(low, rest, "key=") { return true }
+            if starts_at(low, rest, "key=") && !starts_at(low, rest + 4, "$") { return true }
             if rest < low.len() {
                 let b = low.byte(rest)
-                if (b == '_' || b == '.' || b == '-' || b == ' ') && starts_at(low, rest + 1, "key=") { return true }
+                if (b == '_' || b == '.' || b == '-' || b == ' ') && starts_at(low, rest + 1, "key=") && !starts_at(low, rest + 5, "$") { return true }
             }
         }
     }
@@ -514,6 +519,15 @@ test "the master key check passes a mention" {
     assert !assigns_master_key("set VEIN_MASTER_KEY or write config/master.key")
 }
 
+test "the master key check passes a value read from elsewhere when the file is used" {
+    assert !assigns_master_key("VEIN_MASTER_KEY=$(cat config/master.key)")
+    assert !assigns_master_key("VEIN_MASTER_KEY=$$VEIN_MASTER_KEY")
+}
+
+test "the master key check still sees an assignment after a reference elsewhere in the file" {
+    assert assigns_master_key("VEIN_MASTER_KEY=$(cat config/master.key)\nmaster_key=0123abcd\n")
+}
+
 test "the import map pins the application, turbo, stimulus and the upload script" {
     let text = text_of(blog_plan(.Workspace), "config/importmap.toml")
     let pins: Vec<str> = []
@@ -565,7 +579,7 @@ test "the dockerfile never copies the master key" {
 
 test "the ignore file lists the generated, secret and built files" {
     let text = text_of(blog_plan(tag_source()), ".gitignore")
-    assert text.split("\n") == ["gen/", "config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
+    assert text.split("\n") == ["gen/", "config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
 }
 
 test "a git manifest pins the toolchain vein is built with" {
@@ -596,9 +610,32 @@ test "a postgresql app's db reset is refused in production too" {
     assert text_of(blog_pg_plan(), "main.blood").contains("if command is .Reset && env == .Production")
 }
 
-test "production trusts no proxy until one is listed" {
+test "production trusts the docker network kamal-proxy reaches the app from" {
     let text = text_of(blog_plan(.Workspace), "config/app.toml")
-    assert lines_equal(text, "web.trusted_proxies = [\"10.0.0.1\"]") == 0
+    assert lines_equal(text, "web.trusted_proxies = [\"172.16.0.0/12\"]") == 1
+}
+
+test "production says the trusted proxy is not matched against the peer" {
+    let text = text_of(blog_plan(.Workspace), "config/app.toml")
+    assert lines_equal(text, "# The app does not match this list against the connection (it cannot see the peer's") == 1
+    assert lines_equal(text, "# address): with any entry it believes X-Forwarded-For and X-Forwarded-Proto from every") == 1
+    assert lines_equal(text, "# peer, so the app's port must be reachable only through kamal-proxy: publish no port of") == 1
+    assert !text.contains("this must\n# match the proxy")
+}
+
+test "production trusts a proxy only in its own section" {
+    let text = text_of(blog_plan(.Workspace), "config/app.toml")
+    let before = text.split("[production]").get_cloned(0) ?? ""
+    assert !before.contains("trusted_proxies =")
+}
+
+test "production names the smtp settings, commented out, and never a password" {
+    let text = text_of(blog_plan(.Workspace), "config/app.toml")
+    assert lines_equal(text, "# mail.smtp.host = \"smtp.example.com\"") == 1
+    assert lines_equal(text, "# mail.smtp.port = 587") == 1
+    assert lines_equal(text, "# mail.smtp.implicit_tls = false") == 1
+    assert lines_equal(text, "# mail.smtp.username = \"blog\"") == 1
+    assert !text.contains("mail.smtp.password =")
 }
 
 test "the agents guide of a workspace app does not say gen is uncommitted" {
@@ -615,7 +652,7 @@ test "the ignore file of a local app lists the generated folder" {
 
 test "the ignore file of a workspace app leaves the generated folder to the workspace" {
     let text = text_of(blog_plan(.Workspace), ".gitignore")
-    assert text.split("\n") == ["config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "storage/", "/tmp/", ""]
+    assert text.split("\n") == ["config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
 }
 
 test "the app's own tests check the not-found page by a sentence of it" {

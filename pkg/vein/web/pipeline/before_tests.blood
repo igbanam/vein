@@ -288,6 +288,121 @@ test "an asset the development manifest serves under its own name is revalidated
     }
 }
 
+/// The settings of a deployed app: its public name listed, TLS forced, the proxy trusted.
+priv fn deployed() -> Config {
+    Config { hosts: ["blog.example"], force_tls: true, trusted_proxies: ["172.16.0.0/12"] }
+}
+
+test "a health probe from an unlisted host is passed on to routing" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up", "Host: evil.example\r\n", ""), config) == 0
+    }
+}
+
+test "a health probe naming the container's address is passed on to routing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up", "Host: 172.18.0.5:3000\r\n", ""), deployed()) == 0
+    }
+}
+
+test "a health probe over plain http is not redirected" {
+    let config = Config { force_tls: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up", "Host: blog.example\r\n", ""), config) == 0
+    }
+}
+
+test "a health probe with a query string is still the health path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up?probe=1", "Host: evil.example\r\n", ""), deployed()) == 0
+    }
+}
+
+test "a health probe without a host header is passed on to routing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up", "", ""), deployed()) == 0
+    }
+}
+
+test "a path near the health path is still refused for an unlisted host" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/up/", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/upx", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/up/x", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/UP", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/a/up", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "/%75p", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("GET", "//up", "Host: evil.example\r\n", ""), config) == 403
+    }
+}
+
+test "a path near the health path is still redirected over plain http" {
+    let config = Config { force_tls: true }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/", "Host: blog.example\r\n", ""), config) == 301
+        assert early_status(request_of("GET", "/up/", "Host: blog.example\r\n", ""), config) == 301
+        assert early_status(request_of("GET", "/upx", "Host: blog.example\r\n", ""), config) == 301
+        assert early_status(request_of("GET", "/%75p", "Host: blog.example\r\n", ""), config) == 301
+    }
+}
+
+test "a deployed app refuses an unlisted host on every other path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/posts", "Host: 172.18.0.5:3000\r\n", ""), deployed()) == 403
+    }
+}
+
+test "a deployed app redirects plain http on every other path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/posts", "Host: blog.example\r\n", ""), deployed()) == 301
+    }
+}
+
+test "the health path is the one the settings name" {
+    let config = Config { hosts: ["blog.example"], force_tls: true, health_path: "/healthz" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/healthz", "Host: evil.example\r\n", ""), config) == 0
+        assert early_status(request_of("GET", "/up", "Host: evil.example\r\n", ""), config) == 403
+    }
+}
+
+test "an empty health path exempts no request" {
+    let config = Config { hosts: ["blog.example"], health_path: "" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/up", "Host: evil.example\r\n", ""), config) == 403
+        assert early_status(request_of("OPTIONS", "*", "Host: evil.example\r\n", ""), config) == 403
+    }
+}
+
+test "a health probe still gets the cross-origin preflight answer" {
+    let config = Config { hosts: ["blog.example"], cors: .Some(http.CorsConfig { allow_origins: ["https://a.example"] }) }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        let req = request_of("OPTIONS", "/up", "Host: evil.example\r\nOrigin: https://a.example\r\nAccess-Control-Request-Method: GET\r\n", "")
+        let r = before_routing(mut req, config) ?? http.Response.status(0)
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://a.example")
+    }
+}
+
+test "the health probe's reply from an unlisted host over plain http carries the security headers" {
+    provide {
+        vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie,
+        std.Log.Null, Manifest.OneAsset,
+    } {
+        let req = request_of("GET", "/up", "Host: 172.18.0.5:3000\r\n", "")
+        assert before_routing(mut req, deployed()) is .None
+        let up = http.Response { status: 200, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text("<p>up</p>") }
+        let r = finished(move req, move up, deployed())
+        assert r.status == 200
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert r.header("Referrer-Policy") == .Some("strict-origin-when-cross-origin")
+        assert r.header("Content-Security-Policy") is .Some(_)
+    }
+}
+
 test "a digest is the last segment's stem ending in sixteen lowercase hex digits" {
     assert is_digested_asset("assets/app-0123456789abcdef.css")
     assert is_digested_asset("assets/controllers/hello-0123456789abcdef.js")
