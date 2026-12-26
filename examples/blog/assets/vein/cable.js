@@ -3,7 +3,8 @@
  * v1" (subprotocol vein-cable-v1).
  *
  * createConsumer(url) opens one socket to the app (default /vein/cable/socket), sending the token
- * of <meta name="vein-cable-token"> as the token parameter. consumer.subscribe(channel, params,
+ * of <meta name="vein-cable-token"> as the token parameter, read again at each (re)connect so a
+ * page Turbo has replaced sends its own token. consumer.subscribe(channel, params,
  * callbacks) answers { send(data), unsubscribe() }; the callbacks are connected, received,
  * rejected and disconnected. After a close or an error the socket reconnects (0.5 s doubling to
  * 30 s, 20 % jitter, reset by a confirm or 10 s connected); 10 s without a ping means it is dead;
@@ -18,7 +19,7 @@ const STALE_AFTER = 10000
 const MAX_FRAME = 65536
 
 export function createConsumer(url = "/vein/cable/socket") {
-  return new Consumer(socketUrl(url))
+  return new Consumer(url)
 }
 
 function socketUrl(path) {
@@ -36,8 +37,8 @@ function isObject(value) {
 }
 
 class Consumer {
-  constructor(url) {
-    this.url = url
+  constructor(path) {
+    this.path = path
     this.subs = new Map()
     this.count = 0
     this.delay = FIRST_DELAY
@@ -66,7 +67,7 @@ class Consumer {
 
   open() {
     if (this.stopped) return
-    const socket = new WebSocket(this.url, PROTOCOL)
+    const socket = new WebSocket(socketUrl(this.path), PROTOCOL)
     this.socket = socket
     this.welcomed = false
     socket.onmessage = (event) => this.onMessage(socket, event)

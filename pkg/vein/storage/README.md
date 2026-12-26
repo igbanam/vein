@@ -24,6 +24,33 @@ serves a file by signed path. The contract is section 19 of
   whole-file replies being built and answers 503 (`Retry-After: 1`) past 256 MiB; provide it once
   around the app's serve, not per request, so the count covers the process.
 
+## Media
+
+- `variant(blob, Variant { width, height, fit, format })` resizes or re-encodes an image, in
+  Blood (`image`), with no outside tool. `fit` is `Limit` (inside the box, never enlarged),
+  `Fill` (cover the box, crop from the centre) or `Pad` (inside the box, centred on a box-sized
+  canvas); `format` is `png`, `jpeg` (quality 82) or `webp`, empty to keep the source's. A
+  source over 50 MiB or 16,777,216 pixels is `TooLarge`; a side is held at 4,096. A variant is
+  made and stored on first request and recorded (`vein_variant_records`), so later requests
+  answer the recorded file. Each distinct spec is a new stored file: fix variant sizes in code,
+  never take them from request parameters unchecked.
+- `preview(blob, spec)` is a still of a video or PDF, then `variant(still, spec)`: a video's
+  frame at one second, a PDF's first page. The still is stored once; `purge(blob)` removes it
+  and every preview.
+- `analyze(blob)` answers `Metadata { width, height, duration_ms }` (zero is unknown). An image
+  is read from its first 1 MiB with no tool; a video or PDF goes to `Previewer`; any other type
+  answers `Metadata {}`.
+- `Previewer` makes stills and analyses videos and PDFs. `Previewer.None` fails every request
+  `Unavailable { tool: "none" }` (tests). `Previewer.Tools("tmp")`, what a generated app
+  provides, runs `ffmpeg` and `ffprobe` (MP4 and WebM) and `pdftoppm` (from `poppler-utils`) in
+  a fresh folder under the app's `tmp/`, removed afterwards. Each tool is looked up in
+  `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin` and `/bin`, run by absolute path with an
+  argument array, an environment of only that `PATH` (no master key), a 30-second budget and
+  20 MiB of output at most. A tool it cannot find or start is `Unavailable` (503), a run past
+  its budget `Timeout` (504), a refused input `Integrity` (422). The generated `Dockerfile`
+  installs none of them: add `ffmpeg poppler-utils` to its runtime `apt-get install` line to
+  show video and PDF previews.
+
 ## Backends
 
 - `Blobs.Disk(root)` keeps a file at `<root>/<k[0..2]>/<k[2..4]>/<key>`. Keys are 28 characters
