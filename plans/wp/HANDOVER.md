@@ -109,3 +109,11 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 
 - Owner: "Yes, release and start wave 3". `wave-2d` merged into `release` at e0cd314 (tree identical to the verified 57650e7); `v0.3.0` tagged on it and pushed. Published acceptance from GitHub 17/17 on 0.0.23; the README recipe built `vein 0.3.0`. STATE item 11 DONE.
 - Trunk `wave-3` cut from `release` at e0cd314 in `../vein.worktrees/wave-3`. Plan: `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (approved 2026-12-26). Next: pre-flight scan rulings, then Task 1 (spikes S12/S13, seams, documents, briefs).
+
+## 2026-12-26 — wave 3 Task 1 (open the wave)
+
+- Pre-flight scan done; lead rulings PF-0..PF-28 written into the plan header (they override task text). Task 1 cut into 1a, 1b, 1c (T1-split).
+- 1a (merged 866fb5a): spike S12 PASS (22/22 recorded runs; the server tick reads and writes an adopted WebSocket without stalling the reactor) — WebSocket channels stay in v1, W3-31 not applied, Task 13 runs and applies W3-17/W3-28. Probe S13 PASS (nested `sql.Db` provide) — the outbox relay stays. Step 5 probes recorded; finding: `std.sys.Command` looks a bare name up on the parent's `PATH` (ruling W3-19a: `Previewer.Tools` resolves absolute paths itself).
+- 1b (merged 91af453): seams of W3-1..32 (less W3-17/W3-28) as pending stubs; `tick_ms`, `health_path`, kernel arms, `VEIN_VERSION` 0.4.0, `vein-check` rules (raw strings, `.js` allow-list, `JsStyle`, `JsProtocol`, `ScriptOwner`) real. check ok, lint 0, 3003/3003, pending 63, gate 8 17/17.
+- 1c (documents): ledger `## Wave 3 (lead)`; design, contracts and work-packages for wave 3 as built; STATE, STATUS (wave 3 rows with the parts of W3-2), `wp_map.yml` (per-file script owners, hand-over notes), COMMON "Wave 3 conventions"; `http.ConnId` added to `symbols()`, the inventory and the 0.0.23 baseline; the seventeen briefs (1c-briefs).
+- Next: fan-out per the plan's schedule — Task 2 (WP-34a), Task 3 (WP-31), Task 6 (WP-35) first; at most three strong sessions.
