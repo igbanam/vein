@@ -6,8 +6,9 @@ namespace vein.cable
 /// - `publish` is one `INSERT`; the cursor is the row's id, never a time (DS-3). Every 100th
 ///   publish of this layer first deletes up to 500 rows older than 24 hours (by `std.sys.Clock`'s
 ///   wall time, used for retention only).
-/// - `poll` answers at most 100 messages of the topic after the cursor, in id order, and the id of
-///   the last one (or the cursor it was given); `head` is the topic's highest id, or 0.
+/// - `poll` answers at most 100 messages of the topic after the cursor, in id order, each with its
+///   id, and the id of the last one (or the cursor it was given); `head` is the topic's highest
+///   id, or 0.
 /// - A payload past 64 KiB or a topic name past 512 bytes fails `TooLarge` and stores nothing; a
 ///   failed insert, poll or head fails `Backend`. A failed trim logs `Warn` on `vein.cable` (`op:
 ///   "trim"`, `topic`) and the message is still stored (lead ruling 34a-trim).
@@ -33,8 +34,8 @@ pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log } {
         let _ = store_message(topic, payload, count)?
     }
 
-    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { Error } {
-        read_messages(topic, cursor, mut out)?
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        read_polled(topic, cursor, mut out)?
     }
 
     fn head(topic: str) -> u64 fails { Error } {
@@ -75,10 +76,11 @@ pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { s
     id_cursor(row.id)
 }
 
-/// Appends to `out` at most 100 messages of `topic` stored after `cursor`, in id order, and
-/// answers the id of the last one, or `cursor` when there is none (PF-11: `PubSub.Db`'s read
-/// step, shared with `vein.cable.pg.PubSub`). Never waits. A database failure fails `Backend`.
-pub fn read_messages(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { sql.Db } fails { Error } {
+/// Appends to `out` at most 100 messages of `topic` stored after `cursor`, in id order, each
+/// with its id, and answers the id of the last one, or `cursor` when there is none (PF-11:
+/// `PubSub.Db`'s read step, shared with `vein.cable.pg.PubSub`; lead ruling L1). Never waits. A
+/// database failure fails `Backend`.
+pub fn read_polled(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 needs { sql.Db } fails { Error } {
     if cursor > std.i64.MAX.to_u64() {
         return cursor
     }
@@ -88,8 +90,19 @@ pub fn read_messages(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 need
     }
     let next = cursor
     for r in rows {
-        out.push(r.payload.clone())
         next = id_cursor(r.id)
+        out.push(Polled { id: next, payload: r.payload.clone() })
+    }
+    next
+}
+
+/// `read_polled` without the ids: appends the payloads alone to `out` and answers the same
+/// cursor (for tests and callers that only count or read the messages).
+pub fn read_messages(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { sql.Db } fails { Error } {
+    let polled: Vec<Polled> = []
+    let next = read_polled(topic, cursor, mut polled)?
+    for p in polled {
+        out.push(p.payload.clone())
     }
     next
 }

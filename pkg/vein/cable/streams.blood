@@ -142,11 +142,11 @@ priv fn pump_topic(topic: str, known: Option<u64>, mut turns: u64) -> Option<u64
     let live = start
     let count: u64 = 0
     if known is .Some(_) {
-        let out: Vec<Vec<u8>> = []
+        let out: Vec<Polled> = []
         match try PubSub.poll(topic, start, mut out) {
             .Ok(n) => {
                 live = n
-                count += publish_batch(topic, start, n, out)
+                count += publish_batch(topic, out)
             },
             .Err(_) => warn_failure("poll", topic),
         }
@@ -160,24 +160,23 @@ priv fn pump_topic(topic: str, known: Option<u64>, mut turns: u64) -> Option<u64
     .Some(live)
 }
 
-/// Publishes `batch` (read after `start`, ending at `end`) to the topic's streams; answers how
-/// many messages it published.
-priv fn publish_batch(topic: str, start: u64, end: u64, batch: Vec<Vec<u8>>) -> u64 needs { http.SseHub } {
+/// Publishes `batch` to the topic's streams, each frame with its own message's cursor; answers
+/// how many messages it published.
+priv fn publish_batch(topic: str, batch: Vec<Polled>) -> u64 needs { http.SseHub } {
     let n = batch.len()
-    let i: u64 = 0
-    for payload in batch {
-        i += 1
-        let _ = http.SseHub.publish(topic, frame_of(payload, if i == n { end } else { start }))
+    for m in batch {
+        let _ = http.SseHub.publish(topic, frame_of(m.payload, m.id))
     }
     n
 }
 
 /// Sends `conn` up to 100 messages of `topic` after its cursor `after`; it rejoins the hub when
 /// it reached `live` (or nothing more could be read), else it stays in the backlog at its new
-/// cursor. A refused `push_to` stops the batch and leaves `conn` in the backlog at `after`, out of
-/// the hub (lead ruling 34a-refused). Answers how many messages the hub took.
+/// cursor. A refused `push_to` stops the batch and leaves `conn` in the backlog, out of the hub,
+/// after the last message the hub took (lead rulings 34a-refused, L1). Answers how many messages
+/// the hub took.
 priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> u64 needs { PubSub, http.SseHub, Listeners, std.Log } {
-    let out: Vec<Vec<u8>> = []
+    let out: Vec<Polled> = []
     let end = match try PubSub.poll(topic, after, mut out) {
         .Ok(n) => n,
         .Err(_) => {
@@ -188,11 +187,13 @@ priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> u64 ne
     }
     let n = out.len()
     let i: u64 = 0
-    for payload in out {
-        if !http.SseHub.push_to(conn, frame_of(payload, if i + 1 == n { end } else { after })) {
-            let _ = Listeners.watch(conn, topic, .Some(after))
+    let taken = after
+    for m in out {
+        if !http.SseHub.push_to(conn, frame_of(m.payload, m.id)) {
+            let _ = Listeners.watch(conn, topic, .Some(taken))
             return i
         }
+        taken = m.id
         i += 1
     }
     if n > 0 && end < live {
