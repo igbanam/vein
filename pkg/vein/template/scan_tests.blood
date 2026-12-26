@@ -169,6 +169,125 @@ test "a template larger than one mebibyte is refused" {
     assert (try scan("a/b.html.vein", big.into_str_lossy())).err() is .Some(.BadHeader { line: 0, .. })
 }
 
+// The public tokenizer (`tags`, ruling W2D-5): the compiler's own reader, for `vein check`.
+
+priv fn one(text: str) -> Source {
+    Source { path: "a/b.html.vein", text: text.clone() }
+}
+
+test "the tokenizer reads text, holes, code, comments and directives with their lines" {
+    let got = tags(one("<%@ params(a: str) %>\n<p><%= a %></p>\n<%# n %><% x() %>"))?
+    let want: Vec<Tag> = [
+        Tag { kind: .Directive, body: " params(a: str) ", line: 1 },
+        Tag { kind: .Text, body: "\n<p>", line: 1 },
+        Tag { kind: .Hole, body: " a ", line: 2 },
+        Tag { kind: .Text, body: "</p>\n", line: 2 },
+        Tag { kind: .Comment, body: " n ", line: 3 },
+        Tag { kind: .Code, body: " x() ", line: 3 },
+    ]
+    assert got == want
+}
+
+test "a tag body keeps its line feeds, so its lines can be counted from the tag's line" {
+    let got = tags(one("<%\nlet h = f(x) %>"))?
+    assert got == [Tag { kind: .Code, body: "\nlet h = f(x) ", line: 1 }]
+}
+
+test "the tokenizer reads a doubled percent as the text of a tag opener" {
+    assert tags(one("a<%% b %>"))? == [Tag { kind: .Text, body: "a<% b %>", line: 1 }]
+}
+
+test "the tokenizer skips a tag closer inside a character literal in a directive" {
+    let got = tags(one("<%@ params(q: u8 = '\"') %><%= f(x) %>"))?
+    assert got.len() == 2
+}
+
+test "the tokenizer skips a tag closer inside a string inside an interpolation" {
+    let got = tags(one("<%= pick(\"a $${g(\"%>\")} b\", y) %>"))?
+    assert got == [Tag { kind: .Hole, body: " pick(\"a $${g(\"%>\")} b\", y) ", line: 1 }]
+}
+
+test "the tokenizer skips a tag closer inside a raw string" {
+    let got = tags(one("<%= f(r#\"a\"b %> c\"#, y) %>"))?
+    assert got == [Tag { kind: .Hole, body: " f(r#\"a\"b %> c\"#, y) ", line: 1 }]
+}
+
+test "the tokenizer reports a tag left open at the line it opened" {
+    assert (try tags(one("x\n<%= \"%>"))).err() is .Some(.Unclosed { line: 2, .. })
+}
+
+test "the tokenizer refuses a template larger than one mebibyte" {
+    let big = std.bytes.Bytes.with_capacity(1_048_600)
+    while big.len() <= 1_048_576 {
+        big.push_str("xxxxxxxxxxxxxxxx")
+    }
+    assert (try tags(one(big.into_str_lossy()))).err() is .Some(.BadHeader { line: 0, .. })
+}
+
+// The template text the tokens stand for: each `<%` of a text token doubled back to `<%%`, each
+// tag between its opener and `%>`. `None` when a token's line is not 1 + the line feeds before it.
+priv fn rebuilt(toks: Vec<Tag>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for tag in toks {
+        if tag.line != count_newlines(out.clone().into_str_lossy()) + 1 { return .None }
+        match tag.kind {
+            .Text => {
+                let b = tag.body.clone()
+                for i in 0..b.len() {
+                    out.push_byte(b.byte(i))
+                    if b.byte(i) == '%' && i > 0 && b.byte(i - 1) == '<' { out.push_byte('%') }
+                }
+            }
+            .Hole => out.push_str("<%=${tag.body}%>")
+            .Code => out.push_str("<%${tag.body}%>")
+            .Comment => out.push_str("<%#${tag.body}%>")
+            .Directive => out.push_str("<%@${tag.body}%>")
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+// The tricky texts of a template: tag openers and closers, strings, interpolations, raw strings,
+// character literals and line feeds.
+priv fn template_piece(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = ["<%=", "<%", "<%#", "<%@", "<%%", "%>", "\"", "\"\"\"", "'", "'\"'", "$${", "}", "r#\"", "\"#", "r\"", "\\", "x", "\n", " ", "%"]
+    pieces.get_cloned(t.uint_span(0, 19)) ?? ""
+}
+
+test "the tokens of a template stand for its text, each on the line it starts on" {
+    verify.property(seed: 31, trials: 500) { mut t =>
+        let text: str = ""
+        for _ in 0..t.uint_span(0, 16) {
+            text.push(template_piece(mut t))
+        }
+        match try tags(one(text)) {
+            .Ok(toks) => rebuilt(toks) == .Some(text)
+            .Err(e) => e is .Unclosed { .. }
+        }
+    }
+}
+
+test "the compiler reads the tokens the public tokenizer reads, trimmed" {
+    verify.property(seed: 32, trials: 500) { mut t =>
+        let text: str = ""
+        for _ in 0..t.uint_span(0, 16) {
+            text.push(template_piece(mut t))
+        }
+        match try tags(one(text)) {
+            .Ok(toks) => {
+                let .Some(inner) = (try tokenize("a/b.html.vein", text)).ok() else { return false }
+                let same = inner.len() == toks.len()
+                for k in 0..std.num.min(inner.len(), toks.len()) {
+                    let want = if toks[k].kind == .Text { toks[k].body.clone() } else { std.text.trim(toks[k].body) }
+                    if inner[k].kind != toks[k].kind || inner[k].text != want || inner[k].line != toks[k].line { same = false }
+                }
+                same
+            }
+            .Err(_) => (try tokenize("a/b.html.vein", text)).ok().is_none()
+        }
+    }
+}
+
 test "a template with more than ten thousand pieces is refused" {
     let many = std.bytes.Bytes.new()
     many.push_str("<%@ params(x: str) %>\n")

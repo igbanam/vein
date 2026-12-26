@@ -158,25 +158,36 @@ test "the view audit passes a scheme-like text outside a URL attribute" {
 }
 
 test "a template's chunks are the text around its holes" {
-    assert template_chunks("<%@ params(a: str) %>\n<b><%= a %></b>\n").chunks == ["\n<b>", "</b>\n"]
+    assert template_chunks("<%@ params(a: str) %>\n<b><%= a %></b>\n") is .Some(h) && h.chunks == ["\n<b>", "</b>\n"]
 }
 
 test "a template's code and notes are not chunk text" {
-    assert template_chunks("<% if a { %>x<%# note %><% } %>").chunks == ["x"]
+    assert template_chunks("<% if a { %>x<%# note %><% } %>") is .Some(h) && h.chunks == ["x"]
 }
 
 test "a %> inside a string in a hole does not end it" {
-    assert template_chunks("<%= \"%>\" %>y").chunks == ["", "y"]
+    assert template_chunks("<%= \"%>\" %>y") is .Some(h) && h.chunks == ["", "y"]
+}
+
+test "a doubled percent is chunk text, as the compiler writes it" {
+    assert template_chunks("a<%% b<%= x %>") is .Some(h) && h.chunks == ["a<% b", ""]
 }
 
 test "a hole's line is the line its tag opens on" {
-    assert template_chunks("a\nb\n<%= x %>").lines == [3]
+    assert template_chunks("a\nb\n<%= x %>") is .Some(h) && h.lines == [3]
+}
+
+test "a template the compiler cannot tokenize has no chunks" {
+    assert template_chunks("<%= \"%>").is_none()
 }
 
 test "fuzz: chunking a template never traps" (seed: u64, mut t: std.Tape) {
     let s = if t.bool() { t.utf8(300) } else { std.text.from_utf8(t.bytes(300)) ?? "" }
-    let h = template_chunks(s)
-    assert h.chunks.len() == h.lines.len() + 1
+    let ok = match template_chunks(s) {
+        .Some(h) => h.chunks.len() == h.lines.len() + 1,
+        .None => true,
+    }
+    assert ok
 }
 
 test "fuzz: the URL audit never traps" (seed: u64, mut t: std.Tape) {
@@ -200,15 +211,26 @@ test "a Builder.lit call outside gen/ is flagged" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
         put("/app/app/helpers.blood", "namespace blog\n\npub fn f(mut b: vein.html.Builder) { b.lit(\"<b>\") }\n")?
-        assert builder_findings("/app")? == ["app/helpers.blood:3: calls `.lit(`; only generated views (gen/) may write literal markup (ruling P61)"]
+        assert markup_scan("/app")?.findings == ["app/helpers.blood:3: calls `.lit(`; only generated views (gen/) may write literal markup (ruling P61)"]
+    }
+}
+
+test "vein check prints a Builder.lit call outside gen/ and fails the literal markup step" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Replying([said(""), said(LINT_CLEAN)]) } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\n\npub fn f(mut b: vein.html.Builder) { b.lit(\"<b>\") }\n")?
+        check_command("/app")
+        let out = printed()
+        assert out.contains("app/helpers.blood:3: calls `.lit(`; only generated views (gen/) may write literal markup (ruling P61)\n")
+        assert out.contains("vein: check failed: literal markup")
     }
 }
 
 test "raw_trusted outside gen/ is flagged" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
-        put("/app/app/helpers.blood", "namespace blog\npub fn f(s: str) -> vein.html.Markup { vein.html.Markup.raw_trusted(s) }\n")?
-        assert builder_findings("/app")?.len() == 1
+        put("/app/app/helpers.blood", "namespace blog\npub fn f(s: str) -> html.Html { html.Html.raw_trusted(s) }\n")?
+        assert markup_scan("/app")?.findings.len() == 1
     }
 }
 
@@ -216,7 +238,7 @@ test "a commented-out Builder call is not flagged" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
         put("/app/app/helpers.blood", "namespace blog\n// b.lit(\"x\") is for generated views\n")?
-        assert builder_findings("/app")?.is_empty()
+        assert markup_scan("/app")?.findings.is_empty()
     }
 }
 
@@ -224,7 +246,7 @@ test "Builder calls under gen/ are not flagged" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
         put("/app/gen/views/posts.blood", "    let b = vein.html.begin(1, 2)\n    b.lit(\"x\")\n")?
-        assert builder_findings("/app")?.is_empty()
+        assert markup_scan("/app")?.findings.is_empty()
     }
 }
 

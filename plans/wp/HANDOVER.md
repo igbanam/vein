@@ -96,3 +96,11 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Wave 2c (trunk `wave-2c` in `../vein.worktrees/wave-2c`): Task 1 re-surveyed and classified (U4–U12; 25 findings), documents and probes first; Task 2 moved the pin to 0.0.23, renamed every derived path to `<Service>.Http.*` (code, generator text, goldens, examples/blog, site), bumped `vein` to 0.2.0, gave tool-spawned `blood` stores inside temp folders (U3, U11), recorded `baseline-0.0.23.json`; Task 3 final review (fable) "With fixes", one fix wave (Dockerfile installer pinned to the toolchain, install page, re-dating), scoped re-review clean.
 - Trunk `wave-2c` on 0.0.23: check ok, lint 0, 2743/2743, pending 35, probes match, gate 8 17/17, no leaked `~/.cache/blood/v1/ws` entries. User-level: a v0.2.0 app with the default `blood` at 0.0.22 switches to its pin (15/15).
 - Waiting for the owner (STATE item 10): merge `wave-2c`, tag `v0.2.0` on the merge, push, published acceptance with 0.0.23 first on PATH.
+
+## 2026-12-26 — wave 2d (Blood's html through the gate) built and reviewed; waiting for the owner checkpoint
+
+- Owner (2026-12-25): "also adopt the first party html from Blood". Wave 2d on trunk `wave-2d` (cut from `release` at 82c39e2): `html.Html` is the markup type, and `vein.html` stays as a gate in front of it (rulings H1–H20, W2D-1..6 in the ledger). `vein` is 0.3.0. Port in four steps (gate, then dom/richtext/mail and template/web/turbo in parallel, then view/testing/assets, then gen/`vein`/blog); `vein check`'s P61 scan became a markup scan with the `// vein:trusted <reason>` opt-out (H19, H20).
+- Two security rounds on the gate found and closed four pre-existing `&`-split URL bypasses (W2D-3) and checked every `ping`/`srcset`/`imagesrcset` URL token; the last re-review was clean.
+- Final review in two parts on the most capable model (A security, B the rest): both "With fixes", 0 Critical, no gate bypass found. Exit fix wave: code part (W2D-5: `vein.template` exposes its tags and the scan uses them; minors) and docs part (these records, design/contracts/site/README).
+- Wave 3 plan approved by the owner (2026-12-26); it starts after wave 2 is done.
+- Waiting for the owner (STATE item 11): merge `wave-2d`, tag `v0.3.0` on the merge, push, published acceptance with 0.0.23 first on PATH, build `vein` from the README recipe.

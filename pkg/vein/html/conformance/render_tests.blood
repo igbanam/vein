@@ -1,0 +1,279 @@
+namespace vein.html
+
+// The self-check table (H5a): every upstream `html.Render` impl in every hole position. Each hole
+// is either refused (the refused count goes up by one and no byte is written) or the bytes it
+// writes cannot leave its position. The expected outcome of each cell is the Task 1 fix-round
+// probe's.
+
+// One value of each upstream `Render` impl.
+@derive(Copy, Eq, Show)
+priv enum Sample {
+    Text, Flag, Small, Signed, Single, Double,
+    Markup, OpenMarkup,
+    SomeText, NoText, Texts, TextSlice, Unit,
+    OneAttr, Attributes,
+    ParsedUrl, ScriptUrl,
+    TrustedCss, CssValue, StyleValue,
+    OpenScript, ClosedScript, JsonValue, Sources,
+}
+
+priv fn samples() -> Vec<Sample> {
+    [
+        .Text, .Flag, .Small, .Signed, .Single, .Double,
+        .Markup, .OpenMarkup,
+        .SomeText, .NoText, .Texts, .TextSlice, .Unit,
+        .OneAttr, .Attributes,
+        .ParsedUrl, .ScriptUrl,
+        .TrustedCss, .CssValue, .StyleValue,
+        .OpenScript, .ClosedScript, .JsonValue, .Sources,
+    ]
+}
+
+priv fn parsed(s: str) -> html.Url { (try html.Url.parse(s)).ok() ?? html.Url.invalid() }
+
+// Fills the next hole of `b` with `sample`'s value.
+priv fn put(mut b: Builder, sample: Sample) {
+    match sample {
+        .Text => b.val("& < > \" '")
+        .Flag => b.val(true)
+        .Small => {
+            let n: u8 = 7
+            b.val(n)
+        }
+        .Signed => {
+            let n: i64 = -4
+            b.val(n)
+        }
+        .Single => {
+            let x: f32 = 1.5
+            b.val(x)
+        }
+        .Double => {
+            let x: f64 = 2.5
+            b.val(x)
+        }
+        .Markup => b.val(html.Html.raw_trusted("<b>x</b>"))
+        .OpenMarkup => b.val(html.Html.raw_trusted("</textarea><script>"))
+        .SomeText => {
+            let v: Option<str> = .Some("<")
+            b.val(v)
+        }
+        .NoText => {
+            let v: Option<str> = .None
+            b.val(v)
+        }
+        .Texts => {
+            let v: Vec<str> = ["a<", "b"]
+            b.val(v)
+        }
+        .TextSlice => {
+            let v: Vec<str> = ["a<", "b"]
+            let s: [str] = v.view_of()
+            b.val(s)
+        }
+        .Unit => b.val(())
+        .OneAttr => b.val(html.attr("class", "x"))
+        .Attributes => b.val(html.Attrs.new().set("class", "x"))
+        .ParsedUrl => b.val(parsed("https://a.example/?q=<x>"))
+        .ScriptUrl => b.val(html.Url.raw_trusted("javascript:alert(1)"))
+        .TrustedCss => b.val(html.Css.raw_trusted("</p><script>"))
+        .CssValue => b.val(html.Css.Value.px(3.0))
+        .StyleValue => b.val(html.Style.new().set("color", html.Css.Value.str("red")))
+        .OpenScript => b.val(html.Js.raw_trusted("<script>alert(1)"))
+        .ClosedScript => b.val(html.Js.raw_trusted("alert(1)"))
+        .JsonValue => b.val(html.json("<x>"))
+        .Sources => b.val(html.Srcset.new().width(parsed("https://a.example/a.png"), 100))
+    }
+}
+
+// What a hole's written bytes must not do, by position.
+@derive(Copy, Eq, Show)
+priv enum Rule { ElementText, Escapable, Quoted, Url, Refused }
+
+priv struct Place {
+    priv before: str
+    priv rule: Rule
+}
+
+priv fn place(before: str, rule: Rule) -> Place { Place { before: before.clone(), rule } }
+
+priv fn places() -> Vec<Place> {
+    [
+        place("<p>", .ElementText)
+        place("<textarea>", .Escapable)
+        place("<title>", .Escapable)
+        place("<p title=\"", .Quoted)
+        place("<a href=\"", .Url)
+        place("<", .Refused)
+        place("<p ", .Refused)
+        place("<p cl", .Refused)
+        place("<p class=", .Refused)
+        place("<p class='", .Refused)
+        place("<script>", .Refused)
+        place("<style>", .Refused)
+        place("<!--", .Refused)
+        place("<a onclick=\"", .Refused)
+        place("<script src=\"", .Refused)
+    ]
+}
+
+// True when `sample` is refused at a position with `rule`. These are the probe's outcomes, with
+// one difference (WP-HTML-gate ruling): rendered alone as the gate renders element text,
+// upstream text-escapes `Css` and `Js` (`&lt;script&gt;`), so both are written there, not refused.
+priv fn expect_refused(sample: Sample, rule: Rule) -> bool {
+    match sample {
+        .OneAttr => true
+        .Attributes => true
+        .OpenMarkup => rule == .ElementText
+        .OpenScript => rule == .Quoted || rule == .Url
+        .ClosedScript => rule == .Quoted || rule == .Url
+        .ScriptUrl => rule == .Url
+        .StyleValue => rule == .Url
+        _ => rule == .Refused
+    } || rule == .Refused
+}
+
+// The bytes of `s` from `from` on.
+priv fn tail(s: str, from: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in from..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn holds(s: str, c: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == c { return true }
+    }
+    false
+}
+
+// True when `written`, a hole's bytes at a position with `rule`, stays in that position.
+priv fn stays(written: str, rule: Rule) -> bool {
+    match rule {
+        .ElementText => audit([written.clone()]).is_empty()
+        .Escapable => !holds(written, '<')
+        .Quoted => !holds(written, '"') && !holds(written, '<') && !holds(written, '>')
+        .Url => {
+            let clean = !holds(written, '"') && !holds(written, '<') && !holds(written, '>')
+            clean && is_safe_url(html.decode_entities_in(written, .Attribute))
+        }
+        .Refused => written.is_empty()
+    }
+}
+
+// One cell: the hole's written bytes and whether it was refused.
+priv struct Cell {
+    priv written: str
+    priv refused: bool
+}
+
+priv fn cell(p: Place, sample: Sample) -> Cell {
+    let b = begin(1, 16)
+    b.lit(p.before)
+    let before = b.refused
+    put(mut b, sample)
+    let refused = b.refused != before
+    let out = b.finish().into_str()
+    Cell { written: tail(out, p.before.len()), refused }
+}
+
+test "every upstream value in every position is refused or stays where it is" {
+    for p in places() {
+        for sample in samples() {
+            let c = cell(p, sample)
+            if c.refused {
+                assert c.written.is_empty()
+            } else {
+                assert stays(c.written, p.rule)
+            }
+        }
+    }
+}
+
+test "every upstream value in every position is refused exactly where the probe refused it" {
+    // Each cell whose outcome differs, named, so a failure says which.
+    let differ: Vec<str> = []
+    for p in places() {
+        for sample in samples() {
+            if cell(p, sample).refused != expect_refused(sample, p.rule) {
+                differ.push("${std.text.show(sample)} after ${p.before}")
+            }
+        }
+    }
+    assert std.text.join(differ, "; ") == ""
+}
+
+// A custom `Render` impl that tries to write its text as literal markup through upstream's public
+// `Interpolator.lit`: one of the unchecked paths contracts 5 names. At 0.0.23 upstream refuses a
+// literal inside a hole (`DisallowedHole { context: literal }`), so the gate refuses the hole; the
+// gate's own `textarea` and quoted-value checks stand behind that if upstream changes.
+priv struct Breakout {
+    priv text: str
+}
+
+impl html.Render for Breakout {
+    fn render_into(v: Self, mut b: html.Interpolator) { b.lit(v.text) }
+}
+
+test "a custom value that writes a quote into a quoted value writes nothing" {
+    let v = Breakout { text: "x\" onmouseover=\"alert(1)" }
+    assert vein.html"<p title=\"${v}\">t</p>".as_str() == "<p title=\"\">t</p>"
+}
+
+test "a custom value that closes a textarea writes nothing" {
+    let v = Breakout { text: "</textarea><script>alert(1)</script><textarea>" }
+    assert vein.html"<textarea>${v}</textarea>".as_str() == "<textarea></textarea>"
+}
+
+// Canaries (fix round 1): upstream refuses a custom value's literal inside a hole today. When it
+// stops, these fail, and the gate's own byte checks (`quoted_middle`, `escapable_middle` in
+// builder.blood) are what stand between such a value and the page.
+priv const LOAD_BEARING: str = "upstream no longer refuses this — the gate's byte checks at builder.blood are now load-bearing"
+
+priv fn upstream_verdict(open: str, close: str, text: str) -> str {
+    let i = html.begin(1, 0)
+    i.lit(open)
+    i.val(Breakout { text: text.clone() })
+    i.lit(close)
+    if (try i.finish_strict()).ok() is .None { "refused" } else { LOAD_BEARING }
+}
+
+test "upstream refuses a custom value that writes literal markup into a quoted value" {
+    assert upstream_verdict("<p title=\"", "\">", "x\" onmouseover=\"alert(1)") == "refused"
+}
+
+test "upstream refuses a custom value that writes literal markup into a textarea" {
+    assert upstream_verdict("<textarea>", "</textarea>", "</textarea><script>alert(1)</script><textarea>") == "refused"
+}
+
+test "the gate's quoted-value check refuses a render whose value holds a quote" {
+    assert quoted_middle("<p title=\"x\" onmouseover=\"alert(1)\">") is .None
+}
+
+test "the gate's quoted-value check refuses a render whose value holds an angle bracket" {
+    assert quoted_middle("<p title=\"a>b\">") is .None
+}
+
+test "the gate's quoted-value check keeps a clean value" {
+    assert quoted_middle("<p title=\"a&amp;b\">") == .Some("a&amp;b")
+}
+
+test "the gate's textarea check refuses a render that closes the textarea" {
+    assert escapable_middle("<textarea></textarea><script>alert(1)</script><textarea></textarea>") is .None
+}
+
+test "the gate's textarea check keeps escaped text" {
+    assert escapable_middle("<textarea>&lt;b&gt;</textarea>") == .Some("&lt;b&gt;")
+}
+
+test "trusted script text in element text is written escaped" {
+    let c = cell(place("<p>", .ElementText), .OpenScript)
+    assert c.written == "&lt;script&gt;alert(1)"
+}
+
+test "an empty optional value in a quoted value is written, not refused" {
+    let c = cell(place("<p title=\"", .Quoted), .NoText)
+    assert !c.refused
+}
