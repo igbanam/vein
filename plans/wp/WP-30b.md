@@ -87,18 +87,33 @@ upstream `http.Exchange`, `http.RoutePolicy`, `http.BodyPlan`, `http.CompletedBo
   answered by `Site.Root`, not `Site.Web`, so they carry no security headers and write no
   `vein.web.request` line (the server smoke test shows it) — they reveal nothing and carry no
   body — cost if wrong: a log reader misses refused stream attempts.
-- Previewer (blocked, for the lead): generated apps provide `vein.storage.Previewer.Tools` as the
-  brief says, but `Previewer.Tools needs { .., std.sys.Env, .. }` (32-needs) while `vein.storage`'s
-  ceiling in contracts 1 is the http set, without `.Env`. Inside the workspace everything compiles;
-  an app with a Git or Local source does not: gate 8 run 1 failed `blood build` ("
-  `vein.storage.Previewer.Tools` needs `std.sys.Env` (`.Env`), which its external package was not
-  granted"); with `Previewer.None` provided instead (run 2, 25e4e8b, reverted), `blood build`
-  passed but `vein check`'s `blood check` refused the same code inside `vein.storage`
-  (`Previewer.Tools`, `tool_still`, `tool_analyze`, `run_job`), so no full app outside the workspace
-  passes `vein check` whatever it provides. The fix is a ceiling change (contracts 1,
-  `tools/vein-check/table.blood`, `vein.gen.package_graph`'s `vein.storage` row,
-  `pkg/vein/storage/package.blood`, and the `Dep` caps the generator writes) or `Previewer.Tools`
-  without `Env` — the lead's call.
+- Found: `Previewer.Tools needs { .., std.sys.Env, .. }` (32-needs) while `vein.storage`'s ceiling
+  (contracts 1) has no `.Env`: inside the workspace everything compiled, but gate 8's app (a Local
+  source) failed `blood build` (run 1) and, with `Previewer.None` (25e4e8b, reverted), `blood check`
+  of `vein.storage`'s own code (run 2). A throwaway commit adding `.Env` to the ceiling passed 17/17
+  (reset). Reported; the lead ruled W3-19b instead.
+- Ruling W3-19b (lead): do not widen `vein.storage`'s ceiling — `.Env` would let the storage
+  package read every environment variable, `VEIN_MASTER_KEY` included. `Previewer.Tools` no longer
+  calls `std.sys.temp_dir()`: it is `pub layer Previewer.Tools(work_root: str): Previewer needs {
+  std.sys.Process, std.sys.Fs, std.sys.Clock, std.Log }` (lead-approved edit to merged WP-32 code,
+  `pkg/vein/storage/media/tools.blood` and its tests). The work root is refused (`Io`, no tool
+  runs) when empty, starting with `-`, or holding anything outside `[A-Za-z0-9/._-]`; it is
+  resolved through `std.sys.Fs.resolve` (0.0.23: against the working directory, links expanded,
+  `.`/`..` folded — the system file system answers an absolute path); a result that is still
+  relative (an in-memory file system answers `tmp` for `tmp`) is prefixed `./`, so no path a tool
+  sees can start with `-`; the result must pass `is_plain_dir` (`/` or `./` start, same alphabet)
+  and is made if missing (`make_dir_all`); run folders stay `vein-media-*` `0700`, input `0600`
+  `CreateNew`, removal on every path; `fresh_dir` keeps its own check — cost if wrong: an app
+  whose working directory is not its root puts `tmp/` elsewhere (as `storage/` and `db/`).
+- Ruling w3-19b-default: a layer argument cannot have a default at 0.0.23 ("default parameter
+  values are only allowed on `fn` and `trait` declarations"), so the layer takes `work_root: str`
+  and the generated app writes `vein.storage.Previewer.Tools("tmp")`; a full app's `.gitignore`
+  gains `/tmp/` (an API app has no previewer and is unchanged) — cost if wrong: none.
+- Lead rulings accepted (2026-12-26): PF-6 as built (the upload route's 100 MiB plan in
+  `Site.Root.routes`, `check_head` 404 until Task 19 checks the token); the `Files` mount forwards
+  only `GET`/`HEAD` until Task 19; `script_files` `fails { Error }` (contracts 22 at merge); the
+  edits to `controller_tests_file.blood`, `model_tests.blood`, `scaffold_tests.blood` (Task 14
+  inherits them).
 
 ## Hand-offs
 
@@ -106,9 +121,12 @@ upstream `http.Exchange`, `http.RoutePolicy`, `http.BodyPlan`, `http.CompletedBo
   token check (before the body is buffered), and forward `POST`/`PUT` in `Site.Live.files`
   (`FILES_IMPL_TEXT`, `SITE_ROOT_TEXT` in `generators/app/site.blood`); the generated tests "the
   upload route is refused before its body is read" and "a write to the stored files is not found in
-  this version" change with them.
+  this version" change with them. Also (lead, 2026-12-26): the root's own 404s (no or bad stream
+  token, the refused upload route) carry no security headers and write no `vein.web.request` line;
+  give them both.
 - Task 16 (WP-39): `Blobs.Disk("storage")` writes under the working directory: the Dockerfile and
-  `config/deploy.yml` need a volume for `/app/storage` (as for `/app/db`).
+  `config/deploy.yml` need a volume for `/app/storage` (as for `/app/db`), and `/app/tmp` must be
+  writable by the app's user (`Previewer.Tools("tmp")`).
 - Task 14 (WP-38b): `HTML_TEST_PROVIDE` (scaffold tests) now lists the two storage layers; W3-18
   moves `// vein:layers` — the live layers sit just above it in `serve_site` today.
 - Task 17: a browser check of Turbo and Stimulus in a generated app (W3-30 (4)); the generated
