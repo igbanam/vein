@@ -9,6 +9,15 @@ priv const CI_MAX_BYTES: u64 = 16384
 /// The most steps `config/ci.toml` may list.
 priv const CI_MAX_STEPS: u64 = 50
 
+/// The most bytes of a name or a word.
+priv const CI_MAX_WORD: u64 = 4096
+
+/// The most words of one `run`.
+priv const CI_MAX_WORDS: u64 = 64
+
+/// The most bytes of a parse error's message a refusal shows.
+priv const CI_MAX_MESSAGE: u64 = 200
+
 /// How long one step may run before it is stopped: 60 minutes.
 priv const CI_STEP_BUDGET_MINUTES: u64 = 60
 
@@ -18,255 +27,109 @@ priv struct CiStep {
     run: Vec<str>
 }
 
-/// Why `config/ci.toml` was refused: the line, and what is wrong there.
+/// Why `config/ci.toml` was refused: the line of a syntax error (0 for a document that parses but
+/// does not hold the steps `vein ci` reads), and what is wrong.
 priv struct CiRefusal {
     line: u64
     message: str
 }
 
-/// Reads `config/ci.toml`'s text: a subset of TOML that holds only `[[step]]` tables, each with
-/// `name = "<text>"` and `run = ["<program>", "<argument>", ...]` (in either order, each once).
-/// Strings are basic (`"..."` with the escapes `\"`, `\\`, `\n`, `\t`, `\r`) or literal
-/// (`'...'`); an array may span lines and end with a comma; `#` starts a comment outside a
-/// string; blank lines are skipped. Limits: at most `CI_MAX_BYTES` bytes and `CI_MAX_STEPS`
-/// steps; a name and every word are 1 to 4096 bytes with no control byte, and `run` holds 1 to
-/// 64 words. Anything else is refused with its line and what is wrong. Linear in the text; never
-/// traps.
+/// Reads `config/ci.toml`'s text with the first-party `toml` package (`toml.parse`, TOML 1.1,
+/// which caps nesting; lead ruling 38a-toml). The document holds only `[[step]]` tables (the key
+/// `step`, an array of tables), each with exactly `name = "<text>"` and
+/// `run = ["<program>", "<argument>", ...]`. Limits, checked before or while walking the parsed
+/// value: at most `CI_MAX_BYTES` bytes (before parsing) and `CI_MAX_STEPS` steps; a name and
+/// every word are 1 to 4096 bytes with no control byte, and `run` holds 1 to 64 words. A syntax
+/// error is refused with its line and the parser's message (through `printable`, at most 200
+/// bytes); anything else with `step N: <what>` (line 0). Never traps.
 priv fn read_ci(text: str) -> Vec<CiStep> fails { CiRefusal } {
     if text.len() > CI_MAX_BYTES {
         fail CiRefusal { line: 0, message: "is larger than $CI_MAX_BYTES bytes" }
     }
-    let r = CiReader { text: text.clone(), at: 0, line: 1 }
-    let steps: Vec<CiStep> = []
-    let name: Option<str> = .None
-    let run: Option<Vec<str>> = .None
-    let open = false
-    let opened_at: u64 = 0
-    loop {
-        skip_blank(mut r)
-        if r.at >= r.text.len() {
-            break
-        }
-        let b = r.text.byte(r.at)
-        if b == '[' {
-            let line = r.line
-            expect_text(mut r, "[[step]]")?
-            end_of_line(mut r)?
-            if open {
-                steps.push(finish_step(name, run, opened_at)?)
-                name = .None
-                run = .None
-            }
-            if steps.len() >= CI_MAX_STEPS {
-                fail CiRefusal { line: line, message: "lists more than $CI_MAX_STEPS steps" }
-            }
-            open = true
-            opened_at = line
-            continue
-        }
-        let line = r.line
-        if !open {
-            fail CiRefusal { line: line, message: "a key before the first [[step]]" }
-        }
-        let key = read_key(mut r)?
-        skip_spaces(mut r)
-        expect_text(mut r, "=")?
-        skip_spaces(mut r)
-        if key == "name" {
-            if name.is_some() {
-                fail CiRefusal { line: line, message: "a second name in one step" }
-            }
-            name = .Some(read_word(mut r)?)
-        } else if key == "run" {
-            if run.is_some() {
-                fail CiRefusal { line: line, message: "a second run in one step" }
-            }
-            run = .Some(read_words(mut r)?)
-        } else {
-            fail CiRefusal { line: line, message: "an unknown key '${printable(key)}' (a step has only name and run)" }
-        }
-        end_of_line(mut r)?
+    let doc = toml.parse(text) catch {
+        failure => fail CiRefusal { line: failure.line, message: "is not TOML: ${cut_text(failure.msg, CI_MAX_MESSAGE)}" }
     }
-    if open {
-        steps.push(finish_step(name, run, opened_at)?)
+    let .Table { entries } = doc else {
+        fail CiRefusal { line: 0, message: "is not a TOML table" }
+    }
+    let steps: Vec<CiStep> = []
+    for entry in entries {
+        if entry.key != "step" {
+            fail CiRefusal { line: 0, message: "an unknown key '${cut_text(entry.key, 64)}' (the file holds only [[step]] tables)" }
+        }
+        let .Array { items } = entry.value else {
+            fail CiRefusal { line: 0, message: "step must be [[step]] tables" }
+        }
+        for item in items {
+            if steps.len() >= CI_MAX_STEPS {
+                fail CiRefusal { line: 0, message: "lists more than $CI_MAX_STEPS steps" }
+            }
+            steps.push(ci_step_of(item, steps.len() + 1)?)
+        }
     }
     steps
 }
 
-/// Where `read_ci` is in the text.
-priv struct CiReader {
-    text: str
-    at: u64
-    line: u64
-}
-
-/// The most bytes of a name or a word.
-priv const CI_MAX_WORD: u64 = 4096
-
-/// The most words of one `run`.
-priv const CI_MAX_WORDS: u64 = 64
-
-/// A step from its two keys; a missing one is refused at the step's `[[step]]` line.
-priv fn finish_step(name: Option<str>, run: Option<Vec<str>>, line: u64) -> CiStep fails { CiRefusal } {
-    let .Some(n) = name else { fail CiRefusal { line: line, message: "a step without a name" } }
-    let .Some(words) = run else { fail CiRefusal { line: line, message: "a step without run" } }
-    CiStep { name: n.clone(), run: words.clone() }
-}
-
-/// Skips spaces, tabs, line feeds (counting them), carriage returns and comments.
-priv fn skip_blank(mut r: CiReader) {
-    while r.at < r.text.len() {
-        let b = r.text.byte(r.at)
-        if b == '\n' {
-            r.line += 1
-            r.at += 1
-        } else if b == ' ' || b == '\t' || b == '\r' {
-            r.at += 1
-        } else if b == '#' {
-            skip_comment(mut r)
+/// One `[[step]]` table, the `n`-th, as a step.
+priv fn ci_step_of(item: toml.Value, n: u64) -> CiStep fails { CiRefusal } {
+    let .Table { entries } = item else {
+        fail CiRefusal { line: 0, message: "step $n: is not a table" }
+    }
+    let name: Option<str> = .None
+    let run: Option<Vec<str>> = .None
+    for entry in entries {
+        if entry.key == "name" {
+            let .Str { v } = entry.value else {
+                fail CiRefusal { line: 0, message: "step $n: name is not a string" }
+            }
+            name = .Some(ci_word(v, n, "name")?)
+        } else if entry.key == "run" {
+            let .Array { items } = entry.value else {
+                fail CiRefusal { line: 0, message: "step $n: run is not an array of strings" }
+            }
+            if items.is_empty() {
+                fail CiRefusal { line: 0, message: "step $n: run is empty; it names the program first" }
+            }
+            if items.len() > CI_MAX_WORDS {
+                fail CiRefusal { line: 0, message: "step $n: run holds more than $CI_MAX_WORDS words" }
+            }
+            let words: Vec<str> = []
+            for w in items {
+                let .Str { v } = w else {
+                    fail CiRefusal { line: 0, message: "step $n: run is not an array of strings" }
+                }
+                words.push(ci_word(v, n, "a word of run")?)
+            }
+            run = .Some(words)
         } else {
-            return
+            fail CiRefusal { line: 0, message: "step $n: an unknown key '${cut_text(entry.key, 64)}' (a step has only name and run)" }
         }
     }
+    let .Some(nm) = name else { fail CiRefusal { line: 0, message: "step $n: a step without a name" } }
+    let .Some(words) = run else { fail CiRefusal { line: 0, message: "step $n: a step without run" } }
+    CiStep { name: nm.clone(), run: words.clone() }
 }
 
-/// Skips spaces and tabs.
-priv fn skip_spaces(mut r: CiReader) {
-    while r.at < r.text.len() {
-        let b = r.text.byte(r.at)
-        if b != ' ' && b != '\t' {
-            return
-        }
-        r.at += 1
+/// `v` as a name or word of step `n`: 1 to `CI_MAX_WORD` bytes, no control byte.
+priv fn ci_word(v: str, n: u64, what: str) -> str fails { CiRefusal } {
+    if v.is_empty() {
+        fail CiRefusal { line: 0, message: "step $n: $what is empty" }
     }
-}
-
-/// Skips a comment up to (not past) its line feed.
-priv fn skip_comment(mut r: CiReader) {
-    while r.at < r.text.len() && r.text.byte(r.at) != '\n' {
-        r.at += 1
+    if v.len() > CI_MAX_WORD {
+        fail CiRefusal { line: 0, message: "step $n: $what is longer than $CI_MAX_WORD bytes" }
     }
-}
-
-/// After a value: spaces, an optional comment, then a line feed or the end of the text.
-priv fn end_of_line(mut r: CiReader) fails { CiRefusal } {
-    skip_spaces(mut r)
-    if r.at < r.text.len() && r.text.byte(r.at) == '\r' {
-        r.at += 1
-    }
-    if r.at < r.text.len() && r.text.byte(r.at) == '#' {
-        skip_comment(mut r)
-    }
-    if r.at >= r.text.len() {
-        return
-    }
-    if r.text.byte(r.at) != '\n' {
-        fail CiRefusal { line: r.line, message: "unexpected text after the value" }
-    }
-    r.at += 1
-    r.line += 1
-}
-
-/// `want` at the reader, consumed.
-priv fn expect_text(mut r: CiReader, want: str) fails { CiRefusal } {
-    if bytes_between(r.text, r.at, std.num.min(r.text.len(), r.at.saturating_add(want.len()))) != want {
-        fail CiRefusal { line: r.line, message: "expected '$want'" }
-    }
-    r.at += want.len()
-}
-
-/// A bare key: ASCII letters, digits, `_` and `-`.
-priv fn read_key(mut r: CiReader) -> str fails { CiRefusal } {
-    let start = r.at
-    while r.at < r.text.len() {
-        let b = r.text.byte(r.at)
-        if !is_identifier_byte(b) && b != '-' {
-            break
-        }
-        r.at += 1
-    }
-    if r.at == start {
-        fail CiRefusal { line: r.line, message: "expected a key (name or run)" }
-    }
-    bytes_between(r.text, start, r.at)
-}
-
-/// A `[...]` array of 1 to `CI_MAX_WORDS` strings, which may span lines.
-priv fn read_words(mut r: CiReader) -> Vec<str> fails { CiRefusal } {
-    let line = r.line
-    expect_text(mut r, "[")?
-    let words: Vec<str> = []
-    loop {
-        skip_blank(mut r)
-        if r.at >= r.text.len() {
-            fail CiRefusal { line: line, message: "an array that is not closed" }
-        }
-        if r.text.byte(r.at) == ']' {
-            r.at += 1
-            break
-        }
-        if words.len() >= CI_MAX_WORDS {
-            fail CiRefusal { line: r.line, message: "run holds more than $CI_MAX_WORDS words" }
-        }
-        words.push(read_word(mut r)?)
-        skip_blank(mut r)
-        if r.at < r.text.len() && r.text.byte(r.at) == ',' {
-            r.at += 1
-        } else if r.at < r.text.len() && r.text.byte(r.at) != ']' {
-            fail CiRefusal { line: r.line, message: "expected ',' or ']' in an array" }
-        }
-    }
-    if words.is_empty() {
-        fail CiRefusal { line: line, message: "run is empty; it names the program first" }
-    }
-    words
-}
-
-/// One string, basic or literal, on one line: 1 to `CI_MAX_WORD` bytes, no control byte.
-priv fn read_word(mut r: CiReader) -> str fails { CiRefusal } {
-    if r.at >= r.text.len() {
-        fail CiRefusal { line: r.line, message: "expected a string" }
-    }
-    let quote = r.text.byte(r.at)
-    if quote != '"' && quote != '\'' {
-        fail CiRefusal { line: r.line, message: "expected a string in quotes" }
-    }
-    r.at += 1
-    let out = std.bytes.Bytes.new()
-    loop {
-        if r.at >= r.text.len() {
-            fail CiRefusal { line: r.line, message: "a string that is not closed" }
-        }
-        let b = r.text.byte(r.at)
-        r.at += 1
-        if b == quote {
-            break
-        }
+    for i in 0..v.len() {
+        let b = v.byte(i)
         if b < 0x20 || b == 0x7f {
-            fail CiRefusal { line: r.line, message: "a control byte in a string" }
-        }
-        if b == '\\' && quote == '"' {
-            if r.at >= r.text.len() {
-                fail CiRefusal { line: r.line, message: "a string that is not closed" }
-            }
-            let e = r.text.byte(r.at)
-            r.at += 1
-            let decoded: u8 = if e == '"' { '"' } else if e == '\\' { '\\' } else if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { 0 }
-            if decoded == 0 {
-                fail CiRefusal { line: r.line, message: "an escape vein ci does not read (only \\\" \\\\ \\n \\t \\r)" }
-            }
-            out.push_byte(decoded)
-        } else {
-            out.push_byte(b)
-        }
-        if out.len() > CI_MAX_WORD {
-            fail CiRefusal { line: r.line, message: "a string longer than $CI_MAX_WORD bytes" }
+            fail CiRefusal { line: 0, message: "step $n: $what holds a control byte" }
         }
     }
-    if out.is_empty() {
-        fail CiRefusal { line: r.line, message: "an empty string" }
-    }
-    out.to_str() catch { _ => fail CiRefusal { line: r.line, message: "a string that is not UTF-8" } }
+    v.clone()
+}
+
+/// `text` through `printable`, cut at `max` bytes.
+priv fn cut_text(text: str, max: u64) -> str {
+    printable(bytes_between(text, 0, std.num.min(text.len(), max)))
 }
 
 /// `vein ci` in the app at `root`: reads `config/ci.toml` (`read_ci`), then runs each step in
