@@ -18,4 +18,95 @@ beside each, `conformance/pubsub_sql_tests.blood`, `fuzz_tests.blood`.
 
 ## Rulings
 
-(Filled in as the work goes.)
+- Ruling PF-11 functions: `PubSub.Db`'s steps are three `pub fn`s in `db.blood`, not two:
+  `store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock } fails { Error }`
+  (checks the limits, trims first on every 100th `publishes`, inserts, answers the new id),
+  `read_messages(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { sql.Db } fails { Error }`
+  (at most 100 rows after `cursor`) and `newest_message_id(topic: str) -> u64 needs { sql.Db } fails { Error }`
+  (the head) — `PubSub.Pg` keeps its rows in the same table, so it needs the head from it too, and
+  folding the head into the read step would need a mode flag — cost if wrong: one more public
+  function than PF-11 counted.
+- Ruling event ids: in a batch read by one `poll`, the last frame's `id` is the batch's new cursor
+  and earlier frames carry the cursor the batch started from — `PubSub.poll` answers only the
+  last cursor, not one per message, so exact ids are not knowable through the seam; a client that
+  drops mid-batch resumes before the batch (a duplicate, never a gap) — cost if wrong: a
+  duplicate message after a mid-batch reconnect (Turbo stream actions with ids are idempotent).
+- Ruling backlog: a stream in `Listeners.backlog` is taken out of the hub (`SseHub.unsubscribe`)
+  for the tick, the topic's live batch is published to the others, then the stream gets at most 100
+  messages after its own cursor with `push_to` and rejoins the hub (`subscribe`) once it reached the
+  live cursor (or nothing more could be read); otherwise `pump` puts it back in the backlog at its
+  new cursor with `Listeners.watch(conn, topic, .Some(end))` and it stays out of the hub — keeps
+  order and avoids sending a live message twice; safe because `http`'s server runs `on_tick` in the
+  reactor loop that runs `handle` and `on_close` (`server/app_service.blood`), so `forget` never
+  interleaves with `pump` — cost if wrong: a stream more than 100 behind catches up over several
+  ticks; under a publisher in another process a message published between the two polls of one
+  tick can reach a resuming stream twice.
+- Ruling `Listeners.watch` semantics: watching a topic the connection already watches is accepted
+  and counts once; with a cursor it replaces that connection's backlog entry for the topic (the
+  requeue above relies on it); a refused watch adds no backlog — the seam's doc leaves repeats open
+  — cost if wrong: none outside this package.
+- Ruling trim order: on every 100th publish the trim runs before the insert, and a failed trim
+  fails the publish with `Backend` (nothing stored) — the plan lists the trim as "also", without
+  an order; swallowing a failed `DELETE` would hide a broken database (lint `silent_try_discard`)
+  — cost if wrong: a publish fails when only the trim failed.
+- Ruling `PubSub.Memory` poll limit: `poll` answers at most 100 messages, as `PubSub.Db` — the
+  pump's work per topic per tick is bounded the same on both layers — cost if wrong: none (the
+  rest is read next tick).
+- Ruling token reading: the `s` value is read as is (no percent-decoding; a token is base64url and
+  hex and needs none); a token is refused unless it is at most 4 KiB, all bytes are base64url, the
+  last 66 bytes are `--` and 64 lowercase hex digits, and the name decodes (strict, unpadded) to 1
+  to 512 bytes of UTF-8; only then is `Keys.mac_matches` asked. An empty name is refused, so
+  `stream_path("")` yields a 404 link; a name past 512 bytes is still signed by `signed_stream` and
+  refused by `answer` — the seam cannot fail — cost if wrong: a dead link for an empty or overlong
+  name, documented on `signed_stream`.
+- Ruling replies: a refused stream answers a bodiless `Response.empty(404)` (any bad token) or
+  `Response.empty(503)` (a registry or hub limit), saying nothing about why — W3-5 — cost if wrong:
+  none.
+- Ruling maps: `Listeners.Memory` and `PubSub.Memory` use plain `Map`s — topic names reach them
+  only from signed names or app code and `ConnId`s from the server, so no request picks keys, and
+  `Listeners.Memory(limits)` has no `std.sys.Random` to seed a `SecureMap` — cost if wrong: an app
+  that signs attacker-chosen names could degrade lookups (bounded by 10,000 topics).
+- Ruling `created_at`: nanoseconds since the Unix epoch from `std.sys.Clock.wall()`, used only for
+  retention; the cursor is the id (DS-3) — cost if wrong: none.
+- Ruling files: `signed_stream` and `stream_path` move from `streams.blood` to `signed.blood` with
+  the token reader (the plan's file list) — cost if wrong: none.
+- Ruling logs: one `Debug` record on `vein.cable` per topic that got messages in a tick (`op:
+  "deliver"`, `topic`, `count` = messages published plus backlog messages pushed); a `PubSub`
+  failure logs `Warn` on `vein.cable` with `op` (`head` or `poll`) and `topic`; on a head failure
+  the topic gets no cursor and its backlog stays queued, so it is tried next tick — cost if wrong:
+  none.
+- Ruling README: no package README (WP-42 writes them); the best-effort guarantee and the
+  PostgreSQL caveat are in the `///` docs of `PubSub.Db` and `pubsub.blood` — cost if wrong: WP-42
+  copies them.
+
+## Mutations (gate 7)
+
+Each guard removed, the named tests failed, the guard restored:
+
+- `Keys.mac_matches` skipped (`stream_name_of`): "a forged stream token answers 404", "... lists
+  nothing in the registry", "... subscribes nothing in the hub", "... gets no frame from the
+  pump", "a tampered tag is refused", "a token for another name is refused", "a token signed under
+  another purpose is refused" (Review Focus 1).
+- Per-connection limit dropped (`registry_watch`): "a stream past its topic limit is refused", "a
+  stream listens to at most 32 topics by default", "a refused watch lists nothing new", "a refused
+  watch adds no backlog".
+- Registry topic limit dropped: "the registry past its topic limit refuses a new topic".
+- 4 KiB `s` limit dropped (`token_in_query`): "an s past 4 KiB is not read".
+- Lowercase-hex tag check dropped: "an uppercase tag is refused".
+- Name length: the encoded-length check and the decoded-length check each mask the other (683
+  base64url bytes decode to at most 512); both dropped: "a name past 512 bytes is refused even when
+  signed". `token_parts`' own 4 KiB check is masked the same way (a cost bound before the scan).
+- Payload limit dropped (`check_message`): "a payload past 64 KiB is refused", "a database payload
+  past 64 KiB is refused", "a refused database payload stores nothing"; topic limit dropped: "a
+  topic name past 512 bytes is refused".
+- Trim dropped: "messages past the retention window are trimmed", "a failed trim fails the publish
+  before the insert" and the recorded-statement tests.
+- `PubSub.Memory` poll limit dropped: "a poll answers at most 100 messages and resumes after the
+  last".
+- `unwatch_all` after a hub refusal dropped: "a stream the hub refuses is not left in the
+  registry".
+- Backlog streams left in the hub: "a stream that resumes does not get the same message twice",
+  "a long backlog goes on at the next tick in order".
+- `forget` without `Listeners.unwatch_all`: "a closed stream forgets its topics", "a topic the
+  registry no longer lists is dropped from the cursors".
+- Backlog requeue dropped: "a long backlog goes on at the next tick in order".
