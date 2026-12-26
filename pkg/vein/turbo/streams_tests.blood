@@ -1,0 +1,143 @@
+namespace vein.turbo
+
+/// The stream `stream` writes for `action` on target `posts` with body `<p>1</p>`, as text.
+priv fn streamed(action: Action) -> str {
+    let n = "1"
+    stream(action, "posts", vein.html"<p>${n}</p>").into_str()
+}
+
+/// True when every byte of `path` is in `[A-Za-z0-9._%/?=-]` or `_` (W3-32, W3-32a).
+priv fn in_url_alphabet(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '%' || b == '/' || b == '?' || b == '=' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The `src` value of the first `src="…"` in `markup`, or "".
+priv fn src_of(markup: str) -> str {
+    let parts = markup.split("src=\"")
+    if parts.len() < 2 { return "" }
+    let rest = parts.get(1) ?? ""
+    rest.split("\"").get(0) ?? ""
+}
+
+test "an append stream wraps its body in a template" {
+    assert streamed(.Append) == "<turbo-stream action=\"append\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "a prepend stream names its action in lower case" {
+    assert streamed(.Prepend) == "<turbo-stream action=\"prepend\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "a replace stream names its action in lower case" {
+    assert streamed(.Replace) == "<turbo-stream action=\"replace\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "an update stream names its action in lower case" {
+    assert streamed(.Update) == "<turbo-stream action=\"update\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "a before stream names its action in lower case" {
+    assert streamed(.Before) == "<turbo-stream action=\"before\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "an after stream names its action in lower case" {
+    assert streamed(.After) == "<turbo-stream action=\"after\" target=\"posts\"><template><p>1</p></template></turbo-stream>"
+}
+
+test "a remove stream writes no template" {
+    assert streamed(.Remove) == "<turbo-stream action=\"remove\" target=\"posts\"></turbo-stream>"
+}
+
+test "a refresh stream ignores its target and body" {
+    assert streamed(.Refresh) == "<turbo-stream action=\"refresh\"></turbo-stream>"
+}
+
+test "a stream escapes a hostile target" {
+    assert stream(.Remove, "\"><script>", html.Html.empty()).as_str() == "<turbo-stream action=\"remove\" target=\"&quot;&gt;&lt;script&gt;\"></turbo-stream>"
+}
+
+test "a stream body the gate refuses in element text renders nothing in the template" {
+    let open = vein.html"<p title=\""
+    assert stream(.Append, "posts", open).as_str() == "<turbo-stream action=\"append\" target=\"posts\"><template></template></turbo-stream>"
+}
+
+test "a response of streams has the turbo stream content type" {
+    let r = respond([stream(.Remove, "a", html.Html.empty())])
+    assert r.content_type == "text/vnd.turbo-stream.html; charset=utf-8"
+}
+
+test "a response of streams has status 200" {
+    assert respond([]).status == 200
+}
+
+test "a response of streams carries their concatenation" {
+    let a = stream(.Remove, "a", html.Html.empty())
+    let b = stream(.Remove, "b", html.Html.empty())
+    let r = respond([a, b])
+    assert r.body == http.Body.Text("<turbo-stream action=\"remove\" target=\"a\"></turbo-stream><turbo-stream action=\"remove\" target=\"b\"></turbo-stream>")
+}
+
+test "a stream source subscribes to the signed stream path" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_from("posts").as_str() == "<turbo-stream-source src=\"${vein.cable.stream_path("posts")}\"></turbo-stream-source>"
+    }
+}
+
+test "a stream source's src starts with the cable stream path" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert src_of(stream_from("posts").into_str()).starts_with("/vein/cable/stream?s=")
+    }
+}
+
+test "a stream source's src stays in the URL alphabet" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert in_url_alphabet(src_of(stream_from("posts <&\"> \u{e9}").into_str()))
+    }
+}
+
+test "a stream source keeps an underscore in the token unchanged" {
+    provide { vein.crypto.Keys.Fixed } {
+        let path = vein.cable.stream_path("ab?")
+        assert path.contains("YWI_--")
+        assert src_of(stream_from("ab?").into_str()) == path
+    }
+}
+
+test "a stream source tag refuses a src that is not a safe URL" {
+    assert source_tag("javascript:alert(1)").is_empty()
+}
+
+test "a stream source tag refuses a src outside the URL alphabet" {
+    assert source_tag("/vein/cable/stream?s=a&b").is_empty()
+}
+
+test "a broadcast publishes the stream's exact bytes" {
+    provide { vein.cable.PubSub.Memory } {
+        let before = vein.cable.PubSub.head("posts")?
+        let s = stream(.Remove, "post_1", html.Html.empty())
+        let text = s.as_str().to_owned()
+        broadcast("posts", s)?
+        let out: Vec<Vec<u8>> = []
+        let _ = vein.cable.PubSub.poll("posts", before, mut out)?
+        let expected: Vec<Vec<u8>> = [std.bytes.of_str(text)]
+        assert out == expected
+    }
+}
+
+test "a multi-line broadcast is published unchanged" {
+    provide { vein.cable.PubSub.Memory } {
+        let line = "a\nb"
+        let s = stream(.Append, "posts", vein.html"<p>${line}</p>\n<p>c</p>")
+        let text = s.as_str().to_owned()
+        broadcast("posts", s)?
+        let out: Vec<Vec<u8>> = []
+        let _ = vein.cable.PubSub.poll("posts", 0, mut out)?
+        let expected: Vec<Vec<u8>> = [std.bytes.of_str(text)]
+        assert out == expected
+    }
+}
