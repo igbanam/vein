@@ -31,7 +31,7 @@ serves a file by signed path. The contract is section 19 of
   with mode `0600` and the two key folders with `0700`. Writes go to a temporary file and are
   renamed into place; they are not flushed to stable storage (`fsync`).
 - `Blobs.Memory` keeps bytes in the process, for tests.
-- `Blobs.S3` lives in `vein.storage.s3`.
+- `vein.storage.s3.Blobs` (the S3 layer) lives in `vein.storage.s3`.
 
 ## Personal data: retention and deletion
 

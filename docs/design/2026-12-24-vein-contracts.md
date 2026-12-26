@@ -101,7 +101,7 @@ dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.h
 
 Wave 3 (ruling W3-25): `sql.sqlite` is also an allowed test dependency of `vein.cable`,
 `vein.storage` and `vein.cache.db`, with the dependency's caps `.Clock, .Fs, .Stdio`: `PubSub.Db`,
-the storage tables, `Store.Db` and the run-row de-duplication are only proved against a real
+the storage tables, `vein.cache.db.Store` and the run-row de-duplication are only proved against a real
 engine. The packages' own `test_caps` are the http set and `.Stdio` (`vein.cable`,
 `vein.storage`; their caps plus `.Stdio`, Task 1b ruling) and `.Clock, .Fs, .Stdio`
 (`vein.cache.db`). `vein.job` gains
@@ -130,6 +130,21 @@ capabilities and the Vein then first-party dependencies, followed by the first-p
 own 0.0.23 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
+
+Namespaces (owner decision F4, Task 20). A package declares only in its own name or under it:
+every `namespace` line and every qualified item name in a package's files is the package's name
+or starts with it followed by `.`. Blood 0.0.23 refuses anything else in a fetched package
+("external package 'vein.mail.smtp' cannot declare anything in namespace 'vein.mail.Delivery'"),
+and never checks a workspace member, so `blood check` inside Vein cannot see it. An adapter
+package therefore names its layer after the service it provides, in its own namespace:
+`vein.cache.db.Store`, `vein.cache.redis.Store`, `vein.mail.smtp.Delivery`,
+`vein.storage.s3.Blobs`, `vein.cable.pg.PubSub` and `vein.cable.redis.PubSub`, as
+`sql.sqlite.Memory` provides `sql.Db`. Inside an adapter's namespace the bare service name means
+the adapter's layer, so the adapter writes its parent service in full (`vein.cache.Store.read`).
+Two checks hold the rule: `vein check`'s `ForeignNamespace` reads every file under `pkg/` (tests
+included; text in comments and string literals, so generator templates, is not code), and gate 8
+writes an app that fetches the six adapters from the commit under test and `blood check`s a
+`provide` of each.
 
 ## 2. `vein` (kernel)
 
@@ -1299,8 +1314,8 @@ pub service Store {
 }
 pub layer Store.Memory(config: Config): Store needs { std.sys.Clock }
 pub layer Store.Null: Store
-// vein.cache.db:    pub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log }
-// vein.cache.redis: pub layer vein.cache.Store.Redis(config: vein.cache.redis.Config): vein.cache.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+// vein.cache.db:    pub layer vein.cache.db.Store: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log }
+// vein.cache.redis: pub layer vein.cache.redis.Store(config: vein.cache.redis.Config): vein.cache.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 // vein.cache.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cache:" }
 
 // Conformance data for store layers (W3-13, PF-9; pkg/vein/cache/conformance/guarantees.blood):
@@ -1316,10 +1331,10 @@ pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>
 ```
 
 `vein.cache.db` also exposes `schema_sql(dialect: sql.Dialect) -> str`. It has no `Config`, because
-`Store.Db` takes no argument (WP-02 ruling).
+`vein.cache.db.Store` takes no argument (WP-02 ruling).
 
 Seam-level guarantees (wave 3, ruling W3-13), held by every layer and checked by one conformance
-table run against `Store.Memory`, `Store.Db` and `Store.Redis` (16 rows; against Redis the table
+table run against `Store.Memory`, `vein.cache.db.Store` and `vein.cache.redis.Store` (16 rows; against Redis the table
 runs scripted in the package tests, which check its commands and its reading of each reply, and by
 hand against a real `redis:7`, which checks the semantics):
 
@@ -1329,13 +1344,13 @@ hand against a real `redis:7`, which checks the semantics):
   number (`+007` + 1 = 8);
 - a `ttl` of zero or less stores nothing and removes the key (write and increment-create alike);
 - every key is stored under the layer's prefix, for the layers that have one (`Store.Memory`'s
-  `key_prefix`, `Store.Redis`'s `prefix`); `Store.Db` takes no argument and stores keys as given,
-  so a `Store.Db` shared by two apps in one database shares keys (PF-8); the table's prefix rows
+  `key_prefix`, `vein.cache.redis.Store`'s `prefix`); `vein.cache.db.Store` takes no argument and stores keys as given,
+  so a `vein.cache.db.Store` shared by two apps in one database shares keys (PF-8); the table's prefix rows
   run only where a prefix exists;
 - no operation fails the caller: a backend error is logged at `Warn` on `vein.cache` and reads as
   a miss, and `increment` answers `by`.
 
-`Store.Redis` implements `increment` with one `EVAL` script so it matches (it canonicalises a signed
+`vein.cache.redis.Store` implements `increment` with one `EVAL` script so it matches (it canonicalises a signed
 or zero-padded count before `INCRBY`, which refuses them). The table is data in one place:
 `store_guarantees` in `vein.cache` (`pkg/vein/cache/conformance/guarantees.blood`, compiled into the
 package and documented as conformance data for store layers), with the row types `Guarantee` and
@@ -1348,7 +1363,7 @@ a prefix.
 (`Wire.Live`/`Wire.Script`, as `vein.mail.smtp`'s; P71); `vein.cable.redis` keeps its own, since
 contracts 1 has no edge between them (PF-10). Adapter behaviour (wave 3, WP-36):
 
-- `Store.Redis` connects, reads and writes with one-second limits. A failed call is never retried (a
+- `vein.cache.redis.Store` connects, reads and writes with one-second limits. A failed call is never retried (a
   lost `EVAL` reply must not count twice, IM-7): the connection is dropped and the next call
   connects again. There is no pooling: `Wire.Live` keeps one client, and a burst opens one
   connection per concurrent request.
@@ -1357,7 +1372,7 @@ contracts 1 has no edge between them (PF-10). Adapter behaviour (wave 3, WP-36):
   empty prefix clears the whole database (documented on the layer).
 - A failure log names the operation, the store and a fixed error kind, never the key, the value,
   the URL or the server's words.
-- `Store.Db` stores keys as given (PF-8: no prefix). A key over 1,024 bytes is a miss and a no-op,
+- `vein.cache.db.Store` stores keys as given (PF-8: no prefix). A key over 1,024 bytes is a miss and a no-op,
   with no log line. It expires by the app's wall clock, not the database's, and `increment` runs in
   one write transaction. On PostgreSQL, two first increments of one key are made safe by
   `INSERT … ON CONFLICT DO NOTHING` and a locked re-read, which relies on `sql.tx_write` running at
@@ -1447,16 +1462,20 @@ pub layer Delivery.Log: Delivery needs { std.Log }
 pub layer Delivery.Null: Delivery
 pub layer Delivery.Memory: Delivery, Delivery.MemoryControl
 pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
-// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config: vein.mail.smtp.Config): vein.mail.Delivery
+// vein.mail.smtp: pub layer vein.mail.smtp.Delivery(config: vein.mail.smtp.Config): vein.mail.Delivery
 //                   needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 // vein.mail.smtp.Config { pub host: str, pub port: u16 = 587, pub implicit_tls: bool = false,
 //     pub username: str = "", pub password: std.Redacted<str> = std.Redacted.new(""),
 //     pub timeout: std.time.Duration = std.time.seconds(30) }
-// Wave 3 (Task 14): generated apps cannot use `vein.mail.smtp`. Blood 0.0.23 refuses an item declared in
-// another package's namespace inside a fetched package ("external package ... cannot declare anything in
-// namespace"), so `Delivery.Smtp` cannot be used from an app until the adapter-layer rename (Task 20,
-// lead; ruling S14-split). Until then a generated mailer logs production delivery at `Error` and fails;
-// the job stays in `jobs failed`. Development writes `.eml` files (`Delivery.File`).
+// Wave 3 (Task 20, owner decision F4): the layer is declared in `namespace vein.mail.smtp` as
+// `pub layer Delivery(config: Config): vein.mail.Delivery`, so an app that fetches Vein can use it
+// (contracts 1, "Namespaces"). A generated mailer's `MailDelivery(production)` delivers through it in
+// production, configured by the settings `mail.smtp.host`, `mail.smtp.port` (587), `mail.smtp.implicit_tls`
+// (465 turns it on), `mail.smtp.username` and `mail.smtp.password`, read through `vein.Secrets`
+// (`smtp_config` in `app/mailers/mail.blood`). With no host set, or a port that is not a number from 1
+// to 65535, a production delivery is logged at `Error` and fails; the job stays in `jobs failed`.
+// Development writes `.eml` files (`Delivery.File`). `vein.gen.mailer_packages()` is
+// `["vein.mail", "vein.mail.smtp"]`.
 
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
@@ -1646,14 +1665,14 @@ pub service Blobs {
     fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error }
     /// Where the browser sends a direct upload of `byte_size` bytes whose SHA-256 is `checksum`
     /// (lowercase hex), valid for `expires_in` (ruling W3-29). `Blobs.Disk` and `Blobs.Memory`
-    /// answer `.None`, so `Files.disk_upload` is the target; `Blobs.S3` answers a presigned `PUT`
+    /// answer `.None`, so `Files.disk_upload` is the target; `vein.storage.s3.Blobs` answers a presigned `PUT`
     /// with a signed `x-amz-checksum-sha256` (base64 of the digest, PF-15).
     fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
         -> Option<UploadTarget> fails { Error }
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
-// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log }
+// vein.storage.s3: pub layer vein.storage.s3.Blobs(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log }
 //   (`std.Log` added by Task 7, PF-14; the back-off is in place and needs nothing more, 33-backoff)
 // vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
 //     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
@@ -1829,7 +1848,7 @@ The rest of `Previewer.Tools` as built (WP-32, rulings 32-needs, 32-flags, 32-fs
   the still through `Previewer.still`, records it as a variant of the source (`"preview:still"`)
   and answers the variant of that still.
 
-`Blobs.S3` (WP-33, ruling W3-14) signs with AWS Signature V4 through `vein.crypto.Keys.mac_with`
+`vein.storage.s3.Blobs` (WP-33, ruling W3-14) signs with AWS Signature V4 through `vein.crypto.Keys.mac_with`
 (the derived signing key chain), hashes payloads with `std.crypto.sha256`, sends
 `x-amz-content-sha256` with the payload hash on `PUT`, the empty payload's hash on `GET`, `HEAD`
 and `DELETE`, and `UNSIGNED-PAYLOAD` on presigned `GET` URLs; every request signs `host`,
@@ -1917,11 +1936,11 @@ pub service PubSub {
 pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log }
 // vein.cable.pg (34c-pool, PF-12):
-//   pub layer vein.cable.PubSub.Pg(config: vein.cable.pg.Config, pool: sql.pg.Pool): vein.cable.PubSub
+//   pub layer vein.cable.pg.PubSub(config: vein.cable.pg.Config, pool: sql.pg.Pool): vein.cable.PubSub
 //     needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 //   (`sql.pg.Pool` is a struct, so it is a layer argument and cannot be a `needs` entry)
 // vein.cable.redis:
-//   pub layer vein.cable.PubSub.Redis(config: vein.cable.redis.Config): vein.cable.PubSub
+//   pub layer vein.cable.redis.PubSub(config: vein.cable.redis.Config): vein.cable.PubSub
 //     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 // vein.cable.pg.Config { pub channel: str = "vein_cable" }
 // vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
@@ -1975,7 +1994,7 @@ pub fn stream_path(name: str) -> str needs { vein.crypto.Keys }
 /// `Listeners.backlog` first. Never waits.
 pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, Listeners, std.Log }
 pub fn schema_sql(dialect: sql.Dialect) -> str
-/// PF-11: `PubSub.Db`'s steps, shared with `PubSub.Pg` (same table).
+/// PF-11: `PubSub.Db`'s steps, shared with `vein.cable.pg.PubSub` (same table).
 /// Stores one message and answers its id; on every 100th `publishes` it first trims up to 500 rows
 /// older than 24 h — a failed trim logs `Warn` on `vein.cable` (`op: "trim"`) and the message is
 /// still stored. `TooLarge` past 64 KiB or a 512-byte topic; `Backend` on a failed insert.
@@ -2008,8 +2027,8 @@ per tick across all topics, round-robin; the others wait in the backlog, out of 
 batch's starting cursor, out of the hub (re-delivered, never lost; 34a-refused); a stream whose
 queue is full misses live `publish` frames as the hub's overflow handling decides (best-effort).
 Cost (34a-cost): `pump` polls once per listened topic per tick — with `PubSub.Db` one indexed query
-per topic per tick; topics are bounded by the signed names the app hands out; `PubSub.Pg` and
-`PubSub.Redis` are the scale path. `SseHub` writes CR, LF and CRLF in `data` each as a new `data:`
+per topic per tick; topics are bounded by the signed names the app hands out; `vein.cable.pg.PubSub` and
+`vein.cable.redis.PubSub` are the scale path. `SseHub` writes CR, LF and CRLF in `data` each as a new `data:`
 line, so a payload cannot inject a field.
 
 `PubSub.Db` (W3-6): table `vein_cable_messages (id <autoincrement key>, topic TEXT NOT NULL,
@@ -2018,11 +2037,11 @@ payload BYTES NOT NULL, created_at BIGINT NOT NULL)`, index `(topic, id)`; `poll
 every 100th publish (before the insert; a failed trim logs `Warn` and the message is still stored,
 34a-trim); a second index on `created_at` serves the trim (34a-index); a payload over 64 KiB fails
 `TooLarge`. Guarantee: best-effort; on PostgreSQL concurrent publishers may commit ids out of
-order, so a reader may miss a message (use `PubSub.Pg` there). `store_message`, `read_messages` and
-`newest_message_id` (above) are `PubSub.Db`'s steps; Task 11's `PubSub.Pg` calls them instead of
+order, so a reader may miss a message (use `vein.cable.pg.PubSub` there). `store_message`, `read_messages` and
+`newest_message_id` (above) are `PubSub.Db`'s steps; Task 11's `vein.cable.pg.PubSub` calls them instead of
 copying SQL (PF-11).
 
-`PubSub.Pg` (WP-34c, 34c-pool, 34c-order) stores with `store_message` inside a transaction holding
+`vein.cable.pg.PubSub` (WP-34c, 34c-pool, 34c-order) stores with `store_message` inside a transaction holding
 a per-topic `pg_advisory_xact_lock`, so per topic ids commit in order (no skipped message), then
 `NOTIFY`s the topic after the commit; a failed `NOTIFY` logs `Warn` (`op: "notify"`) and the
 message stays (34c-notify). Notifications only mark topics dirty, and `poll` reads a topic only
@@ -2037,7 +2056,7 @@ measures it): while PostgreSQL is down, one attempt per back-off window waits in
 until the connect fails. A topic in a log line is its first 64 bytes, every byte outside
 printable ASCII written `?` (34c-logtopic).
 
-`PubSub.Redis` keeps one sorted set `{<prefix><topic>}` and one never-expiring counter
+`vein.cable.redis.PubSub` keeps one sorted set `{<prefix><topic>}` and one never-expiring counter
 `{<prefix><topic>}:seq` per topic (a Redis Cluster hash tag: one slot per topic, 34c-hashtag);
 `publish` is one atomic `EVAL` (INCR, ZADD, trim to 1,000, PEXPIRE 24 h on the set only) and is
 never retried; `poll` is `ZRANGEBYSCORE … LIMIT 0 100 WITHSCORES`; `head` is
@@ -2152,6 +2171,12 @@ as committed).
 - `ScriptOwner` (PF-5): the per-file owners of `pkg/vein/gen/generators/scripts/` in
   `plans/wp_map.yml` (`files.blood`, `hotwire.blood` WP-30; `vein_upload.blood` WP-31;
   `vein_cable.blood` WP-34).
+- `ForeignNamespace` (Task 20, owner decision F4): in every `.blood` file under `pkg/` (tests
+  included, manifests not), a `namespace` line or a qualified item name (`layer`, `fn`, `struct`,
+  `enum`, `service`, `const`, `trait`, `bundle`, `type`) that is not the nearest manifest's package
+  name or under it. A name whose first segment is capitalised (`Store.Db`, `Wire.Live.read`) is
+  relative to the file's namespace and is not read; comments and string literals (plain, block,
+  raw: generator templates and goldens) are not code (contracts 1, "Namespaces").
 
 Fixtures for these rules are in-memory strings in the test source, never `.js` files (PF-24).
 Behaviour is tested without a browser (W3-30, owner Q5 (a)): the protocol is data in
@@ -2232,7 +2257,7 @@ pub fn scaffold(app: str, name: str, fields: [Field], version: i64, api_only: bo
 pub fn migration(app: str, name: str, version: i64) -> Plan fails { Error }
 pub fn job(app: str, name: str) -> Plan fails { Error }
 pub fn mailer(app: str, name: str, actions: [str]) -> Plan fails { Error }
-pub fn mailer_packages() -> Vec<str>          // ["vein.mail"]: what a mailer adds to package.blood (Task 14)
+pub fn mailer_packages() -> Vec<str>          // ["vein.mail", "vein.mail.smtp"]: what a mailer adds to package.blood (Tasks 14, 20)
 /// The manifest text with `packages` added at `// vein:deps` and `// vein:grants` for `source`;
 /// stale grants are replaced, a developer's own grants kept, idempotent. `AnchorMissing` when an anchor is gone.
 pub fn package_text(text: str, packages: [str], source: Source) -> str fails { Error }
@@ -2420,8 +2445,8 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`) |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
-| `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `Blobs.S3` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
-| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `PubSub.Pg` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `PubSub.Redis` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
+| `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `vein.storage.s3.Blobs` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
 | `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |

@@ -1055,7 +1055,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 
 - A mailer is a function that returns a `Message` (addresses, subject, text part, HTML part,
   attachments). `Message.encode` writes RFC 5322 with MIME through `vein.mime`.
-- `service Delivery` sends one message. Layers: `Delivery.Smtp` (in `vein.mail.smtp`: SMTP with
+- `service Delivery` sends one message. Layers: `vein.mail.smtp.Delivery` (the adapter package
+  `vein.mail.smtp`, owner decision F4: SMTP with
   STARTTLS or implicit TLS through `tls.io`, `AUTH PLAIN` and `LOGIN`), `Delivery.File` (writes
   `.eml` files, the development default), `Delivery.Log`, `Delivery.Memory` (tests).
   Interceptors are wrapping layers.
@@ -1063,11 +1064,15 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   enqueuing in the transaction rather than calling SMTP inside it.
 - Previews in development: a generated table of preview functions served under `/vein/mail`
   (`app/mailers/previews.blood`; the route answers 404 unless diagnostics are on).
-- Production mail is a stopgap (Task 14). Blood 0.0.23 refuses an item declared in another
-  package's namespace inside a fetched package, so a generated app cannot use `vein.mail.smtp`
-  until the adapter-layer rename (Task 20, lead). A generated mailer in production logs the
-  delivery at `Error` and fails; the job stays in `jobs failed`. In development it writes `.eml`
-  files. The real SMTP transport was run against `mailpit` (plain delivery on loopback with and
+- Production mail goes through SMTP (Task 20, ending Task 14's stopgap). A generated mailer's
+  `MailDelivery(production)` delivers with `vein.mail.smtp.Delivery` in production, configured by
+  the settings `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.implicit_tls`, `mail.smtp.username`
+  and `mail.smtp.password` (the password in the credentials), read through `vein.Secrets`. With no
+  host set, a production delivery is logged at `Error` and fails; the job stays in `jobs failed`.
+  In development it writes `.eml` files. Blood 0.0.23 refuses an item declared outside a fetched
+  package's own name, so every adapter layer is named after its service in the adapter's
+  namespace (contracts 1, "Namespaces"); gate 8 fetches the adapters to prove it. The real SMTP
+  transport was run against `mailpit` (plain delivery on loopback with and
   without a STARTTLS offer; refusal off loopback); a successful STARTTLS upgrade is blocked, as
   loopback has no trusted certificate.
 - `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
@@ -1077,7 +1082,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 ### 9.12 `vein.storage`
 
 - `service Blobs` stores bytes by key: `put`, `get`, `get_range`, `remove`, `exists`, `url`.
-  Layers: `Blobs.Disk`, `Blobs.Memory`, and `Blobs.S3` (in `vein.storage.s3`: Signature V4 over
+  Layers: `Blobs.Disk`, `Blobs.Memory`, and `vein.storage.s3.Blobs` (the adapter `vein.storage.s3`: Signature V4 over
   the `http` client with `vein.crypto`; retries of transient failures use an in-place capped back-off
   of 100 ms and 200 ms, not `schedule`, W3-14, 33-backoff). Mirroring to a second backend is not in version 1.
 - Tables: blobs, attachments, variant records. Attaching links a blob to a record by name;
@@ -1116,7 +1121,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   lowercase hex SHA-256 of the bytes.
 - Direct uploads (W3-29; owner Q2): an original script, `vein_upload.js`, asks
   `Files.direct_upload` for a target, sends the bytes there (`Files.disk_upload` for `Blobs.Disk`
-  and `Blobs.Memory`, a presigned S3 `PUT` for `Blobs.S3`, through `Blobs.upload_target`) with
+  and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
   never finished leaves a blob row with no bytes; clean-up is WP-43's.
@@ -1124,8 +1129,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 ### 9.13 `vein.cable`
 
 - `service PubSub` publishes, and reads messages after a cursor without waiting. Layers:
-  `PubSub.Memory` (one process), `PubSub.Db` (a table with trimming, the default), `PubSub.Pg`
-  (`LISTEN`/`NOTIFY`), `PubSub.Redis`.
+  `PubSub.Memory` (one process), `PubSub.Db` (a table with trimming, the default), and the
+  adapters `vein.cable.pg.PubSub` (`LISTEN`/`NOTIFY`) and `vein.cable.redis.PubSub` (owner
+  decision F4: an adapter names its layer after the service in its own namespace).
 - The SSE endpoint serves signed stream names for Turbo (section 9.9). Nothing blocks the
   reactor: the server's periodic tick reads new messages for the topics that have listeners
   and hands them to upstream's SSE hub. The streams are answered by the app's root
@@ -1137,12 +1143,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   listen to from `answer` (in the root) to `pump` (in the tick) (W3-4). Stream names are signed
   with `Keys.mac` under `vein.cable.stream`, with no expiry; a bad token answers 404 and
   subscribes nothing (W3-5). `PubSub.Db` is best-effort: on PostgreSQL concurrent publishers may
-  commit ids out of order, so a reader may miss a message; use `PubSub.Pg` there (W3-6).
-  `PubSub.Pg(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
+  commit ids out of order, so a reader may miss a message; use `vein.cable.pg.PubSub` there (W3-6).
+  `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
   sweep; it listens on a connection leased from its own small pool, re-listening with a back-off
-  of 5 s to 60 s. `PubSub.Redis` publishes with one atomic `EVAL`, never retries it, and backs
+  of 5 s to 60 s. `vein.cable.redis.PubSub` publishes with one atomic `EVAL`, never retries it, and backs
   off 1 s to 30 s after a failed call; its keys are Redis Cluster hash tags. Contracts 20 has
   the details and the known limits.
 - WebSocket channels (an app `enum Channels` with a generated `match`) are in version 1, on the

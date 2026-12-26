@@ -75,6 +75,27 @@ PostgreSQL:
 ALTER TABLE articles ALTER COLUMN created_at TYPE BIGINT USING created_at::BIGINT;
 ```
 
-## Known limits
+## Adapter layer names (Task 20, owner decision F4)
 
-Adapter layers in a foreign namespace are refused in fetched packages (Blood 0.0.23) → Task 20 (lead) renames them per spike S14; until then generated apps send no mail in production. (Remove this section if Task 20 lands before the release.)
+Blood 0.0.23 refuses a declaration outside a fetched package's own name, so no app could use
+Vein's adapter layers. Each is now named after the service it provides, in its adapter's own
+namespace:
+
+| 0.1.0–0.3.0 | 0.4.0 |
+|---|---|
+| `vein.mail.Delivery.Smtp(config)` | `vein.mail.smtp.Delivery(config)` |
+| `vein.storage.Blobs.S3(config)` | `vein.storage.s3.Blobs(config)` |
+| `vein.cache.Store.Db` | `vein.cache.db.Store` |
+| `vein.cache.Store.Redis(config)` | `vein.cache.redis.Store(config)` |
+| `vein.cable.PubSub.Pg(config, pool)` | `vein.cable.pg.PubSub(config, pool)` |
+| `vein.cable.PubSub.Redis(config)` | `vein.cable.redis.PubSub(config)` |
+
+An app made by 0.1.0 to 0.3.0 that named `vein.mail.Delivery.Smtp` writes
+`vein.mail.smtp.Delivery`; arguments and behaviour are unchanged. Only `Delivery.Smtp` existed in
+those versions (and, fetched, did not build); the other five are new in 0.4.0.
+
+`vein generate mailer` (new in 0.4.0) adds `vein.mail` and `vein.mail.smtp` to the app and
+delivers production mail through `vein.mail.smtp.Delivery`: set `mail.smtp.host` (and
+`mail.smtp.port`, `mail.smtp.username`) in `config/app.toml` and `mail.smtp.password` in the
+credentials. Until `mail.smtp.host` is set, each production delivery is logged and fails, and the
+job stays in `jobs failed`.

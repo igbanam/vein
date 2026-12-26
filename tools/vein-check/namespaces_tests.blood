@@ -1,0 +1,101 @@
+namespace vein_check
+
+priv fn namespace_rules(package: str, text: str) -> Vec<Rule> {
+    [f.rule for f in check_namespace("pkg/vein/cache/db/store.blood", package, text)]
+}
+
+test "a layer declared under its parent service's name is reported" {
+    let text = "namespace vein.cache.db\npub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db } {\n}\n"
+    assert namespace_rules("vein.cache.db", text) == [Rule.ForeignNamespace]
+}
+
+test "a layer named after its service in the adapter's own namespace passes" {
+    let text = "namespace vein.cache.db\npub layer Store: vein.cache.Store needs { sql.Db } {\n}\n"
+    assert namespace_rules("vein.cache.db", text).is_empty()
+}
+
+test "a layer named relative to the adapter's namespace passes" {
+    assert namespace_rules("vein.cache.db", "namespace vein.cache.db\npub layer Store.Db: vein.cache.Store {\n}\n").is_empty()
+}
+
+test "a qualified name under the package's own name passes" {
+    assert namespace_rules("vein.cache.db", "pub layer vein.cache.db.Store: vein.cache.Store {\n}\n").is_empty()
+}
+
+test "a namespace line naming the parent package is reported" {
+    assert namespace_rules("vein.cache.db", "namespace vein.cache\n") == [Rule.ForeignNamespace]
+}
+
+test "a namespace line naming a sibling with the same prefix is reported" {
+    assert namespace_rules("vein.cache.db", "namespace vein.cache.dbx\n") == [Rule.ForeignNamespace]
+}
+
+test "a namespace line naming a sub-namespace of the package passes" {
+    assert namespace_rules("vein.cache.db", "namespace vein.cache.db.conformance\n").is_empty()
+}
+
+test "the finding names the line and the name declared" {
+    let found = check_namespace("pkg/vein/mail/smtp/layer.blood", "vein.mail.smtp", "namespace vein.mail.smtp\n\npub layer vein.mail.Delivery.Smtp(config: Config): vein.mail.Delivery {\n")
+    assert [f.detail.clone() for f in found] == ["line 3 declares vein.mail.Delivery.Smtp outside package vein.mail.smtp; a fetched package may declare only in vein.mail.smtp or vein.mail.smtp.*"]
+}
+
+test "every kind of item with a foreign qualified name is reported" {
+    let kinds = ["layer", "fn", "struct", "enum", "service", "const", "trait", "bundle", "type"]
+    let reported: u64 = 0
+    for kind in kinds {
+        if namespace_rules("vein.cache.db", "pub $kind vein.cache.Thing {}\n") == [Rule.ForeignNamespace] { reported += 1 }
+    }
+    assert reported == 9
+}
+
+test "a priv item with a foreign qualified name is reported" {
+    assert namespace_rules("vein.cache.db", "priv fn vein.cache.helper() {}\n") == [Rule.ForeignNamespace]
+}
+
+test "an item with neither pub nor priv and a foreign qualified name is reported" {
+    assert namespace_rules("vein.cache.db", "    layer vein.cache.Store.Db: vein.cache.Store {\n") == [Rule.ForeignNamespace]
+}
+
+test "a function with a lowercase qualified name under another package is reported" {
+    assert namespace_rules("vein.cache.db", "pub fn vein.cache.read(key: str) -> str {\n") == [Rule.ForeignNamespace]
+}
+
+test "a method on a type of the package is not a foreign name" {
+    assert namespace_rules("vein.cache.db", "pub fn Wire.Live.read(key: str) -> str {\n").is_empty()
+}
+
+test "a namespace inside a raw template string is not a declaration" {
+    let text = "namespace vein.gen\npub fn template() -> str {\n    r#\"\nnamespace blog\npub layer vein.mail.Delivery.Smtp: vein.mail.Delivery {}\n\"#\n}\n"
+    assert namespace_rules("vein.gen", text).is_empty()
+}
+
+test "a declaration in a comment is not read" {
+    assert namespace_rules("vein.mail", "// vein.mail.smtp: pub layer vein.mail.Delivery.Smtp(config)\n/// namespace other\n").is_empty()
+}
+
+test "a namespace inside a block string is not a declaration" {
+    assert namespace_rules("vein.gen", "let s = \"\"\"\nnamespace blog\npub fn other.f() {}\n\"\"\"\n").is_empty()
+}
+
+test "fuzz: checking the namespaces of any text never traps and reports only that rule" (seed: u64, mut t: std.Tape) {
+    let noise = if t.bool() { t.utf8(200) } else { std.text.from_utf8_lossy(t.bytes(200)) }
+    let lead: Vec<str> = ["namespace ", "pub layer ", "priv fn ", "fn ", "r#\"", "\"\"\"", "// ", ""]
+    let text = "${lead.get_cloned(t.uint_span(0, 7)) ?? ""}$noise\n${lead.get_cloned(t.uint_span(0, 7)) ?? ""}$noise"
+    for f in check_namespace("pkg/a/b.blood", "a", text) {
+        assert f.rule == Rule.ForeignNamespace
+    }
+}
+
+test "a file of a hundred thousand foreign declarations is read in one pass" {
+    let big = std.bytes.Bytes.new()
+    for i in 0..100_000u64 {
+        big.push_str("pub fn other.f")
+        big.push_u64(i)
+        big.push_str("() {}\n")
+    }
+    assert check_namespace("pkg/a/b.blood", "a", big.into_str_lossy()).len() == 100_000
+}
+
+test "the foreign namespace rule prints its name" {
+    assert rule_name(Rule.ForeignNamespace) == "ForeignNamespace"
+}
