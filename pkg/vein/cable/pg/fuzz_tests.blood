@@ -1,0 +1,85 @@
+namespace vein.cable.pg
+
+// The notification reader fed arbitrary notifications (anyone who can connect to the database
+// can `NOTIFY` on the channel): it never traps, never adds a topic and never moves what it knows
+// of a topic, only marks it dirty (PF-26), and the large-input cases.
+
+/// A board that reads `posts` and `comments`, listening.
+priv fn listening_board() -> Board {
+    let b = new_board()
+    b.listening = true
+    b.topics.insert("posts", Mark { dirty: false, known: 5, read_at: 10 })
+    b.topics.insert("comments", Mark { dirty: false, known: 7, read_at: 10 })
+    b
+}
+
+/// A channel or payload: a known name, empty, arbitrary bytes, or a long run.
+priv fn draw_name(mut t: std.Tape) -> str {
+    let k = t.pick(6)
+    if k == 0 { "vein_cable" }
+    else if k == 1 { "posts" }
+    else if k == 2 { "comments" }
+    else if k == 3 { "" }
+    else if k == 4 { std.text.from_utf8_lossy(t.bytes(t.uint_span(0, 64))) }
+    else {
+        let s = ""
+        for _ in 0..t.uint_span(0, 9_000) { s.push("x") }
+        s
+    }
+}
+
+test "fuzz: arbitrary notifications never trap, add a topic or move a cursor" (seed: u64, mut t: std.Tape) {
+    let b = listening_board()
+    let notes: Vec<Note> = []
+    for _ in 0..t.uint_span(0, 40) {
+        notes.push(Note { channel: draw_name(mut t), payload: draw_name(mut t) })
+    }
+    let lost = t.pick(8) == 0
+    let flooded = t.pick(8) == 0
+    let dropped = if t.pick(8) == 0 { t.uint_span(0, 3) } else { 0 }
+    take_notes(mut b, notes, "vein_cable", lost, flooded, dropped)
+    assert b.topics.len() <= 2
+    let kept = match b.topics.get_view("posts") {
+        .Some(m) => m.known == 5 && m.read_at == 10,
+        .None => true,
+    }
+    assert kept
+}
+
+test "a notification of 8,000 bytes is compared and ignored" {
+    let b = listening_board()
+    let long = ""
+    for _ in 0..8_000 { long.push("p") }
+    take_notes(mut b, [Note { channel: "vein_cable", payload: long }], "vein_cable", false, false, 0)
+    assert b.topics.len() == 2
+}
+
+test "a hundred thousand notifications for one topic mark it once" {
+    let b = listening_board()
+    let notes: Vec<Note> = []
+    for _ in 0..100_000 { notes.push(Note { channel: "vein_cable", payload: "posts" }) }
+    take_notes(mut b, notes, "vein_cable", false, false, 0)
+    let marked = match b.topics.get_view("posts") {
+        .Some(m) => m.dirty && m.known == 5,
+        .None => false,
+    }
+    assert marked
+}
+
+test "a flood forgets every topic so each is read again" {
+    let b = listening_board()
+    take_notes(mut b, [], "vein_cable", false, true, 0)
+    assert b.topics.len() == 0
+}
+
+test "a flood keeps listening" {
+    let b = listening_board()
+    take_notes(mut b, [], "vein_cable", false, true, 0)
+    assert b.listening
+}
+
+test "the board remembers at most ten thousand topics" {
+    let b = listening_board()
+    for i in 0u64..10_100 { record_read(mut b, "t$i", 1, false, 10) }
+    assert b.topics.len() == 10_000
+}
