@@ -177,10 +177,33 @@ PF-18, PF-19); design 9.1, 9.16; contracts 1, 11 (W3-12); work-packages WP-38 an
   - Reaching the 20,000-file watch cap is said once (`DevState.watch_cap`, `cap_said`; test with
     a cap of 3; mutation caught).
 
+## Fix round 2
+
+- Ruling 38a-editor (lead): `vein credentials edit` runs the editor as a `Streams.Terminal`
+  child (new variant): `Children.Live` runs it with `std.sys.spawn_io` and `terminal_options()`
+  (`stdin`, `stdout`, `stderr` `.Inherit`, `own_group: false`, `detached: false`), no budget
+  (`timeout_ns` 0, `budget_minutes` 0), and `IoChild.wait`; its environment is still
+  `child_environment(.., .Withheld)` (PF-18). The reopen loop of 38a-validate runs every round
+  this way. Tests: through the recording runner, the editor child is `.Terminal` with budget 0
+  (every round of a refused edit too); `terminal_options()` is pinned field by field. Mutations:
+  `own_group: true` and `stdin: .Null` → the two option tests fail; the editor left on
+  `.Through` → the two runner tests fail; a 1440-minute budget → "the editor has no budget"
+  fails. The 24-hour editor budget is gone; the 24-hour age of `remove_stale_plain` stays as
+  `STALE_PLAIN_MINUTES`, so an editor left open more than a day can lose its folder to another
+  `edit` started meanwhile (it then saves nothing; documented).
+- Ruling 38a-docs (lead): written in the code's docs — stale `vein-credentials-*` folders are
+  removed only when older than 24 hours (the owner cannot be checked at 0.0.23;
+  `remove_stale_plain`, `edit_credentials`); the deprecation scan does not warn about a call in a
+  one-line function body (`deprecation_warnings`); `config/ci.toml` structural refusals name the
+  step, since `toml.Value` carries no positions (`read_ci`).
+- Found while writing the manual checks: with the editor in the terminal's foreground group, a
+  `Ctrl-C` typed into the editor also reaches `vein`, which ends (no `Signals` capability to
+  ignore it) and leaves the plain folder; see manual check 5. Not changed.
+
 ## Manual checks (owner's checkpoint)
 
-`vein credentials edit` with a terminal editor needs the 38a-stdin fix first; until then step 3
-is expected to fail (the editor reads `/dev/null`), which is the point to confirm.
+The owner runs these at the checkpoint with the 38a-editor build (fix round 2: the editor runs at
+the terminal).
 
 1. `vein new demo --vein-path <checkout>` outside the workspace; `cd demo`.
 2. `EDITOR=vi vein credentials edit`: expect `vi` to open `…/vein-credentials-<hex>/credentials.toml`
@@ -195,6 +218,16 @@ is expected to fail (the editor reads `/dev/null`), which is the point to confir
    is open; afterwards check that `$TMPDIR/vein-credentials-*` holds a plain file (documented),
    and that a later `vein credentials edit` (after setting the folder's time back a day with
    `touch -t`) removes it.
+5. `EDITOR=vi vein credentials edit`, then press `Ctrl-C` inside `vi` (in its own terminal).
+   Expected from the design, to confirm: the terminal sends `SIGINT` to the whole foreground
+   group, so `vein` (default disposition; `veincli` has no `Signals` capability) ends while `vi`
+   (which catches it) stays open; nothing is saved and the plain folder is left until a later
+   `edit` more than a day on. Record what happens.
+6. Ctrl-C during `vein test` (wave 2b behaviour; record only, nothing changed in this wave): in
+   a generated app run `vein test` and press `Ctrl-C` while `blood test` runs. Check with
+   `pgrep -fl "blood test"` whether the `blood` child stopped too. By `std.run_child`'s doc at
+   0.0.23, a child with a budget (the 30-minute `blood` budget) leads its own process group, so
+   the terminal's `SIGINT` may reach `vein` only and `blood test` may run on until it finishes.
 
 ## P39 (dev loop measurement)
 
