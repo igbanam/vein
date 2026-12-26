@@ -183,9 +183,10 @@ priv fn clear_entries() needs { sql.Db, std.Log } {
 priv fn add_counted(key: str, by: i64, ttl: Option<std.time.Duration>, between: () -> () from { between }) -> i64 needs { sql.Db, std.sys.Clock, std.Log } {
     if key.len() > KEY_MAX { return by }
     let dialect = sql.Db.dialect()
-    let now = now_ns()
     let counted: Result<i64, sql.Error> = try {
         sql.tx_write { mut t =>
+            // The clock is read inside the transaction, once the write lock is held.
+            let now = now_ns()
             let found: Option<EntryRow> = t.query_opt<EntryRow>(locked_select_sql(dialect, key))?
             between()
             match found {
@@ -228,6 +229,10 @@ priv fn add_to_missing(t: sql.Tx, dialect: sql.Dialect, key: str, by: i64, ttl: 
     if expiry == .Nothing { return by }
     let created = t.exec(create_sql(key, by, expires_at_of(expiry)))?
     if created > 0 { return by }
+    // note: this branch relies on `sql.tx_write` running at READ COMMITTED on PostgreSQL: the
+    // re-read below must see the row another transaction committed after this one began (under
+    // REPEATABLE READ it would not, and the locked update would fail serialization instead).
+    // WP-3A to confirm on a real server.
     match t.query_opt<EntryRow>(locked_select_sql(dialect, key))? {
         .Some(row) => add_to_row(t, key, by, ttl, now, row)?,
         .None => by,
