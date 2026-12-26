@@ -16,10 +16,17 @@ namespace vein.job
 /// limit of live claims (claimed, lease not run out). On SQLite the one statement is atomic under
 /// the database's write lock. On PostgreSQL the claim runs in a transaction that first takes
 /// `pg_advisory_xact_lock` on a 64-bit hash (`hashtextextended`) of every candidate job's key, in
-/// hash order, so two claims of one key are serialised; the locks go with the transaction.
+/// hash order; the locks go with the transaction. Limits of this design (ruling D45; the
+/// statements are recorded, not yet run against a server, WP-3A): the locks cover only the keys
+/// that exist when the lock statement runs, so a key whose first job appears between that
+/// statement and the claim statement is not serialised and two claims can both take a limit-1
+/// key; and every distinct open key is locked on every claim, so many open keys cost many locks
+/// per claim (lock table pressure) and claims on them queue behind one another. WP-3A
+/// restructures the claim.
 ///
 /// The failed set: `failed` answers at most 100 jobs; `revive` makes a failed job ready now with
-/// its attempts at 0 and its reason cleared; `remove` deletes only failed jobs; `trim_failed`
+/// its attempts at 0 and its reason cleared (its saved cursor is kept, so a resumable job
+/// resumes); `remove` deletes only failed jobs; `trim_failed`
 /// deletes the jobs that failed more than `older_than` ago by the database's clock (a negative
 /// `older_than` is 0; one over a century is a century).
 pub layer Queue.Db: Queue needs { sql.Db } {
@@ -323,7 +330,8 @@ priv fn busy_sql(now: sql.Query) -> sql.Query {
 
 /// PostgreSQL only: takes a transaction-scoped advisory lock on the 64-bit hash of every
 /// concurrency key among the jobs the claim may take, in hash order (PostgreSQL evaluates the
-/// volatile select list after the sort), so two claims never interleave on one key.
+/// volatile select list after the sort). It does not cover a key that appears after this
+/// statement runs, and it locks every open key (ruling D45; see `Queue.Db`).
 priv fn lock_keys_sql(queues: [str]) -> sql.Query {
     let names = sql.list(queues)
     let open = open_sql(now_sql(.Postgres))
