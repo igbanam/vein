@@ -662,6 +662,25 @@ Each spike is a standalone package with a README holding the method and every ra
   - `vein check` prints file:line and the reason for every accepted marker, then their count.
   - Mutations: dropping the quote-parity check fails the string-literal tests on both sides.
   - Cost if wrong: none beyond H19's.
+- Amendment to H13/H13a (shipped scan choices, `WP-HTML-s4.md`):
+  - `html.build`, `html.begin` and `with_buffer` are matched without the trailing `(`, because Blood's trailing-closure call (`html.build { b => … }`) has no paren. Cost if wrong: a false positive on a name that starts with one of those texts (none upstream).
+  - A bare `html"` (or `html.strict`) right after `"` is not counted, so `Dep { name: "html" }` and a string `"html"` are not findings. Cost if wrong: none, `"…"html"…"` is not valid Blood.
+  - The app's root `package.blood` is not scanned: gate 8's first run failed on a Local-source app whose Vein dependency path `path: "pkg/vein/html" }` reads as a bare `html"`. The manifest is data, not code. A `package.blood` below the root is still scanned. Cost if wrong: none for markup.
+- Exit prep (`WP-HTML-exit.md`):
+  - The upstream symbols tracked for `html` are those Vein's own package code names, plus `html.each` and `html.when` (H7's replacements); symbols only the gate's probe tests name are not tracked (contracts 25, P48).
+  - `simple_format` writes U+FFFD for U+0000, as every text hole does (W2D-4). `html.escape_attr` keeps U+0000.
+  - The First Pulse samples are not re-synced with the regenerated `examples/blog` (the scaffold differs in structure); the page keeps its disclaimer and gets the `html.Html` rename.
+- Ruling W2D-1 (lead): `html` added to the `vein.html` rows of `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` in step 1 — `vein-check` rejects the dependency otherwise and the two tables must stay equal — cost if wrong: none.
+- Ruling W2D-2 (lead): `Css`/`Js` in element text are escaped, not refused (implementer's ruling, ratified) — safe and pinned by exact-byte tests; the brief's expected values for those rows are superseded — cost if wrong: a stricter refusal some reader expected.
+- Ruling W2D-3 (lead): the gate tightens over old `vein.html` — `&`-joint references and every URL token in `ping`/`srcset`/`imagesrcset` are checked — closing a pre-existing gap while the gate is open — cost if wrong: an odd legitimate `&` at a URL start is refused.
+- Ruling W2D-4 (lead): U+0000 in a text hole becomes U+FFFD (the gate's behaviour, same as browsers) — the two view property tests compare with that substitution; contracts 5/13 carry a sentence — cost if wrong: a NUL-preserving caller sees U+FFFD.
+- Ruling W2D-5 (lead, exit fix wave): `vein.template` exposes its tokenizer's tags (kind, body, line) and the `vein check` scan uses them instead of its own reader, and judges directive bodies — the final security review found the scan's reader split tags differently from the compiler (a `'"'` default in `<%@ params %>` hid the rest of a template from the scan) — cost if wrong: one more public `vein.template` function.
+- Ruling W2D-6 (lead): `vein.mail` `Message.html: Option<str>` stays as is in wave 2d (pre-existing seam, contracts 17) — follow-up: type it as `html.Html` or flag it in `vein check` (STATE §7) — cost if wrong: an HTML mail part set from a raw `str` without the gate.
+
+## Wave 2d final review and fix wave
+
+- The final whole-branch review ran in two parts on the most capable model: A (security: html, dom, view, template, the audit) and B (the rest). Both returned "With fixes", 0 Critical. The security part found no bypass of the gate.
+- The exit fix wave: the code part (W2D-5 and minors) and the docs part (these records: ledger W2D-1..6, the H13 amendment, STATE, HANDOVER, STATUS, design and site, README).
 
 ## Wave 2b final review and fix wave
 

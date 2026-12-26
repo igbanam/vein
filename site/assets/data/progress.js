@@ -26,6 +26,8 @@ export const WAVES = [
   { id: '1', title: 'Building blocks', status: 'built', date: '2026-12-25', summary: 'foundation and core packages' },
   { id: '2a', title: 'Records to pages', status: 'built', date: '2026-12-25', summary: 'the web stack' },
   { id: '2b', title: 'Scaffolding', status: 'built', date: '2026-12-25', summary: 'generators, the `vein` command, acceptance' },
+  { id: '2c', title: 'Blood 0.0.23', status: 'built', date: '2026-12-25', summary: 'the toolchain upgrade (v0.2.0)' },
+  { id: '2d', title: 'Upstream html', status: 'built', date: '2026-12-26', summary: "Blood's html behind the vein.html gate (v0.3.0)" },
   { id: '3', title: 'Live and deployed', status: 'planned', summary: 'Hotwire, storage, cable, dev loop, deploy' },
   { id: '4', title: 'Breadth and release', status: 'planned', summary: 'mailbox, rich text, guide, PostgreSQL and hardening sweeps, release tooling' },
 ];
