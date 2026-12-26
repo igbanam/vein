@@ -34,7 +34,7 @@ namespace vein.gen
 /// at `// vein:controllers`, so the controllers after it can use it). Refused with `BadName`: an
 /// app name `app_name` refuses, a version `check_version` refuses, and (`--api`) a version with
 /// no next one.
-priv fn authentication_plan(app: str, version: i64, api_only: bool) -> Plan fails { Error } {
+priv fn authentication_plan(app: str, version: i64, api_only: bool, database: Database) -> Plan fails { Error } {
     let package = app_name(app)?
     check_version(version)?
     if api_only {
@@ -43,7 +43,22 @@ priv fn authentication_plan(app: str, version: i64, api_only: bool) -> Plan fail
         }
         return api_authentication_plan(package, version)
     }
-    full_authentication_plan(package, version)?
+    full_authentication_plan(package, version, database)?
+}
+
+/// The note every authentication plan prints about the sign-in limit it does not have.
+priv const NO_ACCOUNT_LIMIT_NOTE: str = "there is no per-account sign-in limit, by design: one would let anyone lock a user out by failing as them; the limit is per client address, so list your proxy in web.trusted_proxies, and add a second factor or a challenge where you need more"
+
+/// The body of the reset job's `send_with_database` for the app's engine: the keys are moved
+/// into `Keys.Live` first (a key ring must be consumed on every path), then SQLite opens the file
+/// the `database` setting names (an open that fails is `Database`), or PostgreSQL uses a pool
+/// opened on its URL beforehand and closed after.
+priv fn reset_db_body(database: Database) -> str {
+    let ring = "    let ring = key_ring() catch {\n        _ => fail vein.job.Error.Failed { message: \"the reset mail was not sent: the keys could not be read\" },\n    }\n"
+    match database {
+        .Sqlite => "${ring}    let sent = try {\n        provide { vein.crypto.Keys.Live(move ring), sql.sqlite.Open(database, .{}) } { try send_reset_mail(email) }\n    }\n    match sent {\n        .Ok(.Ok(_)) => {},\n        .Ok(.Err(e)) => fail e,\n        .Err(e) => fail vein.job.Error.Database(e),\n    }\n",
+        .Postgresql => "    let pool = sql.pg.Pool.open_url(database) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${ring}    provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) } { send_reset_mail(email)? }\n",
+    }
 }
 
 /// The paths of the stock `Passwords reset` mailer files this generator writes its own of.
@@ -57,7 +72,7 @@ priv fn replaced_mailer_paths() -> Vec<str> {
 }
 
 /// The full app's plan.
-priv fn full_authentication_plan(app: str, version: i64) -> Plan fails { Error } {
+priv fn full_authentication_plan(app: str, version: i64, database: Database) -> Plan fails { Error } {
     let mail = mailer_plan(app, "Passwords", ["reset"])?
     let files: Vec<File> = []
     for f in mail.files {
@@ -72,7 +87,7 @@ priv fn full_authentication_plan(app: str, version: i64) -> Plan fails { Error }
         users_migration_file(app, version),
         File { path: "app/controllers/authentication.blood", contents: with_auth_names("$FULL_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$FULL_AUTHENTICATION_TAIL_TEXT", app, version) },
         File { path: "app/controllers/sessions.blood", contents: with_auth_names(FULL_SESSIONS_TEXT, app, version) },
-        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT, app, version) },
+        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT.replace("__RESET_DB_BODY__", reset_db_body(database)), app, version) },
         File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$FULL_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$FULL_TESTS_TEXT", app, version) },
         File { path: "app/views/sessions/new.html.vein", contents: with_auth_names(SESSIONS_NEW_VIEW, app, version) },
         File { path: "app/views/passwords/new.html.vein", contents: with_auth_names(PASSWORDS_NEW_VIEW, app, version) },
@@ -84,6 +99,10 @@ priv fn full_authentication_plan(app: str, version: i64) -> Plan fails { Error }
     ]
     for f in move mine { files.push(move f) }
     edits.push(Edit { path: "app/mailers/previews.blood", anchor: "// vein:previews", insert: "preview_of(\"passwords/reset\", PasswordsMailer.reset(preview_address(), \"$$SITE_URL/passwords/edit?token=preview\")),\n" })
+    edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A password-reset mail to send for `email`, if a user has it (`PasswordResets`).\nPasswordReset { email: str }\n" })
+    edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".PasswordReset { email } => PasswordResets.send(email)?,\n" })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "PasswordResets,\n" })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Password resets: the worker mints each link when it sends the mail.\nPasswordResetMail(settings.database.clone()),\n" })
     edits.push(migrations_edit(version))
     edits.push(models_edit("User"))
     edits.push(Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" })
@@ -95,7 +114,9 @@ priv fn full_authentication_plan(app: str, version: i64) -> Plan fails { Error }
         "a controller whose pages are for signed-in users names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
         "set SITE_URL in app/controllers/passwords.blood to your site's https address: reset links start with it",
         "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
+        NO_ACCOUNT_LIMIT_NOTE,
         "signing out renews the session; with the default cookie session store a copied cookie stays valid until it expires (provide vein.web.SessionStore.Cache to end it everywhere)",
+        "reset mails go through `jobs work`: the worker looks the address up and, for a user, mints the link when it sends the mail (valid 15 minutes from then)",
     ]
     for n in mail.notes { notes.push(n.clone()) }
     Plan { files, edits, notes }
@@ -129,6 +150,7 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
             "POST /session with {\"email\", \"password\"} answers {\"token\": ...}; send it as Authorization: Bearer <token>; a token works for 30 days",
             "a controller whose routes are for signed-in clients names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
             "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
+            NO_ACCOUNT_LIMIT_NOTE,
         ],
     }
 }
@@ -236,6 +258,7 @@ pub fn normalized_email(email: str) -> str {
 /// Stores a user with `email` and the digest of `password`; `Invalid` when the address is empty
 /// or too long, `Database(UniqueViolation)` when a user has it already. Use it from
 /// `db/seeds.blood` or a sign-up action of your own.
+/// It takes any password: the caller sets the password policy (a length, a breached-password check).
 pub fn User.register(email: str, password: str) -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
     let draft = UserDraft { email: email.clone(), password_digest: vein.crypto.Keys.password_hash(std.bytes.of_str(password)) }
     vein.model.Normalize.normalize(mut draft)
@@ -318,25 +341,22 @@ pub fn Session.destroy(row: Session) needs { sql.Db } fails { vein.record.Error 
 }
 "#
 
-/// The digest an unknown address is checked against, and `authenticate`: the same text in both
-/// kinds of app.
+/// `authenticate`: the same text in both kinds of app.
 priv const AUTHENTICATE_TEXT: str = r#"
-/// The digest an unknown address's password is checked against, so a sign-in for an address no
-/// user has does the same Argon2id work as one for a wrong password and the time does not tell
-/// which addresses have accounts. Its cost is the one `vein.crypto.Keys.Live` hashes with (19 MiB,
-/// 2 passes, 1 lane); no password matches it.
-priv const UNKNOWN_USER_DIGEST: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$dmVpbi51bmtub3duLnVzZXI$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-
 /// The user that `email` and `password` name; `.None` for an address no user has and for a wrong
-/// password alike. Both take the same path: one lookup, then one `password_verify`, against the
-/// user's digest or `UNKNOWN_USER_DIGEST`.
+/// password alike. Both do one lookup and then one Argon2id run at the app's own cost: a known
+/// address verifies the password against the user's digest; an unknown one hashes the password
+/// with the same hasher (`Keys.password_hash`) and drops the result, so the time does not tell
+/// which addresses have accounts.
 pub fn authenticate(email: str, password: str) -> Option<User> needs { sql.Db, vein.crypto.Keys } fails { vein.record.Error } {
-    let found = User.with_email(email)?
-    let digest = if found is .Some(u) { u.password_digest.clone() } else { UNKNOWN_USER_DIGEST }
-    if !vein.crypto.Keys.password_verify(std.bytes.of_str(password), digest) {
+    let .Some(user) = User.with_email(email)? else {
+        let _ = vein.crypto.Keys.password_hash(std.bytes.of_str(password))
         return .None
     }
-    found
+    if !vein.crypto.Keys.password_verify(std.bytes.of_str(password), user.password_digest) {
+        return .None
+    }
+    .Some(user)
 }
 "#
 
@@ -627,18 +647,20 @@ pub layer Passwords.Live: Passwords
     fn create(_req: http.Request) -> http.Response fails { http.Answered } {
         vein.web.rate_limit("passwords.create", RESET_REQUEST_LIMIT, std.time.seconds(RESET_WINDOW_SECONDS))?
         let _form = vein.web.params_at<PasswordRequest>(_req, "password_request")?
-        let _sent: Option<()> = try send_reset_link(_form.email)
-        if _sent is .None {
-            std.Log.log(.Error, "__APP__.passwords", "a reset link could not be queued", [.Str("request_id", vein.web.Current.request_id())])
+        // Every address takes this path: no lookup here, the worker does it (`PasswordResets`).
+        let _queued: Option<()> = try queue_reset(_form.email)
+        if _queued is .None {
+            std.Log.log(.Error, "__APP__.passwords", "a reset request could not be queued", [.Str("request_id", vein.web.Current.request_id())])
             return http.Response.status(500)
         }
         vein.web.Flash.set("notice", RESET_SENT.clone())
         vein.web.redirect(SIGN_IN_PATH)
     }
 
+    // The page's address holds the token: `no-referrer` keeps it out of every `Referer`.
     fn edit(_req: http.Request) -> http.Response fails { http.Answered } {
         let _link = vein.web.params<ResetLink>(_req)?
-        match try user_for_reset(_link.token) {
+        let reply = match try user_for_reset(_link.token) {
             .Ok(.Some(_)) => {
                 let _page = vein.view.Page.current()
                 let _form = NewPassword { token: _link.token.clone(), password: "", password_confirmation: "" }
@@ -650,6 +672,7 @@ pub layer Passwords.Live: Passwords
             },
             .Err(e) => vein.web.record.reply(.Err(e.clone())),
         }
+        reply.with_header("Referrer-Policy", "no-referrer")
     }
 
     fn update(_req: http.Request) -> http.Response fails { http.Answered } {
@@ -680,14 +703,54 @@ pub layer Passwords.Live: Passwords
     }
 }
 
-/// Queues the reset mail for the user whose address is `email`; nothing when no user has it.
-/// The mail goes through the worker (`Jobs.Mail`), enqueued in a transaction on the app's
-/// database, so the request does not wait on the mail server.
-priv fn send_reset_link(email: str) needs { sql.Db, std.sys.Clock, std.Log, vein.crypto.Keys } fails { vein.record.Error, vein.crypto.Error, vein.job.Error, sql.Error } {
-    let .Some(user) = User.with_email(email)? else { return }
-    let link = "$SITE_URL/passwords/edit?token=${reset_token(user)?}"
-    let message = PasswordsMailer.reset(vein.mail.Address { email: user.email.clone() }, link)
-    let _ = sql.tx_write { mut t => enqueue_in(t, Jobs.Mail(message))? }?
+/// The longest address a reset request queues; no user can have a longer one (`UserDraft`).
+priv const MOST_EMAIL_BYTES: u64 = 254
+
+/// Enqueues `Jobs.PasswordReset` for `email`, whoever has it, in a transaction on the app's
+/// database: the job holds the address alone, never a token or a link. An address longer than
+/// any user's is not queued.
+priv fn queue_reset(email: str) needs { sql.Db, std.Log } fails { vein.job.Error, sql.Error } {
+    let address = normalized_email(email)
+    if address.len() > MOST_EMAIL_BYTES {
+        return
+    }
+    let _ = sql.tx_write { mut t => enqueue_in(t, Jobs.PasswordReset { email: address.clone() })? }?
+}
+
+/// Password-reset mail, sent by the worker for `Jobs.PasswordReset`.
+pub service PasswordResets {
+    /// Sends the reset mail for the user whose address is `email`; nothing for an address no
+    /// user has. A failure is the job's, so the worker retries it.
+    fn send(email: str) fails { vein.job.Error }
+}
+
+/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
+/// the app's database (`database`, the `database` setting) and its keys (`key_ring`, as `serve`
+/// does), then `send_reset_mail`.
+pub layer PasswordResetMail(database: str): PasswordResets needs { HostServices, std.Log, vein.mail.Delivery } {
+    fn send(email: str) fails { vein.job.Error } {
+        send_with_database(email, database)?
+    }
+}
+
+/// `send_reset_mail` over the database `database` and the app's keys.
+priv fn send_with_database(email: str, database: str) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {
+__RESET_DB_BODY__}
+
+/// The reset mail for the user whose address is `email`, delivered now; nothing for an address
+/// no user has. The token is minted here, when the mail is sent, so no queued job holds it; it
+/// expires `RESET_LINK_SECONDS` after this send.
+priv fn send_reset_mail(email: str) needs { sql.Db, vein.crypto.Keys, std.sys.Clock, vein.mail.Delivery, std.Log } fails { vein.job.Error } {
+    let found = User.with_email(email) catch {
+        vein.record.Error.Database(d) => fail vein.job.Error.Database(d),
+        _ => fail vein.job.Error.Failed { message: "the reset mail was not sent: the user could not be read" },
+    }
+    let .Some(user) = found else { return }
+    let token = reset_token(user) catch {
+        _ => fail vein.job.Error.Failed { message: "the reset mail was not sent: the link could not be signed" },
+    }
+    let link = "$SITE_URL/passwords/edit?token=$token"
+    deliver_mail(PasswordsMailer.reset(vein.mail.Address { email: user.email.clone() }, link))?
 }
 "#
 
@@ -976,30 +1039,40 @@ priv fn end_session() needs { Authentication, sql.Db } fails { vein.record.Error
 
 /// The test layer that counts `password_verify` calls: the same text in both kinds of app.
 priv const COUNTING_KEYS_TEXT: str = r#"
-/// What `VerifyCount` reads: how many passwords `CountingKeys` checked.
-priv service VerifyCount {
+/// What `KeyCalls` reads: how many passwords `CountingKeys` checked and hashed.
+priv service KeyCalls {
     fn verifies() -> u64
+    fn hashes() -> u64
 }
 
-/// `vein.crypto.Keys.Fixed` that also counts its `password_verify` calls.
-priv layer CountingKeys: vein.crypto.Keys, VerifyCount {
-    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+/// `vein.crypto.Keys.Fixed` that also counts its `password_verify` and `password_hash` calls.
+priv layer CountingKeys: vein.crypto.Keys, KeyCalls {
+    let verified: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    let hashed: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
 
     fn mac(purpose: str, data: [u8]) -> [u8; 32] { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac(purpose, data) } }
     fn mac_with(key: [u8], data: [u8]) -> [u8; 32] { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac_with(key, data) } }
     fn mac_matches(purpose: str, data: [u8], tag: [u8]) -> bool { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac_matches(purpose, data, tag) } }
     fn seal(purpose: str, plain: [u8], aad: [u8]) -> Vec<u8> { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.seal(purpose, plain, aad) } }
     fn open(purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { vein.crypto.Error } { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.open(purpose, sealed, aad)? } }
-    fn password_hash(plain: [u8]) -> str { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.password_hash(plain) } }
     fn random(n: u64) -> Vec<u8> { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.random(n) } }
 
+    fn password_hash(plain: [u8]) -> str {
+        hashed.with_mutex { mut n => n += 1 }
+        provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.password_hash(plain) }
+    }
+
     fn password_verify(plain: [u8], hash: str) -> bool {
-        calls.with_mutex { mut n => n += 1 }
+        verified.with_mutex { mut n => n += 1 }
         provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.password_verify(plain, hash) }
     }
 
     fn verifies() -> u64 {
-        calls.with_mutex { n => n }
+        verified.with_mutex { n => n }
+    }
+
+    fn hashes() -> u64 {
+        hashed.with_mutex { n => n }
     }
 }
 
@@ -1050,13 +1123,38 @@ priv fn link_token(text: str) -> str {
     (std.text.get_view(text, start, end) ?? "").to_owned()
 }
 
-/// The reset link's token in the mail the last `POST /passwords` queued; `""` when none is
-/// queued.
-priv fn queued_reset_token() -> str needs { sql.Db } fails { vein.job.Error } {
+/// The payload of the next job waiting on the queue; `""` when none is.
+priv fn queued_payload() -> str needs { sql.Db } fails { vein.job.Error } {
     let claimed = provide { vein.job.Queue.Db } { vein.job.Queue.claim(["default"], std.time.seconds(60))? }
     let .Some(job) = claimed else { return "" }
-    let .Ok(.Mail(message)) = try std.json.decode<Jobs>(job.payload) else { return "" }
-    link_token(message.text ?? "")
+    job.payload.clone()
+}
+
+/// What the worker does with the next queued `Jobs.PasswordReset` (`send_reset_mail`, as its
+/// arm does), then the token of the reset link in the last mail sent; `""` when no reset job
+/// waits or no mail was sent.
+priv fn mailed_reset_token() -> str
+    needs { sql.Db, vein.crypto.Keys, std.sys.Clock, vein.mail.Delivery, vein.mail.Delivery.MemoryControl, std.Log }
+    fails { vein.job.Error }
+{
+    let .Ok(.PasswordReset { email }) = try std.json.decode<Jobs>(queued_payload()?) else { return "" }
+    send_reset_mail(email)?
+    link_token(last_mail_text())
+}
+
+/// The text part of the last mail sent; `""` when none was.
+priv fn last_mail_text() -> str needs { vein.mail.Delivery.MemoryControl } {
+    let all = vein.testing.sent()
+    let .Some(message) = all.get_cloned(all.len().saturating_sub(1)) else { return "" }
+    message.text ?? ""
+}
+
+/// The first recipient of the last mail sent; `""` when none was.
+priv fn last_mail_to() -> str needs { vein.mail.Delivery.MemoryControl } {
+    let all = vein.testing.sent()
+    let .Some(message) = all.get_cloned(all.len().saturating_sub(1)) else { return "" }
+    let .Some(to) = message.to.get_cloned(0) else { return "" }
+    to.email.clone()
 }
 
 /// A `GET /` request as the server reads its head, for a visit opened by hand.
@@ -1093,16 +1191,6 @@ test "two users cannot share an address, whatever its case" {
         let _ = seed_ada()?
         let again = try stored_user("ADA@example.com", "another password entirely")
         assert again is .Err(.Database(.UniqueViolation))
-    }
-}
-
-test "the digest an unknown address is checked against has the live hashing cost" {
-    assert UNKNOWN_USER_DIGEST.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
-}
-
-test "no password matches the digest an unknown address is checked against" {
-    provide { vein.crypto.Keys.Fixed } {
-        assert !vein.crypto.Keys.password_verify(std.bytes.of_str(""), UNKNOWN_USER_DIGEST)
     }
 }
 
@@ -1168,13 +1256,13 @@ test "a wrong password checks one password" {
         ready()?
         let _ = seed_ada()?
         let b = vein.testing.Browser.new()?
-        let before = VerifyCount.verifies()
+        let before = KeyCalls.verifies()
         let _ = sign_in_with(mut b, ADA_EMAIL, "not the password")
-        assert VerifyCount.verifies() == before + 1
+        assert KeyCalls.verifies() == before + 1
     }
 }
 
-test "an unknown address checks one password too" {
+test "an unknown address hashes the password it was given once" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         CountingKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
@@ -1185,9 +1273,9 @@ test "an unknown address checks one password too" {
         ready()?
         let _ = seed_ada()?
         let b = vein.testing.Browser.new()?
-        let before = VerifyCount.verifies()
+        let before = KeyCalls.hashes()
         let _ = sign_in_with(mut b, "nobody@example.com", "not the password")
-        assert VerifyCount.verifies() == before + 1
+        assert KeyCalls.hashes() == before + 1
     }
 }
 
@@ -1299,7 +1387,24 @@ test "signing out when nobody is signed in says nothing about signing out" {
     }
 }
 
-test "a reset request for an unknown address queues no mail" {
+test "a reset request queues the address alone" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        assert queued_payload()? == std.json.encode(Jobs.PasswordReset { email: ADA_EMAIL })
+    }
+}
+
+test "a reset request for an unknown address queues its address too" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
@@ -1311,7 +1416,62 @@ test "a reset request for an unknown address queues no mail" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", "nobody@example.com")])
-        assert queued_reset_token()? == ""
+        assert queued_payload()? == std.json.encode(Jobs.PasswordReset { email: "nobody@example.com" })
+    }
+}
+
+test "a reset request reads no user and signs no token" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        CountingKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let before = KeyCalls.verifies() + KeyCalls.hashes()
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        assert KeyCalls.verifies() + KeyCalls.hashes() == before
+    }
+}
+
+test "the reset job mails a known user a link" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.mail.Delivery.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = seed_ada()?
+        send_reset_mail(ADA_EMAIL)?
+        assert last_mail_text().contains("$SITE_URL/passwords/edit?token=")
+    }
+}
+
+test "the reset job mails the link to the user's own address" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.mail.Delivery.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = seed_ada()?
+        send_reset_mail(" ADA@example.com")?
+        assert last_mail_to() == ADA_EMAIL
+    }
+}
+
+test "the reset job sends nothing for an unknown address" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.mail.Delivery.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = seed_ada()?
+        send_reset_mail("nobody@example.com")?
+        assert vein.testing.sent().is_empty()
+    }
+}
+
+test "the reset job's link names its user" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.mail.Delivery.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let ada = seed_ada()?
+        send_reset_mail(ADA_EMAIL)?
+        let token = link_token(last_mail_text())
+        assert user_for_reset(token)? is .Some(u) && u.id == ada.id
     }
 }
 
@@ -1342,7 +1502,7 @@ test "a reset link sets a new password" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
         Site.Web(test_config()),
     } {
         ready()?
@@ -1350,7 +1510,7 @@ test "a reset link sets a new password" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
-        let token = queued_reset_token()?
+        let token = mailed_reset_token()?
         let _ = b.get("/passwords/edit?token=$token")
         let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
         assert authenticate(ADA_EMAIL, "a brand new passphrase")? is .Some(_)
@@ -1362,7 +1522,7 @@ test "a reset link works once" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
         Site.Web(test_config()),
     } {
         ready()?
@@ -1370,7 +1530,7 @@ test "a reset link works once" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
-        let token = queued_reset_token()?
+        let token = mailed_reset_token()?
         let _ = b.get("/passwords/edit?token=$token")
         let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
         let again = b.get("/passwords/edit?token=$token")
@@ -1383,7 +1543,7 @@ test "a used reset link cannot set the password again" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
         Site.Web(test_config()),
     } {
         ready()?
@@ -1391,7 +1551,7 @@ test "a used reset link cannot set the password again" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
-        let token = queued_reset_token()?
+        let token = mailed_reset_token()?
         let form = b.get("/passwords/edit?token=$token")
         let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
         let _ = b.post("/passwords", [("_method", "patch"), (vein.web.CSRF_FIELD, page_token(form)), ("password[token]", token), ("password[password]", "a third passphrase here"), ("password[password_confirmation]", "a third passphrase here")])
@@ -1399,12 +1559,12 @@ test "a used reset link cannot set the password again" {
     }
 }
 
-test "a reset link fails after fifteen minutes" {
+test "a reset link fails fifteen minutes after its mail is sent" {
     provide {
         std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
         Site.Web(test_config()),
     } {
         ready()?
@@ -1412,19 +1572,21 @@ test "a reset link fails after fifteen minutes" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
-        let token = queued_reset_token()?
+        // The worker sends the mail ten minutes after the request.
+        std.sys.Clock.TestControl.advance(std.time.seconds(600))
+        let token = mailed_reset_token()?
         std.sys.Clock.TestControl.advance(std.time.seconds(901))
         let late = b.get("/passwords/edit?token=$token")
         assert late.redirect() == .Some("/passwords/new")
     }
 }
 
-test "a reset link works within fifteen minutes" {
+test "a reset link works fourteen minutes after its mail is sent, however late the worker was" {
     provide {
         std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
         Site.Web(test_config()),
     } {
         ready()?
@@ -1432,10 +1594,44 @@ test "a reset link works within fifteen minutes" {
         let b = vein.testing.Browser.new()?
         let _ = b.get("/passwords/new")
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
-        let token = queued_reset_token()?
+        // Ten minutes, then fourteen: a link minted at the request would be dead by now.
+        std.sys.Clock.TestControl.advance(std.time.seconds(600))
+        let token = mailed_reset_token()?
         std.sys.Clock.TestControl.advance(std.time.seconds(840))
         let early = b.get("/passwords/edit?token=$token")
         assert early.status == 200
+    }
+}
+
+test "the reset page asks browsers to send no referrer" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live, vein.mail.Delivery.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = mailed_reset_token()?
+        assert b.get("/passwords/edit?token=$token").header("Referrer-Policy") == .Some("no-referrer")
+    }
+}
+
+test "a reset link that is not valid is answered with no referrer too" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert b.get("/passwords/edit?token=forged").header("Referrer-Policy") == .Some("no-referrer")
     }
 }
 
@@ -1578,22 +1774,22 @@ test "a wrong password checks one password" {
     } {
         ready()?
         let _ = seed_ada()?
-        let before = VerifyCount.verifies()
+        let before = KeyCalls.verifies()
         let _ = post_sign_in(ADA_EMAIL, "not the password")
-        assert VerifyCount.verifies() == before + 1
+        assert KeyCalls.verifies() == before + 1
     }
 }
 
-test "an unknown address checks one password too" {
+test "an unknown address hashes the password it was given once" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         CountingKeys, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
         vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
     } {
         ready()?
-        let before = VerifyCount.verifies()
+        let before = KeyCalls.hashes()
         let _ = post_sign_in("nobody@example.com", "not the password")
-        assert VerifyCount.verifies() == before + 1
+        assert KeyCalls.hashes() == before + 1
     }
 }
 

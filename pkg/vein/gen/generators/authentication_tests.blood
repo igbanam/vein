@@ -141,10 +141,14 @@ test "signing in renews the session before it holds the user" {
     assert text.contains("pub fn start_session(user: User) needs { vein.web.Session } {\n    vein.web.Session.reset()\n")
 }
 
-test "an unknown address is checked against the dummy digest at the live cost" {
+test "an unknown address hashes the password it was given with the live hasher, then answers nothing" {
     let text = auth_text_of(full_auth_plan(), "app/controllers/authentication.blood")
-    assert text.contains("priv const UNKNOWN_USER_DIGEST: str = \"$$$$argon2id$$$$v=19$$$$m=19456,t=2,p=1$$$$")
-    assert text.contains("let digest = if found is .Some(u) { u.password_digest.clone() } else { UNKNOWN_USER_DIGEST }\n")
+    assert text.contains("    let .Some(user) = User.with_email(email)? else {\n        let _ = vein.crypto.Keys.password_hash(std.bytes.of_str(password))\n        return .None\n    }\n")
+}
+
+test "no generated text holds a dummy digest" {
+    for f in full_auth_plan().files { assert !f.contents.contains("UNKNOWN_USER_DIGEST") }
+    for f in api_auth_plan().files { assert !f.contents.contains("UNKNOWN_USER_DIGEST") }
 }
 
 test "sign-in is limited to ten attempts in three minutes" {
@@ -174,13 +178,52 @@ test "the authentication layer redirects to the sign-in page when nobody is sign
 test "the reset link is built from the site's address, not the request's host" {
     let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
     assert text.contains("pub const SITE_URL: str = \"http://localhost:3000\"\n")
-    assert text.contains("let link = \"$$SITE_URL/passwords/edit?token=$${reset_token(user)?}\"")
+    assert text.contains("let link = \"$$SITE_URL/passwords/edit?token=$$token\"")
     assert !text.contains("Current.host()")
 }
 
-test "the reset mail goes through the worker, enqueued in a transaction" {
+test "a reset request enqueues the address alone, in a transaction" {
     let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
-    assert text.contains("sql.tx_write { mut t => enqueue_in(t, Jobs.Mail(message))? }")
+    assert text.contains("sql.tx_write { mut t => enqueue_in(t, Jobs.PasswordReset { email: address.clone() })? }")
+}
+
+test "the request path mints no reset token" {
+    let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
+    let .Ok(at) = try text.find("    fn create(") else { assert false; return }
+    let .Ok(end) = try text.find("    fn edit(") else { assert false; return }
+    let create = (std.text.get_view(text, at, end) ?? "").to_owned()
+    assert !create.contains("reset_token(") && !create.contains("User.with_email(")
+}
+
+test "the reset job mints the token when it sends the mail" {
+    let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
+    assert text.contains("priv fn send_reset_mail(email: str) needs { sql.Db, vein.crypto.Keys, std.sys.Clock, vein.mail.Delivery, std.Log } fails { vein.job.Error } {\n")
+    assert text.contains("    let token = reset_token(user) catch {")
+}
+
+test "the reset job's layer opens a sqlite app's database" {
+    let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
+    assert text.contains("provide { vein.crypto.Keys.Live(move ring), sql.sqlite.Open(database, .{}) }")
+}
+
+test "the reset job's layer opens a postgresql app's database through a pool" {
+    let plan = authentication("blog", AUTH_VERSION, false, .Postgresql) ?? plan_empty()
+    let text = auth_text_of(plan, "app/controllers/passwords.blood")
+    assert text.contains("let pool = sql.pg.Pool.open_url(database) catch {")
+    assert text.contains("provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) }")
+}
+
+test "the reset page asks browsers to send no referrer" {
+    let text = auth_text_of(full_auth_plan(), "app/controllers/passwords.blood")
+    assert text.contains(".with_header(\"Referrer-Policy\", \"no-referrer\")")
+}
+
+test "a full app's authentication adds the reset job, its arm and its layer" {
+    let plan = full_auth_plan()
+    assert auth_inserts(plan, "app/jobs.blood", "// vein:jobs").contains("/// A password-reset mail to send for `email`, if a user has it (`PasswordResets`).\nPasswordReset { email: str }\n")
+    assert auth_inserts(plan, "app/jobs.blood", "// vein:job-arms").contains(".PasswordReset { email } => PasswordResets.send(email)?,\n")
+    assert auth_inserts(plan, "main.blood", "// vein:services").contains("PasswordResets,\n")
+    assert auth_inserts(plan, "main.blood", "// vein:layers").get_cloned(1) == .Some("// Password resets: the worker mints each link when it sends the mail.\nPasswordResetMail(settings.database.clone()),\n")
 }
 
 test "the users table keeps one user per address" {
@@ -227,8 +270,8 @@ test "a full app's authentication mounts the sessions at /session and the passwo
 
 test "a full app's authentication adds the mail job and its delivery" {
     let plan = full_auth_plan()
-    assert auth_inserts(plan, "app/jobs.blood", "// vein:job-arms") == [".Mail(message) => deliver_mail(move message)?,\n"]
-    assert auth_inserts(plan, "main.blood", "// vein:services") == ["vein.mail.Delivery,\n"]
+    assert auth_inserts(plan, "app/jobs.blood", "// vein:job-arms").contains(".Mail(message) => deliver_mail(move message)?,\n")
+    assert auth_inserts(plan, "main.blood", "// vein:services").get_cloned(0) == .Some("vein.mail.Delivery,\n")
 }
 
 test "the reset mail's preview carries a link to the site" {
@@ -245,6 +288,19 @@ test "a full app's authentication notes the migration, the site address and the 
     assert notes.contains("run `vein db migrate` to create the users table")
     assert notes.contains("set SITE_URL in app/controllers/passwords.blood to your site's https address: reset links start with it")
     assert notes.contains("sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit")
+}
+
+test "a full app's authentication notes that there is no per-account limit, and why" {
+    assert full_auth_plan().notes.contains(NO_ACCOUNT_LIMIT_NOTE)
+}
+
+test "an api app's authentication notes that there is no per-account limit, and why" {
+    assert api_auth_plan().notes.contains(NO_ACCOUNT_LIMIT_NOTE)
+}
+
+test "user registration leaves the password policy to its caller" {
+    let text = auth_text_of(full_auth_plan(), "app/models/user.blood")
+    assert text.contains("/// It takes any password: the caller sets the password policy (a length, a breached-password check).\n")
 }
 
 test "an api app's authentication writes the user and session models, both migrations and the controllers" {
