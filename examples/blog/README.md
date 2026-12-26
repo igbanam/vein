@@ -21,7 +21,11 @@ put the password in the credentials as `mail.smtp.password`, never in `config/ap
 ## Deploy
 
 The app ships as a Docker image (`Dockerfile`) deployed with Kamal (`config/deploy.yml`,
-`.kamal/secrets`):
+`.kamal/secrets`). This example's image also installs `ffmpeg` and `poppler-utils`: a post's
+cover may be a video or a PDF, and its preview is made with `ffmpeg`, `ffprobe` and `pdftoppm`
+(`vein.storage.Previewer.Tools`); without them such a cover shows "The cover cannot be shown."
+
+Steps:
 
 1. In `config/deploy.yml` set the servers, the registry and `proxy.host`; in `config/app.toml`
    set `web.hosts` of `[production]` to the same public name.
