@@ -45,10 +45,78 @@ impl vein.model.Validate for PostPatch {
 // Write `normalize` here to trim or fold a field before the draft is checked.
 impl vein.model.Normalize for PostDraft {}
 
-/// Stores `draft`, normalised; `Invalid` when it breaks a rule, and then nothing is written.
-pub fn Post.create(move draft: PostDraft) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+/// The record name and the attachment name a post's cover is linked under (`vein.storage.attach`).
+pub const COVER_RECORD: str = "posts"
+pub const COVER_NAME: str = "cover"
+
+/// The stream the posts index listens to (`vein.turbo.stream_from`): every new post is
+/// broadcast on it.
+pub const POSTS_STREAM: str = "posts"
+
+/// Stores `draft`, normalised, links `cover` to it when there is one, and broadcasts the new post
+/// to the index's `POSTS_STREAM` (prepended to the list `#posts`), all in one transaction: the
+/// broadcast is a row of `vein_cable_messages` in the app's own database (`vein.cable.PubSub.Db`),
+/// so the post and its broadcast are written together or not at all (no dual write).
+///
+/// The draft is checked first: `Invalid` when it breaks a rule, and then nothing is written. Inside
+/// the transaction any failure rolls everything back and is `Database(e)`: a cover that cannot be
+/// linked or a broadcast that cannot be stored (a post over the cable's 64 KiB message limit, say)
+/// is `Database(.Internal)`.
+pub fn Post.create(move draft: PostDraft, cover: Option<vein.storage.Blob> = .None) -> Post
+    needs { sql.Db, std.sys.Clock, std.Log }
+    fails { vein.record.Error }
+{
     vein.model.Normalize.normalize(mut draft)
-    vein.record.create<Post, PostDraft>(draft)?
+    checked(draft)?
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), cover.clone())? }
+    } catch {
+        e => fail .Database(e),
+    }
+}
+
+/// `Invalid` with the rules `value` breaks, if it breaks any.
+priv fn checked<T: vein.model.Validate>(value: T) fails { vein.record.Error } {
+    let errors = vein.model.Errors.new()
+    vein.model.Validate.validate(value, mut errors)
+    if !errors.is_empty() {
+        fail .Invalid(errors)
+    }
+}
+
+/// The body of `Post.create`'s transaction: the insert, the cover's link, then the broadcast.
+/// Every failure is an `sql.Error`, so the transaction rolls back.
+priv fn created_in_tx(move draft: PostDraft, cover: Option<vein.storage.Blob>) -> Post
+    needs { sql.Db, std.sys.Clock, vein.cable.PubSub }
+    fails { sql.Error }
+{
+    let post = vein.record.create<Post, PostDraft>(draft) catch {
+        vein.record.Error.Database(e) => fail e,
+        _ => fail sql.Error.Constraint,
+    }
+    linked_cover(post.id, cover)?
+    broadcast_new(post)?
+    post
+}
+
+/// Prepends `post` to the index's list `#posts` on `POSTS_STREAM`.
+priv fn broadcast_new(post: Post) needs { vein.cable.PubSub } fails { sql.Error } {
+    vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post))) catch {
+        _ => fail sql.Error.Internal,
+    }
+}
+
+/// Links `cover` as the post's only cover (any earlier one is unlinked first); nothing for `.None`.
+priv fn linked_cover(id: i64, cover: Option<vein.storage.Blob>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(blob) = cover else { return }
+    vein.storage.detach(COVER_RECORD, id, COVER_NAME) catch { _ => fail sql.Error.Internal }
+    vein.storage.attach(COVER_RECORD, id, COVER_NAME, blob) catch { _ => fail sql.Error.Internal }
+}
+
+/// The post's cover, if one is linked.
+pub fn Post.cover(post: Post) -> Option<vein.storage.Blob> needs { sql.Db } fails { vein.record.Error } {
+    let linked = vein.storage.attached(COVER_RECORD, post.id, COVER_NAME) catch { _ => fail .Database(.Internal) }
+    linked.get_cloned(linked.len().saturating_sub(1))
 }
 
 /// Stores every draft of `drafts`, each normalised first, in one transaction; how many rows were
@@ -76,8 +144,36 @@ priv fn normalized_post(move drafts: Vec<PostDraft>) -> Vec<PostDraft> {
 }
 
 /// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
-pub fn Post.patch(row: Post, move changes: PostPatch) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
-    vein.record.patch<Post, PostPatch>(row, changes)?
+/// With a `cover`, the changes and the new cover (replacing the old one) are written in one
+/// transaction, and any other failure there is `Database(e)`.
+pub fn Post.patch(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob> = .None) -> Post
+    needs { sql.Db, std.sys.Clock }
+    fails { vein.record.Error }
+{
+    if cover.is_none() {
+        return vein.record.patch<Post, PostPatch>(row, changes)?
+    }
+    checked(changes)?
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { patched_in_tx(row, changes.clone(), cover.clone())? }
+    } catch {
+        sql.Error.NotFound => fail .NotFound,
+        e => fail .Database(e),
+    }
+}
+
+/// The body of `Post.patch`'s transaction with a cover. A row that is gone is `sql.Error.NotFound`.
+priv fn patched_in_tx(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob>) -> Post
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let saved = vein.record.patch<Post, PostPatch>(row, changes) catch {
+        vein.record.Error.Database(e) => fail e,
+        vein.record.Error.NotFound => fail sql.Error.NotFound,
+        _ => fail sql.Error.Constraint,
+    }
+    linked_cover(saved.id, cover)?
+    saved
 }
 
 /// Deletes `row`; `NotFound` when it is already gone.

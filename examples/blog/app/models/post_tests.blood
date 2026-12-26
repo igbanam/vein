@@ -1,0 +1,134 @@
+namespace blog
+
+// The live index and the cover, written by hand (Task 17, ruling W3-23): `Post.create` stores the
+// post, links its cover and broadcasts it to the index's `"posts"` stream in one transaction.
+
+/// How many broadcasts the `"posts"` stream holds.
+priv fn broadcasts_on_posts() -> u64 needs { sql.Db } fails { vein.cable.Error } {
+    let out: Vec<Vec<u8>> = []
+    let _ = vein.cable.read_messages("posts", 0, mut out)?
+    out.len()
+}
+
+/// The first broadcast on the `"posts"` stream, as text; empty when there is none.
+priv fn first_broadcast() -> str needs { sql.Db } fails { vein.cable.Error } {
+    let out: Vec<Vec<u8>> = []
+    let _ = vein.cable.read_messages("posts", 0, mut out)?
+    std.text.from_utf8_lossy(out.get_cloned(0) ?? [])
+}
+
+/// `vein.crypto.Keys.Fixed` with new bytes on every `random` call, so two `vein.storage.store`s
+/// draw two blob keys (a layer is usable only in its own file; `Turned.Keys` is the same for the
+/// controller tests).
+priv layer Drawn.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        turned_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// `n` bytes that differ from one `turn` to the next.
+priv fn turned_bytes(turn: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push((turn.wrapping_mul(131).wrapping_add(i.wrapping_mul(29)) % 251).to_u8())
+    }
+    out
+}
+
+/// A 1×1 transparent PNG.
+priv fn tiny_png() -> Vec<u8> {
+    [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15,
+        0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+}
+
+/// A draft too large to broadcast: its title alone is over the cable's 64 KiB message limit.
+priv fn unsendable_draft() -> PostDraft {
+    PostDraft { title: "x".repeat(70_000), body: "Body text" }
+}
+
+test "creating a post leaves one vein_cable_messages row" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        assert broadcasts_on_posts()? == 1
+    }
+}
+
+test "the broadcast prepends the new post to the posts list" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        assert first_broadcast()?.starts_with("<turbo-stream action=\"prepend\" target=\"posts\"><template><li id=\"post_1\">")
+    }
+}
+
+test "an invalid post broadcasts nothing" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = try Post.create(PostDraft { title: "", body: "Body text" })
+        assert broadcasts_on_posts()? == 0
+    }
+}
+
+test "a post whose broadcast cannot be sent is refused" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        assert (try Post.create(unsendable_draft())) is .Err(.Database(_))
+    }
+}
+
+test "a post whose broadcast cannot be sent is not stored" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = try Post.create(unsendable_draft())
+        assert Post.all().count()? == 0
+    }
+}
+
+test "a post created with a cover has that cover" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello", body: "Body text" }, .Some(blob.clone()))?
+        assert Post.cover(post)? == .Some(blob)
+    }
+}
+
+test "a post created without a cover has none" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        assert Post.cover(post)?.is_none()
+    }
+}
+
+test "a post whose broadcast cannot be sent links no cover" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let _ = try Post.create(unsendable_draft(), .Some(blob))
+        assert vein.storage.attached(COVER_RECORD, 1, COVER_NAME)?.len() == 0
+    }
+}
+
+test "a new cover replaces the old one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello", body: "Body text" }, .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second.clone()))?
+        assert vein.storage.attached(COVER_RECORD, saved.id, COVER_NAME)? == [second]
+    }
+}
