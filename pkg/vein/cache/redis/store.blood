@@ -1,0 +1,372 @@
+namespace vein.cache.redis
+
+/// The cache in a Redis server (`config.url`), every key under `config.prefix`.
+///
+/// Guarantees (the W3-13 table, `vein.cache.store_guarantees`, whose commands are pinned against
+/// a scripted wire and whose answers are checked in the recorded run against a real server):
+/// - Every key is stored as `config.prefix` followed by the key.
+/// - `write` is one `SET key value` (with `PX <ms>` for a `ttl`, rounded up to whole
+///   milliseconds); a `ttl` of zero or less sends `DEL key` instead, so nothing is stored and any
+///   old value is gone. Expiry is the server's.
+/// - `increment` is one `EVAL` of a fixed script (`INCREMENT_SCRIPT`), atomic on the server: a
+///   missing key is created at `by` with `ttl` (nothing is stored when `ttl` is zero or less); a
+///   value that is not a decimal integer counts as 0 and is overwritten; a sign or leading zeros
+///   are read as the number; the sum saturates at the `i64` limits; an existing count keeps its
+///   expiry. The count is ASCII decimal text.
+/// - `remove` is `DEL key`; `clear` deletes the keys `SCAN … MATCH <prefix>*` finds, in `DEL`s of
+///   at most 500 keys, and never sends `FLUSHDB` or `FLUSHALL`. The prefix's glob characters are
+///   escaped, so `clear` deletes only keys that start with the prefix; with an empty prefix it
+///   deletes every key of the database.
+/// - One connection, opened at the first operation and kept; an operation that fails drops it and
+///   the next operation connects again, once (an operation is never retried, so an increment
+///   whose reply was lost is not counted twice). Connect, read and write each wait at most one
+///   second. Under contention two connections may be opened; one is kept.
+/// - No operation fails the caller: a connection, protocol or server error, or a reply of the
+///   wrong shape, is logged at `Warn` on `vein.cache` (`op`, `store: "redis"`, `error`: a fixed
+///   kind, never the URL, the password, a key or a value) and reads as a miss; `increment`
+///   answers `by` and `remove` answers false. A URL `redis.Config.from_url` refuses makes every
+///   operation a miss.
+/// - Replies are read under `reply_limits` (depth 8, at most 65,536 elements per aggregate,
+///   frames up to 64 MiB).
+///
+/// The URL is read with `std.Redacted.expose` only to build the `redis.Config`.
+pub layer vein.cache.Store.Redis(config: Config): vein.cache.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    let target: Option<redis.Config> = target_of(config)
+    let link: Shared<Mutex<Option<redis.Client>>> = Shared.new_mutex(.None)
+    defer hang_up(move link)
+
+    fn read(key: str) -> Option<Vec<u8>> {
+        live_read(link, target, config.prefix, key)
+    }
+
+    fn write(key: str, value: [u8], ttl: Option<std.time.Duration>) {
+        live_write(link, target, config.prefix, key, value, ttl)
+    }
+
+    fn remove(key: str) -> bool {
+        live_remove(link, target, config.prefix, key)
+    }
+
+    fn increment(key: str, by: i64, ttl: Option<std.time.Duration>) -> i64 {
+        live_increment(link, target, config.prefix, key, by, ttl)
+    }
+
+    fn clear() {
+        live_clear(link, target, config.prefix)
+    }
+}
+
+/// The script `increment` runs with `EVAL` (ruling W3-13): `KEYS[1]` is the stored key,
+/// `ARGV[1]` the decimal `by`, `ARGV[2]` the `ttl` in milliseconds (`""` for none, `"0"` for zero
+/// or less). It answers the new count as a bulk string, so no count passes through Lua's
+/// floating-point numbers.
+priv const INCREMENT_SCRIPT: str = r#"local k, by, ttl = KEYS[1], ARGV[1], ARGV[2]
+local ok, v = pcall(redis.call, 'GET', k)
+if ok and not v then
+  if ttl == '' then
+    redis.call('SET', k, by)
+  elseif tonumber(ttl) > 0 then
+    redis.call('SET', k, by, 'PX', ttl)
+  end
+  return by
+end
+if ok then
+  local sign, digits = string.match(v, '^([+-]?)(%d+)$')
+  if digits then
+    digits = string.gsub(digits, '^0+', '')
+    if digits == '' then digits = '0' end
+    local n = digits
+    if sign == '-' and digits ~= '0' then n = '-' .. digits end
+    if n ~= v then redis.call('SET', k, n, 'KEEPTTL') end
+    local done, err = pcall(redis.call, 'INCRBY', k, by)
+    if done then return redis.call('GET', k) end
+    local msg = type(err) == 'table' and err.err or tostring(err)
+    if string.find(msg, 'overflow', 1, true) then
+      local edge = '9223372036854775807'
+      if string.sub(by, 1, 1) == '-' then edge = '-9223372036854775808' end
+      redis.call('SET', k, edge, 'KEEPTTL')
+      return edge
+    end
+  end
+end
+redis.call('SET', k, by, 'KEEPTTL')
+return by
+"#
+
+/// The most keys one `DEL` of `clear` names, and the `COUNT` hint of its `SCAN`.
+priv const CLEAR_BATCH: u64 = 500
+
+/// The most `SCAN` rounds one `clear` makes before it gives up and logs.
+priv const CLEAR_ROUNDS_MAX: u64 = 100_000
+
+/// The longest `SCAN` cursor read, in bytes (a `u64` in decimal).
+priv const CURSOR_MAX: u64 = 20
+
+/// The longest count read back from `increment`, in bytes (an `i64` in decimal).
+priv const COUNT_MAX: u64 = 20
+
+/// The limits replies are decoded under: nesting depth 8, at most 65,536 elements in one
+/// aggregate, bulk strings and frames up to 64 MiB, lines up to 64 KiB.
+priv fn reply_limits() -> redis.Limits {
+    redis.Limits { max_depth: 8, max_bulk_len: 67_108_864, max_aggregate_len: 65_536, max_frame_bytes: 67_108_864, max_line_len: 65_536 }
+}
+
+/// The `redis.Config` for `config`: its URL, read only here, with one-second connect, read and
+/// write limits and `reply_limits`; `.None` when the URL is refused (nothing of it is kept).
+priv fn target_of(config: Config) -> Option<redis.Config> {
+    let parsed: Option<redis.Config> = (try redis.Config.from_url(config.url.expose())).ok()
+    let .Some(c) = parsed else { return .None }
+    c.connect_timeout_ms = 1_000
+    c.read_timeout_ms = 1_000
+    c.write_timeout_ms = 1_000
+    c.limits = reply_limits()
+    .Some(c)
+}
+
+/// `prefix` followed by `key`, as bytes.
+priv fn stored_key(prefix: str, key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(prefix) { out.push(b) }
+    for b in std.bytes.of_str(key) { out.push(b) }
+    out
+}
+
+/// `prefix` with the glob characters `*`, `?`, `[`, `]` and `\` escaped, followed by `*`: the
+/// `SCAN MATCH` pattern of the keys that start with `prefix`.
+priv fn clear_pattern(prefix: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(prefix) {
+        if b == '*' || b == '?' || b == '[' || b == ']' || b == '\\' { out.push('\\') }
+        out.push(b)
+    }
+    out.push('*')
+    out
+}
+
+/// Whole milliseconds of a positive `ns`, rounded up.
+priv fn millis_of(ns: i64) -> i64 {
+    let whole = ns / 1_000_000
+    if ns % 1_000_000 == 0 { whole } else { whole + 1 }
+}
+
+/// The `ARGV[2]` of `INCREMENT_SCRIPT` for `ttl`: `""` for none, `"0"` for zero or less, else
+/// whole milliseconds rounded up.
+priv fn ttl_arg(ttl: Option<std.time.Duration>) -> str {
+    match ttl {
+        .None => "",
+        .Some(d) => if d.ns <= 0 { "0" } else { "${millis_of(d.ns)}" },
+    }
+}
+
+/// The command `write` sends.
+priv fn write_command(prefix: str, key: str, value: [u8], ttl: Option<std.time.Duration>) -> Vec<redis.Arg> {
+    let k = stored_key(prefix, key)
+    match ttl {
+        .None => [.Str("SET"), .Bytes(k), .Bytes(value.to_vec())],
+        .Some(d) => if d.ns <= 0 {
+            [.Str("DEL"), .Bytes(k)]
+        } else {
+            [.Str("SET"), .Bytes(k), .Bytes(value.to_vec()), .Str("PX"), .Int(millis_of(d.ns))]
+        },
+    }
+}
+
+// Reply readers. A reply comes from the server, so each reader takes any `redis.Value` and
+// answers `.None` for a shape it does not expect; none can trap.
+
+/// The answer to `GET`: `.Some(.None)` for a missing key, `.Some(.Some(bytes))` for a value.
+priv fn read_reply(move v: redis.Value) -> Option<Option<Vec<u8>>> {
+    match v.unwrap_attributed() {
+        .Null => .Some(.None),
+        .Bulk(bytes) => .Some(.Some(bytes)),
+        _ => .None,
+    }
+}
+
+/// The answer to `DEL`: whether a key was deleted.
+priv fn removed_reply(move v: redis.Value) -> Option<bool> {
+    match v.unwrap_attributed() {
+        .Int(n) => .Some(n > 0),
+        _ => .None,
+    }
+}
+
+/// The answer to `SET`: `OK`.
+priv fn stored_reply(move v: redis.Value) -> bool {
+    match v.unwrap_attributed() {
+        .SimpleString(s) => s == "OK",
+        .Int(_) => true,
+        _ => false,
+    }
+}
+
+/// The answer to `INCREMENT_SCRIPT`: the count as decimal bytes (at most 20), or an integer.
+priv fn count_reply(move v: redis.Value) -> Option<i64> {
+    match v.unwrap_attributed() {
+        .Bulk(bytes) => {
+            if bytes.len() > COUNT_MAX { return .None }
+            (try std.num.parse_i64_bytes(bytes)).ok()
+        },
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// One round of `SCAN`: the next cursor (ASCII digits, at most 20) and the keys.
+priv struct ScanRound {
+    priv cursor: Vec<u8>
+    priv keys: Vec<Vec<u8>>
+}
+
+/// The answer to `SCAN`: a two-element array of the cursor and an array of keys.
+priv fn scan_reply(move v: redis.Value) -> Option<ScanRound> {
+    let .Array(parts) = v.unwrap_attributed() else { return .None }
+    if parts.len() != 2 { return .None }
+    let cursor: Vec<u8> = match parts.get_cloned(0) {
+        .Some(.Bulk(c)) => c,
+        _ => return .None,
+    }
+    if cursor.is_empty() || cursor.len() > CURSOR_MAX { return .None }
+    for b in cursor {
+        if b < '0' || b > '9' { return .None }
+    }
+    let listed: Vec<redis.Value> = match parts.get_cloned(1) {
+        .Some(.Array(items)) => items,
+        .Some(.Set(items)) => items,
+        _ => return .None,
+    }
+    let keys: Vec<Vec<u8>> = []
+    for item in listed {
+        match item {
+            .Bulk(k) => keys.push(k.clone()),
+            _ => return .None,
+        }
+    }
+    .Some(ScanRound { cursor, keys })
+}
+
+/// True when `cursor` is the end of a `SCAN`.
+priv fn scan_done(cursor: Vec<u8>) -> bool {
+    cursor.len() == 1 && cursor.get_cloned(0) == .Some('0')
+}
+
+// The operations over a `Wire`.
+
+/// A fixed name for a failure: what the log says, never the error's text (which may hold the
+/// address or the server's words).
+priv fn fault_name(e: redis.Error) -> str {
+    match e {
+        .Config(_) => "config",
+        .Io(_) => "io",
+        .Timeout(_) => "timeout",
+        .Protocol(_) => "protocol",
+        .Server(_) => "server",
+        .Auth(_) => "auth",
+        .Tls(_) => "tls",
+        .TypeMismatch { .. } => "type",
+        .Closed => "closed",
+        .BufferLimit(_) => "limit",
+        .Unsupported(_) => "unsupported",
+    }
+}
+
+/// Logs a failed `op` at `Warn` on `vein.cache`.
+priv fn warn(op: str, error: str) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cache", "cache backend failed", [.Str("op", op), .Str("store", "redis"), .Str("error", error)])
+}
+
+/// Sends `args` and answers the reply, or `.None` (logged) when the wire fails or the server
+/// answers with an error.
+priv fn exchange(op: str, args: [redis.Arg]) -> Option<redis.Value> needs { Wire, std.Log } {
+    let answered = try Wire.call(args)
+    let v = match answered {
+        .Ok(v) => v,
+        .Err(e) => {
+            warn(op, fault_name(e))
+            return .None
+        },
+    }
+    if v.is_error() {
+        warn(op, "server")
+        return .None
+    }
+    .Some(v)
+}
+
+/// `Store.read` over the wire.
+priv fn wire_read(prefix: str, key: str) -> Option<Vec<u8>> needs { Wire, std.Log } {
+    let .Some(v) = exchange("read", [.Str("GET"), .Bytes(stored_key(prefix, key))]) else { return .None }
+    match read_reply(move v) {
+        .Some(found) => found,
+        .None => {
+            warn("read", "reply")
+            .None
+        },
+    }
+}
+
+/// `Store.write` over the wire.
+priv fn wire_write(prefix: str, key: str, value: [u8], ttl: Option<std.time.Duration>) needs { Wire, std.Log } {
+    let .Some(v) = exchange("write", write_command(prefix, key, value, ttl)) else { return }
+    if !stored_reply(move v) { warn("write", "reply") }
+}
+
+/// `Store.remove` over the wire.
+priv fn wire_remove(prefix: str, key: str) -> bool needs { Wire, std.Log } {
+    let .Some(v) = exchange("remove", [.Str("DEL"), .Bytes(stored_key(prefix, key))]) else { return false }
+    match removed_reply(move v) {
+        .Some(gone) => gone,
+        .None => {
+            warn("remove", "reply")
+            false
+        },
+    }
+}
+
+/// `Store.increment` over the wire: one `EVAL` of `INCREMENT_SCRIPT`.
+priv fn wire_increment(prefix: str, key: str, by: i64, ttl: Option<std.time.Duration>) -> i64 needs { Wire, std.Log } {
+    let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(INCREMENT_SCRIPT), .Str("1"), .Bytes(stored_key(prefix, key)), .Str("$by"), .Str(ttl_arg(ttl))]
+    let .Some(v) = exchange("increment", args) else { return by }
+    match count_reply(move v) {
+        .Some(n) => n,
+        .None => {
+            warn("increment", "reply")
+            by
+        },
+    }
+}
+
+/// `Store.clear` over the wire: `SCAN` for the prefix's keys and `DEL` them in batches of 500.
+priv fn wire_clear(prefix: str) needs { Wire, std.Log } {
+    let pattern = clear_pattern(prefix)
+    let cursor: Vec<u8> = std.bytes.of_str("0")
+    for _ in 0..CLEAR_ROUNDS_MAX {
+        let args: Vec<redis.Arg> = [.Str("SCAN"), .Bytes(cursor.clone()), .Str("MATCH"), .Bytes(pattern.clone()), .Str("COUNT"), .Uint(CLEAR_BATCH)]
+        let .Some(v) = exchange("clear", args) else { return }
+        let .Some(round) = scan_reply(move v) else {
+            warn("clear", "reply")
+            return
+        }
+        if !delete_keys(round.keys) { return }
+        if scan_done(round.cursor) { return }
+        cursor = round.cursor
+    }
+    warn("clear", "rounds")
+}
+
+/// Deletes `keys` in `DEL`s of at most 500; false when one fails (logged).
+priv fn delete_keys(keys: [Vec<u8>]) -> bool needs { Wire, std.Log } {
+    let at: u64 = 0
+    while at < keys.len() {
+        let end = std.num.min<u64>(keys.len(), at + CLEAR_BATCH)
+        let args: Vec<redis.Arg> = [.Str("DEL")]
+        for k in keys[at..end] { args.push(.Bytes(k.clone())) }
+        let .Some(v) = exchange("clear", args) else { return false }
+        if removed_reply(move v) is .None {
+            warn("clear", "reply")
+            return false
+        }
+        at = end
+    }
+    true
+}
