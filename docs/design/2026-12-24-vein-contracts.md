@@ -231,8 +231,8 @@ The app owns `Settings` (generated, `@derive(config.Config)`) and one function p
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
 
 Wave 3 (ruling W3-11; PF-0: `Failed`, `Retry` and `Discard` with `all` already existed, Task 1
-added `Schedule`, `Relay` and `prepare`). Until Tasks 14 and 16 write their arms, the generated
-`main` and `examples/blog` answer `jobs schedule`, `jobs relay` and `serve --prepare` with
+added `Schedule`, `Relay` and `prepare`). Until Task 14 writes these arms in the generated `main`
+(and Task 17 in `examples/blog`), the generated `main` and `examples/blog` answer `jobs schedule`, `jobs relay` and `serve --prepare` with
 "… is not available in this version of Vein" and exit 1, the wording `failed`, `retry` and
 `discard` used before (Task 1b ruling; pinned by golden facts in
 `pkg/vein/gen/conformance/app_files_tests.blood`). Task 14's generated arms keep `JobRef`'s `all`

@@ -1177,8 +1177,8 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
   with `// vein:layers` inside that `provide`, and its `Jobs` enum does not derive `Copy` (W3-18).
 - The app binary gains `jobs schedule` (the recurring scheduler), `jobs relay` (the outbox relay)
   and `serve --prepare` (create the database if missing and migrate, under the migrator lock,
-  before serving, so a deploy needs no shell hook) (W3-11). Until Tasks 14 and 16 write them,
-  they answer "not available in this version of Vein".
+  before serving, so a deploy needs no shell hook) (W3-11). Until Task 14 writes these arms in
+  the generated `main`, they answer "not available in this version of Vein".
 - `<app> db check` calls `vein.record.check_times` per model, which reports a `Time` column that
   is not integer-class (W3-21).
 - `vein check` reports, as a warning that does not fail the check, every call outside `gen/` to
@@ -1627,7 +1627,7 @@ D10 in section 5. O6 and O7 are closed; O4 is closed for two of its three script
 |---|---|---|
 | O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor: it stays with WP-41; the owner may choose an existing library vendored like Turbo and Stimulus, and the lead proposes candidates when WP-41 starts (STATE 6 item 1). |
 | O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
-| O7 | A spend or time limit for the run. | None is assumed. The per-wave checkpoint (D8) is where the owner can stop or redirect. |
+| O7 | A spend or time limit for the run. | Closed (owner, 2026-12-25; STATE 6 item 3): no spend limit. The cap of three strong agents (D10) still holds, and the per-wave checkpoint (D8) is where the owner can stop or redirect. |
 
 Approving this design approves calls C1 to C23 as written, unless you name ones to change.
 
