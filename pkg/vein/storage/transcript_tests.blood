@@ -1,0 +1,136 @@
+namespace vein.storage
+
+// The upload script's exact sequence replayed in Blood over `http.call` (ruling W3-30 (3)): the
+// script cannot run under Blood, so this test sends what `js/vein_upload.js` sends, in its order,
+// with its headers, and checks the server's replies. Steps, as in the script:
+//
+// 1. `POST <data-direct-upload-url>` with `Content-Type: application/json`, `X-CSRF-Token` (the
+//    URL is same-origin) and `{"filename","content_type","byte_size","checksum"}`.
+// 2. `<upload.method> <upload.url>` with `upload.headers` and the raw bytes (`X-CSRF-Token` again,
+//    since the disk URL is same-origin).
+// 3. The form is submitted with the signed id in a hidden field named as the file input; the app
+//    reads it with `blob_from_signed` and attaches the blob.
+//
+// `X-CSRF-Token` is checked by the app's visit (`Site.Web`), not by `Files`: the generated app's
+// tests refuse a `direct_upload` without it. Here it is sent as the script sends it.
+
+/// The bytes the transcript uploads: a GIF signature (ASCII, so `http.call`'s text body carries
+/// it byte for byte), declared as `image/png` by the browser.
+priv const PICTURE: str = "GIF89a transcript bytes"
+
+priv const SCRIPT_TOKEN: str = "masked-csrf-token"
+
+/// `path` under the mount: without its leading `FILES_PATH` (as `Files.Http.App` routes it).
+priv fn under_files(path: str) -> str {
+    if !path.starts_with(FILES_PATH) {
+        return path.clone()
+    }
+    path[FILES_PATH.len()..path.len()].clone()
+}
+
+/// The body of the reply `r` as text.
+priv fn reply_text(r: http.Response) -> str {
+    match r.body {
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+/// The text at `path` in the JSON `json`; empty when there is none.
+priv fn text_at(json: str, path: [str]) -> str {
+    let doc = (try std.json.Doc.parse(json)).ok() ?? std.json.Doc.new()
+    text_in(doc.root(), path, 0)
+}
+
+/// The header lines step 2 sends: every pair of `upload.headers` in the JSON reply `json`, then
+/// the CSRF header.
+priv fn upload_headers(json: str) -> str {
+    let doc = (try std.json.Doc.parse(json)).ok() ?? std.json.Doc.new()
+    let out = ""
+    if doc.root().get("upload") is .Some(upload) {
+        if upload.get("headers") is .Some(headers) {
+            let fields = headers.fields()
+            while fields.next(headers) is .Some(f) {
+                let name = f.key_str()
+                let value = match headers.get(name) {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                out.push("$name: $value\r\n")
+            }
+        }
+    }
+    out.push("X-CSRF-Token: $SCRIPT_TOKEN\r\n")
+    out
+}
+
+/// Steps 1 and 2 for `PICTURE`: answers the JSON reply to step 1 and the status of step 2.
+priv fn uploaded() -> (str, u16) needs { http.App } {
+    let bytes = std.bytes.of_str(PICTURE)
+    let request = "{\"filename\":\"cover.png\",\"content_type\":\"image/png\",\"byte_size\":${bytes.len()},\"checksum\":\"${std.enc.hex_str(std.crypto.sha256(bytes))}\"}"
+    let asked = http.call(.Post, under_files(DIRECT_UPLOADS_PATH), "Content-Type: application/json\r\nX-CSRF-Token: $SCRIPT_TOKEN\r\n", request)
+    let json = reply_text(asked)
+    let url = text_at(json, ["upload", "url"])
+    let method = if text_at(json, ["upload", "method"]) == "PUT" { http.Method.Put } else { http.Method.Post }
+    let sent = http.call(method, under_files(url), upload_headers(json), PICTURE)
+    (json, sent.status)
+}
+
+test "the script's sequence stores the bytes and the signed id attaches the blob" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let (doc, status) = uploaded()
+        assert status == 204
+        // Step 3: the form carries the signed id; the app attaches what it names.
+        let blob = blob_from_signed(text_at(doc, ["signed_id"]))?
+        attach("posts", 1, "cover", blob)?
+        let linked = attached("posts", 1, "cover")?
+        assert linked.len() == 1
+        assert Blobs.get((linked.get_cloned(0) ?? blob).key)? == std.bytes.of_str(PICTURE)
+    }
+}
+
+test "the key the script reports in its end event is the attached blob's" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let (doc, _) = uploaded()
+        assert blob_from_signed(text_at(doc, ["signed_id"]))?.key == text_at(doc, ["key"])
+    }
+}
+
+test "the bytes the script uploaded are served as the type they sniff as, not the declared one" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let (doc, _) = uploaded()
+        let blob = blob_from_signed(text_at(doc, ["signed_id"]))?
+        let path = under_files(signed_path(blob, std.time.seconds(60)))
+        assert http.call(.Get, path).content_type == "image/gif"
+    }
+}
+
+test "a form carrying a forged signed id attaches nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let (doc, _) = uploaded()
+        let forged = "${text_at(doc, ["signed_id"])}x"
+        match try blob_from_signed(forged) {
+            .Ok(blob) => attach("posts", 1, "cover", blob)?,
+            .Err(_) => {},
+        }
+        assert attached("posts", 1, "cover")?.len() == 0
+    }
+}
+
+test "a form carrying a signed id older than an hour attaches nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let (doc, _) = uploaded()
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        match try blob_from_signed(text_at(doc, ["signed_id"])) {
+            .Ok(blob) => attach("posts", 1, "cover", blob)?,
+            .Err(_) => {},
+        }
+        assert attached("posts", 1, "cover")?.len() == 0
+    }
+}

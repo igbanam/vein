@@ -4,6 +4,28 @@ namespace vein.storage
 // `Files.direct_upload` for a target, sends the bytes there, and submits the form with the
 // blob's signed id; the server accepts only that signed id. The blob row is created at the
 // first step, so an upload never finished leaves a row with no bytes (clean-up is WP-43's).
+//
+// - The request for a target is JSON of at most 4 KiB: `filename` (1 to 255 bytes),
+//   `content_type` (at most 255 bytes; only the W3-8 list is ever recorded), `byte_size` (a whole
+//   number, 1 to 100 MiB) and `checksum` (64 lowercase hex digits, the SHA-256 of the bytes).
+//   Unknown keys are ignored. A body over 4 KiB or a size over 100 MiB answers 413; a body that
+//   is not one JSON object with those four keys of those kinds answers 400; a value outside its
+//   limits (a size of 0 included, PF-28) answers 422. Nothing is recorded for a refusal.
+// - The reply is `{"key","signed_id","upload":{"method","url","headers","fields"}}` with
+//   `Cache-Control: no-store`. `upload` is `Blobs.upload_target`'s, or for a backend with none
+//   (`Blobs.Disk`, `Blobs.Memory`) a `PUT` to `FILES_PATH/disk/<token>` with the recorded type as
+//   its `Content-Type`. The token is `vein.crypto.sign("vein.storage.disk", <key, size,
+//   SHA-256>)`, valid one hour; the signed id is `vein.crypto.sign("vein.storage.direct", <blob
+//   id>)`, valid one hour. The target is asked for before the row is written, so a backend that
+//   fails leaves no row.
+// - `Files.disk_upload` answers 404 for a token that does not verify (forged, tampered, expired,
+//   another purpose, over 512 bytes) or whose blob row is gone; 422 for a body that is not the
+//   token's size or whose SHA-256 is not the token's (nothing is stored); else it stores the bytes
+//   with the type `stored_type` gives them (the row's type is updated when the bytes sniff as
+//   another) and answers 204. Its size counts against `Files.Live`'s 256 MiB of bytes in hand
+//   (shared with `show`) while it runs: past it, 503 with `Retry-After: 1`. The same upload sent
+//   twice, even at once, stores the same whole bytes (`Blobs.Disk` writes each through its own
+//   temporary file).
 
 /// Where a form's file field points the upload script: the app passes
 /// `("data-direct-upload-url", DIRECT_UPLOADS_PATH)` in the field's attributes.
@@ -19,9 +41,339 @@ pub struct UploadTarget {
 }
 
 /// The blob a form's signed id names (purpose `vein.storage.direct`, valid for one hour). A
-/// forged, expired or foreign signed id fails, so nothing is attached.
-// pending: WP-31
+/// forged, expired or foreign signed id fails, so nothing is attached: a signed id over 512 bytes
+/// or naming no row is `NotFound`, one `vein.crypto.verify` refuses is `Signature`.
+///
+/// It does not look for the blob's bytes (its `needs` has no `Blobs`): a form submitted before
+/// its upload finished attaches a blob whose bytes are missing, which `Files.show` answers 404.
 pub fn blob_from_signed(signed_id: str) -> Blob needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error } {
-    assert false
-    fail .NotFound
+    if signed_id.len() > MAX_TOKEN_TEXT {
+        fail .NotFound
+    }
+    let payload = vein.crypto.verify(DIRECT_PURPOSE, signed_id) catch {
+        e => fail .Signature(e)
+    }
+    let .Some(id) = id_of(payload) else { fail .NotFound }
+    load_blob(id)?
+}
+
+/// The number of bytes a disk-upload token lets its `PUT` carry, or `.None` when the token does
+/// not verify (forged, tampered, expired, another purpose, over 512 bytes). The app's process
+/// root reads it before the body arrives, so a request without a valid token buffers nothing.
+pub fn disk_upload_bytes(token: str) -> Option<u64> needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Some(grant) = disk_grant_of(token) else { return .None }
+    .Some(grant.byte_size)
+}
+
+/// The purpose of a form's signed id.
+priv const DIRECT_PURPOSE: str = "vein.storage.direct"
+
+/// The purpose of a disk-upload token.
+priv const DISK_PURPOSE: str = "vein.storage.disk"
+
+/// How long a target, its token and the signed id last, in seconds.
+priv const UPLOAD_SECONDS: i64 = 3_600
+
+/// The longest request for a target, in bytes.
+priv const MAX_REQUEST_BYTES: u64 = 4_096
+
+/// The longest declared type a request may carry, in bytes.
+priv const MAX_DECLARED_BYTES: u64 = 255
+
+/// The length of a checksum: 64 lowercase hex digits.
+priv const CHECKSUM_LEN: u64 = 64
+
+/// The payload of a disk token: the 28-byte key, the size as 8 big-endian bytes, the 32-byte
+/// SHA-256.
+priv const GRANT_BYTES: u64 = 68
+
+/// What a request for a target asks for, after every check.
+priv struct UploadRequest {
+    priv filename: str
+    priv content_type: str
+    priv byte_size: u64
+    priv checksum: str
+}
+
+/// A request for a target, read; or the status it is refused with.
+priv enum UploadRead {
+    Read(UploadRequest)
+    Refused(u16)
+}
+
+/// What a verified disk token allows: the blob's key, its size, and its SHA-256 in lowercase hex.
+priv struct DiskGrant {
+    priv key: str
+    priv byte_size: u64
+    priv checksum: str
+}
+
+/// Reads a request for a target (see the top of this file for the limits and statuses). The
+/// length is checked before any byte is parsed.
+priv fn read_upload_request(body: [u8]) -> UploadRead {
+    if body.len() > MAX_REQUEST_BYTES {
+        return .Refused(413)
+    }
+    let .Ok(doc) = try std.json.Doc.parse_bytes(body) else { return .Refused(400) }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Refused(400)
+    }
+    let .Some(filename) = text_field(root, "filename") else { return .Refused(400) }
+    let .Some(content_type) = text_field(root, "content_type") else { return .Refused(400) }
+    let .Some(checksum) = text_field(root, "checksum") else { return .Refused(400) }
+    let .Some(size_node) = root.get("byte_size") else { return .Refused(400) }
+    if !size_node.is_number() {
+        return .Refused(400)
+    }
+    let .Some(byte_size) = size_node.as_u64() else { return .Refused(400) }
+    if filename.is_empty() || filename.len() > MAX_FILENAME_BYTES {
+        return .Refused(422)
+    }
+    if content_type.len() > MAX_DECLARED_BYTES || !is_checksum(checksum) || byte_size == 0 {
+        return .Refused(422)
+    }
+    if byte_size > MAX_STORED_BYTES {
+        return .Refused(413)
+    }
+    .Read(UploadRequest { filename, content_type, byte_size, checksum })
+}
+
+/// The text of `node`'s field `name`, or `.None` when it is missing or not a string.
+priv fn text_field(node: std.json.DocNode, name: str) -> Option<str> {
+    let .Some(field) = node.get(name) else { return .None }
+    field.as_str()
+}
+
+/// Whether `text` is 64 lowercase hex digits.
+priv fn is_checksum(text: str) -> bool {
+    if text.len() != CHECKSUM_LEN {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `Files.direct_upload`: reads the request, asks the backend for a target, records the blob, and
+/// answers the reply of W3-29.
+priv fn direct_upload_reply(req: http.Request) -> http.Response
+    needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
+{
+    let asked = match read_upload_request(req.body_bytes()) {
+        .Read(r) => r,
+        .Refused(status) => return refused(status, failure_text(status)),
+    }
+    let key = new_key()
+    let kind = stored_type(asked.content_type, [])
+    let own = match try Blobs.upload_target(key, kind, asked.byte_size, asked.checksum, std.time.seconds(UPLOAD_SECONDS)) {
+        .Ok(t) => t,
+        .Err(e) => return failure(e, "direct_upload"),
+    }
+    let target = match own {
+        .Some(t) => t,
+        .None => match disk_target(key, kind, asked.byte_size, asked.checksum) {
+            .Some(t) => t,
+            .None => return failure(.Io, "direct_upload"),
+        },
+    }
+    let now = std.sys.Clock.wall().ns
+    // `byte_size` is at most 100 MiB, well inside `i64`.
+    let size = asked.byte_size.to_i64()
+    let blob = match try insert_blob_sql(key, kept_filename(asked.filename), kind, size, asked.checksum, now).returning_one<Blob>() {
+        .Ok(b) => b,
+        .Err(e) => return failure(.Database(e), "direct_upload"),
+    }
+    let .Some(signed_id) = signed_id_of(blob.id) else { return failure(.Io, "direct_upload") }
+    http.Response.text(200, reply_json(blob.key, signed_id, target))
+        .with_content_type("application/json")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// `Files.disk_upload` (see the top of this file). Once the token verifies, the upload's size is
+/// added to `in_flight`, `Files.Live`'s count of bytes being handled (31-serve, 256 MiB, shared
+/// with whole-file `show` replies), before any byte of the body is read; one that would take the
+/// count past the cap answers 503 with `Retry-After: 1` and stores nothing. The size is taken back
+/// off on every path when this function returns (ruling 31b-inflight).
+priv fn disk_upload_reply(in_flight: Shared<Mutex<u64>>, token: str, req: http.Request) -> http.Response
+    needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
+{
+    let .Some(grant) = disk_grant_of(token) else { return failure(.NotFound, "disk_upload") }
+    let size = grant.byte_size
+    if !reserved(in_flight, size) {
+        return refused(503, "Service Unavailable").with_header("Retry-After", "1")
+    }
+    defer {
+        released(in_flight, size)
+    }
+    let body = req.body_bytes()
+    if body.len() != grant.byte_size {
+        return failure(.Integrity, "disk_upload")
+    }
+    // The checksum is no secret, so a plain comparison is enough.
+    let sum = std.enc.hex_str(std.crypto.sha256(body))
+    if sum != grant.checksum {
+        return failure(.Integrity, "disk_upload")
+    }
+    let found = match try blob_with_key(grant.key) {
+        .Ok(f) => f,
+        .Err(e) => return failure(e, "disk_upload"),
+    }
+    let .Some(blob) = found else { return failure(.NotFound, "disk_upload") }
+    if blob.checksum != sum {
+        return failure(.NotFound, "disk_upload")
+    }
+    let kind = stored_type(blob.content_type, body)
+    match try Blobs.put(blob.key, body, kind) {
+        .Ok(_) => {},
+        .Err(e) => return failure(e, "disk_upload"),
+    }
+    if kind != blob.content_type {
+        match try record_type(blob.id, kind) {
+            .Ok(_) => {},
+            .Err(e) => return failure(e, "disk_upload"),
+        }
+    }
+    http.Response.empty(204)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// The target of a backend with none of its own: a `PUT` of the bytes to `Files.disk_upload`.
+/// `.None` when the token cannot be signed.
+priv fn disk_target(key: str, kind: str, byte_size: u64, checksum: str) -> Option<UploadTarget> needs { vein.crypto.Keys, std.sys.Clock } {
+    let sha = (try std.enc.hex_decode_vec(checksum)).ok() ?? []
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(key)
+    payload.push_u64_be(byte_size)
+    payload.push_bytes(sha.view_of())
+    if payload.len() != GRANT_BYTES {
+        return .None
+    }
+    let token = (try vein.crypto.sign(DISK_PURPOSE, payload.view_of(), vein.crypto.SignOptions { expires_at: .Some(upload_expiry()) })).ok()?
+    .Some(UploadTarget {
+        method: "PUT"
+        url: "$FILES_PATH/disk/$token"
+        headers: [("Content-Type", kind.clone())]
+        fields: []
+    })
+}
+
+/// What a disk token allows, or `.None` when it does not verify or its payload is not one
+/// `disk_target` writes.
+priv fn disk_grant_of(token: str) -> Option<DiskGrant> needs { vein.crypto.Keys, std.sys.Clock } {
+    if token.len() > MAX_TOKEN_TEXT {
+        return .None
+    }
+    let payload = (try vein.crypto.verify(DISK_PURPOSE, token)).ok()?
+    if payload.len() != GRANT_BYTES {
+        return .None
+    }
+    let key = std.bytes.Bytes.new()
+    let size: u64 = 0
+    let sha: Vec<u8> = []
+    let at: u64 = 0
+    for b in payload {
+        if at < KEY_LEN {
+            key.push_byte(b)
+        } else if at < KEY_LEN + 8 {
+            // Eight bytes shift through a `u64`, high byte first; nothing is shifted out.
+            size = (size << 8) | b.to_u64()
+        } else {
+            sha.push(b)
+        }
+        at += 1
+    }
+    let key_text = key.to_str() ?? ""
+    if !is_key(key_text) {
+        return .None
+    }
+    .Some(DiskGrant { key: key_text, byte_size: size, checksum: std.enc.hex_str(sha) })
+}
+
+/// The signed id of blob `id`, or `.None` when it cannot be signed.
+priv fn signed_id_of(id: i64) -> Option<str> needs { vein.crypto.Keys, std.sys.Clock } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_be(id_bits(id))
+    (try vein.crypto.sign(DIRECT_PURPOSE, payload.view_of(), vein.crypto.SignOptions { expires_at: .Some(upload_expiry()) })).ok()
+}
+
+/// One hour from now.
+priv fn upload_expiry() -> std.time.Timestamp needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.Timestamp { ns: std.i64.saturating_add(now.ns, UPLOAD_SECONDS * 1_000_000_000) }
+}
+
+/// The blob id an 8-byte payload holds, or `.None` for another length or an id past `i64`.
+priv fn id_of(payload: [u8]) -> Option<i64> {
+    if payload.len() != 8 {
+        return .None
+    }
+    let id: u64 = 0
+    for b in payload {
+        // Eight bytes shift through a `u64`, high byte first; nothing is shifted out.
+        id = (id << 8) | b.to_u64()
+    }
+    if id > std.i64.MAX.to_u64() {
+        return .None
+    }
+    .Some(id.to_i64())
+}
+
+/// The reply of W3-29, written with every text JSON-escaped.
+priv fn reply_json(key: str, signed_id: str, t: UploadTarget) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"key\":")
+    out.push_str(std.json.encode(key))
+    out.push_str(",\"signed_id\":")
+    out.push_str(std.json.encode(signed_id))
+    out.push_str(",\"upload\":{\"method\":")
+    out.push_str(std.json.encode(t.method))
+    out.push_str(",\"url\":")
+    out.push_str(std.json.encode(t.url))
+    out.push_str(",\"headers\":")
+    push_pairs(mut out, t.headers)
+    out.push_str(",\"fields\":")
+    push_pairs(mut out, t.fields)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Appends `pairs` as one JSON object.
+priv fn push_pairs(mut out: std.bytes.Bytes, pairs: [(str, str)]) {
+    out.push_byte('{')
+    let first = true
+    for (name, value) in pairs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(std.json.encode(name))
+        out.push_byte(':')
+        out.push_str(std.json.encode(value))
+    }
+    out.push_byte('}')
+}
+
+/// The blob whose key is `key`, if a row has it.
+priv fn blob_with_key(key: str) -> Option<Blob> needs { sql.Db } fails { Error } {
+    select_blob_by_key_sql(key).query_opt<Blob>() catch { e => fail .Database(e) }
+}
+
+/// Records `kind` as the type of blob `id`.
+priv fn record_type(id: i64, kind: str) needs { sql.Db } fails { Error } {
+    let _ = update_blob_type_sql(id, kind).exec() catch { e => fail .Database(e) }
+}
+
+priv fn select_blob_by_key_sql(key: str) -> sql.Query {
+    sql"SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE key = $key"
+}
+
+priv fn update_blob_type_sql(id: i64, kind: str) -> sql.Query {
+    sql"UPDATE vein_blobs SET content_type = $kind WHERE id = $id"
 }
