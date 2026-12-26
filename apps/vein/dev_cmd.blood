@@ -51,6 +51,10 @@ priv struct DevState {
     generation: u64
     server: Option<Running>
     files: Vec<Watched>
+    /// The most files a snapshot records (`MAX_WATCHED`).
+    watch_cap: u64
+    /// Whether reaching `watch_cap` has been said.
+    cap_said: bool
 }
 
 /// `vein dev [--port N]` in the app at `root` (design 9.16; rulings P81, P39, PF-18): builds and
@@ -58,6 +62,12 @@ priv struct DevState {
 /// polls the watched files (`dev_pass`), rebuilding and restarting on a change. It runs until
 /// `Ctrl-C`, which stops it and the server (one process group). Answers 1 when the app cannot be
 /// opened.
+///
+/// Known limits: a new server that exits before it listens costs the whole 30 s wait before the
+/// rebuild is given up; a server that crashes after it listened is not detected (the next change
+/// starts a new one); a second `vein dev` in the same app is not locked out (both use
+/// `.vein/dev/`); a `vein dev` killed with `SIGKILL` (not `Ctrl-C`) leaves its server running,
+/// orphaned, until it is stopped by hand.
 priv fn dev_command(root: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } {
     let state = try { dev_open(root, port)? } catch {
         e => return report_error(e)
@@ -95,7 +105,7 @@ priv fn dev_open(root: str, port: u16) -> DevState needs { std.sys.Fs } fails { 
         }
     }
     let files = snapshot(app.root)?
-    DevState { app: app, port: port, dir: dir.clone(), log: std.path.join(dir, DEV_LOG), log_at: 0, generation: 0, server: .None, files: files }
+    DevState { app: app, port: port, dir: dir.clone(), log: std.path.join(dir, DEV_LOG), log_at: 0, generation: 0, server: .None, files: files, watch_cap: MAX_WATCHED, cap_said: false }
 }
 
 /// One poll: passes the server log on, then takes a snapshot; on a change, one rebuild
@@ -103,11 +113,15 @@ priv fn dev_open(root: str, port: u16) -> DevState needs { std.sys.Fs } fails { 
 /// was seen.
 priv fn dev_pass(mut state: DevState) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } {
     forward_log(mut state)
-    let files = snapshot(state.app.root) catch {
+    let files = snapshot_capped(state.app.root, state.watch_cap) catch {
         e => {
             let _ = report_error(e)
             return false
         }
+    }
+    if files.len() >= state.watch_cap && !state.cap_said {
+        say("dev: watching only the first ${state.watch_cap} files; a change to the others is not seen")
+        state.cap_said = true
     }
     let change = changes(state.files, files)
     state.files = files
