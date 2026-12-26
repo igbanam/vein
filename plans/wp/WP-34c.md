@@ -37,7 +37,11 @@ with `blood show` at 0.0.23: `sql.pg.Pg`, `sql.pg.Pool`, `sql.pg.Lease`, `pg.Con
 - Ruling 34c-precheck: `PubSub.Pg` and `PubSub.Redis` check the 512-byte topic and 64 KiB payload limits themselves (`check_message` is private to `vein.cable`), before the transaction or the command. W3-6's 7,000-byte `NOTIFY` rule is held by the 512-byte limit (a 7,001-byte topic is `TooLarge`, pinned) and has no code of its own — without the precheck an oversize message would fail inside the transaction as `Backend` — cost if wrong: the limits are written in three places (contracts 20 states them).
 - Ruling 34c-notify: a failed `NOTIFY` logs `Warn` (`op: "notify"`) and the publish succeeds — the message is stored, and the sweep delivers it — cost if wrong: a delay of up to one second for that message.
 - Ruling 34c-sweep (34a-cost): `PubSub.Pg.poll` reads the table only when the topic is new to the layer, was notified, is asked for from behind the highest id the layer read, filled a page last time, was last read a second or more ago, or nothing listens; otherwise it answers the cursor with no query. So a quiet topic costs one indexed query a second instead of one per 100 ms tick, and a lost notification delays a message by at most about a second, never loses it (W3-6). The brief's "a lost notification still delivered on the next poll" is pinned as "… on the next poll after the sweep" — cost if wrong: one second of latency on a lost `NOTIFY`.
-- Ruling 34c-listen: the listening lease is opened lazily by the first `poll` or `head`, retried at most every 5 s after a failure (the retry waits on `Pool.acquire` inside the tick, bounded by the pool's acquire and connect limits); a lost connection, more than 1,000 notifications waiting in one poll, or a rise in `dropped_notifications` makes every topic be read again; notifications only mark topics the layer already reads (a payload never adds one, so the board cannot be grown from the database); the board keeps at most 10,000 topics — cost if wrong: one blocked tick every 5 s while PostgreSQL refuses connections.
+- Ruling 34c-relisten (lead; replaces 34c-listen): the `pump` tick must not stall in a loop. The listening lease is opened lazily by the first `poll` or `head`. After a failed attempt, `tried_at` is stamped when the attempt returns (a fresh `Clock.now`), and the next attempt waits 5 s, doubling after each further failure to a 60 s cap, reset once listening works (a lost connection is retried at once). Before acquiring, `Pool.stats` is read: with no idle connection and `in_use >= max_size` the attempt is skipped and counts as failed (`acquire` would wait out `DEFAULT_ACQUIRE_TIMEOUT_MS`, 5,000 ms). `PubSub.Pg`'s doc tells apps to pass it its own small pool (`max_size: 1`, a short connect timeout). Known limit for WP-3A to measure: when PostgreSQL is down, one attempt per back-off window still waits for the connect to fail inside that tick. Unchanged: a lost connection, more than 1,000 notifications waiting in one poll, or a rise in `dropped_notifications` makes every topic be read again; notifications only mark topics already read; the board keeps at most 10,000 topics — cost if wrong: one connect-timeout stall per back-off window while PostgreSQL is down.
+- Ruling 34c-redis-backoff (lead): after a failed Redis call (connection, protocol or server error), `PubSub.Redis` sends nothing for a window of 1 s, doubling after each failure that follows a window to a 30 s cap, reset by a success; inside it `publish`/`head` fail `Backend` at once and `poll` answers its cursor with nothing new (no stall per topic); one `Warn` per window. A reply of the wrong shape opens no window (the call itself worked) — cost if wrong: up to 30 s of silence after Redis recovers.
+- Ruling 34c-hashtag (lead minor): a topic's keys are `{<prefix><topic>}` and `{<prefix><topic>}:seq`, a Redis Cluster hash tag, so the one-script publish touches one slot. Cluster hashes the text between the first `{` and the first `}` after it; the counter key begins with the set key, so both hash the same text whatever braces the prefix or topic hold — cost if wrong: keys written by the first version of this branch (never released) are not read.
+- Ruling 34c-poller (lead minor): notifications are read by one caller at a time (`pump`); `lease_next` answers "busy" (`.None`, no notification now) when the slot is empty, since a failed `listen` leaves the layer not listening and `next_note` is called only while it listens — an empty slot then means another caller has the lease out, never a lost connection — cost if wrong: a concurrent caller takes no notification that time; the next poll does.
+- Ruling 34c-logtopic (lead minor): a log line names a topic by its first 64 bytes, every byte outside printable ASCII (0x20–0x7E) written `?` — cost if wrong: none.
 - Ruling 34c-member: `PubSub.Redis` stores each message as `<sequence>:<payload>` (a sorted set keeps one copy of equal members, so two equal payloads would collapse) and reads the cursor from that prefix, never from the floating-point score; the score (requested `WITHSCORES` as the brief fixes) is only checked to be a number. RESP3 (`[member, score]` pairs, the client's default) and RESP2 (flat) replies are both read — cost if wrong: none.
 - Ruling 34c-counter: `PEXPIRE` 24 h applies to the sorted set only; the `:seq` counter never expires — an expired counter would restart the topic's sequence at 1, and a reader (or `pump`'s cursor) past it would miss messages until the sequence caught up — cost if wrong: one small key per topic ever published; eviction or `FLUSHDB` still resets it (documented).
 - Ruling 34c-redis-cost (34a-cost): `PubSub.Redis.poll` stays one `ZRANGEBYSCORE` round trip per call (in memory, no SQL); there is no pub/sub dirty path, because `redis.Client` 0.0.23 has no read of pushed messages that never waits (`next_push` waits up to its read timeout, `pop_push` reads no socket) — cost if wrong: one round trip per listened topic per tick.
@@ -66,6 +70,24 @@ with `blood show` at 0.0.23: `sql.pg.Pg`, `sql.pg.Pool`, `sql.pg.Lease`, `pg.Con
 | Redis: no score check (RESP3 / RESP2) | "a score that is not a number …" / "a resp2 score that is not a number …" |
 | Redis: no overflow check in `decimal` | trap in `decimal` ("head of a counter past the largest u64") |
 | Redis: sequence 0 accepted | "a publish answered with sequence zero fails backend" |
+
+Fix round 1:
+
+| Mutation | Failing tests |
+|---|---|
+| Pg: `tried_at` stamped before the attempt | "a failed listen allows no new attempt until five seconds after it finished" |
+| Pg: no `Pool.stats` check | "an exhausted pool is not acquired from", "an exhausted pool waits out the back-off …" |
+| Pg: topic logged whole and raw | "a topic in a log line is cut to 64 bytes with unprintable bytes as question marks" |
+| Pg: no doubling, no reset to 5 s | "the listen back-off doubles from five seconds to a sixty-second cap", "a successful listen resets the back-off to five seconds" |
+| Redis: calls inside the window sent | "for one second after a failed call nothing is sent …", "a failure logs one warning for its whole window" |
+| Redis: poll inside the window not answered empty | "a poll inside the window answers the cursor and nothing without sending" |
+| Redis: server error opens no window | "a server error reply opens a window" |
+| Redis: no doubling | "the window doubles from one second to a thirty-second cap" |
+| Redis: no reset on success | "a successful call resets the window to one second" |
+| Redis: no hash tag | "a topic's set and counter share one hash tag" and the three command-pinning tests |
+
+A separate success-reset line in the Pg listen path was redundant (the first failure after a
+success sets the wait to 5 s) and was removed.
 
 A redundant odd-length check in the RESP2 reader survived its mutation (the missing-score
 lookup refuses the same reply) and was removed.
@@ -102,6 +124,25 @@ Afterwards: `ZCARD vein:cable:trim` = 1000; `PTTL vein:cable:trim` = 86395633 (2
 counter 100. `INFO commandstats`: `eval` 1111 calls, `zrangebyscore` 9, `get` 4, `flushall` 1
 (typed by hand), no `del`, no failed calls. No log line holds any part of a URL.
 
+### Redis: re-run after fix round 1 (hash-tagged keys, back-off), 2026-12-26
+
+Same container and runner (step 5 now also polls and heads inside the window, sleeps 1.1 s,
+and heads again). Every line as above, except:
+
+```
+first after kill: err Backend
+poll inside the window: 2, 0 messages            (cursor answered, nothing sent)
+head inside the window: err Backend              (nothing sent)
+head after the window: 5                         (reconnected once)
+```
+
+`ZCARD {vein:cable:trim}` = 1000; `PTTL {vein:cable:trim}` = 86398808; `PTTL
+{vein:cable:trim}:seq` = -1; `GET {vein:cable:trim}:seq` = 1005; `ZRANGE {vein:cable:trim} 0 0
+WITHSCORES` = `6:t6`, `6`; `ZCARD {vein:cable:two}` = 100; `KEYS vein:cable:*` empty (no
+untagged key). `commandstats`: `eval` 1111, `zrangebyscore` 9, `get` 5 (the two inside-window
+calls never reached the server), no `del`, no failed calls. `CLUSTER KEYSLOT` is refused by a
+non-cluster server; the slot sharing follows from the tag rule.
+
 ### PostgreSQL: blocked
 
 Stays with WP-3A (owner Q7; brief). Not run: the advisory lock, `NOTIFY`/`LISTEN` through
@@ -123,8 +164,8 @@ export BLOOD_DB=$T/stores/r
 cd $T/ws && blood pkg lock && blood build cablerun.main -o $T/cablerun
 docker exec vein-wp34c-redis redis-cli FLUSHALL
 $T/cablerun                                       # expect the lines above
-docker exec vein-wp34c-redis redis-cli ZCARD vein:cable:trim        # 1000
-docker exec vein-wp34c-redis redis-cli PTTL vein:cable:trim:seq     # -1
+docker exec vein-wp34c-redis redis-cli ZCARD '{vein:cable:trim}'        # 1000
+docker exec vein-wp34c-redis redis-cli PTTL '{vein:cable:trim}:seq'     # -1
 docker stop vein-wp34c-redis; rm -rf $T
 ```
 
@@ -259,7 +300,11 @@ pub fn main() {
             // 5. A dropped connection: one failure, then reconnected.
             cli(["CLIENT", "KILL", "TYPE", "normal"])
             say("first after kill: ${shown(try vein.cable.PubSub.head("posts"))}")
-            say("second after kill: ${shown(try vein.cable.PubSub.head("posts"))}")
+            let quiet: Vec<Vec<u8>> = []
+            say("poll inside the window: ${shown(try vein.cable.PubSub.poll("posts", 2, mut quiet))}, ${quiet.len()} messages")
+            say("head inside the window: ${shown(try vein.cable.PubSub.head("posts"))}")
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_100_000_000 })
+            say("head after the window: ${shown(try vein.cable.PubSub.head("posts"))}")
         }
 
         // 6. Two layers (two connections) publishing to one topic interleave without a gap.
@@ -308,6 +353,15 @@ really uses … (PF-12)." with: "`PubSub.Pg` (WP-34c) stores with `store_message
 transaction holding a per-topic `pg_advisory_xact_lock`, so per topic ids commit in order (no
 skipped message), then `NOTIFY`s the topic; notifications only mark topics dirty, and a topic
 with none is re-read every second, so a lost notification delays a message by about a second.
-`PubSub.Redis` keeps one sorted set and one never-expiring counter per topic; `publish` is one
-`EVAL` (INCR, ZADD, trim to 1,000, PEXPIRE 24 h on the set); `poll` is `ZRANGEBYSCORE … LIMIT 0
-100 WITHSCORES`; `head` is `GET <prefix><topic>:seq`."
+Its listening connection is leased from the `pool` argument for the layer's lifetime; give it a
+small pool of its own (`max_size: 1`, a short connect timeout), not the app's request pool. A
+failed attempt to listen is retried 5 s after it returned, doubling to 60 s, reset once listening
+works; with no free connection in the pool (`Pool.stats`) no attempt is made. Known limit
+(WP-3A measures it): while PostgreSQL is down, one attempt per back-off window waits for the
+connect to fail inside the tick (34c-relisten).
+`PubSub.Redis` keeps one sorted set `{<prefix><topic>}` and one never-expiring counter
+`{<prefix><topic>}:seq` per topic (a Redis Cluster hash tag: one slot per topic); `publish` is
+one `EVAL` (INCR, ZADD, trim to 1,000, PEXPIRE 24 h on the set); `poll` is `ZRANGEBYSCORE … LIMIT
+0 100 WITHSCORES`; `head` is `GET {<prefix><topic>}:seq`. After a failed call it sends nothing
+for a window of 1 s doubling to 30 s (reset by a success): `publish`/`head` fail `Backend` at
+once and `poll` answers nothing new; one `Warn` per window (34c-redis-backoff)."
