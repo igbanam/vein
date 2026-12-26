@@ -1,0 +1,109 @@
+namespace vein.cable
+
+// The identity a socket carries (ruling W3-17): the app signs who the visitor is with
+// `signed_identity` and writes it into `<meta name="vein-cable-token">`; `vein_cable.js` sends it
+// as the `token` query parameter of the socket URL (named so `vein.web`'s `filter_parameters`
+// masks it in any log; lead ruling 34b-token); the upgrade verifies it before the socket is
+// adopted, and the app's channels receive it verified (`Incoming.identity`), never a cookie. The
+// token is `vein.crypto.sign`'s message under `vein.cable.identity`, valid for 12 hours: a page
+// older than that reconnects anonymously refused (403) until it is reloaded.
+
+/// The purpose an identity is signed under. Reserved for Vein (`vein.`), so only
+/// `signed_identity` makes such tokens, always with an expiry.
+priv const IDENTITY_PURPOSE: str = "vein.cable.identity"
+
+/// The query parameter the token travels in.
+priv const IDENTITY_PARAMETER: str = "token"
+
+/// How long a token is good for: 12 hours.
+priv const IDENTITY_LIFETIME_S: i64 = 43_200
+
+/// The longest identity signed: 1,024 bytes.
+priv const MAX_IDENTITY_BYTES: u64 = 1_024
+
+/// The longest token read: 4 KiB (PF-26). The token of a 1,024-byte identity is under 1.5 KiB.
+priv const MAX_IDENTITY_TOKEN: u64 = 4_096
+
+/// The token a page gives `vein_cable.js` (in `<meta name="vein-cable-token" content="...">`) so
+/// its socket carries `id`: `vein.crypto.sign` under the purpose `vein.cable.identity`, expiring
+/// 12 hours after the clock's wall time. URL-safe, so it needs no escaping in the socket URL. An
+/// empty `id`, or one over 1,024 bytes, answers `""` (no token: the socket carries no identity).
+pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    if id.is_empty() || id.len() > MAX_IDENTITY_BYTES {
+        return ""
+    }
+    let now = std.sys.Clock.wall()
+    let expires = std.time.Timestamp { ns: now.ns.saturating_add(IDENTITY_LIFETIME_S.saturating_mul(1_000_000_000)) }
+    vein.crypto.sign(IDENTITY_PURPOSE, std.bytes.of_str(id), vein.crypto.SignOptions { expires_at: .Some(expires) }) ?? ""
+}
+
+/// What a socket URL's `token` says about who is connecting.
+priv enum IdentityCheck {
+    /// No `token`, or an empty one: an anonymous socket.
+    Absent
+    /// The identity `signed_identity` signed.
+    Verified(str)
+    /// A `token` that is not a live token `signed_identity` made with this app's keys (forged,
+    /// expired, another purpose, over 4 KiB, not UTF-8 inside); the upgrade answers 403.
+    Refused
+}
+
+/// The identity the first `token` of `query` (the text after `?`) carries. Not percent-decoded:
+/// a token never needs it.
+priv fn identity_in_query(query: [u8]) -> IdentityCheck needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Some(token) = query_value(query, IDENTITY_PARAMETER) else {
+        return .Absent
+    }
+    if token.is_empty() {
+        return .Absent
+    }
+    if token.len() > MAX_IDENTITY_TOKEN {
+        return .Refused
+    }
+    let .Ok(text) = try std.text.from_utf8(token) else {
+        return .Refused
+    }
+    let .Ok(payload) = try vein.crypto.verify(IDENTITY_PURPOSE, text) else {
+        return .Refused
+    }
+    if payload.is_empty() || payload.len() > MAX_IDENTITY_BYTES {
+        return .Refused
+    }
+    match try std.text.from_utf8(payload) {
+        .Ok(id) => .Verified(id),
+        .Err(_) => .Refused,
+    }
+}
+
+/// The bytes of the first parameter of `query` named exactly `name` (`<name>=<value>`), at most
+/// 4 KiB plus one (so a longer value is seen as too long); `None` when there is none.
+priv fn query_value(query: [u8], name: str) -> Option<Vec<u8>> {
+    let key = std.bytes.of_str(name)
+    let n = query.len()
+    let k = key.len()
+    let at: u64 = 0
+    // Every index below is checked against `n` (or `k`) first.
+    while at < n {
+        let end = at
+        while end < n && query[end] != '&' {
+            end += 1
+        }
+        if end - at > k && query[at + k] == '=' {
+            let same = true
+            for i in 0..k {
+                if query[at + i] != (key.get_cloned(i) ?? 0) { same = false }
+            }
+            if same {
+                let out: Vec<u8> = []
+                let j = at + k + 1
+                while j < end && out.len() <= MAX_IDENTITY_TOKEN {
+                    out.push(query[j])
+                    j += 1
+                }
+                return .Some(out)
+            }
+        }
+        at = end + 1
+    }
+    .None
+}

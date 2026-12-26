@@ -1,0 +1,131 @@
+namespace vein.cable
+
+// The descriptor I/O of an adopted socket, behind a private service so the package tests drive
+// it in process (PF-21): `Wire.Live` reads and writes the raw descriptor with `std.sys.Net`, as
+// spike S12 did; `Wire.Script` (`wire_tests.blood`) answers from scripted bytes and records what
+// was written. `pump_sockets` provides `Wire.Live` itself (here: a private layer is provided only
+// in its own file), so the seam's `needs` stays as W3-17 wrote it; the pump's body is
+// `pump_wire` (`sockets.blood`).
+
+/// Called from the server tick (`http.Ticker.on_tick`): serves every adopted socket once without
+/// waiting, and hands each client message to the app's channels through `receive`.
+///
+/// Per tick: sockets past `max_sockets` get a close frame 1013 and are closed. Each socket is
+/// read once (at most 64 KiB, and 1 MiB across all sockets; the sockets not read go first next
+/// tick); a new socket is first switched to non-blocking and sent `{"op":"welcome"}`. Frames are
+/// decoded (`frames.blood`): a frame over `max_message_bytes` closes 1009, an unmasked frame
+/// 1002, a binary frame 1003; a ping is answered with a pong and a close with a close. Each text
+/// message is read as a protocol frame (`protocol.blood`): an unknown `op` closes 1003, an invalid
+/// frame 1007, `pong` only keeps the socket alive; a `subscribe` past `max_subscriptions` or
+/// reusing an id is rejected without asking the app; a `message` or `unsubscribe` for an id the
+/// socket has not subscribed is ignored. At most 32 messages (and 32 KiB, the message reaching it
+/// included) per socket and 1,024 messages in all reach `receive` per tick; a subscription a
+/// failed `receive` left unanswered is rejected (`refused`) at the start of the next tick, so its
+/// id is free again. Then the broadcasts deferred last tick go out, then the subscribed streams
+/// are polled from `PubSub` (at most 64 a tick, round-robin; a stream seen for the first time
+/// starts from now) and each broadcast that is a JSON object is queued to every subscription
+/// following it as a `message`, within 1 MiB of frames per tick across all sockets (a payload
+/// counts once per subscription it reaches); the rest waits, in order, for the next tick, and a
+/// stream with broadcasts waiting is not polled. Then each socket gets `{"op":"ping"}` every 3 s,
+/// is closed 1001 after `idle_ms` without a frame, and is written once (what the socket does not
+/// take stays queued). A queue that its own replies take past `max_queue_bytes` closes the socket
+/// 1008; one that broadcasts take past it gets `{"op":"close","reason":"slow","reconnect":true}`
+/// and a close frame 1013 (the client comes back after its back-off). A closing socket is closed
+/// once its queue is written, or after 1 s.
+///
+/// Work per tick (lead ruling 34b-fanout): reading is bounded by 1 MiB and 1,024 messages; the
+/// fan-out's queued bytes by 1 MiB, but its CPU grows with payloads × sockets × subscriptions per
+/// socket, since each payload is matched against every subscription of every open socket (at the
+/// defaults up to 6,400 payloads × 1,024 sockets × 32 subscriptions in the worst tick; in practice
+/// the byte budget stops the payload loop after a few).
+///
+/// `receive` runs while no socket is held, so a failure leaves every socket in place: the pump
+/// stops there and fails with it; the messages read after it this tick are dropped and the
+/// broadcasts wait for the next tick. Answers the app gives that break the protocol (data that is
+/// not a JSON object, a frame over 64 KiB, a stream over 512 bytes) are dropped with a `Warn` on
+/// `vein.cable` (`op: "answer"`); a `PubSub` failure logs `Warn` as `pump` does. No identity,
+/// token or message content is logged.
+pub fn pump_sockets(mut cursors: Cursors, receive: (Incoming) -> Vec<Outgoing> from { receive } fails E)
+    needs { Sockets, PubSub, std.sys.Net, std.sys.Clock, std.Log }
+    fails { E }
+{
+    provide { Wire.Live } {
+        pump_wire(mut cursors, receive)?
+    }
+}
+
+/// What one read of a socket gave.
+priv enum Recv {
+    /// The bytes that were there (never empty).
+    Data(Vec<u8>)
+    /// Nothing waiting (`WouldBlock`): the read did not wait.
+    Empty
+    /// The peer closed its side.
+    Closed
+    /// The read failed.
+    Failed
+}
+
+/// What one write to a socket did.
+@derive(Copy)
+priv enum Sent {
+    /// How many bytes the socket took (fewer than offered when its buffer filled).
+    Wrote(u64)
+    /// The socket's buffer was full: nothing went out.
+    Full
+    /// The write failed.
+    Failed
+}
+
+/// One socket's descriptor I/O, by its raw descriptor number. None of these waits once
+/// `prepare` succeeded.
+priv service Wire {
+    /// Switches the descriptor to non-blocking; `false` when that failed.
+    fn prepare(raw: i32) -> bool
+    /// One read of at most `max` bytes (`max` > 0).
+    fn recv(raw: i32, max: u64) -> Recv
+    /// One write of `tx[from..]`.
+    fn send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Sent
+    /// Closes the descriptor.
+    fn close(raw: i32)
+}
+
+/// The real descriptor (spike S12's pattern): an `std.os.Fd` is rebuilt around the raw number for
+/// each call and given back afterwards, so the number stays owned by the socket's record.
+/// `WouldBlock` is matched as `std.sys.IoError { kind: .WouldBlock, .. }` (S12).
+priv layer Wire.Live: Wire needs { std.sys.Net } {
+    fn prepare(raw: i32) -> bool {
+        let fd = std.os.from_raw(raw)
+        let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+        let _ = std.os.into_raw(move fd)
+        ok
+    }
+
+    fn recv(raw: i32, max: u64) -> Recv {
+        let fd = std.os.from_raw(raw)
+        let buf = std.bytes.Bytes.new()
+        let got = try std.sys.Net.recv_upto(fd, mut buf, max)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0) => .Closed,
+            .Ok(_) => .Data(std.bytes.Bytes.into_vec(move buf)),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Empty,
+            .Err(_) => .Failed,
+        }
+    }
+
+    fn send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Sent {
+        let fd = std.os.from_raw(raw)
+        let wrote = try std.sys.Net.send_from(fd, tx, from)
+        let _ = std.os.into_raw(move fd)
+        match wrote {
+            .Ok(n) => .Wrote(n),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Full,
+            .Err(_) => .Failed,
+        }
+    }
+
+    fn close(raw: i32) {
+        std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+    }
+}

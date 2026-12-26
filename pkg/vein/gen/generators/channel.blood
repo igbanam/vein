@@ -1,0 +1,113 @@
+namespace vein.gen
+
+/// The plan for a WebSocket channel (W3-17; design 9.13): `app/channels/<snake>.blood` declaring
+/// `pub struct <Type>Channel {}` with `receive`, `subscribed` and `received` (deny by default,
+/// lead ruling 34b-deny-default: a page with an identity may subscribe and follows the stream
+/// `<snake>`, one without is rejected; a message does nothing until the app says), a test through
+/// `Channels.receive`, the page module `assets/channels/<snake>.js` (the app's own code, owner Q9:
+/// it subscribes through the page's one consumer and logs what it hears), and the channel's name
+/// at `// vein:channels` and its arm at `// vein:channel-arms` in `app/channels.blood`. The name a
+/// page subscribes with is the type name (`[A-Za-z][A-Za-z0-9_]{0,63}`, W3-28). The notes say
+/// how to pin and import the page module (the import map and `application.js` have no anchors).
+/// Refused with `BadName { name }`: a bad app name (`app_name`), or a name `names_of` refuses (a
+/// reserved word, a path, a bad first byte). A plural equal to its singular is accepted (a channel
+/// is never routed).
+priv fn channel_plan(app: str, name: str) -> Plan fails { Error } {
+    let package = app_name(app)?
+    let names = names_of(name)?
+    let t = names.type_name.clone()
+    let snake = names.singular.clone()
+    Plan {
+        files: [
+            File { path: "app/channels/$snake.blood", contents: channel_text(package, names) },
+            File { path: "app/channels/${snake}_tests.blood", contents: channel_tests_text(package, names) },
+            File { path: "assets/channels/$snake.js", contents: channel_js_text(t, snake) },
+        ],
+        edits: [
+            Edit { path: "app/channels.blood", anchor: "// vein:channels", insert: "\"$t\",\n" },
+            Edit { path: "app/channels.blood", anchor: "// vein:channel-arms", insert: "\"$t\" => ${t}Channel.receive(incoming),\n" },
+        ],
+        notes: [
+            "pin the page module in config/importmap.toml: \"channels/$snake\" = \"channels/$snake.js\"",
+            "import it where a page needs it, for every page in assets/application.js: import \"channels/$snake\"",
+        ],
+    }
+}
+
+// The channel file.
+priv fn channel_text(app: str, names: Names) -> str {
+    let t = names.type_name.clone()
+    let snake = names.singular.clone()
+    let one = snake.replace("_", " ")
+    let c = "${t}Channel"
+    let out = "// The $one channel, written by `vein generate channel`.\nnamespace $app\n\n"
+    out.push("/// The channel `$t`: a page subscribes with `consumer.subscribe(\"$t\", params, callbacks)`\n")
+    out.push("/// (`assets/channels/$snake.js`), and `Channels.receive` hands this channel every message of such a\n")
+    out.push("/// subscription.\n@derive(Copy)\npub struct $c {}\n\n")
+    out.push("/// The stream every `$t` subscription follows: what one subscriber broadcasts, all receive.\n")
+    out.push("priv fn $c.stream() -> str {\n    \"$snake\"\n}\n\n")
+    out.push("/// Answers one message of a `$t` subscription.\n")
+    out.push("pub fn $c.receive(incoming: vein.cable.Incoming) -> Vec<vein.cable.Outgoing> {\n")
+    out.push("    match incoming.received {\n")
+    out.push("        .Subscribe { params } => $c.subscribed(incoming.identity, params),\n")
+    out.push("        .Message { data } => $c.received(incoming.identity, data),\n")
+    out.push("        .Unsubscribe => [],\n    }\n}\n\n")
+    out.push("/// Whether a page may subscribe, and to which stream. `identity` is who the page's\n")
+    out.push("/// `vein.cable.signed_identity` token says, verified (`None` without one), and `params` the JSON\n")
+    out.push("/// object it sent. Here a page with an identity may, and follows `$c.stream()`; a page\n")
+    out.push("/// without one is rejected (deny by default: open it to everyone only on purpose).\n")
+    out.push("pub fn $c.subscribed(identity: Option<str>, _params: str) -> Vec<vein.cable.Outgoing> {\n")
+    out.push("    if identity is .None { return [vein.cable.Outgoing.Reject { reason: \"sign in first\" }] }\n")
+    out.push("    [vein.cable.Outgoing.Confirm { stream: .Some($c.stream()) }]\n}\n\n")
+    out.push("/// What a subscriber's message does: `data` is the JSON object it sent. Here nothing: check\n")
+    out.push("/// `identity` and `data`, then answer, for example\n")
+    out.push("/// `[vein.cable.Outgoing.Broadcast { stream: $c.stream(), data: data.clone() }]` to pass\n")
+    out.push("/// it to every subscriber, or `[vein.cable.Outgoing.Reply { data: ... }]` for this page alone.\n")
+    out.push("pub fn $c.received(_identity: Option<str>, _data: str) -> Vec<vein.cable.Outgoing> {\n    []\n}\n")
+    out
+}
+
+// The channel's test file: both answers, through the app's channels (so the arm is tested too).
+priv fn channel_tests_text(app: str, names: Names) -> str {
+    let t = names.type_name.clone()
+    let snake = names.singular.clone()
+    let one = snake.replace("_", " ")
+    let out = "namespace $app\n\n// The $one channel under test, through the app's channels: what it answers a subscription and a\n// message.\n\n"
+    out.push("test \"a $one subscription with an identity follows the $one stream\" {\n")
+    out.push("    let incoming = vein.cable.Incoming { socket: 1, identity: .Some(\"user-1\"), id: \"s1\", channel: \"$t\", received: .Subscribe { params: \"{}\" } }\n")
+    out.push("    assert Channels.receive(incoming) == [vein.cable.Outgoing.Confirm { stream: .Some(\"$snake\") }]\n}\n\n")
+    out.push("test \"a $one subscription without an identity is rejected\" {\n")
+    out.push("    let incoming = vein.cable.Incoming { socket: 1, identity: .None, id: \"s1\", channel: \"$t\", received: .Subscribe { params: \"{}\" } }\n")
+    out.push("    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: \"sign in first\" }]\n}\n\n")
+    out.push("test \"a $one message does nothing until the channel says what it does\" {\n")
+    out.push("    let incoming = vein.cable.Incoming { socket: 1, identity: .Some(\"user-1\"), id: \"s1\", channel: \"$t\", received: .Message { data: \"{\\\"text\\\":\\\"hi\\\"}\" } }\n")
+    out.push("    assert Channels.receive(incoming).is_empty()\n}\n")
+    out
+}
+
+// The channel's page module (the app's own JavaScript, owner Q9).
+priv fn channel_js_text(t: str, snake: str) -> str {
+    let js_name = lower_first(t)
+    let out = "// The $t channel's page module, written by `vein generate channel` (the app's own code). Pin it\n"
+    out.push("// in config/importmap.toml (\"channels/$snake\" = \"channels/$snake.js\") and import it where a page needs\n")
+    out.push("// it (import \"channels/$snake\" in assets/application.js for every page).\n")
+    out.push("import consumer from \"channels/consumer\"\n\n")
+    out.push("export const $js_name = consumer.subscribe(\"$t\", {}, {\n")
+    out.push("  connected() {\n    console.log(\"$t: connected\")\n  },\n")
+    out.push("  received(data) {\n    console.log(\"$t:\", data)\n  },\n")
+    out.push("  rejected(reason) {\n    console.log(\"$t: rejected,\", reason)\n  },\n")
+    out.push("  disconnected() {\n    console.log(\"$t: disconnected\")\n  }\n})\n")
+    out
+}
+
+/// `name` with its first byte (an ASCII letter of a type name) lower-cased: `RoomChat` gives
+/// `roomChat`.
+priv fn lower_first(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    for b in std.bytes.of_str(name) {
+        out.push_byte(if i == 0 && b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        i += 1
+    }
+    out.into_str_lossy()
+}

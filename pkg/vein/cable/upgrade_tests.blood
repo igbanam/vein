@@ -1,0 +1,247 @@
+namespace vein.cable
+
+// The WebSocket handshake on the root (W3-17). Review Focus 6: an upgrade from a foreign `Origin`
+// answers 403 and does not upgrade. Requests are parsed by upstream's own reader.
+
+/// The headers of a good handshake from the page's own origin, before any test changes one.
+priv const GOOD_HEADERS: str = "Origin: http://example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: vein-cable-v1\r\n"
+
+/// A `GET` of `target` for the host `example.com` with `headers` (`Name: value\r\n` lines).
+priv fn socket_get(target: str, headers: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: example.com\r\n")
+    rx.push_str(headers)
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 1_048_576, max_headers: 256, max_body: 16_777_216 }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return http.Request.from_wire(req, move rx)
+    }
+    assert false
+    socket_get("/", "")
+}
+
+/// `GOOD_HEADERS` with the line naming `name` replaced by `line` (removed when `line` is empty).
+priv fn headers_with(name: str, line: str) -> str {
+    let out = ""
+    for l in GOOD_HEADERS.split("\r\n") {
+        if l.is_empty() { continue }
+        if l.starts_with("$name:") {
+            if !line.is_empty() { out.push("$line\r\n") }
+        } else {
+            out.push("$l\r\n")
+        }
+    }
+    out
+}
+
+/// The status `upgrade` answers: 101 for an upgrade, the reply's status, 0 for no answer.
+priv fn upgrade_status(target: str, headers: str, allowed: [str]) -> u16 needs { Sockets, vein.crypto.Keys, std.sys.Clock } {
+    match upgrade(http.RequestMeta { conn_id: http.ConnId { slot: 9, gen: 1 } }, socket_get(target, headers), allowed) {
+        .Some(.Upgrade { head, .. }) => head.status,
+        .Some(.Reply(r)) => r.status,
+        .Some(_) => 1,
+        .None => 0,
+    }
+}
+
+/// The value of the header `name` in the `101` `upgrade` answers; empty when it does not upgrade.
+priv fn upgrade_header(headers: str, name: str) -> str needs { Sockets, vein.crypto.Keys, std.sys.Clock } {
+    match upgrade(http.RequestMeta { conn_id: http.ConnId { slot: 9, gen: 1 } }, socket_get(SOCKET_PATH, headers), []) {
+        .Some(.Upgrade { head, .. }) => head.headers.get(name) ?? "",
+        _ => "",
+    }
+}
+
+test "a good handshake from the page's own origin upgrades" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, GOOD_HEADERS, []) == 101
+    }
+}
+
+test "another path is not the socket's" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status("/vein/cable/stream", GOOD_HEADERS, []) == 0
+    }
+}
+
+test "an upgrade from a foreign origin is refused with 403" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://evil.example"), []) == 403
+    }
+}
+
+test "an upgrade from a foreign origin is refused even with a bad handshake" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        let headers = headers_with("Origin", "Origin: http://evil.example").replace("Sec-WebSocket-Version: 13", "Sec-WebSocket-Version: 8")
+        assert upgrade_status(SOCKET_PATH, headers, []) == 403
+    }
+}
+
+test "an upgrade with no origin is refused with 403" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", ""), []) == 403
+    }
+}
+
+test "an upgrade from the null origin is refused with 403" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: null"), []) == 403
+    }
+}
+
+test "an origin on another port of the host is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://example.com:8080"), []) == 403
+    }
+}
+
+test "an origin whose host only starts with the host is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://example.com.evil.example"), []) == 403
+    }
+}
+
+test "an origin with a path is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://example.com/x"), []) == 403
+    }
+}
+
+test "an origin with another scheme is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: ftp://example.com"), []) == 403
+    }
+}
+
+test "the page's own origin over https upgrades" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: https://example.com"), []) == 101
+    }
+}
+
+test "the host is compared without regard to case" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://EXAMPLE.com"), []) == 101
+    }
+}
+
+test "an origin the app allows upgrades" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: https://app.example.net"), ["https://app.example.net"]) == 101
+    }
+}
+
+test "an origin the app does not list is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: https://other.example.net"), ["https://app.example.net"]) == 403
+    }
+}
+
+test "a handshake without the websocket upgrade is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Upgrade", ""), []) == 400
+    }
+}
+
+test "a handshake whose connection does not ask to upgrade is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Connection", "Connection: keep-alive"), []) == 400
+    }
+}
+
+test "a connection header listing upgrade among others upgrades" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Connection", "Connection: keep-alive, Upgrade"), []) == 101
+    }
+}
+
+test "a handshake of another WebSocket version is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Sec-WebSocket-Version", "Sec-WebSocket-Version: 8"), []) == 400
+    }
+}
+
+test "a key that is not 16 bytes of base64 is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Sec-WebSocket-Key", "Sec-WebSocket-Key: c2hvcnQ="), []) == 400
+    }
+}
+
+test "a handshake offering no subprotocol is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Sec-WebSocket-Protocol", ""), []) == 400
+    }
+}
+
+test "a handshake offering only another subprotocol is refused with 400" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status(SOCKET_PATH, headers_with("Sec-WebSocket-Protocol", "Sec-WebSocket-Protocol: actioncable-v1-json"), []) == 400
+    }
+}
+
+test "the cable subprotocol offered among others is chosen" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        let headers = headers_with("Sec-WebSocket-Protocol", "Sec-WebSocket-Protocol: chat, vein-cable-v1")
+        assert upgrade_header(headers, "Sec-WebSocket-Protocol") == "vein-cable-v1"
+    }
+}
+
+test "the accept key is the RFC 6455 answer to the client's key" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_header(GOOD_HEADERS, "Sec-WebSocket-Accept") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    }
+}
+
+test "the upgrade names websocket" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_header(GOOD_HEADERS, "Upgrade") == "websocket"
+    }
+}
+
+test "a forged identity token is refused with 403" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status("$SOCKET_PATH?token=v1.AAAA.BBBB", GOOD_HEADERS, []) == 403
+    }
+}
+
+test "an expired identity token is refused with 403" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Test } {
+        let token = signed_identity("user-42")
+        std.sys.Clock.Test.advance(std.time.nanos(43_200_000_000_000))
+        assert upgrade_status("$SOCKET_PATH?token=$token", GOOD_HEADERS, []) == 403
+    }
+}
+
+test "a signed identity token upgrades" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert upgrade_status("$SOCKET_PATH?token=${signed_identity("user-42")}", GOOD_HEADERS, []) == 101
+    }
+}
+
+test "an upgrade with no room for its socket answers 503" {
+    provide { Sockets.Memory(SocketLimits { max_sockets: 0 }), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        for i in 0..64 { let _ = Sockets.adopt(http.ConnId { slot: i.to_u32(), gen: 1 }, i.to_i32(), []) }
+        assert upgrade_status(SOCKET_PATH, GOOD_HEADERS, []) == 503
+    }
+}
+
+test "the identity an upgrade verified reaches the socket adopted for its connection" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed } {
+        let _ = upgrade_status("$SOCKET_PATH?token=${signed_identity("user-42")}", GOOD_HEADERS, [])
+        let _ = Sockets.adopt(http.ConnId { slot: 9, gen: 1 }, 5, [])
+        subscribe(5, "a", "Who")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        tick(mut Cursors.new())
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"who\":\"user-42\"}}")
+    }
+}
+
+test "an origin header of more than 2 KiB is refused" {
+    provide { Sockets.Memory(SocketLimits {}), vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        let long = "x".repeat(2_100)
+        assert upgrade_status(SOCKET_PATH, headers_with("Origin", "Origin: http://$long"), [long.clone()]) == 403
+    }
+}
