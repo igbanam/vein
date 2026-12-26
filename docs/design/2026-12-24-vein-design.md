@@ -1214,6 +1214,30 @@ reset token works once and expires. Its purposes are program constants the gener
 the app (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never interpolated at run time
 (PF-22).
 
+As built (WP-38c):
+
+- **Sign-in.** An unknown email hashes the given password with `Keys.password_hash` at the live
+  cost and discards the result, so it does the same work as a wrong password (no constant digest
+  to drift from the live cost). Both answer the same message. Sign-in renews the session with
+  `Session.reset()`: the id and the CSRF secret rotate.
+- **Limits.** Sign-in and reset requests are limited per client, 10 per 180 s. Without
+  `web.trusted_proxies` every client shares one bucket (the peer address is unknown behind a
+  proxy), so anyone can block sign-in for 3 minutes; the generator says so. There is no
+  per-account limit, by design: it would let anyone lock a user out.
+- **Reset.** `POST /passwords` answers the same for every address and enqueues a dedicated job
+  `PasswordReset(email)` for every address, known or not; the row holds only the address. The
+  worker looks the user up and mints the token at send time: `sign(RESET_PURPOSE,
+  "<id>:<mark>", expires 15 minutes from the send)`, bound to the user and to the password mark
+  (the first 16 hex of the SHA-256 of the digest), so a link works once. It mails
+  `SITE_URL/passwords/edit?token=...` through the mailer (`vein.mail.smtp.Delivery` in
+  production). `GET /passwords/edit` answers `Referrer-Policy: no-referrer`. A new password is 12
+  to 1,024 bytes on reset and signs other sessions out; `User.register` leaves password policy to
+  the caller.
+- **`--api` apps.** Bearer tokens: 30 days, stored as SHA-256, `POST /session` answers 201
+  `{"token"}` or 401, `DELETE /session` 204. No password reset.
+- Cookie sessions survive sign-out (noted by the generator); generated pages are public until a
+  developer adds `Authentication.require()?`.
+
 Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 
 - `vein new` full apps get live updates and files by default: `vein.cable`, `vein.turbo` and
