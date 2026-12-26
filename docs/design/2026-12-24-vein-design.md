@@ -897,8 +897,11 @@ Enums stored as text or integer (`@derive(vein.record.Enum)`); `Sealed` columns 
 ciphertext and are opened explicitly with `needs { vein.crypto.Keys }`; signed ids; bulk
 `insert_all` and `upsert_all` over `sql.insert_many`; pessimistic `lock()`; `touch`;
 per-call database selection for replicas by providing a different `sql.Db` layer around a call.
-The `Enum` derive, `insert_all` and `upsert_all` are not yet seams; WP-37 adds them to contracts
-section 11 through the lead (ruling P52).
+The `Enum` derive, `insert_all` and `upsert_all` are seams in contracts section 11 (WP-37). `Sealed`
+integrity covers the purpose, not the row: seal a value that includes the row id to bind it to a
+row. `lock()` renders `FOR UPDATE` on PostgreSQL only (not with `group`/`distinct`). A signed id
+made without an expiry lasts as long as the signing key. `insert_all` and `upsert_all` validate
+without normalising (the generated wrappers normalise); `unique_by` is a program constant.
 
 Differences from Rails: no lazy loading, no side-effect callbacks, no runtime schema reflection,
 no single-table inheritance (use an `enum` column), no polymorphic association magic (an `enum`

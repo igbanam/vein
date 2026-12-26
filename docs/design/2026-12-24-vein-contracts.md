@@ -869,18 +869,35 @@ pub fn Sealed.open(s: Sealed, purpose: str) -> Vec<u8> needs { vein.crypto.Keys 
 pub fn signed_id<T: Model + vein.model.Named>(row: T, purpose: str, options: vein.crypto.SignOptions = vein.crypto.SignOptions {}) -> str needs { vein.crypto.Keys }
 pub fn require_signed<T: Model + sql.Table + sql.Row + vein.model.Named>(token: str, purpose: str) -> T
     needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error }
-/// A sealed value is stored as one bytes column (ruling W3-12). Pending WP-37.
+/// A sealed value is stored as one bytes column (ruling W3-12). It is keyed under
+/// `vein.record.sealed:<purpose>` with the purpose as associated data; `open` under another purpose
+/// fails `vein.crypto.Error.BadSignature` (bytes too short: `Malformed`). Integrity covers the
+/// purpose, not the row (ruling 37-sealed-row): a column writer can swap ciphertexts between rows
+/// of one purpose. To bind the value to its row, seal a value that includes the row id. `from_val`
+/// reads any `.Bytes` (a `NULL` or text is `Decode`); `open` decides. `Sealed` derives neither
+/// `Show` nor `Eq`; a nullable sealed column is `Option<Sealed>`.
 impl sql.ToVal for Sealed
 impl sql.FromVal for Sealed
 impl sql.Param for Sealed
+/// `signed_id`'s purpose is `vein.record.signed_id:<model>:<purpose>` (the model name is
+/// `vein.model.Named.singular`, so renaming a model invalidates its outstanding signed ids); the
+/// payload is the id as 8 big-endian bytes. `require_signed` answers `NotFound` for every failure
+/// (another purpose or model, tampered, expired, not a token, a payload that is not 8 bytes, a
+/// missing row). A signed id made without an expiry lasts as long as the signing key.
 
-// Extras added in wave 3 (ruling W3-12, P52; files under `pkg/vein/record/extras/`; bodies pending WP-37)
+// Extras added in wave 3 (ruling W3-12, P52; files under `pkg/vein/record/extras/`)
 /// `enums.blood`. Type attribute keys accepted by `@vein.record.Enum(...)`: `storage` is `"text"`
-/// (the variant names) or `"integer"` (their positions).
+/// (the variant names, snake-case through `vein.inflect.underscore`: `InReview` is `in_review`) or
+/// `"integer"` (their declaration index from 0).
 pub struct EnumAttrs { pub storage: str = "text" }
 /// An app's payload-free enum stored in one column. The deriver also emits `sql.ToVal`,
-/// `sql.FromVal` and `sql.Param` for the enum. An enum with a payload is refused.
-@deriver(vein.record.derive_enum, attrs: vein.record.EnumAttrs)
+/// `sql.FromVal` and `sql.Param` for the enum. Reading is exact: anything else, `NULL` included,
+/// is `sql.Error.Decode`. The deriver refuses (`DerivePlan.Refuse`) a payload variant, an unknown
+/// `storage`, an enum with no variants, and two variants whose stored text collides (ruling
+/// 37-enum-dup). Blood refuses an `Items` plan without declared `outputs`, hence the two lists.
+@deriver(vein.record.derive_enum, attrs: vein.record.EnumAttrs,
+         outputs: ["default", "impl sql.ToVal for {T}", "impl sql.FromVal for {T}", "impl sql.Param for {T}"],
+         uses: [sql.ToVal, sql.FromVal, sql.Param, sql.Val, sql.Error, std.Option, sql.QueryBuilder.push_val])
 pub trait Enum {
     fn to_text(x: Self) -> str
     fn from_text(text: str) -> Option<Self>
@@ -888,11 +905,20 @@ pub trait Enum {
     fn from_int(n: i64) -> Option<Self>
 }
 pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan
-/// `bulk.blood`. Validates every draft, then inserts them all in one statement; one invalid
-/// draft fails `Invalid` and inserts nothing.
+/// `bulk.blood`. Validates every draft (without normalising, as `create`; a generated
+/// `T.insert_all` normalises each draft first), then inserts them in statements of at most 999
+/// values, in one transaction when there is more than one statement; one invalid draft fails
+/// `Invalid` and inserts nothing. A draft with no columns is `Database(.Usage)`. A unique violation
+/// is `Database(.UniqueViolation)` without per-field attribution.
 pub fn insert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>) -> u64
     needs { sql.Db, std.sys.Clock } fails { Error }
-/// As `insert_all`, but a row whose `unique_by` columns match an existing row updates it.
+/// As `insert_all`, but a row whose `unique_by` columns match an existing row updates it: on
+/// conflict it sets every draft column outside `unique_by`, `updated_at` from the new row and
+/// `lock_version` to the stored version plus one; `created_at` is kept. An empty `unique_by` is
+/// `Invalid`; a `unique_by` column the draft does not write is `Database(.Usage)`. `unique_by` is a
+/// program constant (names are checked as identifiers, never request data). Duplicate keys within
+/// one call are the caller's to dedupe (PostgreSQL refuses a second update of one row in one
+/// statement).
 pub fn upsert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>, unique_by: [str]) -> u64
     needs { sql.Db, std.sys.Clock } fails { Error }
 /// `through.blood`. Rows of `C` linked to owner `id` through the join table `J` that holds both
@@ -901,9 +927,16 @@ pub fn has_many_through<C: sql.Table, J: sql.Table>(owner_fk: sql.Col<i64>, targ
 /// Rows of `C` whose owner is (`kind`, `id`), for an owner enum stored in two columns.
 pub fn has_many_as<C: sql.Table>(owner_kind: sql.Col<str>, owner_id: sql.Col<i64>, kind: str, id: i64) -> Relation<C>
 /// `times.blood` (ruling W3-21). Fails `SchemaMismatch { table, detail: "<column> stores a Time
-/// but is not an integer column" }` for `created_at`, `updated_at` and every other `Time` column
-/// of `T` whose database column is not integer-class; `<app> db check` calls it per model (Task 14).
+/// but is not an integer column" }` for `created_at` and `updated_at` (models with timestamps)
+/// when the database column is not integer-class. Another `Time` field is checked by
+/// `check_schema` when it declares `@sql.Table(sql_type: "BIGINT")`: 0.0.23's `sql.ColumnDef`
+/// carries the SQL type, not the Blood type, so it cannot name a `Time`. `<app> db check` calls it
+/// per model (Task 14).
 pub fn check_times<T: Model + sql.Table>() needs { sql.Db } fails { Error }
+/// `lock()` (`Relation.lock`, `lock.blood`): renders ` FOR UPDATE` after `LIMIT`/`OFFSET` on
+/// PostgreSQL (`render_select`: `r.lock && form is .Bare`) and nothing on SQLite; run it inside
+/// `sql.tx_write`. PostgreSQL refuses it with `group`/`distinct`. A locked relation's aggregates
+/// carry it on their inner select.
 ```
 
 Wave 3 (W3-12, W3-21; PF-25). The deprecated-accessor lint is a line comment
@@ -911,10 +944,10 @@ Wave 3 (W3-12, W3-21; PF-25). The deprecated-accessor lint is a line comment
 call site outside `gen/` as a warning that does not fail the check (Blood 0.0.23 has no deprecation
 attribute). W3-21 (WP-37): `Time.from_val` reads only integer values again, which retires W2-34's
 `.Text` reading; `check_times` is the Model-aware check W2-34 asked for, and the upstream request
-("a custom column type cannot declare its SQL type") is in `plans/upstream.md`. WP-37 adds
+("a custom column type cannot declare its SQL type") is in `plans/upstream.md`. WP-37 added
 recorded-SQL tests (both dialects) for `has_many_through` and `has_many_as`, and the payload-enum
-refusal is a `DerivePlan.Refuse` unit test (PF-25). The three `Sealed` impls and every extra are
-declared with pending bodies (Task 1b: Blood accepted pending impls, so no fallback).
+refusal is a `DerivePlan.Refuse` unit test (PF-25). Every extra above is real (WP-37, merged
+2026-12-26). W2-40: `migrate`'s out-of-order check runs after the migrator lock.
 
 `vein.record` has no `http` dependency and no `http.Status` impl (design F15, F16).
 Generator-written companions per model (ordinary source, not derived): `T.create(move draft)`,
