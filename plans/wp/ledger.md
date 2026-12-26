@@ -858,6 +858,12 @@ All nine answered; the owner's answer is quoted, the lead's recommendation in br
 - Ruling W3-32a (lead): the W3-32 URL alphabet includes `_` (base64url) — the set excludes `&`, `,`, white space; `_` is inert for the gate — none; Task 8 pins a `stream_path` holding `_` through the gate.
 - Findings: `http.SseHub` writes CR, LF and CRLF in `data` as new `data:` lines (a payload cannot inject a field; pinned); the hub's close is deferred until after `on_tick` (`forget` never runs inside `pump`). Parked minors: a never-draining stream re-sends each tick until the reactor closes it for overflow; cross-topic order of the 16 turns is unspecified.
 
+### Task 8 (WP-30a, `vein.turbo`) — merged 2026-12-26
+- Review: Approved, 0 Critical, 0 Important (no fix round). Gates: all 3,199, pending 50, fuzz ok. Implementer rulings in `plans/wp/WP-30a.md` (accepted: attribute names matched against `[A-Za-z][A-Za-z0-9_:-]{0,99}`, `on*`, `srcdoc`, `id` and URL lists dropped; URL values checked as given and entity-decoded; `target` escaped, not pattern-checked).
+- Ruling 30a-builder (lead): `frame` builds with the gate's own builder (`vein.html.begin`, `lit` for fixed text and pattern-checked names, `val` for every value) — attribute names are caller data and the gate refuses holes in names; PF-0's "no `html.begin`" means upstream's builder outside the gate — none (no `raw_trusted`).
+- Note for Task 17: `vein.view.tag` and `link_to` check URLs only as given; the gate's attribute escaping makes `&#106;avascript:` inert there.
+- Upstream symbols to record (P48, lead batch): `http.Response.html`, `http.Response.with_content_type`; `vein.turbo` as a user of `html.Html.concat`, `as_str`, `into_str`, `html.decode_entities_in`, `http.Body`.
+
 ### Task 3 (WP-31, `vein.storage` core) — merged 2026-12-26
 - Review: task + security reviewers "Changes needed", 0 Critical; one fix round (af4bc6e, 62d2adf, 46da9a2); scoped re-review Clean. Gates: storage 166, all 3,166, pending 59, fuzz 4/4, cache 42 → 42. Implementer rulings in `plans/wp/WP-31.md` (accepted: filename segment must equal the blob's served name; `/`, `\`, controls written `_`; sniffed HTML/SVG stored with their type, always attachment; no `fsync`, documented).
 - Ruling 31-serve (lead): `Files.Live` caps whole-file bytes being built at 256 MiB process-wide (503 + `Retry-After: 1`) — bounded memory without a seam change — large downloads see 503 under load.
