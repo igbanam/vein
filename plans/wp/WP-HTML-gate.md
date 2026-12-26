@@ -85,3 +85,30 @@ Ruling: the `fuzz:` tape test asserts `audit(chunks).len() <= chunks.len()` (at 
 hole plus one at the end) — H6(b) leaves it the scanner and `audit` only; the builder's old
 assertions moved verbatim into the native property — cost if wrong: a weaker tape assertion, the
 builder's checks kept under `verify.property` (300 trials per run).
+
+## Fix round 1 (security review)
+
+Ruling W2D-3: two deliberate tightenings over the old `vein.html`.
+(1) The `&` joint. A URL hole is judged on
+`html.decode_entities_in(<the value's bytes so far, literal and hole> ++ <the hole's escaped bytes>, .Attribute)`,
+scanned from the start of the value, and the scan continues from that decoded reading. This
+closes a bypass that predates wave 2d: `href="&${x}"` with `#x6a;avascript:…`, `javascript&${x}`
+with `colon;…`, `java&${x}` with `#115;cript:…`, and `&#106;ava${x}` with `script:…` (where the
+raw literal `#` used to end the scheme early).
+(2) All-token URL lists. In `srcset`, `imagesrcset` and `ping`, every white space byte or `,`
+starts the next URL, and every URL is scheme-checked, not only the first. `srcset` becomes a URL
+attribute (`AttrValue { url: true }`); before, it was unchecked.
+Why: both are security holes in a gate whose job is to refuse what the browser would run.
+Cost if wrong: (1) a hole after a literal `&` while the scheme is undecided is judged on the
+decoded joint; a legitimate value is refused only if its decoded form opens a disallowed scheme.
+The value's bytes are kept per URL value, and each hole re-decodes them, which is linear for each
+hole of a value. (2) A list URL whose path holds `,` or white space followed by `word:` is
+refused; descriptors (`2x`, `100w`) pass.
+
+Ruling: the byte checks are split out as `quoted_middle` and `escapable_middle`, with unit tests
+that kill their mutations. Canary tests assert that upstream still refuses a custom value's
+`lit`; their failure text says the byte checks have become load-bearing. Cost if wrong: none.
+
+Ruling: the old `fuzz:` test name survives only in the ledger's H6 text and in the historical
+`plans/wp/briefs/WP-12-brief.md`, both records of the past; neither is changed. Cost if wrong:
+none.
