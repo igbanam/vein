@@ -1119,6 +1119,13 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   with `Keys.mac` under `vein.cable.stream`, with no expiry; a bad token answers 404 and
   subscribes nothing (W3-5). `PubSub.Db` is best-effort: on PostgreSQL concurrent publishers may
   commit ids out of order, so a reader may miss a message; use `PubSub.Pg` there (W3-6).
+  `PubSub.Pg(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
+  stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
+  a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
+  sweep; it listens on a connection leased from its own small pool, re-listening with a back-off
+  of 5 s to 60 s. `PubSub.Redis` publishes with one atomic `EVAL`, never retries it, and backs
+  off 1 s to 30 s after a failed call; its keys are Redis Cluster hash tags. Contracts 20 has
+  the details and the known limits.
 - WebSocket channels (an app `enum Channels` with a generated `match`) are in version 1, on the
   same root: `Outcome.Upgrade` answers `101`, and `Exchange.on_upgrade` receives the detached
   connection, which the cable then owns (ruling S4). No second listener is needed. Spike S12
