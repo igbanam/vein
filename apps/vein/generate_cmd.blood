@@ -11,20 +11,23 @@ priv struct GenerateRequest {
 
 /// `vein generate` in the app at `root`: answers the exit status (0, 1 failure, 2 usage).
 ///
-/// `channel` and `authentication` answer that they arrive in a later version of Vein (ruling
-/// P90), exit 1. Otherwise KIND is `model`, `controller`, `resource`, `scaffold`, `migration`,
-/// `job` or `mailer` (else usage). The app name comes from `root/package.blood`; `controller`,
-/// `resource` and `scaffold` are API-only when it has no `vein.view` dependency (P91; a JSON
-/// controller, W2B-5), and `mailer` (which writes templates) is refused there with exit 1 before
-/// any generator runs. A controller's or a mailer's words after its name are its actions; `job`
-/// and `migration` take a NAME only. Fields go through `vein.gen.Field.parse`; a `decimal` or
+/// `channel` answers that it arrives in a later version of Vein (ruling P90), exit 1. Otherwise
+/// KIND is `model`, `controller`, `resource`, `scaffold`, `migration`, `job`, `mailer` or
+/// `authentication` (else usage). `authentication` takes no NAME and no words (usage otherwise);
+/// every other KIND needs a NAME (usage). The app name comes from `root/package.blood`;
+/// `controller`, `resource`, `scaffold` and `authentication` are API-only when it has no
+/// `vein.view` dependency (P91; a JSON controller, W2B-5; bearer-token sessions), and `mailer`
+/// (which writes templates) is refused there with exit 1 before any generator runs. A
+/// controller's or a mailer's words after its name are its actions; `job` and `migration` take
+/// a NAME only. Fields go through `vein.gen.Field.parse`; a `decimal` or
 /// `date` field is refused as not supported yet, and a refused field or name is a usage error
 /// that says why (`field_refusal`, `name_refusal`). The migration version is `now` in UTC as
 /// `YYYYMMDDhhmmss`, or one past the highest version in `db/migrate` when that is not below it
 /// (`next_version`). A planned migration whose name (`<version>_<name>.blood`) a file in
 /// `db/migrate` already has is refused, exit 1, naming that file; `--force` does not override
-/// this (FX-B ruling). A mailer also rewrites `package.blood` with `vein.gen.package_text` for the
-/// app's Vein source (`vein.mail`, `vein.mail.smtp` and their grants); an app whose source
+/// this (FX-B ruling). A mailer, and a full app's authentication (its reset mail), also rewrite
+/// `package.blood` with `vein.gen.package_text` for the app's Vein source
+/// (`vein.gen.mailer_packages()` and their grants); an app whose source
 /// cannot be read is refused, exit 1. The plan is applied all or nothing (`apply_plan_with`): a
 /// file changed since is `Conflict` without `--force`, and a missing anchor is `AnchorMissing`;
 /// either leaves the app as it was. The plan's notes are printed after what it wrote.
@@ -81,18 +84,25 @@ priv fn generate_locked(request: GenerateRequest, root: str, now: std.time.Times
 /// The steps of `generate` up to applying the plan: what it did, the plan's notes, and the app's
 /// Vein source when `package.blood` changed.
 priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (Applied, Vec<str>, Option<vein.gen.Source>) needs { std.sys.Fs, Planner } fails { Error } {
-    let later: Vec<str> = ["channel", "authentication"]
+    let later: Vec<str> = ["channel"]
     if later.contains(request.kind) {
         fail .Failed { message: "generate ${request.kind} arrives in a later version of Vein" }
     }
     let .Some(kind) = kind_of(request.kind) else {
-        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job or mailer" }
+        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job, mailer or authentication" }
+    }
+    if kind == .Authentication {
+        if !request.name.is_empty() || !request.rest.is_empty() {
+            fail .Usage { message: "vein generate authentication takes no NAME: it writes the User model, sessions and (in a full app) password resets" }
+        }
+    } else if request.name.is_empty() {
+        fail .Usage { message: "vein generate ${request.kind} needs a NAME" }
     }
     let fields: Vec<vein.gen.Field> = []
     let actions: Vec<str> = []
     if kind == .Controller || kind == .Mailer {
         actions = request.rest.clone()
-    } else if kind == .Migration || kind == .Job {
+    } else if kind == .Migration || kind == .Job || kind == .Authentication {
         if !request.rest.is_empty() {
             fail .Usage { message: "vein generate ${request.kind} takes a NAME only" }
         }
@@ -112,7 +122,7 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
         fail .Failed { message: "generate mailer writes templates; an --api app has no views: write the mail with vein.mail by hand" }
     }
     let existing = migration_files(root)?
-    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views }
+    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views, database: opened.manifest.database ?? .Sqlite }
     let plan = Planner.generate(spec) catch {
         vein.gen.Error.BadName { name } => fail .Usage { message: name_refusal(name) },
         vein.gen.Error.BadField { text } => fail .Usage { message: field_refusal(text) },
@@ -131,7 +141,8 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
         }
     }
     let rewrites: Vec<vein.gen.File> = []
-    if kind == .Mailer {
+    // A full app's authentication sends its reset mail through the mailer's pieces.
+    if kind == .Mailer || (kind == .Authentication && opened.manifest.has_views) {
         rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.mailer_packages())? })
     }
     let notes = plan.notes.clone()
@@ -168,6 +179,7 @@ priv fn kind_of(word: str) -> Option<Kind> {
         "migration" => .Some(.Migration),
         "job" => .Some(.Job),
         "mailer" => .Some(.Mailer),
+        "authentication" => .Some(.Authentication),
         _ => .None,
     }
 }
