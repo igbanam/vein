@@ -36,9 +36,14 @@ Everything below is what an app made by 0.1.0–0.3.0 has to do.
 
 ## Jobs tables (WP-35)
 
-Apps made by 0.1.0 to 0.3.0 have the old `vein_jobs` table. Add the columns and tables with a
-migration (`vein generate migration`); new apps get them from `vein.job.schema_sql`. The text
-below is what `schema_sql` creates (`pkg/vein/job/db.blood`).
+Apps made by 0.1.0 to 0.3.0 have the old `vein_jobs` table in every database that already ran
+migration 1. Their migration 1 calls `vein.job.schema_sql` when it runs, so any database created
+after the upgrade (a new deployment, a CI or test database) already gets the new columns and
+tables from migration 1. So do **not** add the statements below as a migration — it would fail on
+those fresh databases. Run them **once, by hand**, against each database that existed before the
+upgrade (each production and staging database), before deploying 0.4.0. Vein ships no
+compatibility code for this (owner decision Q6). The text below is what `schema_sql` creates
+(`pkg/vein/job/db.blood`).
 
 SQLite:
 
@@ -165,10 +170,8 @@ needs a hand edit; compare with a freshly generated app's files (`vein new NAME`
    ```
 
    The generator also writes a test that rolls every migration back and migrates again; copy it from
-   a fresh app's `app/app_tests.blood` (API apps get it too). Note that `schema_sql` is read when a
-   migration runs, so a fresh database gets the new tables from migration 1 itself: the `ALTER TABLE`
-   migration under "Jobs tables" above is for databases that already ran migration 1, and it fails
-   on a database that was created after the upgrade.
+   a fresh app's `app/app_tests.blood` (API apps get it too). The statements under "Jobs tables"
+   above are run once by hand against existing databases, not added as a migration.
 3. **`Site.Web` cannot show a variant or a preview.** The full app's `Site.Web` now needs
    `vein.storage.Blobs, vein.storage.Previewer`, both already provided once in `main.blood`. Add them to
    its `needs` in `app/site.blood`. Then every `provide` list in your tests that names `Site.Web`
