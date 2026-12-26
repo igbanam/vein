@@ -24,6 +24,8 @@ scratch apps were deleted before every commit. Outside the workspace (a `Local` 
 committed HEAD, own `BLOOD_DB`, as gate 8 runs apps): `vein new`, `vein generate scaffold Post
 title:str body:str`, `vein generate authentication` (locks), `vein db migrate`, `vein check`
 (lint 0) and `vein test`: full app 63/63 (5 migrations), `--api` app 37/37 (4 migrations).
+After fix round 1 (merged with Task 20): full app 69/69, `--api` app 37/37; in the workspace a
+PostgreSQL full app checks, lints clean and passes 59/59.
 
 ## Rulings
 
@@ -58,24 +60,48 @@ rides in the query, not the path, so the request log masks it (`token` is in
 `filter_parameters`; seen as `params="token=[FILTERED]"` in the smoke run) — cost if wrong: a
 developer who leaves `SITE_URL` gets links to localhost.
 
-Ruling: the reset mail, link included, is enqueued as `Jobs.Mail(message)` with `enqueue_in` in a
-transaction on the app's database — the mailer's design; the worker's `run_job` has neither
-`sql.Db` nor `vein.crypto.Keys` (and `main.blood` has no anchor to add them), so the mail cannot
-be built at work time; a completed job's row is deleted — cost if wrong: someone who can read the
-`vein_jobs` table while the job waits (or a failed job's row, kept 30 days) sees a link that
-works until it is used or 15 minutes pass. Production delivery is the 38b stopgap (logged,
-`Transport`, kept in `jobs failed`); the flow is tested end to end with the queue (`claim` then
-the mail's text part).
+(Superseded in fix round 1 by 38c-reset-job: the first version enqueued `Jobs.Mail(message)`
+with the link in it. Superseded by 38c-dummy: the first version verified unknown addresses
+against a constant dummy digest — 17-byte salt, zero hash — at a copied cost.)
 
-Ruling: an unknown address runs `password_verify` against `UNKNOWN_USER_DIGEST =
-"$argon2id$v=19$m=19456,t=2,p=1$<16-byte salt>$<32 zero bytes>"`, a program constant at
-`vein.crypto`'s live cost — the same Argon2id work as a wrong password, no hash at run time;
-the generated tests pin one `password_verify` per failed sign-in for both causes (a counting
-`Keys` layer delegating to `Keys.Fixed`) and the constant's cost prefix. Time itself is not
-measured: a test cannot provide the real clock (`provide { std.sys.Clock }` is refused in
-tests) — cost if wrong: if `vein.crypto`'s live cost changes, the constant must follow, or the
-two paths differ in time again (open concern; a `vein.crypto` dummy-digest function would remove
-it).
+Ruling 38c-reset-job (lead): `Passwords.create` enqueues `Jobs.PasswordReset { email }` (the
+address trimmed and lower-cased; not queued over 254 bytes, longer than any user's) for EVERY
+address, in a transaction on the app's database with `enqueue_in`; the request reads no user and
+signs nothing, so known and unknown addresses take the same path and a queue failure answers the
+same 500 for both. The arm (`// vein:job-arms`) calls `PasswordResets.send(email)`; its layer
+`PasswordResetMail(settings.database.clone())` is provided for the app's lifetime at
+`// vein:layers` (after the mailer's `MailDelivery`) and named at `// vein:services`; each `send`
+opens the app's database (SQLite file or a PostgreSQL pool, by the engine the tool reads from
+`package.blood`) and its keys (`key_ring`, as `serve`), looks the user up and, for a user, mints
+the token at send time (15 minutes from the send) and delivers `PasswordsMailer.reset` through
+`deliver_mail`; an unknown address does nothing. No token or link is in any `vein_jobs` row. —
+security review (Important ×2) — cost: a database open and a key-ring read per reset mail; a
+generated app's `run_job` cannot name `sql.Db` or `Keys` (its text is Task 19's `site.blood`, and
+`main.blood` has no anchor there), so the layer opens them itself. Seam:
+`authentication(.., database: Database = .Sqlite)` (contract text below). Implementer details:
+the variant is a struct variant `PasswordReset { email: str }`; the reset page answers
+`Referrer-Policy: no-referrer` (item 4). Smoke run (built app, outside the workspace): two
+`POST /passwords` (known, unknown) both 303; `vein_jobs` held only
+`{"PasswordReset":{"email":...}}`; `jobs work` ran both, wrote one `.eml` (the known user's) with a
+fresh link, and left the table empty.
+
+Ruling 38c-dummy (lead): an unknown address calls `Keys.password_hash(password)` (the live
+hasher at the live cost) and drops the result, then answers `.None`; `UNKNOWN_USER_DIGEST` is
+gone. The generated tests count one hash on that path and one verify on the known path
+(`CountingKeys`/`KeyCalls`); mutation: the hash skipped → the hash-count test fails. — security
+review (Important) — cost: none; no copied cost to keep in step.
+
+Ruling (lead, item 1): production mail is Task 20's: `MailDelivery` delivers through
+`vein.mail.smtp.Delivery`, and `mailer_packages()` is `["vein.mail", "vein.mail.smtp"]`, so a full
+app's authentication adds both (the tool test asserts the two-dep text). There is no stopgap
+any more.
+
+Ruling (lead, item 4): there is no per-account sign-in limit, by design (it would let anyone lock
+a user out); every plan prints `NO_ACCOUNT_LIMIT_NOTE`. `User.register`'s doc says the caller sets
+the password policy. The reset page (`GET /passwords/edit`, valid or not) answers
+`Referrer-Policy: no-referrer`, set on the reply (the app's default is
+`strict-origin-when-cross-origin`, which sends the full address, token included, same-origin);
+pinned by two generated tests.
 
 Ruling: sign-in calls `vein.web.Session.reset()` before it sets anything (`start_session`);
 `session_reset` (`web/visit/session.blood`) gives a new id and a new CSRF secret and drops the
@@ -150,3 +176,8 @@ message). Generated `--api` app: the 30-day check; the unknown-address early ret
 session deletion on a password change. `vein.gen`: the `Authentication.Live` edit; the
 `--api` version-overflow guard (the test then traps with `integer_overflow`); the filter that
 replaces the stock mailer files. `vein.web.record`: `json_errors ||` in `failed` (4 tests).
+
+Fix round 1 (on a generated full app, then on `vein.gen`): the unknown-address `password_hash`
+skipped (hash count); the reset request not queued for some addresses (the unknown address's
+queued payload); the `no-referrer` header dropped (2 tests); the `PasswordResetMail` layer edit
+dropped in `vein.gen` (the reset-job edits golden).
