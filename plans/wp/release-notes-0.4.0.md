@@ -108,6 +108,24 @@ A generated app allows 60 upload targets per hour per client (429 with `Retry-Af
 every client shares one counter, and the memory cache counts per process. Blobs from uploads never
 finished or never attached stay until the clean-up of WP-43.
 
+## Channels (WP-34b)
+
+`vein generate channel NAME` (full apps; refused in `--api` apps) writes `app/channels/<name>.blood`,
+its test and a page module `assets/channels/<name>.js`, and registers the channel in
+`app/channels.blood`. New apps get the WebSocket endpoint (`/vein/cable/socket`, wire protocol
+`vein-cable-v1`), `vein_cable.js` and a shared consumer; the generator prints the import-map pin and
+import line for the page module, which you add by hand. Pages with a signed identity token connect;
+a page open for more than 12 hours must reload, because the token expires then.
+
+Channels are deny by default: a generated channel rejects a subscription without an identity
+(`"sign in first"`), and a message does nothing until you write what it does (the generated comment
+shows a broadcast). A socket upgrade from another origin is refused (403); one identity may hold 8
+sockets and anonymous pages a quarter of `max_sockets` (past them: close 1013).
+
+A reverse proxy other than kamal-proxy must forward the original `Host` header and WebSocket
+upgrades to the app, or every upgrade is refused; kamal-proxy does both. Limits per client address
+belong in the proxy: the app sees no client address.
+
 ## Time columns (WP-37, W3-21)
 
 `Time` reads integers only again. Rows whose `created_at` or `updated_at` are stored as TEXT (W2-34

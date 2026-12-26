@@ -1,0 +1,175 @@
+namespace vein.cable
+
+// The cable wire protocol v1 (W3-28) as the server reads and writes it, frame by frame. What the
+// server answers each client frame with is the conformance table (`conformance/protocol_tests.blood`).
+
+/// `text` read as a client frame.
+priv fn read_text(text: str) -> ClientFrame {
+    read_client_frame(std.bytes.of_str(text))
+}
+
+test "a subscribe frame is read with its id, channel and params" {
+    let f = read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\",\"params\":{\"room\":1}}")
+    assert f is .Subscribe { id, channel, params } && id == "s1" && channel == "Chat" && params == "{\"room\":1}"
+}
+
+test "a subscribe frame without params reads them as an empty object" {
+    let f = read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}")
+    assert f is .Subscribe { params, .. } && params == "{}"
+}
+
+test "a subscribe frame whose params are not an object is invalid" {
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\",\"params\":[1]}") is .Invalid
+}
+
+test "an unsubscribe frame is read with its id" {
+    assert read_text("{\"op\":\"unsubscribe\",\"id\":\"s_2-x\"}") is .Unsubscribe { id } && id == "s_2-x"
+}
+
+test "a message frame is read with its id and data" {
+    let f = read_text("{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"hi\"}}")
+    assert f is .Message { id, data } && id == "s1" && data == "{\"text\":\"hi\"}"
+}
+
+test "a message frame without data is invalid" {
+    assert read_text("{\"op\":\"message\",\"id\":\"s1\"}") is .Invalid
+}
+
+test "a message frame whose data is a string is invalid" {
+    assert read_text("{\"op\":\"message\",\"id\":\"s1\",\"data\":\"hi\"}") is .Invalid
+}
+
+test "a pong frame is read" {
+    assert read_text("{\"op\":\"pong\"}") is .Pong
+}
+
+test "an op the protocol does not name is unknown" {
+    assert read_text("{\"op\":\"shout\"}") is .Unknown
+}
+
+test "a server op sent by a client is unknown" {
+    assert read_text("{\"op\":\"welcome\"}") is .Unknown
+}
+
+test "a frame that is not JSON is invalid" {
+    assert read_text("subscribe s1") is .Invalid
+}
+
+test "a JSON array is invalid" {
+    assert read_text("[\"subscribe\"]") is .Invalid
+}
+
+test "a frame without an op is invalid" {
+    assert read_text("{\"id\":\"s1\"}") is .Invalid
+}
+
+test "an op that is not a string is invalid" {
+    assert read_text("{\"op\":1}") is .Invalid
+}
+
+test "an id of 64 bytes is read" {
+    let id = "a".repeat(64)
+    assert read_text("{\"op\":\"unsubscribe\",\"id\":\"$id\"}") is .Unsubscribe { .. }
+}
+
+test "an id of 65 bytes is invalid" {
+    let id = "a".repeat(65)
+    assert read_text("{\"op\":\"unsubscribe\",\"id\":\"$id\"}") is .Invalid
+}
+
+test "an empty id is invalid" {
+    assert read_text("{\"op\":\"unsubscribe\",\"id\":\"\"}") is .Invalid
+}
+
+test "an id with a dot is invalid" {
+    assert read_text("{\"op\":\"unsubscribe\",\"id\":\"s.1\"}") is .Invalid
+}
+
+test "a channel starting with a digit is invalid" {
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"1Chat\"}") is .Invalid
+}
+
+test "a channel with a dash is invalid" {
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat-room\"}") is .Invalid
+}
+
+test "a channel of 64 bytes is read" {
+    let c = "C".repeat(64)
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"$c\"}") is .Subscribe { .. }
+}
+
+test "a channel of 65 bytes is invalid" {
+    let c = "C".repeat(65)
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"$c\"}") is .Invalid
+}
+
+test "params nested past the depth limit are invalid" {
+    let deep = "{\"a\":".repeat(40)
+    deep.push("1")
+    deep.push("}".repeat(40))
+    assert read_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\",\"params\":$deep}") is .Invalid
+}
+
+test "a frame of more than 64 KiB is invalid" {
+    let pad = "x".repeat(65_536)
+    assert read_text("{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"t\":\"$pad\"}}") is .Invalid
+}
+
+test "a message of almost 64 KiB is read" {
+    let pad = "x".repeat(65_000)
+    assert read_text("{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"t\":\"$pad\"}}") is .Message { .. }
+}
+
+test "the welcome frame is the op alone" {
+    assert welcome_text() == "{\"op\":\"welcome\"}"
+}
+
+test "the ping frame is the op alone" {
+    assert ping_text() == "{\"op\":\"ping\"}"
+}
+
+test "a confirm frame names its id" {
+    assert confirm_text("s1") == "{\"op\":\"confirm\",\"id\":\"s1\"}"
+}
+
+test "a reject frame names its id and reason" {
+    assert reject_text("s1", "not allowed") == "{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"not allowed\"}"
+}
+
+test "a reject reason is escaped as a JSON string" {
+    assert reject_text("s1", "a\"b\n") == "{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"a\\\"b\\n\"}"
+}
+
+test "a reject reason is cut to 256 bytes" {
+    assert reject_text("s1", "r".repeat(300)).len() == "{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"\"}".len() + 256
+}
+
+test "a reject reason is cut back to a whole character" {
+    let reason = "r".repeat(255)
+    reason.push("é")
+    assert reject_text("s1", reason).ends_with("rr\"}")
+}
+
+test "a message frame carries its data as given" {
+    assert message_text("s1", "{\"n\":1}") == "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"n\":1}}"
+}
+
+test "a close frame names its reason and whether to reconnect" {
+    assert close_text("restarting", true) == "{\"op\":\"close\",\"reason\":\"restarting\",\"reconnect\":true}"
+}
+
+test "a close frame that tells the client to stop says reconnect false" {
+    assert close_text("bye", false).ends_with("\"reconnect\":false}")
+}
+
+test "a JSON object is data a server may send" {
+    assert is_json_object("{\"a\":[1,2]}")
+}
+
+test "a JSON string is not data a server may send" {
+    assert !is_json_object("\"a\"")
+}
+
+test "broken JSON is not data a server may send" {
+    assert !is_json_object("{\"a\":")
+}

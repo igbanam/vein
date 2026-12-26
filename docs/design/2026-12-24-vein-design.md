@@ -1156,13 +1156,18 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   of 5 s to 60 s. `vein.cable.redis.PubSub` publishes with one atomic `EVAL`, never retries it, and backs
   off 1 s to 30 s after a failed call; its keys are Redis Cluster hash tags. Contracts 20 has
   the details and the known limits.
-- WebSocket channels (an app `enum Channels` with a generated `match`) are in version 1, on the
+- WebSocket channels (the app's channels, `app/channels.blood`: `Channels.receive`, a `match` on
+  the channel name; Blood refuses an enum with no variants) are in version 1, on the
   same root: `Outcome.Upgrade` answers `101`, and `Exchange.on_upgrade` receives the detached
   connection, which the cable then owns (ruling S4). No second listener is needed. Spike S12
   (wave 3 Task 1, 22 of 22 recorded runs) proved that the server tick can read and write an
   adopted socket without blocking the reactor (a non-blocking descriptor read with
   `std.sys.Net.recv_upto`; worst tick gap 57 ms at a 50 ms tick), so the owner's fallback (Q3:
-  SSE only, W3-31) is not applied. Task 13 (WP-34b) adds the endpoint (W3-17).
+  SSE only, W3-31) is not applied. WP-34b (Task 13) built the endpoint (W3-17) with deny-by-default
+  channels: the identity token (`token`, 12 hours) is verified at the upgrade, an origin other than
+  the request's `Host` or the app's list is refused (403), a socket past 8 per identity or a
+  quarter of `max_sockets` anonymous is closed 1013, and a subscriber that cannot keep up with
+  broadcasts is told to reconnect and closed 1013 (contracts 20).
 - The client script is Vein's own, `vein_cable.js` (owner, 2026-12-26; W3-22, W3-27): one small
   ES2017 module with no dependencies, speaking Vein's documented JSON protocol over the
   subprotocol `vein-cable-v1` (contracts 20, "Cable wire protocol v1", W3-28). Turbo Stream
@@ -1268,8 +1273,11 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 - `vein check` reports, as a warning that does not fail the check, every call outside `gen/` to
   an accessor marked `// vein:deprecated <reason>` (W3-12). It reads templates with
   `vein.template.tags`, the compiler's own tokenizer (W2D-5).
-- `vein generate channel` writes `app/channels.blood` entries at `// vein:channels` and
-  `// vein:channel-arms` (Task 13; W3-17).
+- `vein generate channel` writes `app/channels/<name>.blood` (deny by default: a subscription
+  needs an identity, a message does nothing until the app says), its test and its page module, and
+  adds entries at `// vein:channels` and `// vein:channel-arms` in `app/channels.blood` (Task 13;
+  W3-17). It prints the import-map pin and import line (no anchors there yet) and is refused in
+  `--api` apps.
 - `vein dev`, `vein ci`, `vein assets` and `vein credentials edit` are WP-38a's (Task 10). Child
   processes it starts (`$EDITOR`, `blood`) take argument arrays, a timeout and an environment with
   no `*_MASTER_KEY`; the app binary is the master key's consumer and gets `VEIN_MASTER_KEY` only

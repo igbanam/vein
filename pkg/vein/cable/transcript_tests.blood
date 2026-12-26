@@ -1,0 +1,105 @@
+namespace vein.cable
+
+// The transcript (W3-30 (3)): the exact sequence `vein_cable.js` sends, replayed against the real
+// handshake and pump over the in-process connection (PF-21; the loopback `http.WsConn` run is a
+// recorded integration run, `plans/wp/WP-34b.md`). The page connects with its identity token,
+// subscribes `s1` to `Room`, sends a message, the server closes with `reconnect: true`, the page
+// connects again and re-sends its live subscription after `welcome`.
+
+/// The app's channel in the transcript: `Room` confirms on the stream `room`, broadcasts each
+/// message there, and closes the socket with `reconnect: true` when a message says `restart`.
+priv fn room(incoming: Incoming) -> Vec<Outgoing> {
+    match incoming.received {
+        .Subscribe { .. } => if incoming.channel == "Room" { [.Confirm { stream: .Some("room") }] } else { [.Reject { reason: "unknown channel" }] },
+        .Message { data } => {
+            if data.contains("restart") { return [.Close { reason: "restarting", reconnect: true }] }
+            [.Broadcast { stream: "room", data: data.clone() }]
+        },
+        .Unsubscribe => [],
+    }
+}
+
+/// One tick with the transcript's channel.
+priv fn room_tick(mut c: Cursors) needs { Sockets, PubSub, Wire, std.sys.Clock, std.Log } {
+    pump_wire(mut c) { incoming => room(incoming) }
+}
+
+/// The handshake the script's `new WebSocket(url, "vein-cable-v1")` sends for `target`, on
+/// connection `slot`; answers the status.
+priv fn connect(slot: u32, target: str) -> u16 needs { Sockets, vein.crypto.Keys, std.sys.Clock } {
+    let req = socket_get(target, GOOD_HEADERS)
+    match upgrade(http.RequestMeta { conn_id: http.ConnId { slot, gen: 1 } }, req, []) {
+        .Some(.Upgrade { head, .. }) => head.status,
+        .Some(.Reply(r)) => r.status,
+        _ => 0,
+    }
+}
+
+test "the script's session replays: subscribe, message, a server close, reconnect and resubscribe" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed } {
+        let c = Cursors.new()
+        let target = "$SOCKET_PATH?token=${signed_identity("user-7")}"
+        let seen: Vec<str> = []
+
+        // Connect; the server welcomes the socket.
+        seen.push("${connect(1, target)}")
+        let _ = Sockets.adopt(http.ConnId { slot: 1, gen: 1 }, 11, [])
+        room_tick(mut c)
+        for f in server_frames(11) { seen.push(f.clone()) }
+
+        // After welcome: subscribe s1 to Room, then send a message on it.
+        send_text(11, "{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Room\",\"params\":{}}")
+        room_tick(mut c)
+        for f in server_frames(11) { seen.push(f.clone()) }
+        send_text(11, "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"hello\"}}")
+        room_tick(mut c)
+        for f in server_frames(11) { seen.push(f.clone()) }
+
+        // The app closes the socket asking the client to come back.
+        send_text(11, "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"restart\"}}")
+        room_tick(mut c)
+        for f in server_frames(11) { seen.push(f.clone()) }
+        seen.push(if Script.closed(11) { "<closed>" } else { "<open>" })
+
+        // The client reconnects (after its back-off) and re-sends s1 after welcome.
+        seen.push("${connect(2, target)}")
+        let _ = Sockets.adopt(http.ConnId { slot: 2, gen: 1 }, 12, [])
+        room_tick(mut c)
+        for f in server_frames(12) { seen.push(f.clone()) }
+        send_text(12, "{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Room\",\"params\":{}}")
+        room_tick(mut c)
+        for f in server_frames(12) { seen.push(f.clone()) }
+        send_text(12, "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"back\"}}")
+        room_tick(mut c)
+        for f in server_frames(12) { seen.push(f.clone()) }
+
+        assert seen == [
+            "101",
+            "{\"op\":\"welcome\"}",
+            "{\"op\":\"confirm\",\"id\":\"s1\"}",
+            "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"hello\"}}",
+            "{\"op\":\"close\",\"reason\":\"restarting\",\"reconnect\":true}",
+            "<close 1000>",
+            "<closed>",
+            "101",
+            "{\"op\":\"welcome\"}",
+            "{\"op\":\"confirm\",\"id\":\"s1\"}",
+            "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"back\"}}",
+        ]
+    }
+}
+
+test "the script's pong keeps a pinged socket open" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { idle_ms: 10_000 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed } {
+        let c = Cursors.new()
+        let _ = connect(1, SOCKET_PATH)
+        let _ = Sockets.adopt(http.ConnId { slot: 1, gen: 1 }, 11, [])
+        room_tick(mut c)
+        for _ in 0..5 {
+            later(3_000)
+            room_tick(mut c)
+            if server_frames(11).contains("{\"op\":\"ping\"}") { send_text(11, "{\"op\":\"pong\"}") }
+        }
+        assert Sockets.count() == 1
+    }
+}

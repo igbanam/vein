@@ -1,0 +1,110 @@
+namespace vein.cable
+
+// Fuzz tests for the WebSocket side's parsers of untrusted input (PF-26): the frame reader, the
+// channel-message reader, the identity reader and the origin check. Gate 4:
+// `blood test --fuzz 60s -k fuzz pkg/vein/cable/`.
+
+/// The message limit the frame-reader fuzz runs with: small, so fragments and frames past it are
+/// reached with small inputs (the 64 KiB default is the large-input tests' in `frames_tests.blood`).
+priv const FUZZ_MESSAGE_LIMIT: u64 = 1_024
+
+/// A piece of client bytes: whole frames (masked or not, any opcode, final or not), headers
+/// announcing payloads past the limit or of 2^63 bytes, or raw bytes.
+priv fn draw_frame_piece(mut t: std.Tape, mut out: Vec<u8>) {
+    let k = t.pick(9)
+    let ops: [u8; 6] = [http.WS_OPCODE_TEXT, http.WS_OPCODE_CONTINUATION, http.WS_OPCODE_BINARY, http.WS_OPCODE_PING, http.WS_OPCODE_PONG, http.WS_OPCODE_CLOSE]
+    let op = ops[t.pick(6)]
+    if k == 0 { out.push_bytes(client_text(t.ascii(40))) }
+    else if k == 1 { out.push_bytes(client_frame(t.pick(2) == 0, op, t.bytes(t.uint_span(0, 200)))) }
+    else if k == 2 { out.push_bytes(http.ws_encode_frame(true, op, t.bytes(8), .None).view_of()) }
+    else if k == 3 { out.push_bytes([0x81, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]) }
+    else if k == 4 { out.push_bytes([0x81, 0xfe, 0x04, 0x01, 1, 2, 3, 4]) }
+    else if k == 5 { out.push_bytes(client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("x".repeat(t.uint_span(0, 1_100))))) }
+    else if k == 6 { out.push_bytes(client_text("{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}")) }
+    else if k == 7 { out.push(t.uint_span(0, 255).to_u8()) }
+    else { out.push_bytes(t.bytes(16)) }
+}
+
+test "fuzz: the frame reader never traps, keeps its limit and drops what it read" (seed: u64, mut t: std.Tape) {
+    let r = frame_reader([])
+    let ok = true
+    for _ in 0..t.uint_span(0, 8) {
+        let piece: Vec<u8> = []
+        draw_frame_piece(mut t, mut piece)
+        let before = r.rx.len() + piece.len()
+        r.rx.push_bytes(piece)
+        for e in read_frames(mut r, FUZZ_MESSAGE_LIMIT, t.uint_span(1, 64), t.uint_span(1, 4_096)) {
+            if e is .Text(bytes) && (bytes.len() > FUZZ_MESSAGE_LIMIT || (try std.text.from_utf8_slice(bytes)).is_err()) { ok = false }
+        }
+        if r.rx.len() > before || r.message.len() > FUZZ_MESSAGE_LIMIT { ok = false }
+    }
+    assert ok
+}
+
+/// A piece of a channel message: JSON punctuation, protocol keys and values, deep nesting, or raw
+/// bytes.
+priv fn draw_message_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(12)
+    if k == 0 { out.push_str("{") }
+    else if k == 1 { out.push_str("}") }
+    else if k == 2 { out.push_str("\"op\":") }
+    else if k == 3 { out.push_str("\"subscribe\"") }
+    else if k == 4 { out.push_str("\"id\":\"s1\"") }
+    else if k == 5 { out.push_str("\"channel\":\"Chat\"") }
+    else if k == 6 { out.push_str("\"data\":{\"a\":[1,2]}") }
+    else if k == 7 { out.push_str(",") }
+    else if k == 8 { out.push_str("[".repeat(t.uint_span(0, 80))) }
+    else if k == 9 { out.push_str("\"message\"") }
+    else if k == 10 { out.push_byte(t.uint_span(0, 255).to_u8()) }
+    else { out.push_str(t.ascii(12)) }
+}
+
+test "fuzz: the channel-message reader never traps and reads only well-formed frames" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..t.uint_span(0, 30) { draw_message_piece(mut t, mut b) }
+    let ok = match read_client_frame(b.view_of()) {
+        .Subscribe { id, channel, params } => is_subscription_id(id) && is_channel_name(channel) && is_json_object(params),
+        .Unsubscribe { id } => is_subscription_id(id),
+        .Message { id, data } => is_subscription_id(id) && is_json_object(data),
+        _ => true,
+    }
+    assert ok
+}
+
+test "fuzz: the identity reader never traps and verifies only signed identities" (seed: u64, mut t: std.Tape) {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        let good = signed_identity("user-1")
+        let b = std.bytes.Bytes.new()
+        for _ in 0..t.uint_span(0, 10) {
+            let k = t.pick(6)
+            if k == 0 { b.push_str("token=") }
+            else if k == 1 { b.push_str("&") }
+            else if k == 2 { b.push_str(good) }
+            else if k == 3 { b.push_str("v1.") }
+            else if k == 4 { for _ in 0..t.uint_span(0, 700) { b.push_str("aaaaaaaa") } }
+            else { b.push_bytes(t.bytes(12)) }
+        }
+        let ok = match identity_in_query(b.view_of()) {
+            .Verified(id) => id == "user-1",
+            _ => true,
+        }
+        assert ok
+    }
+}
+
+test "fuzz: the origin check never traps and passes only the host's own origins" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..t.uint_span(0, 8) {
+        let k = t.pick(7)
+        if k == 0 { b.push_str("http://") }
+        else if k == 1 { b.push_str("https://") }
+        else if k == 2 { b.push_str("example.com") }
+        else if k == 3 { b.push_str("/") }
+        else if k == 4 { b.push_str(":8080") }
+        else if k == 5 { b.push_byte(t.uint_span(0, 255).to_u8()) }
+        else { b.push_str(t.ascii(6)) }
+    }
+    let origin = std.text.from_utf8_lossy(b.view_of())
+    let passed = origin_allowed(origin, "example.com", [])
+    assert !passed || origin == "http://example.com" || origin == "https://example.com" || origin.eq_ignore_ascii_case("http://example.com") || origin.eq_ignore_ascii_case("https://example.com")
+}
