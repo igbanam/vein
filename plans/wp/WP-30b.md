@@ -87,8 +87,17 @@ upstream `http.Exchange`, `http.RoutePolicy`, `http.BodyPlan`, `http.CompletedBo
   answered by `Site.Root`, not `Site.Web`, so they carry no security headers and write no
   `vein.web.request` line (the server smoke test shows it) — they reveal nothing and carry no
   body — cost if wrong: a log reader misses refused stream attempts.
-- Ruling previewer: `vein.storage.Previewer.Tools` is provided though a new app calls nothing that
-  needs it (W3-16, the brief); it costs nothing until a controller calls `preview` or `analyze`.
+- Ruling previewer: generated apps provide `vein.storage.Previewer.None`, not `Previewer.Tools` as
+  the brief says — `Previewer.Tools needs { .., std.sys.Env, .. }` (32-needs) but `vein.storage`'s
+  ceiling in contracts 1 is the http set, without `.Env`; inside the workspace the compile proof
+  passed, but gate 8's app (a `Local` source, caps from the ceiling) failed `blood build`: "
+  `vein.storage.Previewer.Tools` needs `std.sys.Env` (`.Env`), which its external package was not
+  granted". Changing a ceiling is the lead's (contracts 1) — cost if wrong: a new app's `preview`
+  and `analyze` of videos and PDFs answer `Unavailable { tool: "none" }` until the lead either adds
+  `.Env` to `vein.storage`'s ceiling (contracts 1, `tools/vein-check/table.blood`,
+  `vein.gen.package_graph`, `pkg/vein/storage/package.blood`) and the generator switches back to
+  `Previewer.Tools` (one line, `FULL_LIVE_LAYERS`, and its test), or `Previewer.Tools` stops
+  needing `Env`.
 
 ## Hand-offs
 
