@@ -1,0 +1,193 @@
+namespace veincli
+
+/// The marker of a deprecated accessor: a line comment directly above its `fn` (ruling W3-12).
+priv const DEPRECATED_MARKER: str = "// vein:deprecated"
+
+/// The most bytes of a marker's reason a warning shows.
+priv const MAX_REASON: u64 = 200
+
+/// An accessor marked `// vein:deprecated <reason>`, where it is declared.
+priv struct Deprecated {
+    /// The name as declared (`Post.legacy_author`, `old`).
+    name: str
+    /// The name a call writes before its `(`: the part after the last `.`.
+    call: str
+    reason: str
+    path: str
+    line: u64
+}
+
+/// The `vein check` warnings for deprecated accessors (ruling W3-12): for each `.blood` file under
+/// `root` outside `gen/` (as `markup_scan` reads them, `blood_files`), every `fn` whose line comes
+/// directly after a line whose trimmed text starts `// vein:deprecated` is marked, with the rest of
+/// that line (trimmed) as its reason. Then every call of a marked name outside `gen/` is one
+/// warning `path:line: warning: <name> is deprecated: <reason>`, in the `.blood` files (comment
+/// lines skipped, the declaration itself skipped) and in the code of every template's tags, read
+/// with `vein.template.tags`, the compiler's own tokenizer (ruling W2D-5; literal template text
+/// and comments are not code). A call is `<name>(` where the byte before is not an identifier
+/// byte (`p.old()`, `Post.old(p)`, `old()`). A text search: it does not see a call through an
+/// alias, a call of another type's function of the same name counts, and so does a match inside a
+/// string literal. Warnings never fail `vein check`.
+priv fn deprecation_warnings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let files: Vec<(str, str)> = []
+    for rel in blood_files(root)? {
+        if rel == "package.blood" {
+            continue
+        }
+        let text = std.sys.Fs.read_text(std.path.join(root, rel)) catch {
+            std.sys.IoError { kind, path } => fail io_error(rel, std.sys.IoError { kind, path }),
+            std.Malformed { .. } => continue,
+        }
+        files.push((rel.clone(), text))
+    }
+    let marked: Vec<Deprecated> = []
+    for f in files {
+        collect_marks(f.0, f.1, mut marked)
+    }
+    let out: Vec<str> = []
+    if marked.is_empty() {
+        return out
+    }
+    for f in files {
+        let number: u64 = 0
+        for line in f.1.split("\n") {
+            number += 1
+            if line.trim().starts_with("//") {
+                continue
+            }
+            warn_calls("${printable(f.0)}:$number: ", line, f.0, number, marked, mut out)
+        }
+    }
+    let views = std.path.join(root, VIEWS_DIR)
+    let present = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
+    if !present {
+        return out
+    }
+    for source in collect_templates(root)? {
+        let read = template_code(source.path, source.text)
+        for tag in read.tags {
+            let number = tag.line
+            for line in tag.text.split("\n") {
+                warn_calls(template_at(source.path, number), line, "", 0, marked, mut out)
+                number = number.saturating_add(1)
+            }
+        }
+    }
+    out
+}
+
+/// Adds the accessors `text` (the file `path`) marks to `marked`.
+priv fn collect_marks(path: str, text: str, mut marked: Vec<Deprecated>) {
+    let reason: Option<str> = .None
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        let trimmed = line.trim()
+        if reason is .Some(why) {
+            if marked_fn_name(line) is .Some(name) {
+                marked.push(Deprecated { name: name.clone(), call: last_segment(name), reason: why.clone(), path: path.clone(), line: number })
+            }
+        }
+        reason = if trimmed.starts_with(DEPRECATED_MARKER) { .Some(marker_reason(trimmed)) } else { .None }
+    }
+}
+
+/// The reason after the marker on `trimmed` (a line that starts with it), trimmed, at most
+/// `MAX_REASON` bytes, through `printable`; "no reason given" when there is none.
+priv fn marker_reason(trimmed: str) -> str {
+    let rest = bytes_between(trimmed, DEPRECATED_MARKER.len(), trimmed.len()).trim()
+    if rest.is_empty() {
+        return "no reason given"
+    }
+    printable(bytes_between(rest, 0, std.num.min(rest.len(), MAX_REASON)))
+}
+
+/// The name a line declares as a function: after optional `pub ` or `priv `, `fn ` and then the
+/// name (identifier bytes and `.`) up to `(`, `<` or a space. `.None` for any other line or an
+/// empty name. Never traps.
+priv fn marked_fn_name(line: str) -> Option<str> {
+    let rest = line.trim()
+    for prefix in ["pub ", "priv "] {
+        if rest.starts_with(prefix) {
+            rest = bytes_between(rest, prefix.len(), rest.len()).trim()
+        }
+    }
+    if !rest.starts_with("fn ") {
+        return .None
+    }
+    let body = bytes_between(rest, 3, rest.len()).trim()
+    let end: u64 = 0
+    while end < body.len() {
+        let b = body.byte(end)
+        if !is_identifier_byte(b) && b != '.' {
+            break
+        }
+        end += 1
+    }
+    let name = bytes_between(body, 0, end)
+    if name.is_empty() || name.starts_with(".") || name.ends_with(".") {
+        return .None
+    }
+    .Some(name)
+}
+
+/// The part of `name` after its last `.`.
+priv fn last_segment(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            start = i + 1
+        }
+    }
+    bytes_between(name, start, name.len())
+}
+
+/// Adds a warning at `at` to `out` for each marked accessor `line` calls, skipping a marked
+/// accessor's own declaration (`path`, `number`).
+priv fn warn_calls(at: str, line: str, path: str, number: u64, marked: Vec<Deprecated>, mut out: Vec<str>) {
+    for m in marked {
+        if m.path == path && m.line == number {
+            continue
+        }
+        if calls_name(line, m.call) {
+            out.push("${at}warning: ${m.name} is deprecated: ${m.reason}")
+        }
+    }
+}
+
+/// Whether `line` holds `<name>(` where the byte before `name` is not an identifier byte (or
+/// `name` starts the line). Linear in `line` for each start of `name`; never traps.
+priv fn calls_name(line: str, name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let call = name.clone()
+    call.push("(")
+    let from: u64 = 0
+    while from < line.len() {
+        let at = line.find_from(call, from) ?? line.len()
+        if at >= line.len() {
+            return false
+        }
+        if at == 0 || !is_identifier_byte(line.byte(at - 1)) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+/// Step 8 of `check_command`: prints each warning on standard error; never fails the check (a
+/// scan that could not run is reported and does not fail it either).
+priv fn deprecation_step(found: Result<Vec<str>, Error>) needs { std.sys.Stdio } {
+    match found {
+        .Err(e) => {
+            let _ = report_error(e)
+        },
+        .Ok(lines) => {
+            for line in lines {
+                std.sys.Stdio.eprintln(line)
+            }
+        },
+    }
+}
