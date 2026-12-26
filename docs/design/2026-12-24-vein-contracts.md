@@ -1406,6 +1406,9 @@ pub struct Failed { pub id: Id, pub queue: str, pub job: str, pub attempts: u32,
 
 /// A stored job: the JSON of the app's job enum plus scheduling facts.
 pub struct Envelope { pub payload: str, pub options: Options }
+/// The stored payload is the app's job enum as `std.Json` encodes it: `"Ping"` for a variant
+/// without fields, `{"<job>": <args>}` for one with fields. `recurring_from_toml` writes
+/// `{"<job>": <args>}`.
 
 /// Proof of a live claim. `token` is the fencing token.
 @derive(Copy, Eq, Show) pub struct Claim { pub id: Id, pub token: i64 }
@@ -1420,7 +1423,7 @@ pub service Queue {
     fn discard(claim: Claim, reason: str) fails { Error }
     fn extend(claim: Claim, lease: std.time.Duration) fails { Error }
     fn checkpoint(claim: Claim, cursor: [u8]) fails { Error }
-    // Wave 3 (ruling W3-10); pending WP-35 in `Queue.Db`, `Queue.Memory` and `Queue.Null`.
+    // Wave 3 (ruling W3-10); in `Queue.Db`, `Queue.Memory` and `Queue.Null`.
     /// Up to `limit` failed jobs in id order, after `after`.
     fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error }
     /// Makes failed job `id` ready now with its attempts at 0; `false` when no failed job has it.
@@ -1477,16 +1480,20 @@ pub struct ScheduleConfig {
 }
 /// Push each task's job when its cron time comes, until signalled. A fire time is pushed once
 /// across every scheduler sharing the database: the run is recorded in `vein_recurring_runs`
-/// (`task`, `fire_at`) before the push (ruling W3-10). Each pass also trims failed jobs and run
+/// (`task`, `fire_at`) before the push (ruling W3-10); a failed push removes the run row. A fire
+/// time is pushed at most once. The loop survives a failed pass (ruling 35-loop): it logs `Warn`
+/// on `vein.job`, keeps its plan and retries on the next poll; a failed push is retried by the
+/// same scheduler's next pass while that fire time is the latest due, and is not back-filled once
+/// a later one is due. Only a signal ends it. Each pass also trims failed jobs and run
 /// records older than `config`'s retentions.
 pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
     needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
 /// The tasks of `config/recurring.toml`: `[[task]]` tables with `name`, `cron`, `job`, `args`
 /// (an inline table), `queue` and `priority`; at most 1,000 tasks and 64 KiB (ruling W3-25).
-pub fn recurring_from_toml(text: str) -> Vec<Recurring> fails { Error }       // pending WP-35
+pub fn recurring_from_toml(text: str) -> Vec<Recurring> fails { Error }
 
-// The outbox (ruling W3-10; `pkg/vein/job/outbox/outbox.blood`; pending WP-35)
-// WP-35 declares: pub layer Queue.Outbox: Queue needs { sql.Db }
+// The outbox (ruling W3-10; `pkg/vein/job/outbox/outbox.blood`)
+pub layer Queue.Outbox: Queue needs { sql.Db }   // push only; every other op fails Failed { message: "the outbox only pushes" }
 /// A job waiting in the outbox: its row id and envelope.
 pub struct Outboxed { pub id: i64, pub envelope: Envelope }
 /// Up to `limit` outboxed jobs, oldest first.
@@ -1501,8 +1508,8 @@ Wave 3 (ruling W3-10). New tables `vein_recurring_runs (task TEXT, fire_at BIGIN
 (task, fire_at))` and `vein_job_outbox`; `vein_jobs` gains `concurrency_key TEXT NULL`,
 `concurrency_limit INTEGER NULL`. `schema_sql` carries them, so new apps get them through the
 generated initial migration's existing `vein.job.schema_sql` step (PF-4). Apps made by v0.1.0 to
-v0.3.0 add the two columns by hand: the v0.4.0 release notes give the two `ALTER TABLE` lines and
-`vein generate migration` (owner Q6, C17). `Queue.Outbox` stores each pushed job in
+v0.3.0 add the two columns, the index and the two tables by hand: the v0.4.0 release notes give
+the statements (`plans/wp/release-notes-0.4.0.md`) and `vein generate migration` (owner Q6, C17). `Queue.Outbox` stores each pushed job in
 `vein_job_outbox` inside the app's own transaction; `jobs relay` moves the rows to the real queue
 with `outbox_take` and `outbox_done`, reading the app's database and pushing into the queue's
 through a nested `provide` (probe S13 passed). A relay that stops between the push and
@@ -1514,7 +1521,19 @@ new operations as pending bodies too (Task 1b rulings).
 Guarantees, stated exactly: at-least-once execution; no ordering guarantee between jobs beyond
 priority then id among ready jobs on one queue; a job runs under at most one valid claim at a
 time, enforced by the fencing token; a job enqueued inside a transaction on the same database
-is visible if and only if that transaction commits. Several worker processes over one database
+is visible if and only if that transaction commits, when the `Queue` layer (`Queue.Db` or
+`Queue.Outbox`) is provided inside the transaction (`provide { sql.InTx(t.id()),
+vein.job.Queue.Db }`): a layer uses the database of the place it is provided. Concurrency limits:
+a job is claimed only while fewer than its `limit` jobs sharing its key hold a live claim
+(claimed, lease not run out); the claim joins `(SELECT concurrency_key AS busy_key, COUNT(*) AS
+busy FROM vein_jobs WHERE concurrency_key IS NOT NULL AND state = 'claimed' AND lease_until >=
+<now> GROUP BY concurrency_key) b` and requires `j.concurrency_key IS NULL OR COALESCE(b.busy, 0)
+< COALESCE(j.concurrency_limit, 1)` (bsqlite has no correlated subqueries). SQLite: one statement
+under the write lock; PostgreSQL: the claim locks `FOR UPDATE OF j SKIP LOCKED`, and its
+transaction first takes `pg_advisory_xact_lock(hashtextextended(key, 0))` on every candidate key
+in hash order. Recurring: a fire time is pushed at most once across schedulers (the run row is
+committed first; a failed push removes it, and the same scheduler's next pass tries that fire time
+again while it is the latest due). Several worker processes over one database
 are the scaling path (design C23; ruling S4 ran two over one SQLite file with the one-statement
 claim: 1,000 rows, each claimed exactly once).
 
@@ -2124,6 +2143,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.record.query` | Debug | `sql`, `duration_ms`, `rows` |
 | `vein.job.enqueue` | Info | `job`, `queue`, `id`, `run_at` |
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
+| `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`) |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes`; `store` writes no record (its seam has no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status` |
