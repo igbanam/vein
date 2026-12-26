@@ -18,6 +18,10 @@ seam; design 9.10 the behaviour. This file states the guarantees exactly.
   transaction (`provide { sql.InTx(t.id()), vein.job.Queue.Db }`): a layer uses the database of
   the place it is provided.
 
+A stopping worker (`SIGTERM`, `SIGINT`) finishes the job in hand; there is no step-boundary stop
+in version 1, and `WorkerConfig.shutdown` is reserved. A killed worker's lease lapses and its job
+resumes from its saved cursor.
+
 ## Concurrency limits
 
 `Options.concurrency = .Some(Concurrency { key, limit })` lets at most `limit` jobs sharing `key`
@@ -48,9 +52,10 @@ not marked done and runs again.
 
 `schedule(tasks)` (the app's `jobs schedule`) pushes each task's job when its cron time comes,
 in UTC. A fire time is recorded in `vein_recurring_runs (task, fire_at)` before the push, so any
-number of schedulers on one database push it **at most once**: the run row is committed first,
-a push that fails removes it again, and a scheduler that stops between the two loses that one
-fire time. Fire times at or before a scheduler started, and fire times missed while no
+number of schedulers on one database push it **at most once**, never twice. The run row is
+committed first; a push that fails removes it again, and the same scheduler's next pass tries
+that fire time again (while it is still the latest due one). A scheduler that stops between the
+row and the push loses that one fire time. Fire times at or before a scheduler started, and fire times missed while no
 scheduler ran, are not back-filled: a scheduler pushes the latest due fire time once. Run rows
 older than `ScheduleConfig.runs_retention` (7 days) are trimmed.
 
