@@ -1,0 +1,72 @@
+// `wave3_probes media DIR`: the preview tools run through `std.sys.Command` the way W3-19 plans
+// (`program` by name, `env` holding only the fixed `PATH`, a 30 s timeout), each result compared
+// byte for byte with the same command typed in a shell (the `ref*` files in DIR, see README);
+// then the pixel layout `image.decode` answers for an RGB and an RGBA PNG.
+namespace wave3_probes
+
+priv const TOOL_PATH: str = "PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+priv const TOOL_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Runs `program args` in `dir` with stdout sent to `stdout`; answers a one-line summary.
+priv fn tool(dir: str, program: str, args: Vec<str>, stdout: std.sys.Stream) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: dir.clone(),
+        env: .Some([TOOL_PATH]),
+        stdout: stdout.clone(),
+        stderr: .Capture,
+        timeout_ns: TOOL_TIMEOUT_NS,
+    }
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    match ran {
+        .Ok(o) => "$program: status=${std.text.show(o.status)} timed_out=${o.timed_out} stderr=\"${o.stderr.trim()}\" elapsed_ms=${o.elapsed_ms}",
+        .Err(_) => "$program: could not run",
+    }
+}
+
+/// Whether `a` and `b` hold the same bytes; answers a one-line summary with both sizes.
+priv fn same(dir: str, a: str, b: str) -> str needs { std.sys.Fs } {
+    let x = try { std.sys.Fs.read(std.path.join(dir, a))? }
+    let y = try { std.sys.Fs.read(std.path.join(dir, b))? }
+    match (x, y) {
+        (.Ok(p), .Ok(q)) => "$a (${p.len()} bytes) vs $b (${q.len()} bytes): ${if p == q { "identical" } else { "DIFFERENT" }}",
+        _ => "$a vs $b: a file is missing",
+    }
+}
+
+/// The header and pixel buffer `image` answers for the PNG `name` in `dir`.
+priv fn pixels(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(std.path.join(dir, name))? }
+    let .Ok(data) = bytes else { return "$name: missing" }
+    let caps = image.Caps {}
+    let header = image.probe(data, caps)
+    let decoded = try { image.decode(data, caps)? }
+    let head = match header {
+        .Some(h) => "format=${std.text.show(h.format)} w=${h.w} h=${h.h} channels=${h.channels} has_alpha=${h.has_alpha}",
+        .None => "probe=None",
+    }
+    match decoded {
+        .Ok(img) => {
+            let first = ["${img.pixels[i]}" for i in 0..(if img.pixels.len() < 12 { img.pixels.len() } else { 12 })]
+            "$name: $head; Image.w=${img.w} Image.h=${img.h} pixels.len=${img.pixels.len()} first bytes=[${std.text.join(first, ",")}]"
+        },
+        .Err(_) => "$name: $head; decode failed",
+    }
+}
+
+priv fn media_command(dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    say(tool(dir, "ffmpeg", ["-nostdin", "-v", "error", "-ss", "1", "-i", "in.mp4", "-frames:v", "1", "-f", "image2", "-c:v", "png", "out.png"], .Null))
+    say(same(dir, "out.png", "ref.png"))
+    say(tool(dir, "ffmpeg", ["-nostdin", "-v", "error", "-ss", "1", "-i", "in.mp4", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"], .File { path: std.path.join(dir, "pipe.png") }))
+    say(same(dir, "pipe.png", "ref.png"))
+    say(tool(dir, "ffprobe", ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", "in.mp4"], .File { path: std.path.join(dir, "probe.json") }))
+    say(same(dir, "probe.json", "ref.json"))
+    say(tool(dir, "pdftoppm", ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", "one.pdf", "out-pdf"], .Null))
+    say(same(dir, "out-pdf.png", "ref-pdf.png"))
+    say(pixels(dir, "out-pdf.png"))
+    say(pixels(dir, "rgb.png"))
+    say(pixels(dir, "rgba.png"))
+    say(pixels(dir, "gray.png"))
+    0
+}

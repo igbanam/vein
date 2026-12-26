@@ -1,0 +1,127 @@
+// `wave3_probes tick`: serves an exchange through `http.BoundServer` (the path `vein.web.serve`
+// takes) twice for 800 ms, once with `http.ServerConfig.tick_ms` unset and once with
+// `.Some(100)`, and counts the ticks. In the ticking run a raw socket opens `/live` and the
+// tick publishes one `http.SseFrame` whose `data` holds newlines; the bytes on the wire are
+// printed with `\n` and `\r` made visible.
+namespace wave3_probes
+
+priv const LIVE_ROUTE: u32 = 1
+priv const TOPIC: str = "probe"
+priv const MULTILINE: str = "one\ntwo\n\nfour\n"
+priv const RUN_NS: u64 = 800_000_000
+
+/// Counts ticks and remembers whether the frame went out.
+pub service Count {
+    fn tick() -> u64
+    fn ticks() -> u64
+}
+
+pub layer Count.Live: Count {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn tick() -> u64 { n.fetch_add(1, std.sync.Ordering.AcqRel) + 1 }
+
+    fn ticks() -> u64 { n.load(std.sync.Ordering.Acquire) }
+}
+
+pub layer Probe.Root: http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/live", LIVE_ROUTE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == LIVE_ROUTE && http.SseHub.subscribe(meta.conn_id, TOPIC) {
+            return http.Outcome.Sse { head: http.ResponseHead.sse() }
+        }
+        http.Outcome.Reply(http.Response.status(404))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// Counts every tick; publishes the multi-line frame once a subscriber is there.
+pub layer Probe.Tick: http.Ticker needs { Count, http.SseHub } {
+    let sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let _ = Count.tick()
+        if !sent.load(std.sync.Ordering.Acquire) && http.SseHub.subscriber_count(TOPIC) > 0 {
+            let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: "probe", id: "7", data: MULTILINE })
+            sent.store(true, std.sync.Ordering.Release)
+        }
+        .Continue
+    }
+}
+
+/// One server run; answers the tick count and what the raw `/live` client read (empty when not
+/// asked).
+priv fn tick_run(tick_ms: Option<u64>, read_stream: bool) -> (u64, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    provide { Count.Live, http.SseHub.Memory(http.SseHubConfig {}), Probe.Root, Probe.Tick } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { tick_ms })?
+        let port = handle.port()
+        let wire = scope {
+            let client = fork {
+                let wire = if read_stream { read_live(port) } else { "" }
+                let _ = handle.wait_timeout(RUN_NS)
+                handle.shutdown()
+                wire
+            }
+            let ran: Option<()> = try {
+                provide { http.WorkerLane.None, http.PipeLane.None } { http.BoundServer.run(move server)? }
+            }
+            let wire = std.tasks.Task.join_ok(move client)
+            if ran is .None { "the server failed" } else { wire }
+        }
+        handle.release()
+        (Count.ticks(), wire)
+    }
+}
+
+/// Opens `/live` on a raw socket and reads, without waiting on the socket, for at most 2 s or
+/// until the frame's last data line has arrived; answers every byte read.
+priv fn read_live(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    let opened = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? }
+    let .Ok(fd) = opened else { return "connect failed" }
+    std.sys.Net.send(fd, std.bytes.of_str("GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")) ?? ()
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let got = std.bytes.Bytes.new()
+    let started = std.perf.now_ns()
+    while (std.perf.now_ns() - started) < 2_000_000_000 {
+        let read = try { std.sys.Net.recv_upto(fd, mut got, 4096)? }
+        match read {
+            .Ok(0) => break,
+            .Ok(_) | .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {},
+            .Err(_) => break,
+        }
+        if std.text.from_utf8_lossy(got.view_of()).contains("data: four") && std.text.from_utf8_lossy(got.view_of()).ends_with("\n\n") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// `\r` and `\n` written as visible escapes, one wire line per printed line.
+pub fn visible(text: str) -> str {
+    text.replace("\r", "\\r").replace("\n", "\\n\n")
+}
+
+priv fn tick_command() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+{
+    let off: Option<(u64, str)> = try { tick_run(.None, false)? }
+    let on: Option<(u64, str)> = try { tick_run(.Some(100), true)? }
+    let (.Some((ticks_off, _)), .Some((ticks_on, wire))) = (off, on) else {
+        say("tick: a server run failed")
+        return 1
+    }
+    say("tick_ms None: $ticks_off ticks in 800 ms")
+    say("tick_ms Some(100): $ticks_on ticks in 800 ms")
+    say("SSE wire for data \"one\\ntwo\\n\\nfour\\n\" (event probe, id 7):")
+    say(visible(wire))
+    0
+}

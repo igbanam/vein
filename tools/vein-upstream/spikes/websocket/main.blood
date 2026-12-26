@@ -1,0 +1,105 @@
+// `websocket_spike RUNS`: RUNS times, a fresh server on a loopback port and an in-process
+// client (`http.WsConn` on loopback, as spike S4's client) that sends three text messages, asks
+// `GET /up` after each send while the socket is open, waits for the three echoes, and closes.
+// One line per run, then a verdict per run against the S12 pass criteria.
+namespace websocket_spike
+
+priv const MESSAGES: [str; 3] = ["one", "two", "three"]
+priv const SERVER_MS: u64 = 2_000
+priv const PASS_ECHO_MS: u64 = 1_000
+priv const PASS_GAP_MS: u64 = 100
+priv const IDLE_MS: u64 = 300
+
+/// What the client saw in one run.
+priv struct ClientRun { echoes: Vec<str>, echo_ms: u64, up_ok: u64, up_asked: u64, up_max_ms: u64, error: str = "" }
+
+pub fn main() -> u8 {
+    let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client) } {
+        let args = std.os.args()
+        let runs = std.num.parse_u64(args.get_cloned(0) ?? "5") catch { std.Malformed { .. } | std.Overflow { .. } => 5u64 }
+        let passed = 0u64
+        for n in 1..runs + 1 {
+            if run_once(n) { passed = passed + 1 }
+        }
+        say("S12: $passed of $runs runs passed")
+        if passed == runs { 0 } else { 1 }
+    }
+}
+
+/// One run; prints its line and answers whether it met every pass criterion.
+priv fn run_once(n: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, http.Client, std.tasks.Tasks }
+{
+    let outcome = try {
+        provide { Sockets.Live, http.SseHub.None, Spike.Root, Spike.Tick(SERVER_MS) } {
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let (served, seen) = scope {
+                let server = fork { serve(listener) }
+                let seen = drive(port)
+                (std.tasks.Task.join_ok(move server), seen)
+            }
+            (served, seen, Sockets.stats())
+        }
+    }
+    let .Ok((served, seen, stats)) = outcome else {
+        say("run $n: could not start the server")
+        return false
+    }
+    let in_order = seen.echoes.len() == 3 && seen.echoes[0] == "one" && seen.echoes[1] == "two" && seen.echoes[2] == "three"
+    let pass = served is .Some(_) && in_order && seen.echo_ms <= PASS_ECHO_MS && seen.up_ok == seen.up_asked
+        && seen.up_asked > 0 && stats.max_gap_ms <= PASS_GAP_MS && stats.closes == 1
+    let verdict = if pass { "PASS" } else { "FAIL" }
+    say("run $n: $verdict echoes=${std.text.join(seen.echoes, ",")} echo_ms=${seen.echo_ms} up=${seen.up_ok}/${seen.up_asked} up_max_ms=${seen.up_max_ms} ticks=${stats.ticks} max_tick_gap_ms=${stats.max_gap_ms} max_tick_body_us=${stats.max_body_us} adopted=${stats.adopted} server_echoes=${stats.echoes} closes_answered=${stats.closes} would_block=${stats.would_block} errors=${stats.errors} server_ok=${served is .Some(_)} ${seen.error}")
+    pass
+}
+
+/// The client side of one run.
+priv fn drive(port: u16) -> ClientRun
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+{
+    let run = ClientRun { echoes: [], echo_ms: 0, up_ok: 0, up_asked: 0, up_max_ms: 0 }
+    let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let opened = try { http.WsConn.connect("ws://127.0.0.1:$port/ws", [], .None, dial)? }
+    let .Ok(conn) = opened else {
+        run.error = "connect failed"
+        return run
+    }
+    let started = std.perf.now_ns()
+    for m in MESSAGES {
+        if (try conn.send_text(m, http.read_deadline(std.sys.Clock.now(), 1_000))) is .Err(_) { run.error = "send failed" }
+        up(port, mut run)
+    }
+    while run.echoes.len() < 3 {
+        let event = try { conn.next_event(http.read_deadline(std.sys.Clock.now(), 2_000))? }
+        match event {
+            .Ok(.Some(.Message(.Text(t)))) => run.echoes.push(t),
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => { run.error = "closed early"; break },
+            .Err(_) => { run.error = "read failed"; break },
+        }
+    }
+    run.echo_ms = (std.perf.now_ns() - started) / 1_000_000
+    // Hold the socket open and idle for a while, asking `/up` meanwhile, so several ticks find
+    // nothing to read: a read that waited would show as a tick gap.
+    let idle = std.perf.now_ns()
+    while (std.perf.now_ns() - idle) / 1_000_000 < IDLE_MS { up(port, mut run) }
+    conn.close(.Status { code: http.WS_CLOSE_NORMAL, reason: "bye" }, 1_000)
+    run
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+/// One `GET /up` on the same server; counts it and keeps the slowest answer.
+priv fn up(port: u16, mut run: ClientRun) needs { http.Client } {
+    let asked = std.perf.now_ns()
+    run.up_asked = run.up_asked + 1
+    let answer = try { http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$port/up"))? }
+    let ms = (std.perf.now_ns() - asked) / 1_000_000
+    if ms > run.up_max_ms { run.up_max_ms = ms }
+    if answer is .Ok(r) && r.status == 200 { run.up_ok = run.up_ok + 1 }
+}
