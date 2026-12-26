@@ -1,0 +1,144 @@
+namespace vein.cable
+
+// The statements `PubSub.Db` sends, per dialect: the trim of every 100th publish, the publish's
+// insert, poll and head, in that order. A change to a statement fails these tests.
+
+priv fn cable_sqlite_statements() -> Vec<str> {
+    [
+        "DELETE FROM vein_cable_messages WHERE id IN (SELECT id FROM vein_cable_messages WHERE created_at < ? ORDER BY id LIMIT ?)",
+        "INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES (?, ?, ?) RETURNING id",
+        "SELECT id, payload FROM vein_cable_messages WHERE topic = ? AND id > ? ORDER BY id LIMIT ?",
+        "SELECT COALESCE(MAX(id), 0) FROM vein_cable_messages WHERE topic = ?",
+    ]
+}
+
+priv fn cable_postgres_statements() -> Vec<str> {
+    [
+        "DELETE FROM vein_cable_messages WHERE id IN (SELECT id FROM vein_cable_messages WHERE created_at < $1 ORDER BY id LIMIT $2)",
+        "INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ($1, $2, $3) RETURNING id",
+        "SELECT id, payload FROM vein_cable_messages WHERE topic = $1 AND id > $2 ORDER BY id LIMIT $3",
+        "SELECT COALESCE(MAX(id), 0) FROM vein_cable_messages WHERE topic = $1",
+    ]
+}
+
+/// A wall clock for the recorded run: 2023-11-14T22:13:20Z.
+priv const CABLE_WALL_NS: i64 = 1_700_000_000_000_000_000
+
+priv layer Recorded.Clock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CABLE_WALL_NS } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+/// One statement as the recorder saw it.
+priv struct CableSent {
+    priv text: str
+    priv params: Vec<sql.Val>
+}
+
+/// Every statement the store step (as the 100th publish), the read step and the head send.
+priv fn cable_sent(dialect: sql.Dialect) -> Vec<CableSent> {
+    provide { Recorded.Clock, sql.Recorder(dialect), std.Log.Null } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(7)] }] })
+        sql.RecorderCtrl.push_exec(0)
+        let _ = try store_message("posts", [104, 105], 100)
+        let out: Vec<Vec<u8>> = []
+        let _ = try read_messages("posts", 3, mut out)
+        let _ = try newest_message_id("posts")
+        let sent: Vec<CableSent> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params } => sent.push(CableSent { text: text.clone(), params: params.clone() }),
+                .Exec { sql: text, params } => sent.push(CableSent { text: text.clone(), params: params.clone() }),
+                .Query { sql: text, params } => sent.push(CableSent { text: text.clone(), params: params.clone() }),
+                _ => {},
+            }
+        }
+        sent
+    }
+}
+
+priv fn cable_texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in cable_sent(dialect) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+priv fn cable_params(dialect: sql.Dialect, at: u64) -> Vec<sql.Val> {
+    let all = cable_sent(dialect)
+    match all.get_view(at) {
+        .Some(s) => s.params.clone(),
+        .None => [],
+    }
+}
+
+test "the cable's SQLite statements are the recorded ones" {
+    assert cable_texts(.Sqlite) == cable_sqlite_statements()
+}
+
+test "the cable's PostgreSQL statements are the recorded ones" {
+    assert cable_texts(.Postgres) == cable_postgres_statements()
+}
+
+test "the insert binds the topic, the payload and the wall time" {
+    assert cable_params(.Sqlite, 1) == [sql.Val.Text("posts"), sql.Val.Bytes([104, 105]), sql.Val.Int(CABLE_WALL_NS)]
+}
+
+test "the trim deletes at most 500 rows older than 24 hours" {
+    assert cable_params(.Sqlite, 0) == [sql.Val.Int(CABLE_WALL_NS - 86_400_000_000_000), sql.Val.Int(500)]
+}
+
+test "the poll reads at most 100 rows after the cursor" {
+    assert cable_params(.Postgres, 2) == [sql.Val.Text("posts"), sql.Val.Int(3), sql.Val.Int(100)]
+}
+
+test "the head names only the topic" {
+    assert cable_params(.Postgres, 3) == [sql.Val.Text("posts")]
+}
+
+test "a failed trim still stores the message" {
+    provide { Recorded.Clock, sql.Recorder(.Sqlite), std.Log.Null } {
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(9)] }] })
+        let stored = try store_message("posts", [1], 200)
+        assert stored.ok() == .Some(9)
+    }
+}
+
+test "the schema indexes rows by age for the trim, for each dialect" {
+    let dialects: Vec<sql.Dialect> = [.Sqlite, .Postgres]
+    for d in dialects {
+        assert schema_sql(d).contains("CREATE INDEX vein_cable_messages_created_at ON vein_cable_messages (created_at)")
+    }
+}
+
+test "a topic with a quote travels only as a parameter" {
+    provide { Recorded.Clock, sql.Recorder(.Sqlite) } {
+        let _ = try newest_message_id("x'; DROP TABLE t; --")
+        let calls = sql.RecorderCtrl.calls()
+        for call in calls {
+            if call is .Query { sql: text, .. } {
+                assert !text.contains("DROP")
+            }
+        }
+        assert sql.RecorderCtrl.call_count() >= 1
+    }
+}
+
+test "the schema creates the table and its topic index for each dialect" {
+    let dialects: Vec<sql.Dialect> = [.Sqlite, .Postgres]
+    for d in dialects {
+        assert schema_sql(d).contains("CREATE INDEX vein_cable_messages_topic_id ON vein_cable_messages (topic, id)")
+    }
+}
+
+test "the PostgreSQL schema stores payloads as bytes" {
+    assert schema_sql(.Postgres).contains("payload BYTEA NOT NULL")
+}
+
+test "the PostgreSQL schema keys rows by an identity column" {
+    assert schema_sql(.Postgres).contains("id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+}

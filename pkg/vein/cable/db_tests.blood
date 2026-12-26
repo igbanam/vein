@@ -1,0 +1,184 @@
+namespace vein.cable
+
+// `PubSub.Db` against a real engine (`sql.sqlite.Memory`, W3-25). `created_at` comes from
+// `std.sys.Clock`, so `Clock.Test` moves the retention window.
+
+priv fn fresh_cable() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+priv fn message_rows() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_cable_messages", [])?
+}
+
+priv fn bytes_of(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push('x')
+    }
+    out
+}
+
+test "the database pub/sub keeps order per topic and ignores other topics" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        let before = PubSub.head("posts")?
+        publish_text("posts", "a")?
+        publish_text("comments", "x")?
+        publish_text("posts", "b")?
+        let (got, _) = polled("posts", before)?
+        assert got == ["a", "b"]
+    }
+}
+
+test "a database poll resumes after its cursor" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        let (_, next) = polled("posts", 0)?
+        publish_text("posts", "b")?
+        let (got, _) = polled("posts", next)?
+        assert got == ["b"]
+    }
+}
+
+test "a database poll with nothing new keeps its cursor" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        let (_, next) = polled("posts", 0)?
+        let (got, same) = polled("posts", next)?
+        assert got.is_empty()
+        assert same == next
+    }
+}
+
+test "the database head is the newest id of the topic" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        publish_text("comments", "x")?
+        assert PubSub.head("posts")? == 1
+    }
+}
+
+test "the database head of a topic with no messages is 0" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        assert PubSub.head("posts")? == 0
+    }
+}
+
+test "a new database subscriber starts from now" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        let head = PubSub.head("posts")?
+        publish_text("posts", "b")?
+        let (got, _) = polled("posts", head)?
+        assert got == ["b"]
+    }
+}
+
+test "a database poll answers at most 100 messages" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        for i in 0u64..120 {
+            publish_text("posts", "m$i")?
+        }
+        let (first, next) = polled("posts", 0)?
+        assert first.len() == 100
+        let (rest, _) = polled("posts", next)?
+        assert rest.len() == 20
+    }
+}
+
+test "a database payload keeps every byte" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        PubSub.publish("posts", [0, 255, 10, 13])?
+        let out: Vec<Vec<u8>> = []
+        let _ = PubSub.poll("posts", 0, mut out)?
+        assert out == [[0u8, 255, 10, 13]]
+    }
+}
+
+test "messages past the retention window are trimmed" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(90_000))
+        for i in 0u64..99 {
+            publish_text("posts", "new")?
+        }
+        let (got, _) = polled("posts", 0)?
+        assert !got.contains("old")
+    }
+}
+
+test "messages inside the retention window are kept" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "recent")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_600))
+        for i in 0u64..99 {
+            publish_text("posts", "new")?
+        }
+        assert message_rows()? == 100
+    }
+}
+
+test "trimming waits for the 100th publish" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(90_000))
+        for i in 0u64..98 {
+            publish_text("posts", "new")?
+        }
+        assert message_rows()? == 99
+    }
+}
+
+test "a database payload past 64 KiB is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        let refused = try PubSub.publish("posts", bytes_of(65_537))
+        assert refused.err() is .Some(.TooLarge)
+    }
+}
+
+test "a refused database payload stores nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        let _ = try PubSub.publish("posts", bytes_of(65_537))
+        assert message_rows()? == 0
+    }
+}
+
+test "a database failure is a backend error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        let refused = try PubSub.publish("posts", [1])
+        assert refused.err() is .Some(.Backend)
+    }
+}
+
+test "a database poll from past every id answers nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        let (got, next) = polled("posts", std.u64.MAX)?
+        assert got.is_empty()
+        assert next == std.u64.MAX
+    }
+}
+
+test "the shared store and read steps work without the layer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.Log.Null } {
+        fresh_cable()?
+        let id = store_message("posts", std.bytes.of_str("a"), 1)?
+        let out: Vec<Vec<u8>> = []
+        let next = read_messages("posts", 0, mut out)?
+        assert next == id
+    }
+}

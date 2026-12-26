@@ -1,0 +1,126 @@
+namespace vein.cable
+
+/// The payloads `PubSub.poll` answers after `cursor`, as text, and the new cursor.
+priv fn polled(topic: str, cursor: u64) -> (Vec<str>, u64) needs { PubSub } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let next = PubSub.poll(topic, cursor, mut out)?
+    let texts: Vec<str> = []
+    for p in out {
+        texts.push(std.text.from_utf8_slice(p) ?? "<bytes>")
+    }
+    (texts, next)
+}
+
+priv fn publish_text(topic: str, text: str) needs { PubSub } fails { Error } {
+    PubSub.publish(topic, std.bytes.of_str(text))?
+}
+
+test "a published message is polled once after its cursor" {
+    provide { PubSub.Memory } {
+        let before = PubSub.head("posts")?
+        publish_text("posts", "a")?
+        let (first, next) = polled("posts", before)?
+        assert first == ["a"]
+        assert next > before
+        let (again, same) = polled("posts", next)?
+        assert again.is_empty()
+        assert same == next
+    }
+}
+
+test "a new subscriber starts from now" {
+    provide { PubSub.Memory } {
+        publish_text("posts", "a")?
+        let head = PubSub.head("posts")?
+        publish_text("posts", "b")?
+        let (got, _) = polled("posts", head)?
+        assert got == ["b"]
+    }
+}
+
+test "the head of a topic with no messages is 0" {
+    provide { PubSub.Memory } {
+        assert PubSub.head("posts")? == 0
+    }
+}
+
+test "cursors start at 1" {
+    provide { PubSub.Memory } {
+        publish_text("posts", "a")?
+        assert PubSub.head("posts")? == 1
+    }
+}
+
+test "messages of another topic are not polled" {
+    provide { PubSub.Memory } {
+        publish_text("comments", "x")?
+        publish_text("posts", "a")?
+        let (got, _) = polled("posts", 0)?
+        assert got == ["a"]
+    }
+}
+
+test "messages are polled in the order they were published" {
+    provide { PubSub.Memory } {
+        publish_text("posts", "a")?
+        publish_text("posts", "b")?
+        publish_text("posts", "c")?
+        let (got, _) = polled("posts", 0)?
+        assert got == ["a", "b", "c"]
+    }
+}
+
+test "a poll answers at most 100 messages and resumes after the last" {
+    provide { PubSub.Memory } {
+        for i in 0u64..150 {
+            publish_text("posts", "m$i")?
+        }
+        let (first, next) = polled("posts", 0)?
+        assert first.len() == 100
+        let (rest, _) = polled("posts", next)?
+        assert rest.len() == 50
+    }
+}
+
+test "a topic keeps its 1,000 newest messages" {
+    provide { PubSub.Memory } {
+        for i in 0u64..1005 {
+            publish_text("posts", "m$i")?
+        }
+        let (got, _) = polled("posts", 0)?
+        assert got.get_cloned(0) == .Some("m5")
+    }
+}
+
+test "a payload past 64 KiB is refused" {
+    provide { PubSub.Memory } {
+        let big: Vec<u8> = []
+        for i in 0u64..65537 {
+            big.push('x')
+        }
+        let refused = try PubSub.publish("posts", big)
+        assert refused.err() is .Some(.TooLarge)
+    }
+}
+
+test "a payload of exactly 64 KiB is accepted" {
+    provide { PubSub.Memory } {
+        let big: Vec<u8> = []
+        for i in 0u64..65536 {
+            big.push('x')
+        }
+        PubSub.publish("posts", big)?
+        assert PubSub.head("posts")? == 1
+    }
+}
+
+test "a topic name past 512 bytes is refused" {
+    provide { PubSub.Memory } {
+        let name = ""
+        for i in 0u64..513 {
+            name.push("t")
+        }
+        let refused = try PubSub.publish(name, [1])
+        assert refused.err() is .Some(.TooLarge)
+    }
+}

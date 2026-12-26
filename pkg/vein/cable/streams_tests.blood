@@ -1,0 +1,666 @@
+namespace vein.cable
+
+// The cable's part of the root exchange and the tick, over `http.SseHub.Memory` (seeded by
+// `std.sys.Random.Fixed`), `Listeners.Memory` and `PubSub.Memory`. Requests are parsed by
+// upstream's own reader.
+
+/// A `GET` of `target` with `headers` (`Name: value\r\n` lines), as upstream's reader parses it.
+priv fn stream_get(target: str, headers: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: example.com\r\n")
+    rx.push_str(headers)
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 1_048_576, max_headers: 256, max_body: 16_777_216 }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return http.Request.from_wire(req, move rx)
+    }
+    assert false
+    stream_get("/", "")
+}
+
+/// The request metadata of a stream route on connection `slot`.
+priv fn stream_meta(slot: u32) -> http.RequestMeta {
+    http.RequestMeta { conn_id: conn(slot), route_id: STREAM_ROUTE }
+}
+
+/// The status `answer` gives `target` on connection `slot`: 200 for an event stream, the reply's
+/// status otherwise, 0 for no answer.
+priv fn status_of(slot: u32, target: str, headers: str) -> u16 needs { http.SseHub, vein.crypto.Keys, Listeners } {
+    match answer(stream_meta(slot), stream_get(target, headers)) {
+        .Some(.Sse { head, .. }) => head.status,
+        .Some(.Reply(r)) => r.status,
+        .Some(_) => 1,
+        .None => 0,
+    }
+}
+
+/// Opens a stream for `name` on connection `slot` and answers whether it opened.
+priv fn open(slot: u32, name: str) -> bool needs { http.SseHub, vein.crypto.Keys, Listeners } {
+    status_of(slot, stream_path(name), "") == 200
+}
+
+/// Every frame the hub queued, as `(slot, id, data)`.
+priv fn drained() -> Vec<(u32, str, str)> needs { http.SseHub } {
+    let out: Vec<(u32, str, str)> = []
+    for d in http.SseHub.drain_pending() {
+        out.push((d.conn.slot, d.frame.id.clone(), d.frame.data.clone()))
+    }
+    out
+}
+
+/// The data of every frame the hub queued.
+priv fn drained_data() -> Vec<str> needs { http.SseHub } {
+    let out: Vec<str> = []
+    for (_, _, data) in drained() {
+        out.push(data.clone())
+    }
+    out
+}
+
+/// Tokens a stream must refuse: tampered, for another name, another purpose, truncated, over
+/// 4 KiB, and missing.
+priv fn forged_targets() -> Vec<str> needs { vein.crypto.Keys } {
+    let good = signed_stream("posts")
+    let last = good.len() - 1
+    let flipped = if good.byte(last) == '0' { "1" } else { "0" }
+    let tag: view str = good[9..good.len()]
+    [
+        "$STREAM_PATH?s=${good[0..last]}$flipped",
+        "$STREAM_PATH?s=${std.enc.base64_str(std.bytes.of_str("admin"), .UrlNoPad)}--$tag",
+        "$STREAM_PATH?s=${token_under("vein.storage.blob", "posts")}",
+        "$STREAM_PATH?s=${good[0..last]}",
+        "$STREAM_PATH?s=cG9zdHM",
+        "$STREAM_PATH?s=${repeated("a", 5_120)}",
+        "$STREAM_PATH?s=${good}${repeated("0", 5_120)}",
+        "$STREAM_PATH?t=$good",
+        STREAM_PATH,
+    ]
+}
+
+test "the cable registers one route" {
+    let b = http.RouterBuilder.new()
+    routes(mut b)?
+    assert b.len() == 1
+}
+
+test "the cable's route answers under STREAM_PATH" {
+    let b = http.RouterBuilder.new()
+    routes(mut b)?
+    let router = b.compile()?
+    assert router.route_pattern(STREAM_ROUTE) == .Some(STREAM_PATH)
+}
+
+test "a signed stream opens an event stream" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        assert status_of(1, stream_path("posts"), "") == 200
+    }
+}
+
+test "an open stream is listed" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        assert Listeners.topics() == ["posts"]
+    }
+}
+
+test "an open stream is subscribed in the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        assert http.SseHub.subscriber_count("posts") == 1
+    }
+}
+
+test "the event stream sends a heartbeat every 15 seconds" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let heartbeat: u64 = match answer(stream_meta(1), stream_get(stream_path("posts"), "")) {
+            .Some(.Sse { config, .. }) => config.heartbeat_ms,
+            _ => 0,
+        }
+        assert heartbeat == 15_000
+    }
+}
+
+test "another route is not the cable's" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let meta = http.RequestMeta { conn_id: conn(1), route_id: 7 }
+        assert answer(meta, stream_get(stream_path("posts"), "")) is .None
+    }
+}
+
+test "a forged stream token answers 404" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        for target in forged_targets() {
+            assert status_of(1, target, "") == 404
+        }
+    }
+}
+
+test "a forged stream token lists nothing in the registry" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        for target in forged_targets() {
+            let _ = status_of(1, target, "Last-Event-ID: 1\r\n")
+        }
+        assert Listeners.topics().is_empty()
+    }
+}
+
+test "a forged stream token subscribes nothing in the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        for target in forged_targets() {
+            let _ = status_of(1, target, "")
+        }
+        assert http.SseHub.subscriber_count("posts") + http.SseHub.subscriber_count("admin") == 0
+    }
+}
+
+test "a forged stream token gets no frame from the pump" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "secret")?
+        for target in forged_targets() {
+            let _ = status_of(1, target, "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert drained().is_empty()
+    }
+}
+
+test "a stream past the registry's limit answers 503" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits { max_topics: 1 }) } {
+        let _ = open(1, "posts")
+        assert status_of(2, stream_path("comments"), "") == 503
+    }
+}
+
+test "a stream past the registry's limit is not subscribed in the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits { max_topics: 1 }) } {
+        let _ = open(1, "posts")
+        let _ = open(2, "comments")
+        assert http.SseHub.subscriber_count("comments") == 0
+    }
+}
+
+test "a stream the hub refuses answers 503" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_topics: 1 }), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        assert status_of(2, stream_path("comments"), "") == 503
+    }
+}
+
+test "a stream the hub refuses is not left in the registry" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_topics: 1 }), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        let _ = open(2, "comments")
+        assert Listeners.topics() == ["posts"]
+    }
+}
+
+test "a closed stream forgets its topics" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        forget(stream_meta(1))
+        assert Listeners.topics().is_empty()
+    }
+}
+
+test "a closed stream leaves the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = open(1, "posts")
+        forget(stream_meta(1))
+        assert http.SseHub.subscriber_count("posts") == 0
+    }
+}
+
+test "a stream that sends Last-Event-ID is in the topic's backlog" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 3\r\n")
+        assert Listeners.backlog("posts") == [(conn(1), 3)]
+    }
+}
+
+test "a Last-Event-ID that is not a number is ignored" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: abc\r\n")
+        assert Listeners.backlog("posts").is_empty()
+    }
+}
+
+test "a Last-Event-ID past u64 is ignored and the stream still opens" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        assert status_of(1, stream_path("posts"), "Last-Event-ID: 99999999999999999999999\r\n") == 200
+    }
+}
+
+test "a negative Last-Event-ID is ignored" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: -1\r\n")
+        assert Listeners.backlog("posts").is_empty()
+    }
+}
+
+// The pump.
+
+/// The topics `cursors` holds.
+priv fn cursor_topics(cursors: Cursors) -> Vec<str> {
+    let out: Vec<str> = []
+    for (t, _) in cursors.positions {
+        out.push(t.clone())
+    }
+    out
+}
+
+test "the pump starts a new topic from now" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "old")?
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert drained().is_empty()
+    }
+}
+
+test "the pump delivers new messages to the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a")?
+        publish_text("posts", "b")?
+        pump(mut cursors)
+        assert drained_data() == ["a", "b"]
+    }
+}
+
+test "a delivered message carries its cursor as the event id" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a")?
+        pump(mut cursors)
+        assert drained() == [(1u32, "1", "a")]
+    }
+}
+
+test "earlier frames of a batch carry the cursor before the batch" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "old")?
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a")?
+        publish_text("posts", "b")?
+        pump(mut cursors)
+        assert drained() == [(1u32, "1", "a"), (1u32, "3", "b")]
+    }
+}
+
+test "a message is delivered to every stream of its topic" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let _ = open(2, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a")?
+        pump(mut cursors)
+        assert drained().len() == 2
+    }
+}
+
+test "a message of a topic nobody listens to is not delivered" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("comments", "x")?
+        pump(mut cursors)
+        assert drained().is_empty()
+    }
+}
+
+test "a multi-line payload goes out as one frame's data" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "<turbo-stream>\n<template>x</template>\n</turbo-stream>")?
+        pump(mut cursors)
+        assert drained_data() == ["<turbo-stream>\n<template>x</template>\n</turbo-stream>"]
+    }
+}
+
+test "payload bytes that are not UTF-8 are replaced" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        PubSub.publish("posts", [0xff, 'a'])?
+        pump(mut cursors)
+        assert drained_data() == ["\u{fffd}a"]
+    }
+}
+
+test "a reconnecting stream receives its backlog" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 3\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert drained() == [(1u32, "3", "m4"), (1u32, "5", "m5")]
+    }
+}
+
+test "a stream that resumes does not get the same message twice" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "m1")?
+        let _ = status_of(2, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        pump(mut cursors)
+        assert drained() == [(1u32, "1", "m1"), (2u32, "1", "m1")]
+    }
+}
+
+test "a resumed stream gets later messages live" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        publish_text("posts", "m2")?
+        pump(mut cursors)
+        assert drained_data() == ["m2"]
+    }
+}
+
+test "a backlog serves at most 100 messages per stream per tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1_000 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 0u64..150 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert drained().len() == 100
+    }
+}
+
+test "a long backlog goes on at the next tick in order" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1_000 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 0u64..150 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        publish_text("posts", "late")?
+        pump(mut cursors)
+        let rest = drained_data()
+        assert rest.get_cloned(0) == .Some("m100") && rest.get_cloned(50) == .Some("late") && rest.len() == 51
+    }
+}
+
+test "a stream whose queue refuses a backlog message stays in the backlog at its cursor" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert Listeners.backlog("posts") == [(conn(1), 0)]
+    }
+}
+
+test "a stream whose queue refuses a backlog message does not rejoin the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert http.SseHub.subscriber_count("posts") == 0
+    }
+}
+
+/// The distinct connection slots among `frames`.
+priv fn slots_of(frames: Vec<(u32, str, str)>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (slot, _, _) in frames {
+        if !out.contains(slot) {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+test "at most 16 streams catch up per tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=20 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert slots_of(drained()).len() == 16
+    }
+}
+
+test "the streams left over catch up at the next tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=20 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let first = slots_of(drained())
+        pump(mut cursors)
+        let second = slots_of(drained())
+        let all = first.clone()
+        for s in second {
+            if !all.contains(s) { all.push(s) }
+        }
+        assert second.len() == 4 && all.len() == 20
+    }
+}
+
+test "a stream waiting for its turn gets no live message before its backlog" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=17 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        publish_text("posts", "m2")?
+        pump(mut cursors)
+        let to_17: Vec<str> = []
+        for (slot, _, data) in drained() {
+            if slot == 17 { to_17.push(data.clone()) }
+        }
+        assert to_17 == ["m1", "m2"]
+    }
+}
+
+test "a carriage return in a payload cannot write an SSE field" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a\rid: 9\r\nevent: x")?
+        pump(mut cursors)
+        let wire = std.bytes.Bytes.new()
+        for d in http.SseHub.drain_pending() {
+            http.sse_event(mut wire, d.frame.event, d.frame.id, d.frame.data)
+        }
+        let text = wire.to_str() ?? ""
+        assert !text.contains("\nid: 9") && !text.contains("\nevent: x") && !text.contains("\r")
+    }
+}
+
+test "a Last-Event-ID past the head gets later messages live" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 9\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "m2")?
+        pump(mut cursors)
+        assert drained_data() == ["m2"]
+    }
+}
+
+test "a topic the registry no longer lists is dropped from the cursors" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        forget(stream_meta(1))
+        pump(mut cursors)
+        assert cursor_topics(cursors).is_empty()
+    }
+}
+
+test "a listed topic keeps its cursor" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert cursor_topics(cursors) == ["posts"]
+    }
+}
+
+/// Pub/sub whose every operation on topic `broken` fails `Backend`; other topics are empty.
+priv layer Broken.PubSub: PubSub {
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        fail .Backend
+    }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { Error } {
+        if topic == "broken" { fail .Backend }
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        if topic == "broken" { fail .Backend }
+        0
+    }
+}
+
+/// What `Kept.Log` kept: level, target and fields.
+priv struct CableRecord {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service Kept {
+    fn records() -> Vec<CableRecord>
+}
+
+/// A log that keeps every record.
+priv layer Kept.Log: std.Log, Kept {
+    let kept: Shared<Mutex<Vec<CableRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = CableRecord { level, target: target.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<CableRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The records `Kept.Log` holds as `"<level> <target> k=v k=v"` lines.
+priv fn record_lines() -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for r in Kept.records() {
+        let line = "${std.text.show(r.level)} ${r.target}"
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}
+
+test "a pub/sub failure logs a warning on vein.cable" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Broken.PubSub, Kept.Log } {
+        let _ = open(1, "broken")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert record_lines() == ["Level.Warn vein.cable op=head topic=broken"]
+    }
+}
+
+test "the pump goes on past a topic whose pub/sub fails" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Broken.PubSub, Kept.Log } {
+        let _ = open(1, "broken")
+        let _ = open(2, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert cursor_topics(cursors) == ["posts"]
+    }
+}
+
+test "the pump logs one debug record per topic it delivered to" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, Kept.Log } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a")?
+        publish_text("posts", "b")?
+        pump(mut cursors)
+        assert record_lines() == ["Level.Debug vein.cable op=deliver topic=posts count=2"]
+    }
+}
+
+test "a tick with nothing to deliver logs nothing" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, Kept.Log } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert record_lines().is_empty()
+    }
+}
+
+// `PubSub.Db`'s trim warning; it lives here because `Kept.Log` is private to this file.
+test "a failed trim logs a warning on vein.cable" {
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), Kept.Log } {
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(9)] }] })
+        let _ = try store_message("posts", [1], 200)
+        assert record_lines() == ["Level.Warn vein.cable op=trim topic=posts"]
+    }
+}
