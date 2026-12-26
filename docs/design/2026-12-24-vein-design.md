@@ -344,7 +344,7 @@ blog/
   assets/                  stylesheets, scripts, images (sources)
   public/                  404.html, 409.html, 422.html, 500.html, robots.txt, built assets
   gen/                     generated Blood source (view functions, asset table, locale table); not committed
-  Dockerfile  config/deploy.yml  AGENTS.md  .gitignore
+  Dockerfile  .dockerignore  config/deploy.yml  .kamal/secrets  README.md  AGENTS.md  .gitignore
 ```
 
 Namespaces: models, controllers and jobs live in `namespace blog`; views live in
@@ -487,7 +487,7 @@ pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.ca
 
 The sketch omits the files route: the generated `Site.Root` also registers `PUT
 /vein/files/disk/{token}` with a 100 MiB `Spool` plan, which its `check_head` answers 404 before
-the body until direct uploads check the token there (Task 19; contracts 19).
+the body unless the token verifies, and 422 unless `Content-Length` is the token's size (contracts 19).
 `Site.Web` and the controllers do not change. The exchange path measured within the run-to-run
 spread of the plain `http.App` path (spike S4, rows a and f).
 
@@ -1124,7 +1124,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
-  never finished leaves a blob row with no bytes; clean-up is WP-43's.
+  never finished leaves a blob row with no bytes; clean-up is WP-43's. As built (Task 19): the disk
+  `PUT` is gated by its signed token before the body (`Site.Root.check_head`, `disk_upload_bytes`)
+  and counts against the 256 MiB in-flight bound (503 past it); `Blobs.Disk` writes through an
+  exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
+  one shared counter without `web.trusted_proxies`, per process with the memory cache);
+  `blob_from_signed` cannot check that the bytes exist, and an S3 direct upload is never sniffed.
 
 ### 9.13 `vein.cable`
 
@@ -1242,7 +1247,7 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 
 - `vein new` full apps get live updates and files by default: `vein.cable`, `vein.turbo` and
   `vein.storage`, `Site.Root` and `Site.Tick` with `tick_ms: .Some(100)`, `Files` mounted at
-  `/vein/files` (reads only until direct uploads, Task 19), Turbo and Stimulus written from the
+  `/vein/files` (reads and direct uploads, Task 19), Turbo and Stimulus written from the
   binary into `assets/vendor/` and pinned in the import map, `Blobs.Disk("storage")` and
   `Previewer.Tools("tmp")` (the app's `storage/` and `tmp/` are git-ignored), and the cable and
   storage tables as migrations 2 and 3 after the job queue's (W3-16, W3-19b; owner Q4). The
@@ -1359,9 +1364,10 @@ return JSON (W2B-5).
 
 ### 9.17 Deployment
 
-`vein new` writes a multi-stage Dockerfile (build with the pinned Blood toolchain and Clang; run
-on a small glibc base image with the binary, `public/`, and `tzdata`), a Kamal `deploy.yml`, and
-a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
+`vein new` writes a multi-stage Dockerfile (build and run on `debian:trixie-slim`, because Blood
+needs Clang 16 or newer; run as the non-root user `app` with the binary, `public/`, and `tzdata`),
+a `.dockerignore` that keeps `config/master.key` out of the build context, a Kamal `deploy.yml`,
+`.kamal/secrets` (references only, no values) and a `README.md`, and a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
 The generated config assumes a proxy terminates TLS (D2) and sets `force_tls` and trusted proxy
 addresses accordingly. The server compresses and caches static assets itself, so no accelerator
 proxy is required.
@@ -1371,11 +1377,21 @@ match, from the host guard and the TLS redirect, and is still answered with the 
 because Kamal's health probe reaches the app over plain HTTP with the container's address as
 `Host` (W3-26). The container runs `serve --prepare`, so the database is created and migrated
 before serving without a shell hook; the Dockerfile `CMD` stays an argument array (W3-11, C18).
-The Dockerfile and Kamal config set `VEIN_ENV=production` and install zone data. The real
-`docker build` of a generated app is allowed in WP-39 and at the checkpoint (owner Q8), first with
-a build context that carries the trunk's Vein as a local path source; if Docker cannot build that,
-the `--prepare` and `/up` checks are recorded blocked and run at the checkpoint against the
-published `v0.4.0` (PF-23).
+The Dockerfile and Kamal config set `VEIN_ENV=production` and install zone data.
+
+As built (Task 16): the real `docker build` of a generated app ran (owner Q8) with a build
+context carrying the branch's Vein as a local path source (PF-23), and found two template faults,
+both fixed: Debian 12's Clang 14 cannot build Blood (so both stages use Debian 13, with `lld`),
+and `config/credentials.enc`, which `vein` writes 0600, was unreadable by the app user (the image
+copies it `root:app` 0640: readable, never writable). The image owns only `db/`, `storage/` and
+`tmp/` to `app`, each on a volume where the app keeps state; the master key is in neither the
+image nor its history. `kamal-proxy` probes `/up` over plain HTTP and the app answers it for the
+container's address and for an unlisted host, while `/up/` and `/UP` stay refused. The request log
+hides the token of a `/vein/files/...` path and the cable stream's `s` parameter. Production
+`config/app.toml` sets `web.trusted_proxies` to Docker's network range, but `vein.web` does not
+match it against the peer (upstream gives the app none, P78): the app's port must be reachable
+only through kamal-proxy, which Kamal's defaults give, and `serve` logs a `Warn` at start
+otherwise; CIDR matching is WP-43's.
 
 ### 9.18 API-only apps
 
@@ -1475,8 +1491,10 @@ connection (F10). Version 1 behaviour:
   the intended scaling path: it needs no shared-state changes and no `shareable` seams. On
   macOS the kernel sends every new connection to one process, so on a Mac `--workers` adds
   nothing (spike S4: 20 of 20 new connections, and every request of each multi-process run,
-  went to one process). Whether Linux spreads the connections is unmeasured; WP-23 measures it
-  on Linux before `--workers` is documented as the scaling path (ruling P41).
+  went to one process). On Linux the kernel spreads them: with 4 workers, 200 new connections
+  gave 38 to 59 per worker in three runs (even is 50; Docker on Linux 7.3, Task 16, ruling P41).
+  A worker that exits by itself stops the others and `serve` fails `IoError` `Other { code:
+  ESRCH }`; the log names each worker's pid and exit status.
 - A job worker process runs one job at a time; `<app> jobs work --workers N` starts N
   processes. The queue's fenced claims make that safe (spike S4: two processes over one SQLite
   file claimed 1,000 rows, each exactly once, with no busy failures).
