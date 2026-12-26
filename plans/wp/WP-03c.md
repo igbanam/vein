@@ -245,6 +245,39 @@ bytes; the anonymous page has none and shows the sign-in link). A stdlib-only cl
 Not run here: the client script's reconnect after a restart, its resubscription and ping/pong in a
 browser (manual check section 6).
 
+## Fix round 1 (review: Changes needed, 1 Important)
+
+Ruling 17-firefox (lead): `plans/wp/manual-checks-0.4.0.md` says how to get Firefox (`brew install
+--cask firefox`) and that Chrome plus Safari is an accepted alternative if the owner prefers — the
+check needs two engines and Firefox is absent here — cost if wrong: none.
+
+Ruling 17-length (lead): a post whose broadcast would pass the cable's 64 KiB limit is refused with
+422, not a 500 from the rolled-back transaction. As built, the rule is on `PostDraft.title`
+(`max: 10000`, `MOST_TITLE_BYTES`; `PostPatch` checks the same with `errors.length`), not on `body`
+as the review wrote: the broadcast is the list item `views.posts.post`, which holds the title and
+not the body, so a body rule would not bound it. Margin: escaping at most sextuples a byte, so
+10,000 bytes stay under 65,536 with the stream markup; pinned by titles of 10,000 `"` and 10,000
+`&` being stored and broadcast, 10,001 bytes refused as `Invalid` (create and patch) and as 422
+through the form. The rollback tests now drive the transaction body directly
+(`create_unchecked`), since the check refuses such a draft before it — cost if wrong: a 10,001-byte
+title is refused.
+
+Ruling 17-previews (lead): the example's Dockerfile installs `ffmpeg` and `poppler-utils` in the
+runtime stage (Debian puts them in `/usr/bin`, one of `Previewer.Tools`' four folders), with a
+line in `examples/blog/README.md` saying why; the generated README for other apps is the exit
+sweep's — cost if wrong: a larger image.
+
+Ruling (lead): `db/seeds.blood` says the development guard must stay if the file is copied into a
+real app; its test stays.
+
+Ruling (lead): the posts' create, update and destroy actions are intentionally open to anonymous
+callers — the example stays simple; authentication protects the comments, through the channel's
+`subscribed` (deny by default) and the identity token only a signed-in reader's page carries —
+cost if wrong: anyone can write posts in the example (never deployed as is).
+
+Ruling (lead): F1, F4 and the three framework hand-offs below are fixed by Task 21 in the
+framework; this task does not work around them further.
+
 ## Hand-offs opened
 
 - `vein.view` (WP-25's seam, wave 4): `Form.file_field(f, field, attrs: Vec<(str, str)> = [])`, so a

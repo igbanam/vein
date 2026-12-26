@@ -43,8 +43,12 @@ Use `~/.blood/toolchains/v0.0.23` first on `PATH` in every terminal:
    `crypto.subtle`, which the upload script needs, exists only in a secure context, and
    `http://localhost` is one).
 
-Run sections 1 to 6 in Chrome, then again in Firefox (Firefox was not installed on the machine
-Task 17 ran on, so neither browser check was run by an agent).
+Run sections 1 to 6 in Chrome, then again in Firefox. Firefox was not installed on the machine
+Task 17 ran on (so neither browser check was run by an agent): install it with
+`brew install --cask firefox`. If you prefer not to install it, Chrome plus Safari is an accepted
+alternative (ruling 17-firefox): run the sections in Safari instead and record "Safari" with its
+version (Safari → About Safari); in Safari turn on the developer tools first (Settings → Advanced
+→ "Show features for web developers").
 
 ## 1. The live index (Turbo Streams over SSE; rulings W3-4, W3-5, W3-23)
 
