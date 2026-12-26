@@ -52,9 +52,18 @@ priv fn tiny_png() -> Vec<u8> {
     ]
 }
 
-/// A draft too large to broadcast: its title alone is over the cable's 64 KiB message limit.
+/// A draft too large to broadcast: its title alone is over the cable's 64 KiB message limit (and
+/// over `MOST_TITLE_BYTES`, so `Post.create` refuses it before its transaction).
 priv fn unsendable_draft() -> PostDraft {
     PostDraft { title: "x".repeat(70_000), body: "Body text" }
+}
+
+/// `Post.create`'s transaction without the check before it: the one way left to make its
+/// broadcast fail, so the rollback stays pinned.
+priv fn create_unchecked(draft: PostDraft, cover: Option<vein.storage.Blob>) needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let _ = sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), cover.clone())? }
+    }?
 }
 
 test "creating a post leaves one vein_cable_messages row" {
@@ -81,17 +90,48 @@ test "an invalid post broadcasts nothing" {
     }
 }
 
+test "a title over 10,000 bytes is refused as invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        assert (try Post.create(PostDraft { title: "x".repeat(10_001), body: "Body text" })) is .Err(.Invalid(_))
+    }
+}
+
+test "a title of 10,000 double quotes is stored and broadcast" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = Post.create(PostDraft { title: "\"".repeat(10_000), body: "Body text" })?
+        assert broadcasts_on_posts()? == 1
+    }
+}
+
+test "a title of 10,000 ampersands is stored and broadcast" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = Post.create(PostDraft { title: "&".repeat(10_000), body: "Body text" })?
+        assert broadcasts_on_posts()? == 1
+    }
+}
+
+test "a patch to a title over 10,000 bytes is refused as invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        assert (try Post.patch(post, PostPatch { title: .Set("x".repeat(10_001)) })) is .Err(.Invalid(_))
+    }
+}
+
 test "a post whose broadcast cannot be sent is refused" {
     provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
         let _ = vein.record.migrate(migrations())?
-        assert (try Post.create(unsendable_draft())) is .Err(.Database(_))
+        assert (try create_unchecked(unsendable_draft(), .None)).is_err()
     }
 }
 
 test "a post whose broadcast cannot be sent is not stored" {
     provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = try Post.create(unsendable_draft())
+        let _ = try create_unchecked(unsendable_draft(), .None)
         assert Post.all().count()? == 0
     }
 }
@@ -117,7 +157,7 @@ test "a post whose broadcast cannot be sent links no cover" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
         let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
-        let _ = try Post.create(unsendable_draft(), .Some(blob))
+        let _ = try create_unchecked(unsendable_draft(), .Some(blob))
         assert vein.storage.attached(COVER_RECORD, 1, COVER_NAME)?.len() == 0
     }
 }
