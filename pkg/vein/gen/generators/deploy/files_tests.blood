@@ -35,9 +35,11 @@ priv const FULL_SQLITE_DOCKERFILE: str = r#"# The image of blog (design 9.17): b
 # Run `vein build` before `docker build`: the image copies gen/.
 # The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
 
-FROM debian:bookworm-slim AS build
+# Debian 13: Blood needs Clang 16 or newer (Debian 12 ships 14). Both stages use one release, so
+# the binary finds the glibc it was built against.
+FROM debian:trixie-slim AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang lld git \
  && rm -rf /var/lib/apt/lists/*
 # Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
 # pins, asked for that version (with no version it installs the latest release).
@@ -56,7 +58,7 @@ RUN blood pkg fetch
 # BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
 RUN blood build blog.main --release -o /app/bin/blog
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata \
@@ -89,9 +91,11 @@ priv const API_POSTGRESQL_DOCKERFILE: str = r#"# The image of blog (design 9.17)
 #
 # The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
 
-FROM debian:bookworm-slim AS build
+# Debian 13: Blood needs Clang 16 or newer (Debian 12 ships 14). Both stages use one release, so
+# the binary finds the glibc it was built against.
+FROM debian:trixie-slim AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang lld git \
  && rm -rf /var/lib/apt/lists/*
 # Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
 # pins, asked for that version (with no version it installs the latest release).
@@ -109,7 +113,7 @@ RUN blood pkg fetch
 # BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
 RUN blood build blog.main --release -o /app/bin/blog
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata \
@@ -246,12 +250,41 @@ test "an api app's kamal secrets are a full app's" {
     assert deploy_text(.Sqlite, true, ".kamal/secrets") == SQLITE_KAMAL_SECRETS
 }
 
-test "the deploy files are the dockerfile, the kamal configuration and secrets, and the readme" {
+test "the deploy files are the dockerfile and its ignore file, the kamal configuration and secrets, and the readme" {
     let paths: Vec<str> = []
     for f in deploy_files("blog", .Sqlite, deploy_source(), false) {
         paths.push(f.path.clone())
     }
-    assert paths == ["Dockerfile", "config/deploy.yml", ".kamal/secrets", "README.md"]
+    assert paths == ["Dockerfile", ".dockerignore", "config/deploy.yml", ".kamal/secrets", "README.md"]
+}
+
+priv const DOCKERIGNORE: str = r#"# What `docker build` never sends to the builder: the master key and the other secrets, local
+# databases and uploads, build output and Blood's store. The Dockerfile copies what the image needs.
+/config/master.key
+/.env*
+/.kamal/
+/.git/
+/.blood/
+/.vein/
+/blood-out
+/blog
+*.db
+*.db-wal
+*.db-shm
+/storage/
+/tmp/
+"#
+
+test "the docker ignore file is the golden text" {
+    assert deploy_text(.Sqlite, false, ".dockerignore") == DOCKERIGNORE
+}
+
+test "an api app's docker ignore file is a full app's" {
+    assert deploy_text(.Postgresql, true, ".dockerignore") == DOCKERIGNORE
+}
+
+test "the docker ignore file keeps the master key out of the build" {
+    assert lines_equal(deploy_text(.Sqlite, false, ".dockerignore"), "/config/master.key") == 1
 }
 
 test "no deploy file holds anything shaped like a master key" {
@@ -297,6 +330,13 @@ test "the container serves with prepare on every address at port 3000" {
     let cmd = "CMD [\"./blog\", \"serve\", \"--prepare\", \"--addr\", \"0.0.0.0\", \"--port\", \"3000\"]"
     assert lines_equal(deploy_text(.Sqlite, false, "Dockerfile"), cmd) == 1
     assert lines_equal(deploy_text(.Postgresql, true, "Dockerfile"), cmd) == 1
+}
+
+test "both stages build and run on debian 13, whose clang blood accepts" {
+    let text = deploy_text(.Sqlite, false, "Dockerfile")
+    assert lines_equal(text, "FROM debian:trixie-slim AS build") == 1
+    assert lines_equal(text, "FROM debian:trixie-slim") == 1
+    assert !text.contains("bookworm")
 }
 
 test "the container runs as its own user" {
