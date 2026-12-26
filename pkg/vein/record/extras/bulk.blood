@@ -1,21 +1,248 @@
 namespace vein.record
 
+// The most bound values one bulk statement carries (ruling W3-12): SQLite's historical default
+// limit, so a statement fits every engine Vein runs on.
+priv const BULK_BINDS: u64 = 999
+
 /// Validates every draft, then inserts them all in one statement; answers how many rows were
 /// inserted. One invalid draft fails `Invalid` and inserts nothing (ruling W3-12).
-// pending: WP-37
+///
+/// Every draft is validated before anything is written; the first invalid one answers
+/// `Invalid(errors)` with its errors. A draft that lists `id`, `created_at`, `updated_at` or
+/// `lock_version` is `Database(.Usage)`, as in `create`. The clock is read once: with
+/// timestamps every row gets that `created_at` and `updated_at`; with a lock every row starts at
+/// `lock_version` 0. Rows go through `sql.insert_many_chunked` in statements of at most 999
+/// bound values; more than one statement runs in one transaction (a savepoint inside the
+/// caller's), so a failing statement writes nothing. No drafts answer 0 without a statement. A
+/// unique violation is `Database(.UniqueViolation)` (no per-field `Taken`, unlike `create`).
+/// Like `create`, it does not call `vein.model.Normalize` (the bound has none): normalise the
+/// drafts first.
 pub fn insert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>) -> u64
     needs { sql.Db, std.sys.Clock } fails { Error }
 {
-    assert false
-    0
+    let rows = bulk_rows<T, D>(drafts)?
+    if rows.values.is_empty() {
+        return 0
+    }
+    let changed = sql.insert_many_chunked(sql.Table.table_name<T>(), rows.columns, rows.values, BULK_BINDS, |row, out| bulk_encode(row, mut out)) catch {
+        e => fail Error.Database(e)
+    }
+    bulk_count(changed)?
 }
 
 /// As `insert_all`, but a row whose `unique_by` columns match an existing row updates it instead
 /// (ruling W3-12).
-// pending: WP-37
+///
+/// Each chunk of at most 999 bound values is one `INSERT INTO "t" (...) VALUES (...), ... ON
+/// CONFLICT ("<unique_by>", ...) DO UPDATE SET "<column>" = excluded."<column>", ...` over every
+/// draft column that is not in `unique_by`, then `"updated_at" = excluded."updated_at"` with
+/// timestamps and `"lock_version" = "t"."lock_version" + 1` with a lock. `created_at` is never
+/// overwritten, and an updated row's version moves on so a stale `patch` of it is `Stale`. With
+/// nothing to set the conflict is `DO NOTHING`. `unique_by` must name the columns of a unique
+/// index or primary key of the table (the database refuses the statement otherwise).
+///
+/// An empty `unique_by` is `Invalid` (`unique_by: Blank`) and writes nothing; a `unique_by`
+/// column that is not one of the draft's columns is `Database(.Usage)`. Validation, managed
+/// columns, the one clock read, transactions and the count are as in `insert_all`; the count is
+/// what the database reports for inserted and updated rows together.
 pub fn upsert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>, unique_by: [str]) -> u64
     needs { sql.Db, std.sys.Clock } fails { Error }
 {
-    assert false
-    0
+    if unique_by.is_empty() {
+        let errors = vein.model.Errors.new()
+        errors.insert("unique_by", .Blank)
+        fail Error.Invalid(errors)
+    }
+    let columns: Vec<str> = Draft.columns<D>()
+    for key in unique_by {
+        if !columns.contains(key) {
+            fail Error.Database(sql.Error.Usage)
+        }
+    }
+    let rows = bulk_rows<T, D>(drafts)?
+    if rows.values.is_empty() {
+        return 0
+    }
+    let width = rows.columns.len()
+    if width == 0 || width > BULK_BINDS {
+        fail Error.Database(sql.Error.Usage)
+    }
+    let per_chunk = BULK_BINDS / width
+    let statements: Vec<sql.Query> = []
+    let start: u64 = 0
+    while start < rows.values.len() {
+        let end = std.num.min(start.saturating_add(per_chunk), rows.values.len())
+        statements.push(render_upsert<T>(rows.columns, rows.values, start, end, unique_by))
+        start = end
+    }
+    if statements.len() == 1 {
+        return db_value(try bulk_run(statements))?
+    }
+    db_value(try bulk_run_in_tx(statements))?
+}
+
+// `bulk_run` inside one write transaction (a savepoint inside the caller's).
+priv fn bulk_run_in_tx(statements: [sql.Query]) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { bulk_run(statements)? }
+    }?
+}
+
+// The columns every row writes (the draft's, then the managed ones) and one value list per draft,
+// after every draft validated.
+priv struct BulkRows {
+    columns: Vec<str>
+    values: Vec<Vec<sql.Val>>
+}
+
+// Validates every draft (the first failure is `Invalid`), refuses managed draft columns, reads the
+// clock once and appends the managed values to every row.
+priv fn bulk_rows<T: Model + sql.Table, D: Draft + vein.model.Validate>(drafts: [D]) -> BulkRows
+    needs { std.sys.Clock } fails { Error }
+{
+    for d in drafts {
+        validated(d)?
+    }
+    let columns: Vec<str> = Draft.columns<D>()
+    for c in columns {
+        if is_managed(c) {
+            fail Error.Database(sql.Error.Usage)
+        }
+    }
+    let timestamps = Model.has_timestamps<T>()
+    let lock = Model.has_lock<T>()
+    let now = if timestamps && !drafts.is_empty() { Time.now().ns } else { 0 }
+    let values: Vec<Vec<sql.Val>> = []
+    for d in drafts {
+        let row: Vec<sql.Val> = db_value(try Draft.values(d))?
+        if timestamps {
+            row.push(sql.Val.Int(now))
+            row.push(sql.Val.Int(now))
+        }
+        if lock {
+            row.push(sql.Val.Int(0))
+        }
+        values.push(row)
+    }
+    if timestamps {
+        columns.push("created_at")
+        columns.push("updated_at")
+    }
+    if lock {
+        columns.push("lock_version")
+    }
+    BulkRows { columns, values }
+}
+
+// Copies one row's values into the statement's row buffer.
+priv fn bulk_encode(row: [sql.Val], mut out: Vec<sql.Val>) {
+    for v in row {
+        out.push(v.clone())
+    }
+}
+
+// A row count the database reported, as `u64`; a negative count is `Database(.Internal)`.
+priv fn bulk_count(changed: i64) -> u64 fails { Error } {
+    if changed < 0 {
+        fail Error.Database(sql.Error.Internal)
+    }
+    changed.to_u64()
+}
+
+// Runs each statement in order; answers the rows they changed together.
+priv fn bulk_run(statements: [sql.Query]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let total: u64 = 0
+    for q in statements {
+        let changed = q.exec()?
+        if changed > 0 {
+            total = total.saturating_add(changed.to_u64())
+        }
+    }
+    total
+}
+
+// One upsert statement over `values[start..end]`.
+priv fn render_upsert<T: Model + sql.Table>(columns: [str], values: [Vec<sql.Val>], start: u64, end: u64, unique_by: [str]) -> sql.Query {
+    let table = sql.Table.table_name<T>()
+    let b = sql.begin((end - start).saturating_mul(columns.len()), 128)
+    b.lit("INSERT INTO ")
+    b.push_ident(table)
+    b.lit(" (")
+    let first = true
+    for c in columns {
+        if !first { b.lit(", ") }
+        b.push_ident(c)
+        first = false
+    }
+    b.lit(") VALUES ")
+    for at in start..end {
+        if at > start { b.lit(", ") }
+        b.lit("(")
+        let first_value = true
+        for v in values[at] {
+            if !first_value { b.lit(", ") }
+            b.push_val(v.clone())
+            first_value = false
+        }
+        b.lit(")")
+    }
+    b.lit(" ON CONFLICT (")
+    first = true
+    for key in unique_by {
+        if !first { b.lit(", ") }
+        b.push_ident(key)
+        first = false
+    }
+    b.lit(")")
+    let sets: Vec<str> = []
+    for c in columns {
+        if !upsert_is_key(unique_by, c) && !is_managed(c) {
+            sets.push(c.clone())
+        }
+    }
+    let timestamps = Model.has_timestamps<T>()
+    let lock = Model.has_lock<T>()
+    if sets.is_empty() && !timestamps && !lock {
+        b.lit(" DO NOTHING")
+        return b.finish()
+    }
+    b.lit(" DO UPDATE SET ")
+    first = true
+    for c in sets {
+        if !first { b.lit(", ") }
+        upsert_excluded(mut b, c)
+        first = false
+    }
+    if timestamps {
+        if !first { b.lit(", ") }
+        upsert_excluded(mut b, "updated_at")
+        first = false
+    }
+    if lock {
+        if !first { b.lit(", ") }
+        b.push_ident("lock_version")
+        b.lit(" = ")
+        b.push_ident(table)
+        b.lit(".")
+        b.push_ident("lock_version")
+        b.lit(" + 1")
+    }
+    b.finish()
+}
+
+// Whether `column` is one of the conflict keys.
+priv fn upsert_is_key(unique_by: [str], column: str) -> bool {
+    for key in unique_by {
+        if key == column {
+            return true
+        }
+    }
+    false
+}
+
+// `"column" = excluded."column"`.
+priv fn upsert_excluded(mut b: sql.QueryBuilder, column: str) {
+    b.push_ident(column)
+    b.lit(" = excluded.")
+    b.push_ident(column)
 }

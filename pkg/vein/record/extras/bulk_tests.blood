@@ -1,0 +1,200 @@
+namespace vein.record
+
+priv fn bulk_draft(title: str, slug: str) -> ArticleDraft {
+    ArticleDraft { title: title.clone(), slug: slug.clone(), views: 0 }
+}
+
+// A draft that lists a managed column.
+@derive(vein.record.Draft, vein.model.Validate)
+priv struct BulkStampedDraft {
+    pub title: str
+    pub slug: str
+    pub views: i64
+    pub created_at: Time
+}
+
+priv fn bulk_count_rows() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag("SELECT count(*) FROM articles").scalar<i64>()?
+}
+
+test "insert_all inserts every draft and answers the count" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        assert insert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("B", "b")])? == 2
+    }
+}
+
+test "insert_all stamps every row with one clock read" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _ = insert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("B", "b")])?
+        let rows = all<Article>().load()?
+        assert rows.len() == 2
+        for r in rows {
+            assert r.created_at.ns == 100_000_000_000
+            assert r.updated_at.ns == 100_000_000_000
+            assert r.lock_version == 0
+        }
+    }
+}
+
+test "insert_all with one invalid draft is invalid" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try insert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("", "b")])
+        assert r.err() is .Some(.Invalid(_))
+    }
+}
+
+test "insert_all with one invalid draft writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = try insert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("", "b")])
+        assert bulk_count_rows()? == 0
+    }
+}
+
+test "insert_all refuses a draft that lists a managed column" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try insert_all<Article, BulkStampedDraft>([BulkStampedDraft { title: "A", slug: "a", views: 0, created_at: Time { ns: 1 } }])
+        assert r.err() is .Some(.Database(sql.Error.Usage))
+    }
+}
+
+test "insert_all of no drafts sends no statement" {
+    provide { std.sys.Clock.Test, sql.Recorder(.Sqlite) } {
+        assert insert_all<Article, ArticleDraft>([])? == 0
+        assert sql.RecorderCtrl.calls().is_empty()
+    }
+}
+
+test "insert_all of a duplicate key is a unique violation and writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try insert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("B", "a")])
+        assert r.err() is .Some(.Database(sql.Error.UniqueViolation))
+        assert bulk_count_rows()? == 0
+    }
+}
+
+// 400 drafts: 6 columns each, so more than one statement of at most 999 values.
+priv fn bulk_many() -> Vec<ArticleDraft> {
+    let out: Vec<ArticleDraft> = []
+    for i in 0..400 {
+        out.push(bulk_draft("T", "s${i}"))
+    }
+    out
+}
+
+test "insert_all of more drafts than one statement holds inserts them all" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        assert insert_all<Article, ArticleDraft>(bulk_many())? == 400
+        assert bulk_count_rows()? == 400
+    }
+}
+
+test "insert_all of many drafts writes nothing when a later statement fails" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let drafts = bulk_many()
+        drafts.push(bulk_draft("T", "s0"))
+        let _ = try insert_all<Article, ArticleDraft>(drafts)
+        assert bulk_count_rows()? == 0
+    }
+}
+
+test "upsert_all inserts rows with new keys" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = upsert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("B", "b")], ["slug"])?
+        assert bulk_count_rows()? == 2
+    }
+}
+
+test "upsert_all updates the row whose key matches" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = insert_all<Article, ArticleDraft>([bulk_draft("Old", "a")])?
+        let _ = upsert_all<Article, ArticleDraft>([bulk_draft("New", "a")], ["slug"])?
+        let rows = all<Article>().load()?
+        assert rows.len() == 1
+        assert rows[0].title == "New"
+    }
+}
+
+test "upsert_all keeps created_at and moves updated_at" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _ = insert_all<Article, ArticleDraft>([bulk_draft("Old", "a")])?
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        let _ = upsert_all<Article, ArticleDraft>([bulk_draft("New", "a")], ["slug"])?
+        let row = all<Article>().first()? ?? fail Error.NotFound
+        assert row.created_at.ns == 100_000_000_000
+        assert row.updated_at.ns == 150_000_000_000
+    }
+}
+
+test "upsert_all moves the lock version of an updated row" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = insert_all<Article, ArticleDraft>([bulk_draft("Old", "a")])?
+        let _ = upsert_all<Article, ArticleDraft>([bulk_draft("New", "a")], ["slug"])?
+        let row = all<Article>().first()? ?? fail Error.NotFound
+        assert row.lock_version == 1
+    }
+}
+
+test "a patch of a row read before an upsert is stale" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = insert_all<Article, ArticleDraft>([bulk_draft("Old", "a")])?
+        let before = all<Article>().first()? ?? fail Error.NotFound
+        let _ = upsert_all<Article, ArticleDraft>([bulk_draft("New", "a")], ["slug"])?
+        assert (try patch(before, ArticlePatch { title: .Set("Mine") })).err() is .Some(.Stale)
+    }
+}
+
+test "upsert_all with an empty unique_by is invalid" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try upsert_all<Article, ArticleDraft>([bulk_draft("A", "a")], [])
+        assert r.err() is .Some(.Invalid(_))
+    }
+}
+
+test "upsert_all with an empty unique_by writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = try upsert_all<Article, ArticleDraft>([bulk_draft("A", "a")], [])
+        assert bulk_count_rows()? == 0
+    }
+}
+
+test "upsert_all with a unique_by the draft does not write is a usage error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try upsert_all<Article, ArticleDraft>([bulk_draft("A", "a")], ["slug\" = 1; --"])
+        assert r.err() is .Some(.Database(sql.Error.Usage))
+    }
+}
+
+test "upsert_all with one invalid draft writes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let r = try upsert_all<Article, ArticleDraft>([bulk_draft("A", "a"), bulk_draft("", "b")], ["slug"])
+        assert r.err() is .Some(.Invalid(_))
+        assert bulk_count_rows()? == 0
+    }
+}
+
+test "upsert_all of more drafts than one statement holds writes them all" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _ = upsert_all<Article, ArticleDraft>(bulk_many(), ["slug"])?
+        assert bulk_count_rows()? == 400
+    }
+}
