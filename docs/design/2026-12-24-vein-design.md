@@ -715,12 +715,30 @@ inside a tag, inside a double-quoted attribute value, inside `script` or `style`
 
 | Hole position | Behaviour |
 |---|---|
-| Element text | `str` and numbers are entity-escaped. `html.Html` is inserted as is. |
-| Double-quoted attribute value | Entity-escaped, `html.Html` included. In a URL attribute (`href`, `src`, `action`, ..., also `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase`, `manifest`) the value must be relative or use `http`, `https` or `mailto`; `tel:` and every other scheme are refused. |
+| Element text | `str` and numbers are entity-escaped. `html.Html` is inserted as is, once it passes the self-check. |
+| Double-quoted attribute value | Entity-escaped, `html.Html` included. In a URL attribute (`href`, `src`, `action`, ..., also `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase`, `manifest`) the value must be relative or use `http`, `https` or `mailto`; `tel:` and every other scheme are refused. `srcset`, `imagesrcset` and `ping` are URL lists: every URL in them is checked (W2D-3). |
 | Values that run or load code: `on…` attributes, `srcdoc`; `script` `src`/`href`, `base` `href`, `object` `data`, `embed` `src`, `iframe`/`frame` `src`, `link` `href`, `meta` `content`, SVG animation `to`/`from`/`values`/`by` | Refused (rulings W1-7, W1-8, W1-11). Helpers in `vein.view` and `vein.assets` build these tags. |
 | Anywhere else (unquoted attribute, tag name, attribute name, `script`, `style`) | Refused: nothing is written for the hole. |
 
-The URL check applies to every hole of a URL value until its scheme is decided; when literal text or a hole decides a disallowed scheme, every hole byte of that value is dropped (W1-8). Inside `svg` and `math`, `title` and `textarea` are ordinary elements. Holes in a `style` attribute are only escaped, and protocol-relative URLs pass the check; both are documented limits.
+The URL check applies to every hole of a URL value until its scheme is decided; when literal text or a hole decides a disallowed scheme, every hole byte of that value is dropped (W1-8). Since wave 2d the check reads the value as a browser would (ruling W2D-3):
+
+- It decides on the whole value so far, literal text and holes together, with character
+  references decoded (`html.decode_entities_in(…, .Attribute)`). So a hole cannot finish a
+  reference that literal text began: `href="&${x}"` with `x` = `#x6a;avascript:…`, or
+  `javascript&${x}` with `x` = `colon;…`, is refused. This closes a gap that predates wave 2d.
+- While the scheme is undecided, a hole is refused when the value so far, with the hole, ends in
+  an unterminated character reference (`&` followed only by ASCII letters, digits and `#`),
+  because the literal text after it may close the reference (`javascript&${"colon"};…`).
+- In `srcset`, `imagesrcset` and `ping`, white space or `,` starts the next URL, and every URL is
+  checked, not only the first. `srcset` became a URL attribute in wave 2d. A URL in such a list
+  whose path holds `,` or white space followed by `word:` is refused; descriptors (`2x`, `100w`)
+  pass.
+
+Every hole that upstream renders writes U+0000 as U+FFFD, as a browser reads it in text and in
+attribute values (ruling W2D-4). `vein.view.simple_format` does the same. The attribute values
+that `vein.view` helpers write themselves (`html.escape_attr`) keep U+0000 as it is.
+
+Inside `svg` and `math`, `title` and `textarea` are ordinary elements. Holes in a `style` attribute are only escaped, and protocol-relative URLs pass the check; both are documented limits.
 
 A refusal is a template bug, not a data condition, because hole positions are fixed by the
 literal text. The same state machine is exposed as a pure audit function, and `vein check` runs
@@ -1200,9 +1218,28 @@ exists for free, for service-to-service calls and for tests.
   custom `html.Render` impls, `namespace html`, and a bare `html"..."` or `html.strict"..."`
   (rulings P61, H13, H13a).
   - Opting out: a flagged line passes when it ends with `// vein:trusted <reason>`. The reason
-    is required. The comment also works inside a `.vein` code tag. `vein check` prints how many
-    lines were accepted this way, and a `// vein:trusted` with no reason is itself a finding
-    (H19).
+    is required. The comment also works inside a `.vein` code tag. A `// vein:trusted` with no
+    reason is itself a finding (H19).
+  - The marker counts only when its `//` is the last `//` on the line, ` vein:trusted` follows
+    it and then the line end, a space or a tab, and an even number of unescaped `"` precede it,
+    so it is never inside a string literal. In a code tag the marker ends at `%>`, and the
+    template compiler cuts it from the emitted code (contracts 27). `vein check` uses the same
+    rule, prints `path:line: reason` for every accepted marker, then their count (H20).
+  - What the scan reads: every `.blood` file outside `gen/` except the app's root
+    `package.blood` (a manifest is data, and a path such as `"pkg/vein/html"` would read as a
+    bare `html"`; a nested `package.blood` is read), and each line of code inside the `<%= %>`
+    and `<% %>` tags of every template under `app/views`. A line whose first non-blank text is
+    `//` is skipped.
+  - How it matches: as text, not as a parse. `html.build`, `html.begin` and `with_buffer` match
+    without a following `(`, because Blood's trailing-closure call (`html.build { b => … }`) has
+    none. A bare `html"` or `html.strict` counts only when the byte before it is not `.`, `"` or
+    an identifier byte, so `vein.html"…"` and the string `"html"` are not findings.
+  - Its boundary: the scan is a lint for the app's own author, not a security boundary. The
+    typed gate is (`html.Html` is sealed; only the flagged items mint it). The template tag
+    reader knows only `"` strings: a raw string, a char literal, a `"""` block or a `${}` hole
+    can make the scan end a tag somewhere other than where the compiler does, and so hide code
+    from it (a test pins one such case: `%>` inside `r#"…"#`). A `//` line inside a multi-line string is
+    skipped as a comment. Only the author of the code can write either, against their own check.
 - SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
   non-literal input are flagged.
 - Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.
