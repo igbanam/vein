@@ -74,3 +74,7 @@ PostgreSQL:
 ```sql
 ALTER TABLE articles ALTER COLUMN created_at TYPE BIGINT USING created_at::BIGINT;
 ```
+
+## Known limits
+
+Adapter layers in a foreign namespace are refused in fetched packages (Blood 0.0.23) → Task 20 (lead) renames them per spike S14; until then generated apps send no mail in production. (Remove this section if Task 20 lands before the release.)
