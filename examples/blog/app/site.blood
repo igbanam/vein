@@ -11,6 +11,19 @@ pub service Site {
     @http.mount(path: "/")
     fn home(mut r: http.At<Home.Http.Routes>) -> http.Response
 
+    /// The app's stored files (`vein.storage.Files`): what a signed path names (design 9.12).
+    @http.mount(path: "/vein/files")
+    fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response
+    /// The mail previews (`app/mailers/previews.blood`), only while `web.diagnostics` is on.
+    @http.mount(path: "/vein/mail")
+    fn mail(mut r: http.At<MailPreviews.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/session")
+    fn session(mut r: http.At<Sessions.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/passwords")
+    fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response
+
     @http.mount(path: "/posts")
     fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response
 
@@ -20,12 +33,37 @@ pub service Site {
 pub layer Site.Live: Site
     needs {
         Home,
+        MailPreviews,
+        vein.storage.Files, vein.web.Current, vein.cache.Store,
+        Sessions,
+        Passwords,
         Posts,
         // vein:site-needs
     }
 {
     fn up() -> http.Response { http.Response.text(200, "ok\n") }
     fn home(mut r: http.At<Home.Http.Routes>) -> http.Response { Home.Http.handle(mut r) }
+
+    // The files answer reads and the two steps of a direct upload (`POST /vein/files/direct_uploads`,
+    // `PUT /vein/files/disk/{token}`; their routes take no other path). Every other method answers
+    // 404. Both writes pass through the visit, so they need the session's CSRF token. Each request
+    // for an upload target records a blob row, so a client may ask for `UPLOAD_TARGETS_PER_HOUR` an
+    // hour (429 with `Retry-After` past it; counted in the cache by client address).
+    fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response {
+        match r.method() {
+            .Get | .Head | .Put => vein.storage.Files.Http.handle(mut r),
+            .Post => match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
+                .Ok(_) => vein.storage.Files.Http.handle(mut r),
+                .Err(http.Answered { answer }) => answer,
+            },
+            _ => http.Response.status(404),
+        }
+    }
+    fn mail(mut r: http.At<MailPreviews.Http.Routes>) -> http.Response { MailPreviews.Http.handle(mut r) }
+
+    fn session(mut r: http.At<Sessions.Http.Routes>) -> http.Response { Sessions.Http.handle(mut r) }
+
+    fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response { Passwords.Http.handle(mut r) }
 
     fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response { Posts.Http.handle(mut r) }
 
@@ -39,14 +77,16 @@ pub fn site_router() -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
-/// The root layer: answers what needs no routing (`before_routing`, finished by `finish_early`:
-/// security headers and the request log), opens the visit, provides the request layers and the
-/// controllers for this one request, dispatches through `site_router`, and finishes the reply
-/// (cookies, security headers, error pages, the log).
+/// The site (`Site.Root` hands it every request but the cable's streams): answers what needs no
+/// routing (`before_routing`, finished by `finish_early`: security headers and the request log),
+/// opens the visit, provides the request layers and the controllers for this one request,
+/// dispatches through `site_router`, and finishes the reply (cookies, security headers, error
+/// pages, the log).
 pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
-        sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+        sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.Log,
     }
     fails { http.RouteConflict }
 {
@@ -68,14 +108,112 @@ pub layer Site.Web(config: vein.web.Config): http.App
             vein.web.Current.Live(visit.share()),
             vein.i18n.Locale.Fixed(visit.locale()),
             sql.QueryBudget(config.query_budget),
+            Authentication.Live,
+            Sessions.Live,
+            Passwords.Live,
             Posts.Live,
             // vein:controllers
             Home.Live,
+            MailPreviews.Live,
             Site.Live,
             Site.Http.App,
         } {
             http.dispatch(router, mut req)
         }
         vein.web.finish(move visit, move reply, config)
+    }
+}
+
+/// The upload route of the stored files, `PUT /vein/files/disk/{token}`: its pattern, the path
+/// before its token, its id on the root router and the most bytes its body may hold (100 MiB,
+/// what `vein.storage.store` takes).
+priv const DISK_UPLOAD_PATH: str = "/vein/files/disk/{token}"
+priv const DISK_UPLOAD_PREFIX: str = "/vein/files/disk/"
+priv const DISK_UPLOAD_ROUTE: u32 = 0xF11E
+priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
+
+/// How many upload targets (`POST /vein/files/direct_uploads`) one client may ask for an hour,
+/// and the cache key they are counted under. Each target records a blob row that only WP-43's
+/// clean-up removes if the upload never happens, so the limit bounds the rows a client can make.
+/// With no trusted proxy configured every client shares one count (`vein.web.rate_limit`).
+priv const UPLOAD_TARGETS_PER_HOUR: u64 = 60
+priv const UPLOAD_TARGETS_KEY: str = "vein.storage.direct_uploads"
+
+/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`),
+/// which outlive a request, and hands every other request to `Site.Web`. It writes no log line
+/// (it has no `std.Log`), so the cable's token in a stream's query string is never logged.
+pub layer Site.Root: http.Exchange
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, std.sys.Clock }
+{
+    /// The site's routes, the cable's stream route, and the upload route with its own body
+    /// plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        vein.cable.routes(mut b)?
+        let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }
+        b.add(.Put, DISK_UPLOAD_PATH, DISK_UPLOAD_ROUTE, upload)?
+    }
+
+    /// Runs before a body is read. The upload route goes on only with a disk-upload token that
+    /// verifies (else 404), and only when the length it announces is the one the token allows
+    /// (else 422), so no request buffers a body its token does not allow. A chunked `PUT` with no
+    /// `Content-Length` passes this gate: the route's plan still caps it at `MOST_UPLOAD_BYTES`,
+    /// and `vein.storage.Files.disk_upload` checks its length and checksum.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id != DISK_UPLOAD_ROUTE { return .Proceed }
+        let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }
+        if req.header("Content-Length") is .Some(length) {
+            if length.trim() != "$allowed" { return .Reply(http.Response.status(422)) }
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    /// Every head the root sends: the root's own answers (the cable's streams and refusals, the
+    /// upload route's refusals) get the security headers `Site.Web` gives its replies.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+}
+
+/// The token of an upload route's path (what follows `DISK_UPLOAD_PREFIX`); empty for any other
+/// path or one with a further `/`.
+priv fn upload_token(req: http.Request) -> str {
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if !path.starts_with(DISK_UPLOAD_PREFIX) { return "" }
+    let token = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for b in req.path() {
+        if at >= DISK_UPLOAD_PREFIX.len() {
+            if b == '/' { return "" }
+            token.push_byte(b)
+        }
+        at += 1
+    }
+    token.to_str() ?? ""
+}
+
+/// `nosniff`, the referrer policy and `X-Frame-Options` on `head`, each only where it has none
+/// (`Site.Web`'s replies already carry them).
+priv fn with_root_headers(mut head: http.ResponseHead) {
+    for (name, value) in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "strict-origin-when-cross-origin"), ("X-Frame-Options", "SAMEORIGIN")] {
+        // Fixed, valid names and values: `set` cannot refuse them; if it ever did, the rest are
+        // still tried.
+        if !head.headers.contains(name) && (try head.headers.set(name, value)).is_err() { continue }
+    }
+}
+
+/// The server tick (every 100 ms: `serve` sets `tick_ms`): moves new broadcasts to the open
+/// streams (`vein.cable.pump`).
+pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log } {
+    let cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        cursors.with_mutex { mut c => vein.cable.pump(mut c) }
+        .Continue
     }
 }
