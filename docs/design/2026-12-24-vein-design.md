@@ -1162,18 +1162,18 @@ file without `--force`.
 
 | Command | Does |
 |---|---|
-| `vein new NAME [--database sqlite\|postgresql] [--api] [--vein-tag TAG \| --vein-rev SHA \| --vein-path DIR] [--force]` | Writes a complete app that builds and passes its tests, then runs `blood pkg lock` in it. |
+| `vein new NAME [--database sqlite\|postgresql] [--api] [--vein-tag TAG \| --vein-rev SHA \| --vein-path DIR] [--force] [--offline]` | Writes a complete app that builds and passes its tests, then runs `blood pkg lock` in it. With `--offline` a failed lock is retried from Blood's package cache. |
 | `vein generate model\|controller\|scaffold\|resource\|migration\|job\|mailer\|channel\|authentication ...` | Writes source and edits anchors. Field syntax is `name:type` with Blood type names. |
-| `vein dev` | Polls sources and templates, regenerates views, rebuilds with `blood build --dev`, restarts the app, rebuilds assets. |
+| `vein dev [--port N]` | Polls sources and templates (every 500 ms), regenerates views, rebuilds with `blood build --dev`, starts the new server (`serve --port N --worker 1`) and only then stops the old one, rebuilds assets when they change. Builds and the server log are kept under `.vein/dev/`. |
 | `vein build [--embed]` | Generates `gen/` (views first), builds assets, runs `blood build` for a release binary. |
 | `vein check` | Regenerates views, then `blood check`, `blood lint`, the view audit, the schema check and the anchor check. Diagnostics in generated views are reported at the template's line. |
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
 | `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
 | `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
-| `vein assets build\|clean` | Section 9.9. |
-| `vein credentials edit\|show` | Section 9.1. |
-| `vein ci` | Runs the steps in `config/ci.toml` in order and reports each (Rails 8.1 local CI). |
+| `vein assets build\|clean [--keep N]` | Section 9.9. `clean` keeps 2 older digested files by default. |
+| `vein credentials edit\|show` | Section 9.1. `edit` validates the text before sealing it and reopens the editor on a refusal. |
+| `vein ci` | Runs the steps in `config/ci.toml` (`[[step]]` with `name` and `run`; at most 50 steps, 16 KiB) in order and reports each (Rails 8.1 local CI). |
 
 `vein generate authentication` writes a sessions controller, a user model with an Argon2id
 password, a password-reset mailer with signed expiring tokens, and rate limiting on sign-in. A
@@ -1207,6 +1207,13 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
   when `config/master.key` is absent (PF-18). Task 10 also makes `vein new` work offline
   (`blood pkg lock --offline`) when the package cache holds every package; the message says so
   otherwise.
+  As built: `vein dev` keeps its builds and `server.log` under `.vein/dev/` (the generated `.gitignore`
+  lists `/.vein/`, Task 14); its documented limits are that an early exit of the new server costs the 30 s
+  wait, a later crash is not detected, a second `vein dev` is not locked, and a killed `vein dev` orphans its
+  server. `vein credentials edit` runs the editor at the terminal (inherited stdio, no budget), creates its
+  folder 0700 and file 0600, and removes editor swap and backup files without zeroing them (use
+  `EDITOR="vim -n"`). `vein ci` reads `config/ci.toml` with `toml.parse`. The W3-12 warning is a text search:
+  it misses calls through an alias and calls inside a one-line fn body.
 
 The central acceptance test is a Blood tool, `tools/vein-accept`. In a temporary folder outside
 the workspace it runs `vein new blog`, `vein generate scaffold Post title:str body:str`,
