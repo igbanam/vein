@@ -1,0 +1,91 @@
+namespace vein.storage.s3
+
+// A bounded reader of S3 error bodies (`<Error><Code>…</Code>…<RequestId>…</RequestId></Error>`).
+// The body comes from the network, so it is untrusted: the reader looks at most at its first
+// 64 KiB, never builds anything from it but two short plain names, and never traps.
+
+/// The most bytes of an error body that are read (the rest is never received; `blobs.blood`).
+priv const MAX_ERROR_BODY: u64 = 65_536
+
+/// The longest code or request id that is kept.
+priv const MAX_ERROR_FIELD: u64 = 64
+
+/// What an S3 error body says: its `Code` and `RequestId`, each `""` when absent or not plain.
+priv struct S3Error {
+    priv code: str
+    priv request_id: str
+}
+
+/// The `Code` and `RequestId` of the first `<Error>` element in the first 64 KiB of `body`. A
+/// value is kept only when it is 1 to 64 bytes of `[A-Za-z0-9._-]` and closed inside those 64 KiB,
+/// so nothing kept can carry markup, a line end or a secret's punctuation into a log record.
+/// Linear in the bytes read: each search walks forward once and compares at most 12 bytes per
+/// position.
+priv fn error_of(body: [u8]) -> S3Error {
+    let end = if body.len() < MAX_ERROR_BODY { body.len() } else { MAX_ERROR_BODY }
+    let .Some(start) = find_tag(body, "<Error>", 0, end) else {
+        return S3Error { code: "", request_id: "" }
+    }
+    S3Error {
+        code: element_text(body, "Code", start, end)
+        request_id: element_text(body, "RequestId", start, end)
+    }
+}
+
+/// The plain text of the first `<name>…</name>` at or after `from` and before `end`, or `""`.
+priv fn element_text(body: [u8], name: str, from: u64, end: u64) -> str {
+    let open = "<$name>"
+    let close = "</$name>"
+    let .Some(at) = find_tag(body, open, from, end) else { return "" }
+    let text_from = at + open.len()
+    let .Some(text_to) = find_tag(body, close, text_from, end) else { return "" }
+    let length = text_to - text_from
+    if length == 0 || length > MAX_ERROR_FIELD {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in text_from..text_to {
+        let b = byte_at(body, i)
+        if !is_plain(b) {
+            return ""
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// `[A-Za-z0-9._-]`.
+priv fn is_plain(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+/// The first position at or after `from` where `tag` lies wholly before `end`, or `None`.
+priv fn find_tag(body: [u8], tag: str, from: u64, end: u64) -> Option<u64> {
+    if end < tag.len() {
+        return .None
+    }
+    let last = end - tag.len()
+    let i = from
+    while i <= last {
+        if tag_at(body, i, tag) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `tag` lies at `at` in `body`.
+priv fn tag_at(body: [u8], at: u64, tag: str) -> bool {
+    for j in 0..tag.len() {
+        if byte_at(body, at + j) != tag.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+/// `body[i]`, or 0 past the end.
+priv fn byte_at(body: [u8], i: u64) -> u8 {
+    if i < body.len() { body[i] } else { 0 }
+}

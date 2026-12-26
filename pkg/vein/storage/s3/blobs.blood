@@ -1,0 +1,574 @@
+namespace vein.storage.s3
+
+/// Stores bytes in an S3-compatible bucket (WP-33, ruling W3-14).
+///
+/// Addressing: `https://<bucket>.<endpoint host>/<key>` (virtual-hosted), or
+/// `<endpoint>/<bucket>/<key>` when `config.path_style`. The key is URI-encoded segment by
+/// segment (RFC 3986 unreserved set, `/` kept). `config.endpoint` must be `https://host[:port]` or
+/// `http://host[:port]` with nothing after it but one `/`; the bucket must be 3 to 63 characters of
+/// `[a-z0-9.-]`; the endpoint's host is lower-cased. A key must be 1 to 1,024 bytes with no
+/// control byte, no empty, `.` or `..` segment; any other key, endpoint or bucket answers
+/// `NotFound` (key) or `Io` (configuration) before anything is sent.
+///
+/// Every request is signed with AWS Signature V4 (`sigv4.blood`) through
+/// `vein.crypto.Keys.mac_with`, at the wall clock's time, and carries `x-amz-content-sha256`
+/// (the payload's SHA-256 on `PUT`, the empty payload's elsewhere) and `x-amz-date`, both signed
+/// with `host` and any `Content-Type` or `Range`. A header value holding CR or LF is refused
+/// (`Io`, nothing sent); a tab is signed as sent. Every attempt has a 30 s total timeout, so a
+/// `get` of a large object over a slow link fails at 30 s (ruling 33-timeout).
+///
+/// - `put` sends `Content-Type` and the bytes. `get` reads at most 100 MiB (a longer object is
+///   `TooLarge`). `get_range(key, from, to)` sends `Range: bytes=from-to`; `to` before `from`, or
+///   64 MiB or more, is `TooLarge` before anything is sent; a start past the end answers no bytes.
+///   A body read that answers nothing before the body is done is `Io`, never a short success.
+/// - `exists` is `HEAD`: 404 is `false`. S3 answers 403, not 404, for a missing key when the
+///   credentials lack `s3:ListBucket`, so `exists` is then `Io`. `remove` is `DELETE`: 404 is
+///   success.
+/// - `url(key, expires_in)` reads the stored type with `HEAD` (a missing key is `NotFound`), then
+///   presigns a `GET` with `X-Amz-Expires` clamped to 1 to 604,800 seconds, `UNSIGNED-PAYLOAD`,
+///   and two signed parameters (ruling 31-s3): `response-content-type` (the stored type when it is
+///   a plain `type/subtype`, else `application/octet-stream`) and `response-content-disposition`
+///   (`inline` for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`,
+///   else `attachment`; W3-8). The seam gives no filename, so neither carries one. S3 cannot send
+///   `X-Content-Type-Options: nosniff` through presign parameters: safety rests on the forced
+///   `attachment` for every type outside the inline list and on the signed type.
+/// - Retries (ruling 33-retry): a reply of 500, 502, 503 or 504, a timeout, a refused connection
+///   (`Connect`) or a broken one (`Transport`) is sent again, at most 3 attempts in all, after
+///   100 ms then 200 ms (`backoff_of`, ruling 33-backoff); a DNS failure and everything else is
+///   not retried.
+/// - Errors: `NoSuchBucket` is `Io` for every operation (ruling 33-bucket); otherwise 404 or
+///   `NoSuchKey` is `NotFound` and 413 or `EntityTooLarge` is `TooLarge`; a timeout on the last
+///   attempt is `Timeout`; everything else is `Io`. An error body is read to at most 64 KiB and
+///   only its `Code` and `RequestId` are kept (`errors_xml.blood`). `Io` and `Timeout` are logged
+///   at `Warn` on `vein.storage` with `op`, `status`, `code` and `request_id` only: no key, URL,
+///   header, signature or credential appears in an error value or a log field.
+pub layer vein.storage.Blobs.S3(config: Config): vein.storage.Blobs
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log }
+{
+    fn put(key: str, data: [u8], content_type: str) fails { vein.storage.Error } {
+        s3_put(config, key, data, content_type)?
+    }
+
+    fn get(key: str) -> Vec<u8> fails { vein.storage.Error } {
+        s3_get(config, key)?
+    }
+
+    fn get_range(key: str, from: u64, to: u64) -> Vec<u8> fails { vein.storage.Error } {
+        s3_get_range(config, key, from, to)?
+    }
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        s3_remove(config, key)?
+    }
+
+    fn exists(key: str) -> bool fails { vein.storage.Error } {
+        s3_exists(config, key)?
+    }
+
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { vein.storage.Error } {
+        s3_url(config, key, expires_in)?
+    }
+
+    // pending: WP-31
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<vein.storage.UploadTarget> fails { vein.storage.Error }
+    {
+        assert false
+        .None
+    }
+}
+
+/// The most bytes `get` reads: 100 MiB, what `store` takes.
+priv const MAX_OBJECT: u64 = 104_857_600
+
+/// The longest range `get_range` reads at once: 64 MiB (as `Blobs.Disk`).
+priv const MAX_RANGE: u64 = 67_108_864
+
+/// The longest key S3 takes, in bytes.
+priv const MAX_KEY: u64 = 1_024
+
+/// The longest a presigned URL lasts: 7 days, S3's limit.
+priv const MAX_EXPIRES: u64 = 604_800
+
+/// Attempts per request, the first included (W3-14).
+priv const MAX_ATTEMPTS: u64 = 3
+
+/// The pause before the first retry, in milliseconds; each later one doubles, up to the cap.
+priv const BACKOFF_MS: i64 = 100
+
+/// The longest pause between attempts, in milliseconds.
+priv const BACKOFF_CAP_MS: i64 = 1_000
+
+/// The total time one attempt may take, in milliseconds (ruling 33-timeout). A `get` of a large
+/// object over a slow link fails at 30 s.
+priv const TIMEOUT_MS: u64 = 30_000
+
+/// The most bytes asked for per body read.
+priv const READ_CHUNK: u64 = 65_536
+
+/// The log target of storage records (contracts 24).
+priv const LOG_TARGET: str = "vein.storage"
+
+/// The types a presigned URL lets the browser show inline (W3-8).
+priv const INLINE_TYPES: [str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]
+
+/// Where a request for one key goes.
+priv struct Target {
+    /// `https` or `http`.
+    priv scheme: str
+    /// The `Host` header: the bucket's host name (virtual-hosted) or the endpoint's, with a port
+    /// that is not the scheme's default.
+    priv host: str
+    /// The canonical URI: `/<key>` or `/<bucket>/<key>`, URI-encoded.
+    priv path: str
+}
+
+/// One request `send` makes and signs.
+priv struct Plan {
+    priv op: str
+    priv method: http.Method
+    priv target: Target
+    /// Headers sent and signed besides `host`, `x-amz-content-sha256` and `x-amz-date`.
+    priv headers: Vec<(str, str)>
+    priv body: Vec<u8>
+    /// The most body bytes a success may carry.
+    priv ok_cap: u64
+}
+
+/// What came back: the status, the `Content-Type`, and the body (a success's up to its cap, an
+/// error's up to 64 KiB).
+priv struct Reply {
+    priv status: u16
+    priv content_type: str
+    priv body: Vec<u8>
+    /// A success's body was longer than the plan's cap.
+    priv over: bool
+}
+
+priv fn s3_put(config: Config, key: str, data: [u8], content_type: str)
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let body: Vec<u8> = []
+    body.push_bytes(data)
+    let plan = Plan { op: "put", method: .Put, target, headers: [("Content-Type", content_type.clone())], body, ok_cap: MAX_ERROR_BODY }
+    let reply = send(config, plan)?
+    if !is_success(reply.status) {
+        fail failure_of("put", reply)
+    }
+}
+
+priv fn s3_get(config: Config, key: str) -> Vec<u8>
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let plan = Plan { op: "get", method: .Get, target, headers: [], body: [], ok_cap: MAX_OBJECT }
+    let reply = send(config, plan)?
+    if !is_success(reply.status) {
+        fail failure_of("get", reply)
+    }
+    if reply.over {
+        fail .TooLarge
+    }
+    reply.body
+}
+
+priv fn s3_get_range(config: Config, key: str, from: u64, to: u64) -> Vec<u8>
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    if to < from || to - from >= MAX_RANGE {
+        fail .TooLarge
+    }
+    // `to - from` is under 64 MiB, so one more cannot overflow.
+    let wanted = to - from + 1
+    let plan = Plan { op: "get_range", method: .Get, target, headers: [("Range", "bytes=$from-$to")], body: [], ok_cap: wanted }
+    let reply = send(config, plan)?
+    if reply.status == 416 {
+        return []
+    }
+    if reply.status != 206 {
+        fail failure_of("get_range", reply)
+    }
+    if reply.over {
+        fail failure_of("get_range", reply)
+    }
+    reply.body
+}
+
+priv fn s3_remove(config: Config, key: str)
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let plan = Plan { op: "remove", method: .Delete, target, headers: [], body: [], ok_cap: MAX_ERROR_BODY }
+    let reply = send(config, plan)?
+    if is_success(reply.status) || (reply.status == 404 && !is_missing_bucket(reply)) {
+        return
+    }
+    fail failure_of("remove", reply)
+}
+
+priv fn s3_exists(config: Config, key: str) -> bool
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let plan = Plan { op: "exists", method: .Head, target, headers: [], body: [], ok_cap: 0 }
+    let reply = send(config, plan)?
+    if is_success(reply.status) {
+        return true
+    }
+    if reply.status == 404 && !is_missing_bucket(reply) {
+        return false
+    }
+    fail failure_of("exists", reply)
+}
+
+priv fn s3_url(config: Config, key: str, expires_in: std.time.Duration) -> Option<str>
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let head = Plan { op: "url", method: .Head, target: target.clone(), headers: [], body: [], ok_cap: 0 }
+    let reply = send(config, head)?
+    if !is_success(reply.status) {
+        fail failure_of("url", reply)
+    }
+    let stored = served_type(reply.content_type)
+    let disposition = if is_inline(stored) { "inline" } else { "attachment" }
+    let c = credential_at(config.access_key_id, config.signing_region, std.sys.Clock.wall())
+    let extra: Vec<(str, str)> = [("response-content-disposition", disposition), ("response-content-type", stored)]
+    let query = presigned_query(config.secret_access_key, c, target.path, target.host, expires_of(expires_in), extra)
+    .Some("${target.scheme}://${target.host}${target.path}?$query")
+}
+
+/// `expires_in` in whole seconds, clamped to 1 to 604,800.
+priv fn expires_of(expires_in: std.time.Duration) -> u64 {
+    if expires_in.ns <= 0 {
+        return 1
+    }
+    let seconds = (expires_in.ns / 1_000_000_000).to_u64()
+    if seconds < 1 {
+        return 1
+    }
+    if seconds > MAX_EXPIRES {
+        return MAX_EXPIRES
+    }
+    seconds
+}
+
+/// `text` when it is a plain `type/subtype` of `[a-z0-9.+-]` (each side 1 to 127 bytes), else
+/// `application/octet-stream`.
+priv fn served_type(text: str) -> str {
+    let kind = text.trim()
+    let slash = std.u64.MAX
+    for i in 0..kind.len() {
+        let b = kind.byte(i)
+        if b == '/' {
+            if slash != std.u64.MAX {
+                return "application/octet-stream"
+            }
+            slash = i
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '+' || b == '-') {
+            return "application/octet-stream"
+        }
+    }
+    if slash == std.u64.MAX || slash == 0 || slash > 127 || kind.len() - slash - 1 == 0 || kind.len() - slash - 1 > 127 {
+        return "application/octet-stream"
+    }
+    kind.clone()
+}
+
+/// Whether a browser may show `kind` inline (W3-8).
+priv fn is_inline(kind: str) -> bool {
+    for t in INLINE_TYPES {
+        if t == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_success(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+/// Whether a reply's status is worth another attempt (W3-14).
+priv fn is_transient(status: u16) -> bool {
+    status == 500 || status == 502 || status == 503 || status == 504
+}
+
+/// The pause before attempt `attempt` (1 is the first retry): 100 ms doubling, capped at 1 s.
+priv fn backoff_of(attempt: u64) -> std.time.Duration {
+    let ms = BACKOFF_MS
+    for _ in 1..attempt {
+        if ms >= BACKOFF_CAP_MS {
+            break
+        }
+        ms = ms * 2
+    }
+    std.time.millis(std.num.min(ms, BACKOFF_CAP_MS))
+}
+
+/// Sends `plan`, signed afresh for each attempt, at most `MAX_ATTEMPTS` times: again after a
+/// transient status, a timeout, a refused connection or a broken one (`Connect`, `Transport`;
+/// ruling 33-retry), never after anything else (a DNS failure included). The last transient reply
+/// is returned for the caller to map; on the last attempt a timeout is `Timeout` and any other
+/// transport failure `Io`; a request that cannot be built is `Io`.
+priv fn send(config: Config, plan: Plan) -> Reply
+    needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
+{
+    let payload_hash = if plan.body.is_empty() { EMPTY_SHA256.clone() } else { payload_sha256(plan.body.view_of()) }
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            std.sys.Clock.sleep(backoff_of(attempt))
+        }
+        let last = attempt + 1 == MAX_ATTEMPTS
+        let request = signed_request(config, plan, payload_hash, std.sys.Clock.wall())?
+        match try exchange(request, plan.ok_cap) {
+            .Ok(reply) => {
+                if is_transient(reply.status) && !last {
+                    continue
+                }
+                return reply
+            },
+            .Err(e) => {
+                if is_retryable(e) && !last {
+                    continue
+                }
+                if is_timeout(e) {
+                    warn(plan.op, 0, "Timeout", "")
+                    fail .Timeout
+                }
+                warn(plan.op, 0, "Transport", "")
+                fail .Io
+            },
+        }
+    }
+    // Every attempt either returns or continues to the next; the last never continues.
+    fail .Io
+}
+
+/// Whether a client failure is a timeout of the transport (W3-14).
+priv fn is_timeout(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a client failure is worth another attempt (ruling 33-retry): a timeout, a refused
+/// connection (`Connect`) or a broken one (`Transport`). A DNS failure, TLS failure, bad URL or
+/// header, or a failed body read is not.
+priv fn is_retryable(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => true,
+        .Request { kind: .Connect { .. }, .. } => true,
+        .Request { kind: .Transport { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+/// `plan` as a signed request at `now`. A header the client refuses is `Io`.
+priv fn signed_request(config: Config, plan: Plan, payload_hash: str, now: std.time.Timestamp) -> http.ClientRequest
+    needs { vein.crypto.Keys } fails { vein.storage.Error }
+{
+    let c = credential_at(config.access_key_id, config.signing_region, now)
+    let headers: Vec<(str, str)> = [
+        ("host", plan.target.host.clone()),
+        ("x-amz-content-sha256", payload_hash.clone()),
+        ("x-amz-date", c.amz_date.clone()),
+    ]
+    for h in plan.headers {
+        headers.push(h.clone())
+    }
+    let signable = Signable { method: plan.method.name(), path: plan.target.path.clone(), query: [], headers: headers.clone(), payload_hash: payload_hash.clone() }
+    let auth = authorization(config.secret_access_key, c, signable)
+    let url = "${plan.target.scheme}://${plan.target.host}${plan.target.path}"
+    let request = http.ClientRequest.new(plan.method, url)
+    for (name, value) in headers {
+        if name == "host" {
+            continue
+        }
+        request = request.with_header(name, value) catch { _ => fail .Io }
+    }
+    request = request.with_header("Authorization", auth) catch { _ => fail .Io }
+    if !plan.body.is_empty() {
+        request = request.with_bytes_body(plan.body.clone())
+    }
+    request.with_max_response_bytes(if plan.ok_cap > MAX_ERROR_BODY { plan.ok_cap + 1 } else { MAX_ERROR_BODY + 1 })
+        .with_timeout(http.ClientTimeout { total_ms: TIMEOUT_MS })
+}
+
+/// One exchange: the status, the `Content-Type`, and the body read to the plan's cap (a success)
+/// or to 64 KiB (anything else). The body handle is always closed.
+priv fn exchange(request: http.ClientRequest, ok_cap: u64) -> Reply needs { http.Client } fails { http.ClientError } {
+    let opened = http.Client.open(request)?
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    let cap = if is_success(status) { ok_cap } else { MAX_ERROR_BODY }
+    let read = try read_capped(mut handle, cap)
+    http.Client.close_body_quiet(move handle)
+    let (body, over) = read?
+    Reply { status, content_type: headers.get("Content-Type") ?? "", body, over }
+}
+
+/// At most `cap` bytes of a body, and whether there were more. A read that answers no bytes
+/// before the body is done fails (`BodyRead`, not retried; ruling 33-chunk), so a cut body is
+/// never a short success.
+priv fn read_capped(mut handle: http.BodyHandle, cap: u64) -> (Vec<u8>, bool) needs { http.Client } fails { http.ClientError } {
+    let out: Vec<u8> = []
+    loop {
+        let room = cap - out.len()
+        // Ask for one byte past the room, so a longer body is seen without reading it.
+        let ask = if room < READ_CHUNK { room + 1 } else { READ_CHUNK }
+        let chunk = http.Client.read_body(mut handle, ask)?
+        let n = chunk.data.len()
+        if n > room {
+            out.push_bytes(chunk.data.view_of()[0..room])
+            return (out, true)
+        }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done {
+            return (out, false)
+        }
+        if n == 0 {
+            fail http.ClientError.Request { method: .Get, url: "", kind: .BodyRead { detail: "empty read before the end of the body" } }
+        }
+    }
+}
+
+/// Whether a reply says the bucket itself is missing (`NoSuchBucket`; ruling 33-bucket).
+priv fn is_missing_bucket(reply: Reply) -> bool {
+    error_of(reply.body.view_of()).code == "NoSuchBucket"
+}
+
+/// The error an unsuccessful reply means. `NoSuchBucket` is `Io` (a configuration fault, never a
+/// missing key); otherwise 404 or `NoSuchKey` is `NotFound`; 413 or `EntityTooLarge` is
+/// `TooLarge`; anything else is `Io`. `Io` is logged at `Warn` with the S3 code and request id.
+priv fn failure_of(op: str, reply: Reply) -> vein.storage.Error needs { std.Log } {
+    let said = error_of(reply.body.view_of())
+    if said.code == "NoSuchBucket" {
+        warn(op, reply.status.to_u64(), said.code, said.request_id)
+        return .Io
+    }
+    if reply.status == 404 || said.code == "NoSuchKey" {
+        return .NotFound
+    }
+    if reply.status == 413 || said.code == "EntityTooLarge" {
+        return .TooLarge
+    }
+    warn(op, reply.status.to_u64(), said.code, said.request_id)
+    .Io
+}
+
+/// One `Warn` record on `vein.storage`: the operation, the status (0 for no reply), and what S3
+/// said, as `error_of` kept it.
+priv fn warn(op: str, status: u64, code: str, request_id: str) needs { std.Log } {
+    std.Log.log(.Warn, LOG_TARGET, "s3 failure", [.Str("op", op), .Uint("status", status), .Str("code", code), .Str("request_id", request_id)])
+}
+
+/// Where `key` lives, or `NotFound` for a key S3 cannot hold plainly; `Io` for a configuration
+/// that names no endpoint or bucket.
+priv fn target_of(config: Config, key: str) -> Target fails { vein.storage.Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    let .Some((scheme, authority)) = endpoint_of(config.endpoint) else { fail .Io }
+    if !is_bucket(config.bucket) {
+        fail .Io
+    }
+    if config.path_style {
+        return Target { scheme, host: authority, path: "/${config.bucket}${object_path(key)}" }
+    }
+    Target { scheme, host: "${config.bucket}.$authority", path: object_path(key) }
+}
+
+/// Whether `key` is 1 to 1,024 bytes with no control byte or DEL, and no empty, `.` or `..`
+/// segment (S3 does not normalise paths; a client or proxy might).
+priv fn is_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY {
+        return false
+    }
+    let segment_from: u64 = 0
+    for i in 0..key.len() + 1 {
+        let at_end = i == key.len()
+        let b: u8 = if at_end { '/' } else { key.byte(i) }
+        if b < 0x20 || b == 0x7F {
+            return false
+        }
+        if b == '/' {
+            let length = i - segment_from
+            if length == 0 {
+                return false
+            }
+            if length <= 2 && is_dots(key, segment_from, i) {
+                return false
+            }
+            segment_from = i + 1
+        }
+    }
+    true
+}
+
+/// Whether `key[from..to]` is all `.`.
+priv fn is_dots(key: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if key.byte(i) != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// S3's bucket names: 3 to 63 characters of `[a-z0-9.-]`.
+priv fn is_bucket(bucket: str) -> bool {
+    if bucket.len() < 3 || bucket.len() > 63 {
+        return false
+    }
+    for i in 0..bucket.len() {
+        let b = bucket.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The scheme and authority of an endpoint `https://host[:port]` or `http://host[:port]`, with
+/// one trailing `/` allowed and the scheme's default port dropped; `None` for anything else.
+priv fn endpoint_of(endpoint: str) -> Option<(str, str)> {
+    let (scheme, rest) = if endpoint.starts_with("https://") {
+        ("https", text_between(endpoint, 8, endpoint.len()))
+    } else if endpoint.starts_with("http://") {
+        ("http", text_between(endpoint, 7, endpoint.len()))
+    } else {
+        return .None
+    }
+    // Host names are compared without case; the signed `host` must be what the client sends.
+    let authority = std.text.ascii_lower_str(if rest.ends_with("/") { text_between(rest, 0, rest.len() - 1) } else { rest })
+    if authority.is_empty() || authority.len() > 255 {
+        return .None
+    }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']') {
+            return .None
+        }
+    }
+    let default_port = if scheme == "https" { ":443" } else { ":80" }
+    let host = if authority.ends_with(default_port) { text_between(authority, 0, authority.len() - default_port.len()) } else { authority }
+    if host.is_empty() {
+        return .None
+    }
+    .Some((scheme, host))
+}
+
+/// The bytes of `text` from `from` up to `to`, clamped to `text`.
+priv fn text_between(text: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let end = std.num.min(to, text.len())
+    let at = from
+    while at < end {
+        out.push_byte(text.byte(at))
+        at += 1
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,763 @@
+namespace vein.storage.s3
+
+// `Blobs.S3` over `http.Client.Stub` (PF-21: no network). `Scripted.Client` hands the stub one
+// planned reply per request, in order, so a test can script "500 then 200". Times are AWS's
+// example time (2013-05-24T00:00:00Z) and the credentials AWS's documented example credentials,
+// so the GET Object request below is AWS's published example, byte for byte.
+//
+// Two known answers are not published by AWS (a PUT and a presigned URL for the key
+// `my file+1.txt`); they were computed independently of this package with a stand-alone HMAC-SHA-256
+// script from the same inputs (recorded in `plans/wp/WP-33.md`).
+
+priv const PUT_AUTHORIZATION: str = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date,Signature=26696123d291a56e7f8271829190fd8044aaa8487bb2816417a9ac34b7cffb73"
+
+priv const PRESIGNED_URL: str = "https://examplebucket.s3.amazonaws.com/my%20file%2B1.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&response-content-disposition=inline&response-content-type=image%2Fpng&X-Amz-Signature=99d2a385330946e709d0c606d2bafcecc5698123ee152c6b5bff7f05018c48eb"
+
+priv const GET_OBJECT_AUTHORIZATION: str = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+priv const SPACED_KEY: str = "my file+1.txt"
+
+priv fn aws_config() -> Config {
+    Config {
+        endpoint: "https://s3.amazonaws.com"
+        bucket: "examplebucket"
+        access_key_id: AWS_KEY_ID
+        secret_access_key: std.Redacted.new(AWS_SECRET.clone())
+    }
+}
+
+priv fn path_config() -> Config {
+    Config {
+        endpoint: "http://127.0.0.1:9000/"
+        bucket: "examplebucket"
+        access_key_id: AWS_KEY_ID
+        secret_access_key: std.Redacted.new(AWS_SECRET.clone())
+        path_style: true
+    }
+}
+
+priv fn config_at(endpoint: str, bucket: str) -> Config {
+    Config {
+        endpoint: endpoint.clone()
+        bucket: bucket.clone()
+        access_key_id: AWS_KEY_ID
+        secret_access_key: std.Redacted.new(AWS_SECRET.clone())
+    }
+}
+
+priv fn ok(status: u16, body: str) -> http.StubReply {
+    http.StubReply.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+}
+
+priv fn typed(kind: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", kind) ?? ()
+    http.StubReply.Ok { status: 200, headers, body: [] }
+}
+
+priv fn timed_out() -> http.StubReply {
+    http.StubReply.Err { kind: .Timeout { phase: .Total } }
+}
+
+priv fn refused() -> http.StubReply {
+    http.StubReply.Err { kind: .Connect { detail: "refused" } }
+}
+
+priv fn reset() -> http.StubReply {
+    http.StubReply.Err { kind: .Transport { detail: "connection reset" } }
+}
+
+priv fn no_such_host() -> http.StubReply {
+    http.StubReply.Err { kind: .Dns { host: "h", detail: "no such host" } }
+}
+
+priv fn s3_error(status: u16, code: str) -> http.StubReply {
+    ok(status, "<?xml version=\"1.0\"?><Error><Code>$code</Code><Message>m</Message><Key>$SPACED_KEY</Key><RequestId>REQ123</RequestId></Error>")
+}
+
+/// The `n`th request the stub saw.
+priv fn request(n: u64) -> http.ClientRequest needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests().get_cloned(n) ?? http.ClientRequest.get("/none")
+}
+
+/// The presigned URL `Blobs.url` answers, or `""`.
+priv fn presigned(key: str, expires_in: std.time.Duration) -> str needs { vein.storage.Blobs } {
+    match try vein.storage.Blobs.url(key, expires_in) {
+        .Ok(.Some(u)) => u,
+        _ => "",
+    }
+}
+
+priv fn header_of(r: http.ClientRequest, name: str) -> str {
+    r.headers.get(name) ?? ""
+}
+
+priv fn body_of(r: http.ClientRequest) -> str {
+    match r.body {
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Empty => "",
+    }
+}
+
+// --- What is sent ---
+
+test "a ranged get of test.txt sends AWS's published GET Object Authorization, byte for byte" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(206, "0123456789")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get_range("test.txt", 0, 9)
+        assert header_of(request(0), "Authorization") == GET_OBJECT_AUTHORIZATION
+    }
+}
+
+test "a ranged get sends its range" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(206, "0123456789")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get_range("test.txt", 0, 9)
+        assert header_of(request(0), "Range") == "bytes=0-9"
+    }
+}
+
+test "a ranged get answers the part's bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(206, "0123456789")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get_range("test.txt", 0, 9) ?? []) == std.bytes.of_str("0123456789")
+    }
+}
+
+test "a put of a key with spaces and a plus sends the known Authorization" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("Welcome to Amazon S3."), "text/plain")
+        assert header_of(request(0), "Authorization") == PUT_AUTHORIZATION
+    }
+}
+
+test "a put goes to the key's virtual-hosted URL, encoded" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("Welcome to Amazon S3."), "text/plain")
+        assert request(0).url == "https://examplebucket.s3.amazonaws.com/my%20file%2B1.txt"
+    }
+}
+
+test "a put is a PUT" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("x"), "text/plain")
+        assert request(0).method == .Put
+    }
+}
+
+test "a put sends the payload's SHA-256 as x-amz-content-sha256" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("Welcome to Amazon S3."), "text/plain")
+        assert header_of(request(0), "x-amz-content-sha256") == "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    }
+}
+
+test "a put sends x-amz-date" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("x"), "text/plain")
+        assert header_of(request(0), "x-amz-date") == "20130524T000000Z"
+    }
+}
+
+test "a put sends its content type" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("x"), "image/png")
+        assert header_of(request(0), "Content-Type") == "image/png"
+    }
+}
+
+test "a put sends the bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put(SPACED_KEY, std.bytes.of_str("Welcome to Amazon S3."), "text/plain")
+        assert body_of(request(0)) == "Welcome to Amazon S3."
+    }
+}
+
+test "a get sends the empty payload's hash" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert header_of(request(0), "x-amz-content-sha256") == EMPTY_SHA256
+    }
+}
+
+test "a get answers the object's bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get("k") ?? []) == std.bytes.of_str("data")
+    }
+}
+
+test "a path-style bucket is addressed under the endpoint, with its port" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(path_config()) } {
+        let _ = try vein.storage.Blobs.get("a/b c")
+        assert request(0).url == "http://127.0.0.1:9000/examplebucket/a/b%20c"
+    }
+}
+
+test "an endpoint's default port is dropped from the host" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(config_at("https://s3.example.com:443", "bucket")) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert request(0).url == "https://bucket.s3.example.com/k"
+    }
+}
+
+test "exists is a HEAD" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.exists("k")
+        assert request(0).method == .Head
+    }
+}
+
+test "remove is a DELETE" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(204, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.remove("k")
+        assert request(0).method == .Delete
+    }
+}
+
+// --- Presigned URLs (W3-14, ruling 31-s3) ---
+
+test "the URL of a stored PNG with a spaced key is the known presigned URL" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/png")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.url(SPACED_KEY, std.time.seconds(86_400)) ?? .None) == .Some(PRESIGNED_URL)
+    }
+}
+
+test "the URL's type is read with a HEAD of the key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/png")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.url("k", std.time.seconds(60))
+        assert request(0).method == .Head
+    }
+}
+
+test "a stored HTML file's URL is an attachment" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("text/html")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(60))
+        assert url.contains("&response-content-disposition=attachment&")
+    }
+}
+
+test "a stored HTML file's URL keeps its stored type" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("text/html")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(60))
+        assert url.contains("&response-content-type=text%2Fhtml&")
+    }
+}
+
+test "a stored SVG file's URL is an attachment" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/svg+xml")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(60))
+        assert url.contains("&response-content-disposition=attachment&")
+    }
+}
+
+test "a stored type that is not a plain type is sent as application/octet-stream" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("text/html; charset=utf-8")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(60))
+        assert url.contains("&response-content-type=application%2Foctet-stream&")
+    }
+}
+
+test "a URL that lasts no time is made to last one second" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/png")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(0))
+        assert url.contains("&X-Amz-Expires=1&")
+    }
+}
+
+test "a URL asked for ten days lasts seven" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/png")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(864_000))
+        assert url.contains("&X-Amz-Expires=604800&")
+    }
+}
+
+test "the URL of a missing key is NotFound" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(404, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.url("k", std.time.seconds(60))) is .Err(.NotFound)
+    }
+}
+
+test "a presigned URL carries no secret" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([typed("image/png")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let url = presigned("k", std.time.seconds(60))
+        assert !url.contains(AWS_SECRET) && !url.contains("wJalrXUtnFEMI")
+    }
+}
+
+test "expiry is counted in whole seconds" {
+    assert expires_of(std.time.millis(90_999)) == 90
+}
+
+// --- Retries (W3-14) ---
+
+test "a 500 then a 200 is one retry" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(500, ""), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a 500 then a 200 answers the bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(500, ""), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get("k") ?? []) == std.bytes.of_str("data")
+    }
+}
+
+test "a 403 is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(403, "AccessDenied"), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a 403 is Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(403, "AccessDenied")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "each of 502, 503 and 504 is retried" {
+    for status in [502u16, 503u16, 504u16] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(status, ""), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+            let _ = try vein.storage.Blobs.get("k")
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+}
+
+test "a 501 is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(501, ""), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "three 503s are three attempts and no more" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(503, ""), ok(503, ""), ok(503, ""), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "three 503s are Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(503, ""), ok(503, ""), ok(503, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "the pauses between three attempts are 100 ms then 200 ms" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(503, ""), ok(503, ""), ok(503, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert Pauses.pauses() == [100i64, 200i64]
+    }
+}
+
+test "the back-off is capped at one second" {
+    assert backoff_of(10) == std.time.millis(1_000)
+}
+
+test "a request that succeeds at once does not pause" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert Pauses.pauses().is_empty()
+    }
+}
+
+test "a timeout then a 200 is one retry" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([timed_out(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get("k") ?? []) == std.bytes.of_str("data")
+    }
+}
+
+test "three timeouts are Timeout" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([timed_out(), timed_out(), timed_out()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Timeout)
+    }
+}
+
+test "a refused connection is retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get("k") ?? []) == std.bytes.of_str("data")
+    }
+}
+
+test "a reset connection is retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([reset(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "three refused connections are three attempts" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), refused(), refused(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "three refused connections are Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), refused(), refused()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "a DNS failure is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([no_such_host(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a DNS failure is Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([no_such_host()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "every request carries a 30 second total timeout" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert request(0).timeout.total_ms == 30_000
+    }
+}
+
+test "a missing bucket is Io for a get" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a remove" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.remove("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for exists when the reply says so" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.exists("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a url" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.url("k", std.time.seconds(60))) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a ranged get" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get_range("k", 0, 9)) is .Err(.Io)
+    }
+}
+
+test "a body that stops before it is done is Io, never a short success" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(stalling([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "an endpoint's host is written in lower case" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(config_at("https://S3.Example.COM", "bucket")) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert request(0).url == "https://bucket.s3.example.com/k"
+    }
+}
+
+test "a put that meets a 500 sends the same bytes again" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(500, ""), ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.put("k", std.bytes.of_str("abc"), "text/plain")
+        assert body_of(request(1)) == "abc"
+    }
+}
+
+// --- Errors ---
+
+test "a 404 get is NotFound" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchKey")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.NotFound)
+    }
+}
+
+test "a NoSuchKey code is NotFound whatever the status" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(400, "NoSuchKey")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.NotFound)
+    }
+}
+
+test "a 413 put is TooLarge" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(413, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.put("k", std.bytes.of_str("x"), "text/plain")) is .Err(.TooLarge)
+    }
+}
+
+test "an EntityTooLarge code is TooLarge" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(400, "EntityTooLarge")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.put("k", std.bytes.of_str("x"), "text/plain")) is .Err(.TooLarge)
+    }
+}
+
+test "exists answers true for a 200" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert vein.storage.Blobs.exists("k") ?? false
+    }
+}
+
+test "exists answers false for a 404" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(404, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.exists("k")) is .Ok(false)
+    }
+}
+
+test "exists fails Io for a 403" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(403, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.exists("k")) is .Err(.Io)
+    }
+}
+
+test "removing a missing key succeeds" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(404, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.remove("k")) is .Ok(_)
+    }
+}
+
+test "a range starting past the end answers no bytes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(416, "InvalidRange")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get_range("k", 100, 200) ?? [1u8]).is_empty()
+    }
+}
+
+test "a range of 64 MiB is TooLarge before anything is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get_range("k", 0, 67_108_864)) is .Err(.TooLarge)
+    }
+}
+
+test "a range that ends before it starts sends nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get_range("k", 9, 0)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a ranged reply longer than the range is Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(206, "0123456789AB")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get_range("k", 0, 9)) is .Err(.Io)
+    }
+}
+
+test "a ranged request answered whole is Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "0123456789")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get_range("k", 0, 9)) is .Err(.Io)
+    }
+}
+
+test "a body over the cap is reported over and kept to the cap" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "12345")])), At.AwsTime } {
+        let reply = exchange(http.ClientRequest.get("https://h/k"), 4) ?? Reply { status: 0, content_type: "", body: [], over: false }
+        assert reply.over && reply.body.len() == 4
+    }
+}
+
+test "an error body is read to 64 KiB at most" {
+    let big = std.text.repeat("x", 200_000)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(500, big)])), At.AwsTime } {
+        let reply = exchange(http.ClientRequest.get("https://h/k"), 4) ?? Reply { status: 0, content_type: "", body: [], over: false }
+        assert reply.body.len() == 65_536
+    }
+}
+
+// --- Keys, endpoints and buckets refused before anything is sent ---
+
+test "a key S3 cannot hold plainly is NotFound and nothing is sent" {
+    let long = std.text.repeat("a", 1_025)
+    for key in ["", "../x", "a/../b", "./a", "a//b", "/a", "a/", "a\nb", "a\u{7f}b", long] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+            assert (try vein.storage.Blobs.get(key)) is .Err(.NotFound)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "a key of 1,024 bytes with dots inside segments is sent" {
+    let long = std.text.repeat("a", 1_020)
+    for key in ["a.b/..c/...", "$long.txt"] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+            let _ = try vein.storage.Blobs.get(key)
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "an endpoint that is not http or https is Io and nothing is sent" {
+    for endpoint in ["ftp://h", "h", "https://", "https://user@h", "https://h/path", "https://h?x", "https://:443"] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(config_at(endpoint, "bucket")) } {
+            assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "a bucket name S3 does not allow is Io and nothing is sent" {
+    for bucket in ["ab", "Upper", "a_b", "a/b", "evil.com/x"] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(config_at("https://s3.amazonaws.com", bucket)) } {
+            assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "a content type holding a line end is Io and nothing is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.put("k", std.bytes.of_str("x"), "text/plain\r\nX-Evil: 1")) is .Err(.Io)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+// --- Logs (no key material) ---
+
+test "an S3 failure is logged at Warn with its code and request id" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(403, "AccessDenied")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get(SPACED_KEY)
+        assert Lines.lines() == ["Level.Warn vein.storage s3 failure op=get status=403 code=AccessDenied request_id=REQ123"]
+    }
+}
+
+test "no log record holds the secret, the key id, the object key or a signature" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(500, "InternalError"), s3_error(500, "InternalError"), s3_error(500, "InternalError")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get(SPACED_KEY)
+        for line in Lines.lines() {
+            assert !line.contains(AWS_SECRET) && !line.contains(AWS_KEY_ID) && !line.contains("my file") && !line.contains("Signature") && !line.contains("AWS4")
+        }
+    }
+}
+
+test "an S3 error body's code that is not plain is logged empty" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(403, "<Error><Code>wJalrXUtnFEMI/K7MDENG</Code></Error>")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert Lines.lines() == ["Level.Warn vein.storage s3 failure op=get status=403 code= request_id="]
+    }
+}
+
+test "a timeout is logged at Warn without the URL" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([timed_out(), timed_out(), timed_out()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get(SPACED_KEY)
+        assert Lines.lines() == ["Level.Warn vein.storage s3 failure op=get status=0 code=Timeout request_id="]
+    }
+}
+
+test "a missing key is not logged" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchKey")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert Lines.lines().is_empty()
+    }
+}
+
+// --- Test layers ---
+
+/// The pauses `std.sys.Clock.sleep` was asked for, in milliseconds.
+priv shareable service Pauses {
+    fn pauses() -> Vec<i64>
+}
+
+/// A clock at AWS's example time that records its pauses and never waits.
+priv layer At.AwsTime: std.sys.Clock, Pauses {
+    let slept: Shared<Mutex<Vec<i64>>> = Shared.new_mutex([])
+
+    fn now() -> u64 { 0 }
+
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: AWS_TIME_NS } }
+
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+
+    fn sleep(d: std.time.Duration) {
+        slept.with_mutex { all => all.push(d.ns / 1_000_000) }
+    }
+
+    fn pauses() -> Vec<i64> {
+        slept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The replies `Scripted.Client` still has to hand out, in order.
+priv struct Script {
+    priv replies: Vec<http.StubReply>
+    priv next: u64
+    /// Every body read answers no bytes and "not done" (a stalled or broken transport).
+    priv empty_reads: bool
+}
+
+/// A script of `replies`, for `Scripted.Client`.
+priv fn script(replies: Vec<http.StubReply>) -> Shared<Mutex<Script>> {
+    Shared.new_mutex(Script { replies: replies.clone(), next: 0, empty_reads: false })
+}
+
+/// A script of `replies` whose body reads answer no bytes before the body is done.
+priv fn stalling(replies: Vec<http.StubReply>) -> Shared<Mutex<Script>> {
+    Shared.new_mutex(Script { replies: replies.clone(), next: 0, empty_reads: true })
+}
+
+/// Hands the stub below it one planned reply per request, in order; past the plan, the stub
+/// has no reply (a transport failure).
+priv layer Scripted.Client(move plan: Shared<Mutex<Script>>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let reply = plan.with_mutex { s =>
+            let r = s.replies.get_cloned(s.next)
+            s.next += 1
+            r
+        }
+        http.ClientStubCtrl.set_default_reply(reply)
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if (plan.with_mutex { s => s.empty_reads }) {
+            return http.ClientBodyChunk { data: [], done: false }
+        }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+/// Every log record, one line each: level, target, message, then `key=value` fields.
+priv shareable service Lines {
+    fn lines() -> Vec<str>
+}
+
+priv layer Kept.Log: std.Log, Lines {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
