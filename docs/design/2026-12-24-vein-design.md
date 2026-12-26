@@ -1235,10 +1235,9 @@ exists for free, for service-to-service calls and for tests.
     none. A bare `html"` or `html.strict` counts only when the byte before it is not `.`, `"` or
     an identifier byte, so `vein.html"…"` and the string `"html"` are not findings.
   - Its boundary: the scan is a lint for the app's own author, not a security boundary. The
-    typed gate is (`html.Html` is sealed; only the flagged items mint it). The template tag
-    reader knows only `"` strings: a raw string, a char literal, a `"""` block or a `${}` hole
-    can make the scan end a tag somewhere other than where the compiler does, and so hide code
-    from it (a test pins one such case: `%>` inside `r#"…"#`). A `//` line inside a multi-line string is
+    typed gate is (`html.Html` is sealed; only the flagged items mint it). The scan reads
+    templates with the template compiler's own tokenizer (ruling W2D-5), so it ends each tag
+    where the compiler does and judges directive bodies too. A `//` line inside a multi-line string is
     skipped as a comment. Only the author of the code can write either, against their own check.
 - SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
   non-literal input are flagged.

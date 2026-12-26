@@ -340,6 +340,8 @@ pub fn Builder.lit(mut b: Builder, s: str)
 /// Then the output is self-checked (H5a); any failure refuses the hole:
 /// - Element text: rendered alone in data context; `audit([out])` must be empty.
 /// - `title` and `textarea` (outside `svg`/`math`): rendered in `<textarea>`…`</textarea>`.
+/// - An `html.Html` hole in element text must leave the scanner in data mode: one that opens
+///   `title` or `textarea` without closing it is refused (wave 2d exit fix).
 ///   Prefix and suffix must match exactly, and the middle must hold no `<`.
 /// - `AttrValue`: rendered in `<p title="`…`">`. Prefix and suffix must match exactly, and the
 ///   middle must hold no `"`, `<` or `>`. In a URL value, while the scheme is undecided, Vein's
@@ -367,7 +369,8 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 
 /// The hole rule's verdict for a whole URL value (ruling P79): true when `text`, written as the
 /// value of a URL attribute, cannot open a scheme other than `http`, `https` or `mailto` (the same
-/// scan a first-position hole gets). `vein.view.tag` applies it to attributes it writes itself.
+/// scan a first-position hole gets). `vein.view.tag` applies it to attributes it writes itself
+/// (its single-URL attributes; the URL lists are refused there).
 /// Stricter than `html.is_safe_url`, which also admits `tel:` (H4).
 pub fn is_safe_url(text: str) -> bool
 ```
@@ -423,7 +426,10 @@ line by line with `// vein:trusted <reason>` (H19, H20, design 10.1). Vein's own
 
 - Scope: every `.blood` file outside `gen/`, except the app's root `package.blood` (a manifest is
   data; its `path: "pkg/vein/html"` would read as a bare `html"`). A nested `package.blood` is
-  scanned. In templates, each line of code inside `<%= %>` and `<% %>` tags under `app/views`.
+  scanned. In templates, each line of code inside `<%= %>`, `<% %>` and `<%@ %>` tags under
+  `app/views`, read with `vein.template.tags`, the template compiler's own tokenizer (ruling
+  W2D-5). Comments and literal text are not read. A template the tokenizer refuses is a finding,
+  since its code cannot be read.
   A line whose first non-blank text is `//` is skipped.
 - `html.build`, `html.begin` and `with_buffer` match without a following `(` (Blood's
   trailing-closure call has none).
@@ -433,10 +439,13 @@ line by line with `// vein:trusted <reason>` (H19, H20, design 10.1). Vein's own
   Tests compile each marker row, and random `fuzz:` bodies, with `vein.template.compile` and
   require the compiled hole to be what the scan predicts.
 - Boundary: the scan is a text search for the app's own author, not a security boundary; the
-  sealed `html.Html` type and the gate are. The template tag reader knows only `"` strings
-  (with `\` escapes). A raw string, a char literal, a `"""` block or a `${}` hole can make it end
-  a tag where the compiler does not, hiding code from the scan; `apps/vein/audit_tests.blood`
-  pins one case (`%>` inside `r#"…"#`) and tracks it. A `//` line inside a multi-line string is
+  sealed `html.Html` type and the gate are. The scan reads templates with the compiler's
+  tokenizer (`vein.template.tags`, ruling W2D-5), so it ends every tag where the compiler does,
+  raw strings, character literals, `"""` blocks and `${}` holes included. A `fuzz:` test in
+  `apps/vein/audit_tests.blood` holds the holes the scan judges equal to the holes the compiler
+  compiles. The trusted-marker parity counts every unescaped `"`, so a `'"'` literal or a `"` in
+  a raw string before a marker flips it; both copies agree, and this fails closed except under
+  deliberate evasion. A `//` line inside a multi-line string is
   skipped as a comment. Both are author-only evasions of their own check.
 
 Tests (H4, H6):
@@ -517,7 +526,8 @@ pub fn strip_tags(html: str) -> str
 ```
 
 These stay Vein's: the parser, tree, selectors, serializer and sanitiser (wave 2d, ruling H9).
-`sanitize` seals the serializer's output with `html.Html.raw_trusted`. Character references may be
+`sanitize` seals the serializer's output with `html.Html.raw_trusted`. Its text and attribute
+values write U+0000 as U+FFFD, as a `vein.html` hole does (W2D-4). Character references may be
 decoded with upstream's `html.decode_entities_in` only if every `vein.dom` test and conformance
 table passes unchanged with it. Otherwise Vein's entity table stays. `vein.dom` depends on `html`.
 
@@ -1098,6 +1108,8 @@ pub fn Page.slot(p: Page, slot: str) -> html.Html
 
 pub fn tag(name: str, attrs: [(str, str)], move body: html.Html) -> html.Html
 pub fn void_tag(name: str, attrs: [(str, str)]) -> html.Html
+// `tag` and `void_tag` refuse the URL lists `srcset`, `imagesrcset` and `ping` (they cannot judge
+// a list with `is_safe_url`); write them in a template, where the builder checks every URL.
 pub fn link_to(label: str, href: str, attrs: Vec<(str, str)> = []) -> html.Html
 pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> html.Html
 pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> html.Html needs { vein.assets.Manifest }
@@ -1672,6 +1684,16 @@ pub fn kind_of(path: str) -> Kind fails { Error }
 pub fn function_name(path: str) -> str fails { Error }
 /// Compile every template of an app into one unit per folder. Namespace: `<app>.views.<folder>`.
 pub fn compile(app: str, sources: [Source]) -> Vec<Unit> fails { Error }
+/// What a template token is.
+@derive(Copy, Eq, Show)
+pub enum TagKind { Text, Hole, Code, Comment, Directive }
+/// One token as the compiler reads it. `body`: for Text, the literal text with `<%%` read as `<%`;
+/// for a tag, its body between the opener and `%>`, untrimmed. `line`: the line it starts on.
+@derive(Eq, Show)
+pub struct Tag { pub kind: TagKind, pub body: str, pub line: u64 }
+/// The tokens of a template, read exactly as `compile` reads them (ruling W2D-5). Fails
+/// `Unclosed` for a tag left open, `BadHeader` (line 0) over 1 MiB. Linear; never traps.
+pub fn tags(source: Source) -> Vec<Tag> fails { Error }
 /// The template path and line for a line of generated source, from a unit's map.
 pub fn locate(map: str, generated_line: u64) -> Option<(str, u64)>
 /// The digest written into generated source and checked by the app's freshness test.
