@@ -8,7 +8,16 @@ pub struct EnumAttrs {
 
 /// An app's payload-free enum stored in one column. The deriver also emits `sql.ToVal`,
 /// `sql.FromVal` and `sql.Param` for the enum, so a model field can hold it (ruling W3-12).
-@deriver(vein.record.derive_enum, attrs: vein.record.EnumAttrs)
+///
+/// `@derive(vein.record.Enum)` on a field-less `enum`. With `storage: "text"` (the default) a
+/// variant is stored as its snake-case name (`InReview` is `"in_review"`, through
+/// `vein.inflect.underscore`); with `@vein.record.Enum(storage: "integer")` as its declaration
+/// index from 0. Reading is exact: a stored value no variant has, a value of the other storage
+/// or `NULL` is `sql.Error.Decode`, never a default variant, so reordering the variants of an
+/// integer enum or renaming one of a text enum changes what stored rows mean.
+@deriver(vein.record.derive_enum, attrs: vein.record.EnumAttrs,
+         outputs: ["default", "impl sql.ToVal for {T}", "impl sql.FromVal for {T}", "impl sql.Param for {T}"],
+         uses: [sql.ToVal, sql.FromVal, sql.Param, sql.Val, sql.Error, std.Option, sql.QueryBuilder.push_val])
 pub trait Enum {
     fn to_text(x: Self) -> str
     fn from_text(text: str) -> Option<Self>
@@ -16,8 +25,228 @@ pub trait Enum {
     fn from_int(n: i64) -> Option<Self>
 }
 
-/// The deriver of `Enum`. An enum with a payload is refused.
-// pending: WP-37
+/// The deriver of `Enum`. It refuses, through `DerivePlan.Refuse`: a target that is not an enum;
+/// an enum with no variants; a variant with a payload (naming it); a `storage` other than
+/// `"text"` or `"integer"` (naming the attribute `storage`).
+@budget(max_steps: 500000)
 pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
-    std.meta.DerivePlan.Refuse { field: "", reason: "pending: WP-37" }
+    try {
+        build_enum(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_enum(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = enum_variants(s)?
+    let integer = enum_integer_storage(s)?
+    let names = enum_stored_names(variants)?
+    let to_val = std.meta.declared_use(s, "sql.ToVal")?
+    let from_val = std.meta.declared_use(s, "sql.FromVal")?
+    let param = std.meta.declared_use(s, "sql.Param")?
+    let val = std.meta.declared_use(s, "sql.Val")?
+    let error = std.meta.declared_use(s, "sql.Error")?
+    let opt = std.meta.declared_use(s, "std.Option")?
+    let push_val = std.meta.declared_use(s, "sql.QueryBuilder.push_val")?
+
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+
+    // to_text: one arm per variant answering its stored name.
+    let text_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = enum_variant_pat(mut b, s.target, variants[at].name)
+        let body = std.meta.str_lit(mut b, names[at])
+        text_arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let x = std.meta.param(mut b, 0)
+    let to_text_body = std.meta.match_expr(mut b, x, text_arms)
+
+    // from_text: a stored name answers its variant; anything else `None`.
+    let from_text_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = std.meta.str_pat(mut b, names[at])
+        let some = enum_some(mut b, opt, target_ty, s.target, variants[at].name)
+        from_text_arms.push(std.meta.arm(mut b, pat, some))
+    }
+    from_text_arms.push(enum_none_arm(mut b, opt, target_ty))
+    let text = std.meta.param(mut b, 0)
+    let from_text_body = std.meta.match_expr(mut b, text, from_text_arms)
+
+    // to_int: one arm per variant answering its index.
+    let int_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = enum_variant_pat(mut b, s.target, variants[at].name)
+        let body = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: at.to_i64() })
+        int_arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let y = std.meta.param(mut b, 0)
+    let to_int_body = std.meta.match_expr(mut b, y, int_arms)
+
+    // from_int: an index answers its variant; anything else `None`.
+    let from_int_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.I64 { value: at.to_i64() })
+        let some = enum_some(mut b, opt, target_ty, s.target, variants[at].name)
+        from_int_arms.push(std.meta.arm(mut b, pat, some))
+    }
+    from_int_arms.push(enum_none_arm(mut b, opt, target_ty))
+    let n = std.meta.param(mut b, 0)
+    let from_int_body = std.meta.match_expr(mut b, n, from_int_arms)
+
+    // sql.ToVal: one arm per variant answering `sql.Val.Text(name)` or `sql.Val.Int(index)`.
+    let val_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = enum_variant_pat(mut b, s.target, variants[at].name)
+        let stored = enum_stored_val(mut b, val, integer, names[at], at)
+        val_arms.push(std.meta.arm(mut b, pat, stored))
+    }
+    let v = std.meta.param(mut b, 0)
+    let to_val_body = std.meta.match_expr(mut b, v, val_arms)
+
+    // sql.FromVal: the exact stored value answers its variant; anything else fails `Decode`.
+    let read_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let inner = if integer {
+            std.meta.push_pat(mut b, std.meta.PatNode.I64 { value: at.to_i64() })
+        } else {
+            std.meta.str_pat(mut b, names[at])
+        }
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+            ty: val,
+            variant: if integer { "Int" } else { "Text" },
+            fields: [std.meta.PatField { name: "0", pat: inner }],
+        })
+        let body = std.meta.enum_unit(mut b, s.target, variants[at].name)
+        read_arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let decode = std.meta.enum_unit(mut b, error, "Decode")
+    let failed = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: decode })
+    let wild = std.meta.wild_pat(mut b)
+    read_arms.push(std.meta.arm(mut b, wild, failed))
+    let w = std.meta.param(mut b, 0)
+    let from_val_body = std.meta.match_expr(mut b, w, read_arms)
+
+    // sql.Param: the stored value bound as one parameter.
+    let bind_arms: Vec<std.meta.MatchArm> = []
+    for at in 0..variants.len() {
+        let pat = enum_variant_pat(mut b, s.target, variants[at].name)
+        let stored = enum_stored_val(mut b, val, integer, names[at], at)
+        let qb = std.meta.param(mut b, 1)
+        let push = std.meta.fn_call(mut b, push_val, [std.meta.inout_arg(qb), std.meta.CallArg { convention: std.meta.Convention.Move, value: stored }])
+        bind_arms.push(std.meta.arm(mut b, pat, push))
+    }
+    let z = std.meta.param(mut b, 0)
+    let write_body = std.meta.match_expr(mut b, z, bind_arms)
+
+    std.meta.items(b, [
+        std.meta.Item.Impl {
+            trait_def: s.trait_def,
+            self_type: target_ty,
+            fns: [
+                std.meta.ImplFn { name: "to_text", overflow: std.meta.OverflowMode.Default, body: to_text_body },
+                std.meta.ImplFn { name: "from_text", overflow: std.meta.OverflowMode.Default, body: from_text_body },
+                std.meta.ImplFn { name: "to_int", overflow: std.meta.OverflowMode.Default, body: to_int_body },
+                std.meta.ImplFn { name: "from_int", overflow: std.meta.OverflowMode.Default, body: from_int_body },
+            ],
+        },
+        std.meta.Item.Impl {
+            trait_def: to_val,
+            self_type: target_ty,
+            fns: [std.meta.ImplFn { name: "to_val", overflow: std.meta.OverflowMode.Default, body: to_val_body }],
+        },
+        std.meta.Item.Impl {
+            trait_def: from_val,
+            self_type: target_ty,
+            fns: [std.meta.ImplFn { name: "from_val", overflow: std.meta.OverflowMode.Default, body: from_val_body }],
+        },
+        std.meta.Item.Impl {
+            trait_def: param,
+            self_type: target_ty,
+            fns: [std.meta.ImplFn { name: "write_sql", overflow: std.meta.OverflowMode.Default, body: write_body }],
+        },
+    ])
+}
+
+// The variants of the deriving enum; refuses another target, an enum with none, and a variant
+// with a payload.
+priv fn enum_variants(s: std.meta.Schema) -> Vec<std.meta.Variant> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let variants = match info.shape {
+        std.meta.DefShape.Enum { variants, .. } => variants
+        _ => fail enum_refusal("", "vein.record.Enum needs an enum")
+    }
+    if variants.is_empty() {
+        fail enum_refusal("", "vein.record.Enum needs at least one variant")
+    }
+    for v in variants {
+        if !v.fields.is_empty() {
+            fail enum_refusal(v.name, "vein.record.Enum needs variants without payloads; `${v.name}` has one")
+        }
+    }
+    variants
+}
+
+// The stored text of each variant, in order; refuses two variants with the same stored text
+// (ruling 37-enum-dup), naming the later one. Checked under integer storage too: `to_text` and
+// `from_text` use the names either way.
+priv fn enum_stored_names(variants: [std.meta.Variant]) -> Vec<str> fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    for v in variants {
+        let name = vein.inflect.underscore(v.name)
+        for at in 0..names.len() {
+            if names[at] == name {
+                fail enum_refusal(v.name, "vein.record.Enum stores `${variants[at].name}` and `${v.name}` both as \"${name}\"; rename one")
+            }
+        }
+        names.push(name)
+    }
+    names
+}
+
+// Whether the type attribute says `storage: "integer"`; `"text"` (the default) is false, any
+// other value is refused naming `storage`.
+priv fn enum_integer_storage(s: std.meta.Schema) -> bool fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let storage = std.meta.attr_str(attrs, "storage", "text")?
+    if storage == "integer" {
+        return true
+    }
+    if storage != "text" {
+        fail enum_refusal("storage", "vein.record.Enum `storage` is \"text\" or \"integer\", not \"${storage}\"")
+    }
+    false
+}
+
+// The pattern `.Variant` of the deriving enum.
+priv fn enum_variant_pat(mut b: std.meta.Builder, target: std.meta.Def, variant: str) -> std.meta.Pat {
+    std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: variant.clone(), fields: [] })
+}
+
+// `Option.Some(<the variant>)`.
+priv fn enum_some(mut b: std.meta.Builder, opt: std.meta.Def, target_ty: std.meta.Ty, target: std.meta.Def, variant: str) -> std.meta.Expr {
+    let unit = std.meta.enum_unit(mut b, target, variant)
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [target_ty], variant: "Some", fields: [std.meta.FieldInit { name: "value", value: unit }] })
+}
+
+// `_ => Option.None`.
+priv fn enum_none_arm(mut b: std.meta.Builder, opt: std.meta.Def, target_ty: std.meta.Ty) -> std.meta.MatchArm {
+    let none = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [target_ty], variant: "None", fields: [] })
+    let wild = std.meta.wild_pat(mut b)
+    std.meta.arm(mut b, wild, none)
+}
+
+// The stored value of the variant at `at`: `sql.Val.Int(at)` or `sql.Val.Text(name)`.
+priv fn enum_stored_val(mut b: std.meta.Builder, val: std.meta.Def, integer: bool, name: str, at: u64) -> std.meta.Expr {
+    if integer {
+        let n = std.meta.push_expr(mut b, std.meta.ExprNode.Int { value: at.to_i64() })
+        std.meta.positional_variant(mut b, val, "Int", [std.meta.FieldInit { name: "0", value: n }])
+    } else {
+        let t = std.meta.str_lit(mut b, name)
+        std.meta.positional_variant(mut b, val, "Text", [std.meta.FieldInit { name: "0", value: t }])
+    }
+}
+
+priv fn enum_refusal(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
 }

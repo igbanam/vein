@@ -1,0 +1,128 @@
+namespace vein.record
+
+// A row holding one sealed column.
+@derive(sql.Row)
+priv struct VaultRow {
+    pub id: i64
+    pub secret: Sealed
+}
+
+priv fn sealed_plain() -> Vec<u8> {
+    std.bytes.of_str("4111 1111 1111 1111")
+}
+
+// Whether `needle` occurs in `hay`.
+priv fn sealed_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || needle.len() > hay.len() {
+        return false
+    }
+    for start in 0..(hay.len() - needle.len() + 1) {
+        let all = true
+        for k in 0..needle.len() {
+            if hay[start + k] != needle[k] {
+                all = false
+                break
+            }
+        }
+        if all {
+            return true
+        }
+    }
+    false
+}
+
+test "a sealed value opens under the same purpose" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert s.open("card")? == sealed_plain()
+    }
+}
+
+test "a sealed value does not open under another purpose" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert (try s.open("note")).err() is .Some(vein.crypto.Error.BadSignature)
+    }
+}
+
+test "a sealed value does not hold its plain text" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert !sealed_contains(s.bytes, sealed_plain())
+    }
+}
+
+test "a sealed value is keyed under the vein.record.sealed purpose" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert vein.crypto.Keys.open("vein.record.sealed:card", s.bytes, std.bytes.of_str("card"))? == sealed_plain()
+    }
+}
+
+test "a sealed value binds its purpose as associated data" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert (try vein.crypto.Keys.open("vein.record.sealed:card", s.bytes, [])).is_err()
+    }
+}
+
+test "a sealed value is not keyed under the bare purpose" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert (try vein.crypto.Keys.open("card", s.bytes, std.bytes.of_str("card"))).is_err()
+    }
+}
+
+test "a sealed value is stored as one bytes value" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        assert s.to_val()? == sql.Val.Bytes(s.bytes.clone())
+    }
+}
+
+test "a bytes value reads back as a sealed value that opens" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        let back: Sealed = Sealed.from_val(s.to_val()?)?
+        assert back.open("card")? == sealed_plain()
+    }
+}
+
+test "a text value does not read as a sealed value" {
+    assert (try Sealed.from_val(sql.Val.Text("4111"))).err() == .Some(sql.Error.Decode)
+}
+
+test "a null does not read as a sealed value" {
+    assert (try Sealed.from_val(sql.Val.Null)).err() == .Some(sql.Error.Decode)
+}
+
+test "a sealed value binds as one bytes parameter" {
+    provide { vein.crypto.Keys.Fixed } {
+        let s = Sealed.seal("card", sealed_plain())
+        let q = sql.begin(1, 8)
+        q.lit("x = ")
+        q.val(s)
+        let (_text, params) = q.finish().build(.Postgres)?
+        assert params == [sql.Val.Bytes(s.bytes.clone())]
+    }
+}
+
+test "a sealed value round-trips through a sqlite bytes column" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE vaults (id INTEGER PRIMARY KEY NOT NULL, secret BLOB NOT NULL)")?
+        let b = sql.begin(1, 48)
+        b.lit("INSERT INTO vaults (secret) VALUES (")
+        b.val(Sealed.seal("card", sealed_plain()))
+        b.lit(")")
+        let _ = b.finish().exec()?
+        let row = sql.frag("SELECT id, secret FROM vaults").query_one<VaultRow>()?
+        assert row.secret.open("card")? == sealed_plain()
+    }
+}
+
+test "garbage bytes do not open" {
+    provide { vein.crypto.Keys.Fixed } {
+        let back: Sealed = Sealed.from_val(sql.Val.Bytes([1, 2, 3]))?
+        assert (try back.open("card")).is_err()
+    }
+}

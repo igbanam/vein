@@ -1,0 +1,79 @@
+namespace vein.record
+
+// The SQL text and parameters of the last statement the recorder saw.
+priv fn lock_last_statement() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {
+    let found: (str, Vec<sql.Val>) = ("", [])
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Query { sql, params } => { found = (sql.clone(), params.clone()) },
+            .Exec { sql, params } => { found = (sql.clone(), params.clone()) },
+            _ => {},
+        }
+    }
+    found
+}
+
+// The statement `all<Post>().filter(title = "a").lock().load()` sends on a dialect.
+priv fn locked_load(dialect: sql.Dialect) -> (str, Vec<sql.Val>) {
+    provide { sql.Recorder(dialect) } {
+        let _: Option<()> = try {
+            let title = sql.Col.new<str>("posts", "title")?
+            let _ = all<Post>().filter(sql.eq(title, "a")).lock().load()?
+        }
+        lock_last_statement()
+    }
+}
+
+// The statement `all<Post>().lock().first()` sends on a dialect.
+priv fn locked_first(dialect: sql.Dialect) -> (str, Vec<sql.Val>) {
+    provide { sql.Recorder(dialect) } {
+        let _ = try all<Post>().lock().first()
+        lock_last_statement()
+    }
+}
+
+test "lock appends FOR UPDATE on postgres" {
+    let (text, _) = locked_load(.Postgres)
+    assert text == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"title\" = $$1) FOR UPDATE"
+}
+
+test "lock appends nothing on sqlite" {
+    let (text, _) = locked_load(.Sqlite)
+    assert text == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"title\" = ?)"
+}
+
+test "a locked load binds the same parameters on both dialects" {
+    let (_, pg) = locked_load(.Postgres)
+    let (_, lite) = locked_load(.Sqlite)
+    assert pg == [sql.Val.Text("a")]
+    assert lite == [sql.Val.Text("a")]
+}
+
+test "lock comes after the limit on postgres" {
+    let (text, _) = locked_first(.Postgres)
+    assert text == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" ORDER BY \"posts\".\"id\" ASC LIMIT $$1 FOR UPDATE"
+}
+
+test "a locked first on sqlite is the plain first" {
+    let (text, _) = locked_first(.Sqlite)
+    assert text == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" ORDER BY \"posts\".\"id\" ASC LIMIT ?"
+}
+
+test "an unlocked load has no FOR UPDATE on postgres" {
+    provide { sql.Recorder(.Postgres) } {
+        let _ = try all<Post>().load()
+        let (text, _) = lock_last_statement()
+        assert !text.ends_with(" FOR UPDATE")
+    }
+}
+
+test "a locked load inside a write transaction reads the rows on sqlite" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        writes_articles()?
+        let _: Article = create(ArticleDraft { title: "Hello", slug: "hello", views: 0 })?
+        let n = sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()) } { all<Article>().lock().load()?.len() }
+        }?
+        assert n == 1
+    }
+}

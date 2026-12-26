@@ -220,9 +220,36 @@ test "on PostgreSQL migrate takes the advisory lock inside its transaction first
         sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(0)] }] })
         let _ = migrate([migration_posts()])?
         let calls = migration_recorded_calls()
-        // Call 0 is the bookkeeping-table probe that the out-of-order check makes.
-        assert calls.get_cloned(1) == .Some(.Begin { mode: .Immediate })
-        assert calls.get_cloned(2) == .Some(.TxExec { tx_id: 1, sql: "SELECT pg_advisory_xact_lock(8342001)", params: [] })
+        assert calls.get_cloned(0) == .Some(.Begin { mode: .Immediate })
+        assert calls.get_cloned(1) == .Some(.TxExec { tx_id: 1, sql: "SELECT pg_advisory_xact_lock(8342001)", params: [] })
+    }
+}
+
+test "on PostgreSQL migrate reads the applied versions after it takes the lock" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(0)] }] })
+        let _ = migrate([migration_posts()])?
+        let calls = migration_recorded_calls()
+        assert calls.get_cloned(2) is .Some(.TxQuery { tx_id: 1, sql: s, .. }) && s.contains("information_schema.tables")
+    }
+}
+
+test "on PostgreSQL an out-of-order migration is refused under the lock" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(1)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version"], items: [sql.Record { vals: [.Int(2)] }] })
+        let failed = (try migrate([migration_posts(), migration_authors()])).err()
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+    }
+}
+
+test "on PostgreSQL a refused migration runs no statement after the check" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(1)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version"], items: [sql.Record { vals: [.Int(2)] }] })
+        let _ = try migrate([migration_posts(), migration_authors()])
+        let execs = migration_recorded_calls().filter { c => c is .TxExec { .. } }
+        assert execs.len() == 1
     }
 }
 

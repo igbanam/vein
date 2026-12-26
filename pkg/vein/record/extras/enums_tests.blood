@@ -1,0 +1,220 @@
+namespace vein.record
+
+// A text enum: each variant is stored as its snake-case name.
+@derive(Copy, Eq, Show, vein.record.Enum)
+priv enum Phase {
+    Draft
+    InReview
+    Published
+}
+
+// An integer enum: each variant is stored as its declaration index.
+@derive(Copy, Eq, Show, vein.record.Enum)
+@vein.record.Enum(storage: "integer")
+priv enum Level {
+    Low
+    Medium
+    High
+}
+
+// A row that holds one enum of each storage.
+@derive(Copy, sql.Row, Eq, Show)
+priv struct TicketRow {
+    pub id: i64
+    pub phase: Phase
+    pub level: Level
+}
+
+// `tickets`, then one row written with both enums as bound parameters.
+priv fn enum_tickets(phase: Phase, level: Level) needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE tickets (id INTEGER PRIMARY KEY NOT NULL, phase TEXT NOT NULL, level INTEGER NOT NULL)")?
+    let b = sql.begin(2, 64)
+    b.lit("INSERT INTO tickets (phase, level) VALUES (")
+    b.val(phase)
+    b.lit(", ")
+    b.val(level)
+    b.lit(")")
+    let _ = b.finish().exec()?
+}
+
+// The one ticket back.
+priv fn enum_ticket() -> TicketRow needs { sql.Db } fails { sql.Error } {
+    sql.frag("SELECT id, phase, level FROM tickets").query_one<TicketRow>()?
+}
+
+test "a text enum round-trips through sqlite" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        enum_tickets(Phase.InReview, Level.High)?
+        assert enum_ticket()?.phase == Phase.InReview
+    }
+}
+
+test "an integer enum round-trips through sqlite" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        enum_tickets(Phase.InReview, Level.High)?
+        assert enum_ticket()?.level == Level.High
+    }
+}
+
+test "a text enum is stored as its snake-case variant name" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        enum_tickets(Phase.InReview, Level.Low)?
+        assert sql.frag("SELECT phase FROM tickets").scalar<str>()? == "in_review"
+    }
+}
+
+test "an integer enum is stored as its declaration index" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        enum_tickets(Phase.Draft, Level.Medium)?
+        assert sql.frag("SELECT level FROM tickets").scalar<i64>()? == 1
+    }
+}
+
+test "a text enum converts to a text value" {
+    assert Phase.Published.to_val()? == sql.Val.Text("published")
+}
+
+test "an integer enum converts to an integer value" {
+    assert Level.High.to_val()? == sql.Val.Int(2)
+}
+
+test "a text enum binds as one text parameter" {
+    let q = sql.begin(1, 8)
+    q.lit("x = ")
+    q.val(Phase.Draft)
+    let (_text, params) = q.finish().build(.Postgres)?
+    assert params == [sql.Val.Text("draft")]
+}
+
+test "an integer enum binds as one integer parameter" {
+    let q = sql.begin(1, 8)
+    q.lit("x = ")
+    q.val(Level.Medium)
+    let (_text, params) = q.finish().build(.Sqlite)?
+    assert params == [sql.Val.Int(1)]
+}
+
+test "an unknown stored text does not read as an enum" {
+    assert (try Phase.from_val(sql.Val.Text("archived"))).err() == .Some(sql.Error.Decode)
+}
+
+test "a stored text in another case does not read as an enum" {
+    assert (try Phase.from_val(sql.Val.Text("InReview"))).err() == .Some(sql.Error.Decode)
+}
+
+test "an integer does not read as a text enum" {
+    assert (try Phase.from_val(sql.Val.Int(0))).err() == .Some(sql.Error.Decode)
+}
+
+test "an unknown stored integer does not read as an enum" {
+    assert (try Level.from_val(sql.Val.Int(3))).err() == .Some(sql.Error.Decode)
+}
+
+test "a negative stored integer does not read as an enum" {
+    assert (try Level.from_val(sql.Val.Int(-1))).err() == .Some(sql.Error.Decode)
+}
+
+test "a text does not read as an integer enum" {
+    assert (try Level.from_val(sql.Val.Text("1"))).err() == .Some(sql.Error.Decode)
+}
+
+test "a null does not read as an enum" {
+    assert (try Phase.from_val(sql.Val.Null)).err() == .Some(sql.Error.Decode)
+}
+
+test "an unknown stored text in a row is a decode error" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE tickets (id INTEGER PRIMARY KEY NOT NULL, phase TEXT NOT NULL, level INTEGER NOT NULL)")?
+        sql.exec_script("INSERT INTO tickets (phase, level) VALUES ('archived', 0)")?
+        assert (try enum_ticket()).err() == .Some(sql.Error.Decode)
+    }
+}
+
+test "to_text answers the snake-case name" {
+    assert Enum.to_text(Phase.InReview) == "in_review"
+}
+
+test "from_text answers the variant of a snake-case name" {
+    assert Enum.from_text<Phase>("published") == .Some(Phase.Published)
+}
+
+test "from_text answers none for an unknown name" {
+    assert Enum.from_text<Phase>("") == .None
+}
+
+test "to_int answers the declaration index" {
+    assert Enum.to_int(Phase.Published) == 2
+}
+
+test "from_int answers the variant at an index" {
+    assert Enum.from_int<Level>(0) == .Some(Level.Low)
+}
+
+test "from_int answers none past the last index" {
+    assert Enum.from_int<Level>(3) == .None
+}
+
+// A schema for `derive_enum` to read: one enum named `Shape` with `variants`, the type
+// attributes `attrs`, and one `i64` type for payload fields.
+priv fn enum_schema(move variants: Vec<std.meta.Variant>, move attrs: Vec<std.meta.AttrArg>) -> std.meta.Schema {
+    std.meta.Schema {
+        target: std.meta.Def { id: 0 },
+        trait_def: std.meta.Def { id: 1 },
+        defs: [
+            std.meta.DefInfo { name: "Shape", has_origin: true, shape: std.meta.DefShape.Enum { linear: false, variants }, path: "app.Shape", generic_path: "app.Shape", type_args: [] },
+            std.meta.DefInfo { name: "Enum", has_origin: true, shape: std.meta.DefShape.Other, path: "vein.record.Enum", generic_path: "vein.record.Enum", type_args: [] },
+        ],
+        types: [std.meta.TyNode.Scalar { kind: std.meta.Scalar.I64 }],
+        implemented: [],
+        uses: [],
+        def_attrs: [attrs, []],
+    }
+}
+
+priv fn unit_variant(name: str) -> std.meta.Variant {
+    std.meta.Variant { name: name.clone(), fields: [], attrs: [] }
+}
+
+priv fn payload_variant(name: str) -> std.meta.Variant {
+    let side = std.meta.Field { name: "side", ty: std.meta.Ty { id: 0 }, born: "", attrs: [], refined: .None }
+    std.meta.Variant { name: name.clone(), fields: [side], attrs: [] }
+}
+
+priv fn storage_attr(value: str) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: "storage", value: std.meta.AttrValue.Str { value: value.clone() } }
+}
+
+test "the deriver refuses an enum with a payload, naming the variant" {
+    let plan = derive_enum(enum_schema([unit_variant("Circle"), payload_variant("Square")], []))
+    assert plan is .Refuse { field: "Square", .. }
+}
+
+test "the deriver's payload refusal says why" {
+    let plan = derive_enum(enum_schema([payload_variant("Square")], []))
+    assert plan is .Refuse { reason: "vein.record.Enum needs variants without payloads; `Square` has one", .. }
+}
+
+test "the deriver refuses an unknown storage, naming the attribute" {
+    let plan = derive_enum(enum_schema([unit_variant("Circle")], [storage_attr("json")]))
+    assert plan is .Refuse { field: "storage", reason: "vein.record.Enum `storage` is \"text\" or \"integer\", not \"json\"" }
+}
+
+test "the deriver refuses two variants stored as the same text" {
+    let plan = derive_enum(enum_schema([unit_variant("Http"), unit_variant("HTTP")], []))
+    assert plan is .Refuse { field: "HTTP", reason: "vein.record.Enum stores `Http` and `HTTP` both as \"http\"; rename one" }
+}
+
+test "the deriver refuses an underscore that does not change the stored text" {
+    let plan = derive_enum(enum_schema([unit_variant("InReview"), unit_variant("In_Review")], []))
+    assert plan is .Refuse { field: "In_Review", .. }
+}
+
+test "the deriver refuses a stored-text collision under integer storage too" {
+    let plan = derive_enum(enum_schema([unit_variant("Http"), unit_variant("HTTP")], [storage_attr("integer")]))
+    assert plan is .Refuse { field: "HTTP", .. }
+}
+
+test "the deriver refuses an enum with no variants" {
+    let plan = derive_enum(enum_schema([], []))
+    assert plan is .Refuse { field: "", reason: "vein.record.Enum needs at least one variant" }
+}
