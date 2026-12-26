@@ -45,10 +45,8 @@ beside each, `conformance/pubsub_sql_tests.blood`, `fuzz_tests.blood`.
   and counts once; with a cursor it replaces that connection's backlog entry for the topic (the
   requeue above relies on it); a refused watch adds no backlog — the seam's doc leaves repeats open
   — cost if wrong: none outside this package.
-- Ruling trim order: on every 100th publish the trim runs before the insert, and a failed trim
-  fails the publish with `Backend` (nothing stored) — the plan lists the trim as "also", without
-  an order; swallowing a failed `DELETE` would hide a broken database (lint `silent_try_discard`)
-  — cost if wrong: a publish fails when only the trim failed.
+- Ruling trim order: on every 100th publish the trim runs before the insert (superseded for
+  failures by 34a-trim below: a failed trim no longer fails the publish).
 - Ruling `PubSub.Memory` poll limit: `poll` answers at most 100 messages, as `PubSub.Db` — the
   pump's work per topic per tick is bounded the same on both layers — cost if wrong: none (the
   rest is read next tick).
@@ -79,7 +77,47 @@ beside each, `conformance/pubsub_sql_tests.blood`, `fuzz_tests.blood`.
   PostgreSQL caveat are in the `///` docs of `PubSub.Db` and `pubsub.blood` — cost if wrong: WP-42
   copies them.
 
+## Fix round 1 (lead rulings)
+
+- Ruling 34a-refused (lead): `catch_up` stops a connection's batch at the first `push_to` that
+  answers `false` and leaves it in the backlog at the batch's starting cursor, out of the hub, for
+  that tick (re-delivers, never loses); live `publish` refusals are best-effort, left to the hub's
+  overflow handling, and documented on `pump`.
+- Ruling 34a-catchup (lead): at most 16 catch-up connections per tick across all topics,
+  round-robin. Implemented: every waiting stream of a topic leaves the hub (so no live message
+  overtakes its backlog); those past the tick's 16 go back into the backlog first (`watch`), so
+  they lead next tick.
+- Ruling 34a-cost (lead): the per-topic `poll` seam stays; `pump`'s and `PubSub.Db`'s docs say each
+  listened topic costs one indexed query per tick with `PubSub.Db`, topics are bounded by the
+  signed names the app hands out, and `PubSub.Pg`/`PubSub.Redis` are the scale path.
+- Ruling 34a-trim (lead): a failed trim logs `Warn` on `vein.cable` (`op: "trim"`, `topic`) and the
+  message is published anyway. Seam change this needs, recorded here: `pub layer PubSub.Db: PubSub
+  needs { sql.Db, std.sys.Clock, std.Log }` (was `{ sql.Db, std.sys.Clock }`) and
+  `pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error }`.
+  Task 12's generated apps already provide `log.Stderr` for `std.Log`.
+- Ruling 34a-index (lead): the cable table gets `CREATE INDEX vein_cable_messages_created_at ON
+  vein_cable_messages (created_at)` in both dialects.
+- Ruling W3-32a (lead): `_` is allowed in stream paths; pinned by "a stream path stays within the
+  URL-safe bytes" with a name whose token holds `_` (`\u{ffff}` → `77-_`). Task 8 pins it through the
+  gate.
+- Finding `\r`: `http.sse_event` (`sse_writer.blood`, `sse_data`) ends a `data:` line at each CRLF,
+  CR or LF, so a payload `a\rid: 9\r\nevent: x` is written as three `data:` lines and no `\r`; no
+  field can be injected. `text_of` is unchanged; pinned by "a carriage return in a payload cannot
+  write an SSE field" (the client reads CR and CRLF back as LF).
+- Finding deferred close: `http`'s exchange loop (`server/exchange.blood`, the serve loop) calls
+  `Ticker.on_tick` between `flush_sse_hub_sockets`/`deliver_exchange_sockets` passes, and
+  `SseHub.push_to`/`publish` only enqueue (`sse_hub_enqueue`); overflow closes and `on_close` run
+  in the flush after the tick returns. So `forget` never runs inside `pump`, and no "still known"
+  check is needed before `catch_up` re-watches.
+
 ## Mutations (gate 7)
+
+Fix round 1: ignoring a refused `push_to` → "a stream whose queue refuses a backlog message stays
+in the backlog at its cursor", "… does not rejoin the hub"; no catch-up cap → "at most 16 streams
+catch up per tick", "the streams left over catch up at the next tick", "a stream waiting for its
+turn gets no live message before its backlog"; no trim warning → "a failed trim logs a warning on
+vein.cable"; a failed trim failing the publish → "a failed trim still stores the message".
+
 
 Each guard removed, the named tests failed, the guard restored:
 
