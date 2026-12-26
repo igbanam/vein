@@ -1880,7 +1880,13 @@ pub service PubSub {
 }
 pub layer PubSub.Memory: PubSub
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log }
-// vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
+// vein.cable.pg (34c-pool, PF-12):
+//   pub layer vein.cable.PubSub.Pg(config: vein.cable.pg.Config, pool: sql.pg.Pool): vein.cable.PubSub
+//     needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+//   (`sql.pg.Pool` is a struct, so it is a layer argument and cannot be a `needs` entry)
+// vein.cable.redis:
+//   pub layer vein.cable.PubSub.Redis(config: vein.cable.redis.Config): vein.cable.PubSub
+//     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 // vein.cable.pg.Config { pub channel: str = "vein_cable" }
 // vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
 //   (`url` may embed a password; ruling P33)
@@ -1978,9 +1984,34 @@ every 100th publish (before the insert; a failed trim logs `Warn` and the messag
 `TooLarge`. Guarantee: best-effort; on PostgreSQL concurrent publishers may commit ids out of
 order, so a reader may miss a message (use `PubSub.Pg` there). `store_message`, `read_messages` and
 `newest_message_id` (above) are `PubSub.Db`'s steps; Task 11's `PubSub.Pg` calls them instead of
-copying SQL (PF-11). Task 11 gives `PubSub.Pg` the `needs` it
-really uses (for example `sql.pg.Pool` for the listening lease) and updates the comment line above
-(PF-12).
+copying SQL (PF-11).
+
+`PubSub.Pg` (WP-34c, 34c-pool, 34c-order) stores with `store_message` inside a transaction holding
+a per-topic `pg_advisory_xact_lock`, so per topic ids commit in order (no skipped message), then
+`NOTIFY`s the topic after the commit; a failed `NOTIFY` logs `Warn` (`op: "notify"`) and the
+message stays (34c-notify). Notifications only mark topics dirty, and `poll` reads a topic only
+when it was notified, is new, was asked for from behind, filled a page, or was last read a second
+or more ago (the 1 s sweep), so a lost notification delays a message by about a second, never
+loses it (34c-sweep). Its listening connection is leased from the `pool` argument for the layer's
+lifetime; give it a small pool of its own (`max_size: 1`, a short connect timeout), not the app's
+request pool. A failed attempt to listen logs `Warn` (`op: "listen"`) and is retried 5 s after it
+returned (stamped after the attempt), doubling to 60 s, reset once listening works; with no free
+connection in the pool (`Pool.stats`) no attempt is made (34c-relisten). Known limit (WP-3A
+measures it): while PostgreSQL is down, one attempt per back-off window waits inside the tick
+until the connect fails. A topic in a log line is its first 64 bytes, every byte outside
+printable ASCII written `?` (34c-logtopic).
+
+`PubSub.Redis` keeps one sorted set `{<prefix><topic>}` and one never-expiring counter
+`{<prefix><topic>}:seq` per topic (a Redis Cluster hash tag: one slot per topic, 34c-hashtag);
+`publish` is one atomic `EVAL` (INCR, ZADD, trim to 1,000, PEXPIRE 24 h on the set only) and is
+never retried; `poll` is `ZRANGEBYSCORE … LIMIT 0 100 WITHSCORES`; `head` is
+`GET {<prefix><topic>}:seq`. The counter never expires (34c-counter): eviction or `FLUSHDB`
+restarts a topic's sequence, and readers ahead of it miss messages until it catches up. After a
+failed call it sends nothing for a window of 1 s doubling to 30 s (reset by a success):
+`publish`/`head` fail `Backend` at once and `poll` answers nothing new; one `Warn` per window
+(34c-redis-backoff). An empty hash tag (an empty prefix and a topic that is empty or starts with
+`}`) gives `CROSSSLOT` on a cluster; documented. Replies of the wrong shape fail `Backend` with a
+`Warn` naming a fixed kind (34c-reply).
 
 Guarantees: best-effort fan-out; a subscriber that reconnects resumes from its cursor within the
 retention window (`PubSub.Db`), otherwise it starts from now. No delivery guarantee to a
@@ -2314,7 +2345,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `Blobs.S3` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
-| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic` |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `PubSub.Pg` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `PubSub.Redis` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
 | `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |
