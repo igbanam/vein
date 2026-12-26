@@ -4,33 +4,58 @@ namespace vein.cable
 // hold a stream open, so the streams are not a mounted `@derive(http.Api)` service: the app's
 // `Site.Root` registers `routes`, asks `answer` first in `handle`, calls `forget` from `on_close`,
 // and its `http.Ticker` layer calls `pump` on every tick. `Listeners` carries what the streams
-// listen to from the root to the tick (ruling W3-4).
+// listen to from the root to the tick (ruling W3-4). The tick runs on the root's reactor, so
+// `answer`, `forget` and `pump` never run at the same time for one hub.
 
 /// The path the stream routes answer under; a page subscribes with
 /// `STREAM_PATH?s=<signed_stream(name)>` (`stream_path`, ruling W3-4).
 pub const STREAM_PATH: str = "/vein/cable/stream"
 
-/// Registers the stream routes on the root exchange's router.
-// pending: WP-34
+/// The route id of the stream route on the root exchange's router.
+priv const STREAM_ROUTE: u32 = 0xCAB1
+
+/// The idle keep-alive interval of a stream, in milliseconds.
+priv const HEARTBEAT_MS: u64 = 15_000
+
+/// Registers the stream route (`GET STREAM_PATH`) on the root exchange's router.
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    assert false
+    b.add_stream(.Get, STREAM_PATH, STREAM_ROUTE)?
 }
 
 /// The outcome for a stream route: an SSE stream subscribed in `http.SseHub` under the topic the
 /// signed stream name carries, and recorded in `Listeners`. A bad token answers 404 and
 /// subscribes nothing (ruling W3-5). `None` for any other route.
-// pending: WP-34
+///
+/// The token is the query's first `s` (at most 4 KiB). A `Last-Event-ID` that is a `u64` asks to
+/// resume after that cursor; any other value is ignored. A registry or hub at its limit answers
+/// 503 and leaves nothing behind. The stream sends a keep-alive comment every 15 s when idle.
 pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
     needs { http.SseHub, vein.crypto.Keys, Listeners }
 {
-    assert false
-    .None
+    if meta.route_id != STREAM_ROUTE {
+        return .None
+    }
+    let .Some(token) = token_in_query(req.query()) else {
+        return .Some(refused(404))
+    }
+    let .Some(name) = stream_name_of(token) else {
+        return .Some(refused(404))
+    }
+    let after = resume_cursor(req)
+    if !Listeners.watch(meta.conn_id, name, after) {
+        return .Some(refused(503))
+    }
+    if !http.SseHub.subscribe(meta.conn_id, name) {
+        Listeners.unwatch_all(meta.conn_id)
+        return .Some(refused(503))
+    }
+    .Some(http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } })
 }
 
 /// Forgets the subscriptions of a stream that closed, in `http.SseHub` and in `Listeners`.
-// pending: WP-34
 pub fn forget(meta: http.RequestMeta) needs { http.SseHub, Listeners } {
-    assert false
+    http.SseHub.unsubscribe_all(meta.conn_id)
+    Listeners.unwatch_all(meta.conn_id)
 }
 
 /// The read position of each listened topic, kept by the app's tick layer between pumps.
@@ -41,25 +66,137 @@ pub fn Cursors.new() -> Cursors {
     Cursors { positions: [] }
 }
 
-/// The signed stream name a client subscribes with: `<base64url(name)>--<hex mac>`, made with
-/// `Keys.mac` under the purpose `vein.cable.stream`, with no expiry (ruling W3-5).
-// pending: WP-34
-pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
-}
-
-/// The path a page subscribes to stream `name` with: `STREAM_PATH?s=<signed_stream(name)>`
-/// (ruling W3-4).
-// pending: WP-34
-pub fn stream_path(name: str) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
-}
-
 /// Called from the server tick: moves new messages for the topics `Listeners` holds to the
 /// connected clients through `http.SseHub`, serving each `Listeners.backlog` first. Never waits.
-// pending: WP-34
+///
+/// Per topic: a topic seen for the first time starts at `PubSub.head` (a new stream starts from
+/// now); otherwise the messages after its cursor are published to the topic's streams. A stream in
+/// the topic's backlog (it sent `Last-Event-ID`) is taken out of the hub for the tick, gets at
+/// most 100 messages after its own cursor with `push_to`, and rejoins the hub once it has caught
+/// up; until then it stays in the backlog, so its messages keep their order. A topic `Listeners`
+/// no longer lists is dropped from `cursors`.
+///
+/// Event ids: the last frame of a batch carries the batch's new cursor and earlier frames the
+/// cursor the batch started from, since `PubSub.poll` answers only the last cursor. A client that
+/// drops in the middle of a batch resumes before it: it may see a message twice, never miss one.
+///
+/// A `PubSub` failure logs `Warn` on `vein.cable` (`op`, `topic`) and the pump goes on with the
+/// next topic. One `Debug` record per topic that got messages (`op: "deliver"`, `topic`, `count`).
 pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, Listeners, std.Log } {
-    assert false
+    let known: Map<str, u64> = Map.new()
+    for (t, c) in cursors.positions {
+        known.insert(t.clone(), c)
+    }
+    let next: Vec<(str, u64)> = []
+    for topic in Listeners.topics() {
+        if pump_topic(topic, known.lookup(topic.clone())) is .Some(c) {
+            next.push((topic.clone(), c))
+        }
+    }
+    cursors.positions = next
+}
+
+/// One topic's turn of `pump`; answers the topic's cursor, or `None` when its head could not be
+/// read (the topic is tried again next tick).
+priv fn pump_topic(topic: str, known: Option<u64>) -> Option<u64> needs { PubSub, http.SseHub, Listeners, std.Log } {
+    let start = match known {
+        .Some(c) => c,
+        .None => match try PubSub.head(topic) {
+            .Ok(h) => h,
+            .Err(_) => {
+                warn_failure("head", topic)
+                return .None
+            },
+        },
+    }
+    let waiting = Listeners.backlog(topic)
+    for (conn, _) in waiting {
+        http.SseHub.unsubscribe(conn, topic)
+    }
+    let live = start
+    let count: u64 = 0
+    if known is .Some(_) {
+        let out: Vec<Vec<u8>> = []
+        match try PubSub.poll(topic, start, mut out) {
+            .Ok(n) => {
+                live = n
+                count += publish_batch(topic, start, n, out)
+            },
+            .Err(_) => warn_failure("poll", topic),
+        }
+    }
+    for (conn, after) in waiting {
+        count += catch_up(topic, conn, after, live)
+    }
+    if count > 0 {
+        std.Log.log(.Debug, "vein.cable", "deliver", [.Str("op", "deliver"), .Str("topic", topic), .Uint("count", count)])
+    }
+    .Some(live)
+}
+
+/// Publishes `batch` (read after `start`, ending at `end`) to the topic's streams; answers how
+/// many messages it published.
+priv fn publish_batch(topic: str, start: u64, end: u64, batch: Vec<Vec<u8>>) -> u64 needs { http.SseHub } {
+    let n = batch.len()
+    let i: u64 = 0
+    for payload in batch {
+        i += 1
+        let _ = http.SseHub.publish(topic, frame_of(payload, if i == n { end } else { start }))
+    }
+    n
+}
+
+/// Sends `conn` up to 100 messages of `topic` after its cursor `after`; it rejoins the hub when
+/// it reached `live` (or nothing more could be read), else it stays in the backlog at its new
+/// cursor. Answers how many messages it sent.
+priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> u64 needs { PubSub, http.SseHub, Listeners, std.Log } {
+    let out: Vec<Vec<u8>> = []
+    let end = match try PubSub.poll(topic, after, mut out) {
+        .Ok(n) => n,
+        .Err(_) => {
+            warn_failure("poll", topic)
+            let _ = Listeners.watch(conn, topic, .Some(after))
+            return 0
+        },
+    }
+    let n = out.len()
+    let i: u64 = 0
+    for payload in out {
+        i += 1
+        let _ = http.SseHub.push_to(conn, frame_of(payload, if i == n { end } else { after }))
+    }
+    if n > 0 && end < live {
+        let _ = Listeners.watch(conn, topic, .Some(end))
+    } else {
+        let _ = http.SseHub.subscribe(conn, topic)
+    }
+    n
+}
+
+/// An SSE frame for `payload` with event id `cursor`; bytes that are not UTF-8 become U+FFFD.
+priv fn frame_of(payload: [u8], cursor: u64) -> http.SseFrame {
+    http.SseFrame { id: "$cursor", data: text_of(payload) }
+}
+
+/// `payload` as text, invalid UTF-8 replaced by U+FFFD.
+priv fn text_of(payload: [u8]) -> str {
+    std.text.from_utf8_lossy(payload)
+}
+
+/// Logs a `PubSub` failure; the topic is a stream name, never a token.
+priv fn warn_failure(op: str, topic: str) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic)])
+}
+
+/// The cursor a stream asks to resume after: its `Last-Event-ID` when that is a `u64`.
+priv fn resume_cursor(req: http.Request) -> Option<u64> {
+    let .Some(text) = req.header("Last-Event-ID") else {
+        return .None
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// A bodiless reply with `status`; it says nothing about why.
+priv fn refused(status: u16) -> http.Outcome {
+    http.Outcome.Reply(http.Response.empty(status))
 }
