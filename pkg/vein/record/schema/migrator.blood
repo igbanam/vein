@@ -13,7 +13,9 @@ namespace vein.record
 /// A pending migration whose version is lower than the newest applied one is refused before
 /// anything runs: `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older
 /// than the newest applied" }`, naming the smallest such `v`. Rails would run it; Vein asks the
-/// team to renumber interleaved migrations. `pending` still lists such a version.
+/// team to renumber interleaved migrations. `pending` still lists such a version. The check reads
+/// the applied versions inside the run's transaction, after the migrator lock is taken (ruling
+/// W2-40), so a migrator that finished meanwhile is seen; a refused run writes nothing.
 ///
 /// The checksum recorded for each migration is over Vein's rendered SQL, so the pinned
 /// conformance tables are a compatibility surface: a renderer change makes an already applied
@@ -25,8 +27,11 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } 
     if list.is_empty() {
         return 0
     }
-    refuse_out_of_order(list, dialect)?
-    migrate_locked(list, dialect) catch { e => fail .Database(e) }
+    let run = migrate_locked(list, dialect) catch { e => fail .Database(e) }
+    match run {
+        .Ran { count } => count,
+        .Older { version } => fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${version} is older than the newest applied" },
+    }
 }
 
 /// Undo the last `steps` applied migrations, newest first; answers how many were undone.
@@ -120,31 +125,46 @@ priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.
     list
 }
 
-// Fails `SchemaMismatch` naming the smallest pending version that is lower than the newest
-// applied one: upstream `sql.migrate` would refuse it with a bare `Usage`.
-priv fn refuse_out_of_order(list: [sql.Migration], dialect: sql.Dialect) needs { sql.Db } fails { Error } {
-    let applied = applied_versions(dialect)?
-    if applied.is_empty() {
-        return
-    }
-    let newest = applied[0]
-    for m in list {
-        if m.version < newest && !applied.contains(m.version) {
-            fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${m.version} is older than the newest applied" }
-        }
-    }
+// What a locked run did: applied `count` migrations, or applied none because the pending
+// `version` is older than the newest applied one.
+priv enum LockedRun {
+    Ran { count: u64 }
+    Older { version: i64 }
 }
 
-// The run inside one write transaction, with the migrator lock.
-priv fn migrate_locked(list: [sql.Migration], dialect: sql.Dialect) -> u64 needs { sql.Db } fails { sql.Error } {
+// The smallest pending version lower than the newest applied one (`applied` newest first):
+// upstream `sql.migrate` would refuse it with a bare `Usage`.
+priv fn older_pending(list: [sql.Migration], applied: Vec<i64>) -> Option<i64> {
+    let newest = match applied.get_cloned(0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    for m in list {
+        if m.version < newest && !applied.contains(m.version) {
+            return .Some(m.version)
+        }
+    }
+    .None
+}
+
+// The run inside one write transaction: the migrator lock, then the out-of-order check, then
+// upstream `sql.migrate` (ruling W2-40). A refused run commits a transaction that wrote nothing.
+priv fn migrate_locked(list: [sql.Migration], dialect: sql.Dialect) -> LockedRun needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut t =>
         provide { sql.InTx(t.id()) } { migrate_in_tx(list, dialect)? }
     }?
 }
 
-priv fn migrate_in_tx(list: [sql.Migration], dialect: sql.Dialect) -> u64 needs { sql.Db } fails { sql.Error } {
+priv fn migrate_in_tx(list: [sql.Migration], dialect: sql.Dialect) -> LockedRun needs { sql.Db } fails { sql.Error } {
     take_migrator_lock(dialect)?
-    sql.migrate(list)?
+    let applied = applied_versions(dialect) catch {
+        Error.Database(e) => fail e,
+        _ => fail sql.Error.Internal,
+    }
+    if older_pending(list, applied) is .Some(version) {
+        return LockedRun.Older { version }
+    }
+    LockedRun.Ran { count: sql.migrate(list)? }
 }
 
 // One undo inside one write transaction, with the migrator lock.
