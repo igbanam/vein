@@ -1598,8 +1598,8 @@ pub service Blobs {
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
-// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
-//   (Task 7 adds `std.Log` and whatever 0.0.23 needs for the capped back-off, and updates this line; PF-14)
+// vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log }
+//   (`std.Log` added by Task 7, PF-14; the back-off is in place and needs nothing more, 33-backoff)
 // vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
 //     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
 
@@ -1765,9 +1765,27 @@ The rest of `Previewer.Tools` as built (WP-32, rulings 32-needs, 32-flags, 32-fs
 
 `Blobs.S3` (WP-33, ruling W3-14) signs with AWS Signature V4 through `vein.crypto.Keys.mac_with`
 (the derived signing key chain), hashes payloads with `std.crypto.sha256`, sends
-`x-amz-content-sha256` with the payload hash on `PUT` and `UNSIGNED-PAYLOAD` on presigned `GET`
-URLs; it retries only `500`, `502`, `503`, `504` and transport timeouts, at most 3 attempts with
-capped back-off from `schedule`.
+`x-amz-content-sha256` with the payload hash on `PUT`, the empty payload's hash on `GET`, `HEAD`
+and `DELETE`, and `UNSIGNED-PAYLOAD` on presigned `GET` URLs; every request signs `host`,
+`x-amz-content-sha256` and `x-amz-date` (plus `content-type` on `put`, `range` on `get_range`).
+Retries (33-retry): `500`, `502`, `503`, `504`, timeouts, refused (`Connect`) and broken
+(`Transport`) connections, at most 3 attempts, with an in-place capped back-off of 100 ms, 200 ms
+(cap 1 s; 33-backoff; W3-14 reworded: no `schedule` dependency); a DNS failure is not retried; on
+the last attempt a timeout is `Timeout`, any other transport failure `Io`. Every attempt has a 30 s
+total timeout (33-timeout), so a large `get` over a slow link fails at 30 s. `NoSuchBucket` is `Io`
+for every operation (33-bucket); otherwise 404/`NoSuchKey` is `NotFound` and 413/`EntityTooLarge`
+is `TooLarge`. A body read that answers nothing before the body is done is `Io` (33-chunk), also on
+an error reply. Bodies are capped (100 MiB `get`, over is `TooLarge`; error bodies 64 KiB). A key
+that is empty, over 1,024 bytes, holds a control byte, or has an empty, `.` or `..` segment is
+`NotFound`; an endpoint other than `http(s)://host[:port]` (authority lower-cased, 33-host) or a
+bucket outside `[a-z0-9.-]{3,63}` is `Io`; both before anything is sent. A header value with CR or
+LF is refused; a tab is signed as sent. `exists` answers `false` for 404 and `Io` for 403 (S3's
+answer for a missing key without `s3:ListBucket`); a plain `HEAD` has no body, so a missing bucket
+cannot be told from a missing key and also answers `false`. `url(key, expires_in)` reads the stored
+type with `HEAD` (a missing key is `NotFound`) and presigns a `GET` signing `response-content-type`
+and `response-content-disposition` (`inline` for the W3-8 list, else `attachment`, with no
+filename; 31-s3, 33-url) with `X-Amz-Expires` clamped to 1..=604,800; S3 cannot send `nosniff`
+through presign parameters, so safety rests on the forced `attachment` and the signed type.
 
 ### Direct uploads v1
 
@@ -2219,7 +2237,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`) |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
-| `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32) |
+| `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `Blobs.S3` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
 | `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |

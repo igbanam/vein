@@ -1061,7 +1061,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 
 - `service Blobs` stores bytes by key: `put`, `get`, `get_range`, `remove`, `exists`, `url`.
   Layers: `Blobs.Disk`, `Blobs.Memory`, and `Blobs.S3` (in `vein.storage.s3`: Signature V4 over
-  the `http` client with `vein.crypto`). Mirroring to a second backend is not in version 1.
+  the `http` client with `vein.crypto`; retries of transient failures use an in-place capped back-off
+  of 100 ms and 200 ms, not `schedule`, W3-14, 33-backoff). Mirroring to a second backend is not in version 1.
 - Tables: blobs, attachments, variant records. Attaching links a blob to a record by name;
   accessors are generated one-liners (`Post.cover(post)`).
 - Files are addressed by signed, expiring URLs served through redirect or proxy endpoints: the
