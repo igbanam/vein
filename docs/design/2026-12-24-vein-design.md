@@ -1006,7 +1006,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 
 - A job is a struct deriving `std.Json` with a `perform` function. The app's `enum Jobs` lists
   every job; `Jobs.run` is a generated `match`. A row stores the job enum as `std.Json` encodes it: `"Ping"` for a variant without fields,
-  `{"Cleanup": {...}}` for one with fields; `recurring_from_toml` writes `{"<job>": <args>}`.
+  `{"Cleanup": {...}}` for one with fields; `recurring_from_toml` writes `{"<job>": <args>}`. A
+  variant that holds its own struct is stored in std.Json's tuple form, `{"Cleanup":{"0":{...}}}`;
+  the generated scheduler reads a recurring payload as written, then in the wrapped form, and
+  refuses at start-up (before pushing anything) a payload that decodes as neither.
+- As built (Task 14): `jobs relay` keeps a job's own `Options.key`, else writes `vein.outbox:<id>`;
+  `jobs retry` and `jobs discard` take `all` or one id; `jobs failed` lists the failed set.
 - `service Queue` has `push`, `claim`, `complete`, `retry`, `discard`, `extend`, `checkpoint`.
 - `Queue.Db` claims with one atomic statement (`UPDATE ... WHERE id = (SELECT ... LIMIT 1)
   RETURNING`, with `FOR UPDATE SKIP LOCKED` on PostgreSQL). Each claim increments a fencing
@@ -1050,13 +1055,26 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 
 - A mailer is a function that returns a `Message` (addresses, subject, text part, HTML part,
   attachments). `Message.encode` writes RFC 5322 with MIME through `vein.mime`.
-- `service Delivery` sends one message. Layers: `Delivery.Smtp` (in `vein.mail.smtp`: SMTP with
+- `service Delivery` sends one message. Layers: `vein.mail.smtp.Delivery` (the adapter package
+  `vein.mail.smtp`, owner decision F4: SMTP with
   STARTTLS or implicit TLS through `tls.io`, `AUTH PLAIN` and `LOGIN`), `Delivery.File` (writes
   `.eml` files, the development default), `Delivery.Log`, `Delivery.Memory` (tests).
   Interceptors are wrapping layers.
 - Sending later is the job `Jobs.Mail(message)`. Send after the transaction commits, by
   enqueuing in the transaction rather than calling SMTP inside it.
-- Previews in development: a generated table of preview functions served under `/vein/mail`.
+- Previews in development: a generated table of preview functions served under `/vein/mail`
+  (`app/mailers/previews.blood`; the route answers 404 unless diagnostics are on).
+- Production mail goes through SMTP (Task 20, ending Task 14's stopgap). A generated mailer's
+  `MailDelivery(production)` delivers with `vein.mail.smtp.Delivery` in production, configured by
+  the settings `mail.smtp.host`, `mail.smtp.port`, `mail.smtp.implicit_tls`, `mail.smtp.username`
+  and `mail.smtp.password` (the password in the credentials), read through `vein.Secrets`. With no
+  host set, a production delivery is logged at `Error` and fails; the job stays in `jobs failed`.
+  In development it writes `.eml` files. Blood 0.0.23 refuses an item declared outside a fetched
+  package's own name, so every adapter layer is named after its service in the adapter's
+  namespace (contracts 1, "Namespaces"); gate 8 fetches the adapters to prove it. The real SMTP
+  transport was run against `mailpit` (plain delivery on loopback with and
+  without a STARTTLS offer; refusal off loopback); a successful STARTTLS upgrade is blocked, as
+  loopback has no trusted certificate.
 - `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
   `vein.storage`, routes it with a generated `match` over recipient patterns, and exposes a
   relay ingress endpoint. Provider-specific webhooks are later packages.
@@ -1064,7 +1082,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 ### 9.12 `vein.storage`
 
 - `service Blobs` stores bytes by key: `put`, `get`, `get_range`, `remove`, `exists`, `url`.
-  Layers: `Blobs.Disk`, `Blobs.Memory`, and `Blobs.S3` (in `vein.storage.s3`: Signature V4 over
+  Layers: `Blobs.Disk`, `Blobs.Memory`, and `vein.storage.s3.Blobs` (the adapter `vein.storage.s3`: Signature V4 over
   the `http` client with `vein.crypto`; retries of transient failures use an in-place capped back-off
   of 100 ms and 200 ms, not `schedule`, W3-14, 33-backoff). Mirroring to a second backend is not in version 1.
 - Tables: blobs, attachments, variant records. Attaching links a blob to a record by name;
@@ -1103,7 +1121,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   lowercase hex SHA-256 of the bytes.
 - Direct uploads (W3-29; owner Q2): an original script, `vein_upload.js`, asks
   `Files.direct_upload` for a target, sends the bytes there (`Files.disk_upload` for `Blobs.Disk`
-  and `Blobs.Memory`, a presigned S3 `PUT` for `Blobs.S3`, through `Blobs.upload_target`) with
+  and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
   never finished leaves a blob row with no bytes; clean-up is WP-43's.
@@ -1111,8 +1129,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 ### 9.13 `vein.cable`
 
 - `service PubSub` publishes, and reads messages after a cursor without waiting. Layers:
-  `PubSub.Memory` (one process), `PubSub.Db` (a table with trimming, the default), `PubSub.Pg`
-  (`LISTEN`/`NOTIFY`), `PubSub.Redis`.
+  `PubSub.Memory` (one process), `PubSub.Db` (a table with trimming, the default), and the
+  adapters `vein.cable.pg.PubSub` (`LISTEN`/`NOTIFY`) and `vein.cable.redis.PubSub` (owner
+  decision F4: an adapter names its layer after the service in its own namespace).
 - The SSE endpoint serves signed stream names for Turbo (section 9.9). Nothing blocks the
   reactor: the server's periodic tick reads new messages for the topics that have listeners
   and hands them to upstream's SSE hub. The streams are answered by the app's root
@@ -1124,12 +1143,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   listen to from `answer` (in the root) to `pump` (in the tick) (W3-4). Stream names are signed
   with `Keys.mac` under `vein.cable.stream`, with no expiry; a bad token answers 404 and
   subscribes nothing (W3-5). `PubSub.Db` is best-effort: on PostgreSQL concurrent publishers may
-  commit ids out of order, so a reader may miss a message; use `PubSub.Pg` there (W3-6).
-  `PubSub.Pg(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
+  commit ids out of order, so a reader may miss a message; use `vein.cable.pg.PubSub` there (W3-6).
+  `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
   sweep; it listens on a connection leased from its own small pool, re-listening with a back-off
-  of 5 s to 60 s. `PubSub.Redis` publishes with one atomic `EVAL`, never retries it, and backs
+  of 5 s to 60 s. `vein.cable.redis.PubSub` publishes with one atomic `EVAL`, never retries it, and backs
   off 1 s to 30 s after a failed call; its keys are Redis Cluster hash tags. Contracts 20 has
   the details and the known limits.
 - WebSocket channels (an app `enum Channels` with a generated `match`) are in version 1, on the
@@ -1207,11 +1226,16 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 - The generated `main.blood` provides app-lifetime layers once, around the whole command `match`,
   with `// vein:layers` inside that `provide`, and its `Jobs` enum does not derive `Copy` (W3-18).
 - The app binary gains `jobs schedule` (the recurring scheduler), `jobs relay` (the outbox relay)
-  and `serve --prepare` (create the database if missing and migrate, under the migrator lock,
-  before serving, so a deploy needs no shell hook) (W3-11). Until Task 14 writes these arms in
-  the generated `main`, they answer "not available in this version of Vein".
-- `<app> db check` calls `vein.record.check_times` per model, which reports a `Time` column that
-  is not integer-class (W3-21).
+  and `serve --prepare` (migrate under the migrator lock before serving, so a deploy needs no shell
+  hook) (W3-11). As built (Task 14): on SQLite `--prepare` makes the database's folder and opening
+  it makes the file; **on PostgreSQL the database must already exist** (`createdb` once), which
+  amends W3-11's "create the database if missing". `examples/blog` answers the three arms with
+  "not available in this version of Vein" until Task 17.
+- `<app> db check` calls `vein.record.check_times` per model (the `// vein:models` anchor), which
+  reports a `Time` column that is not integer-class (W3-21).
+- Generators (Task 14, WP-38b): `vein generate job` and `mailer` (a mailer adds `vein.mail`,
+  locks a non-workspace app, and is refused in `--api` apps) and a JSON `controller` in `--api`
+  apps; the generated model normalises each draft in `insert_all` and `upsert_all`.
 - `vein check` reports, as a warning that does not fail the check, every call outside `gen/` to
   an accessor marked `// vein:deprecated <reason>` (W3-12). It reads templates with
   `vein.template.tags`, the compiler's own tokenizer (W2D-5).

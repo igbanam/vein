@@ -44,6 +44,9 @@ priv enum Action {
     /// Writes the two-file host package of design 9.16's install recipe into `dir`
     /// (`host_manifest` with `url` and `pin`, and `HOST_MAIN`).
     WriteHost { dir: str, url: str, pin: Pin }
+    /// Writes the adapter app into `dir`: `adapters_manifest` with `url` and `pin`, and
+    /// `ADAPTERS_MAIN` (Task 20).
+    WriteAdapters { dir: str, url: str, pin: Pin }
     /// `blood ARGS...` in `cwd`, with `BLOOD_PKG_ALLOW_LOCAL=1` when `allow_local`, and the store
     /// `store` (`BLOOD_DB`, inside the temporary folder; ruling U3).
     Blood { cwd: str, args: Vec<str>, allow_local: bool, store: str }
@@ -176,6 +179,87 @@ priv fn host_manifest(url: str, pin: Pin) -> str {
     out
 }
 
+/// The six adapter packages an app fetches for production services, each with the capabilities of
+/// its row in contracts 1 (`vein.gen`'s package graph), as `(name, caps)`.
+priv const ADAPTERS: [(str, str); 6] = [
+    ("vein.cache.db", ".Clock"),
+    ("vein.cache.redis", ".Clock, .Fs, .Net, .Random"),
+    ("vein.mail.smtp", ".Clock, .Fs, .Net, .Random"),
+    ("vein.storage.s3", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler"),
+    ("vein.cable.pg", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler"),
+    ("vein.cable.redis", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler"),
+]
+
+/// The adapter app's `main.blood`: one function per adapter layer that provides it by its name in
+/// the adapter's own namespace (owner decision F4), each needing what the layer needs.
+/// `blood check` loads every fetched adapter, so a declaration outside its package's name fails
+/// here ("external package ... cannot declare anything in namespace"), which a workspace build
+/// never reports (spike S14).
+priv const ADAPTERS_MAIN: str = r#"namespace adapters
+
+/// Nothing to run: `blood check` is the test.
+pub fn main() -> u8 { 0 }
+
+pub fn cache_db() needs { sql.Db, std.sys.Clock, std.Log } {
+    provide { vein.cache.db.Store } { }
+}
+
+pub fn cache_redis() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    provide { vein.cache.redis.Store(vein.cache.redis.Config {}) } { }
+}
+
+pub fn mail_smtp() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { vein.mail.smtp.Delivery(vein.mail.smtp.Config { host: "localhost" }) } { }
+}
+
+pub fn storage_s3() needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } {
+    let config = vein.storage.s3.Config { endpoint: "https://s3.example.com", bucket: "b", access_key_id: "k", secret_access_key: std.Redacted.new("s") }
+    provide { vein.storage.s3.Blobs(config) } { }
+}
+
+pub fn cable_pg(pool: sql.pg.Pool) needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    provide { vein.cable.pg.PubSub(vein.cable.pg.Config {}, pool) } { }
+}
+
+pub fn cable_redis() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    provide { vein.cable.redis.PubSub(vein.cable.redis.Config {}) } { }
+}
+"#
+
+/// The adapter app's `package.blood`: `adapters`, depending on the six `ADAPTERS` from `url` at
+/// `pin` (paths under `pkg/`), on `vein.crypto`, `sql`, `sql.pg` and `http` for the types its
+/// functions name, and the nine grants `blood pkg lock` asks for their capped dependencies on
+/// Blood 0.0.23 (probed for Task 20).
+priv fn adapters_manifest(url: str, pin: Pin) -> str {
+    let pinned = match pin {
+        .Rev { id } => "rev: \"$id\"",
+        .Tag { name } => "tag: \"$name\"",
+    }
+    let out = "/// `adapters`: an app that fetches Vein's adapter packages (Task 20).\nPackage {\n"
+    out.push("    name: \"adapters\"\n    entry: \"adapters.main\"\n    src: \".\"\n    toolchain: \"$HOST_TOOLCHAIN\"\n")
+    out.push("    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]\n    deps: [\n")
+    let vein_deps: Vec<(str, str)> = [(a.0.clone(), a.1.clone()) for a in ADAPTERS]
+    vein_deps.push(("vein.crypto", ".Random, .Clock"))
+    for (name, caps) in vein_deps {
+        out.push("        Dep { name: \"$name\", source: .Git { url: \"$url\", $pinned, path: \"pkg/${name.replace(".", "/")}\" }, caps: [$caps] }\n")
+    }
+    out.push("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n")
+    out.push("        Dep { name: \"sql.pg\", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n")
+    out.push("        Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("    ]\n    grants: [\n")
+    out.push("        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n")
+    out.push("        Grant { via: [\"vein.cache.redis\", \"redis\"], caps: [.Clock, .Fs, .Net, .Random] }\n")
+    out.push("        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n")
+    out.push("        Grant { via: [\"vein.mail.smtp\", \"tls\"], caps: [.Fs] }\n")
+    out.push("        Grant { via: [\"vein.mail.smtp\", \"tls.io\"], caps: [.Fs, .Net] }\n")
+    out.push("        Grant { via: [\"vein.cable.pg\", \"vein.cable\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("        Grant { via: [\"vein.cache.db\", \"vein.cache\"], caps: [.Clock] }\n")
+    out.push("        Grant { via: [\"vein.mail.smtp\", \"vein.mail\"], caps: [.Clock, .Fs, .Random] }\n")
+    out.push("        Grant { via: [\"vein.storage.s3\", \"vein.storage\"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+    out.push("    ]\n}\n")
+    out
+}
+
 /// The line saying `--db DIR` is not used, when it was given: `vein` was built in the workspace
 /// with that store before; the host package is not in a workspace, and `blood build --db` with a
 /// workspace's store builds that workspace instead (probed at gate 8; FX-B ruling).
@@ -195,17 +279,22 @@ priv fn pinned_text(url: str, pin: Pin) -> str {
 /// The run (design 9.16, ruling P95): build `vein` as a user installs it (FX-B ruling): a
 /// two-file host package in `TMP/host` depending on `veincli` by a Git source (the default mode:
 /// `file://<workspace>` at its committed HEAD `head`; `--published`: GitHub at the pin), `blood
-/// pkg lock`, `blood build` into `TMP/bin/vein` with the host's own store (`db_note`); then, with
-/// that binary, in `TMP/apps` the full
-/// flow for `blog` and the same for `blogapi --api` (whose server answers `GET /up` only).
-/// The host and each app build with a store of their own, `TMP/stores/<host|app>`, so removing the
-/// temporary folder frees them (ruling U3).
+/// pkg lock`, `blood build` into `TMP/bin/vein` with the host's own store (`db_note`); then the
+/// adapter app in `TMP/adapters`, which fetches the six adapter packages from the same source and
+/// pin and provides each layer (`blood pkg lock`, `blood check`; Task 20); then, with the `vein`
+/// binary, in `TMP/apps` the full flow for `blog` (with a mailer, so its production delivery
+/// through `vein.mail.smtp` is checked, tested and built) and the same for `blogapi --api` (no
+/// mailer; its server answers `GET /up` only). The host, the adapter app and each app build with
+/// a store of their own, `TMP/stores/<host|adapters|app>`, so removing the temporary folder frees
+/// them (ruling U3).
 priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step> {
     let vein = std.path.join(tmp, "bin/vein")
     let apps = std.path.join(tmp, "apps")
     let host = std.path.join(tmp, "host")
     let stores = std.path.join(tmp, "stores")
     let host_store = std.path.join(stores, "host")
+    let adapters = std.path.join(tmp, "adapters")
+    let adapters_store = std.path.join(stores, "adapters")
     let local = pin.is_none()
     let url = if local { "file://$workspace" } else { VEIN_URL }
     let host_pin: Pin = match pin {
@@ -215,9 +304,12 @@ priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step>
     }
     let build_args: Vec<str> = ["build", "veinhost.main", "-o", vein.clone()]
     let steps: Vec<Step> = [
-        Step { title: "host: write package.blood and main.blood (veincli from ${pinned_text(url, host_pin)})", action: .WriteHost { dir: host.clone(), url: url.clone(), pin: host_pin } },
+        Step { title: "host: write package.blood and main.blood (veincli from ${pinned_text(url, host_pin)})", action: .WriteHost { dir: host.clone(), url: url.clone(), pin: host_pin.clone() } },
         Step { title: "host: blood pkg lock", action: .Blood { cwd: host.clone(), args: ["pkg", "lock"], allow_local: local, store: host_store.clone() } },
         Step { title: "host: blood build veinhost.main -o $vein", action: .Blood { cwd: host.clone(), args: build_args, allow_local: local, store: host_store.clone() } },
+        Step { title: "adapters: write package.blood and main.blood (the six adapter packages from ${pinned_text(url, host_pin)})", action: .WriteAdapters { dir: adapters.clone(), url: url.clone(), pin: host_pin } },
+        Step { title: "adapters: blood pkg lock", action: .Blood { cwd: adapters.clone(), args: ["pkg", "lock"], allow_local: local, store: adapters_store.clone() } },
+        Step { title: "adapters: blood check", action: .Blood { cwd: adapters.clone(), args: ["check"], allow_local: local, store: adapters_store.clone() } },
     ]
     let flags = source_flags(pin, workspace)
     app_steps(mut steps, vein, apps, "blog", flags, [Probe { path: "/posts", body_has: "<h1>Posts</h1>" }, Probe { path: "/up", body_has: "ok" }], stores)
@@ -225,8 +317,9 @@ priv fn plan(pin: Option<Pin>, workspace: str, tmp: str, head: str) -> Vec<Step>
     steps
 }
 
-/// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold, `db migrate`,
-/// `check`, `test`, `build`, and the server. Each `vein` step uses the store `stores/<app>`.
+/// The steps for one app: `vein new` (with `--api` for `blogapi`), the scaffold, a mailer (full
+/// app only: the mailer's previews live in a full app), `db migrate`, `check`, `test`, `build`,
+/// and the server. Each `vein` step uses the store `stores/<app>`.
 priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: Vec<str>, probes: Vec<Probe>, stores: str) {
     let dir = std.path.join(apps, app)
     let store = std.path.join(stores, app)
@@ -239,6 +332,9 @@ priv fn app_steps(mut steps: Vec<Step>, vein: str, apps: str, app: str, flags: V
     }
     steps.push(vein_step(app, vein, apps, new_args, store))
     steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"], store))
+    if app != "blogapi" {
+        steps.push(vein_step(app, vein, dir, ["generate", "mailer", "Notifications", "welcome"], store))
+    }
     steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
     steps.push(vein_step(app, vein, dir, ["check"], store))
     steps.push(vein_step(app, vein, dir, ["test"], store))
