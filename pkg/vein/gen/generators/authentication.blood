@@ -1,0 +1,1666 @@
+namespace vein.gen
+
+// `vein generate authentication` (design 9.16): users with an Argon2id password, signing in and
+// out, password resets by signed expiring links (full apps) or bearer-token sessions (`--api`
+// apps), rate limiting on sign-in, and the app's own tests of each guarantee.
+//
+// The texts below are the generated files with `__APP__` for the app's package name,
+// `__VERSION__` for the users migration's version and `__NEXT__` for the sessions migration's
+// (`--api`). They are raw strings: `$$` in them is Blood's `$` in the generated file.
+
+/// The plan for `vein generate authentication` in the app `app`, its first migration at
+/// `version` (`--api`: the sessions table at `version + 1`).
+///
+/// Full app: `app/models/user.blood` (`User`: `email` unique and lower-cased, `password_digest`),
+/// its migration, `app/controllers/authentication.blood` (the `Authentication` service and its
+/// layer, `authenticate`, the session renewal, the reset tokens under the program constant
+/// `RESET_PURPOSE = "<app>.password_reset"`, ruling PF-22), the `Sessions` controller at
+/// `/session` (`new`, `create` rate limited to 10 per 3 minutes, `destroy`), the `Passwords`
+/// controller at `/passwords` (`new`, `create`, `edit`, `update`), their views, and the tests.
+/// The reset mail is Task 14's mailer (`mailer_plan` for `Passwords reset`) with its file, its
+/// templates, its tests and its preview line replaced by ones that carry the link; its shared
+/// pieces (`app/mailers/mail.blood`, the `Jobs.Mail` arm, `MailDelivery`) are the mailer's own.
+/// The `vein` tool adds `mailer_packages()` to `package.blood`.
+///
+/// `--api` app (`api_only`): `User` (deleting a user or changing its password deletes its
+/// sessions), `Session` (`sessions`: `user_id`, `token_digest` unique, the SHA-256 of a
+/// `vein.crypto.token(32)`; never the token), both migrations, `Authentication` reading
+/// `Authorization: Bearer`, the JSON `Sessions` controller at `/session` (`create` answers 201
+/// `{"token": ...}` or 401, rate limited; `destroy` 204), errors as JSON, and the tests. No
+/// password reset: an API app has no mailer.
+///
+/// Edits: each migration at `// vein:migrations`, each model's `check_times` at
+/// `// vein:models`, the mounts and controllers in `app/site.blood` (`Authentication.Live` first
+/// at `// vein:controllers`, so the controllers after it can use it). Refused with `BadName`: an
+/// app name `app_name` refuses, a version `check_version` refuses, and (`--api`) a version with
+/// no next one.
+priv fn authentication_plan(app: str, version: i64, api_only: bool) -> Plan fails { Error } {
+    let package = app_name(app)?
+    check_version(version)?
+    if api_only {
+        if version == 9_223_372_036_854_775_807 {
+            fail .BadName { name: "$version" }
+        }
+        return api_authentication_plan(package, version)
+    }
+    full_authentication_plan(package, version)?
+}
+
+/// The paths of the stock `Passwords reset` mailer files this generator writes its own of.
+priv fn replaced_mailer_paths() -> Vec<str> {
+    [
+        "app/mailers/passwords.blood",
+        "app/mailers/passwords_tests.blood",
+        "app/views/passwords_mailer/reset.html.vein",
+        "app/views/passwords_mailer/reset.text.vein",
+    ]
+}
+
+/// The full app's plan.
+priv fn full_authentication_plan(app: str, version: i64) -> Plan fails { Error } {
+    let mail = mailer_plan(app, "Passwords", ["reset"])?
+    let files: Vec<File> = []
+    for f in mail.files {
+        if !replaced_mailer_paths().contains(f.path) { files.push(f.clone()) }
+    }
+    let edits: Vec<Edit> = []
+    for e in mail.edits {
+        if e.anchor != "// vein:previews" { edits.push(e.clone()) }
+    }
+    let mine: Vec<File> = [
+        File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_FULL_TAIL_TEXT", app, version) },
+        users_migration_file(app, version),
+        File { path: "app/controllers/authentication.blood", contents: with_auth_names("$FULL_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$FULL_AUTHENTICATION_TAIL_TEXT", app, version) },
+        File { path: "app/controllers/sessions.blood", contents: with_auth_names(FULL_SESSIONS_TEXT, app, version) },
+        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT, app, version) },
+        File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$FULL_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$FULL_TESTS_TEXT", app, version) },
+        File { path: "app/views/sessions/new.html.vein", contents: with_auth_names(SESSIONS_NEW_VIEW, app, version) },
+        File { path: "app/views/passwords/new.html.vein", contents: with_auth_names(PASSWORDS_NEW_VIEW, app, version) },
+        File { path: "app/views/passwords/edit.html.vein", contents: with_auth_names(PASSWORDS_EDIT_VIEW, app, version) },
+        File { path: "app/mailers/passwords.blood", contents: with_auth_names(PASSWORDS_MAILER_TEXT, app, version) },
+        File { path: "app/mailers/passwords_tests.blood", contents: with_auth_names(PASSWORDS_MAILER_TESTS_TEXT, app, version) },
+        File { path: "app/views/passwords_mailer/reset.html.vein", contents: RESET_MAIL_HTML_VIEW },
+        File { path: "app/views/passwords_mailer/reset.text.vein", contents: RESET_MAIL_TEXT_VIEW },
+    ]
+    for f in move mine { files.push(move f) }
+    edits.push(Edit { path: "app/mailers/previews.blood", anchor: "// vein:previews", insert: "preview_of(\"passwords/reset\", PasswordsMailer.reset(preview_address(), \"$$SITE_URL/passwords/edit?token=preview\")),\n" })
+    edits.push(migrations_edit(version))
+    edits.push(models_edit("User"))
+    edits.push(Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" })
+    for e in move site_edits("session", "Sessions", "/session") { edits.push(move e) }
+    for e in move site_edits("passwords", "Passwords", "/passwords") { edits.push(move e) }
+    let notes: Vec<str> = [
+        "run `vein db migrate` to create the users table",
+        "add users with User.register(email, password), from db/seeds.blood or an action of your own; there is no sign-up page",
+        "a controller whose pages are for signed-in users names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
+        "set SITE_URL in app/controllers/passwords.blood to your site's https address: reset links start with it",
+        "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
+        "signing out renews the session; with the default cookie session store a copied cookie stays valid until it expires (provide vein.web.SessionStore.Cache to end it everywhere)",
+    ]
+    for n in mail.notes { notes.push(n.clone()) }
+    Plan { files, edits, notes }
+}
+
+/// The `--api` app's plan.
+priv fn api_authentication_plan(app: str, version: i64) -> Plan {
+    let next = version + 1
+    let edits: Vec<Edit> = [
+        migrations_edit(version),
+        migrations_edit(next),
+        models_edit("User"),
+        models_edit("Session"),
+        Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" },
+    ]
+    for e in move site_edits("session", "Sessions", "/session") { edits.push(move e) }
+    Plan {
+        files: [
+            File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
+            File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
+            users_migration_file(app, version),
+            File { path: "db/migrate/${next}_create_sessions.blood", contents: with_auth_names(SESSIONS_MIGRATION_TEXT, app, version) },
+            File { path: "app/controllers/authentication.blood", contents: with_auth_names("$API_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$API_AUTHENTICATION_TAIL_TEXT", app, version) },
+            File { path: "app/controllers/sessions.blood", contents: with_auth_names(API_SESSIONS_TEXT, app, version) },
+            File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$API_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$API_TESTS_TEXT", app, version) },
+        ],
+        edits,
+        notes: [
+            "run `vein db migrate` to create the users and sessions tables",
+            "add users with User.register(email, password), from db/seeds.blood or an action of your own; there is no sign-up route",
+            "POST /session with {\"email\", \"password\"} answers {\"token\": ...}; send it as Authorization: Bearer <token>; a token works for 30 days",
+            "a controller whose routes are for signed-in clients names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
+            "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
+        ],
+    }
+}
+
+/// `db/migrate/<version>_create_users.blood`.
+priv fn users_migration_file(app: str, version: i64) -> File {
+    File { path: "db/migrate/${version}_create_users.blood", contents: with_auth_names(USERS_MIGRATION_TEXT, app, version) }
+}
+
+/// `text` with the app's name and the migration versions filled in.
+priv fn with_auth_names(text: str, app: str, version: i64) -> str {
+    let next = if version == 9_223_372_036_854_775_807 { version } else { version + 1 }
+    text.replace("__APP__", app).replace("__VERSION__", "$version").replace("__NEXT__", "$next")
+}
+
+priv const USERS_MIGRATION_TEXT: str = r#"// Creates the users table, written by `vein generate authentication`.
+namespace __APP__
+
+/// Creates `users`: the email address (unique, so two users cannot share one) and the password
+/// digest, then `created_at` and `updated_at`.
+pub fn migration___VERSION__() -> vein.record.Migration {
+    vein.record.Migration.new(__VERSION__, "create_users").create_table("users") { mut t =>
+        t.column("email", .Text, vein.record.ColumnOptions { null: false })
+        t.column("password_digest", .Text, vein.record.ColumnOptions { null: false })
+        t.timestamps()
+    }.add_index("users", ["email"], vein.record.IndexOptions { unique: true })
+}
+"#
+
+priv const SESSIONS_MIGRATION_TEXT: str = r#"// Creates the sessions table, written by `vein generate authentication`.
+namespace __APP__
+
+/// Creates `sessions`: one row per bearer token, holding its user and the SHA-256 of the token
+/// (unique), never the token, then `created_at` and `updated_at`.
+pub fn migration___NEXT__() -> vein.record.Migration {
+    vein.record.Migration.new(__NEXT__, "create_sessions").create_table("sessions") { mut t =>
+        t.references("users", vein.record.ReferenceOptions { null: false })
+        t.column("token_digest", .Text, vein.record.ColumnOptions { null: false })
+        t.timestamps()
+    }.add_index("sessions", ["token_digest"], vein.record.IndexOptions { unique: true })
+}
+"#
+
+priv const USER_HEAD_TEXT: str = r#"// The user model, written by `vein generate authentication`.
+namespace __APP__
+
+/// A person who signs in: an email address, stored lower-cased and unique, and the Argon2id
+/// digest of their password (`vein.crypto.Keys.password_hash`); never the password. It derives
+/// no `Show`, so the digest cannot reach a log through `"$user"`.
+@derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq)
+@sql.Table(name: "users")
+@vein.model.Named(singular: "user", plural: "users")
+pub struct User {
+    pub id: i64
+    pub email: str
+    pub password_digest: str
+    @sql.Table(sql_type: "BIGINT")
+    pub created_at: vein.record.Time
+    @sql.Table(sql_type: "BIGINT")
+    pub updated_at: vein.record.Time
+}
+
+/// The fields of a new user. The digest comes from `User.register`, never from a form.
+@derive(vein.record.Draft, vein.model.Validate, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "user", plural: "users")
+pub struct UserDraft {
+    @vein.model.Validate(presence: true, max: 254)
+    pub email: str
+    @vein.model.Validate(presence: true)
+    pub password_digest: str
+}
+
+/// The fields an update changes; a field left `Unchanged` keeps its value.
+@derive(sql.Patch)
+pub struct UserPatch {
+    pub email: std.FieldPatch<str> = .Unchanged
+    pub password_digest: std.FieldPatch<str> = .Unchanged
+}
+
+// `vein.model.Validate` does not check a `std.FieldPatch` field, so the patch's rules are written
+// here: the draft's rules, for the fields the patch sets.
+impl vein.model.Validate for UserPatch {
+    fn validate(x: UserPatch, mut errors: vein.model.Errors) {
+        if x.email is .Set(v) {
+            errors.presence("email", v)
+            errors.length("email", v, 1, 254)
+        }
+        if x.password_digest is .Set(v) { errors.presence("password_digest", v) }
+    }
+}
+
+/// An email address is compared trimmed and lower-cased, so `Ada@Example.com ` and
+/// `ada@example.com` are one user.
+impl vein.model.Normalize for UserDraft {
+    fn normalize(mut x: UserDraft) {
+        x.email = normalized_email(x.email)
+    }
+}
+
+/// `email` trimmed and lower-cased, as it is stored.
+pub fn normalized_email(email: str) -> str {
+    std.text.lower(email.trim())
+}
+
+/// Stores a user with `email` and the digest of `password`; `Invalid` when the address is empty
+/// or too long, `Database(UniqueViolation)` when a user has it already. Use it from
+/// `db/seeds.blood` or a sign-up action of your own.
+pub fn User.register(email: str, password: str) -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let draft = UserDraft { email: email.clone(), password_digest: vein.crypto.Keys.password_hash(std.bytes.of_str(password)) }
+    vein.model.Normalize.normalize(mut draft)
+    vein.record.create<User, UserDraft>(draft)?
+}
+
+/// The user whose address is `email` (compared as it is stored), if there is one.
+pub fn User.with_email(email: str) -> Option<User> needs { sql.Db } fails { vein.record.Error } {
+    vein.record.all<User>().filter(sql.eq(User.c().email, normalized_email(email))).first()?
+}
+"#
+
+priv const USER_FULL_TAIL_TEXT: str = r#"
+/// `row` with a new password: its digest replaced, so every reset link and every session made
+/// before stops working.
+pub fn User.change_password(row: User, password: str) -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let digest = vein.crypto.Keys.password_hash(std.bytes.of_str(password))
+    vein.record.patch<User, UserPatch>(row, UserPatch { password_digest: .Set(digest) })?
+}
+
+/// Deletes `row`; `NotFound` when it is already gone.
+pub fn User.destroy(row: User) needs { sql.Db } fails { vein.record.Error } {
+    vein.record.destroy<User>(row)?
+}
+"#
+
+priv const USER_API_TAIL_TEXT: str = r#"
+/// `row` with a new password: its digest replaced and its sessions deleted, so every token it
+/// was given before stops working.
+pub fn User.change_password(row: User, password: str) -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let digest = vein.crypto.Keys.password_hash(std.bytes.of_str(password))
+    let changed = vein.record.patch<User, UserPatch>(row, UserPatch { password_digest: .Set(digest) })?
+    end_sessions_of(changed.id)?
+    changed
+}
+
+/// Deletes `row` and its sessions, so every token it was given stops working; `NotFound` when
+/// it is already gone.
+pub fn User.destroy(row: User) needs { sql.Db } fails { vein.record.Error } {
+    end_sessions_of(row.id)?
+    vein.record.destroy<User>(row)?
+}
+
+/// Deletes every session of the user `user_id`: each token it was given stops working.
+priv fn end_sessions_of(user_id: i64) needs { sql.Db } fails { vein.record.Error } {
+    let _ = vein.record.all<Session>().filter(sql.eq(Session.c().user_id, user_id)).delete_all()?
+}
+"#
+
+priv const SESSION_MODEL_TEXT: str = r#"// The session model, written by `vein generate authentication`.
+namespace __APP__
+
+/// A signed-in client: the user and the SHA-256 (lowercase hex) of the bearer token it was
+/// given. The token itself is never stored, so a copy of the database signs nobody in.
+@derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq)
+@sql.Table(name: "sessions")
+@vein.model.Named(singular: "session", plural: "sessions")
+pub struct Session {
+    pub id: i64
+    pub user_id: i64
+    pub token_digest: str
+    @sql.Table(sql_type: "BIGINT")
+    pub created_at: vein.record.Time
+    @sql.Table(sql_type: "BIGINT")
+    pub updated_at: vein.record.Time
+}
+
+/// The fields of a new session.
+@derive(vein.record.Draft, vein.model.Validate, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "session", plural: "sessions")
+pub struct SessionDraft {
+    pub user_id: i64
+    @vein.model.Validate(presence: true)
+    pub token_digest: str
+}
+
+/// Deletes `row`; `NotFound` when it is already gone.
+pub fn Session.destroy(row: Session) needs { sql.Db } fails { vein.record.Error } {
+    vein.record.destroy<Session>(row)?
+}
+"#
+
+/// The digest an unknown address is checked against, and `authenticate`: the same text in both
+/// kinds of app.
+priv const AUTHENTICATE_TEXT: str = r#"
+/// The digest an unknown address's password is checked against, so a sign-in for an address no
+/// user has does the same Argon2id work as one for a wrong password and the time does not tell
+/// which addresses have accounts. Its cost is the one `vein.crypto.Keys.Live` hashes with (19 MiB,
+/// 2 passes, 1 lane); no password matches it.
+priv const UNKNOWN_USER_DIGEST: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$dmVpbi51bmtub3duLnVzZXI$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+/// The user that `email` and `password` name; `.None` for an address no user has and for a wrong
+/// password alike. Both take the same path: one lookup, then one `password_verify`, against the
+/// user's digest or `UNKNOWN_USER_DIGEST`.
+pub fn authenticate(email: str, password: str) -> Option<User> needs { sql.Db, vein.crypto.Keys } fails { vein.record.Error } {
+    let found = User.with_email(email)?
+    let digest = if found is .Some(u) { u.password_digest.clone() } else { UNKNOWN_USER_DIGEST }
+    if !vein.crypto.Keys.password_verify(std.bytes.of_str(password), digest) {
+        return .None
+    }
+    found
+}
+"#
+
+priv const FULL_AUTHENTICATION_TEXT: str = r#"// Who is signed in, written by `vein generate authentication` (design 9.16): signing in and
+// out, the signed-in user of a request, and password-reset links.
+namespace __APP__
+
+/// The purpose every password-reset link is signed for. A program constant: a purpose is never
+/// built from request data (ruling PF-22).
+priv const RESET_PURPOSE: str = "__APP__.password_reset"
+
+/// How long a password-reset link works: 15 minutes.
+priv const RESET_LINK_SECONDS: i64 = 900
+
+/// The longest reset token read; anything longer is not one this app wrote.
+priv const MOST_TOKEN_BYTES: u64 = 1024
+
+/// The session's keys: the signed-in user's id, and the mark of their password when they signed
+/// in (`password_mark`), so a password change signs every other session out.
+priv const USER_ID_KEY: str = "user_id"
+priv const PASSWORD_MARK_KEY: str = "password_mark"
+
+/// Where a visitor who must sign in is sent.
+pub const SIGN_IN_PATH: str = "/session/new"
+"#
+
+priv const FULL_AUTHENTICATION_TAIL_TEXT: str = r#"
+/// Signs `user` in on this visit. The session is renewed first: it gets a new id and a new CSRF
+/// secret and drops its data, so a session id or a token planted before sign-in is worth nothing
+/// after it. Then it holds the user's id and the mark of their password.
+pub fn start_session(user: User) needs { vein.web.Session } {
+    vein.web.Session.reset()
+    vein.web.Session.set(USER_ID_KEY, "${user.id}")
+    vein.web.Session.set(PASSWORD_MARK_KEY, password_mark(user))
+}
+
+/// Signs out: the session is renewed and holds nothing. With `vein.web.SessionStore.Cookie` (the
+/// default) a copy of the old cookie stays valid until it expires; provide
+/// `vein.web.SessionStore.Cache` in `main.blood` when signing out must end it everywhere.
+pub fn end_session() needs { vein.web.Session } {
+    vein.web.Session.reset()
+}
+
+/// The first 16 hex digits of the SHA-256 of `user`'s password digest: it changes whenever the
+/// password does, and tells nothing about the password.
+priv fn password_mark(user: User) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(user.password_digest)))
+    (std.text.get_view(hex, 0, 16) ?? "").to_owned()
+}
+
+/// Who is signed in on this request (design 9.16): the current user. `Site.Web` provides
+/// `Authentication.Live` for every request. A controller whose pages are for signed-in users
+/// only names `Authentication` in its `needs` and starts each such action with
+/// `let user = Authentication.require()?`.
+pub service Authentication {
+    /// The signed-in user, or `.None`: nobody signed in, the user is gone, or their password
+    /// changed since this session signed in.
+    fn user() -> Option<User> fails { vein.record.Error }
+    /// The signed-in user; when there is none, the action stops and answers a redirect to
+    /// `SIGN_IN_PATH`.
+    fn require() -> User fails { http.Answered }
+}
+
+pub layer Authentication.Live: Authentication needs { vein.web.Session, vein.web.Current, sql.Db, std.Log } {
+    fn user() -> Option<User> fails { vein.record.Error } {
+        session_user()?
+    }
+
+    fn require() -> User fails { http.Answered } {
+        match try session_user() {
+            .Ok(.Some(user)) => user,
+            .Ok(.None) => fail vein.web.halt(vein.web.redirect(SIGN_IN_PATH)),
+            .Err(e) => fail vein.web.halt(vein.web.record.reply(.Err(e))),
+        }
+    }
+}
+
+/// The user this session signed in, while their password is the one it signed in with.
+priv fn session_user() -> Option<User> needs { vein.web.Session, sql.Db } fails { vein.record.Error } {
+    let .Some(id_text) = vein.web.Session.get(USER_ID_KEY) else { return .None }
+    let .Some(mark) = vein.web.Session.get(PASSWORD_MARK_KEY) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(id_text)
+    let .Some(id) = parsed else { return .None }
+    let .Some(user) = user_with_id(id)? else { return .None }
+    if !vein.crypto.secure_eq(std.bytes.of_str(mark), std.bytes.of_str(password_mark(user))) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// A password-reset token for `user`: signed for `RESET_PURPOSE`, naming the user and the mark
+/// of their password, expiring `RESET_LINK_SECONDS` from now. Once the password changes the mark
+/// no longer matches, so a link works once.
+pub fn reset_token(user: User) -> str needs { vein.crypto.Keys, std.sys.Clock } fails { vein.crypto.Error } {
+    let now = std.sys.Clock.wall()
+    let expires = std.time.add(now, std.time.seconds(RESET_LINK_SECONDS)) ?? now
+    vein.crypto.sign(RESET_PURPOSE, std.bytes.of_str("${user.id}:${password_mark(user)}"), vein.crypto.SignOptions { expires_at: .Some(expires) })?
+}
+
+/// The user a reset token names: `.None` unless the token is one `reset_token` made, has not
+/// expired, and the user's password is still the one it was made for.
+pub fn user_for_reset(token: str) -> Option<User> needs { vein.crypto.Keys, std.sys.Clock, sql.Db } fails { vein.record.Error } {
+    if token.is_empty() || token.len() > MOST_TOKEN_BYTES {
+        return .None
+    }
+    let .Ok(payload) = try vein.crypto.verify(RESET_PURPOSE, token) else { return .None }
+    let .Ok(text) = try std.text.from_utf8(payload) else { return .None }
+    let .Ok(cut) = try text.find(":") else { return .None }
+    let .Some(id_text) = std.text.get_view(text, 0, cut) else { return .None }
+    let .Some(mark) = std.text.get_view(text, cut.saturating_add(1), text.len()) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(id_text.to_owned())
+    let .Some(id) = parsed else { return .None }
+    let .Some(user) = user_with_id(id)? else { return .None }
+    if !vein.crypto.secure_eq(std.bytes.of_str(mark.to_owned()), std.bytes.of_str(password_mark(user))) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// The user whose id is `id`, if there is one.
+priv fn user_with_id(id: i64) -> Option<User> needs { sql.Db } fails { vein.record.Error } {
+    vein.record.all<User>().filter(sql.eq(User.c().id, id)).first()?
+}
+"#
+
+priv const FULL_SESSIONS_TEXT: str = r#"// Signing in and out, written by `vein generate authentication`.
+namespace __APP__
+
+/// The most sign-in attempts from one address in `SIGN_IN_WINDOW_SECONDS`.
+priv const SIGN_IN_LIMIT: u64 = 10
+priv const SIGN_IN_WINDOW_SECONDS: i64 = 180
+
+/// The one message a failed sign-in answers, whether the address is unknown or the password
+/// wrong.
+pub const SIGN_IN_FAILED: str = "Try another email address or password."
+
+/// What a visitor types to sign in, under the `session` key of the form.
+@derive(vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "session", plural: "sessions")
+pub struct SignIn {
+    pub email: str
+    pub password: str
+}
+
+/// The pages under `/session`.
+@derive(http.Api)
+pub service Sessions {
+    /// The sign-in form.
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
+    /// Signs in; at most `SIGN_IN_LIMIT` attempts per address in `SIGN_IN_WINDOW_SECONDS`
+    /// (429 after).
+    @http.post(path: "/")
+    @http.request(_req)
+    fn create(_req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Signs out; only a signed-in visitor gets here.
+    @http.delete(path: "/")
+    fn destroy() -> http.Response fails { http.Answered }
+}
+
+pub layer Sessions.Live: Sessions
+    needs {
+        Authentication, sql.Db, std.Log, vein.crypto.Keys, vein.cache.Store, vein.web.Session,
+        vein.web.Flash, vein.web.Csrf, vein.web.Current, vein.i18n.Catalog, vein.i18n.Locale,
+        vein.assets.Manifest,
+    }
+{
+    fn new() -> http.Response {
+        let _page = vein.view.Page.current()
+        let _form = SignIn { email: "", password: "" }
+        vein.web.html(200, views.layouts.application(_page, "Sign in", views.sessions.new(_page, _form)))
+    }
+
+    fn create(_req: http.Request) -> http.Response fails { http.Answered } {
+        vein.web.rate_limit("sessions.create", SIGN_IN_LIMIT, std.time.seconds(SIGN_IN_WINDOW_SECONDS))?
+        let _form = vein.web.params_at<SignIn>(_req, "session")?
+        match try authenticate(_form.email, _form.password) {
+            .Ok(.Some(user)) => {
+                start_session(user)
+                vein.web.redirect("/")
+            },
+            .Ok(.None) => {
+                vein.web.Flash.set("alert", SIGN_IN_FAILED.clone())
+                vein.web.redirect(SIGN_IN_PATH)
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
+    }
+
+    fn destroy() -> http.Response fails { http.Answered } {
+        let _ = Authentication.require()?
+        end_session()
+        vein.web.Flash.set("notice", "Signed out.")
+        vein.web.redirect(SIGN_IN_PATH)
+    }
+}
+"#
+
+priv const FULL_PASSWORDS_TEXT: str = r#"// Password resets, written by `vein generate authentication`.
+namespace __APP__
+
+/// The most reset requests from one address in `RESET_WINDOW_SECONDS`, so the form cannot be
+/// used to flood a mailbox.
+priv const RESET_REQUEST_LIMIT: u64 = 10
+priv const RESET_WINDOW_SECONDS: i64 = 180
+
+/// The shortest and the longest password a reset accepts, in bytes.
+priv const MIN_PASSWORD_BYTES: u64 = 12
+priv const MAX_PASSWORD_BYTES: u64 = 1024
+
+/// The address of the site, the start of the link in a reset mail. Change it to your site's
+/// `https://` address before going live. A link is never built from the request's `Host` header,
+/// which a visitor chooses.
+pub const SITE_URL: str = "http://localhost:3000"
+
+/// What `create` answers for every address, so the page does not tell which have accounts.
+pub const RESET_SENT: str = "If an account has that email address, a link to reset its password is on its way."
+
+/// What a link that is not valid (forged, expired or used) answers.
+pub const RESET_LINK_INVALID: str = "That password reset link is not valid or has expired."
+
+/// What a visitor types to ask for a reset link, under the `password_request` key of the form.
+@derive(vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "password_request", plural: "password_requests")
+pub struct PasswordRequest {
+    pub email: str
+}
+
+/// The link's token, from the query of `GET /passwords/edit?token=...`. It travels in the query,
+/// not the path, so the request log filters it (`token` is in `filter_parameters`).
+@derive(vein.web.Params)
+pub struct ResetLink {
+    pub token: str
+}
+
+/// A new password and the link's token, under the `password` key of the form.
+@derive(vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "password", plural: "passwords")
+pub struct NewPassword {
+    pub token: str
+    pub password: str
+    pub password_confirmation: str
+}
+
+/// The pages under `/passwords`.
+@derive(http.Api)
+pub service Passwords {
+    /// The form that asks for a reset link.
+    @http.get(path: "/new")
+    fn new() -> http.Response
+
+    /// Sends a reset link to the address, if a user has it, and answers the same either way.
+    @http.post(path: "/")
+    @http.request(_req)
+    fn create(_req: http.Request) -> http.Response fails { http.Answered }
+
+    /// The form for a new password, when the link's token is valid.
+    @http.get(path: "/edit")
+    @http.request(_req)
+    fn edit(_req: http.Request) -> http.Response fails { http.Answered }
+
+    /// Sets the new password; the link stops working.
+    @http.patch(path: "/")
+    @http.request(_req)
+    fn update(_req: http.Request) -> http.Response fails { http.Answered }
+}
+
+pub layer Passwords.Live: Passwords
+    needs {
+        sql.Db, std.sys.Clock, std.Log, vein.crypto.Keys, vein.cache.Store, vein.web.Flash,
+        vein.web.Csrf, vein.web.Current, vein.i18n.Catalog, vein.i18n.Locale, vein.assets.Manifest,
+    }
+{
+    fn new() -> http.Response {
+        let _page = vein.view.Page.current()
+        vein.web.html(200, views.layouts.application(_page, "Forgot your password?", views.passwords.new(_page, PasswordRequest { email: "" })))
+    }
+
+    fn create(_req: http.Request) -> http.Response fails { http.Answered } {
+        vein.web.rate_limit("passwords.create", RESET_REQUEST_LIMIT, std.time.seconds(RESET_WINDOW_SECONDS))?
+        let _form = vein.web.params_at<PasswordRequest>(_req, "password_request")?
+        let _sent: Option<()> = try send_reset_link(_form.email)
+        if _sent is .None {
+            std.Log.log(.Error, "__APP__.passwords", "a reset link could not be queued", [.Str("request_id", vein.web.Current.request_id())])
+            return http.Response.status(500)
+        }
+        vein.web.Flash.set("notice", RESET_SENT.clone())
+        vein.web.redirect(SIGN_IN_PATH)
+    }
+
+    fn edit(_req: http.Request) -> http.Response fails { http.Answered } {
+        let _link = vein.web.params<ResetLink>(_req)?
+        match try user_for_reset(_link.token) {
+            .Ok(.Some(_)) => {
+                let _page = vein.view.Page.current()
+                let _form = NewPassword { token: _link.token.clone(), password: "", password_confirmation: "" }
+                vein.web.html(200, views.layouts.application(_page, "Choose a new password", views.passwords.edit(_page, _form, vein.model.Errors.new())))
+            },
+            .Ok(.None) => {
+                vein.web.Flash.set("alert", RESET_LINK_INVALID.clone())
+                vein.web.redirect("/passwords/new")
+            },
+            .Err(e) => vein.web.record.reply(.Err(e.clone())),
+        }
+    }
+
+    fn update(_req: http.Request) -> http.Response fails { http.Answered } {
+        let _form = vein.web.params_at<NewPassword>(_req, "password")?
+        let user = match try user_for_reset(_form.token) {
+            .Ok(.Some(found)) => found,
+            .Ok(.None) => {
+                vein.web.Flash.set("alert", RESET_LINK_INVALID.clone())
+                return vein.web.redirect("/passwords/new")
+            },
+            .Err(e) => return vein.web.record.reply(.Err(e)),
+        }
+        let _errors = vein.model.Errors.new()
+        _errors.length("password", _form.password, MIN_PASSWORD_BYTES, MAX_PASSWORD_BYTES)
+        _errors.matches("password_confirmation", _form.password_confirmation, _form.password)
+        if !_errors.is_empty() {
+            let _page = vein.view.Page.current()
+            let _again = NewPassword { token: _form.token.clone(), password: "", password_confirmation: "" }
+            return vein.web.html(422, views.layouts.application(_page, "Choose a new password", views.passwords.edit(_page, _again, _errors)))
+        }
+        match try User.change_password(user, _form.password) {
+            .Ok(_) => {
+                vein.web.Flash.set("notice", "Your password has been reset. Sign in with it.")
+                vein.web.redirect(SIGN_IN_PATH)
+            },
+            .Err(e) => vein.web.record.reply(.Err(e)),
+        }
+    }
+}
+
+/// Queues the reset mail for the user whose address is `email`; nothing when no user has it.
+/// The mail goes through the worker (`Jobs.Mail`), enqueued in a transaction on the app's
+/// database, so the request does not wait on the mail server.
+priv fn send_reset_link(email: str) needs { sql.Db, std.sys.Clock, std.Log, vein.crypto.Keys } fails { vein.record.Error, vein.crypto.Error, vein.job.Error, sql.Error } {
+    let .Some(user) = User.with_email(email)? else { return }
+    let link = "$SITE_URL/passwords/edit?token=${reset_token(user)?}"
+    let message = PasswordsMailer.reset(vein.mail.Address { email: user.email.clone() }, link)
+    let _ = sql.tx_write { mut t => enqueue_in(t, Jobs.Mail(message))? }?
+}
+"#
+
+priv const SESSIONS_NEW_VIEW: str = r#"<%@ params(page: vein.view.Page, form: __APP__.SignIn) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<h1>Sign in</h1>
+<% let f = vein.view.Form.new(page, form, vein.model.Errors.new()) %>
+<%= f.open("/session", .Post) %>
+<p><%= f.label("email") %>
+<%= f.text_field("email", [("autocomplete", "username"), ("required", "required")]) %></p>
+<p><%= f.label("password") %>
+<%= f.password_field("password", [("autocomplete", "current-password"), ("required", "required")]) %></p>
+<%= f.submit("Sign in") %>
+<%= f.close() %>
+<p><%= vein.view.link_to("Forgot your password?", "/passwords/new") %></p>
+"#
+
+priv const PASSWORDS_NEW_VIEW: str = r#"<%@ params(page: vein.view.Page, form: __APP__.PasswordRequest) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<h1>Forgot your password?</h1>
+<% let f = vein.view.Form.new(page, form, vein.model.Errors.new()) %>
+<%= f.open("/passwords", .Post) %>
+<p><%= f.label("email") %>
+<%= f.text_field("email", [("autocomplete", "username"), ("required", "required")]) %></p>
+<%= f.submit("Email me a reset link") %>
+<%= f.close() %>
+<p><%= vein.view.link_to("Sign in", "/session/new") %></p>
+"#
+
+priv const PASSWORDS_EDIT_VIEW: str = r#"<%@ params(page: vein.view.Page, form: __APP__.NewPassword, errors: vein.model.Errors) %>
+<%@ needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log } %>
+<h1>Choose a new password</h1>
+<% let f = vein.view.Form.new(page, form, errors) %>
+<%= f.open("/passwords", .Patch) %>
+<%= f.errors() %>
+<%= f.hidden_field("token") %>
+<p><%= f.label("password") %>
+<%= f.password_field("password", [("autocomplete", "new-password"), ("required", "required")]) %></p>
+<p><%= f.label("password_confirmation") %>
+<%= f.password_field("password_confirmation", [("autocomplete", "new-password"), ("required", "required")]) %></p>
+<%= f.submit("Save the password") %>
+<%= f.close() %>
+"#
+
+priv const PASSWORDS_MAILER_TEXT: str = r#"// The passwords mailer, written by `vein generate authentication`.
+namespace __APP__
+
+/// The passwords mailer: the mail that carries a reset link. `Passwords.create` enqueues it as
+/// `Jobs.Mail(message)` and the worker sends it.
+@derive(Copy)
+pub struct PasswordsMailer {}
+
+/// The `reset` mail to `to`, holding `link` (the page that sets a new password): its HTML part
+/// from `app/views/passwords_mailer/reset.html.vein`, its text part from `reset.text.vein`.
+pub fn PasswordsMailer.reset(move to: vein.mail.Address, link: str) -> vein.mail.Message {
+    let message = vein.mail.Message {
+        from: vein.mail.Address { email: MAIL_FROM }
+        to: [to]
+        subject: "Reset your password"
+        text: .Some(views.passwords_mailer.reset_text(link))
+    }
+    message.with_html(views.passwords_mailer.reset(link))
+}
+"#
+
+priv const PASSWORDS_MAILER_TESTS_TEXT: str = r#"namespace __APP__
+
+// The mails of `PasswordsMailer`, built without sending them.
+
+test "the reset mail goes to the address it is given" {
+    let message = PasswordsMailer.reset(vein.mail.Address { email: "ada@example.com" }, "http://localhost:3000/passwords/edit?token=t")
+    assert message.to.get_view(0) is .Some(a) && a.email == "ada@example.com"
+}
+
+test "the reset mail's text part holds the link" {
+    let message = PasswordsMailer.reset(vein.mail.Address { email: "ada@example.com" }, "http://localhost:3000/passwords/edit?token=t")
+    assert (message.text ?? "").contains("http://localhost:3000/passwords/edit?token=t")
+}
+
+test "the reset mail's html part links to the link" {
+    let message = PasswordsMailer.reset(vein.mail.Address { email: "ada@example.com" }, "http://localhost:3000/passwords/edit?token=t")
+    assert (message.html ?? "").contains("href=\"http://localhost:3000/passwords/edit?token=t\"")
+}
+"#
+
+priv const RESET_MAIL_HTML_VIEW: str = r#"<%@ params(link: str) %>
+<h1>Reset your password</h1>
+<p>Someone asked to reset the password of your account. If it was you, <a href="<%= link %>">choose a new password</a> within 15 minutes; the link works once.</p>
+<p>If it was not you, ignore this mail: your password stays as it is.</p>
+"#
+
+priv const RESET_MAIL_TEXT_VIEW: str = r#"<%@ params(link: str) %>
+Reset your password
+
+Someone asked to reset the password of your account. If it was you, open this link within 15
+minutes to choose a new password; it works once:
+
+<%= link %>
+
+If it was not you, ignore this mail: your password stays as it is.
+"#
+
+priv const API_AUTHENTICATION_TEXT: str = r#"// Who is signed in, written by `vein generate authentication` (design 9.16, 9.18): bearer
+// tokens, the signed-in user of a request, and the JSON answer for a client that is not.
+namespace __APP__
+
+/// How long a token works after it was given: 30 days. Sign in again for a new one.
+priv const TOKEN_SECONDS: i64 = 2_592_000
+
+/// The longest bearer token read; anything longer is not one this app gave.
+priv const MOST_TOKEN_BYTES: u64 = 256
+
+/// The one message a failed sign-in answers, whether the address is unknown or the password
+/// wrong.
+pub const SIGN_IN_FAILED: str = "Try another email address or password."
+
+/// The JSON of a 401 (design 9.18's error shape).
+@derive(std.Json)
+pub struct AuthFailure {
+    pub status: u64
+    pub code: str
+    pub message: str
+}
+"#
+
+priv const API_AUTHENTICATION_TAIL_TEXT: str = r#"
+/// A new bearer token for the user that `email` and `password` name (`authenticate`); `.None`
+/// when they name none.
+pub fn sign_in(email: str, password: str) -> Option<str> needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let .Some(user) = authenticate(email, password)? else { return .None }
+    .Some(start_session(user)?)
+}
+
+/// A new bearer token for `user`: 32 random bytes (`vein.crypto.token`), answered once. Only its
+/// SHA-256 is stored, in a new `sessions` row.
+pub fn start_session(user: User) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let token = vein.crypto.token(32)
+    let _ = vein.record.create<Session, SessionDraft>(SessionDraft { user_id: user.id, token_digest: token_digest(token) })?
+    token
+}
+
+/// The lowercase hex SHA-256 of `token`: how a token is stored and looked up.
+priv fn token_digest(token: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+/// The 401 answer: `{"status":401,"code":"unauthorized","message":...}` with
+/// `WWW-Authenticate: Bearer`.
+pub fn unauthorized(message: str) -> http.Response {
+    http.Response.json(401, AuthFailure { status: 401, code: "unauthorized", message: message.clone() }).with_header("WWW-Authenticate", "Bearer")
+}
+
+/// Who is signed in on this request (design 9.16): the current user, from the request's
+/// `Authorization: Bearer <token>` header. `Site.Web` provides `Authentication.Live` for every
+/// request. A controller whose routes are for signed-in clients only names `Authentication` in
+/// its `needs` and starts each such action with `let user = Authentication.require()?`.
+pub service Authentication {
+    /// The signed-in user, or `.None`: no token, a token no session has, or one older than 30
+    /// days.
+    fn user() -> Option<User> fails { vein.record.Error }
+    /// The session of the request's token, if it is a live one.
+    fn session() -> Option<Session> fails { vein.record.Error }
+    /// The signed-in user; when there is none, the action stops and answers 401.
+    fn require() -> User fails { http.Answered }
+}
+
+pub layer Authentication.Live: Authentication needs { vein.web.Current, sql.Db, std.sys.Clock, std.Log } {
+    fn user() -> Option<User> fails { vein.record.Error } {
+        bearer_user()?
+    }
+
+    fn session() -> Option<Session> fails { vein.record.Error } {
+        bearer_session()?
+    }
+
+    fn require() -> User fails { http.Answered } {
+        match try bearer_user() {
+            .Ok(.Some(user)) => user,
+            .Ok(.None) => fail vein.web.halt(unauthorized("Sign in first: send Authorization: Bearer <token>.")),
+            .Err(e) => fail vein.web.halt(vein.web.record.reply(.Err(e.clone()), true)),
+        }
+    }
+}
+
+/// The user of the request's live session, if there is one.
+priv fn bearer_user() -> Option<User> needs { vein.web.Current, sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    let .Some(session) = bearer_session()? else { return .None }
+    user_with_id(session.user_id)?
+}
+
+/// The session the request's bearer token names, while it is younger than `TOKEN_SECONDS`.
+priv fn bearer_session() -> Option<Session> needs { vein.web.Current, sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    let .Some(token) = bearer_token(vein.web.Current.header("Authorization") ?? "") else { return .None }
+    let .Some(session) = vein.record.all<Session>().filter(sql.eq(Session.c().token_digest, token_digest(token))).first()? else { return .None }
+    let created = session.created_at.to_timestamp()
+    let ends = std.time.add(created, std.time.seconds(TOKEN_SECONDS)) ?? created
+    if std.sys.Clock.wall() >= ends {
+        return .None
+    }
+    .Some(session)
+}
+
+/// The token of an `Authorization` header `Bearer <token>` (the scheme in any letter case);
+/// `.None` for anything else, or a token over `MOST_TOKEN_BYTES`.
+priv fn bearer_token(header: str) -> Option<str> {
+    let scheme = "bearer "
+    if header.len() <= scheme.len() || header.len() > scheme.len().saturating_add(MOST_TOKEN_BYTES) {
+        return .None
+    }
+    let .Some(head) = std.text.get_view(header, 0, scheme.len()) else { return .None }
+    if std.text.lower(head.to_owned()) != scheme {
+        return .None
+    }
+    let .Some(token) = std.text.get_view(header, scheme.len(), header.len()) else { return .None }
+    let trimmed = token.to_owned().trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+/// The user whose id is `id`, if there is one.
+priv fn user_with_id(id: i64) -> Option<User> needs { sql.Db } fails { vein.record.Error } {
+    vein.record.all<User>().filter(sql.eq(User.c().id, id)).first()?
+}
+"#
+
+priv const API_SESSIONS_TEXT: str = r#"// Signing in and out with bearer tokens, written by `vein generate authentication`.
+namespace __APP__
+
+/// The most sign-in attempts from one address in `SIGN_IN_WINDOW_SECONDS`.
+priv const SIGN_IN_LIMIT: u64 = 10
+priv const SIGN_IN_WINDOW_SECONDS: i64 = 180
+
+/// What a client sends to sign in, as a JSON object.
+@derive(std.Json)
+pub struct SignIn {
+    pub email: str
+    pub password: str
+}
+
+/// What a sign-in answers: the bearer token, given once. Send it as
+/// `Authorization: Bearer <token>`.
+@derive(std.Json)
+pub struct SessionToken {
+    pub token: str
+}
+
+/// The routes under `/session`.
+@derive(http.Api)
+pub service Sessions {
+    /// Signs in: 201 with `{"token": ...}`, or 401; at most `SIGN_IN_LIMIT` attempts per address
+    /// in `SIGN_IN_WINDOW_SECONDS` (429 after).
+    @http.post(path: "/")
+    @http.body(_input)
+    fn create(_input: SignIn) -> http.Response fails { http.Answered }
+
+    /// Signs out: the request's token stops working (204); 401 without a live one.
+    @http.delete(path: "/")
+    fn destroy() -> http.Response fails { http.Answered }
+}
+
+pub layer Sessions.Live: Sessions
+    needs { Authentication, sql.Db, std.sys.Clock, std.Log, vein.crypto.Keys, vein.cache.Store, vein.web.Current }
+{
+    fn create(_input: SignIn) -> http.Response fails { http.Answered } {
+        vein.web.rate_limit("sessions.create", SIGN_IN_LIMIT, std.time.seconds(SIGN_IN_WINDOW_SECONDS))?
+        match try sign_in(_input.email, _input.password) {
+            .Ok(.Some(token)) => http.Response.json(201, SessionToken { token: token.clone() }),
+            .Ok(.None) => unauthorized(SIGN_IN_FAILED),
+            .Err(e) => vein.web.record.reply(.Err(e.clone()), true),
+        }
+    }
+
+    fn destroy() -> http.Response fails { http.Answered } {
+        let _ = Authentication.require()?
+        match try end_session() {
+            .Ok(_) => http.Response.no_content(),
+            .Err(e) => vein.web.record.reply(.Err(e.clone()), true),
+        }
+    }
+}
+
+/// Deletes the session of the request's token, so the token stops working.
+priv fn end_session() needs { Authentication, sql.Db } fails { vein.record.Error } {
+    if Authentication.session()? is .Some(session) { Session.destroy(session)? }
+}
+"#
+
+/// The test layer that counts `password_verify` calls: the same text in both kinds of app.
+priv const COUNTING_KEYS_TEXT: str = r#"
+/// What `VerifyCount` reads: how many passwords `CountingKeys` checked.
+priv service VerifyCount {
+    fn verifies() -> u64
+}
+
+/// `vein.crypto.Keys.Fixed` that also counts its `password_verify` calls.
+priv layer CountingKeys: vein.crypto.Keys, VerifyCount {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn mac(purpose: str, data: [u8]) -> [u8; 32] { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac(purpose, data) } }
+    fn mac_with(key: [u8], data: [u8]) -> [u8; 32] { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac_with(key, data) } }
+    fn mac_matches(purpose: str, data: [u8], tag: [u8]) -> bool { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.mac_matches(purpose, data, tag) } }
+    fn seal(purpose: str, plain: [u8], aad: [u8]) -> Vec<u8> { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.seal(purpose, plain, aad) } }
+    fn open(purpose: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { vein.crypto.Error } { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.open(purpose, sealed, aad)? } }
+    fn password_hash(plain: [u8]) -> str { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.password_hash(plain) } }
+    fn random(n: u64) -> Vec<u8> { provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.random(n) } }
+
+    fn password_verify(plain: [u8], hash: str) -> bool {
+        calls.with_mutex { mut n => n += 1 }
+        provide { vein.crypto.Keys.Fixed } { vein.crypto.Keys.password_verify(plain, hash) }
+    }
+
+    fn verifies() -> u64 {
+        calls.with_mutex { n => n }
+    }
+}
+
+/// Stores a user with `email` and the digest of `password`, as `User.register` does (a test
+/// that called `register` itself would make it a public function only tests reach).
+priv fn stored_user(email: str, password: str) -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    let draft = UserDraft { email: email.clone(), password_digest: vein.crypto.Keys.password_hash(std.bytes.of_str(password)) }
+    vein.model.Normalize.normalize(mut draft)
+    vein.record.create<User, UserDraft>(draft)?
+}
+
+/// Stores the user the tests sign in as.
+priv fn seed_ada() -> User needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    stored_user(ADA_EMAIL, ADA_PASSWORD)?
+}
+"#
+
+priv const FULL_TESTS_HEAD_TEXT: str = r#"namespace __APP__
+
+// The tests of signing in, signing out and password resets, written by `vein generate
+// authentication`. Each runs under the provide list `app/test_layers.blood` documents, with
+// `vein.cache.Store.Memory` where the sign-in limit must count; `test_config` and `ready` are in
+// `app/app_tests.blood`.
+
+/// The address and password of the user the tests sign in as.
+priv const ADA_EMAIL: str = "ada@example.com"
+priv const ADA_PASSWORD: str = "correct horse battery staple"
+"#
+
+priv const FULL_TESTS_TEXT: str = r#"
+/// Opens the sign-in page and submits it with `email` and `password`; the reply to the submit.
+priv fn sign_in_with(mut b: vein.testing.Browser, email: str, password: str) -> vein.testing.Reply needs { http.App, std.sys.Clock } {
+    let _ = b.get(SIGN_IN_PATH)
+    b.submit("form", [("session[email]", email.clone()), ("session[password]", password.clone())])
+}
+
+/// The page's CSRF token, from its `csrf-token` meta tag.
+priv fn page_token(page: vein.testing.Reply) -> str {
+    vein.testing.select(page, "meta[name=csrf-token]").attr("content") ?? ""
+}
+
+/// The text after `?token=` in `text`, up to the end of its line: the token of a reset link.
+priv fn link_token(text: str) -> str {
+    let .Ok(at) = try text.find("?token=") else { return "" }
+    let start = at.saturating_add("?token=".len())
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' && text.byte(end) != '\r' { end += 1 }
+    (std.text.get_view(text, start, end) ?? "").to_owned()
+}
+
+/// The reset link's token in the mail the last `POST /passwords` queued; `""` when none is
+/// queued.
+priv fn queued_reset_token() -> str needs { sql.Db, std.sys.Clock } fails { vein.job.Error } {
+    let claimed = provide { vein.job.Queue.Db } { vein.job.Queue.claim(["default"], std.time.seconds(60))? }
+    let .Some(job) = claimed else { return "" }
+    let .Ok(.Mail(message)) = try std.json.decode<Jobs>(job.payload) else { return "" }
+    link_token(message.text ?? "")
+}
+
+/// A `GET /` request as the server reads its head, for a visit opened by hand.
+priv fn home_request() -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+test "a user's address is stored lower-cased" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let user = stored_user(" Ada@Example.COM ", ADA_PASSWORD)?
+        assert user.email == ADA_EMAIL
+    }
+}
+
+test "a user's password is stored only as its digest" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let user = seed_ada()?
+        assert !user.password_digest.contains(ADA_PASSWORD)
+    }
+}
+
+test "two users cannot share an address, whatever its case" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = seed_ada()?
+        let again = try stored_user("ADA@example.com", "another password entirely")
+        assert again is .Err(.Database(.UniqueViolation))
+    }
+}
+
+test "the digest an unknown address is checked against has the live hashing cost" {
+    assert UNKNOWN_USER_DIGEST.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+}
+
+test "no password matches the digest an unknown address is checked against" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert !vein.crypto.Keys.password_verify(std.bytes.of_str(""), UNKNOWN_USER_DIGEST)
+    }
+}
+
+test "signing in with the right password redirects home" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let signed = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+        assert signed.redirect() == .Some("/")
+    }
+}
+
+test "a wrong password and an unknown address answer the same" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, ADA_EMAIL, "not the password")
+        let wrong = b.follow()
+        let c = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut c, "nobody@example.com", "not the password")
+        let unknown = c.follow()
+        assert vein.testing.select(wrong, "p.flash").text() == vein.testing.select(unknown, "p.flash").text()
+    }
+}
+
+test "a failed sign-in says to try another address or password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, "nobody@example.com", "not the password")
+        assert vein.testing.select(b.follow(), "p.flash").text() == SIGN_IN_FAILED
+    }
+}
+
+test "a wrong password checks one password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        CountingKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let before = VerifyCount.verifies()
+        let _ = sign_in_with(mut b, ADA_EMAIL, "not the password")
+        assert VerifyCount.verifies() == before + 1
+    }
+}
+
+test "an unknown address checks one password too" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        CountingKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let before = VerifyCount.verifies()
+        let _ = sign_in_with(mut b, "nobody@example.com", "not the password")
+        assert VerifyCount.verifies() == before + 1
+    }
+}
+
+test "the eleventh sign-in within three minutes answers 429" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let statuses: Vec<u16> = []
+        for _ in 0..11 {
+            statuses.push(sign_in_with(mut b, "nobody@example.com", "not the password").status)
+        }
+        assert statuses.get_cloned(9) == .Some(303)
+        assert statuses.get_cloned(10) == .Some(429)
+    }
+}
+
+test "signing in gives the session a new id" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, sql.sqlite.Memory,
+    } {
+        let _ = vein.record.migrate(migrations())?
+        let user = seed_ada()?
+        let .Some(req) = home_request() else { assert false; return }
+        let visit = vein.web.Visit.open(req, test_config())
+        let ids = provide { vein.web.Session.Live(visit.share()) } {
+            vein.web.Session.set("seen", "yes")
+            let before = vein.web.Session.id()
+            start_session(user)
+            (before, vein.web.Session.id())
+        }
+        let _ = vein.web.finish(move visit, http.Response.status(200), test_config())
+        assert ids.0 != ids.1
+    }
+}
+
+test "a csrf token from before signing in is refused after it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let form = b.get(SIGN_IN_PATH)
+        let old_token = page_token(form)
+        let _ = b.submit("form", [("session[email]", ADA_EMAIL), ("session[password]", ADA_PASSWORD)])
+        let refused = b.post("/session", [("_method", "delete"), (vein.web.CSRF_FIELD, old_token)])
+        assert refused.status == 422
+    }
+}
+
+test "signing out says so on the sign-in page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+        let home = b.follow()
+        let _ = b.post("/session", [("_method", "delete"), (vein.web.CSRF_FIELD, page_token(home))])
+        assert vein.testing.select(b.follow(), "p.flash").text() == "Signed out."
+    }
+}
+
+test "signing out when nobody is signed in redirects to the sign-in page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let home = b.get("/")
+        let out = b.post("/session", [("_method", "delete"), (vein.web.CSRF_FIELD, page_token(home))])
+        assert out.redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "signing out when nobody is signed in says nothing about signing out" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let home = b.get("/")
+        let _ = b.post("/session", [("_method", "delete"), (vein.web.CSRF_FIELD, page_token(home))])
+        assert vein.testing.select(b.follow(), "p.flash").count() == 0
+    }
+}
+
+test "a reset request for an unknown address queues no mail" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", "nobody@example.com")])
+        assert queued_reset_token()? == ""
+    }
+}
+
+test "a reset request answers the same for an unknown address" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let known = b.follow()
+        let c = vein.testing.Browser.new()?
+        let _ = c.get("/passwords/new")
+        let _ = c.submit("form", [("password_request[email]", "nobody@example.com")])
+        let unknown = c.follow()
+        assert vein.testing.select(known, "p.flash").text() == vein.testing.select(unknown, "p.flash").text()
+    }
+}
+
+test "a reset link sets a new password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = queued_reset_token()?
+        let _ = b.get("/passwords/edit?token=$token")
+        let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
+        assert authenticate(ADA_EMAIL, "a brand new passphrase")? is .Some(_)
+    }
+}
+
+test "a reset link works once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = queued_reset_token()?
+        let _ = b.get("/passwords/edit?token=$token")
+        let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
+        let again = b.get("/passwords/edit?token=$token")
+        assert again.redirect() == .Some("/passwords/new")
+    }
+}
+
+test "a used reset link cannot set the password again" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = queued_reset_token()?
+        let form = b.get("/passwords/edit?token=$token")
+        let _ = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "a brand new passphrase")])
+        let _ = b.post("/passwords", [("_method", "patch"), (vein.web.CSRF_FIELD, page_token(form)), ("password[token]", token), ("password[password]", "a third passphrase here"), ("password[password_confirmation]", "a third passphrase here")])
+        assert authenticate(ADA_EMAIL, "a third passphrase here")? is .None
+    }
+}
+
+test "a reset link fails after fifteen minutes" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = queued_reset_token()?
+        std.sys.Clock.TestControl.advance(std.time.seconds(901))
+        let late = b.get("/passwords/edit?token=$token")
+        assert late.redirect() == .Some("/passwords/new")
+    }
+}
+
+test "a reset link works within fifteen minutes" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = queued_reset_token()?
+        std.sys.Clock.TestControl.advance(std.time.seconds(840))
+        let early = b.get("/passwords/edit?token=$token")
+        assert early.status == 200
+    }
+}
+
+test "a new password signs out the sessions that signed in with the old one" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let ada = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+        let home = b.follow()
+        let _ = User.change_password(ada, "a brand new passphrase")?
+        let _ = b.post("/session", [("_method", "delete"), (vein.web.CSRF_FIELD, page_token(home))])
+        // Only a signed-in visitor is told "Signed out."; this one was sent to sign in.
+        assert vein.testing.select(b.follow(), "p.flash").count() == 0
+    }
+}
+"#
+
+priv const API_TESTS_HEAD_TEXT: str = r#"namespace __APP__
+
+// The tests of bearer-token sign-in and sign-out, written by `vein generate authentication`. Each
+// runs under the provide list `app/test_layers.blood` documents, with `vein.cache.Store.Memory`
+// where the sign-in limit must count; `test_config` and `ready` are in `app/app_tests.blood`.
+
+/// The address and password of the user the tests sign in as.
+priv const ADA_EMAIL: str = "ada@example.com"
+priv const ADA_PASSWORD: str = "correct horse battery staple"
+"#
+
+priv const API_TESTS_TEXT: str = r#"
+/// `POST /session` with `email` and `password` as JSON.
+priv fn post_sign_in(email: str, password: str) -> http.Response needs { http.App } {
+    let body = std.json.encode(SignIn { email: email.clone(), password: password.clone() })
+    http.call(.Post, "/session", "Content-Type: application/json\r\n", body)
+}
+
+/// `DELETE /session` with `token` as the bearer token.
+priv fn delete_session(token: str) -> http.Response needs { http.App } {
+    http.call(.Delete, "/session", "Authorization: Bearer $token\r\n", "")
+}
+
+/// The body of `r` as text; `""` when it is not UTF-8.
+priv fn text_of(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+/// The token a sign-in answered; `""` when it answered none.
+priv fn token_of(r: http.Response) -> str {
+    let .Ok(answer) = try std.json.decode<SessionToken>(text_of(r)) else { return "" }
+    answer.token.clone()
+}
+
+test "signing in answers 201 with a token" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let signed = post_sign_in(ADA_EMAIL, ADA_PASSWORD)
+        assert signed.status == 201
+        assert token_of(signed) != ""
+    }
+}
+
+test "a session stores the digest of its token, never the token" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let token = token_of(post_sign_in(ADA_EMAIL, ADA_PASSWORD))
+        let stored = vein.record.all<Session>().pluck(Session.c().token_digest)?
+        assert stored == [std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(token)))]
+    }
+}
+
+test "a wrong password and an unknown address answer the same" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let wrong = post_sign_in(ADA_EMAIL, "not the password")
+        let unknown = post_sign_in("nobody@example.com", "not the password")
+        assert wrong.status == 401
+        assert text_of(wrong) == text_of(unknown)
+    }
+}
+
+test "a wrong password checks one password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        CountingKeys, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let before = VerifyCount.verifies()
+        let _ = post_sign_in(ADA_EMAIL, "not the password")
+        assert VerifyCount.verifies() == before + 1
+    }
+}
+
+test "an unknown address checks one password too" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        CountingKeys, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let before = VerifyCount.verifies()
+        let _ = post_sign_in("nobody@example.com", "not the password")
+        assert VerifyCount.verifies() == before + 1
+    }
+}
+
+test "the eleventh sign-in within three minutes answers 429" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let statuses: Vec<u16> = []
+        for _ in 0..11 {
+            statuses.push(post_sign_in("nobody@example.com", "not the password").status)
+        }
+        assert statuses.get_cloned(9) == .Some(401)
+        assert statuses.get_cloned(10) == .Some(429)
+    }
+}
+
+test "signing out with the token answers 204" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let token = token_of(post_sign_in(ADA_EMAIL, ADA_PASSWORD))
+        assert delete_session(token).status == 204
+    }
+}
+
+test "a token stops working once signed out" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let token = token_of(post_sign_in(ADA_EMAIL, ADA_PASSWORD))
+        let _ = delete_session(token)
+        assert delete_session(token).status == 401
+    }
+}
+
+test "a request without a token answers a json 401" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let refused = http.call(.Delete, "/session")
+        assert std.json.decode<AuthFailure>(text_of(refused))?.code == "unauthorized"
+    }
+}
+
+test "a token that is not one the app gave answers 401" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        assert delete_session("made-up-token").status == 401
+    }
+}
+
+test "a token older than thirty days answers 401" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let token = token_of(post_sign_in(ADA_EMAIL, ADA_PASSWORD))
+        std.sys.Clock.TestControl.advance(std.time.seconds(2_592_001))
+        assert delete_session(token).status == 401
+    }
+}
+
+test "ending a user's sessions stops their tokens working" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.cache.Store.Memory(vein.cache.Config {}),
+        vein.i18n.Catalog.Memory([]), sql.sqlite.Memory, Site.Web(test_config(), false),
+    } {
+        ready()?
+        let ada = seed_ada()?
+        let token = token_of(post_sign_in(ADA_EMAIL, ADA_PASSWORD))
+        // What `User.change_password` and `User.destroy` do after their own write.
+        end_sessions_of(ada.id)?
+        assert delete_session(token).status == 401
+    }
+}
+
+test "the bearer scheme is read in any letter case" {
+    assert bearer_token("bEaReR abc") == .Some("abc")
+}
+
+test "a header that is not a bearer token has no token" {
+    assert bearer_token("Basic abc") is .None
+}
+
+test "a bearer token over 256 bytes is not read" {
+    assert bearer_token("Bearer ${std.text.repeat("a", 257)}") is .None
+}
+"#
