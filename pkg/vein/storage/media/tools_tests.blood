@@ -1,0 +1,649 @@
+namespace vein.storage
+
+// `Previewer.Tools`'s runs, driven through `Tool.Script` (P71, PF-21): no real tool runs in a
+// package test. `std.sys.MemFs` holds the temporary folder (`/tmp`, `Env.Empty`'s temporary
+// folder); `Clock.Fixed` makes every run's folder `/tmp/vein-media-<ns>-0`. Review Focus 5: a tool
+// that hangs, writes too much or is missing, and the child's environment.
+
+/// What a scripted tool writes as its result.
+@derive(Eq, Copy)
+priv enum Writes {
+    /// Nothing.
+    Nothing
+    /// The file its last argument names (`ffmpeg`'s output).
+    LastArg
+    /// The file its last argument names with `.png` added (`pdftoppm`'s output prefix).
+    LastArgPng
+    /// Its stdout file.
+    Stdout
+}
+
+/// How a scripted run ends.
+@derive(Eq, Copy)
+priv enum Ending {
+    /// It exits with `exit`.
+    Exits
+    /// It outlives its budget and is killed (`Output.timed_out`).
+    Hangs
+    /// The run fails `TimedOut`.
+    TimesOut
+    /// It cannot be started.
+    CannotStart
+}
+
+/// One scripted run.
+priv struct Step {
+    priv writes: Writes = .Nothing
+    priv bytes: Vec<u8> = []
+    priv exit: u8 = 0
+    priv stderr: str = ""
+    priv ending: Ending = .Exits
+}
+
+/// What `Tool.Script` saw.
+priv service Tool.ScriptControl {
+    fn commands() -> Vec<std.sys.Command>
+    fn looked_up() -> Vec<str>
+}
+
+priv struct ScriptedTools {
+    priv steps: Vec<Step>
+    priv at: u64
+    priv commands: Vec<std.sys.Command>
+    priv looked_up: Vec<str>
+}
+
+/// A scripted tool runner: `programs` are the paths that hold a program; each run takes the next
+/// step (none left: exit 0, writing nothing).
+priv layer Tool.Script(move programs: Vec<str>, move steps: Vec<Step>): Tool, Tool.ScriptControl needs { std.sys.Fs } {
+    let state: Shared<Mutex<ScriptedTools>> = scripted_tools(steps)
+
+    fn is_program(path: str) -> bool {
+        state.with_mutex { s => s.looked_up.push(path.clone()) }
+        programs.contains(path)
+    }
+
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let step: Step = state.with_mutex { s =>
+            s.commands.push(command.clone())
+            let next = s.steps.get_cloned(s.at) ?? Step {}
+            s.at += 1
+            next
+        }
+        scripted_run(step, command)?
+    }
+
+    fn commands() -> Vec<std.sys.Command> {
+        state.with_mutex { s => s.commands.clone() }
+    }
+
+    fn looked_up() -> Vec<str> {
+        state.with_mutex { s => s.looked_up.clone() }
+    }
+}
+
+/// A fresh script state for `steps`.
+priv fn scripted_tools(steps: Vec<Step>) -> Shared<Mutex<ScriptedTools>> {
+    Shared.new_mutex(ScriptedTools { steps: steps.clone(), at: 0, commands: [], looked_up: [] })
+}
+
+/// Does what `step` says for `command`.
+priv fn scripted_run(step: Step, command: std.sys.Command) -> std.sys.Output needs { std.sys.Fs } fails { std.sys.IoError } {
+    match step.ending {
+        .CannotStart => fail std.sys.io(.NotFound, command.program),
+        .TimesOut => fail std.sys.io(.TimedOut, command.program),
+        _ => {},
+    }
+    if command.stderr is .File { path } {
+        std.sys.Fs.write(path, std.bytes.of_str(step.stderr))?
+    }
+    let last = command.args.get_cloned(command.args.len() - 1) ?? ""
+    match step.writes {
+        .Nothing => {},
+        .LastArg => std.sys.Fs.write(last, step.bytes.clone())?,
+        .LastArgPng => std.sys.Fs.write("$last.png", step.bytes.clone())?,
+        .Stdout => if command.stdout is .File { path } { std.sys.Fs.write(path, step.bytes.clone())? },
+    }
+    if step.ending == .Hangs {
+        return std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "", timed_out: true }
+    }
+    std.sys.Output { status: .Code { code: step.exit }, stdout: "", stderr: "" }
+}
+
+/// Where Homebrew puts the tools on this machine.
+priv fn brewed() -> Vec<str> {
+    ["/opt/homebrew/bin/ffmpeg", "/opt/homebrew/bin/ffprobe", "/opt/homebrew/bin/pdftoppm"]
+}
+
+/// The start of an MP4 file (`ftyp` at offset 4), as `vein.mime.sniff` reads it.
+priv fn mp4() -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 24]
+    for b in std.bytes.of_str("ftypisom") {
+        out.push(b)
+    }
+    for _ in 0..16 {
+        out.push(0)
+    }
+    out
+}
+
+/// The start of a PDF.
+priv fn pdf() -> Vec<u8> {
+    std.bytes.of_str("%PDF-1.4\n%%EOF\n")
+}
+
+/// `n` bytes of `7`.
+priv fn filler(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        out.push_byte(7)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The folder of every run under `Clock.Fixed`.
+priv fn run_dir() -> str needs { std.sys.Clock } {
+    "/tmp/vein-media-${std.sys.Clock.wall().ns}-0"
+}
+
+/// Makes `/tmp` in the in-memory file system.
+priv fn tmp() needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("/tmp")
+}
+
+/// The first command the script saw, or a blank one.
+priv fn first_command() -> std.sys.Command needs { Tool.ScriptControl } {
+    Tool.ScriptControl.commands().get_cloned(0) ?? std.sys.Command { program: "", args: [], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+}
+
+/// A still of a video in a fresh `/tmp`.
+priv fn video_still() -> Result<Vec<u8>, Error> needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } {
+    tmp()
+    try tool_still(mp4(), "video/mp4")
+}
+
+// Finding the tool (W3-19a).
+
+test "a tool is run by its absolute path in /opt/homebrew/bin" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1] }]) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().program == "/opt/homebrew/bin/ffmpeg"
+    }
+}
+
+test "a tool in /usr/local/bin is taken before one in /opt/homebrew/bin" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"], []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().program == "/usr/local/bin/ffmpeg"
+    }
+}
+
+test "a tool only in /bin is found" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(["/bin/pdftoppm"], []) } {
+        tmp()
+        let _ = try tool_still(pdf(), "application/pdf")
+        assert first_command().program == "/bin/pdftoppm"
+    }
+}
+
+test "the tool is looked up in the four folders in order" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script([], []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Tool.ScriptControl.looked_up() == ["/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/bin/ffmpeg", "/bin/ffmpeg"]
+    }
+}
+
+test "a missing tool is unavailable by name" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script([], []) } {
+        tmp()
+        assert unavailable_tool((try tool_still(mp4(), "video/mp4")).err()) == "ffmpeg"
+    }
+}
+
+test "a tool installed in another folder is unavailable" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(["/usr/local/sbin/ffprobe", "/opt/local/bin/ffprobe"], []) } {
+        tmp()
+        assert unavailable_tool((try tool_analyze(mp4(), "video/mp4")).err()) == "ffprobe"
+    }
+}
+
+test "a missing tool runs nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script([], []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Tool.ScriptControl.commands().is_empty()
+    }
+}
+
+// The child (Review Focus 5, PF-18).
+
+test "the child's environment is exactly the fixed PATH" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1] }]) } {
+        let _ = video_still()
+        assert first_command().env == .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"])
+    }
+}
+
+test "a master key in this process's environment does not reach the tool" {
+    let parent = std.sys.EnvMap.from([("VEIN_MASTER_KEY", "secret"), ("BLOG_MASTER_KEY", "secret"), ("PATH", "/elsewhere")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(parent), std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().env == .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"])
+    }
+}
+
+test "ffmpeg is given the exact argument array" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        let dir = run_dir()
+        assert first_command().args == ["-nostdin", "-v", "error", "-ss", "1", "-i", "$dir/input", "-frames:v", "1", "-f", "image2", "-c:v", "png", "$dir/still.png"]
+    }
+}
+
+test "pdftoppm is given the exact argument array" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(pdf(), "application/pdf")
+        let dir = run_dir()
+        assert first_command().args == ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", "$dir/input", "$dir/page"]
+    }
+}
+
+test "ffprobe is given the exact argument array" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_analyze(mp4(), "video/mp4")
+        let dir = run_dir()
+        assert first_command().args == ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", "$dir/input"]
+    }
+}
+
+test "ffprobe's stdout goes to a file in the run's folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_analyze(mp4(), "video/mp4")
+        assert first_command().stdout == std.sys.Stream.File { path: "${run_dir()}/probe.json" }
+    }
+}
+
+test "a tool's stderr goes to a file in the run's folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().stderr == std.sys.Stream.File { path: "${run_dir()}/stderr" }
+    }
+}
+
+test "a tool runs in its own folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().cwd == run_dir()
+    }
+}
+
+test "a tool has a 30 second budget" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        let _ = video_still()
+        assert first_command().timeout_ns == 30_000_000_000
+    }
+}
+
+test "the tool reads the input from the run's folder" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().args.contains("${run_dir()}/input")
+    }
+}
+
+// Ends of a run.
+
+test "a still is the file ffmpeg wrote" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [9, 8, 7] }]) } {
+        assert video_still().ok() == .Some([9, 8, 7])
+    }
+}
+
+test "a PDF's still is the PNG pdftoppm wrote beside its prefix" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: [5] }]) } {
+        tmp()
+        assert tool_still(pdf(), "application/pdf")? == [5]
+    }
+}
+
+test "a tool that hangs is a timeout" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1], ending: .Hangs }]) } {
+        assert video_still().err() is .Some(.Timeout)
+    }
+}
+
+test "a run that fails timed out is a timeout" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { ending: .TimesOut }]) } {
+        assert video_still().err() is .Some(.Timeout)
+    }
+}
+
+test "a tool that cannot start is unavailable by name" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { ending: .CannotStart }]) } {
+        assert unavailable_tool(video_still().err()) == "ffmpeg"
+    }
+}
+
+test "a nonzero exit is unavailable by name and holds nothing from stderr" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { exit: 1, stderr: "secret path /home/x: Invalid data" }]) } {
+        assert unavailable_tool(video_still().err()) == "ffmpeg"
+    }
+}
+
+/// The tool an `Unavailable` names, or "" for anything else.
+priv fn unavailable_tool(e: Option<Error>) -> str {
+    match e {
+        .Some(.Unavailable { tool }) => tool.clone(),
+        _ => "",
+    }
+}
+
+test "a nonzero exit's output file is never read" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1, 2], exit: 1 }]) } {
+        assert unavailable_tool(video_still().err()) == "ffmpeg"
+    }
+}
+
+test "a failed run writes its stderr to one debug record" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Noted.Log, Tool.Script(brewed(), [Step { exit: 1, stderr: "bad\ninput" }]) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Noted.records().len() == 1
+        assert first_record().level == std.log.Level.Debug
+        assert noted_field(first_record(), "stderr") == "bad?input"
+    }
+}
+
+test "a failed run's debug record keeps 200 bytes of stderr" {
+    let long = ""
+    for _ in 0..300 {
+        long.push("e")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Noted.Log, Tool.Script(brewed(), [Step { exit: 2, stderr: long }]) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert noted_field(first_record(), "stderr").len() == 200
+    }
+}
+
+test "a still of 20 MiB is read" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: filler(20_971_520) }]) } {
+        assert video_still()?.len() == 20_971_520
+    }
+}
+
+test "a still of 20 MiB and one byte is too large" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: filler(20_971_521) }]) } {
+        assert video_still().err() is .Some(.TooLarge)
+    }
+}
+
+test "a tool that writes 50 MiB is too large" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: filler(52_428_800) }]) } {
+        assert video_still().err() is .Some(.TooLarge)
+    }
+}
+
+test "ffprobe stdout of 20 MiB and one byte is too large" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .Stdout, bytes: filler(20_971_521) }]) } {
+        tmp()
+        assert (try tool_analyze(mp4(), "video/mp4")).err() is .Some(.TooLarge)
+    }
+}
+
+test "a clean exit that wrote no still is an integrity failure" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step {}]) } {
+        assert video_still().err() is .Some(.Integrity)
+    }
+}
+
+test "an input over 100 MiB is too large and runs nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let big = mp4()
+        while big.len() <= 104_857_600 {
+            big.push(0)
+        }
+        assert (try tool_still(big, "video/mp4")).err() is .Some(.TooLarge)
+        assert Tool.ScriptControl.commands().is_empty()
+    }
+}
+
+// The folder.
+
+test "the run's folder is removed after a run" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1] }]) } {
+        tmp()
+        let _ = tool_still(mp4(), "video/mp4")?
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "the run's folder is removed after a failed run" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1], exit: 3 }]) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "the run's folder is removed after a timeout" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { ending: .Hangs }]) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "a folder name already taken is skipped" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        std.sys.Fs.make_dir_all(run_dir())?
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert first_command().cwd == "/tmp/vein-media-${std.sys.Clock.wall().ns}-1"
+    }
+}
+
+test "a temporary folder that is not absolute is refused" {
+    let relative = std.sys.EnvMap.from([("TMPDIR", "tmp")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(relative), std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        assert (try tool_still(mp4(), "video/mp4")).err() is .Some(.Io)
+    }
+}
+
+test "a temporary folder holding a percent sign is refused" {
+    assert !is_plain_dir("/tmp/a%d")
+}
+
+test "a temporary folder of plain characters is accepted" {
+    assert is_plain_dir("/var/folders/x_/AB-12/T/")
+}
+
+// Modes: 0700 is 448, 0600 is 384. `MemFs` ignores modes, so `Moded.Fs` records what is asked.
+
+test "the run's folder is created for its owner only" {
+    provide { std.sys.MemFs, Modes.Memory, Moded.Fs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Modes.asked().contains("dir ${run_dir()} 448")
+    }
+}
+
+test "the input is written readable and writable by its owner only, as a new file" {
+    provide { std.sys.MemFs, Modes.Memory, Moded.Fs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Modes.asked().contains("file CreateNew 384")
+    }
+}
+
+test "the input holds the bytes given" {
+    provide { std.sys.MemFs, Modes.Memory, Moded.Fs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(mp4(), "video/mp4")
+        assert Modes.asked().contains("write ${mp4().len()}")
+    }
+}
+
+// What reaches a tool.
+
+test "a file declared a video whose bytes are not one runs no tool" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        assert (try tool_still(std.bytes.of_str("#EXTM3U\nfile:///etc/passwd\n"), "video/mp4")).err() is .Some(.Integrity)
+        assert Tool.ScriptControl.commands().is_empty()
+    }
+}
+
+test "a PDF's bytes declared as a video run no tool" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(pdf(), "video/mp4")
+        assert Tool.ScriptControl.commands().is_empty()
+    }
+}
+
+test "an image has no still from the tools" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        assert (try tool_still(three_by_two_png(), "image/png")).err() is .Some(.Integrity)
+    }
+}
+
+test "analysis of another type is empty and runs no tool" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        assert tool_analyze(std.bytes.of_str("abc"), "text/plain")?.width == 0
+        assert Tool.ScriptControl.commands().is_empty()
+    }
+}
+
+// Analysis.
+
+test "a video's analysis reads ffprobe's output" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .Stdout, bytes: std.bytes.of_str(recorded_probe()) }]) } {
+        tmp()
+        let found = tool_analyze(mp4(), "video/mp4")?
+        assert found.width == 64 && found.height == 48 && found.duration_ms == 2000
+    }
+}
+
+test "a PDF's analysis is the size of its first page" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: three_by_two_png() }]) } {
+        tmp()
+        let found = tool_analyze(pdf(), "application/pdf")?
+        assert found.width == 3 && found.height == 2
+    }
+}
+
+test "a PDF page that is not a PNG is an integrity failure" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: [1, 2, 3] }]) } {
+        tmp()
+        assert (try tool_analyze(pdf(), "application/pdf")).err() is .Some(.Integrity)
+    }
+}
+
+// Test doubles: the modes asked of the file system, and a log that keeps its records.
+
+priv shareable service Modes {
+    fn note(call: str)
+    fn asked() -> Vec<str>
+}
+
+priv layer Modes.Memory: Modes {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn note(call: str) {
+        kept.with_mutex { all => all.push(call.clone()) }
+    }
+
+    fn asked() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// Passes every call on and records the modes asked for folders and new files.
+priv layer Moded.Fs: std.sys.Fs needs { std.sys.Fs, Modes } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        Modes.note("dir $path $mode")
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let named = if how == .CreateNew { "CreateNew" } else { "other" }
+        Modes.note("file $named $mode")
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        Modes.note("write ${bytes.len()}")
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    ..
+}
+
+/// One kept log record.
+priv struct NotedRecord {
+    priv level: std.log.Level
+    priv fields: Vec<(str, str)>
+}
+
+/// The first record kept, or a blank Trace record.
+priv fn first_record() -> NotedRecord needs { Noted } {
+    Noted.records().get_cloned(0) ?? NotedRecord { level: .Trace, fields: [] }
+}
+
+priv fn noted_field(r: NotedRecord, key: str) -> str {
+    for (k, v) in r.fields {
+        if k == key {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+priv service Noted {
+    fn records() -> Vec<NotedRecord>
+}
+
+priv layer Noted.Log: std.Log, Noted {
+    let kept: Shared<Mutex<Vec<NotedRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let noted_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => noted_fields.push((k.to_owned(), v.to_owned()))
+                _ => {}
+            }
+        }
+        let r = NotedRecord { level, fields: noted_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<NotedRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}

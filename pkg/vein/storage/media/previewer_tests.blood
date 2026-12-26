@@ -1,0 +1,167 @@
+namespace vein.storage
+
+// `analyze` and `preview` with a scripted `Previewer` (`Previewer.Fake`), `Blobs.Memory` and a
+// real SQLite engine. `tables`, `count` and `drawn_bytes` are `blob_tests.blood`'s;
+// `three_by_two_png` is `variant_tests.blood`'s, `mp4` and `pdf` are `tools_tests.blood`'s.
+
+/// How often `Previewer.Fake` was asked for a still.
+priv service Fake.Calls {
+    fn stills() -> u64
+}
+
+/// A previewer whose still is a 3×2 PNG and whose analysis is 7×5 for 1,500 ms.
+priv layer Previewer.Fake: Previewer, Fake.Calls {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error } {
+        calls.with_mutex { n => n += 1 }
+        three_by_two_png()
+    }
+
+    fn analyze(data: [u8], content_type: str) -> Metadata fails { Error } {
+        Metadata { width: 7, height: 5, duration_ms: 1500 }
+    }
+
+    fn stills() -> u64 {
+        calls.with_mutex { n => n }
+    }
+}
+
+/// New random bytes on every call, so two `store`s draw two keys (as `Drawn.Keys`).
+priv layer Fresh.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// Stores `data` as `name` declared `declared`, after making the tables.
+priv fn stored_as(name: str, declared: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
+    let _ = try tables()
+    store(name, declared, data)?
+}
+
+test "an image is analysed from its header, with no previewer" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
+        let found = analyze(stored_as("a.png", "image/png", three_by_two_png())?)?
+        assert found.width == 3 && found.height == 2
+    }
+}
+
+test "an image whose header cannot be read has no size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
+        let png = three_by_two_png()
+        let broken: Vec<u8> = []
+        for i in 0..12 {
+            broken.push(png.get_cloned(i) ?? 0)
+        }
+        let found = analyze(stored_as("a.png", "image/png", broken)?)?
+        assert found.width == 0
+    }
+}
+
+test "a video is analysed by the previewer" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let found = analyze(stored_as("clip.mp4", "video/mp4", mp4())?)?
+        assert found.duration_ms == 1500
+    }
+}
+
+test "a PDF is analysed by the previewer" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let found = analyze(stored_as("doc.pdf", "application/pdf", pdf())?)?
+        assert found.width == 7
+    }
+}
+
+test "a text file's analysis is empty and asks no previewer" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
+        let found = analyze(stored_as("a.txt", "text/plain", std.bytes.of_str("abc"))?)?
+        assert found.width == 0 && found.height == 0 && found.duration_ms == 0
+    }
+}
+
+test "a video's analysis without a previewer is unavailable" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
+        let blob = stored_as("clip.mp4", "video/mp4", mp4())?
+        assert unavailable_tool((try analyze(blob)).err()) == "none"
+    }
+}
+
+test "a preview is the variant of the previewer's still" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let made = preview(stored_as("clip.mp4", "video/mp4", mp4())?, Variant { width: 2, height: 2 })?
+        assert pixel_size_of(made)? == (2, 1)
+    }
+}
+
+test "a second preview answers the same blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        let first = preview(clip, Variant { width: 2, height: 2 })?
+        assert preview(clip, Variant { width: 2, height: 2 })? == first
+    }
+}
+
+test "a second preview asks the previewer nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        let _ = preview(clip, Variant { width: 2, height: 2 })?
+        let _ = preview(clip, Variant { width: 2, height: 2 })?
+        assert Fake.Calls.stills() == 1
+    }
+}
+
+test "a preview of another size reuses the still" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        let _ = preview(clip, Variant { width: 2, height: 2 })?
+        let _ = preview(clip, Variant { width: 1, height: 1 })?
+        assert Fake.Calls.stills() == 1
+    }
+}
+
+test "a preview is recorded under the digest of preview and its spec" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        let made = preview(clip, Variant { width: 2, height: 2 })?
+        let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("preview:2x2:limit:")))
+        assert recorded_variant(clip.id, digest)? == .Some(made)
+    }
+}
+
+test "a preview's digest differs from the same variant's" {
+    assert preview_digest(Variant { width: 2 }) != variant_digest(Variant { width: 2 })
+}
+
+test "a preview is named after its source as a PNG" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let made = preview(stored_as("clip.mp4", "video/mp4", mp4())?, Variant {})?
+        assert made.filename == "clip.png"
+    }
+}
+
+test "purging a previewed video removes its still and previews" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Fake } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        let _ = preview(clip, Variant { width: 2, height: 2 })?
+        purge(clip)?
+        assert count("vein_blobs")? == 0
+        assert count("vein_variant_records")? == 0
+    }
+}
+
+test "a preview without a previewer is unavailable and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
+        let clip = stored_as("clip.mp4", "video/mp4", mp4())?
+        assert unavailable_tool((try preview(clip, Variant {})).err()) == "none"
+        assert count("vein_blobs")? == 1
+    }
+}
