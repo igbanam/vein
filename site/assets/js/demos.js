@@ -188,7 +188,7 @@ function routes(stage, article) {
     const shownPath = path.replace(/["\\]/g, '\\$&');
     const head = ['@derive(http.Api)', 'pub service Posts {', '    @http.get(path: "/{id}")', '    fn show(id: i64) -> http.Response'];
     const edit = deleted ? [] : ['', `    @http.get(path: "${shownPath}")`, `    fn edit(${params.map((p) => `${p}: i64`).join(', ')}) -> http.Response`];
-    const tail = ['}', '', '// app/views/posts/show.blood', 'pub fn show(post: blog.Post) -> vein.html.Markup {',
+    const tail = ['}', '', '// app/views/posts/show.blood', 'pub fn show(post: blog.Post) -> html.Html {',
       '    vein.html"<a href=\\"${blog.Posts.Http.Url.edit(post.id)}\\">Edit</a>"', '}'];
     const all = [...head, ...edit, ...tail];
     const callLine = all.length - 1;
