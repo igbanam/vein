@@ -1,12 +1,10 @@
 namespace vein.gen
 
-/// The packages a mailer needs that a new app does not have: `vein.mail`. The `vein` tool adds
-/// them to `package.blood` with `package_text`, which knows the app's source. `vein.mail.smtp` is
-/// not among them: it declares its layer in `vein.mail`'s namespace (`vein.mail.Delivery.Smtp`),
-/// which Blood 0.0.23 refuses in a package an app fetches ("external package ... cannot declare
-/// anything in namespace"), so an app that named it would not build.
+/// The packages a mailer needs that a new app does not have: `vein.mail`, and `vein.mail.smtp`
+/// for production delivery (`vein.mail.smtp.Delivery`). The `vein` tool adds them to
+/// `package.blood` with `package_text`, which knows the app's source.
 pub fn mailer_packages() -> Vec<str> {
-    ["vein.mail"]
+    ["vein.mail", "vein.mail.smtp"]
 }
 
 /// The plan for a mailer (design 9.11) in a full app: `app/mailers/<snake>.blood` with
@@ -14,7 +12,7 @@ pub fn mailer_packages() -> Vec<str> {
 /// (subject from the action, HTML part from `views.<snake>_mailer.<action>`, text part from
 /// `<action>.text.vein`), the two templates per action, a test file, and the shared
 /// `app/mailers/mail.blood` (the same text for every mailer of the app: `MAIL_FROM`,
-/// `preview_of`, `deliver_mail`, `MailDelivery`). Edits: a preview per action at
+/// `preview_of`, `deliver_mail`, `smtp_config`, `MailDelivery`). Edits: a preview per action at
 /// `// vein:previews`, `Mail(vein.mail.Message)` at `// vein:jobs` and its arm at
 /// `// vein:job-arms`, `vein.mail.Delivery` at `// vein:services` and `MailDelivery(...)` at
 /// `// vein:layers`; each edit applies once, so a second mailer adds only its own lines. The
@@ -57,13 +55,13 @@ priv fn mailer_plan(app: str, name: str, actions: [str]) -> Plan fails { Error }
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A mail to send from the worker (`deliver_mail`, `app/mailers/mail.blood`).\nMail(vein.mail.Message)\n" })
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".Mail(message) => deliver_mail(move message)?,\n" })
     edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "vein.mail.Delivery,\n" })
-    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Mail: .eml files under tmp/mail (app/mailers/mail.blood says what production does).\nMailDelivery(env == .Production),\n" })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Mail: .eml files under tmp/mail, SMTP in production (app/mailers/mail.blood).\nMailDelivery(env == .Production),\n" })
     Plan {
         files,
         edits,
         notes: [
             "development mail is written to tmp/mail; /vein/mail previews each mail while web.diagnostics is on",
-            "this version of Vein cannot send mail in production: an app cannot use vein.mail.smtp yet, so each delivery fails, is logged, and stays in jobs failed",
+            "production mail goes through SMTP: set mail.smtp.host (and mail.smtp.port, mail.smtp.username) in config/app.toml and mail.smtp.password in the credentials; until mail.smtp.host is set each delivery fails, is logged, and stays in jobs failed",
         ],
     }
 }
@@ -139,17 +137,41 @@ pub fn deliver_mail(move message: vein.mail.Message) needs { vein.mail.Delivery,
     }
 }
 
+/// The SMTP server production mail goes through, from the settings, read through `vein.Secrets`
+/// so the password stays redacted: `mail.smtp.host`, `mail.smtp.port` (587 when unset; 465 turns
+/// on implicit TLS unless `mail.smtp.implicit_tls` says otherwise), `mail.smtp.username` and
+/// `mail.smtp.password` (no username: no `AUTH`). Keep the password in the credentials, never in
+/// config/app.toml. `.None` with no host, or a port that is not a number from 1 to 65535.
+pub fn smtp_config() -> Option<vein.mail.smtp.Config> needs { vein.Secrets } {
+    let .Some(host) = vein.Secrets.get("mail.smtp.host") else { return .None }
+    let config = vein.mail.smtp.Config { host: host.expose().to_owned() }
+    if vein.Secrets.get("mail.smtp.port") is .Some(text) {
+        let .Some(port) = (try std.num.parse_u64(text.expose())).ok() else { return .None }
+        if port < 1 || port > 65535 { return .None }
+        config.port = port.to_u16()
+    }
+    config.implicit_tls = if vein.Secrets.get("mail.smtp.implicit_tls") is .Some(flag) { flag.expose() == "true" } else { config.port == 465 }
+    if vein.Secrets.get("mail.smtp.username") is .Some(name) { config.username = name.expose().to_owned() }
+    if vein.Secrets.get("mail.smtp.password") is .Some(password) { config.password = password }
+    .Some(config)
+}
+
 /// How mail leaves the app: as `.eml` files under `tmp/mail` outside production (open them with
-/// a mail client, or see `/vein/mail`). In production this version of Vein has no delivery an app
-/// can use (an app cannot name `vein.mail.smtp` yet), so each delivery is logged at `Error` and
-/// fails; the worker keeps the job (`__APP__ jobs failed`, then `jobs retry` once mail can go).
-pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+/// a mail client, or see `/vein/mail`), and through the SMTP server of `smtp_config` in
+/// production (`vein.mail.smtp.Delivery`). With no SMTP server set, a production delivery is
+/// logged at `Error` and fails; the worker keeps the job (`__APP__ jobs failed`, then `jobs retry`
+/// once the settings are right).
+pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, vein.Secrets } {
     fn deliver(message: vein.mail.Message) fails { vein.mail.Error } {
         if production {
-            std.Log.log(.Error, "__APP__.mail", "mail is not sent: this version of Vein has no delivery an app can use in production", [])
-            fail .Transport
+            let .Some(config) = smtp_config() else {
+                std.Log.log(.Error, "__APP__.mail", "mail is not sent: set mail.smtp.host, and mail.smtp.port as a number from 1 to 65535, in the settings", [])
+                fail .Transport
+            }
+            provide { vein.mail.smtp.Delivery(config) } { vein.mail.Delivery.deliver(message)? }
+        } else {
+            provide { vein.mail.Delivery.File("tmp/mail") } { vein.mail.Delivery.deliver(message)? }
         }
-        provide { vein.mail.Delivery.File("tmp/mail") } { vein.mail.Delivery.deliver(message)? }
     }
 }
 "#

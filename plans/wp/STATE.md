@@ -89,6 +89,7 @@ PF-0: "`before*.blood`" in the table means `pkg/vein/web/pipeline/early.blood` a
 
 Not in wave 3 (W3-24), with the reason: JSON-field 422 validation and `Params` for `Time` — no wave 3 task owns `vein.web.params`; request-log `route=""` — needs upstream route names (WP-23); an assets-free `before_routing` for API apps; the 413 for unbuffered bodies; `MasterKey.from_secret` derivation and the `ValidateAttrs` `with:` option — wave 4, WP-43 security and parity audit; P35 — wave 4. Each needs a package no wave 3 task owns, or is wave 4 work; they stay open one more wave.
 
+- DONE (wave 3 Task 20, owner decision F4) — Adapter layers in a foreign namespace are refused in fetched packages (Blood 0.0.23): the six are `vein.cache.db.Store`, `vein.cache.redis.Store`, `vein.mail.smtp.Delivery`, `vein.storage.s3.Blobs`, `vein.cable.pg.PubSub`, `vein.cable.redis.PubSub`; generated mailers deliver production mail through `vein.mail.smtp.Delivery`; `vein check` has `ForeignNamespace` and gate 8 fetches the six adapters (`plans/wp/WP-LAYERS.md`).
 - W2D-6 follow-up: `vein.mail` `Message.html: Option<str>` is not typed as `html.Html` (contracts 17); type it as `html.Html` or flag it in `vein check`, so an HTML mail part cannot be set from a raw `str` without the gate. (Not routed to a wave 3 task.)
 - Wave 3 plan APPROVED by the owner (2026-12-26): `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (19 tasks, W3-1..32), delivered with subagent-driven-development and lead-orchestrated-delivery; opened 2026-12-26 on trunk `wave-3` (sections 1, 2).
 
