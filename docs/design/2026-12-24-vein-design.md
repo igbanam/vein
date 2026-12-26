@@ -42,7 +42,7 @@ not how its source is written, and we write our own code, tests and documentatio
 
 | # | Goal |
 |---|---|
-| G1 | `vein` is a compiled, self-contained binary with no runtime other than the Blood toolchain it drives. There is no data folder: everything `vein new` and `vein generate` write is text inside `vein.gen`, and the vendored scripts, when WP-30 adds them, are embedded as text constants checked against `vendor/hotwire/SHA256SUMS` (ruling P92). |
+| G1 | `vein` is a compiled, self-contained binary with no runtime other than the Blood toolchain it drives. There is no data folder: everything `vein new` and `vein generate` write is text inside `vein.gen`, and the vendored scripts are embedded as text constants checked against `vendor/hotwire/SHA256SUMS` (ruling P92). |
 | G2 | A generated app is a single compiled binary: web server, job worker and admin commands. |
 | G3 | Cover the Rails 8.1 component set (section 9 and the parity matrix in section 12), phased. |
 | G4 | Blood conventions win: the style guide, the Lexicon, effects in signatures, zero `unsafe`. |
@@ -460,7 +460,7 @@ without live updates provides `http.Exchange.FromApp` over `Site.Web`; an app wi
 
 ```blood
 pub layer Site.Root: http.Exchange
-    needs { http.App, http.SseHub, vein.crypto.Keys }
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -475,7 +475,7 @@ pub layer Site.Root: http.Exchange
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
 }
 
-pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, std.Log } {
+pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log } {
     let cursors: Shared<Mutex<vein.cable.Cursors>> = Shared.new_mutex(vein.cable.Cursors.new())
 
     fn on_tick(_now_ms: u64) -> http.TickAction {
@@ -485,6 +485,9 @@ pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, std.Log
 }
 ```
 
+The sketch omits the files route: the generated `Site.Root` also registers `PUT
+/vein/files/disk/{token}` with a 100 MiB `Spool` plan, which its `check_head` answers 404 before
+the body until direct uploads check the token there (Task 19; contracts 19).
 `Site.Web` and the controllers do not change. The exchange path measured within the run-to-run
 spread of the plain `http.App` path (spike S4, rows a and f).
 
@@ -978,11 +981,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 - The import map is `config/importmap.toml`: logical module name to asset. Vein renders the
   `importmap` script and preload links. Pins are local files; nothing is downloaded.
 - `vendor/hotwire/` holds the Turbo and Stimulus builds with their versions and checksums.
-  WP-30 embeds them in the `vein` binary as text constants checked against `SHA256SUMS` and
+  WP-30b embeds them in the `vein` binary as text constants checked against `SHA256SUMS` and
   writes them into the app's `assets/vendor/` (P92, G1); no other package copies them. The
   constants live in `pkg/vein/gen/generators/scripts/`, one file per script and owner
   (`hotwire.blood` WP-30b, `vein_cable.blood` WP-34b, `vein_upload.blood` WP-31b), written by the
-  Blood program `tools/vein-embed`; the registry `script_files` is in `scripts/files.blood`
+  Blood program `tools/vein-embed` (`<source> <namespace.CONST>` pairs, then `<out>`); the
+  registry `script_files(names) -> Vec<File> fails { Error }` is in `scripts/files.blood`
   (W3-15, PF-5; contracts 22). A `tools/vein-check` test compares each constant's SHA-256 with its
   `SHA256SUMS` line.
 - Generated full apps carry Turbo and Stimulus by default (W3-16; owner Q4): the import map pins
@@ -1085,8 +1089,10 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   probe a format or follow a reference in a container. `ffmpeg`'s `-fs 20971520` is checked
   between packets, so one frame is written whole and the read limit is the real bound. A tool that
   runs and exits non-zero is `Integrity`; one that cannot start or dies by a signal is
-  `Unavailable`; over 30 s is `Timeout`. `Previewer.Tools` needs `std.sys.Process`, `Fs`,
-  `Clock`, `Env` and `std.Log` (contracts 19).
+  `Unavailable`; over 30 s is `Timeout`. `Previewer.Tools(work_root)` needs `std.sys.Process`,
+  `Fs`, `Clock` and `std.Log` (contracts 19). It runs under its `work_root`, never
+  `std.sys.temp_dir()`: that needs `std.sys.Env`, and the storage package must not read the
+  environment (W3-19b). A generated app passes `"tmp"`, its own git-ignored folder.
   Because `std.sys.Command` looks a bare name up on the parent's `PATH`, not the child's, it finds
   each tool itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` and runs it by
   absolute path; a tool not found there is unavailable (W3-19, W3-19a). `Previewer.None` answers
@@ -1193,8 +1199,11 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 
 - `vein new` full apps get live updates and files by default: `vein.cable`, `vein.turbo` and
   `vein.storage`, `Site.Root` and `Site.Tick` with `tick_ms: .Some(100)`, `Files` mounted at
-  `/vein/files`, Turbo and Stimulus written from the binary and pinned in the import map, and the
-  cable and storage tables in the initial migration (W3-16; owner Q4). `--api` apps are unchanged.
+  `/vein/files` (reads only until direct uploads, Task 19), Turbo and Stimulus written from the
+  binary into `assets/vendor/` and pinned in the import map, `Blobs.Disk("storage")` and
+  `Previewer.Tools("tmp")` (the app's `storage/` and `tmp/` are git-ignored), and the cable and
+  storage tables as migrations 2 and 3 after the job queue's (W3-16, W3-19b; owner Q4). The
+  layers are provided once for the app's lifetime, around the serve. `--api` apps are unchanged.
 - The generated `main.blood` provides app-lifetime layers once, around the whole command `match`,
   with `// vein:layers` inside that `provide`, and its `Jobs` enum does not derive `Copy` (W3-18).
 - The app binary gains `jobs schedule` (the recurring scheduler), `jobs relay` (the outbox relay)
