@@ -18,14 +18,14 @@ pub service Site {
     @http.mount(path: "/vein/mail")
     fn mail(mut r: http.At<MailPreviews.Http.Routes>) -> http.Response
 
+    @http.mount(path: "/posts")
+    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response
+
     @http.mount(path: "/session")
     fn session(mut r: http.At<Sessions.Http.Routes>) -> http.Response
 
     @http.mount(path: "/passwords")
     fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response
-
-    @http.mount(path: "/posts")
-    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response
 
     // vein:mounts
 }
@@ -35,9 +35,9 @@ pub layer Site.Live: Site
         Home,
         MailPreviews,
         vein.storage.Files, vein.web.Current, vein.cache.Store,
+        Posts,
         Sessions,
         Passwords,
-        Posts,
         // vein:site-needs
     }
 {
@@ -61,11 +61,11 @@ pub layer Site.Live: Site
     }
     fn mail(mut r: http.At<MailPreviews.Http.Routes>) -> http.Response { MailPreviews.Http.handle(mut r) }
 
+    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response { Posts.Http.handle(mut r) }
+
     fn session(mut r: http.At<Sessions.Http.Routes>) -> http.Response { Sessions.Http.handle(mut r) }
 
     fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response { Passwords.Http.handle(mut r) }
-
-    fn posts(mut r: http.At<Posts.Http.Routes>) -> http.Response { Posts.Http.handle(mut r) }
 
     // vein:mount-impls
 }
@@ -110,10 +110,10 @@ pub layer Site.Web(config: vein.web.Config): http.App
             vein.web.Current.Live(visit.share()),
             vein.i18n.Locale.Fixed(visit.locale()),
             sql.QueryBudget(config.query_budget),
+            Posts.Live,
             Authentication.Live,
             Sessions.Live,
             Passwords.Live,
-            Posts.Live,
             // vein:controllers
             Home.Live,
             MailPreviews.Live,
@@ -141,17 +141,27 @@ priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
 priv const UPLOAD_TARGETS_PER_HOUR: u64 = 60
 priv const UPLOAD_TARGETS_KEY: str = "vein.storage.direct_uploads"
 
-/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`),
-/// which outlive a request, and hands every other request to `Site.Web`. It writes no log line
-/// (it has no `std.Log`), so the cable's token in a stream's query string is never logged.
+/// The id of the cable's socket route (`vein.cable.SOCKET_PATH`, an upgrade) on the root router.
+priv const SOCKET_ROUTE: u32 = 0x50CE
+
+/// Origins besides the app's own (the request's `Host`) whose pages may open a socket, each
+/// written as the browser sends it (`"https://admin.example.com"`). Empty: only the app's own
+/// pages; an upgrade from any other origin answers 403.
+priv const SOCKET_ORIGINS: [str; 0] = []
+
+/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`) and
+/// WebSocket upgrades (`vein.cable.SOCKET_PATH`), which outlive a request, and hands every other
+/// request to `Site.Web`. It writes no log line (it has no `std.Log`), so the cable's tokens in a
+/// stream's or a socket's query string are never logged.
 pub layer Site.Root: http.Exchange
-    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, std.sys.Clock }
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock }
 {
-    /// The site's routes, the cable's stream route, and the upload route with its own body
-    /// plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
+    /// The site's routes, the cable's stream and socket routes, and the upload route with its own
+    /// body plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         vein.cable.routes(mut b)?
+        b.add(.Get, vein.cable.SOCKET_PATH, SOCKET_ROUTE, http.RoutePolicy { route_kind: .Upgrade })?
         let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }
         b.add(.Put, DISK_UPLOAD_PATH, DISK_UPLOAD_ROUTE, upload)?
     }
@@ -170,9 +180,17 @@ pub layer Site.Root: http.Exchange
         .Proceed
     }
 
+    /// A socket upgrade first (the origin, the handshake and the identity token are checked
+    /// there), then a cable stream, then the site.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
         if vein.cable.answer(meta, req) is .Some(stream) { return stream }
         http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    /// A socket the upgrade answered `101` for goes to the cable, and `Site.Tick` serves it.
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        vein.cable.adopt(move detached)
     }
 
     /// Every head the root sends: the root's own answers (the cable's streams and refusals, the
@@ -210,12 +228,18 @@ priv fn with_root_headers(mut head: http.ResponseHead) {
 }
 
 /// The server tick (every 100 ms: `serve` sets `tick_ms`): moves new broadcasts to the open
-/// streams (`vein.cable.pump`).
-pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log } {
+/// streams (`vein.cable.pump`) and serves the WebSockets without waiting
+/// (`vein.cable.pump_sockets`), handing each client message to the app's channels
+/// (`Channels.receive`, `app/channels.blood`).
+pub layer Site.Tick: http.Ticker
+    needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, vein.cable.Sockets, std.sys.Net, std.sys.Clock, std.Log }
+{
     let cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
+    let socket_cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
 
     fn on_tick(_now_ms: u64) -> http.TickAction {
         cursors.with_mutex { mut c => vein.cable.pump(mut c) }
+        socket_cursors.with_mutex { mut c => vein.cable.pump_sockets(mut c) { incoming => Channels.receive(incoming) } }
         .Continue
     }
 }
