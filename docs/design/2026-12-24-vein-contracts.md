@@ -1722,7 +1722,7 @@ pub service PubSub {
     fn head(topic: str) -> u64 fails { Error }
 }
 pub layer PubSub.Memory: PubSub
-pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
+pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log }
 // vein.cable.pg / vein.cable.redis add PubSub.Pg(config: vein.cable.pg.Config) and PubSub.Redis(config: vein.cable.redis.Config)
 // vein.cable.pg.Config { pub channel: str = "vein_cable" }
 // vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
@@ -1776,10 +1776,19 @@ pub fn stream_path(name: str) -> str needs { vein.crypto.Keys }
 /// `Listeners.backlog` first. Never waits.
 pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, Listeners, std.Log }
 pub fn schema_sql(dialect: sql.Dialect) -> str
+/// PF-11: `PubSub.Db`'s steps, shared with `PubSub.Pg` (same table).
+/// Stores one message and answers its id; on every 100th `publishes` it first trims up to 500 rows
+/// older than 24 h — a failed trim logs `Warn` on `vein.cable` (`op: "trim"`) and the message is
+/// still stored. `TooLarge` past 64 KiB or a 512-byte topic; `Backend` on a failed insert.
+pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error }
+/// At most 100 messages of `topic` after `cursor`, appended to `out`; answers the last id or `cursor`.
+pub fn read_messages(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { sql.Db } fails { Error }
+/// The topic's highest id, or 0.
+pub fn newest_message_id(topic: str) -> u64 needs { sql.Db } fails { Error }
 ```
 
-Wave 3 (rulings W3-4, W3-5, W3-6). Every function above is pending WP-34 (34a, Task 2) except
-`Cursors.new`; the layers `PubSub.Memory`, `PubSub.Db` and `Listeners.Memory` are declared by
+Wave 3 (rulings W3-4, W3-5, W3-6; WP-34a done in Task 2). The functions above are real; the
+layers `PubSub.Memory`, `PubSub.Db` and `Listeners.Memory` are declared by
 WP-34a. A stream token is checked with `Keys.mac_matches` (constant time, rotation): a token that
 is forged, truncated, signed for another purpose or another name, or longer than 4 KiB answers 404
 and subscribes nothing in `Listeners` or the hub (Review Focus 1). `vein.crypto.verify` is not
@@ -1790,14 +1799,29 @@ line (Task 1a probe), so a multi-line Turbo Stream goes out as one frame's `data
 tick runs only when `ServeOptions.tick_ms` is set (W3-3; Task 1a probe: 0 ticks in 800 ms with
 `.None`, 9 with `.Some(100)`).
 
+Event ids: `pump` cannot learn each message's cursor through `PubSub.poll`, so the last frame of a
+batch carries the batch's new cursor and earlier frames the cursor the batch started from; a client
+that drops mid-batch may see a message twice, never miss one. A stream that sent `Last-Event-ID`
+leaves the hub for the tick, gets at most 100 messages after its own cursor with `push_to`, and
+rejoins the hub once caught up (else it stays in `Listeners.backlog`). At most 16 streams catch up
+per tick across all topics, round-robin; the others wait in the backlog, out of the hub
+(34a-catchup). A refused `push_to` stops that stream's batch and leaves it in the backlog at the
+batch's starting cursor, out of the hub (re-delivered, never lost; 34a-refused); a stream whose
+queue is full misses live `publish` frames as the hub's overflow handling decides (best-effort).
+Cost (34a-cost): `pump` polls once per listened topic per tick — with `PubSub.Db` one indexed query
+per topic per tick; topics are bounded by the signed names the app hands out; `PubSub.Pg` and
+`PubSub.Redis` are the scale path. `SseHub` writes CR, LF and CRLF in `data` each as a new `data:`
+line, so a payload cannot inject a field.
+
 `PubSub.Db` (W3-6): table `vein_cable_messages (id <autoincrement key>, topic TEXT NOT NULL,
 payload BYTES NOT NULL, created_at BIGINT NOT NULL)`, index `(topic, id)`; `poll` reads at most
 100 rows after the cursor; `head` is the highest id; retention 24 h, trimmed in batches of 500 on
-every 100th publish; a payload over 64 KiB fails `TooLarge`. Guarantee: best-effort; on PostgreSQL
-concurrent publishers may commit ids out of order, so a reader may miss a message (use `PubSub.Pg`
-there). Task 2 writes `PubSub.Db`'s store and read steps as two `pub fn`s in `vein.cable` (names
-and signatures its choice, in its note; the lead adds them here at merge), and Task 11's
-`PubSub.Pg` calls them instead of copying SQL (PF-11). Task 11 gives `PubSub.Pg` the `needs` it
+every 100th publish (before the insert; a failed trim logs `Warn` and the message is still stored,
+34a-trim); a second index on `created_at` serves the trim (34a-index); a payload over 64 KiB fails
+`TooLarge`. Guarantee: best-effort; on PostgreSQL concurrent publishers may commit ids out of
+order, so a reader may miss a message (use `PubSub.Pg` there). `store_message`, `read_messages` and
+`newest_message_id` (above) are `PubSub.Db`'s steps; Task 11's `PubSub.Pg` calls them instead of
+copying SQL (PF-11). Task 11 gives `PubSub.Pg` the `needs` it
 really uses (for example `sql.pg.Pool` for the listening lease) and updates the comment line above
 (PF-12).
 
@@ -2086,7 +2110,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes` |
-| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
 | `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |

@@ -848,6 +848,16 @@ All nine answered; the owner's answer is quoted, the lead's recommendation in br
 - Q9 (D3 reading: the generated `assets/application.js` imports Turbo and starts Stimulus; W3-16): **(a)** it is the app's code, not Vein's JavaScript; D3 holds, as recommended.
 - O4 closed for both client scripts (W3-22): design 5 (the "Vein-authored JavaScript" row), D3's sentence, design 14's O4 row and the parity rows "Direct uploads" and "Client library" (X to 3) are written; the rich-text editor stays open for WP-41 (STATE §6 item 1).
 
+### Task 2 (WP-34a, `vein.cable` core) — merged 2026-12-26
+- Review: task + security reviewers "Changes needed", 0 Critical; one fix round (c8c23cd, 4efe05b); scoped re-review Clean. Gates: cable 141, all 3,144, pending 56, fuzz ok, cache 42 → 42. Implementer rulings in `plans/wp/WP-34a.md` (accepted: three PF-11 functions incl. `newest_message_id`; batch event ids — last frame the new cursor, earlier frames the batch start; backlog streams leave the hub until caught up; bodiless 404/503; no percent-decoding of tokens).
+- Ruling 34a-trim (lead): a failed trim logs `Warn` and the publish still stores the message — housekeeping must not fail a broadcast — the table grows until a later trim succeeds. Seam: `PubSub.Db` and `store_message` need `std.Log` (contracts 20).
+- Ruling 34a-index (lead): index on `created_at` for the trim — no scan per 100 publishes — one more index write per publish.
+- Ruling 34a-catchup (lead): at most 16 catch-up streams per tick, round-robin — bounds tick time against many `Last-Event-ID` reconnects — a reconnect storm catches up over more ticks.
+- Ruling 34a-refused (lead): a refused `push_to` stops that stream's batch and leaves it in the backlog at the batch's starting cursor — at-least-once, never lost (IM-6) — duplicates for a slow client.
+- Ruling 34a-cost (lead): keep the per-topic `poll` seam; with `PubSub.Db` each listened topic costs one indexed query per tick; topics are bounded by signed names the app hands out; `PubSub.Pg`/`Redis` are the scale path — simplest adequate (DM-2) — CPU on a busy node; a batched Db poll later is internal to the layer.
+- Ruling W3-32a (lead): the W3-32 URL alphabet includes `_` (base64url) — the set excludes `&`, `,`, white space; `_` is inert for the gate — none; Task 8 pins a `stream_path` holding `_` through the gate.
+- Findings: `http.SseHub` writes CR, LF and CRLF in `data` as new `data:` lines (a payload cannot inject a field; pinned); the hub's close is deferred until after `on_tick` (`forget` never runs inside `pump`). Parked minors: a never-draining stream re-sends each tick until the reactor closes it for overflow; cross-topic order of the 16 turns is unspecified.
+
 ### Task 1 (open the wave)
 
 - Ruling T1-split (lead): Task 1 is cut into 1a (spikes/probes, plans/upstream.md), 1b (seams, kernel, vein-check, VEIN_VERSION), 1c (documents, ledger, STATE/STATUS, briefs; after 1a+1b merge, since S12 decides W3-31) — disjoint files, 1a‖1b runs two strong sessions — cost if wrong: one extra merge.
