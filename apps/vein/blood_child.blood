@@ -21,6 +21,10 @@ priv enum Streams {
     KeepOut
     /// Both kept, so `vein` can rewrite them before printing them (`vein check`).
     KeepBoth
+    /// Standard input, output and error all this process's, in this process's process group (the
+    /// terminal's foreground group), with no budget: an interactive program, such as `$EDITOR`,
+    /// that the user ends (lead ruling 38a-editor; `run_terminal`).
+    Terminal
 }
 
 /// Which master key variables a child's environment keeps (ruling PF-18).
@@ -94,6 +98,9 @@ priv fn succeeded(finished: Finished) -> bool {
 /// See `Children.run`: `std.sys.Process.run_status` with `child`'s arguments, folder, streams,
 /// budget and environment (`child_environment`).
 priv fn run_child(child: Child) -> Finished needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if child.streams == .Terminal {
+        return run_terminal(child)?
+    }
     let cmd = std.sys.command(child.program)
     cmd.args = child.args.clone()
     cmd.cwd = child.cwd.clone()
@@ -108,6 +115,32 @@ priv fn run_child(child: Child) -> Finished needs { std.sys.Process, std.sys.Env
         fail .Failed { message: timed_out_message(child) }
     }
     Finished { status: output.status, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+}
+
+/// How a `Streams.Terminal` child is started: standard input, output and error inherited, in this
+/// process's process group, not detached. `std.sys.Process.run_status` cannot do this: it gives
+/// every child a null standard input, and a child with a budget its own process group (read with
+/// `blood show std.run_child` and `std.started_child_in` at 0.0.23; ruling 38a-stdin).
+priv fn terminal_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+}
+
+/// Runs a `Streams.Terminal` child (lead ruling 38a-editor): `std.sys.spawn_io` with
+/// `terminal_options`, the environment of `child_environment` (no `*_MASTER_KEY`, PF-18), no
+/// budget, and `IoChild.wait` until the user ends it. Nothing is kept of its output.
+priv fn run_terminal(child: Child) -> Finished needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(child.program)
+    cmd.args = child.args.clone()
+    cmd.cwd = child.cwd.clone()
+    cmd.env = .Some(child_environment(child.allow_local, child.master_keys))
+    cmd.timeout_ns = 0
+    let io = std.sys.spawn_io(cmd, terminal_options()) catch {
+        failure => fail spawn_error(child, failure)
+    }
+    let status = std.sys.IoChild.wait(move io) catch {
+        failure => fail .Failed { message: "`${command_line(child.program, child.args)}` could not be waited for: ${failure.kind.message()}" }
+    }
+    Finished { status: status, stdout: "", stderr: "" }
 }
 
 /// The error for `child` that `std.sys.Process.run_status` refused with `failure`: a program the
