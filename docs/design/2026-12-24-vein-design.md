@@ -344,7 +344,7 @@ blog/
   assets/                  stylesheets, scripts, images (sources)
   public/                  404.html, 409.html, 422.html, 500.html, robots.txt, built assets
   gen/                     generated Blood source (view functions, asset table, locale table); not committed
-  Dockerfile  config/deploy.yml  AGENTS.md  .gitignore
+  Dockerfile  .dockerignore  config/deploy.yml  .kamal/secrets  README.md  AGENTS.md  .gitignore
 ```
 
 Namespaces: models, controllers and jobs live in `namespace blog`; views live in
@@ -1364,9 +1364,10 @@ return JSON (W2B-5).
 
 ### 9.17 Deployment
 
-`vein new` writes a multi-stage Dockerfile (build with the pinned Blood toolchain and Clang; run
-on a small glibc base image with the binary, `public/`, and `tzdata`), a Kamal `deploy.yml`, and
-a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
+`vein new` writes a multi-stage Dockerfile (build and run on `debian:trixie-slim`, because Blood
+needs Clang 16 or newer; run as the non-root user `app` with the binary, `public/`, and `tzdata`),
+a `.dockerignore` that keeps `config/master.key` out of the build context, a Kamal `deploy.yml`,
+`.kamal/secrets` (references only, no values) and a `README.md`, and a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
 The generated config assumes a proxy terminates TLS (D2) and sets `force_tls` and trusted proxy
 addresses accordingly. The server compresses and caches static assets itself, so no accelerator
 proxy is required.
@@ -1376,11 +1377,21 @@ match, from the host guard and the TLS redirect, and is still answered with the 
 because Kamal's health probe reaches the app over plain HTTP with the container's address as
 `Host` (W3-26). The container runs `serve --prepare`, so the database is created and migrated
 before serving without a shell hook; the Dockerfile `CMD` stays an argument array (W3-11, C18).
-The Dockerfile and Kamal config set `VEIN_ENV=production` and install zone data. The real
-`docker build` of a generated app is allowed in WP-39 and at the checkpoint (owner Q8), first with
-a build context that carries the trunk's Vein as a local path source; if Docker cannot build that,
-the `--prepare` and `/up` checks are recorded blocked and run at the checkpoint against the
-published `v0.4.0` (PF-23).
+The Dockerfile and Kamal config set `VEIN_ENV=production` and install zone data.
+
+As built (Task 16): the real `docker build` of a generated app ran (owner Q8) with a build
+context carrying the branch's Vein as a local path source (PF-23), and found two template faults,
+both fixed: Debian 12's Clang 14 cannot build Blood (so both stages use Debian 13, with `lld`),
+and `config/credentials.enc`, which `vein` writes 0600, was unreadable by the app user (the image
+copies it `root:app` 0640: readable, never writable). The image owns only `db/`, `storage/` and
+`tmp/` to `app`, each on a volume where the app keeps state; the master key is in neither the
+image nor its history. `kamal-proxy` probes `/up` over plain HTTP and the app answers it for the
+container's address and for an unlisted host, while `/up/` and `/UP` stay refused. The request log
+hides the token of a `/vein/files/...` path and the cable stream's `s` parameter. Production
+`config/app.toml` sets `web.trusted_proxies` to Docker's network range, but `vein.web` does not
+match it against the peer (upstream gives the app none, P78): the app's port must be reachable
+only through kamal-proxy, which Kamal's defaults give, and `serve` logs a `Warn` at start
+otherwise; CIDR matching is WP-43's.
 
 ### 9.18 API-only apps
 
@@ -1480,8 +1491,10 @@ connection (F10). Version 1 behaviour:
   the intended scaling path: it needs no shared-state changes and no `shareable` seams. On
   macOS the kernel sends every new connection to one process, so on a Mac `--workers` adds
   nothing (spike S4: 20 of 20 new connections, and every request of each multi-process run,
-  went to one process). Whether Linux spreads the connections is unmeasured; WP-23 measures it
-  on Linux before `--workers` is documented as the scaling path (ruling P41).
+  went to one process). On Linux the kernel spreads them: with 4 workers, 200 new connections
+  gave 38 to 59 per worker in three runs (even is 50; Docker on Linux 7.3, Task 16, ruling P41).
+  A worker that exits by itself stops the others and `serve` fails `IoError` `Other { code:
+  ESRCH }`; the log names each worker's pid and exit status.
 - A job worker process runs one job at a time; `<app> jobs work --workers N` starts N
   processes. The queue's fenced claims make that safe (spike S4: two processes over one SQLite
   file claimed 1,000 rows, each exactly once, with no busy failures).

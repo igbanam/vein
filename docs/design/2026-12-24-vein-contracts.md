@@ -1015,8 +1015,12 @@ pub struct Config {
     pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
     /// The health probe's path (Kamal's `/up`). Matched exactly, it is exempt from the host guard
-    /// and the TLS redirect and still answered with the security headers (ruling W3-26). The
-    /// field exists from wave 3 Task 1; the exemption arrives with WP-39 (Task 16).
+    /// and the TLS redirect and still answered with the security headers (ruling W3-26). As built
+    /// (Task 16, ruling 39-up-exact): the request path as sent is compared byte for byte (the
+    /// query string is not part of it: `/up?probe=1` is the probe; `/up/`, `/UP`, `/%75p`, `//up`
+    /// and `/a/up` are not); an empty `health_path` exempts nothing; only steps 1 and 2 of
+    /// `before_routing` are skipped (the cross-origin preflight, static files, the method override
+    /// and every `finish` step still run).
     pub health_path: str = "/up"
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
@@ -1116,7 +1120,11 @@ pub fn finish_early(req: http.Request, move reply: http.Response, config: Config
 // - W2-23: `finish` also fills a bare 409 (the bridge answers `Stale` with an empty HTML body): JSON
 //   code `conflict`, else `<public_dir>/409.html`, else the built-in page.
 // - W2-31: `serve` logs `Warn` at start when `force_tls` is on and `trusted_proxies` is empty (every
-//   request would redirect); health probes must come through the proxy.
+//   request would redirect). The health path is exempt from the redirect (W3-26, Task 16).
+// - 39-trusted-doc (Task 16): `serve` also logs one `Warn` on `vein.web.serve` at start when
+//   `trusted_proxies` is not empty and the address is not loopback (field `addr`; once per
+//   worker): the list is not matched against the peer (P78), so forwarded headers are trusted
+//   from every peer and only the proxy may reach the address. CIDR matching is WP-43's.
 // - W2-38: the visit's replies get `Cache-Control: private, no-cache` when they set none; a body
 //   over `max_bytes` is refused 413 by `Visit.refusal` before the CSRF 422.
 // - Immutable assets (W2-22): a file whose last path segment is `<stem>-<16 lowercase hex>[.<ext>]`
@@ -1151,7 +1159,9 @@ pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response n
 
 /// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
 /// `workers` above 1: that many processes binding the port with SO_REUSEPORT (one process takes
-/// every connection on macOS; Linux spread unmeasured until WP-23, ruling P41).
+/// every connection on macOS; Linux spreads them: 200 new connections over 4 workers gave
+/// 38 to 59 each, three runs, ruling P41 measured in Task 16). A worker that exits by itself
+/// stops the others and `serve` fails `IoError` `Other { code: ESRCH }` ("No such process").
 pub struct ServeOptions {
     pub addr: str = "127.0.0.1"
     pub port: u16 = 3000
@@ -1190,6 +1200,12 @@ loopback; the generated `main` logs the environment. Upstream gives an app no pe
 read right to left skipping trusted entries and `X-Forwarded-Proto` is believed. Method override
 reads `_method` (`METHOD_FIELD`) from a POST body, URL-encoded or multipart, within the parameter
 limits (ruling P77).
+
+Request log masks (Task 16; contracts 24): `pub fn logged_path(path: str) -> str` in
+`vein.web` (public because `vein.web.record` is another package and writes the `vein.error`
+record's `route` through it). `serve` trusts `trusted_proxies` as text only (P78): a non-empty
+list is not a CIDR check against the connection; the start-up `Warn` above says so (CIDR matching
+against the peer is WP-43's, once upstream exposes the peer address).
 
 Private to the package (ruling P67; `visit.blood`, written by WP-22, called by WP-23): `Origin
 { remote_addr, host, is_secure }` with `origin_of(req, config) -> Origin`, and `Closed` (the
@@ -2388,7 +2404,7 @@ cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
 (Task 12), `vein/upload` (Task 19) and `vein/cable` (Task 13); `assets/application.js` imports
 both Hotwire modules, `import "vein/upload"` (Task 19) and runs `window.Stimulus =
 Application.start()`; `assets/vendor/{turbo,stimulus}.js`, `assets/vendor/LICENSE-*` and
-`assets/vein/upload.js` are written from the binary (`script_files`). The generated `.gitignore` gains `storage/` (where
+`assets/vein/upload.js` are written from the binary (`script_files`). The generated `.gitignore` gains `/storage/` (anchored since Task 16; where
 `Blobs.Disk` keeps files) and `/tmp/` (where `Previewer.Tools` runs its tools). `--api` apps are
 unchanged (their files are byte-identical, pinned by three digests). The
 generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
@@ -2412,6 +2428,53 @@ written by Task 13 (`generators/channel.blood`, created there; today the `channe
 pending body in `features.blood`, PF-0). Generated app code uses program-constant purposes it
 writes itself (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never an interpolated
 purpose (PF-22).
+
+**Deploy files (Task 16, WP-39; `generators/deploy/`, called by `generators/app/deploy_files.blood`).**
+`vein new` writes `Dockerfile`, `.dockerignore`, `config/deploy.yml`, `.kamal/secrets` and
+`README.md` (the last three are new; `vein new` previously wrote the first and third only). None
+holds a master key; a test checks every deploy file of all four app kinds.
+
+- *Dockerfile.* Both stages `debian:trixie-slim` (Debian 13: Blood needs Clang 16+, Debian 12
+  ships 14; the build stage installs `clang lld`). Blood's installer is fetched at the toolchain
+  tag. The run stage installs `ca-certificates tzdata`, creates the system user `app` (uid 1000)
+  and runs as `USER app:app` with `VEIN_ENV=production`, `EXPOSE 3000` and `STOPSIGNAL SIGTERM`.
+  The binary is `/app/<app>`; `CMD ["./<app>", "serve", "--prepare", "--addr", "0.0.0.0",
+  "--port", "3000"]` (an argument array, no shell). It copies `public/`, the config files
+  (`app.toml`, `importmap.toml` in a full app, `recurring.toml`, `config/locales`) and, on its own
+  line, `config/credentials.enc` as `COPY --chown=root:app --chmod=0640` (`vein` writes it 0600,
+  unreadable by `app`; needs BuildKit). Only `db/` (SQLite, `VOLUME /app/db`), `storage/`
+  (`VOLUME /app/storage`) and `tmp/` (`Previewer.Tools("tmp")`, the app's scratch) are made and
+  owned by `app` (the last two in a full app only; an API-only app on PostgreSQL writes none).
+  The master key is never copied.
+- *`.dockerignore`.* Keeps `/config/master.key`, `**/.env*`, `/.kamal/`, `/.git/`, `/.blood/`,
+  `/.vein/`, `/blood-out`, the binary, `**/*.db`, `**/*.db-wal`, `**/*.db-shm`, `/storage/` and
+  `/tmp/` out of the build context (Go globs anchored at the context root, so `**/` where any
+  folder is meant).
+- *`config/deploy.yml`.* A `web` role (no `cmd`: it runs the image's) and a `jobs` role (`cmd: ./<app>
+  jobs work`); `proxy` with `ssl: true`, `app_port: 3000` and `healthcheck.path: /up`;
+  `drain_timeout: 5` (equal to `vein.web.Config.drain`; `vein.gen` repeats the number as
+  `DRAIN_SECONDS`); `env.clear` `VEIN_ENV`; `env.secret` `VEIN_MASTER_KEY`, and on PostgreSQL
+  `<APP>_DATABASE__URL`; `volumes` `<app>_db:/app/db` (SQLite) and `<app>_storage:/app/storage`
+  (full app).
+- *`.kamal/secrets`.* Committed, references only: `KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD`,
+  `VEIN_MASTER_KEY=$(cat config/master.key)` and on PostgreSQL `<APP>_DATABASE__URL=$<APP>_DATABASE__URL`.
+- *`README.md`.* Develop, Secrets (including the `mail.smtp.*` keys; the password belongs in the
+  credentials), Deploy (the steps, what `serve --prepare` does on the database, the exact-path
+  health probe, the 5-second drain, the folders the app can write), Time zones (`UTC` is answered
+  by `Zones.System`; a symbolic-link zone name such as `US/Eastern` is refused upstream), and the
+  unaudited-cryptography notice. Its kamal-proxy notes: `web.trusted_proxies` is not matched
+  against the connection (only kamal-proxy may reach the container's port; publish none); the
+  rate limits count by the rightmost `X-Forwarded-For` entry, so a CDN or proxy in front of
+  kamal-proxy makes the clients behind one edge share a bucket; with `forward_headers: true`
+  (kamal-proxy's default when it does not terminate TLS) a client's `X-Forwarded-Proto` reaches
+  the app and `web.force_tls` trusts it, so keep TLS on kamal-proxy (`ssl: true`) or have the front
+  layer overwrite the header (ruling 39-trusted-doc, amended).
+- *`config/app.toml`* `[production]` (written by `config_files.blood`): `web.trusted_proxies =
+  ["172.16.0.0/12"]`, with a comment that the list is not matched against the peer, and the
+  `mail.smtp.{host,port,implicit_tls,username}` keys commented out.
+- *Tests.* `master key` checks treat a value starting with `$` as a reference (`assigns_master_key`)
+  and a second check (`holds_key_shape`, 64 hex digits) runs over every deploy file.
+- The three `--api` digests were re-recorded (deploy files and `[production]`).
 
 **`api_only` (ruling P91).** The `vein` tool passes `true` to `resource` and `scaffold` when the
 app's `package.blood` has no `vein.view` dependency: JSON actions only, no templates.
@@ -2485,6 +2548,12 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `package.blood` | `// vein:deps`, `// vein:grants` | generators that add a package |
 | `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; applied by Task 13) |
 
+The deploy files (`Dockerfile`, `.dockerignore`, `config/deploy.yml`, `.kamal/secrets`, `README.md`;
+contracts 22) carry no anchor: a generator never edits them, and `vein new` rewrites them from the
+templates. The Dockerfile's own placeholders (`__COPY_GEN__` and the like) are filled at generation
+and never appear in the output. A Dockerfile generated by v0.1.0 to v0.3.0 (Debian 12) cannot build
+Blood; regenerate or apply the two changes by hand (release notes 0.4.0).
+
 ## 24. Log targets
 
 Records go through upstream's `log` package (P89); a generated `main` provides `log.Stderr`, with
@@ -2504,7 +2573,20 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
-| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |
+| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b). Task 16: `worker started` (`worker`, `pid`) at Info; `a worker stopped` (`pid`, `exit`) at Info for each child stopped; `a worker exited by itself; the others were stopped` (`pid`, `exit`) at Error, after which `serve` fails `IoError` `Other { code: ESRCH }`; `exit` reads `code N`, `signal N (SIGNAME)` (the eleven signals numbered alike on Linux and macOS), `signal N` or `unknown`; the real pid, never 0; a worker that cannot be signalled is logged with its pid. New Warn (`addr`): `trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address`, when `trusted_proxies` is not empty and the address is not loopback (once per worker process) |
+
+Request-log masks (Task 16, rulings 31b-logmask and 39-cable-token): `vein.web.logged_path`
+(`pub`) writes `[FILTERED]` for the token segment of a `/vein/files` path: the first segment after
+it, or the one after `redirect` or `disk`; `direct_uploads` holds none. Segments are compared
+percent-decoded with empty ones skipped (so `/vein/%66iles/<t>` and `//vein//files//<t>` are
+masked), case kept; the rest of the path is kept as it came. The `s` field of the query string of
+`/vein/cable/stream` (the stream token) becomes `[FILTERED]` in `params` in any letter case and
+percent-encoding of the key; a bare `s` is replaced whole. The same masks serve `finish` and
+`finish_early`, and `vein.web.record`'s `vein.error` record writes its `route` through
+`logged_path`. The mask names `/vein/files` and `/vein/cable/stream` itself (`vein.web` does not
+depend on `vein.storage` or `vein.cable`) and follows `FILES_PATH` and `STREAM_PATH`. A reply the
+process root answers before `Site.Web` (`PUT /vein/files/disk/...` 404) writes no record at all
+(Task 12's known item), so only requests that reach `finish` or `finish_early` are masked.
 
 Recipient addresses, parameter values matching the filter list, and secrets never appear in
 any field. Wave 3 (Global Constraints): secrets, tokens, signed ids, stream names' signatures,
