@@ -318,6 +318,228 @@ test "schema_sql makes the table for both dialects" {
     assert schema_sql(.Postgres).contains("BYTEA")
 }
 
+test "schema_sql gives the jobs table its concurrency columns in both dialects" {
+    assert schema_sql(.Sqlite).contains("concurrency_key TEXT,")
+    assert schema_sql(.Sqlite).contains("concurrency_limit INTEGER")
+    assert schema_sql(.Postgres).contains("concurrency_key TEXT,")
+    assert schema_sql(.Postgres).contains("concurrency_limit INTEGER")
+}
+
+test "schema_sql makes the recurring runs and outbox tables in both dialects" {
+    assert schema_sql(.Sqlite).contains("CREATE TABLE vein_recurring_runs")
+    assert schema_sql(.Sqlite).contains("PRIMARY KEY (task, fire_at)")
+    assert schema_sql(.Sqlite).contains("CREATE TABLE vein_job_outbox")
+    assert schema_sql(.Postgres).contains("CREATE TABLE vein_recurring_runs")
+    assert schema_sql(.Postgres).contains("PRIMARY KEY (task, fire_at)")
+    assert schema_sql(.Postgres).contains("CREATE TABLE vein_job_outbox")
+}
+
+// Concurrency limits (ruling W3-10; Review Focus 3).
+
+priv fn keyed(key: str, limit: u32) -> Envelope {
+    ping(Options { concurrency: .Some(Concurrency { key: key.clone(), limit }) })
+}
+
+test "two workers on jobs sharing a concurrency key with limit 1 claim one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("report-7", 1))?
+        Queue.push(keyed("report-7", 1))?
+        let first = Queue.claim(["default"], std.time.seconds(300))?
+        let second = Queue.claim(["default"], std.time.seconds(300))?
+        assert first is .Some(_)
+        assert second is .None
+    }
+}
+
+test "the second job of a concurrency key is claimed once the first completes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("report-7", 1))?
+        let later = some(Queue.push(keyed("report-7", 1))?)?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.complete(first.claim)?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == later
+    }
+}
+
+test "a concurrency limit of two lets two jobs of the key run at once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("k", 2))?
+        Queue.push(keyed("k", 2))?
+        Queue.push(keyed("k", 2))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a lapsed claim does not hold back its concurrency key" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("k", 1))?
+        Queue.claim(["default"], std.time.seconds(300))?
+        lapse()?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+    }
+}
+
+test "a job held back by its concurrency key does not hold back other jobs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("k", 1))?
+        Queue.push(keyed("k", 1))?
+        let free = some(Queue.push(ping(Options {}))?)?
+        let other = some(Queue.push(keyed("other", 1))?)?
+        Queue.claim(["default"], std.time.seconds(300))?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == free
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == other
+    }
+}
+
+test "a concurrency limit of zero is stored as one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(keyed("k", 0))?
+        assert sql.scalar<i64>("SELECT concurrency_limit FROM vein_jobs", [])? == 1
+    }
+}
+
+// The failed set (ruling W3-10).
+
+// Pushes a job on `queue`, claims it and discards it with `reason`.
+priv fn failed_one(queue: str, reason: str) -> Id needs { Queue } fails { Error, NotFound } {
+    let id = some(Queue.push(ping(Options { queue: queue.clone() }))?)?
+    let got = some(Queue.claim([queue.clone()], std.time.seconds(300))?)?
+    Queue.discard(got.claim, reason)?
+    id
+}
+
+test "failed lists the failed jobs in id order with their queue, job, attempts and reason" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let first = failed_one("default", "boom")?
+        Queue.push(ping(Options {}))?
+        let second = failed_one("mail", "bounced")?
+        let listed = Queue.failed(10, .None)?
+        assert listed.len() == 2
+        assert listed[0].id == first
+        assert listed[1].id == second
+        assert listed[1].queue == "mail"
+        assert listed[1].job == "ping"
+        assert listed[1].attempts == 1
+        assert listed[1].reason == "bounced"
+    }
+}
+
+test "a failed job carries the time it failed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        failed_one("default", "boom")?
+        let _ = sql.exec("UPDATE vein_jobs SET failed_at = 1700000000000000000", [])?
+        assert Queue.failed(10, .None)?[0].failed_at == std.time.Timestamp { ns: 1700000000000000000 }
+    }
+}
+
+test "failed pages after the id it is given" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let first = failed_one("default", "a")?
+        let second = failed_one("default", "b")?
+        let page = Queue.failed(10, .Some(first))?
+        assert page.len() == 1
+        assert page[0].id == second
+    }
+}
+
+test "failed answers at most the limit it is given" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        failed_one("default", "a")?
+        failed_one("default", "b")?
+        assert Queue.failed(1, .None)?.len() == 1
+    }
+}
+
+test "failed never answers more than a hundred jobs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        for _ in 0..101 {
+            Queue.push(ping(Options {}))?
+        }
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'failed', failed_at = 0", [])?
+        assert Queue.failed(1000, .None)?.len() == 100
+    }
+}
+
+test "revive makes a failed job ready now with its attempts at zero" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = failed_one("default", "boom")?
+        let _ = sql.exec("UPDATE vein_jobs SET run_at = $DB_NOW + 3600000000000", [])?
+        assert Queue.revive(id)?
+        assert state_of(id)? == "ready"
+        assert last_error_of(id)? == ""
+        let again = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert again.claim.id == id
+        assert again.attempt == 1
+    }
+}
+
+test "revive answers false for a job that is not failed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let ready = some(Queue.push(ping(Options {}))?)?
+        assert !Queue.revive(ready)?
+        assert !Queue.revive(Id { raw: 999 })?
+        assert state_of(ready)? == "ready"
+    }
+}
+
+test "remove deletes a failed job" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let id = failed_one("default", "boom")?
+        assert Queue.remove(id)?
+        assert rows()? == 0
+    }
+}
+
+test "remove never deletes a ready or running job" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let ready = some(Queue.push(ping(Options {}))?)?
+        let running = some(Queue.push(ping(Options {}))?)?
+        let _ = sql.exec("UPDATE vein_jobs SET state = 'claimed', lease_until = $DB_NOW + 3600000000000 WHERE id = ?", [sql.int(running.raw)])?
+        assert !Queue.remove(ready)?
+        assert !Queue.remove(running)?
+        assert rows()? == 2
+    }
+}
+
+test "trim_failed deletes the jobs that failed before the retention and answers how many" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        let old = failed_one("default", "old")?
+        let recent = failed_one("default", "recent")?
+        let _ = sql.exec("UPDATE vein_jobs SET failed_at = $DB_NOW - 7200000000000 WHERE id = ?", [sql.int(old.raw)])?
+        assert Queue.trim_failed(std.time.seconds(3600))? == 1
+        assert rows()? == 1
+        assert state_of(recent)? == "failed"
+    }
+}
+
+test "trim_failed leaves ready jobs alone" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        fresh()?
+        Queue.push(ping(Options {}))?
+        let _ = sql.exec("UPDATE vein_jobs SET created_at = $DB_NOW - 7200000000000", [])?
+        assert Queue.trim_failed(std.time.seconds(0))? == 0
+        assert rows()? == 1
+    }
+}
+
 // The value a step was expected to answer; a test that gets `.None` fails here.
 priv fn some<T>(move o: Option<T>) -> T fails { NotFound } {
     match o {

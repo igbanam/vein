@@ -221,7 +221,7 @@ impl verify.Sut<JobState, ClaimAct> for BoardSut {
                 let .Some(c) = sut_held(sut, w) else {
                     fail verify.Refused {}
                 }
-                let _ = board_retry(mut sut.board, c)
+                let _ = board_retry(mut sut.board, c, "again")
                 sut_set_held(mut sut, w, .None)
             },
             .Expire => {
@@ -286,6 +286,305 @@ test "the memory queue's board conforms to the claim model" {
     let found = sp.try_explore(.{ name: "claim" })
     let sut = board_sut(false)
     sp.conform(found.space, mut sut, .{ name: "claim" })
+}
+
+// The concurrency model (ruling W3-10; Review Focus 3): two jobs, A and B, share a concurrency key
+// with limit 1; two workers claim, complete, and see leases lapse. The claim takes the first job
+// (A, then B) that is open and whose key has no other live claim; a claim with nothing to take
+// changes nothing. Invariant: at most one live claim (claimed, lease not lapsed) on the key.
+
+/// The most claims a concurrency walk makes.
+priv const MAX_KEYED_CLAIMS: u8 = 4
+
+/// No job held; job A; job B.
+priv const NO_JOB: u8 = 0
+priv const JOB_A: u8 = 1
+priv const JOB_B: u8 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv struct KeyedState {
+    priv phase_a: u8
+    priv phase_b: u8
+    priv lapsed_a: bool
+    priv lapsed_b: bool
+    /// Each job's current token: how many times it was claimed.
+    priv token_a: u8
+    priv token_b: u8
+    /// The job and token each worker holds.
+    priv job0: u8
+    priv token0: u8
+    priv job1: u8
+    priv token1: u8
+    priv claims: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum KeyedAct {
+    Claim(u8),
+    Complete(u8),
+    Expire(u8),
+}
+
+@derive(Copy)
+priv struct KeyedModel {}
+
+priv fn keyed_phase(s: KeyedState, job: u8) -> u8 {
+    if job == JOB_A { s.phase_a } else { s.phase_b }
+}
+
+priv fn keyed_lapsed(s: KeyedState, job: u8) -> bool {
+    if job == JOB_A { s.lapsed_a } else { s.lapsed_b }
+}
+
+priv fn keyed_token(s: KeyedState, job: u8) -> u8 {
+    if job == JOB_A { s.token_a } else { s.token_b }
+}
+
+priv fn live(s: KeyedState, job: u8) -> bool {
+    keyed_phase(s, job) == CLAIMED && !keyed_lapsed(s, job)
+}
+
+/// Whether `job` may be claimed: open, and the other job holds no live claim on the key.
+priv fn keyed_open(s: KeyedState, job: u8) -> bool {
+    let other = if job == JOB_A { JOB_B } else { JOB_A }
+    let phase = keyed_phase(s, job)
+    let open = phase == READY || (phase == CLAIMED && keyed_lapsed(s, job))
+    open && !live(s, other)
+}
+
+priv fn worker_job(s: KeyedState, w: u8) -> u8 {
+    if w == 0 { s.job0 } else { s.job1 }
+}
+
+priv fn with_worker(s: KeyedState, w: u8, job: u8, token: u8) -> KeyedState {
+    let next = s
+    if w == 0 {
+        next.job0 = job
+        next.token0 = token
+    } else {
+        next.job1 = job
+        next.token1 = token
+    }
+    next
+}
+
+priv fn with_job(s: KeyedState, job: u8, phase: u8, lapsed: bool, token: u8) -> KeyedState {
+    let next = s
+    if job == JOB_A {
+        next.phase_a = phase
+        next.lapsed_a = lapsed
+        next.token_a = token
+    } else {
+        next.phase_b = phase
+        next.lapsed_b = lapsed
+        next.token_b = token
+    }
+    next
+}
+
+priv fn keyed_step(s: KeyedState, a: KeyedAct) -> Option<KeyedState> {
+    match a {
+        .Claim(w) => {
+            if worker_job(s, w) != NO_JOB || s.claims >= MAX_KEYED_CLAIMS {
+                return .None
+            }
+            let job = if keyed_open(s, JOB_A) { JOB_A } else if keyed_open(s, JOB_B) { JOB_B } else { NO_JOB }
+            if job == NO_JOB {
+                return .Some(s)
+            }
+            let token = keyed_token(s, job) + 1
+            let next = with_worker(with_job(s, job, CLAIMED, false, token), w, job, token)
+            next.claims = s.claims + 1
+            .Some(next)
+        },
+        .Complete(w) => {
+            let job = worker_job(s, w)
+            if job == NO_JOB {
+                return .None
+            }
+            let token = if w == 0 { s.token0 } else { s.token1 }
+            let next = with_worker(s, w, NO_JOB, 0)
+            if keyed_phase(s, job) == CLAIMED && token == keyed_token(s, job) {
+                next = with_job(next, job, DONE, false, token)
+            }
+            .Some(next)
+        },
+        .Expire(job) => {
+            if !live(s, job) {
+                return .None
+            }
+            .Some(with_job(s, job, CLAIMED, true, keyed_token(s, job)))
+        },
+    }
+}
+
+impl verify.Model<KeyedState, KeyedAct> for KeyedModel {
+    fn init(m: Self, mut out: Vec<KeyedState>) {
+        out.push(KeyedState { phase_a: READY, phase_b: READY, lapsed_a: false, lapsed_b: false, token_a: 0, token_b: 0, job0: NO_JOB, token0: 0, job1: NO_JOB, token1: 0, claims: 0 })
+    }
+    fn actions(m: Self, s: KeyedState, mut out: Vec<KeyedAct>) {
+        for w in 0..2 {
+            let worker = w.to_u8()
+            if worker_job(s, worker) == NO_JOB {
+                if s.claims < MAX_KEYED_CLAIMS {
+                    out.push(.Claim(worker))
+                }
+            } else {
+                out.push(.Complete(worker))
+            }
+        }
+        out.push(.Expire(JOB_A))
+        out.push(.Expire(JOB_B))
+    }
+    fn step(m: Self, s: KeyedState, a: KeyedAct) -> Option<KeyedState> {
+        keyed_step(s, a)
+    }
+    fn check(m: Self, s: KeyedState, mut broken: Vec<verify.FailureId>) {
+        if live(s, JOB_A) && live(s, JOB_B) {
+            broken.push(verify.FailureId.invariant("concurrency", verify.FailureKind.Custom("two live claims on one key")))
+        }
+    }
+}
+
+impl verify.Named<KeyedAct> for KeyedModel {
+    fn action_name(m: Self, a: KeyedAct) -> str {
+        match a {
+            .Claim(w) => "claim $w",
+            .Complete(w) => "complete $w",
+            .Expire(j) => "expire $j",
+        }
+    }
+}
+
+/// The board behind `Queue.Memory` with two jobs sharing a key, limit 1. `unlimited` plants the
+/// mutation the concurrency limit exists to stop: the jobs are pushed without their limit.
+priv struct KeyedSut {
+    priv board: Board
+    priv held0: Option<Claim>
+    priv held1: Option<Claim>
+    priv tokens: Vec<i64>
+    priv claims: u8
+    priv unlimited: bool
+}
+
+priv fn keyed_board(unlimited: bool) -> Board {
+    let b = Board { next_id: 1, jobs: [] }
+    let concurrency: Option<Concurrency> = if unlimited { .None } else { .Some(Concurrency { key: "report-7", limit: 1 }) }
+    let _ = board_push(mut b, Envelope { payload: "{}", options: Options { max_attempts: 100, concurrency: concurrency.clone() } })
+    let _ = board_push(mut b, Envelope { payload: "{}", options: Options { max_attempts: 100, concurrency } })
+    b
+}
+
+priv fn keyed_held(sut: KeyedSut, w: u8) -> Option<Claim> {
+    if w == 0 { sut.held0 } else { sut.held1 }
+}
+
+priv fn keyed_set_held(mut sut: KeyedSut, w: u8, claim: Option<Claim>) {
+    if w == 0 { sut.held0 = claim } else { sut.held1 = claim }
+}
+
+priv fn small(n: i64) -> u8 {
+    if n >= 0 && n < 256 { n.to_u8() } else { 255 }
+}
+
+impl verify.Sut<KeyedState, KeyedAct> for KeyedSut {
+    fn reset(mut sut: Self) {
+        sut.board = keyed_board(sut.unlimited)
+        sut.held0 = .None
+        sut.held1 = .None
+        sut.tokens = [0, 0]
+        sut.claims = 0
+    }
+    fn apply(mut sut: Self, a: KeyedAct) fails { verify.Refused } {
+        match a {
+            .Claim(w) => {
+                if keyed_held(sut, w) is .Some(_) {
+                    fail verify.Refused {}
+                }
+                let .Some(got) = board_claim(mut sut.board, ["default"]) else {
+                    return
+                }
+                let at = if got.claim.id.raw == 1 { 0 } else { 1 }
+                let tokens: Vec<i64> = []
+                for i in 0..2 {
+                    tokens.push(if i == at { got.claim.token } else { sut.tokens.get_cloned(i) ?? 0 })
+                }
+                sut.tokens = tokens
+                sut.claims += 1
+                keyed_set_held(mut sut, w, .Some(got.claim))
+            },
+            .Complete(w) => {
+                let .Some(c) = keyed_held(sut, w) else {
+                    fail verify.Refused {}
+                }
+                let _ = board_complete(mut sut.board, c)
+                keyed_set_held(mut sut, w, .None)
+            },
+            .Expire(job) => {
+                let lapsed: bool = false
+                for p in mut sut.board.jobs {
+                    if p.id == job.to_i64() && p.phase == .Claimed && !p.lapsed {
+                        p.lapsed = true
+                        lapsed = true
+                    }
+                }
+                if !lapsed {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+    fn observe(sut: Self) -> KeyedState {
+        let s = KeyedState { phase_a: DONE, phase_b: DONE, lapsed_a: false, lapsed_b: false, token_a: small(sut.tokens.get_cloned(0) ?? 0), token_b: small(sut.tokens.get_cloned(1) ?? 0), job0: NO_JOB, token0: 0, job1: NO_JOB, token1: 0, claims: sut.claims }
+        for p in sut.board.jobs {
+            let job = if p.id == 1 { JOB_A } else { JOB_B }
+            let phase = if p.phase == .Claimed { CLAIMED } else if p.phase == .Ready { READY } else { DONE }
+            s = with_job(s, job, phase, p.phase == .Claimed && p.lapsed, small(p.token))
+        }
+        if sut.held0 is .Some(c) {
+            s = with_worker(s, 0, if c.id.raw == 1 { JOB_A } else { JOB_B }, small(c.token))
+        }
+        if sut.held1 is .Some(c) {
+            s = with_worker(s, 1, if c.id.raw == 1 { JOB_A } else { JOB_B }, small(c.token))
+        }
+        s
+    }
+}
+
+priv fn keyed_sut(unlimited: bool) -> KeyedSut {
+    KeyedSut { board: keyed_board(unlimited), held0: .None, held1: .None, tokens: [0, 0], claims: 0, unlimited }
+}
+
+test "the concurrency model keeps at most one live claim on a key with limit 1" {
+    let sp = verify.spec<KeyedModel, KeyedState, KeyedAct>(KeyedModel {})
+    let found = sp.try_explore(.{ name: "keyed" })
+    assert found.verdict is verify.Proof.Proved { .. }
+    assert found.space.states_len() > 20
+}
+
+test "the concurrency model lets the second job run once the first claim lapses" {
+    let s0 = KeyedState { phase_a: READY, phase_b: READY, lapsed_a: false, lapsed_b: false, token_a: 0, token_b: 0, job0: NO_JOB, token0: 0, job1: NO_JOB, token1: 0, claims: 0 }
+    let s1 = keyed_step(s0, .Claim(0)) ?? s0
+    let s2 = keyed_step(s1, .Claim(1)) ?? s0
+    assert s2.job1 == NO_JOB
+    let s3 = keyed_step(s2, .Expire(JOB_A)) ?? s0
+    let s4 = keyed_step(s3, .Claim(1)) ?? s0
+    assert s4.job1 == JOB_A
+}
+
+test "the memory queue's board conforms to the concurrency model" {
+    let sp = verify.spec<KeyedModel, KeyedState, KeyedAct>(KeyedModel {})
+    let found = sp.try_explore(.{ name: "keyed" })
+    let sut = keyed_sut(false)
+    sp.conform(found.space, mut sut, .{ name: "keyed" })
+}
+
+test "a claim without its concurrency condition breaks the concurrency model" {
+    let sp = verify.spec<KeyedModel, KeyedState, KeyedAct>(KeyedModel {})
+    let found = sp.try_explore(.{ name: "keyed" })
+    let sut = keyed_sut(true)
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "keyed" })
+    verify.breaks("unlimited claim", proof, .{ kind: .Some(verify.FailureKind.ConformDrift) }).assert_caught()
 }
 
 test "a complete without its token check breaks the claim model" {

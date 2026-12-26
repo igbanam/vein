@@ -30,7 +30,8 @@ pub service Queue {
 }
 
 /// Accepts every job and holds none: `push` answers `.None`, `claim` answers `.None`, and every
-/// operation on a claim fails `LeaseLost`, since this queue never gave one.
+/// operation on a claim fails `LeaseLost`, since this queue never gave one. It has no failed jobs:
+/// `failed` answers `[]`, `revive` and `remove` `false`, `trim_failed` `0`.
 pub layer Queue.Null: Queue {
     fn push(move job: Envelope) -> Option<Id> fails { Error } { .None }
     fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } { .None }
@@ -40,29 +41,10 @@ pub layer Queue.Null: Queue {
     fn extend(claim: Claim, lease: std.time.Duration) fails { Error } { fail .LeaseLost }
     fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } { fail .LeaseLost }
 
-    // pending: WP-35
-    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } {
-        assert false
-        []
-    }
-
-    // pending: WP-35
-    fn revive(id: Id) -> bool fails { Error } {
-        assert false
-        false
-    }
-
-    // pending: WP-35
-    fn remove(id: Id) -> bool fails { Error } {
-        assert false
-        false
-    }
-
-    // pending: WP-35
-    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } {
-        assert false
-        0
-    }
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } { [] }
+    fn revive(id: Id) -> bool fails { Error } { false }
+    fn remove(id: Id) -> bool fails { Error } { false }
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } { 0 }
 }
 
 /// The control surface of `Queue.Memory`.
@@ -78,11 +60,14 @@ priv const MAX_PAYLOAD_BYTES: u64 = 1048576
 priv const MAX_NAME_FIELD_BYTES: u64 = 255
 
 /// Stores `std.json.encode(job)` on `options.queue`; `.None` when `options.key` is already
-/// queued. A payload over one mebibyte fails `Encoding`; a queue name or key over 255 bytes fails `Failed`. Logs `vein.job.enqueue`.
+/// queued. A payload over one mebibyte fails `Encoding`; a queue name, key or concurrency key
+/// over 255 bytes fails `Failed`. Logs `vein.job.enqueue`.
 ///
-/// `max_attempts: 0` is stored as 1; a `max_attempts` above `i32::MAX` (the column is int4 on
-/// PostgreSQL) fails `Failed { message: "max_attempts too large" }`. A keyed job is dropped
-/// (`.None`) while a job with that key is queued or running, until that job finishes or fails.
+/// `max_attempts: 0` is stored as 1; a `max_attempts` or concurrency limit above `i32::MAX` (the
+/// columns are int4 on PostgreSQL) fails `Failed { message: "max_attempts too large" }` or
+/// `Failed { message: "concurrency limit too large" }`. A concurrency limit of 0 is stored as 1.
+/// A keyed job is dropped (`.None`) while a job with that key is queued or running, until that
+/// job finishes or fails.
 pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id> needs { Queue, std.Log } fails { Error } {
     let payload = std.json.encode(job)
     if payload.len() > MAX_PAYLOAD_BYTES {
@@ -96,6 +81,14 @@ pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id>
     }
     if options.max_attempts > 2147483647 {
         fail .Failed { message: "max_attempts too large" }
+    }
+    if options.concurrency is .Some(c) {
+        if c.key.len() > MAX_NAME_FIELD_BYTES {
+            fail .Failed { message: "concurrency key too long" }
+        }
+        if c.limit > 2147483647 {
+            fail .Failed { message: "concurrency limit too large" }
+        }
     }
     let name = job_name(payload)
     let queue = options.queue.clone()
@@ -116,10 +109,15 @@ pub fn enqueue<J: std.Json>(job: J, options: Options = Options {}) -> Option<Id>
     id
 }
 
-/// The tables `Queue.Db` uses, for the app's generated migration: `vein_jobs`, its claim index
-/// `(queue, state, priority, id)` and a unique index on `dedup_key` where it is not null. Times
-/// are nanoseconds since the Unix epoch. PostgreSQL gets its own text; every other dialect gets
-/// SQLite's.
+/// The tables `vein.job` uses, for the app's generated migration: `vein_jobs` (with its
+/// concurrency columns), its claim index `(queue, state, priority, id)`, a unique index on
+/// `dedup_key` where it is not null and an index on `concurrency_key` where it is not null;
+/// `vein_recurring_runs (task, fire_at)` for `schedule`; `vein_job_outbox` for `Queue.Outbox`
+/// (ruling W3-10). Times are nanoseconds since the Unix epoch. PostgreSQL gets its own text; every
+/// other dialect gets SQLite's.
+///
+/// Apps made by Vein 0.1.0 to 0.3.0 add the two columns and two tables in a migration of their own
+/// (the 0.4.0 release notes give the statements).
 pub fn schema_sql(dialect: sql.Dialect) -> str {
     match dialect {
         .Postgres => schema_postgres(),

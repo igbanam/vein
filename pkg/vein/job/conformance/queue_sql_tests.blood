@@ -5,8 +5,8 @@ namespace vein.job
 
 priv fn sqlite_statements() -> Vec<str> {
     [
-        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES (?, ?, ?, COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000000000), 0, ?, ?, 'ready', 0, '', CAST(strftime('%s','now') AS INTEGER) * 1000000000) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
-        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = (SELECT id FROM vein_jobs WHERE queue IN (?, ?) AND ((state = 'ready' AND run_at <= CAST(strftime('%s','now') AS INTEGER) * 1000000000) OR (state = 'claimed' AND lease_until < CAST(strftime('%s','now') AS INTEGER) * 1000000000)) ORDER BY priority, id LIMIT 1) RETURNING id, token, payload, attempts, max_attempts, cursor",
+        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, concurrency_key, concurrency_limit, state, token, last_error, created_at) VALUES (?, ?, ?, COALESCE(?, CAST(strftime('%s','now') AS INTEGER) * 1000000000), 0, ?, ?, ?, ?, 'ready', 0, '', CAST(strftime('%s','now') AS INTEGER) * 1000000000) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
+        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = (SELECT j.id FROM vein_jobs j LEFT JOIN (SELECT c.concurrency_key AS busy_key, COUNT(*) AS busy FROM vein_jobs c WHERE c.concurrency_key IS NOT NULL AND c.state = 'claimed' AND c.lease_until >= CAST(strftime('%s','now') AS INTEGER) * 1000000000 GROUP BY c.concurrency_key) b ON b.busy_key = j.concurrency_key WHERE j.queue IN (?, ?) AND ((j.state = 'ready' AND j.run_at <= CAST(strftime('%s','now') AS INTEGER) * 1000000000) OR (j.state = 'claimed' AND j.lease_until < CAST(strftime('%s','now') AS INTEGER) * 1000000000)) AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < j.concurrency_limit) ORDER BY j.priority, j.id LIMIT 1) RETURNING id, token, payload, attempts, max_attempts, cursor",
         "DELETE FROM vein_jobs WHERE id = ? AND token = ? AND state = 'claimed'",
         "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ?, lease_until = NULL, last_error = ?, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE CAST(strftime('%s','now') AS INTEGER) * 1000000000 END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = ? AND token = ? AND state = 'claimed'",
         "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = ?, failed_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000, dedup_key = NULL WHERE id = ? AND token = ? AND state = 'claimed'",
@@ -17,8 +17,9 @@ priv fn sqlite_statements() -> Vec<str> {
 
 priv fn postgres_statements() -> Vec<str> {
     [
-        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES ($1, $2, $3, COALESCE($4, (extract(epoch from now()) * 1000000000)::bigint), 0, $5, $6, 'ready', 0, '', (extract(epoch from now()) * 1000000000)::bigint) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
-        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = (extract(epoch from now()) * 1000000000)::bigint + $1 WHERE id = (SELECT id FROM vein_jobs WHERE queue IN ($2, $3) AND ((state = 'ready' AND run_at <= (extract(epoch from now()) * 1000000000)::bigint) OR (state = 'claimed' AND lease_until < (extract(epoch from now()) * 1000000000)::bigint)) ORDER BY priority, id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, token, payload, attempts, max_attempts, cursor",
+        "INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, concurrency_key, concurrency_limit, state, token, last_error, created_at) VALUES ($1, $2, $3, COALESCE($4, (extract(epoch from now()) * 1000000000)::bigint), 0, $5, $6, $7, $8, 'ready', 0, '', (extract(epoch from now()) * 1000000000)::bigint) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id",
+        "SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT DISTINCT j.concurrency_key AS k FROM vein_jobs j WHERE j.queue IN ($1, $2) AND j.concurrency_key IS NOT NULL AND ((j.state = 'ready' AND j.run_at <= (extract(epoch from now()) * 1000000000)::bigint) OR (j.state = 'claimed' AND j.lease_until < (extract(epoch from now()) * 1000000000)::bigint))) keys ORDER BY hashtextextended(k, 0)",
+        "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = (extract(epoch from now()) * 1000000000)::bigint + $1 WHERE id = (SELECT j.id FROM vein_jobs j LEFT JOIN (SELECT c.concurrency_key AS busy_key, COUNT(*) AS busy FROM vein_jobs c WHERE c.concurrency_key IS NOT NULL AND c.state = 'claimed' AND c.lease_until >= (extract(epoch from now()) * 1000000000)::bigint GROUP BY c.concurrency_key) b ON b.busy_key = j.concurrency_key WHERE j.queue IN ($2, $3) AND ((j.state = 'ready' AND j.run_at <= (extract(epoch from now()) * 1000000000)::bigint) OR (j.state = 'claimed' AND j.lease_until < (extract(epoch from now()) * 1000000000)::bigint)) AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < j.concurrency_limit) ORDER BY j.priority, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED) RETURNING id, token, payload, attempts, max_attempts, cursor",
         "DELETE FROM vein_jobs WHERE id = $1 AND token = $2 AND state = 'claimed'",
         "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = (extract(epoch from now()) * 1000000000)::bigint + $1, lease_until = NULL, last_error = $2, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE (extract(epoch from now()) * 1000000000)::bigint END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = $3 AND token = $4 AND state = 'claimed'",
         "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $1, failed_at = (extract(epoch from now()) * 1000000000)::bigint, dedup_key = NULL WHERE id = $2 AND token = $3 AND state = 'claimed'",
@@ -61,15 +62,118 @@ priv fn sent_by_each_operation(dialect: sql.Dialect) -> Vec<Sent> {
         let _ = try Queue.discard(claim, "gone")
         let _ = try Queue.extend(claim, std.time.seconds(60))
         let _ = try Queue.checkpoint(claim, [1])
-        let out: Vec<Sent> = []
-        for call in sql.RecorderCtrl.calls() {
-            match call {
-                .Returning { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
-                .Exec { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
-                _ => {},
-            }
+        recorded_statements()
+    }
+}
+
+/// Every statement the recorder saw, in order, inside a transaction or not.
+priv fn recorded_statements() -> Vec<Sent> needs { sql.RecorderCtrl } {
+    let out: Vec<Sent> = []
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Returning { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            .Exec { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            .Query { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            .TxReturning { tx_id: _, sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            .TxExec { tx_id: _, sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            .TxQuery { tx_id: _, sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+            _ => {},
         }
-        out
+    }
+    out
+}
+
+/// Every statement `Queue.Db` sends for failed, revive, remove and trim_failed, in that order.
+priv fn sent_by_the_failed_set(dialect: sql.Dialect) -> Vec<Sent> {
+    provide { Skewed.Clock, sql.Recorder(dialect), Queue.Db } {
+        let _ = try Queue.failed(1000, .Some(Id { raw: 4 }))
+        let _ = try Queue.revive(Id { raw: 7 })
+        let _ = try Queue.remove(Id { raw: 7 })
+        let _ = try Queue.trim_failed(std.time.seconds(3600))
+        recorded_statements()
+    }
+}
+
+priv fn failed_set_texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sent_by_the_failed_set(dialect) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+priv fn sqlite_failed_set_statements() -> Vec<str> {
+    [
+        "SELECT id, queue, payload, attempts, last_error, failed_at FROM vein_jobs WHERE state = 'failed' AND id > ? ORDER BY id LIMIT ?",
+        "UPDATE vein_jobs SET state = 'ready', attempts = 0, run_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000, lease_until = NULL, last_error = '', failed_at = NULL WHERE id = ? AND state = 'failed'",
+        "DELETE FROM vein_jobs WHERE id = ? AND state = 'failed'",
+        "DELETE FROM vein_jobs WHERE state = 'failed' AND failed_at < CAST(strftime('%s','now') AS INTEGER) * 1000000000 - ?",
+    ]
+}
+
+priv fn postgres_failed_set_statements() -> Vec<str> {
+    [
+        "SELECT id, queue, payload, attempts, last_error, failed_at FROM vein_jobs WHERE state = 'failed' AND id > $1 ORDER BY id LIMIT $2",
+        "UPDATE vein_jobs SET state = 'ready', attempts = 0, run_at = (extract(epoch from now()) * 1000000000)::bigint, lease_until = NULL, last_error = '', failed_at = NULL WHERE id = $1 AND state = 'failed'",
+        "DELETE FROM vein_jobs WHERE id = $1 AND state = 'failed'",
+        "DELETE FROM vein_jobs WHERE state = 'failed' AND failed_at < (extract(epoch from now()) * 1000000000)::bigint - $1",
+    ]
+}
+
+test "the failed set's SQLite statements are the recorded ones" {
+    assert failed_set_texts(.Sqlite) == sqlite_failed_set_statements()
+}
+
+test "the failed set's PostgreSQL statements are the recorded ones" {
+    assert failed_set_texts(.Postgres) == postgres_failed_set_statements()
+}
+
+test "failed binds its page floor and a limit of at most a hundred" {
+    let sent = sent_by_the_failed_set(.Sqlite)
+    assert sent[0].params == [sql.Val.Int(4), sql.Val.Int(100)]
+}
+
+test "revive and remove touch only failed jobs" {
+    let texts = failed_set_texts(.Postgres)
+    assert texts[1].contains("AND state = 'failed'")
+    assert texts[2].contains("AND state = 'failed'")
+}
+
+test "trim_failed binds its retention in nanoseconds and reads the database's clock" {
+    let sent = sent_by_the_failed_set(.Sqlite)
+    assert sent[3].params == [sql.Val.Int(3600000000000)]
+    assert sent[3].text.contains("strftime('%s','now')")
+}
+
+/// The calls the recorder saw, without the dialect lookups.
+priv fn database_calls() -> Vec<sql.RecordedCall> needs { sql.RecorderCtrl } {
+    let out: Vec<sql.RecordedCall> = []
+    for call in sql.RecorderCtrl.calls() {
+        if !(call is .Dialect) {
+            out.push(call.clone())
+        }
+    }
+    out
+}
+
+test "the PostgreSQL claim takes an advisory lock on every candidate key in its transaction first" {
+    provide { Skewed.Clock, sql.Recorder(.Postgres), Queue.Db } {
+        let _ = try Queue.claim(["default"], std.time.seconds(300))
+        let calls = database_calls()
+        assert calls.len() == 4
+        assert calls[0] is .Begin { .. }
+        assert calls[1] is .TxExec { .. }
+        assert calls[2] is .TxReturning { .. }
+        assert calls[3] is .Commit { .. }
+    }
+}
+
+test "the SQLite claim is one statement outside any transaction" {
+    provide { Skewed.Clock, sql.Recorder(.Sqlite), Queue.Db } {
+        let _ = try Queue.claim(["default"], std.time.seconds(300))
+        let calls = database_calls()
+        assert calls.len() == 1
+        assert calls[0] is .Returning { .. }
     }
 }
 
@@ -111,7 +215,8 @@ test "the queue's PostgreSQL statements are the recorded ones" {
 test "every write on a claim names its token in its WHERE" {
     let all: Vec<str> = []
     for t in texts(.Sqlite).slice(2, 7) { all.push(t.clone()) }
-    for t in texts(.Postgres).slice(2, 7) { all.push(t.clone()) }
+    // PostgreSQL's list has the advisory-lock statement before the claim.
+    for t in texts(.Postgres).slice(3, 8) { all.push(t.clone()) }
     assert all.len() == 10
     for t in all {
         assert last_where(t).contains(" token = ")
@@ -119,7 +224,21 @@ test "every write on a claim names its token in its WHERE" {
 }
 
 test "the PostgreSQL claim skips rows another worker has locked" {
-    assert (texts(.Postgres).get_cloned(1) ?? "").contains("FOR UPDATE SKIP LOCKED")
+    assert (texts(.Postgres).get_cloned(2) ?? "").contains("FOR UPDATE OF j SKIP LOCKED")
+}
+
+test "the claim holds back a job whose concurrency key has its limit of live claims, in both dialects" {
+    assert (texts(.Sqlite).get_cloned(1) ?? "").contains("COALESCE(b.busy, 0) < j.concurrency_limit")
+    assert (texts(.Postgres).get_cloned(2) ?? "").contains("COALESCE(b.busy, 0) < j.concurrency_limit")
+}
+
+test "a push stores the concurrency key and limit as bound values" {
+    provide { Skewed.Clock, sql.Recorder(.Sqlite), Queue.Db } {
+        let _ = try Queue.push(Envelope { payload: "{}", options: Options { concurrency: .Some(Concurrency { key: "report-7", limit: 0 }) } })
+        let sent = recorded_statements()
+        assert sent[0].params.contains(sql.Val.Text("report-7"))
+        assert sent[0].params.contains(sql.Val.Int(1))
+    }
 }
 
 test "the SQLite claim is one statement without a row lock" {
