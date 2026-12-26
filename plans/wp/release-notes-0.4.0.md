@@ -50,3 +50,27 @@ CREATE TABLE vein_job_outbox (
 
 Existing jobs have no concurrency key and run unchanged (a keyed row with a NULL limit counts as
 limit 1).
+
+## Time columns (WP-37, W3-21)
+
+`Time` reads integers only again. Rows whose `created_at` or `updated_at` are stored as TEXT (W2-34
+let `Time` read a decimal text) are no longer readable: a read fails `Database(.Decode)`, and a
+`create` on such a table writes the row and then fails on `RETURNING`. `<app> db check` reports
+each such column (`check_times`). Convert them to integer nanoseconds before upgrading.
+
+Each statement below is an example of the shape; adapt table and column names, and check what your
+text holds (decimal digits only) before running it.
+
+SQLite (a column's type cannot change in place; rebuild the table, or add a column):
+
+```sql
+ALTER TABLE articles ADD COLUMN created_at_ns INTEGER;
+UPDATE articles SET created_at_ns = CAST(created_at AS INTEGER);
+-- then rebuild the table with created_at INTEGER NOT NULL, copying created_at_ns into it
+```
+
+PostgreSQL:
+
+```sql
+ALTER TABLE articles ALTER COLUMN created_at TYPE BIGINT USING created_at::BIGINT;
+```
