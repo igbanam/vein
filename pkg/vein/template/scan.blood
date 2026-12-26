@@ -34,13 +34,26 @@ priv struct Parsed {
     priv pieces: Vec<Piece>
 }
 
-@derive(Copy, Eq)
-priv enum TokKind { Text, Hole, Code, Comment, Directive }
+/// What a template token is: literal text, or a hole (`<%= %>`), code (`<% %>`), comment
+/// (`<%# %>`) or directive (`<%@ %>`) tag.
+@derive(Copy, Eq, Show)
+pub enum TagKind { Text, Hole, Code, Comment, Directive }
+
+/// One token of a template as the compiler reads it (`tags`).
+@derive(Eq, Show)
+pub struct Tag {
+    pub kind: TagKind
+    /// For `Text`, the literal text with each `<%%` turned into `<%`; for a tag, its body between
+    /// the opener (`<%=`, `<%`, `<%#` or `<%@`) and `%>`, untrimmed.
+    pub body: str
+    /// The template line the token starts on (1 for the first).
+    pub line: u64
+}
 
 // A raw token. For `Text`, `text` is the literal text with `<%%` already turned into `<%`; for a
 // tag it is the tag's body, trimmed.
 priv struct Tok {
-    priv kind: TokKind
+    priv kind: TagKind
     priv text: str
     priv line: u64
 }
@@ -64,8 +77,31 @@ priv fn scan(path: str, text: str) -> Parsed fails { Error } {
     parsed
 }
 
+/// The tokens of a template, read exactly as `compile` reads them (ruling W2D-5): text, and
+/// tags whose closer is found as the header of this file says (a `%>` inside a Blood string,
+/// interpolation, block or raw string, or character literal does not close a hole, code tag or
+/// directive). Adjacent text is one token; standalone lines are not cut. Fails `Unclosed` with
+/// the opening line for a tag left open, and `BadHeader` with line 0 for a template larger than
+/// 1 MiB. Linear in the text; never traps. `vein check` reads templates with it, so its scan
+/// sees the code the compiler compiles.
+pub fn tags(source: Source) -> Vec<Tag> fails { Error } {
+    if source.text.len() > MAX_TEMPLATE_BYTES { fail .BadHeader { path: source.path.clone(), line: 0 } }
+    lex(source.path, source.text)?
+}
+
+// `lex` with each tag's body trimmed, for the compiler.
 priv fn tokenize(path: str, text: str) -> Vec<Tok> fails { Error } {
     let toks: Vec<Tok> = []
+    for tag in lex(path, text)? {
+        let body = if tag.kind == .Text { tag.body.clone() } else { std.text.trim(tag.body) }
+        toks.push(Tok { kind: tag.kind, text: body, line: tag.line })
+    }
+    toks
+}
+
+// The tokens of `text`; see `tags`.
+priv fn lex(path: str, text: str) -> Vec<Tag> fails { Error } {
+    let toks: Vec<Tag> = []
     let lit = std.bytes.Bytes.new()
     let lit_line: u64 = 1
     let line: u64 = 1
@@ -81,24 +117,24 @@ priv fn tokenize(path: str, text: str) -> Vec<Tok> fails { Error } {
                 continue
             }
             if !lit.is_empty() {
-                toks.push(Tok { kind: .Text, text: std.mem.take(mut lit).into_str_lossy(), line: lit_line })
+                toks.push(Tag { kind: .Text, body: std.mem.take(mut lit).into_str_lossy(), line: lit_line })
             }
             let marker: u8 = if i + 2 < n { text.byte(i + 2) } else { 0 }
             let (kind, skip) = match marker {
-                '=' => (TokKind.Hole, 3u64)
-                '#' => (TokKind.Comment, 3u64)
-                '@' => (TokKind.Directive, 3u64)
-                _ => (TokKind.Code, 2u64)
+                '=' => (TagKind.Hole, 3u64)
+                '#' => (TagKind.Comment, 3u64)
+                '@' => (TagKind.Directive, 3u64)
+                _ => (TagKind.Code, 2u64)
             }
             let open_line = line
             let body_start = i + skip
-            let literal_aware = kind != TokKind.Comment
+            let literal_aware = kind != TagKind.Comment
             let .Some(close) = find_close(text, body_start, literal_aware) else {
                 fail .Unclosed { path: path.clone(), line: open_line }
             }
             let body = byte_range(text, body_start, close)
             line = line.saturating_add(count_newlines(body))
-            toks.push(Tok { kind, text: std.text.trim(body), line: open_line })
+            toks.push(Tag { kind, body, line: open_line })
             i = close + 2
             continue
         }
@@ -108,7 +144,7 @@ priv fn tokenize(path: str, text: str) -> Vec<Tok> fails { Error } {
         i += 1
     }
     if !lit.is_empty() {
-        toks.push(Tok { kind: .Text, text: lit.into_str_lossy(), line: lit_line })
+        toks.push(Tag { kind: .Text, body: lit.into_str_lossy(), line: lit_line })
     }
     toks
 }
@@ -449,7 +485,10 @@ priv fn strip_trusted_markers(text: str) -> str {
     out
 }
 
-// The offset of the `//` that starts a counted trusted marker on `line`, if there is one.
+// The offset of the `//` that starts a counted trusted marker on `line`, if there is one. Known
+// limit, shared with `vein check`'s copy: the parity counts every unescaped `"`, so a `'"'`
+// character literal or a `"` in a raw string before the marker flips it (fails closed unless a
+// second such quote flips it back, which only deliberate evasion by the app's author writes).
 priv fn trusted_marker_at(line: str) -> Option<u64> {
     let n = line.len()
     let last: Option<u64> = .None

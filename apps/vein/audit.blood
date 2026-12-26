@@ -99,98 +99,80 @@ priv struct Holes {
     chunks: Vec<str>
     /// The template line each `<%= %>` tag opens on.
     lines: Vec<u64>
-    /// The code of each `<%= %>` and `<% %>` tag, in order.
-    code: Vec<CodeTag>
 }
 
-/// The code between a hole's `<%=` (or a code tag's `<%`) and its `%>`, and the template line it
-/// starts on.
+/// The body of a hole, code tag or directive as the template compiler's tokenizer reads it
+/// (`vein.template.Tag`, untrimmed), and the template line it starts on.
 priv struct CodeTag {
+    kind: vein.template.TagKind
     text: str
     line: u64
 }
 
-/// Splits a template's text at its `<%= %>` holes. `<%@ %>`, `<% %>` and `<%# %>` tags are left
-/// out of the chunks; the code of holes and `<% %>` tags is kept in `code`. A tag ends at the
-/// first `%>` (for a code tag or a hole, the first outside a `"..."` string, `\` escaping one
-/// byte). A tag that never ends ends the text. The text a standalone tag line would drop (its
-/// indentation and line feed) stays in the chunks, so a chunk can hold white space the compiled
-/// view does not write. Linear; never traps.
-priv fn template_chunks(text: str) -> Holes {
-    let chunks: Vec<str> = []
-    let lines: Vec<u64> = []
-    let code: Vec<CodeTag> = []
-    let current = std.bytes.Bytes.new()
-    let line: u64 = 1
-    let i: u64 = 0
-    let n = text.len()
-    while i < n {
-        let b = text.byte(i)
-        if b == '<' && i + 1 < n && text.byte(i + 1) == '%' {
-            let kind = if i + 2 < n { text.byte(i + 2) } else { 0u8 }
-            let open_line = line
-            let j = i + 2
-            let in_string = false
-            let closed = false
-            while j < n {
-                let c = text.byte(j)
-                if c == '\n' {
-                    line = line.saturating_add(1)
-                }
-                if kind != '#' && in_string {
-                    if c == '\\' {
-                        if j + 1 < n && text.byte(j + 1) == '\n' {
-                            line = line.saturating_add(1)
-                        }
-                        j += 2
-                        continue
-                    }
-                    if c == '"' {
-                        in_string = false
-                    }
-                } else if kind != '#' && c == '"' {
-                    in_string = true
-                } else if c == '%' && j + 1 < n && text.byte(j + 1) == '>' {
-                    closed = true
-                    break
-                }
-                j += 1
-            }
-            if kind == '=' {
-                chunks.push(current.into_str_lossy())
-                current = std.bytes.Bytes.new()
-                lines.push(open_line)
-            }
-            if kind != '#' && kind != '@' {
-                let start = std.num.min(if kind == '=' { i + 3 } else { i + 2 }, j)
-                code.push(CodeTag { text: bytes_between(text, start, j), line: open_line })
-            }
-            if !closed {
-                i = n
-            } else {
-                i = j + 2
-            }
-            continue
-        }
-        if b == '\n' {
-            line = line.saturating_add(1)
-        }
-        current.push_byte(b)
-        i += 1
-    }
-    chunks.push(current.into_str_lossy())
-    Holes { chunks: chunks, lines: lines, code: code }
+/// The code `markup_scan` judges in one template: every hole, code tag and directive body, in
+/// order (comments and literal text are not code); or, when the compiler's tokenizer refuses the
+/// template, no tags and its `path:line: ...` refusal in `refused`.
+priv struct TemplateCode {
+    tags: Vec<CodeTag>
+    refused: Option<str>
 }
 
-/// The URL rule the compiler cannot apply (`vein.template.compile` leaves it to the run-time
-/// builder): a hole in a URL attribute value (`vein.html.Position.AttrValue { url: true }`) whose
-/// literal value before it, in the same chunk, already opens a scheme other than `http`, `https`
-/// or `mailto` (`vein.html.is_safe_url` is false and the text holds `:` or `&`), such as
-/// `href="javascript:<%= x %>"`. The builder accepts such a hole, since the scheme is the
-/// template's own text. One finding per hole, `app/views/<path>:<line>: ...`.
+/// Reads the template `text` (at `path` under `app/views`) with `vein.template.tags`, the
+/// compiler's own tokenizer (ruling W2D-5), so the scan judges the code the compiler compiles:
+/// a `%>` inside a string, interpolation, raw or block string, or character literal does not end
+/// a tag for either.
+priv fn template_code(path: str, text: str) -> TemplateCode {
+    let read = try vein.template.tags(vein.template.Source { path: path.clone(), text: text.clone() })
+    match read {
+        .Err(e) => TemplateCode { tags: [], refused: .Some("${template_error_line(e)}; its code was not scanned") },
+        .Ok(toks) => {
+            let out: Vec<CodeTag> = []
+            for tag in toks {
+                if tag.kind == vein.template.TagKind.Text || tag.kind == vein.template.TagKind.Comment {
+                    continue
+                }
+                out.push(CodeTag { kind: tag.kind, text: tag.body.clone(), line: tag.line })
+            }
+            TemplateCode { tags: out, refused: .None }
+        },
+    }
+}
+
+/// Splits a template's text at its `<%= %>` holes, read with the compiler's tokenizer
+/// (`vein.template.tags`, ruling W2D-5): each chunk is the literal text (`<%%` read as `<%`)
+/// before the first hole, between holes or after the last, joined across the code, comment and
+/// directive tags between them. The text a standalone tag line would drop (its indentation and
+/// line feed) stays in the chunks, so a chunk can hold white space the compiled view does not
+/// write. `None` when the tokenizer refuses the template (a tag left open, over 1 MiB), as
+/// `vein.template.compile` would. Linear; never traps.
+priv fn template_chunks(text: str) -> Option<Holes> {
+    let read = try vein.template.tags(vein.template.Source { path: "", text: text.clone() })
+    let .Some(toks) = read.ok() else { return .None }
+    let chunks: Vec<str> = []
+    let lines: Vec<u64> = []
+    let current: str = ""
+    for tag in toks {
+        if tag.kind == vein.template.TagKind.Text {
+            current.push(tag.body)
+        } else if tag.kind == vein.template.TagKind.Hole {
+            chunks.push(std.mem.take(mut current))
+            lines.push(tag.line)
+        }
+    }
+    chunks.push(current)
+    .Some(Holes { chunks: chunks, lines: lines })
+}
+
+/// An early, static warning for a URL hole the run-time builder refuses (ruling W2D-3): a hole
+/// in a URL attribute value (`vein.html.Position.AttrValue { url: true }`) whose literal value
+/// before it, in the same chunk, already opens a scheme other than `http`, `https` or `mailto`
+/// (`vein.html.is_safe_url` is false and the text holds `:` or `&`), such as
+/// `href="javascript:<%= x %>"`. `vein.template.compile` accepts the template, since the hole
+/// itself sits in a place a value may fill; the builder refuses the scheme when the view runs,
+/// and this finding names it before then. One finding per hole, `app/views/<path>:<line>: ...`.
 priv fn url_findings(path: str, text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let holes = template_chunks(text)
+    let .Some(holes) = template_chunks(text) else { return out }
     let before = ""
     for k in 0..holes.lines.len() {
         let chunk = holes.chunks.get_cloned(k) ?? ""
@@ -311,7 +293,10 @@ priv const TRUSTED_MARKER: str = " vein:trusted"
 /// in steps of two), it is followed by ` vein:trusted` and then the line end, a space or a tab,
 /// and an even number of `"` precede it, a `\` skipping the byte after it (so never inside a
 /// string literal). `audit_tests.blood` compiles its rows with `vein.template.compile` to hold
-/// the two rules equal.
+/// the two rules equal. Known limit, shared by both copies: the parity counts every unescaped
+/// `"`, so a `'"'` character literal or a `"` inside a raw string before the marker flips it.
+/// That fails closed (the marker is not counted) unless a second such quote flips it back, which
+/// only deliberate evasion by the app's own author writes.
 priv fn trusted_marker_at(line: str) -> Option<u64> {
     let n = line.len()
     let last: Option<u64> = .None
@@ -383,11 +368,13 @@ priv fn judge_code_line(at: str, line: str, mut scan: MarkupScan) {
 /// Vein's own packages may write markup outside the `vein.html` gate. Every line of every
 /// `.blood` file under `root` outside `gen/` (names starting with `.` skipped, symbolic links not
 /// followed, at most 32 folders deep) but the app's manifest `package.blood` (data, whose Vein
-/// paths such as `path: "pkg/vein/html"` would read as a bare `html"`), and every line of code inside the `<%= %>` and `<% %>`
-/// tags of every template under `app/views` (`template_chunks`' tag reader; literal template
-/// text, comments and directives are not read), is judged by `judge_code_line`. Findings are
-/// `path:line: ...`, templates at `app/views/<path>:<line>: ...`. A text search: it does not see
-/// a call through an alias, and a match inside a string literal counts.
+/// paths such as `path: "pkg/vein/html"` would read as a bare `html"`), and every line of code inside the `<%= %>`, `<% %>`
+/// and `<%@ %>` tags of every template under `app/views` (`template_code`: the template
+/// compiler's own tokenizer, ruling W2D-5; literal template text and comments are not read), is
+/// judged by `judge_code_line`. A template the tokenizer refuses is a finding, since its code
+/// cannot be read. Findings are `path:line: ...`, templates at `app/views/<path>:<line>: ...`. A
+/// text search: it does not see a call through an alias, and a match inside a string literal
+/// counts.
 priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let scan = MarkupScan { findings: [], trusted: [] }
     for rel in blood_files(root)? {
@@ -410,7 +397,11 @@ priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio }
         return scan
     }
     for source in collect_templates(root)? {
-        for tag in template_chunks(source.text).code {
+        let read = template_code(source.path, source.text)
+        if read.refused is .Some(why) {
+            scan.findings.push(why.clone())
+        }
+        for tag in read.tags {
             let number = tag.line
             for line in tag.text.split("\n") {
                 judge_code_line(template_at(source.path, number), line, mut scan)
@@ -419,11 +410,6 @@ priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio }
         }
     }
     scan
-}
-
-/// The findings of `markup_scan`.
-priv fn builder_findings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
-    markup_scan(root)?.findings
 }
 
 /// The `.blood` files under `root` outside the top-level `gen` folder, as paths relative to it,
