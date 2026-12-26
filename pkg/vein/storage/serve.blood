@@ -23,17 +23,31 @@ namespace vein.storage
 ///   logged at `Warn` on `vein.storage` with its `op`; no token, key or filename is logged or
 ///   answered.
 ///
-/// `redirect(token, filename)` checks the token and name as `show` does, then answers 302 to
-/// `Blobs.url(key, 300 s)` when the backend has one, else the whole file as `show` does.
+/// - `inline` needs both: the stored type is in the inline list, and the sniffer names that type
+///   from the file's first bytes (a declared but unrecognised `application/pdf` is an
+///   attachment). Every type outside the inline list also carries
+///   `Content-Security-Policy: default-src 'none'; sandbox` (PDF is in the list, so it never does).
 ///
-/// The whole file is read into memory (at most the 100 MiB `store` takes).
+/// `redirect(token, filename)` checks the token and name as `show` does. A blob served `inline`
+/// answers 302 to `Blobs.url(key, 300 s)` when the backend has one; every other blob, and every
+/// blob of a backend with no URL, is served whole as `show` does, never sent to the backend.
+///
+/// Memory: a whole-file reply reads the file into memory (at most the 100 MiB `store` takes).
+/// This layer counts the bytes of whole-file replies being built; one that would take the count
+/// over 256 MiB answers 503 with `Retry-After: 1`. A file's size is counted from before it is read
+/// until its reply is built (`whole_reply` returns it); the server then owns the bytes, which are
+/// not counted while they are written to the client. A single-`Range` reply is held only to its
+/// 64 MiB part. The count lives in this layer: it covers the process only when the app provides
+/// `Files.Live` once, around its whole serve, not once per request.
 pub layer Files.Live: Files needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log } {
+    let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
     fn show(token: str, filename: str, req: http.Request) -> http.Response {
-        show_reply(token, filename, req)
+        show_reply(in_flight, token, filename, req)
     }
 
     fn redirect(token: str, filename: str) -> http.Response {
-        redirect_reply(token, filename)
+        redirect_reply(in_flight, token, filename)
     }
 
     // pending: WP-31
@@ -79,7 +93,45 @@ priv fn located(token: str, filename: str) -> Blob needs { sql.Db, vein.crypto.K
     blob
 }
 
-priv fn show_reply(token: str, filename: str, req: http.Request) -> http.Response
+/// The most bytes of whole-file replies being built at once: 256 MiB.
+priv const MAX_IN_FLIGHT: u64 = 268_435_456
+
+/// How many leading bytes are read to sniff the type of a file served in parts or redirected.
+priv const SNIFF_HEAD: u64 = 512
+
+/// The policy of every file outside the inline list (ruling 31-csp).
+priv const SANDBOX_POLICY: str = "default-src 'none'; sandbox"
+
+/// Adds `bytes` to the count when the sum stays at most `MAX_IN_FLIGHT`; answers whether it did.
+priv fn reserved(in_flight: Shared<Mutex<u64>>, bytes: u64) -> bool {
+    in_flight.with_mutex { n =>
+        if bytes > MAX_IN_FLIGHT || n > MAX_IN_FLIGHT - bytes {
+            false
+        } else {
+            n += bytes
+            true
+        }
+    }
+}
+
+/// Takes `bytes` back off the count.
+priv fn released(in_flight: Shared<Mutex<u64>>, bytes: u64) {
+    in_flight.with_mutex { n =>
+        n = if n >= bytes { n - bytes } else { 0 }
+    }
+}
+
+/// Whether `blob` is served inline: its stored type is in the inline list and the sniffer names
+/// that same type from `head`, the file's first bytes (ruling 31-inline).
+priv fn served_inline(blob: Blob, head: [u8]) -> bool {
+    if !is_inline(blob.content_type) {
+        return false
+    }
+    let .Some(sniffed) = vein.mime.sniff(head) else { return false }
+    sniffed == blob.content_type
+}
+
+priv fn show_reply(in_flight: Shared<Mutex<u64>>, token: str, filename: str, req: http.Request) -> http.Response
     needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
 {
     let blob = match try located(token, filename) {
@@ -95,18 +147,31 @@ priv fn show_reply(token: str, filename: str, req: http.Request) -> http.Respons
     }
     let size = size_of(blob)
     match wanted_range(req.header("Range"), req.header("If-Range"), etag, size) {
-        .Whole => whole_reply(blob, max_age, "show"),
+        .Whole => whole_reply(in_flight, blob, max_age, "show"),
         .Part { from, to } => part_reply(blob, from, to, max_age),
         .Unsatisfiable => refused(416, "Range Not Satisfiable").with_header("Content-Range", "bytes */$size"),
     }
 }
 
-priv fn redirect_reply(token: str, filename: str) -> http.Response
+priv fn redirect_reply(in_flight: Shared<Mutex<u64>>, token: str, filename: str) -> http.Response
     needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
 {
     let blob = match try located(token, filename) {
         .Ok(b) => b,
         .Err(e) => return failure(e, "redirect"),
+    }
+    let max_age = std.num.min(seconds_left(token), MAX_CACHE_SECONDS)
+    // Only a file served inline may leave for the backend's URL (ruling 31-redirect); every
+    // other file is served here, with `nosniff`, the sandbox policy and `attachment`.
+    if !is_inline(blob.content_type) {
+        return whole_reply(in_flight, blob, max_age, "redirect")
+    }
+    let head = match try head_of(blob) {
+        .Ok(h) => h,
+        .Err(e) => return failure(e, "redirect"),
+    }
+    if !served_inline(blob, head) {
+        return whole_reply(in_flight, blob, max_age, "redirect")
     }
     let url = match try Blobs.url(blob.key, std.time.seconds(URL_SECONDS)) {
         .Ok(u) => u,
@@ -119,24 +184,43 @@ priv fn redirect_reply(token: str, filename: str) -> http.Response
         }
         return failure(.Io, "redirect")
     }
-    let max_age = std.num.min(seconds_left(token), MAX_CACHE_SECONDS)
-    whole_reply(blob, max_age, "redirect")
+    whole_reply(in_flight, blob, max_age, "redirect")
 }
 
-/// The whole file, 200.
-priv fn whole_reply(blob: Blob, max_age: u64, op: str) -> http.Response needs { Blobs, std.Log } {
+/// The whole file, 200. The file's size is added to the in-flight count before it is read and
+/// taken off when this function returns, by then holding the built reply (or a failure); past
+/// that point the `http.Response` owns the bytes and the server writes them uncounted.
+priv fn whole_reply(in_flight: Shared<Mutex<u64>>, blob: Blob, max_age: u64, op: str) -> http.Response needs { Blobs, std.Log } {
+    let size = size_of(blob)
+    if !reserved(in_flight, size) {
+        return refused(503, "Service Unavailable").with_header("Retry-After", "1")
+    }
+    defer {
+        released(in_flight, size)
+    }
     let bytes = match try Blobs.get(blob.key) {
         .Ok(b) => b,
         .Err(e) => return failure(e, op),
     }
-    if bytes.len() != size_of(blob) {
+    if bytes.len() != size {
         return failure(.Io, op)
     }
-    file_headers(http.Response.bytes(200, move bytes), blob, max_age)
+    let inline = served_inline(blob, bytes)
+    file_headers(http.Response.bytes(200, move bytes), blob, inline, max_age)
 }
 
-/// Bytes `from` to `to` of the file, 206.
+/// Bytes `from` to `to` of the file, 206. A type in the inline list is sniffed from the file's
+/// first bytes, read apart from the part.
 priv fn part_reply(blob: Blob, from: u64, to: u64, max_age: u64) -> http.Response needs { Blobs, std.Log } {
+    let inline = if is_inline(blob.content_type) {
+        let head = match try head_of(blob) {
+            .Ok(h) => h,
+            .Err(e) => return failure(e, "show"),
+        }
+        served_inline(blob, head)
+    } else {
+        false
+    }
     let bytes = match try Blobs.get_range(blob.key, from, to) {
         .Ok(b) => b,
         .Err(e) => return failure(e, "show"),
@@ -146,18 +230,27 @@ priv fn part_reply(blob: Blob, from: u64, to: u64, max_age: u64) -> http.Respons
         return failure(.Io, "show")
     }
     let size = size_of(blob)
-    file_headers(http.Response.bytes(206, move bytes), blob, max_age).with_header("Content-Range", "bytes $from-$to/$size")
+    file_headers(http.Response.bytes(206, move bytes), blob, inline, max_age).with_header("Content-Range", "bytes $from-$to/$size")
+}
+
+/// The first `SNIFF_HEAD` bytes of the file (fewer for a shorter one).
+priv fn head_of(blob: Blob) -> Vec<u8> needs { Blobs } fails { Error } {
+    Blobs.get_range(blob.key, 0, SNIFF_HEAD - 1)?
 }
 
 /// The headers every served file carries (see `Files.Live`).
-priv fn file_headers(move r: http.Response, blob: Blob, max_age: u64) -> http.Response {
+priv fn file_headers(move r: http.Response, blob: Blob, inline: bool, max_age: u64) -> http.Response {
     let kind = served_type(blob.content_type)
-    let disposition = disposition_of(blob)
+    let disposition = disposition_of(blob, inline)
     let etag = etag_of(blob)
-    cached(r, etag, max_age)
+    let out = cached(r, etag, max_age)
         .with_content_type(kind)
         .with_header("Content-Disposition", disposition)
         .with_header("Accept-Ranges", "bytes")
+    if is_inline(blob.content_type) {
+        return out
+    }
+    out.with_header("Content-Security-Policy", SANDBOX_POLICY)
 }
 
 /// `r` with `nosniff`, the cache rule and the ETag.
@@ -211,8 +304,8 @@ priv fn size_of(blob: Blob) -> u64 {
 /// `inline` or `attachment` (W3-8), then the name: a plain `filename` (every byte outside
 /// printable ASCII, and `"` and `\`, written `_`) and an RFC 6266 `filename*` (UTF-8, every byte
 /// outside RFC 5987's `attr-char` percent-encoded).
-priv fn disposition_of(blob: Blob) -> str {
-    let kind = if is_inline(blob.content_type) { "inline" } else { "attachment" }
+priv fn disposition_of(blob: Blob, inline: bool) -> str {
+    let kind = if inline { "inline" } else { "attachment" }
     let name = served_name(blob.filename)
     let plain = std.bytes.Bytes.new()
     let encoded = std.bytes.Bytes.new()

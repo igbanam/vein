@@ -593,6 +593,205 @@ test "redirect with a bad token answers 404" {
     }
 }
 
+test "redirect serves a blob outside the inline list itself, even when the backend has a url" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg></svg>"))?
+        assert http.call(.Get, "/redirect${under_mount(blob, 60)}").status == 200
+    }
+}
+
+test "redirect sends no Location for a blob outside the inline list" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.html", "text/html", std.bytes.of_str("<html><script>alert(1)</script>"))?
+        assert http.call(.Get, "/redirect${under_mount(blob, 60)}").header("Location") is .None
+    }
+}
+
+test "redirect serves a blob outside the inline list as an attachment with nosniff" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg></svg>"))?
+        let r = http.call(.Get, "/redirect${under_mount(blob, 60)}")
+        assert (r.header("Content-Disposition") ?? "").starts_with("attachment;")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "redirect serves a declared but unrecognised PDF itself" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.pdf", "application/pdf", std.bytes.of_str("not a pdf at all"))?
+        assert http.call(.Get, "/redirect${under_mount(blob, 60)}").header("Location") is .None
+    }
+}
+
+/// The policy every file outside the inline list is served with (ruling 31-csp).
+priv const SANDBOX: str = "default-src 'none'; sandbox"
+
+test "an SVG is served with a sandboxing content security policy" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg onload=\"alert(1)\"></svg>"))?
+        assert http.call(.Get, under_mount(blob, 60)).header("Content-Security-Policy") == .Some(SANDBOX)
+    }
+}
+
+test "an HTML file is served with a sandboxing content security policy" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.html", "text/html", std.bytes.of_str("<html><script>alert(1)</script>"))?
+        assert http.call(.Get, under_mount(blob, 60)).header("Content-Security-Policy") == .Some(SANDBOX)
+    }
+}
+
+test "a part of an SVG is served with a sandboxing content security policy" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg></svg>"))?
+        assert http.call(.Get, under_mount(blob, 60), "Range: bytes=0-3\r\n").header("Content-Security-Policy") == .Some(SANDBOX)
+    }
+}
+
+test "a PNG is served without a content security policy" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        assert http.call(.Get, under_mount(blob, 60)).header("Content-Security-Policy") is .None
+    }
+}
+
+test "a PDF is served without a content security policy" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.pdf", "application/pdf", std.bytes.of_str("%PDF-1.7\n"))?
+        assert http.call(.Get, under_mount(blob, 60)).header("Content-Security-Policy") is .None
+    }
+}
+
+test "a real PDF is served inline" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.pdf", "text/plain", std.bytes.of_str("%PDF-1.7\n"))?
+        assert (http.call(.Get, under_mount(blob, 60)).header("Content-Disposition") ?? "").starts_with("inline;")
+    }
+}
+
+test "a declared but unrecognised PDF is served as an attachment" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.pdf", "application/pdf", std.bytes.of_str("not a pdf at all"))?
+        assert (http.call(.Get, under_mount(blob, 60)).header("Content-Disposition") ?? "").starts_with("attachment;")
+    }
+}
+
+test "a part of a declared but unrecognised PDF is served as an attachment" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.pdf", "application/pdf", std.bytes.of_str("not a pdf at all"))?
+        assert (http.call(.Get, under_mount(blob, 60), "Range: bytes=4-6\r\n").header("Content-Disposition") ?? "").starts_with("attachment;")
+    }
+}
+
+// The in-flight cap (ruling 31-serve). `Nested.Blobs` answers a second whole-file request
+// through the same count while it reads the first, as a parallel request would; rows are written
+// with large sizes and tiny bytes, so the cap decides before anything large is read.
+
+/// Two keys of the right shape.
+priv const KEY_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const KEY_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv const MIB: i64 = 1_048_576
+
+/// While it reads `first`, serves `token`/`name` through `show_reply` with `headers` and keeps
+/// the status and `Retry-After` that request answered.
+priv layer Nested.Blobs(move in_flight: Shared<Mutex<u64>>, move seen: Shared<Mutex<Vec<str>>>, first: str, token: str, name: str, headers: str): Blobs
+    needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
+{
+    fn get(key: str) -> Vec<u8> fails { Error } {
+        if key == first {
+            let r = show_reply(in_flight, token, name, http_get_with("/x", headers))
+            let status = "${r.status}"
+            let retry = r.header("Retry-After") ?? ""
+            seen.with_mutex { s =>
+                s.push(status.clone())
+                s.push(retry.clone())
+            }
+        }
+        Blobs.get(key)?
+    }
+
+    ..
+}
+
+/// A blob row of `size` bytes under `key` whose stored bytes are one byte.
+priv fn sized_row(key: str, name: str, size: i64) -> Blob needs { Blobs, sql.Db } fails { Error } {
+    Blobs.put(key, [1], "application/octet-stream")?
+    insert_blob_sql(key, name, "application/octet-stream", size, "c", 0).returning_one<Blob>() catch { e => fail .Database(e) }
+}
+
+/// What a second whole-file request (of `b_size` bytes, with `headers`) answered while a first
+/// of `a_size` bytes was being read: its status, then its `Retry-After`.
+priv fn second_while_first(a_size: i64, b_size: i64, headers: str) -> Vec<str>
+    needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log } fails { Error }
+{
+    let _ = try sql.exec_script(schema_sql(.Sqlite))
+    let a = sized_row(KEY_A, "a.bin", a_size)?
+    let b = sized_row(KEY_B, "b.bin", b_size)?
+    let token_a = token_in(under_mount(a, 60))
+    let token_b = token_in(under_mount(b, 60))
+    let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    provide { Nested.Blobs(in_flight.share(), seen.share(), KEY_A, token_b, "b.bin", headers) } {
+        let _ = show_reply(in_flight, token_a, "a.bin", http_get("/x"))
+    }
+    let got: Vec<str> = seen.with_mutex { s => s.clone() }
+    Shared.release_mutex(move in_flight)
+    Shared.release_mutex(move seen)
+    got
+}
+
+test "a whole-file reply that would pass 256 MiB in flight answers 503" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert second_while_first(200 * MIB, 100 * MIB, "")?.get_cloned(0) == .Some("503")
+    }
+}
+
+test "a whole-file reply refused for the in-flight cap says to retry after a second" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert second_while_first(200 * MIB, 100 * MIB, "")?.get_cloned(1) == .Some("1")
+    }
+}
+
+test "whole-file replies of exactly 256 MiB in flight are not refused" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert second_while_first(156 * MIB, 100 * MIB, "")?.get_cloned(0) != .Some("503")
+    }
+}
+
+test "a single range is not held to the in-flight cap" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert second_while_first(200 * MIB, 100 * MIB, "Range: bytes=0-0\r\n")?.get_cloned(0) == .Some("206")
+    }
+}
+
+/// The status of one whole-file `show` of a stored PNG (through a failing backend when `broken`),
+/// then the in-flight count left after it.
+priv fn count_after_show(broken: bool) -> (u16, u64) needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error } {
+    let blob = stored("a.png", "image/png", png_file())?
+    let token = token_in(under_mount(blob, 60))
+    let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    let status = if broken {
+        provide { Broken.Blobs } { show_reply(in_flight, token, "a.png", http_get("/x")).status }
+    } else {
+        show_reply(in_flight, token, "a.png", http_get("/x")).status
+    }
+    let left: u64 = in_flight.with_mutex { n => n }
+    Shared.release_mutex(move in_flight)
+    (status, left)
+}
+
+test "the in-flight count is back to zero once a whole-file reply is built" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert count_after_show(false)? == (200, 0)
+    }
+}
+
+test "the in-flight count is back to zero after a failed read" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null } {
+        assert count_after_show(true)? == (500, 0)
+    }
+}
+
 test "every storage failure answers its W3-9 status" {
     assert http.Status.status(Error.NotFound) == 404
     assert http.Status.status(Error.Signature(.BadSignature)) == 404

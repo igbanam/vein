@@ -5,8 +5,9 @@ namespace vein.storage
 /// Guarantees:
 /// - A key that is not 28 characters of `[a-z0-9]` answers `NotFound` before any file-system
 ///   call, so no key reaches outside `root`.
-/// - `put` writes `<path>.tmp` (mode `0644`) and renames it over `<path>`, so a reader sees the
-///   old bytes or the new ones, never a part; a failed write removes the temporary file and
+/// - `put` makes `<root>` (as the process's umask allows) and the two key folders with mode
+///   `0700`, writes `<path>.tmp` with mode `0600` and renames it over `<path>`, so a reader sees
+///   the old bytes or the new ones, never a part; a failed write removes the temporary file and
 ///   answers `Io`. The write is not flushed to stable storage (no `fsync`).
 /// - `get_range(key, from, to)` reads `from` to `to` inclusive, less at the end of the file;
 ///   `to` before `from`, or 64 MiB or more, is `TooLarge`.
@@ -46,9 +47,8 @@ pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs } {
     }
 }
 
-/// The folder `key` lives in: `<root>/<key[0..2]>/<key[2..4]>`, for a key `is_key` accepts. A
-/// trailing `/` on `root` is dropped; an empty `root` is the working directory.
-priv fn key_dir(root: str, key: str) -> str {
+/// `root` without its trailing `/`: empty for an empty root (the working directory).
+priv fn trimmed_root(root: str) -> str {
     let out = std.bytes.Bytes.new()
     let end = root.len()
     while end > 0 && root.byte(end - 1) == '/' {
@@ -57,16 +57,47 @@ priv fn key_dir(root: str, key: str) -> str {
     for i in 0..end {
         out.push_byte(root.byte(i))
     }
-    if end > 0 || root.starts_with("/") {
+    out.to_str() ?? ""
+}
+
+/// The first folder `key` lives in: `<root>/<key[0..2]>`, for a key `is_key` accepts. A
+/// trailing `/` on `root` is dropped; an empty `root` is the working directory; `/` stays `/`.
+priv fn first_dir(root: str, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let base = trimmed_root(root)
+    out.push_str(base)
+    if !base.is_empty() || root.starts_with("/") {
         out.push_str("/")
     }
     // `is_key` checked that the key is 28 ASCII bytes.
     out.push_byte(key.byte(0))
     out.push_byte(key.byte(1))
+    out.to_str() ?? ""
+}
+
+/// The folder `key` lives in: `<root>/<key[0..2]>/<key[2..4]>`, for a key `is_key` accepts.
+priv fn key_dir(root: str, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(first_dir(root, key))
     out.push_str("/")
     out.push_byte(key.byte(2))
     out.push_byte(key.byte(3))
     out.to_str() ?? ""
+}
+
+/// The mode of a blob file: read and write for its owner only.
+priv const FILE_MODE: u32 = 0o600
+
+/// The mode of a blob folder: its owner only.
+priv const DIR_MODE: u32 = 0o700
+
+/// Makes the folder `path` with `DIR_MODE`; one already there is fine.
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.create_dir_mode(path, DIR_MODE) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+        .Err(_) => fail .Io,
+    }
 }
 
 /// The file `key` lives in, for a key `is_key` accepts.
@@ -79,8 +110,16 @@ priv fn disk_put(root: str, key: str, data: [u8]) needs { std.sys.Fs } fails { E
         fail .NotFound
     }
     let path = key_path(root, key)
+    // The temporary name is fixed (`<key>.tmp`): `store` draws a new random key for every call,
+    // so no two writers share one key, and a stale `.tmp` left by a crash is truncated and
+    // replaced by the next write of that key.
     let tmp = "$path.tmp"
-    std.sys.Fs.make_dir_all(key_dir(root, key)) catch { std.sys.IoError { .. } => fail .Io }
+    let base = trimmed_root(root)
+    if !base.is_empty() {
+        std.sys.Fs.make_dir_all(base) catch { std.sys.IoError { .. } => fail .Io }
+    }
+    private_dir(first_dir(root, key))?
+    private_dir(key_dir(root, key))?
     // Best effort: a temporary file that cannot be removed either stays beside the key's file and
     // is replaced by the next write of the same key; the write still answers `Io`.
     if (try write_file(tmp, data)).is_err() {
@@ -98,9 +137,9 @@ priv fn file_removed(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.remove(path)).is_ok()
 }
 
-/// Writes `data` to `path`, creating it with mode `0644` or emptying it first.
+/// Writes `data` to `path`, creating it with `FILE_MODE` or emptying it first.
 priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o644)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, FILE_MODE)?
     let written = try std.sys.Fs.write_all(fd, data)
     let closed = try std.sys.Fs.close(move fd)
     written?

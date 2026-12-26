@@ -14,14 +14,22 @@ serves a file by signed path. The contract is section 19 of
   days. The path holds only `[A-Za-z0-9._%/-]`.
 - `Files.show` answers 404, the same way, for a forged, tampered, expired or foreign token, a blob
   that is gone, or a filename that is not the blob's own. Every answer says
-  `X-Content-Type-Options: nosniff`; only PNG, JPEG, GIF, WebP and PDF are served `inline`, every
-  other type (HTML, SVG and all text included) as an `attachment`.
+  `X-Content-Type-Options: nosniff`. A file is served `inline` only when its type is PNG, JPEG,
+  GIF, WebP or PDF and its first bytes are that type; every other file (HTML, SVG, all text, a
+  declared but unrecognised PDF) is an `attachment`, and every type outside those five also
+  carries `Content-Security-Policy: default-src 'none'; sandbox`.
+- `Files.redirect` sends only a file served inline to the backend's own URL; every other file is
+  served by `Files` itself.
+- Memory: a whole-file reply holds the file in memory. `Files.Live` counts the bytes of
+  whole-file replies being built and answers 503 (`Retry-After: 1`) past 256 MiB; provide it once
+  around the app's serve, not per request, so the count covers the process.
 
 ## Backends
 
 - `Blobs.Disk(root)` keeps a file at `<root>/<k[0..2]>/<k[2..4]>/<key>`. Keys are 28 characters
-  of `[a-z0-9]`; any other key is `NotFound` before the file system is touched. Writes go to a
-  temporary file and are renamed into place; they are not flushed to stable storage (`fsync`).
+  of `[a-z0-9]`; any other key is `NotFound` before the file system is touched. Files are created
+  with mode `0600` and the two key folders with `0700`. Writes go to a temporary file and are
+  renamed into place; they are not flushed to stable storage (`fsync`).
 - `Blobs.Memory` keeps bytes in the process, for tests.
 - `Blobs.S3` lives in `vein.storage.s3`.
 
