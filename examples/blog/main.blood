@@ -290,9 +290,16 @@ priv fn prepare(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std
 
 /// `db create | migrate | rollback | seed | reset | check`. `db reset` drops every table, so in
 /// production it is refused unless `RESET_OVERRIDE` is `1`.
-priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     if command is .Reset && env == .Production && !(std.sys.Env.var(RESET_OVERRIDE) is .Some(v) && v == "1") {
         return failed("db reset is refused in production", "it drops every table; set $RESET_OVERRIDE=1 to run it anyway")
+    }
+    // By hand (Task 17): the seeds store users, whose password digests need the key ring, so
+    // `db seed` and `db reset` open it (`seed_database`); the other commands run without the
+    // master key.
+    if command is .Seed || command is .Reset {
+        let ring = key_ring() catch { e => return failed("cannot read the keys", describe_vein(e)) }
+        return provide { vein.crypto.Keys.Live(move ring) } { seed_database(command is .Reset, env, settings) }
     }
     try {
         provide { sql.sqlite.Open(settings.database, .{}) } {
@@ -306,22 +313,41 @@ priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> 
     }
 }
 
+/// `db seed`, or `db reset` when `reset` (every migration rolled back and applied again first),
+/// with the key ring open.
+priv fn seed_database(reset: bool, env: vein.Env, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, vein.crypto.Keys } {
+    try {
+        provide { sql.sqlite.Open(settings.database, .{}) } {
+            let done = seeded(reset, env) catch {
+                e => return failed("the database command failed", describe_record(e)),
+            }
+            say(done)
+        }
+    } catch {
+        e => failed("cannot open the database", describe_sql(e)),
+    }
+}
+
+/// Loads the seeds, after rolling back and applying every migration when `reset`; what it did.
+priv fn seeded(reset: bool, env: vein.Env) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    if !reset {
+        seed(env)?
+        return "the seeds are loaded"
+    }
+    let _ = vein.record.rollback(migrations(), migrations().len())?
+    let applied = vein.record.migrate(migrations())?
+    seed(env)?
+    counted(applied, "applied and the seeds loaded")
+}
+
 /// Runs `command` on the open database: what it did, in words, and whether all is well.
+/// `db seed` and `db reset` run in `seed_database`, which opens the key ring.
 priv fn run_database(command: vein.DbCommand) -> (str, bool) needs { sql.Db } fails { vein.record.Error } {
     match command {
         .Create => ("the database is ready", true),
         .Migrate => (counted(vein.record.migrate(migrations())?, "applied"), true),
         .Rollback => (counted(vein.record.rollback(migrations(), 1)?, "rolled back"), true),
-        .Seed => {
-            seed()
-            ("the seeds are loaded", true)
-        },
-        .Reset => {
-            let _ = vein.record.rollback(migrations(), migrations().len())?
-            let applied = vein.record.migrate(migrations())?
-            seed()
-            (counted(applied, "applied and the seeds loaded"), true)
-        },
+        .Seed | .Reset => ("db seed and db reset need the key ring", false),
         .Check => {
             let waiting = vein.record.pending(migrations())?
             if !waiting.is_empty() { return ("pending migrations: ${waiting.len()}; run db migrate", false) }
