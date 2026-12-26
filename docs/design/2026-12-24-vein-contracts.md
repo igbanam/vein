@@ -321,7 +321,8 @@ Since wave 2d (rulings H4, H5 and H7), the markup type is upstream's `html.Html`
   `srcdoc`, `script`, `style` and raw-text elements.
 - Views, templates and generated code use `vein.html"..."`, never a bare `html"..."`.
 - Upstream replacements for the removed items: `Markup` → `html.Html`; `Hole` → `html.Render`;
-  `escape` → `vein.html"${s}"` or `html.escape_text` (byte-equal); `empty` → `html.Html.empty`;
+  `escape` → `vein.html"${s}"` or `html.escape_text` (byte-equal to the old `escape`, except that
+  a `vein.html` hole writes U+0000 as U+FFFD, W2D-4); `empty` → `html.Html.empty`;
   `concat` → `html.Html.concat`; `join` → `html.each`; `when` → `html.when`.
 
 ```blood
@@ -341,8 +342,14 @@ pub fn Builder.lit(mut b: Builder, s: str)
 /// - `title` and `textarea` (outside `svg`/`math`): rendered in `<textarea>`…`</textarea>`.
 ///   Prefix and suffix must match exactly, and the middle must hold no `<`.
 /// - `AttrValue`: rendered in `<p title="`…`">`. Prefix and suffix must match exactly, and the
-///   middle must hold no `"`, `<` or `>`. In a URL value, Vein's scheme rule then judges
-///   `html.decode_entities_in(middle, .Attribute)`.
+///   middle must hold no `"`, `<` or `>`. In a URL value, while the scheme is undecided, Vein's
+///   scheme rule then judges the whole value so far (literal text and holes, the hole's escaped
+///   bytes included) decoded by `html.decode_entities_in(…, .Attribute)`, as a browser reads it.
+///   A hole is also refused when that value ends in an unterminated character reference (`&`
+///   and then only ASCII letters, digits and `#`), since later literal text may close it. In
+///   `srcset`, `imagesrcset` and `ping`, white space or `,` starts the next URL and every URL
+///   is checked (ruling W2D-3).
+/// Every rendered hole writes U+0000 as U+FFFD (upstream's rendering; ruling W2D-4).
 /// A borrowed `view str` is not a `Render`; pass `.to_owned()`.
 pub fn Builder.val<T: html.Render>(mut b: Builder, x: T)
 /// The written bytes, sealed with `html.Html.raw_trusted`.
@@ -409,8 +416,28 @@ Vein check has judged into element text are:
    0.0.23 (H18).
 
 `vein check` flags each of these in app code and in `.vein` code tags (P61, H13a). An app opts out
-line by line with `// vein:trusted <reason>` (H19, design 10.1). Vein's own packages and `gen/`
-are exempt.
+line by line with `// vein:trusted <reason>` (H19, H20, design 10.1). Vein's own packages and
+`gen/` are exempt.
+
+**How the scan reads and matches (`apps/vein/audit.blood`, wave 2d step 4).**
+
+- Scope: every `.blood` file outside `gen/`, except the app's root `package.blood` (a manifest is
+  data; its `path: "pkg/vein/html"` would read as a bare `html"`). A nested `package.blood` is
+  scanned. In templates, each line of code inside `<%= %>` and `<% %>` tags under `app/views`.
+  A line whose first non-blank text is `//` is skipped.
+- `html.build`, `html.begin` and `with_buffer` match without a following `(` (Blood's
+  trailing-closure call has none).
+- A bare `html"` or `html.strict` counts only when the byte before it is not `.`, `"` or an
+  identifier byte (`vein.html"…"`, `Dep { name: "html" }`).
+- The marker rule is H20's, mirrored byte for byte from `vein.template` (`trusted_marker_at`).
+  Tests compile each marker row, and random `fuzz:` bodies, with `vein.template.compile` and
+  require the compiled hole to be what the scan predicts.
+- Boundary: the scan is a text search for the app's own author, not a security boundary; the
+  sealed `html.Html` type and the gate are. The template tag reader knows only `"` strings
+  (with `\` escapes). A raw string, a char literal, a `"""` block or a `${}` hole can make it end
+  a tag where the compiler does not, hiding code from the scan; `apps/vein/audit_tests.blood`
+  pins one case (`%>` inside `r#"…"#`) and tracks it. A `//` line inside a multi-line string is
+  skipped as a comment. Both are author-only evasions of their own check.
 
 Tests (H4, H6):
 
@@ -1097,7 +1124,7 @@ pub fn Form.submit(f: Form, label: str = "") -> html.Html needs { vein.i18n.Cata
 pub fn Form.errors(f: Form) -> html.Html needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 
 pub fn error_messages(errors: vein.model.Errors) -> Vec<str> needs { vein.i18n.Catalog, vein.i18n.Locale, std.Log }
-pub fn simple_format(text: str) -> html.Html
+pub fn simple_format(text: str) -> html.Html  // escaped; U+0000 written as U+FFFD, as a vein.html text hole does (W2D-4)
 pub fn truncate(text: str, length: u64, omission: str = "...") -> str
 pub fn pluralize(count: i64, singular: str) -> str
 pub fn number_with_delimiter(n: i64) -> str needs { vein.i18n.Catalog, vein.i18n.Locale }
@@ -1106,7 +1133,7 @@ pub fn number_to_human_size(bytes: u64) -> str
 pub fn time_ago_in_words(t: std.time.Timestamp) -> str needs { std.sys.Clock, vein.i18n.Catalog, vein.i18n.Locale, std.Log }
 /// `t` in the current zone, written by the locale's `format` (ruling P69).
 pub fn l(t: std.time.Timestamp, format: str = "default") -> str needs { vein.zone.Zone, vein.i18n.Catalog, vein.i18n.Locale }
-pub fn sanitize(html: str) -> html.Html
+pub fn sanitize(markup: str) -> html.Html  // parameter renamed in wave 2d so it does not shadow the `html` package
 pub fn markdown(text: str) -> html.Html
 pub fn cached(key: str, ttl: std.time.Duration, body: () -> html.Html from { body } fails E) -> html.Html
     needs { vein.cache.Store } fails E
@@ -1576,7 +1603,7 @@ any field.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
 `tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
@@ -1605,6 +1632,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing). The ex
 | `http`, `std.json` (wave 2b) | `vein.web` (`routes`): `http.ApiContract`, `EndpointContract`, `ApiContract.openapi`; `std.json.Value` (`parse`, `get`; `get` fails with `std.NotFound`, also used by `veincli` for `path.parent`), `json.object`, `ObjectBuilder` (`push`, `finish`) |
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
 | service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (user `veincli`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
+| `html` (wave 2d) | The markup type: `Html` (`raw_trusted`, `empty`, `concat`, `into_str`, `as_str`) — users `vein.html`, `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.turbo`, `vein.view`; the engine behind the `vein.html` gate (section 5): `Render`, `begin`, `Interpolator` (`lit`, `val`, `finish_strict`), `Error`, `decode_entities_in`, `DecodeContext` (user `vein.html`); `escape_text`, `escape_attr` (`vein.view`); `each`, `when`, the replacements for the removed `vein.html.join` and `when` (ruling H7; named by `vein.html`'s contract tests). Upstream items Vein's tests name only to probe the gate (`Url`, `Attrs`, `attr`, `Css`, `Js`, `Style`, `Srcset`, `is_safe_url`) are not tracked: a removal fails those tests to compile, and none is part of a Vein signature |
 | `schedule`, `image`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
@@ -1658,6 +1686,17 @@ holding only a `<% %>` or `<%# %>` tag emits no text. The generated function cal
 returns `html.Html`, and a hole takes any `html.Render`. Positions, `UnsafeHole`, the line map and
 the audit are unchanged by wave 2d. `vein.template` names no `html` symbol. A generated unit
 does, so the app depends on `html` (section 22).
+
+Trusted markers (ruling H20). The compiler trims a hole's or code tag's code, then, on each of
+its lines, cuts a `// vein:trusted` marker and the spaces and tabs before it from the emitted
+code (`strip_trusted_markers`, `scan.blood`). The marker counts only when its `//` is the last
+`//` on the line (found left to right in steps of two, so in `///` it is the second `/`),
+` vein:trusted` follows it and then the line end, a space or a tab, and an even number of
+unescaped `"` precede it; in a tag the last line ends at `%>`. A marker without a reason is cut
+too (left in place it would comment out the closing `)` of `b.val(…)`); `vein check` reads the
+template itself and reports it. Line feeds are kept, so the line map does not move. Golden tests
+in `golden_tests.blood` pin the strip; `vein check`'s copy of the rule is held equal to this one
+by tests that compile its rows (contracts 5, "How the scan reads and matches").
 
 ## 26. `tools/vein-upstream` data
 

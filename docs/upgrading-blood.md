@@ -117,6 +117,25 @@ Run every command from the repository root (or any folder under it), with
    2026-12-25): the pin moved, the output `vein check` parses is unchanged, and `VALUE_FLAGS`
    gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`.
 
+   Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
+
+   - **Who mints `html` types.** For `html` itself and for each approved first-party package
+     that depends on `html` (at 0.0.23: `md`, `http`), run, in a project pinned to `<new>`,
+     `blood map '<pkg>.*' --sig | grep 'html\.'` and review every hit, not only return types
+     (`-> html.` misses a sealed value reached through a parameter, a field or a trait). A new
+     item that mints or carries markup is a new row of the minting table in contracts 5
+     (flagged, unless `vein.view` gives it a sanitising helper; ruling H18), and a package that
+     newly depends on `html` joins this list.
+   - **The scan's list.** The flagged texts in `apps/vein/audit.blood` (`markup_scan`) against
+     that table: a new flagged item needs its text added, with a row in `audit_tests.blood`.
+   - **The marker rule.** `// vein:trusted <reason>` (H20) is read by two copies of one rule,
+     `trusted_marker_at` in `pkg/vein/template/scan.blood` and in `apps/vein/audit.blood`; if the
+     new release changes Blood's comment or string syntax (a new string form, a new comment
+     form), both copies, the agreement tests and design 10.1 move together.
+   - **The gate's record of bare upstream.** `pkg/vein/html/upstream_tests.blood` records what a
+     bare `html"..."` writes for the cases the gate refuses (H16); a failure there means upstream
+     changed, which is recorded in the ledger. Relaxing the gate is never automatic (H4).
+
    Stores (rulings U3, U11; durable): a tool or test that starts `blood` in a temporary folder
    passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
    (for example `<tmp>/stores/<name>` beside `<tmp>/apps/<name>`), so removing the temporary
