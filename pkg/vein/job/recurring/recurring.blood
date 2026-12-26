@@ -27,12 +27,16 @@ pub struct ScheduleConfig {
 /// Exactly: times are UTC, from the scheduler's clock; fire times at or before the scheduler
 /// started are never pushed; fire times missed while no scheduler ran are not back-filled (one
 /// push, for the latest due time); a fire time is pushed at most once (its run row is committed
-/// before the push; a failed push removes it again and this scheduler's next pass tries that fire
-/// time again while it is the latest due; a scheduler that stops between the two loses that fire
-/// time). The first pass trims, then every hour. A pass runs every `config.poll`
-/// (at least 100 ms). `SIGTERM` or `SIGINT` ends the loop after the pass in hand; a cron that
-/// does not parse, or a failure of the queue or the database, ends it with that error (the
-/// caller restarts it). Logs `vein.job.schedule` (`task`, `fire_at`, `outcome`).
+/// before the push; a scheduler that stops between the two loses that fire time). The first pass
+/// trims, then every hour. A pass runs every `config.poll` (at least 100 ms).
+///
+/// A failed pass does not end the loop (ruling 35-loop): a task whose run row or push failed is
+/// logged at `Warn` on `vein.job` (task and fire time, never the payload), its run row removed
+/// again, and the same scheduler retries it on its next poll while that fire time is still the
+/// latest due (a later due time replaces it: no back-fill); a failed trim is logged at `Warn` and
+/// retried on the next poll. Only `SIGTERM` or `SIGINT` ends the loop, after the pass in hand. A
+/// cron that does not parse, or a signal watcher that cannot open, fails before the loop starts.
+/// Logs `vein.job.schedule` (`task`, `fire_at`, `outcome`).
 pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
     needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
 {
@@ -46,7 +50,7 @@ pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
     }
     let poll = if config.poll.ns < MIN_POLL_NS { std.time.nanos(MIN_POLL_NS.to_u64()) } else { config.poll }
     loop {
-        schedule_pass(mut plan, std.sys.Clock.wall().ns, config)?
+        schedule_turn(mut plan, std.sys.Clock.wall().ns, config)
         let stop = match try std.sys.Signals.try_recv(watcher) {
             .Ok(got) => got is .Some(_),
             .Err(_) => true,
@@ -55,6 +59,16 @@ pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
             break
         }
         std.sys.Clock.sleep(poll)
+    }
+}
+
+/// One turn of the loop (ruling 35-loop): a pass whose task or trim failed has already logged it
+/// at `Warn` on `vein.job` and kept the plan where that task stood, so the turn goes on and the
+/// next poll retries it. Only a signal ends `schedule`.
+priv fn schedule_turn(mut plan: Plan, now_ns: i64, config: ScheduleConfig) needs { Queue, sql.Db, std.Log } {
+    match try schedule_pass(mut plan, now_ns, config) {
+        .Ok(_) => {},
+        .Err(_) => std.Log.log(.Debug, "vein.job.schedule", "pass failed; retried next poll", []),
     }
 }
 

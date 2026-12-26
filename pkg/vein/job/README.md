@@ -53,9 +53,11 @@ not marked done and runs again.
 `schedule(tasks)` (the app's `jobs schedule`) pushes each task's job when its cron time comes,
 in UTC. A fire time is recorded in `vein_recurring_runs (task, fire_at)` before the push, so any
 number of schedulers on one database push it **at most once**, never twice. The run row is
-committed first; a push that fails removes it again, and the same scheduler's next pass tries
-that fire time again (while it is still the latest due one). A scheduler that stops between the
-row and the push loses that one fire time. Fire times at or before a scheduler started, and fire times missed while no
+committed first. A push (or run row) that fails is logged at `Warn` on `vein.job` (task and fire
+time, never the payload), the row is removed again, and the loop goes on: the same scheduler
+retries that fire time on its next poll while it is still the latest due one (a later due time
+replaces it). A failed pass never ends `schedule`; only `SIGTERM` or `SIGINT` does. A scheduler
+that stops between the row and the push loses that one fire time. Fire times at or before a scheduler started, and fire times missed while no
 scheduler ran, are not back-filled: a scheduler pushes the latest due fire time once. Run rows
 older than `ScheduleConfig.runs_retention` (7 days) are trimmed.
 

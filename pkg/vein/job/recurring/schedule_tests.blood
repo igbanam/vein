@@ -209,6 +209,91 @@ priv layer Terming.Signals: std.sys.Signals needs { std.sys.Signals, std.sys.Sig
     }
 }
 
+/// A wall clock at 00:04:30 that moves 30 seconds on each `sleep`, so each of `schedule`'s passes
+/// sees a later time.
+priv layer Stepping.Clock: std.sys.Clock {
+    let sleeps: Shared<Mutex<i64>> = Shared.new_mutex(0)
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp {
+        let n = sleeps.with_mutex { s => s }
+        std.time.Timestamp { ns: at(4, 30) + n * 30 * SECOND_NS }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        sleeps.with_mutex { s => s = s + 1 }
+    }
+}
+
+/// Signals whose watcher sees `SIGTERM` at its third look, so `schedule` runs three passes.
+priv layer ThirdLook.Signals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    let looks: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let n = looks.with_mutex { l =>
+            l = l + 1
+            l
+        }
+        if n >= 3 {
+            std.sys.Signals.Test.inject(.Term)
+        }
+        std.sys.Signals.try_recv(w)?
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+/// A queue whose first `push` fails; everything else, and every later push, goes to the queue
+/// below it.
+priv layer FailOnce.Queue: Queue needs { Queue } {
+    let failed_yet: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    fn push(move job: Envelope) -> Option<Id> fails { Error } {
+        let first = failed_yet.with_mutex { f =>
+            let was = f
+            f = true
+            !was
+        }
+        if first {
+            fail .Failed { message: "queue down" }
+        }
+        Queue.push(move job)?
+    }
+    fn claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> fails { Error } { Queue.claim(queues, lease)? }
+    fn complete(claim: Claim) fails { Error } { Queue.complete(claim)? }
+    fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } { Queue.retry(claim, after, reason)? }
+    fn discard(claim: Claim, reason: str) fails { Error } { Queue.discard(claim, reason)? }
+    fn extend(claim: Claim, lease: std.time.Duration) fails { Error } { Queue.extend(claim, lease)? }
+    fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } { Queue.checkpoint(claim, cursor)? }
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } { Queue.failed(limit, after)? }
+    fn revive(id: Id) -> bool fails { Error } { Queue.revive(id)? }
+    fn remove(id: Id) -> bool fails { Error } { Queue.remove(id)? }
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } { Queue.trim_failed(older_than)? }
+}
+
+test "schedule survives a failed push, logs it, and pushes that fire time on its next poll" {
+    provide { Stepping.Clock, std.sys.Signals.Test, ThirdLook.Signals, sql.sqlite.Memory, Queue.Db, FailOnce.Queue, RecLog } {
+        fresh_schema()?
+        // Pass 1 at 00:04:30: nothing due. Pass 2 at 00:05:00: the push of 00:05:00 fails.
+        // Pass 3 at 00:05:30: 00:05:00 is pushed. Then the signal ends the loop.
+        schedule([every_five()])?
+        assert jobs()? == 1
+        assert sql.scalar<i64>("SELECT fire_at FROM vein_recurring_runs", [])? == at(5, 0)
+        let warned = only(logged("vein.job"))?
+        assert warned.level == .Warn
+        assert field(warned, "task") == "report"
+        assert field(warned, "fire_at") == "2026-01-01T00:05:00Z"
+        assert field(warned, "payload") == ""
+    }
+}
+
 test "schedule runs a pass, returns at a signal and closes its watcher" {
     provide { std.sys.Clock.Fixed, std.sys.Signals.Test, Terming.Signals, sql.sqlite.Memory, Queue.Db, std.Log.Null } {
         fresh_schema()?

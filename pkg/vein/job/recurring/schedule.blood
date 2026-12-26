@@ -48,7 +48,12 @@ priv fn plan_of(tasks: [Recurring], now_ns: i64) -> Plan fails { Error } {
 /// One pass at `now_ns`: pushes each task's latest due fire time once across schedulers, then,
 /// on the first pass and hourly after, trims failed jobs older than `config.failed_retention`
 /// and run records older than `config.runs_retention`.
+///
+/// A task whose fire time fails (the run row or the push) is logged at `Warn` on `vein.job` (task
+/// and fire time, never the payload) and keeps its last-handled time, so the next pass tries it
+/// again; the other tasks still run, and the pass then fails with the first error.
 priv fn schedule_pass(mut plan: Plan, now_ns: i64, config: ScheduleConfig) needs { Queue, sql.Db, std.Log } fails { Error } {
+    let first_error: Option<Error> = .None
     for i in 0..plan.tasks.len() {
         let .Some(cron) = plan.crons.get_view(i) else {
             continue
@@ -62,18 +67,47 @@ priv fn schedule_pass(mut plan: Plan, now_ns: i64, config: ScheduleConfig) needs
         }
         // Advanced only once the fire time is handled: after a failed push the next pass of this
         // scheduler tries it again.
-        fire_task(task, fire)?
-        plan.last = with_at(plan.last, i, fire)
+        match try fire_task(task, fire) {
+            .Ok(_) => plan.last = with_at(plan.last, i, fire),
+            .Err(e) => {
+                warn_fire(task.name, fire)
+                if first_error is .None {
+                    first_error = .Some(e)
+                }
+            },
+        }
     }
     let due = match plan.trimmed_at {
         .Some(t) => now_ns.saturating_sub(t) >= TRIM_EVERY_NS,
         .None => true,
     }
     if due {
-        let _ = Queue.trim_failed(config.failed_retention)?
-        trim_runs(now_ns.saturating_sub(retention_ns(config.runs_retention)))?
-        plan.trimmed_at = .Some(now_ns)
+        // A trim that fails is logged and tried again on the next pass.
+        let trimmed = try {
+            let _ = Queue.trim_failed(config.failed_retention)?
+            trim_runs(now_ns.saturating_sub(retention_ns(config.runs_retention)))?
+        }
+        match trimmed {
+            .Ok(_) => plan.trimmed_at = .Some(now_ns),
+            .Err(e) => {
+                std.Log.log(.Warn, "vein.job", "recurring trim failed", [])
+                if first_error is .None {
+                    first_error = .Some(e)
+                }
+            },
+        }
     }
+    if first_error is .Some(e) {
+        fail e
+    }
+}
+
+/// Logs a fire time whose run row or push failed: task and fire time, never the payload.
+priv fn warn_fire(task: str, fire: i64) needs { std.Log } {
+    std.Log.log(.Warn, "vein.job", "recurring task not pushed; retried next pass", [
+        .Str("task", shown_key(task)),
+        .Str("fire_at", std.time.format_rfc3339(std.time.Timestamp { ns: fire })),
+    ])
 }
 
 /// `values` with the element at `i` replaced by `v`.
