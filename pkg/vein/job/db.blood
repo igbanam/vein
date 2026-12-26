@@ -11,6 +11,17 @@ namespace vein.job
 /// A lease is held between one second and 24 hours (SQLite compares times at one-second
 /// resolution); a zero or negative lease is one second.
 /// SQLite and PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
+///
+/// Concurrency limits (ruling W3-10): the claim skips a job whose concurrency key already has its
+/// limit of live claims (claimed, lease not run out). On SQLite the one statement is atomic under
+/// the database's write lock. On PostgreSQL the claim runs in a transaction that first takes
+/// `pg_advisory_xact_lock` on a 64-bit hash (`hashtextextended`) of every candidate job's key, in
+/// hash order, so two claims of one key are serialised; the locks go with the transaction.
+///
+/// The failed set: `failed` answers at most 100 jobs; `revive` makes a failed job ready now with
+/// its attempts at 0 and its reason cleared; `remove` deletes only failed jobs; `trim_failed`
+/// deletes the jobs that failed more than `older_than` ago by the database's clock (a negative
+/// `older_than` is 0; one over a century is a century).
 pub layer Queue.Db: Queue needs { sql.Db } {
     fn push(move job: Envelope) -> Option<Id> fails { Error } {
         db_push(move job)?
@@ -40,28 +51,20 @@ pub layer Queue.Db: Queue needs { sql.Db } {
         db_fenced(checkpoint_sql(sql.Db.dialect(), claim, cursor))?
     }
 
-    // pending: WP-35
     fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } {
-        assert false
-        []
+        db_failed(limit, after)?
     }
 
-    // pending: WP-35
     fn revive(id: Id) -> bool fails { Error } {
-        assert false
-        false
+        db_changed(revive_sql(sql.Db.dialect(), id))?
     }
 
-    // pending: WP-35
     fn remove(id: Id) -> bool fails { Error } {
-        assert false
-        false
+        db_changed(remove_sql(sql.Db.dialect(), id))?
     }
 
-    // pending: WP-35
     fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } {
-        assert false
-        0
+        db_trimmed(trim_failed_sql(sql.Db.dialect(), older_than))?
     }
 }
 
@@ -126,7 +129,7 @@ priv fn db_claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> nee
     }
     let dialect = sql.Db.dialect()
     loop {
-        let row: Option<ClaimRow> = match try claim_sql(dialect, queues, lease).returning_opt<ClaimRow>() {
+        let row: Option<ClaimRow> = match try claim_row(dialect, queues, lease) {
             .Ok(r) => r,
             .Err(e) => fail .Database(e),
         }
@@ -145,6 +148,72 @@ priv fn db_claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> nee
         }
         return .Some(Claimed { claim, payload: r.payload, attempt: attempt_of(r.attempts), cursor: r.cursor })
     }
+}
+
+/// One claim statement. On PostgreSQL it runs in a write transaction after the advisory locks
+/// on every candidate concurrency key; elsewhere it is one atomic statement.
+priv fn claim_row(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> Option<ClaimRow> needs { sql.Db } fails { sql.Error } {
+    if !(dialect is .Postgres) {
+        return claim_sql(dialect, queues, lease).returning_opt<ClaimRow>()?
+    }
+    sql.tx_write { mut t =>
+        let _ = t.exec(lock_keys_sql(queues))?
+        t.returning_opt<ClaimRow>(claim_sql(dialect, queues, lease))?
+    }?
+}
+
+@derive(sql.Row)
+priv struct FailedRow {
+    priv id: i64
+    priv queue: str
+    priv payload: str
+    priv attempts: i64
+    priv last_error: str
+    priv failed_at: Option<i64>
+}
+
+/// The most failed jobs one `failed` call answers (ruling W3-10).
+priv const FAILED_LIMIT: u64 = 100
+
+priv fn db_failed(limit: u64, after: Option<Id>) -> Vec<Failed> needs { sql.Db } fails { Error } {
+    let most = if limit < FAILED_LIMIT { limit } else { FAILED_LIMIT }
+    if most == 0 {
+        return []
+    }
+    let rows: Vec<FailedRow> = match try failed_sql(sql.Db.dialect(), most, after).query_as<FailedRow>() {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    let out: Vec<Failed> = []
+    for r in rows {
+        out.push(Failed {
+            id: Id { raw: r.id },
+            queue: r.queue.clone(),
+            job: job_name(r.payload),
+            attempts: attempt_of(r.attempts),
+            reason: r.last_error.clone(),
+            failed_at: std.time.Timestamp { ns: r.failed_at ?? 0 },
+        })
+    }
+    out
+}
+
+/// Runs a write on one row; whether it changed one.
+priv fn db_changed(q: sql.Query) -> bool needs { sql.Db } fails { Error } {
+    let changed: i64 = match try q.exec() {
+        .Ok(n) => n,
+        .Err(e) => fail .Database(e),
+    }
+    changed > 0
+}
+
+/// Runs a delete; how many rows it removed.
+priv fn db_trimmed(q: sql.Query) -> u64 needs { sql.Db } fails { Error } {
+    let changed: i64 = match try q.exec() {
+        .Ok(n) => n,
+        .Err(e) => fail .Database(e),
+    }
+    if changed < 0 { 0 } else { changed.to_u64() }
 }
 
 /// Runs a write on a claim; no row changed means the token is no longer current.
@@ -216,18 +285,79 @@ priv fn push_sql(dialect: sql.Dialect, job: Envelope) -> sql.Query {
     }
     let max_attempts = job.options.max_attempts
     let key = job.options.key.clone()
-    sql"INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, state, token, last_error, created_at) VALUES ($queue, $priority, $payload, COALESCE($run_at, $now), 0, $max_attempts, $key, 'ready', 0, '', $now) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id"
+    let concurrency_key: Option<str> = match job.options.concurrency {
+        .Some(c) => .Some(c.key.clone()),
+        .None => .None,
+    }
+    let concurrency_limit: Option<i64> = match job.options.concurrency {
+        .Some(c) => .Some(if c.limit == 0 { 1 } else { c.limit.to_i64() }),
+        .None => .None,
+    }
+    sql"INSERT INTO vein_jobs (queue, priority, payload, run_at, attempts, max_attempts, dedup_key, concurrency_key, concurrency_limit, state, token, last_error, created_at) VALUES ($queue, $priority, $payload, COALESCE($run_at, $now), 0, $max_attempts, $key, $concurrency_key, $concurrency_limit, 'ready', 0, '', $now) ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING RETURNING id"
+}
+
+/// Whether job `j` may be claimed now: ready and due, or claimed with its lease run out.
+priv fn open_sql(now: sql.Query) -> sql.Query {
+    sql"((j.state = 'ready' AND j.run_at <= $now) OR (j.state = 'claimed' AND j.lease_until < $now))"
 }
 
 priv fn claim_sql(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> sql.Query {
     let now = now_sql(dialect)
     let names = sql.list(queues)
     let lease_ns = lease_ns_of(lease)
+    let open = open_sql(now_sql(dialect))
+    let busy = busy_sql(now_sql(dialect))
     let lock = match dialect {
-        .Postgres => sql.frag(" FOR UPDATE SKIP LOCKED"),
+        .Postgres => sql.frag(" FOR UPDATE OF j SKIP LOCKED"),
         _ => sql.frag(""),
     }
-    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = (SELECT id FROM vein_jobs WHERE queue IN $names AND ((state = 'ready' AND run_at <= $now) OR (state = 'claimed' AND lease_until < $now)) ORDER BY priority, id LIMIT 1$lock) RETURNING id, token, payload, attempts, max_attempts, cursor"
+    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = (SELECT j.id FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1)) ORDER BY j.priority, j.id LIMIT 1$lock) RETURNING id, token, payload, attempts, max_attempts, cursor"
+}
+
+/// The live claims per concurrency key (claimed, lease not run out), as a derived table
+/// `(busy_key, busy)`. A join, not a correlated subquery: `sql.sqlite` (bsqlite) has no general
+/// correlated subqueries.
+priv fn busy_sql(now: sql.Query) -> sql.Query {
+    sql"(SELECT c.concurrency_key AS busy_key, COUNT(*) AS busy FROM vein_jobs c WHERE c.concurrency_key IS NOT NULL AND c.state = 'claimed' AND c.lease_until >= $now GROUP BY c.concurrency_key)"
+}
+
+/// PostgreSQL only: takes a transaction-scoped advisory lock on the 64-bit hash of every
+/// concurrency key among the jobs the claim may take, in hash order (PostgreSQL evaluates the
+/// volatile select list after the sort), so two claims never interleave on one key.
+priv fn lock_keys_sql(queues: [str]) -> sql.Query {
+    let names = sql.list(queues)
+    let open = open_sql(now_sql(.Postgres))
+    sql"SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT DISTINCT j.concurrency_key AS k FROM vein_jobs j WHERE j.queue IN $names AND j.concurrency_key IS NOT NULL AND $open) keys ORDER BY hashtextextended(k, 0)"
+}
+
+priv fn failed_sql(dialect: sql.Dialect, most: u64, after: Option<Id>) -> sql.Query {
+    let floor: i64 = match after {
+        .Some(id) => id.raw,
+        .None => 0,
+    }
+    let count = most.to_i64()
+    sql"SELECT id, queue, payload, attempts, last_error, failed_at FROM vein_jobs WHERE state = 'failed' AND id > $floor ORDER BY id LIMIT $count"
+}
+
+priv fn revive_sql(dialect: sql.Dialect, id: Id) -> sql.Query {
+    let now = now_sql(dialect)
+    let raw = id.raw
+    sql"UPDATE vein_jobs SET state = 'ready', attempts = 0, run_at = $now, lease_until = NULL, last_error = '', failed_at = NULL WHERE id = $raw AND state = 'failed'"
+}
+
+priv fn remove_sql(dialect: sql.Dialect, id: Id) -> sql.Query {
+    let raw = id.raw
+    sql"DELETE FROM vein_jobs WHERE id = $raw AND state = 'failed'"
+}
+
+/// The longest retention `trim_failed` honours, in nanoseconds: about a century, so the cut-off
+/// stays inside a 64-bit integer.
+priv const MAX_RETENTION_NS: i64 = 3153600000000000000
+
+priv fn trim_failed_sql(dialect: sql.Dialect, older_than: std.time.Duration) -> sql.Query {
+    let now = now_sql(dialect)
+    let older_ns: i64 = if older_than.ns < 0 { 0 } else if older_than.ns > MAX_RETENTION_NS { MAX_RETENTION_NS } else { older_than.ns }
+    sql"DELETE FROM vein_jobs WHERE state = 'failed' AND failed_at < $now - $older_ns"
 }
 
 priv fn complete_sql(dialect: sql.Dialect, claim: Claim) -> sql.Query {
@@ -279,6 +409,8 @@ priv fn schema_sqlite() -> str {
         attempts INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL,
         dedup_key TEXT,
+        concurrency_key TEXT,
+        concurrency_limit INTEGER,
         state TEXT NOT NULL DEFAULT 'ready',
         token INTEGER NOT NULL DEFAULT 0,
         lease_until INTEGER,
@@ -289,6 +421,19 @@ priv fn schema_sqlite() -> str {
     );
     CREATE INDEX vein_jobs_claim ON vein_jobs (queue, state, priority, id);
     CREATE UNIQUE INDEX vein_jobs_dedup_key ON vein_jobs (dedup_key) WHERE dedup_key IS NOT NULL;
+    CREATE INDEX vein_jobs_concurrency ON vein_jobs (concurrency_key, state) WHERE concurrency_key IS NOT NULL;
+    CREATE TABLE vein_recurring_runs (
+        task TEXT NOT NULL,
+        fire_at INTEGER NOT NULL,
+        PRIMARY KEY (task, fire_at)
+    );
+    CREATE INDEX vein_recurring_runs_fire_at ON vein_recurring_runs (fire_at);
+    CREATE TABLE vein_job_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payload TEXT NOT NULL,
+        options TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
     """
 }
 
@@ -303,6 +448,8 @@ priv fn schema_postgres() -> str {
         attempts INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL,
         dedup_key TEXT,
+        concurrency_key TEXT,
+        concurrency_limit INTEGER,
         state TEXT NOT NULL DEFAULT 'ready',
         token BIGINT NOT NULL DEFAULT 0,
         lease_until BIGINT,
@@ -313,5 +460,18 @@ priv fn schema_postgres() -> str {
     );
     CREATE INDEX vein_jobs_claim ON vein_jobs (queue, state, priority, id);
     CREATE UNIQUE INDEX vein_jobs_dedup_key ON vein_jobs (dedup_key) WHERE dedup_key IS NOT NULL;
+    CREATE INDEX vein_jobs_concurrency ON vein_jobs (concurrency_key, state) WHERE concurrency_key IS NOT NULL;
+    CREATE TABLE vein_recurring_runs (
+        task TEXT NOT NULL,
+        fire_at BIGINT NOT NULL,
+        PRIMARY KEY (task, fire_at)
+    );
+    CREATE INDEX vein_recurring_runs_fire_at ON vein_recurring_runs (fire_at);
+    CREATE TABLE vein_job_outbox (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        payload TEXT NOT NULL,
+        options TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    );
     """
 }

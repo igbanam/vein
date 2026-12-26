@@ -111,22 +111,168 @@ test "the memory queue claims by priority, then id, on the named queues" {
     }
 }
 
-test "a memory job that fails for good is dropped" {
+test "a memory job that fails for good moves to the failed set" {
     provide { Queue.Memory } {
         Queue.push(Envelope { payload: "{}", options: Options { max_attempts: 1 } })?
         let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
         Queue.retry(got.claim, std.time.seconds(0), "boom")?
         assert Queue.MemoryControl.pending().is_empty()
         assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        assert Queue.failed(10, .None)?[0].reason == "boom"
     }
 }
 
-test "a discarded memory job is dropped" {
+test "a discarded memory job moves to the failed set" {
     provide { Queue.Memory } {
-        Queue.push(named_job("default", 0))?
+        let id = some(Queue.push(named_job("default", 0))?)?
         let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
         Queue.discard(got.claim, "gone")?
         assert Queue.claim(["default"], std.time.seconds(300))? is .None
+        let listed = Queue.failed(10, .None)?
+        assert listed.len() == 1
+        assert listed[0].id == id
+        assert listed[0].job == "ping"
+        assert listed[0].attempts == 1
+        assert listed[0].reason == "gone"
+    }
+}
+
+// Concurrency limits and the failed set (ruling W3-10).
+
+priv fn keyed_job(key: str, limit: u32) -> Envelope {
+    Envelope { payload: "{\"job\":\"ping\"}", options: Options { concurrency: .Some(Concurrency { key: key.clone(), limit }) } }
+}
+
+test "two memory claims on jobs sharing a concurrency key with limit 1 take one" {
+    provide { Queue.Memory } {
+        Queue.push(keyed_job("report-7", 1))?
+        Queue.push(keyed_job("report-7", 1))?
+        let first = Queue.claim(["default"], std.time.seconds(300))?
+        let second = Queue.claim(["default"], std.time.seconds(300))?
+        assert first is .Some(_)
+        assert second is .None
+    }
+}
+
+test "the second memory job of a concurrency key is claimed once the first completes" {
+    provide { Queue.Memory } {
+        Queue.push(keyed_job("k", 1))?
+        let later = some(Queue.push(keyed_job("k", 1))?)?
+        let first = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        Queue.complete(first.claim)?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == later
+    }
+}
+
+test "a memory job held back by its concurrency key does not hold back other jobs" {
+    provide { Queue.Memory } {
+        Queue.push(keyed_job("k", 1))?
+        Queue.push(keyed_job("k", 1))?
+        let free = some(Queue.push(named_job("default", 0))?)?
+        Queue.claim(["default"], std.time.seconds(300))?
+        assert some(Queue.claim(["default"], std.time.seconds(300))?)?.claim.id == free
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+test "a memory concurrency limit of zero holds like a limit of one" {
+    provide { Queue.Memory } {
+        Queue.push(keyed_job("k", 0))?
+        Queue.push(keyed_job("k", 0))?
+        assert Queue.claim(["default"], std.time.seconds(300))? is .Some(_)
+        assert Queue.claim(["default"], std.time.seconds(300))? is .None
+    }
+}
+
+// Pushes a job, claims it and discards it with `reason`.
+priv fn memory_failed(reason: str) -> Id needs { Queue } fails { Error, NotFound } {
+    let id = some(Queue.push(named_job("default", 0))?)?
+    let got = some(Queue.claim(["default"], std.time.seconds(300))?)?
+    Queue.discard(got.claim, reason)?
+    id
+}
+
+test "the memory failed set pages by id after the id it is given, up to the limit" {
+    provide { Queue.Memory } {
+        let first = memory_failed("a")?
+        let second = memory_failed("b")?
+        memory_failed("c")?
+        let page = Queue.failed(1, .Some(first))?
+        assert page.len() == 1
+        assert page[0].id == second
+    }
+}
+
+test "the memory failed set never answers more than a hundred jobs" {
+    provide { Queue.Memory } {
+        for _ in 0..101 {
+            memory_failed("x")?
+        }
+        assert Queue.failed(1000, .None)?.len() == 100
+    }
+}
+
+test "a revived memory job is ready again with its attempts at zero" {
+    provide { Queue.Memory } {
+        let id = memory_failed("boom")?
+        assert Queue.revive(id)?
+        let again = some(Queue.claim(["default"], std.time.seconds(300))?)?
+        assert again.claim.id == id
+        assert again.attempt == 1
+        assert Queue.failed(10, .None)?.is_empty()
+    }
+}
+
+test "revive and remove answer false for a memory job that is not failed" {
+    provide { Queue.Memory } {
+        let ready = some(Queue.push(named_job("default", 0))?)?
+        assert !Queue.revive(ready)?
+        assert !Queue.remove(ready)?
+        assert Queue.MemoryControl.pending().len() == 1
+    }
+}
+
+test "remove deletes a failed memory job" {
+    provide { Queue.Memory } {
+        let id = memory_failed("boom")?
+        assert Queue.remove(id)?
+        assert Queue.failed(10, .None)?.is_empty()
+        assert !Queue.revive(id)?
+    }
+}
+
+test "the memory queue trims every failed job for a retention of zero and none otherwise" {
+    provide { Queue.Memory } {
+        memory_failed("a")?
+        memory_failed("b")?
+        assert Queue.trim_failed(std.time.seconds(60))? == 0
+        assert Queue.trim_failed(std.time.seconds(0))? == 2
+        assert Queue.failed(10, .None)?.is_empty()
+    }
+}
+
+test "the null queue lists no failed jobs and revives, removes and trims nothing" {
+    provide { Queue.Null } {
+        assert Queue.failed(10, .None)?.is_empty()
+        assert !Queue.revive(Id { raw: 1 })?
+        assert !Queue.remove(Id { raw: 1 })?
+        assert Queue.trim_failed(std.time.seconds(0))? == 0
+    }
+}
+
+test "enqueue refuses a concurrency key over 255 bytes" {
+    provide { Queue.Memory, std.Log.Null } {
+        let long = "k".repeat(256)
+        let failed = (try enqueue(named_ping(), Options { concurrency: .Some(Concurrency { key: long }) })).err()
+        assert failed is .Some(.Failed { message: "concurrency key too long" })
+    }
+}
+
+test "enqueue refuses a concurrency limit that does not fit an int4" {
+    provide { Queue.Memory, std.Log.Null } {
+        let too_big: u32 = 2147483648
+        let failed = (try enqueue(named_ping(), Options { concurrency: .Some(Concurrency { key: "k", limit: too_big }) })).err()
+        assert failed is .Some(.Failed { message: "concurrency limit too large" })
     }
 }
 
@@ -173,7 +319,7 @@ test "a discarded memory job frees its key" {
     }
 }
 
-test "a memory job claimed past its attempts is dropped and the claim goes on" {
+test "a memory job claimed past its attempts is failed and the claim goes on" {
     let spent = Posted {
         id: 1,
         envelope: Envelope { payload: "{}", options: Options { max_attempts: 1, key: .Some("k") } },
@@ -182,13 +328,14 @@ test "a memory job claimed past its attempts is dropped and the claim goes on" {
         attempts: 1,
         cursor: .None,
         lapsed: true,
+        reason: "",
     }
-    let live = Posted { id: 2, envelope: Envelope { payload: "{}", options: Options {} }, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false }
+    let live = Posted { id: 2, envelope: Envelope { payload: "{}", options: Options {} }, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false, reason: "" }
     let board = Board { next_id: 3, jobs: [spent, live] }
     let got = board_claim(mut board, ["default"])
     assert got is .Some(_)
     assert (got ?? Claimed { claim: Claim { id: Id { raw: 0 }, token: 0 }, payload: "", attempt: 0, cursor: .None }).claim.id == Id { raw: 2 }
-    assert board.jobs.len() == 1
+    assert board_failed(board, 10, .None)[0].reason == "lease expired"
 }
 
 test "a memory job claimed past its attempts with nothing behind it answers none" {
@@ -200,8 +347,9 @@ test "a memory job claimed past its attempts with nothing behind it answers none
         attempts: 1,
         cursor: .None,
         lapsed: true,
+        reason: "",
     }
     let board = Board { next_id: 2, jobs: [spent] }
     assert board_claim(mut board, ["default"]) is .None
-    assert board.jobs.is_empty()
+    assert board_failed(board, 10, .None).len() == 1
 }

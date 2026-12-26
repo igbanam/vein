@@ -1,0 +1,223 @@
+namespace vein.job
+
+// One scheduler pass (PF-13): for each task, the latest cron fire time that came since the
+// scheduler last looked is recorded in `vein_recurring_runs` and, only when this scheduler's row
+// went in, pushed. Two schedulers on one database compute the same fire time (the cron grid), so
+// the run row's primary key lets one of them push it. Times are UTC nanoseconds.
+//
+// The run row is committed before the push: a `Queue` layer binds the database where it is
+// provided, so the push cannot join a transaction this pass opens (a `Queue.Db` over the same
+// SQLite database answers `Busy` inside it). A push that fails deletes the row again, so a later
+// pass pushes that fire time; a scheduler that stops between the row and the push loses that one
+// fire time. A fire time is therefore pushed at most once.
+
+/// One scheduler's view of its tasks: each task's parsed cron and the fire time it last handled.
+priv struct Plan {
+    priv tasks: Vec<Recurring>
+    priv crons: Vec<schedule.CronSchedule>
+    priv last: Vec<i64>
+    /// When this scheduler last trimmed, or `None` before its first pass.
+    priv trimmed_at: Option<i64>
+}
+
+/// How often a scheduler trims failed jobs and old run records: an hour.
+priv const TRIM_EVERY_NS: i64 = 3600000000000
+
+/// The most cron steps one search for the latest fire time walks.
+priv const MAX_CRON_STEPS: u64 = 10000
+
+/// The windows before now searched for the latest fire time, smallest first: a second, a minute,
+/// an hour, a day, a week, 31 days, 366 days.
+priv const WINDOWS_NS: [i64; 7] = [1000000000, 60000000000, 3600000000000, 86400000000000, 604800000000000, 2678400000000000, 31622400000000000]
+
+/// The plan for `tasks`, starting at `now_ns`: fire times at or before it are never pushed. A
+/// cron that does not parse fails `Failed`.
+priv fn plan_of(tasks: [Recurring], now_ns: i64) -> Plan fails { Error } {
+    let crons: Vec<schedule.CronSchedule> = []
+    let last: Vec<i64> = []
+    for task in tasks {
+        let cron = schedule.CronSchedule.parse(task.cron) catch {
+            _ => fail Error.Failed { message: "recurring task ${shown_key(task.name)}: cron does not parse" },
+        }
+        crons.push(cron)
+        last.push(now_ns)
+    }
+    Plan { tasks: tasks.to_vec(), crons, last, trimmed_at: .None }
+}
+
+/// One pass at `now_ns`: pushes each task's latest due fire time once across schedulers, then,
+/// on the first pass and hourly after, trims failed jobs older than `config.failed_retention`
+/// and run records older than `config.runs_retention`.
+///
+/// A task whose fire time fails (the run row or the push) is logged at `Warn` on `vein.job` (task
+/// and fire time, never the payload) and keeps its last-handled time, so the next pass tries it
+/// again; the other tasks still run, and the pass then fails with the first error.
+priv fn schedule_pass(mut plan: Plan, now_ns: i64, config: ScheduleConfig) needs { Queue, sql.Db, std.Log } fails { Error } {
+    let first_error: Option<Error> = .None
+    for i in 0..plan.tasks.len() {
+        let .Some(cron) = plan.crons.get_view(i) else {
+            continue
+        }
+        let after = plan.last.get_cloned(i) ?? now_ns
+        let .Some(fire) = latest_fire(cron, after, now_ns) else {
+            continue
+        }
+        let .Some(task) = plan.tasks.get_view(i) else {
+            continue
+        }
+        // Advanced only once the fire time is handled: after a failed push the next pass of this
+        // scheduler tries it again.
+        match try fire_task(task, fire) {
+            .Ok(_) => plan.last = with_at(plan.last, i, fire),
+            .Err(e) => {
+                warn_fire(task.name, fire)
+                if first_error is .None {
+                    first_error = .Some(e)
+                }
+            },
+        }
+    }
+    let due = match plan.trimmed_at {
+        .Some(t) => now_ns.saturating_sub(t) >= TRIM_EVERY_NS,
+        .None => true,
+    }
+    if due {
+        // A trim that fails is logged and tried again on the next pass.
+        let trimmed = try {
+            let _ = Queue.trim_failed(config.failed_retention)?
+            trim_runs(now_ns.saturating_sub(retention_ns(config.runs_retention)))?
+        }
+        match trimmed {
+            .Ok(_) => plan.trimmed_at = .Some(now_ns),
+            .Err(e) => {
+                std.Log.log(.Warn, "vein.job", "recurring trim failed", [])
+                if first_error is .None {
+                    first_error = .Some(e)
+                }
+            },
+        }
+    }
+    if first_error is .Some(e) {
+        fail e
+    }
+}
+
+/// Logs a fire time whose run row or push failed: task and fire time, never the payload.
+priv fn warn_fire(task: str, fire: i64) needs { std.Log } {
+    std.Log.log(.Warn, "vein.job", "recurring task not pushed; retried next pass", [
+        .Str("task", shown_key(task)),
+        .Str("fire_at", std.time.format_rfc3339(std.time.Timestamp { ns: fire })),
+    ])
+}
+
+/// `values` with the element at `i` replaced by `v`.
+priv fn with_at(values: Vec<i64>, i: u64, v: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for j in 0..values.len() {
+        out.push(if j == i { v } else { values.get_cloned(j) ?? 0 })
+    }
+    out
+}
+
+/// A retention in nanoseconds, held between zero and about a century.
+priv fn retention_ns(d: std.time.Duration) -> i64 {
+    if d.ns < 0 { 0 } else if d.ns > MAX_RETENTION_NS { MAX_RETENTION_NS } else { d.ns }
+}
+
+/// Records fire time `fire` of `task` and pushes its job when this scheduler recorded it first.
+/// A push that fails removes the record again and the failure passes through.
+priv fn fire_task(task: Recurring, fire: i64) needs { Queue, sql.Db, std.Log } fails { Error } {
+    if !record_run(task.name, fire)? {
+        log_fire(task.name, fire, "already pushed")
+        return
+    }
+    let pushed = match try Queue.push(Envelope { payload: task.payload.clone(), options: task.options.clone() }) {
+        .Ok(id) => id,
+        .Err(e) => {
+            if (try forget_run(task.name, fire)).is_err() {
+                log_fire(task.name, fire, "push failed; run record kept")
+            }
+            fail e
+        },
+    }
+    log_fire(task.name, fire, if pushed is .Some(_) { "pushed" } else { "key held" })
+}
+
+/// The latest fire time of `cron` after `after` and at or before `now`, or `None`. The answer is
+/// the latest fire time at or before `now` whenever one lies after `after`, whatever `after` is,
+/// so schedulers that started at different times agree on it.
+priv fn latest_fire(cron: schedule.CronSchedule, after: i64, now: i64) -> Option<i64> {
+    let .Some(first) = cron.next_after_utc(after) else {
+        return .None
+    }
+    if first > now {
+        return .None
+    }
+    for w in WINDOWS_NS {
+        let from = now.saturating_sub(w)
+        if from <= after {
+            break
+        }
+        if cron.next_after_utc(from) is .Some(t) && t <= now {
+            return .Some(walk_to(cron, t, now))
+        }
+    }
+    .Some(walk_to(cron, first, now))
+}
+
+/// From fire time `t`, the last fire time at or before `now`, walking at most `MAX_CRON_STEPS`.
+priv fn walk_to(cron: schedule.CronSchedule, t: i64, now: i64) -> i64 {
+    let at = t
+    for _ in 0..MAX_CRON_STEPS {
+        match cron.next_after_utc(at) {
+            .Some(n) if n <= now => at = n,
+            _ => break,
+        }
+    }
+    at
+}
+
+@derive(sql.Row)
+priv struct RunRow {
+    priv task: str
+}
+
+/// Records fire time `fire` of `task`; whether this call recorded it (false when another
+/// scheduler already had).
+priv fn record_run(task: str, fire: i64) -> bool needs { sql.Db } fails { Error } {
+    let row: Option<RunRow> = match try record_run_sql(task, fire).returning_opt<RunRow>() {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    row is .Some(_)
+}
+
+/// Removes the record of fire time `fire` of `task`.
+priv fn forget_run(task: str, fire: i64) needs { sql.Db } fails { Error } {
+    let name = task.clone()
+    match try sql"DELETE FROM vein_recurring_runs WHERE task = $name AND fire_at = $fire".exec() {
+        .Ok(_) => {},
+        .Err(e) => fail .Database(e),
+    }
+}
+
+/// Deletes run records of fire times before `cutoff`.
+priv fn trim_runs(cutoff: i64) needs { sql.Db } fails { Error } {
+    match try sql"DELETE FROM vein_recurring_runs WHERE fire_at < $cutoff".exec() {
+        .Ok(_) => {},
+        .Err(e) => fail .Database(e),
+    }
+}
+
+priv fn record_run_sql(task: str, fire: i64) -> sql.Query {
+    let name = task.clone()
+    sql"INSERT INTO vein_recurring_runs (task, fire_at) VALUES ($name, $fire) ON CONFLICT DO NOTHING RETURNING task"
+}
+
+priv fn log_fire(task: str, fire: i64, outcome: str) needs { std.Log } {
+    std.Log.log(.Info, "vein.job.schedule", "recurring task fired", [
+        .Str("task", shown_key(task)),
+        .Str("fire_at", std.time.format_rfc3339(std.time.Timestamp { ns: fire })),
+        .Str("outcome", outcome),
+    ])
+}

@@ -2,8 +2,13 @@ namespace vein.job
 
 /// The test double: jobs kept in memory, for `Queue.MemoryControl` and `vein.testing.run_jobs`.
 /// Each `provide` starts empty. Every job is ready at once (`run_at` is ignored) and a lease never
-/// lapses (`lease` is ignored, so the one-second to 24-hour bounds of `Queue.Db` do not apply); the fencing-token rules are those of `Queue.Db`; a job that fails
-/// for good, or is discarded, is dropped.
+/// lapses (`lease` is ignored, so the one-second to 24-hour bounds of `Queue.Db` do not apply); the
+/// fencing-token and concurrency rules are those of `Queue.Db`. A job that fails for good, or is
+/// discarded, moves to the failed set and frees its key, as in `Queue.Db`.
+///
+/// The memory queue has no clock: a failed job's `failed_at` is the Unix epoch, and `trim_failed`
+/// counts every failed job as failed just now, so it removes them all for a retention of zero or
+/// less and none otherwise.
 pub layer Queue.Memory: Queue, Queue.MemoryControl {
     let board: Shared<Mutex<Board>> = Shared.new_mutex(Board { next_id: 1, jobs: [] })
 
@@ -22,13 +27,13 @@ pub layer Queue.Memory: Queue, Queue.MemoryControl {
     }
 
     fn retry(claim: Claim, after: std.time.Duration, reason: str) fails { Error } {
-        if !(board.with_mutex { b => board_retry(mut b, claim) }) {
+        if !(board.with_mutex { b => board_retry(mut b, claim, reason) }) {
             fail .LeaseLost
         }
     }
 
     fn discard(claim: Claim, reason: str) fails { Error } {
-        if !(board.with_mutex { b => board_complete(mut b, claim) }) {
+        if !(board.with_mutex { b => board_fail(mut b, claim, reason) }) {
             fail .LeaseLost
         }
     }
@@ -45,28 +50,20 @@ pub layer Queue.Memory: Queue, Queue.MemoryControl {
         }
     }
 
-    // pending: WP-35
     fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } {
-        assert false
-        []
+        board.with_mutex { b => board_failed(b, limit, after) }
     }
 
-    // pending: WP-35
     fn revive(id: Id) -> bool fails { Error } {
-        assert false
-        false
+        board.with_mutex { b => board_revive(mut b, id) }
     }
 
-    // pending: WP-35
     fn remove(id: Id) -> bool fails { Error } {
-        assert false
-        false
+        board.with_mutex { b => board_remove(mut b, id) }
     }
 
-    // pending: WP-35
     fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } {
-        assert false
-        0
+        board.with_mutex { b => board_trim(mut b, older_than) }
     }
 
     fn pending() -> Vec<Envelope> {
@@ -82,6 +79,7 @@ pub layer Queue.Memory: Queue, Queue.MemoryControl {
 priv enum Phase {
     Ready,
     Claimed,
+    Failed,
 }
 
 /// One job on the board.
@@ -92,9 +90,11 @@ priv struct Posted {
     priv token: i64
     priv attempts: u32
     priv cursor: Option<Vec<u8>>
-    /// Whether its lease ran out. The memory queue never sets it; the claim model test does,
+    /// Whether its lease ran out. The memory queue never sets it; the claim model tests do,
     /// to stand for a lease that lapsed.
     priv lapsed: bool
+    /// Why it failed, once it has.
+    priv reason: str
 }
 
 /// The jobs of one `Queue.Memory`, in push order (so in id order).
@@ -103,24 +103,33 @@ priv struct Board {
     priv jobs: Vec<Posted>
 }
 
+/// The most failed jobs one `failed` call answers (ruling W3-10).
+priv const FAILED_PAGE: u64 = 100
+
 priv fn board_push(mut b: Board, move job: Envelope) -> Option<Id> {
     if job.options.key is .Some(key) {
         for p in b.jobs {
-            if p.envelope.options.key == .Some(key.clone()) {
+            if p.phase != .Failed && p.envelope.options.key == .Some(key.clone()) {
                 return .None
             }
         }
     }
     let id = b.next_id
     b.next_id = id.saturating_add(1)
-    b.jobs.push(Posted { id, envelope: job, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false })
+    b.jobs.push(Posted { id, envelope: job, phase: .Ready, token: 0, attempts: 0, cursor: .None, lapsed: false, reason: "" })
     .Some(Id { raw: id })
 }
 
-/// Whether `p` may be claimed now on `queues`.
-priv fn claimable(p: Posted, queues: [str]) -> bool {
+/// The limit a concurrency setting holds to: zero is stored as one, as `Queue.Db` stores it.
+priv fn limit_of(c: Concurrency) -> u64 {
+    if c.limit == 0 { 1 } else { c.limit.to_u64() }
+}
+
+/// Whether `p` may be claimed now on `queues`: it is ready (or its lease lapsed), on one of
+/// `queues`, and fewer than its concurrency limit of the jobs sharing its key hold a live claim.
+priv fn claimable(b: Board, p: Posted, queues: [str]) -> bool {
     let open = p.phase == .Ready || (p.phase == .Claimed && p.lapsed)
-    if !open {
+    if !open || held_back(b, p) {
         return false
     }
     for q in queues {
@@ -131,8 +140,23 @@ priv fn claimable(p: Posted, queues: [str]) -> bool {
     false
 }
 
-/// Claims the next job; a job claimed past its attempts is dropped (the database fails it as
-/// `lease expired`) and the claim goes on to the next. Each turn drops one job, so the loop ends.
+/// Whether the jobs sharing `p`'s concurrency key already hold its limit of live claims.
+priv fn held_back(b: Board, p: Posted) -> bool {
+    let .Some(c) = p.envelope.options.concurrency else {
+        return false
+    }
+    let live: u64 = 0
+    for other in b.jobs {
+        if other.phase == .Claimed && !other.lapsed && other.envelope.options.concurrency is .Some(oc) && oc.key == c.key {
+            live += 1
+        }
+    }
+    live >= limit_of(c)
+}
+
+/// Claims the next job; a job claimed past its attempts is failed (`lease expired`, as the
+/// database fails it) and the claim goes on to the next. Each turn fails one job, so the loop
+/// ends.
 priv fn board_claim(mut b: Board, queues: [str]) -> Option<Claimed> {
     loop {
         let .Some(got) = claim_next(mut b, queues) else {
@@ -142,7 +166,7 @@ priv fn board_claim(mut b: Board, queues: [str]) -> Option<Claimed> {
         if !spent {
             return .Some(got)
         }
-        let _ = board_complete(mut b, got.claim)
+        let _ = board_fail(mut b, got.claim, LEASE_EXPIRED)
     }
 }
 
@@ -153,7 +177,7 @@ priv fn claim_next(mut b: Board, queues: [str]) -> Option<Claimed> {
         let .Some(p) = b.jobs.get_view(i) else {
             continue
         }
-        if claimable(p, queues) && (best is .None || p.envelope.options.priority < best_priority) {
+        if claimable(b, p, queues) && (best is .None || p.envelope.options.priority < best_priority) {
             best = .Some(i)
             best_priority = p.envelope.options.priority
         }
@@ -198,29 +222,54 @@ priv fn board_holds(b: Board, claim: Claim) -> bool {
     held(b, claim) is .Some(_)
 }
 
-/// Removes the job `claim` holds: it finished, or it failed for good.
+/// Removes the job with id `id` from the board.
+priv fn drop_job(mut b: Board, id: i64) {
+    let kept: Vec<Posted> = []
+    for p in b.jobs {
+        if p.id != id {
+            kept.push(p.clone())
+        }
+    }
+    b.jobs = kept
+}
+
+/// Removes the job `claim` holds: it finished.
 priv fn board_complete(mut b: Board, claim: Claim) -> bool {
-    let .Some(i) = held(b, claim) else {
+    let .Some(_) = held(b, claim) else {
+        return false
+    }
+    drop_job(mut b, claim.id.raw)
+    true
+}
+
+/// Moves the job `claim` holds to the failed set with `reason`, freeing its key.
+priv fn board_fail(mut b: Board, claim: Claim, reason: str) -> bool {
+    let .Some(_) = held(b, claim) else {
         return false
     }
     let kept: Vec<Posted> = []
-    for j in 0..b.jobs.len() {
-        if j != i && b.jobs.get_cloned(j) is .Some(p) {
-            kept.push(p)
+    for p in b.jobs {
+        let job = p.clone()
+        if job.id == claim.id.raw {
+            job.phase = .Failed
+            job.lapsed = false
+            job.reason = cut_reason(reason).clone()
+            job.envelope.options.key = .None
         }
+        kept.push(job)
     }
     b.jobs = kept
     true
 }
 
-/// Makes the job `claim` holds ready again while attempts remain, else drops it.
-priv fn board_retry(mut b: Board, claim: Claim) -> bool {
+/// Makes the job `claim` holds ready again while attempts remain, else fails it.
+priv fn board_retry(mut b: Board, claim: Claim, reason: str) -> bool {
     let .Some(i) = held(b, claim) else {
         return false
     }
     let spent = b.jobs.get_view(i) is .Some(p) && p.attempts >= p.envelope.options.max_attempts
     if spent {
-        return board_complete(mut b, claim)
+        return board_fail(mut b, claim, reason)
     }
     for job in mut b.jobs {
         if job.id == claim.id.raw {
@@ -231,7 +280,7 @@ priv fn board_retry(mut b: Board, claim: Claim) -> bool {
 }
 
 priv fn board_checkpoint(mut b: Board, claim: Claim, cursor: [u8]) -> bool {
-    let .Some(i) = held(b, claim) else {
+    let .Some(_) = held(b, claim) else {
         return false
     }
     for job in mut b.jobs {
@@ -250,4 +299,75 @@ priv fn board_pending(b: Board) -> Vec<Envelope> {
         }
     }
     out
+}
+
+/// Up to `limit` (at most 100) failed jobs with an id above `after`, in id order.
+priv fn board_failed(b: Board, limit: u64, after: Option<Id>) -> Vec<Failed> {
+    let floor: i64 = match after {
+        .Some(id) => id.raw,
+        .None => 0,
+    }
+    let most = if limit < FAILED_PAGE { limit } else { FAILED_PAGE }
+    let out: Vec<Failed> = []
+    for p in b.jobs {
+        if out.len() >= most {
+            break
+        }
+        if p.phase == .Failed && p.id > floor {
+            out.push(Failed {
+                id: Id { raw: p.id },
+                queue: p.envelope.options.queue.clone(),
+                job: job_name(p.envelope.payload),
+                attempts: p.attempts,
+                reason: p.reason.clone(),
+                failed_at: std.time.Timestamp { ns: 0 },
+            })
+        }
+    }
+    out
+}
+
+/// Makes failed job `id` ready with its attempts at zero.
+priv fn board_revive(mut b: Board, id: Id) -> bool {
+    for job in mut b.jobs {
+        if job.id == id.raw && job.phase == .Failed {
+            job.phase = .Ready
+            job.attempts = 0
+            job.reason = ""
+            return true
+        }
+    }
+    false
+}
+
+/// Deletes failed job `id`.
+priv fn board_remove(mut b: Board, id: Id) -> bool {
+    let found: bool = false
+    for p in b.jobs {
+        if p.id == id.raw && p.phase == .Failed {
+            found = true
+        }
+    }
+    if found {
+        drop_job(mut b, id.raw)
+    }
+    found
+}
+
+/// Deletes every failed job when `older_than` is zero or less (each counts as failed just now).
+priv fn board_trim(mut b: Board, older_than: std.time.Duration) -> u64 {
+    if older_than.ns > 0 {
+        return 0
+    }
+    let kept: Vec<Posted> = []
+    let trimmed: u64 = 0
+    for p in b.jobs {
+        if p.phase == .Failed {
+            trimmed += 1
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    b.jobs = kept
+    trimmed
 }
