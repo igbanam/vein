@@ -1,0 +1,319 @@
+namespace vein.cable.pg
+
+/// Pub/sub on PostgreSQL: `PubSub.Db`'s table (`vein_cable_messages`, `vein.cable.schema_sql`)
+/// with `LISTEN`/`NOTIFY` to tell readers which topics changed (W3-6, PF-11, PF-12).
+///
+/// Guarantees:
+/// - `publish` stores the message with `vein.cable.store_message` inside one transaction that
+///   first takes a transaction-scoped advisory lock for the topic (`pg_advisory_xact_lock`), so
+///   per topic the ids commit in id order and a reader never skips a message committed after a
+///   higher id it already read (the gap `PubSub.Db` documents). After the commit it sends
+///   `NOTIFY <config.channel>, '<topic>'` through `sql.pg.Pg.notify`. Every 100th publish of this
+///   layer trims as `PubSub.Db` does; if the transaction then fails (on PostgreSQL a failed trim
+///   aborts it), the message is stored once more without the trim (lead ruling 34a-trim).
+/// - A topic past 512 bytes (so every topic over 7,000 bytes; `NOTIFY`'s payload limit is 8,000)
+///   or a payload past 64 KiB fails `TooLarge` and stores and sends nothing. A failed transaction fails
+///   `Backend` and sends no notification. A failed `NOTIFY` logs `Warn` on `vein.cable` (`op:
+///   "notify"`) and the publish still succeeds: the message is stored, and readers find it by
+///   the sweep below.
+/// - `poll` and `head` read with `vein.cable.read_messages` and `newest_message_id`: at most 100
+///   messages after the cursor, in id order, and the id of the last one; `head` is the newest id.
+/// - Notifications only mark topics dirty; a lost notification delays a message, never loses it.
+///   `poll` first takes, without waiting, at most 1,000 notifications the listening connection
+///   already received, then reads the table only when the topic is new to this layer, was
+///   notified, is asked for from behind what this layer read, was last read a second or more ago
+///   (the sweep), or nothing listens. Otherwise it answers the cursor without a query, so a quiet
+///   topic costs one query a second instead of one per tick (lead ruling 34a-cost).
+/// - Listening uses one connection leased from `pool` for the layer's lifetime (`LISTEN
+///   <config.channel>`), opened by the first `poll` or `head`. When it cannot be opened, or is
+///   lost, every `poll` reads the table (as `PubSub.Db`). A failed attempt logs `Warn` (`op:
+///   "listen"`) and the next waits 5 seconds after the failed one returned, doubling after each
+///   further failure up to 60 seconds, and back to 5 once listening works (lead ruling
+///   34c-relisten). A lost connection is tried again at once. Before acquiring, the layer reads
+///   `sql.pg.Pool.stats`: with no idle connection and every slot out it does not acquire (that
+///   would wait out the pool's acquire timeout) and counts the attempt as failed. A lost
+///   connection, more than 1,000 waiting notifications or notifications the connection dropped
+///   make every topic read again. The lease is discarded, never returned to the pool, when the
+///   `provide` ends.
+/// - Logs name a topic by its first 64 bytes, every byte outside printable ASCII as `?`.
+///
+/// Give it its own pool. The listening connection is held for the layer's lifetime, and an attempt
+/// to open it runs inside a `poll` (the server tick), so pass `PubSub.Pg` a small pool of its own
+/// (`max_size: 1`, a short `connect_timeout` in its `pg.Config`), not the app's request pool.
+///
+/// Waits (a known limit, for WP-3A to measure): when PostgreSQL is down or unreachable, one
+/// attempt per back-off window still waits for the connect to fail, up to the pool's connect
+/// limit, inside that tick. Notification payloads are only compared with topics this layer
+/// already reads; they never add one. One poller: notifications are read by one caller at a time
+/// (`pump`); a concurrent caller takes none that time.
+pub layer vein.cable.PubSub.Pg(config: Config, pool: sql.pg.Pool): vein.cable.PubSub needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    let board: Shared<Mutex<Board>> = Shared.new_mutex(new_board())
+    let slot: Shared<Mutex<Option<sql.pg.Lease>>> = Shared.new_mutex(.None)
+    defer hang_up(move slot, pool)
+
+    fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } {
+        live_publish(slot, pool, board, config, topic, payload)?
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { vein.cable.Error } {
+        live_poll(slot, pool, board, config, topic, cursor, mut out)?
+    }
+
+    fn head(topic: str) -> u64 fails { vein.cable.Error } {
+        live_head(slot, pool, board, config, topic)?
+    }
+}
+
+/// The longest topic and the largest payload `vein.cable` stores (contracts 20). Checked before
+/// the transaction, so an oversize message is `TooLarge`, not `Backend`. The topic limit also
+/// keeps every `NOTIFY` payload far under PostgreSQL's 8,000 bytes (W3-6's 7,000-byte rule).
+priv const TOPIC_MAX: u64 = 512
+priv const PAYLOAD_MAX: u64 = 65_536
+
+/// How often a publish also trims: every 100th (W3-6, contracts 20).
+priv const TRIM_EVERY: u64 = 100
+
+/// The most messages one read answers (W3-6).
+priv const POLL_LIMIT: u64 = 100
+
+/// How long a topic with no notification is trusted before it is read again: one second.
+priv const SWEEP_NS: u64 = 1_000_000_000
+
+/// How long after a failed attempt finished listening is tried again: five seconds, doubling
+/// after each further failure up to sixty, back to five once listening works (lead ruling
+/// 34c-relisten).
+priv const RELISTEN_NS: u64 = 5_000_000_000
+priv const RELISTEN_MAX_NS: u64 = 60_000_000_000
+
+/// The most bytes of a topic a log line shows.
+priv const LOGGED_TOPIC_MAX: u64 = 64
+
+/// The most notifications one `poll` takes; past it every topic is read again.
+priv const NOTES_PER_POLL: u64 = 1_000
+
+/// The most topics this layer remembers; a topic past it is read on every `poll`.
+priv const TRACKED_MAX: u64 = 10_000
+
+/// The high 32 bits of every advisory lock key this layer takes: `vein` in ASCII.
+priv const LOCK_CLASS: i64 = 1_986_357_614
+
+/// What this layer knows about one topic.
+@derive(Copy, Eq)
+priv struct Mark {
+    /// A notification arrived since the last read, or the last read filled a page.
+    priv dirty: bool
+    /// The highest id known to exist for the topic, as of `read_at`.
+    priv known: u64
+    /// `std.sys.Clock.now` of the last read.
+    priv read_at: u64
+}
+
+/// The state of one `PubSub.Pg`.
+priv struct Board {
+    priv publishes: u64
+    priv listening: bool
+    /// `std.sys.Clock.now` when the last failed attempt to listen finished, if any since
+    /// listening last worked or was lost.
+    priv tried_at: Option<u64>
+    /// How long after `tried_at` the next attempt waits.
+    priv wait_ns: u64
+    /// The listening connection's dropped-notification count when last looked at.
+    priv dropped: u64
+    priv topics: Map<str, Mark>
+}
+
+priv fn new_board() -> Board {
+    Board { publishes: 0, listening: false, tried_at: .None, wait_ns: RELISTEN_NS, dropped: 0, topics: Map.new() }
+}
+
+/// The advisory lock key of `topic`: `LOCK_CLASS` in the high 32 bits and the topic's 32-bit
+/// FNV-1a hash in the low ones. Two topics with one hash share a lock, which only serializes them.
+priv fn lock_key(topic: str) -> i64 {
+    let h: u64 = 2_166_136_261
+    for b in std.bytes.of_str(topic) {
+        h = ((h ^ b.to_u64()) * 16_777_619) & 0xFFFF_FFFF
+    }
+    LOCK_CLASS * 4_294_967_296 + h.to_i64()
+}
+
+priv fn lock_sql(key: i64) -> sql.Query {
+    sql"SELECT pg_advisory_xact_lock($key)"
+}
+
+/// Logs a failed `op` at `Warn` on `vein.cable`.
+priv fn warn(op: str, topic: str) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "cable backend failed", [.Str("op", op), .Str("store", "pg"), .Str("topic", logged_topic(topic))])
+}
+
+/// Stores one message inside a transaction holding the topic's advisory lock; any failure is a
+/// `sql.Error`, read as `Backend` by the caller.
+priv fn store_in_order(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let key = lock_key(topic)
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } {
+            let _ = lock_sql(key).exec()?
+            vein.cable.store_message(topic, payload, publishes) catch {
+                _ => fail sql.Error.Internal,
+            }
+        }
+    }?
+}
+
+/// `PubSub.publish` over a `Wire`.
+priv fn wire_publish(board: Shared<Mutex<Board>>, config: Config, topic: str, payload: [u8]) needs { Wire, sql.Db, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    if topic.len() > TOPIC_MAX || payload.len() > PAYLOAD_MAX {
+        fail .TooLarge
+    }
+    let count = board.with_mutex { b =>
+        b.publishes = std.u64.saturating_add(b.publishes, 1)
+        b.publishes
+    }
+    if (try store_in_order(topic, payload, count)).is_err() {
+        if count % TRIM_EVERY != 0 { fail .Backend }
+        // The trim ran inside the transaction; on PostgreSQL its failure aborts the transaction,
+        // so the message is stored once more without it (34a-trim). Nothing was committed.
+        if (try store_in_order(topic, payload, 0)).is_err() { fail .Backend }
+    }
+    if (try Wire.notify(config.channel, topic)).is_err() {
+        warn("notify", topic)
+    }
+}
+
+/// True when listening should be tried at `now`.
+priv fn relisten_due(b: Board, now: u64) -> bool {
+    match b.tried_at {
+        .None => true,
+        .Some(at) => std.u64.saturating_sub(now, at) >= b.wait_ns,
+    }
+}
+
+/// Records a failed attempt to listen that finished at `now`: the next waits five seconds after
+/// a first failure, else twice the last wait, at most sixty.
+priv fn listen_failed(mut b: Board, now: u64) {
+    if b.tried_at is .Some(_) {
+        b.wait_ns = std.num.min<u64>(std.u64.saturating_mul(b.wait_ns, 2), RELISTEN_MAX_NS)
+    } else {
+        b.wait_ns = RELISTEN_NS
+    }
+    b.tried_at = .Some(now)
+}
+
+/// `topic` as a log field: at most 64 bytes, every byte outside printable ASCII as `?`.
+priv fn logged_topic(topic: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(topic) {
+        if out.len() >= LOGGED_TOPIC_MAX { break }
+        out.push_byte(if b >= 0x20 && b <= 0x7E { b } else { '?' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Applies what one `poll` took from the listening connection: `notes` mark the topics they name
+/// dirty (only topics already known; a note never adds one); `lost` stops listening; `flooded`
+/// (the per-poll cap was reached) or a changed `dropped` count makes every topic unknown, so each
+/// is read again.
+priv fn take_notes(mut b: Board, notes: [Note], channel: str, lost: bool, flooded: bool, dropped: u64) {
+    if lost || flooded || dropped != b.dropped {
+        b.topics.clear()
+        b.dropped = dropped
+        if lost {
+            b.listening = false
+            b.tried_at = .None
+        }
+        return
+    }
+    for n in notes {
+        if n.channel != channel { continue }
+        let marked: Option<Mark> = match b.topics.get_view(n.payload) {
+            .Some(m) => .Some(Mark { dirty: true, known: m.known, read_at: m.read_at }),
+            .None => .None,
+        }
+        if marked is .Some(m) { b.topics.insert(n.payload.clone(), m) }
+    }
+}
+
+/// True when `poll(topic, cursor)` must read the table at `now`.
+priv fn must_read(b: Board, topic: str, cursor: u64, now: u64) -> bool {
+    if !b.listening { return true }
+    match b.topics.get_view(topic) {
+        .None => true,
+        .Some(m) => m.dirty || cursor < m.known || std.u64.saturating_sub(now, m.read_at) >= SWEEP_NS,
+    }
+}
+
+/// Records a read of `topic` at `now` that answered `next`; `full` when it filled a page (more
+/// may wait, so the topic stays dirty).
+priv fn record_read(mut b: Board, topic: str, next: u64, full: bool, now: u64) {
+    let known: u64 = match b.topics.get_view(topic) {
+        .Some(m) => std.num.max<u64>(m.known, next),
+        .None => {
+            if b.topics.len() >= TRACKED_MAX { return }
+            next
+        },
+    }
+    b.topics.insert(topic.clone(), Mark { dirty: full, known, read_at: now })
+}
+
+/// Takes what the listening connection received (or tries to listen), and applies it.
+priv fn refresh(board: Shared<Mutex<Board>>, config: Config) needs { Wire, std.sys.Clock, std.Log } {
+    let now = std.sys.Clock.now()
+    let (listening, due) = board.with_mutex { b => (b.listening, relisten_due(b, now)) }
+    if !listening {
+        if !due { return }
+        // An exhausted pool would make `acquire` wait out its timeout inside the tick: skip
+        // the attempt and back off as if it failed.
+        if !Wire.pool_free() || (try Wire.listen(config.channel)).is_err() {
+            // Stamped after the attempt returned, so a slow attempt does not eat its back-off.
+            let finished = std.sys.Clock.now()
+            board.with_mutex { b => listen_failed(mut b, finished) }
+            warn("listen", "")
+            return
+        }
+        let dropped = Wire.dropped()
+        board.with_mutex { b =>
+            b.listening = true
+            b.tried_at = .None
+            b.dropped = dropped
+            b.topics.clear()
+        }
+        return
+    }
+    let notes: Vec<Note> = []
+    let lost = false
+    while notes.len() < NOTES_PER_POLL {
+        match try Wire.next_note() {
+            .Ok(.Some(n)) => notes.push(n),
+            .Ok(.None) => break,
+            .Err(_) => {
+                lost = true
+                break
+            },
+        }
+    }
+    let flooded = notes.len() >= NOTES_PER_POLL
+    let dropped = if lost { 0 } else { Wire.dropped() }
+    board.with_mutex { b => take_notes(mut b, notes, config.channel, lost, flooded, dropped) }
+    if lost { warn("listen", "") }
+}
+
+/// `PubSub.poll` over a `Wire`.
+priv fn wire_poll(board: Shared<Mutex<Board>>, config: Config, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { Wire, sql.Db, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    refresh(board, config)
+    let now = std.sys.Clock.now()
+    let read = board.with_mutex { b => must_read(b, topic, cursor, now) }
+    if !read { return cursor }
+    let before = out.len()
+    let next = vein.cable.read_messages(topic, cursor, mut out)?
+    let full = std.u64.saturating_sub(out.len(), before) >= POLL_LIMIT
+    board.with_mutex { b => record_read(mut b, topic, next, full, now) }
+    next
+}
+
+/// `PubSub.head` over a `Wire`.
+priv fn wire_head(board: Shared<Mutex<Board>>, config: Config, topic: str) -> u64 needs { Wire, sql.Db, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    refresh(board, config)
+    let now = std.sys.Clock.now()
+    let newest = vein.cable.newest_message_id(topic)?
+    board.with_mutex { b => record_read(mut b, topic, newest, false, now) }
+    newest
+}

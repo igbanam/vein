@@ -1,0 +1,132 @@
+namespace vein.cable.redis
+
+// The reply readers fed arbitrary bytes, decoded under `reply_limits` as `Wire.Live` decodes them
+// (PF-26: no trap reachable from a Redis reply), and the large-input cases.
+
+/// A RESP piece: type prefixes, lengths, line ends, members with sequences, or raw bytes.
+priv fn draw_resp_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(16)
+    if k == 0 { out.push_str("*2\r\n") }
+    else if k == 1 { out.push_str("$3\r\n5:a\r\n") }
+    else if k == 2 { out.push_str("$") }
+    else if k == 3 { out.push_str("*") }
+    else if k == 4 { out.push_str(":") }
+    else if k == 5 { out.push_str("\r\n") }
+    else if k == 6 { out.push_str(",5\r\n") }
+    else if k == 7 { out.push_str("_\r\n") }
+    else if k == 8 { out.push_str("$-1\r\n") }
+    else if k == 9 { out.push_str("99999999999999999999") }
+    else if k == 10 { out.push_str("$22\r\n18446744073709551616:x\r\n") }
+    else if k == 11 { out.push_str("~1\r\n") }
+    else if k == 12 { out.push_str("|1\r\n+a\r\n+b\r\n") }
+    else if k == 13 { out.push_byte(t.uint_span(0, 255).to_u8()) }
+    else { out.push_bytes(t.bytes(12)) }
+}
+
+test "fuzz: a reply of arbitrary bytes is read or refused by every reader, never a trap" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 40)
+    for _ in 0..n { draw_resp_piece(mut t, mut bytes) }
+    let cursor = t.uint_span(0, 10)
+    let decoded = try redis.decode_one_with(bytes.view_of(), reply_limits())
+    let held: bool = match decoded {
+        .Ok(.Some((v, used))) => used <= bytes.len() && readers_hold(v, cursor),
+        _ => true,
+    }
+    assert held
+}
+
+/// Runs every reader on `v`; true when what they answer keeps their promises.
+priv fn readers_hold(v: redis.Value, cursor: u64) -> bool {
+    let _ = head_reply(v.clone())
+    let _ = published_reply(v.clone())
+    match range_reply(v.clone(), cursor) {
+        .Some(found) => {
+            if found.len() > 100 { return false }
+            let last = cursor
+            for (seq, _) in found {
+                if seq <= last { return false }
+                last = seq
+            }
+            true
+        },
+        .None => true,
+    }
+}
+
+test "fuzz: any member is split or refused, never a trap" (seed: u64, mut t: std.Tape) {
+    let member = t.bytes(t.uint_span(0, 48))
+    let held = match member_parts(member) {
+        .Some((seq, payload)) => seq > 0 && payload.len() < member.len(),
+        .None => true,
+    }
+    assert held
+}
+
+/// A RESP3 range reply of `n` members, each a sequence and `size` payload bytes.
+priv fn large_range(n: u64, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*$n\r\n")
+    let payload = ""
+    for _ in 0..size { payload.push("p") }
+    for i in 1..n + 1 {
+        let member = "$i:$payload"
+        out.push_str("*2\r\n$$${member.len()}\r\n$member\r\n,$i\r\n")
+    }
+    out
+}
+
+test "a range of 100 messages of 64 KiB each is read in full" {
+    let bytes = large_range(100, 65_536)
+    let decoded = try redis.decode_one_with(bytes.view_of(), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    let got: u64 = match range_reply(v, 0) {
+        .Some(found) => found.len(),
+        .None => 0,
+    }
+    assert got == 100
+}
+
+test "a member past 65,600 bytes is refused before it is read" {
+    let bytes = large_range(1, 65_600)
+    assert (try redis.decode_one_with(bytes.view_of(), reply_limits())) is .Err(_)
+}
+
+test "a reply of 257 elements is refused before it is read" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*257\r\n")
+    for _ in 0..257 { out.push_str(":1\r\n") }
+    assert (try redis.decode_one_with(out.view_of(), reply_limits())) is .Err(_)
+}
+
+test "a reply past eight mebibytes is refused" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*200\r\n")
+    let member = ""
+    for _ in 0..65_000 { member.push("m") }
+    for _ in 0..200 { out.push_str("$$${member.len()}\r\n$member\r\n") }
+    assert (try redis.decode_one_with(out.view_of(), reply_limits())) is .Err(_)
+}
+
+test "a reply nested past depth 4 is refused" {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..5 { out.push_str("*1\r\n") }
+    out.push_str(":1\r\n")
+    assert (try redis.decode_one_with(out.view_of(), reply_limits())) is .Err(_)
+}
+
+test "a sequence of twenty-one digits is refused" {
+    assert member_parts(std.bytes.of_str("123456789012345678901:x")) is .None
+}
+
+test "a sequence of zero is refused" {
+    assert member_parts(std.bytes.of_str("0:x")) is .None
+}
+
+test "a member with no colon is refused" {
+    assert member_parts(std.bytes.of_str("12345")) is .None
+}
+
+test "a member's sequence of twenty digits is read" {
+    assert member_parts(std.bytes.of_str("18446744073709551615:x")) == .Some((std.u64.MAX, std.bytes.of_str("x")))
+}

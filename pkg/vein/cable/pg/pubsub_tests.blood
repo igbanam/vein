@@ -1,0 +1,804 @@
+namespace vein.cable.pg
+
+// `PubSub.Pg`'s operations against `Wire.Script` (a scripted listening connection and NOTIFY)
+// and `sql.Recorder(.Postgres)` (every statement recorded, rows scripted), with a clock the test
+// moves (rulings P71, PF-21). No port is opened.
+
+/// The scripted listening connection's state.
+priv struct ScriptState {
+    /// Attempts to listen still to refuse.
+    priv refusals: u64
+    priv listening: bool
+    priv listens: u64
+    /// Notifications waiting on the connection.
+    priv notes: Vec<Note>
+    priv taken: u64
+    /// Reading the next notification loses the connection.
+    priv lose: bool
+    priv dropped: u64
+    priv notify_fails: bool
+    /// Every `NOTIFY` sent, as (channel, payload).
+    priv notified: Vec<(str, str)>
+    /// The pool has no free connection.
+    priv exhausted: bool
+    /// How long one `listen` takes, in clock nanoseconds.
+    priv listen_ns: u64
+}
+
+/// The control surface of `Wire.Script`.
+priv service Wire.ScriptControl {
+    fn arrive(channel: str, payload: str)
+    fn lose()
+    fn drop_notes(n: u64)
+    fn refuse(n: u64)
+    fn fail_notify()
+    fn exhaust(on: bool)
+    fn slow_listen(ns: u64)
+    fn listens() -> u64
+    fn taken() -> u64
+    fn notified() -> Vec<(str, str)>
+}
+
+priv layer Wire.Script: Wire, Wire.ScriptControl needs { ClockControl } {
+    let state: Shared<Mutex<ScriptState>> = Shared.new_mutex(ScriptState { refusals: 0, listening: false, listens: 0, notes: [], taken: 0, lose: false, dropped: 0, notify_fails: false, notified: [], exhausted: false, listen_ns: 0 })
+
+    fn pool_free() -> bool {
+        state.with_mutex { s => !s.exhausted }
+    }
+
+    fn listen(channel: str) fails { vein.cable.Error } {
+        let took = state.with_mutex { s => s.listen_ns }
+        ClockControl.advance(took)
+        let ok = state.with_mutex { s =>
+            s.listens += 1
+            if s.refusals > 0 {
+                s.refusals -= 1
+                false
+            } else {
+                s.listening = true
+                true
+            }
+        }
+        if !ok { fail .Backend }
+    }
+
+    fn next_note() -> Option<Note> fails { vein.cable.Error } {
+        let got: Result<Option<Note>, vein.cable.Error> = state.with_mutex { s => script_next(mut s) }
+        match got {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn dropped() -> u64 {
+        state.with_mutex { s => s.dropped }
+    }
+
+    fn notify(channel: str, payload: str) fails { vein.cable.Error } {
+        let ok = state.with_mutex { s =>
+            if s.notify_fails {
+                false
+            } else {
+                s.notified.push((channel.clone(), payload.clone()))
+                true
+            }
+        }
+        if !ok { fail .Backend }
+    }
+
+    fn arrive(channel: str, payload: str) {
+        state.with_mutex { s => s.notes.push(Note { channel: channel.clone(), payload: payload.clone() }) }
+    }
+
+    fn lose() {
+        state.with_mutex { s => s.lose = true }
+    }
+
+    fn drop_notes(n: u64) {
+        state.with_mutex { s => s.dropped += n }
+    }
+
+    fn refuse(n: u64) {
+        state.with_mutex { s => s.refusals = n }
+    }
+
+    fn fail_notify() {
+        state.with_mutex { s => s.notify_fails = true }
+    }
+
+    fn exhaust(on: bool) {
+        state.with_mutex { s => s.exhausted = on }
+    }
+
+    fn slow_listen(ns: u64) {
+        state.with_mutex { s => s.listen_ns = ns }
+    }
+
+    fn listens() -> u64 {
+        state.with_mutex { s => s.listens }
+    }
+
+    fn taken() -> u64 {
+        state.with_mutex { s => s.taken }
+    }
+
+    fn notified() -> Vec<(str, str)> {
+        state.with_mutex { s => s.notified.clone() }
+    }
+}
+
+priv fn script_next(mut s: ScriptState) -> Result<Option<Note>, vein.cable.Error> {
+    if !s.listening { return .Err(.Closed) }
+    if s.lose {
+        s.lose = false
+        s.listening = false
+        return .Err(.Closed)
+    }
+    let .Some(n) = s.notes.get_cloned(s.taken) else { return .Ok(.None) }
+    s.taken += 1
+    .Ok(.Some(n))
+}
+
+/// A clock the test moves; the wall time is fixed.
+priv service ClockControl {
+    fn advance(ns: u64)
+}
+
+priv layer Moved.Clock: std.sys.Clock, ClockControl {
+    let at: Shared<Mutex<u64>> = Shared.new_mutex(1_000)
+
+    fn now() -> u64 { at.with_mutex { n => n } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_800_000_000_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+    fn advance(ns: u64) { at.with_mutex { n => n = n + ns } }
+}
+
+/// `PubSub.Pg`'s operations over whatever `Wire` is provided.
+priv layer Scripted.PubSub(config: Config): vein.cable.PubSub needs { Wire, sql.Db, std.sys.Clock, std.Log } {
+    let board: Shared<Mutex<Board>> = Shared.new_mutex(new_board())
+
+    fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } { wire_publish(board, config, topic, payload)? }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { vein.cable.Error } { wire_poll(board, config, topic, cursor, mut out)? }
+    fn head(topic: str) -> u64 fails { vein.cable.Error } { wire_head(board, config, topic)? }
+}
+
+/// Rows of `(id, payload)` as `read_messages` reads them.
+priv fn message_rows(items: [(i64, str)]) -> sql.Rows {
+    let records: Vec<sql.Record> = []
+    for (id, text) in items {
+        records.push(sql.Record { vals: [.Int(id), .Bytes(std.bytes.of_str(text))] })
+    }
+    sql.Rows { columns: ["id", "payload"], items: records }
+}
+
+/// One row holding `n`, as `newest_message_id` and `store_message` read it.
+priv fn one_int(column: str, n: i64) -> sql.Rows {
+    sql.Rows { columns: [column.clone()], items: [sql.Record { vals: [.Int(n)] }] }
+}
+
+/// The recorded calls as short words: `begin`, `commit`, `rollback`, or the first word of the
+/// statement and whether it ran in a transaction (`tx:` prefix).
+priv fn call_words() -> Vec<str> needs { sql.RecorderCtrl } {
+    let out: Vec<str> = []
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Begin { .. } => out.push("begin"),
+            .Commit { .. } => out.push("commit"),
+            .Rollback { .. } => out.push("rollback"),
+            .TxExec { sql: text, .. } => out.push("tx:${first_word(text)}"),
+            .TxReturning { sql: text, .. } => out.push("tx:${first_word(text)}"),
+            .TxQuery { sql: text, .. } => out.push("tx:${first_word(text)}"),
+            .Exec { sql: text, .. } => out.push(first_word(text)),
+            .Returning { sql: text, .. } => out.push(first_word(text)),
+            .Query { sql: text, .. } => out.push(first_word(text)),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn first_word(text: str) -> str {
+    for w in ["SELECT", "INSERT", "DELETE"] {
+        if text.starts_with(w) { return w.clone() }
+    }
+    "?"
+}
+
+/// How many statements read `vein_cable_messages` (polls and heads).
+priv fn reads() -> u64 needs { sql.RecorderCtrl } {
+    let n: u64 = 0
+    for call in sql.RecorderCtrl.calls() {
+        if call is .Query { .. } { n += 1 }
+    }
+    n
+}
+
+priv fn text(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("t") }
+    s
+}
+
+// Publishing.
+
+test "publish stores the message in one transaction that first takes the topic's lock" {
+    let words = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        call_words()
+    }
+    assert words == ["begin", "tx:SELECT", "tx:INSERT", "commit"]
+}
+
+test "the lock statement is pinned for both dialects" {
+    for dialect in [sql.Dialect.Postgres, sql.Dialect.Sqlite] {
+        let sent: Vec<sql.RecordedCall> = provide { sql.Recorder(dialect) } {
+            let _ = try lock_sql(5).exec()
+            let kept: Vec<sql.RecordedCall> = []
+            for call in sql.RecorderCtrl.calls() {
+                if call is .Exec { .. } { kept.push(call.clone()) }
+            }
+            kept
+        }
+        let pinned = match dialect {
+            .Postgres => "SELECT pg_advisory_xact_lock($1)",
+            _ => "SELECT pg_advisory_xact_lock(?)",
+        }
+        assert sent == [.Exec { sql: pinned, params: [.Int(5)] }]
+    }
+}
+
+test "publish locks the key of its topic" {
+    let sent = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        sql.RecorderCtrl.calls()
+    }
+    let locked: Vec<Vec<sql.Val>> = []
+    for call in sent {
+        if call is .TxExec { params, .. } { locked.push(params.clone()) }
+    }
+    assert locked == [[.Int(lock_key("posts"))]]
+}
+
+test "one topic always has one lock key" {
+    assert lock_key("posts") == lock_key("posts")
+}
+
+test "two topics have two lock keys" {
+    assert lock_key("posts") != lock_key("comments")
+}
+
+test "every lock key carries the vein class in its high bits" {
+    for topic in ["", "posts", text(7_000)] {
+        assert lock_key(topic) / 4_294_967_296 == LOCK_CLASS
+    }
+}
+
+test "publish notifies the channel with the topic after the commit" {
+    let notified = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config { channel: "live" }) } {
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        Wire.ScriptControl.notified()
+    }
+    assert notified == [("live", "posts")]
+}
+
+test "a topic over 7,000 bytes is too large and nothing is stored or sent" {
+    let (got, calls, notified) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let got = try vein.cable.PubSub.publish(text(7_001), std.bytes.of_str("hi"))
+        (got, sql.RecorderCtrl.call_count(), Wire.ScriptControl.notified())
+    }
+    assert got is .Err(.TooLarge)
+    assert calls == 0
+    assert notified == []
+}
+
+test "a topic past 512 bytes is too large and nothing is stored or sent" {
+    let (got, calls) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        (try vein.cable.PubSub.publish(text(513), std.bytes.of_str("hi")), sql.RecorderCtrl.call_count())
+    }
+    assert got is .Err(.TooLarge)
+    assert calls == 0
+}
+
+test "a payload past 64 KiB is too large and nothing is stored or sent" {
+    let payload: Vec<u8> = []
+    for _ in 0..65_537 { payload.push('x') }
+    let (got, calls) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        (try vein.cable.PubSub.publish("posts", payload), sql.RecorderCtrl.call_count())
+    }
+    assert got is .Err(.TooLarge)
+    assert calls == 0
+}
+
+test "a failed insert fails backend and sends no notification" {
+    let (got, notified) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        (try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi")), Wire.ScriptControl.notified())
+    }
+    assert got is .Err(.Backend)
+    assert notified == []
+}
+
+test "a failed insert rolls the transaction back" {
+    let words = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        call_words()
+    }
+    assert words == ["begin", "tx:SELECT", "tx:INSERT", "rollback"]
+}
+
+test "a failed lock fails backend and stores nothing" {
+    let (got, words) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        (try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi")), call_words())
+    }
+    assert got is .Err(.Backend)
+    assert words == ["begin", "tx:SELECT", "rollback"]
+}
+
+test "a failed notification still publishes and logs a warning" {
+    let (got, lines) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, Kept.Log, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.fail_notify()
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        (try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi")), record_lines())
+    }
+    assert got is .Ok(_)
+    assert lines == ["Level.Warn vein.cable op=notify store=pg topic=posts"]
+}
+
+test "the 100th publish trims inside its transaction" {
+    let words = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        for i in 0i64..99 {
+            sql.RecorderCtrl.push_rows(one_int("id", i))
+            let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        }
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_rows(one_int("id", 100))
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        call_words()
+    }
+    assert words == ["begin", "tx:SELECT", "tx:DELETE", "tx:INSERT", "commit"]
+}
+
+test "when the 100th publish's transaction fails it stores once more without the trim" {
+    let (got, words) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        for i in 0i64..99 {
+            sql.RecorderCtrl.push_rows(one_int("id", i))
+            let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        }
+        sql.RecorderCtrl.clear_calls()
+        // PostgreSQL aborts the transaction at the failed trim, so its insert fails too.
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_rows(one_int("id", 100))
+        (try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi")), call_words())
+    }
+    assert got is .Ok(_)
+    assert words == ["begin", "tx:SELECT", "tx:DELETE", "tx:INSERT", "rollback", "begin", "tx:SELECT", "tx:INSERT", "commit"]
+}
+
+test "a failed publish that is not a trim publish is not stored again" {
+    let words = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        call_words()
+    }
+    assert words.len() == 4
+}
+
+// Reading.
+
+test "the first poll of a topic listens and reads the table" {
+    let (listens, n) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (Wire.ScriptControl.listens(), reads())
+    }
+    assert listens == 1
+    assert n == 1
+}
+
+test "poll answers the topic's messages in id order and the last id as the cursor" {
+    let (next, out) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a"), (6, "b"), (9, "c")]))
+        let out: Vec<Vec<u8>> = []
+        let next = (try vein.cable.PubSub.poll("posts", 4, mut out)).ok() ?? 0
+        (next, out)
+    }
+    assert next == 9
+    assert out == [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("c")]
+}
+
+test "a poll with no notification since the last read does not read the table" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a")]))
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut out)
+        reads()
+    }
+    assert n == 1
+}
+
+test "a poll that skips the table answers the cursor and nothing" {
+    let (next, count) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a")]))
+        let first: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut first)
+        let out: Vec<Vec<u8>> = []
+        let next = (try vein.cable.PubSub.poll("posts", 5, mut out)).ok() ?? 0
+        (next, out.len())
+    }
+    assert next == 5
+    assert count == 0
+}
+
+test "a notification for the topic makes the next poll read the table" {
+    let (n, out) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a")]))
+        let first: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut first)
+        Wire.ScriptControl.arrive("vein_cable", "posts")
+        sql.RecorderCtrl.push_rows(message_rows([(8, "b")]))
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut out)
+        (reads(), out)
+    }
+    assert n == 2
+    assert out == [std.bytes.of_str("b")]
+}
+
+test "a notification is taken once" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        Wire.ScriptControl.arrive("vein_cable", "posts")
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        reads()
+    }
+    assert n == 2
+}
+
+test "a lost notification still delivers the message on the next poll after the sweep" {
+    let (before, out) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a")]))
+        let first: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut first)
+        // A message is stored but its notification never arrives.
+        ClockControl.advance(999_999_999)
+        let early: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut early)
+        let before = reads()
+        ClockControl.advance(1)
+        sql.RecorderCtrl.push_rows(message_rows([(6, "lost")]))
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut out)
+        (before, out)
+    }
+    assert before == 1
+    assert out == [std.bytes.of_str("lost")]
+}
+
+test "a poll from behind what was read reads the table" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(message_rows([(5, "a"), (6, "b")]))
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 5, mut out)
+        reads()
+    }
+    assert n == 2
+}
+
+test "a poll that fills a page reads the table again next time" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let page: Vec<(i64, str)> = []
+        for i in 1i64..101 { page.push((i, "m")) }
+        sql.RecorderCtrl.push_rows(message_rows(page))
+        let out: Vec<Vec<u8>> = []
+        let next = (try vein.cable.PubSub.poll("posts", 0, mut out)).ok() ?? 0
+        let _ = try vein.cable.PubSub.poll("posts", next, mut out)
+        reads()
+    }
+    assert n == 2
+}
+
+test "head answers the topic's newest id" {
+    let got = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(one_int("coalesce", 41))
+        try vein.cable.PubSub.head("posts")
+    }
+    assert got.ok() == .Some(41)
+}
+
+test "a poll at head right after head does not read the table" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows(one_int("coalesce", 41))
+        let head = (try vein.cable.PubSub.head("posts")).ok() ?? 0
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", head, mut out)
+        reads()
+    }
+    assert n == 1
+}
+
+test "a failed read fails backend" {
+    let got = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let out: Vec<Vec<u8>> = []
+        try vein.cable.PubSub.poll("posts", 0, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+// Listening.
+
+test "while listening fails every poll reads the table" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(1)
+        let out: Vec<Vec<u8>> = []
+        for _ in 0..3 { let _ = try vein.cable.PubSub.poll("posts", 0, mut out) }
+        reads()
+    }
+    assert n == 3
+}
+
+test "a refused listen is tried again only after five seconds" {
+    let (soon, later) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(1)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(4_999_999_999)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let soon = Wire.ScriptControl.listens()
+        ClockControl.advance(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (soon, Wire.ScriptControl.listens())
+    }
+    assert soon == 1
+    assert later == 2
+}
+
+test "a failed listen allows no new attempt until five seconds after it finished" {
+    let (soon, later) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(1)
+        Wire.ScriptControl.slow_listen(4_000_000_000)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(4_999_999_999)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let soon = Wire.ScriptControl.listens()
+        ClockControl.advance(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (soon, Wire.ScriptControl.listens())
+    }
+    assert soon == 1
+    assert later == 2
+}
+
+test "the listen back-off doubles from five seconds to a sixty-second cap" {
+    let seen = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(100)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let seen: Vec<(u64, u64)> = []
+        for wait in [5_000_000_000u64, 10_000_000_000, 20_000_000_000, 40_000_000_000, 60_000_000_000, 60_000_000_000] {
+            ClockControl.advance(wait - 1)
+            let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+            let before = Wire.ScriptControl.listens()
+            ClockControl.advance(1)
+            let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+            seen.push((before, Wire.ScriptControl.listens()))
+        }
+        seen
+    }
+    assert seen == [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]
+}
+
+test "a successful listen resets the back-off to five seconds" {
+    let listens = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(2)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(5_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(10_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        // Listening now; lose it, and refuse the next attempt.
+        Wire.ScriptControl.lose()
+        Wire.ScriptControl.refuse(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        ClockControl.advance(5_000_000_000)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.listens()
+    }
+    assert listens == 5
+}
+
+test "an exhausted pool is not acquired from" {
+    let (listens, n) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.exhaust(true)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (Wire.ScriptControl.listens(), reads())
+    }
+    assert listens == 0
+    assert n == 1
+}
+
+test "an exhausted pool waits out the back-off before the next attempt" {
+    let (soon, later) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.exhaust(true)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.exhaust(false)
+        ClockControl.advance(4_999_999_999)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let soon = Wire.ScriptControl.listens()
+        ClockControl.advance(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (soon, Wire.ScriptControl.listens())
+    }
+    assert soon == 0
+    assert later == 1
+}
+
+test "a topic in a log line is cut to 64 bytes with unprintable bytes as question marks" {
+    let topic = "a\tb\u{1b}c"
+    for _ in 0..100 { topic.push("z") }
+    let lines = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, Kept.Log, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.fail_notify()
+        sql.RecorderCtrl.push_rows(one_int("id", 7))
+        let _ = try vein.cable.PubSub.publish(topic, std.bytes.of_str("hi"))
+        record_lines()
+    }
+    let shown = "a?b?c"
+    for _ in 0..59 { shown.push("z") }
+    assert lines == ["Level.Warn vein.cable op=notify store=pg topic=$shown"]
+}
+
+test "a refused listen logs a warning" {
+    let lines = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, Kept.Log, Scripted.PubSub(Config {}) } {
+        Wire.ScriptControl.refuse(1)
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cable op=listen store=pg topic="]
+}
+
+test "a lost listening connection makes the next poll read and listens again" {
+    let (n, listens) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.lose()
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (reads(), Wire.ScriptControl.listens())
+    }
+    assert n == 3
+    assert listens == 2
+}
+
+test "notifications the connection dropped make every topic read again" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        Wire.ScriptControl.drop_notes(1)
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        reads()
+    }
+    assert n == 4
+}
+
+test "a notification on another channel changes nothing" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        Wire.ScriptControl.arrive("other", "posts")
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        reads()
+    }
+    assert n == 1
+}
+
+test "a thousand waiting notifications make every topic read again and the rest wait" {
+    let (n, taken) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        for _ in 0..1_500 { Wire.ScriptControl.arrive("vein_cable", "elsewhere") }
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        (reads(), Wire.ScriptControl.taken())
+    }
+    assert n == 4
+    assert taken == 1_500
+}
+
+test "nine hundred ninety-nine waiting notifications for other topics read nothing again" {
+    let (n, taken) = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<Vec<u8>> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        for _ in 0..999 { Wire.ScriptControl.arrive("vein_cable", "elsewhere") }
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        (reads(), Wire.ScriptControl.taken())
+    }
+    assert n == 1
+    assert taken == 999
+}
+
+test "a notification for a topic nobody reads adds nothing" {
+    let board = new_board()
+    take_notes(mut board, [Note { channel: "vein_cable", payload: "stranger" }], "vein_cable", false, false, 0)
+    assert board.topics.len() == 0
+}
+
+/// What `Kept.Log` kept: level, target and fields.
+priv struct CableRecord {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service Kept {
+    fn records() -> Vec<CableRecord>
+}
+
+/// A log that keeps every record.
+priv layer Kept.Log: std.Log, Kept {
+    let kept: Shared<Mutex<Vec<CableRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = CableRecord { level, target: target.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<CableRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The records `Kept.Log` holds as `"<level> <target> k=v k=v"` lines.
+priv fn record_lines() -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for r in Kept.records() {
+        let line = "${std.text.show(r.level)} ${r.target}"
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}

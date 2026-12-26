@@ -1,0 +1,365 @@
+namespace vein.cable.redis
+
+/// Pub/sub in a Redis server (`config.url`), every key under `config.prefix` (W3-6, PF-10).
+///
+/// Guarantees:
+/// - Per topic, one sorted set `{<prefix><topic>}` holds the messages and one counter
+///   `{<prefix><topic>}:seq` the last sequence given out. The braces are a Redis Cluster hash
+///   tag, so both keys of a topic live in one slot and the one-script publish works on a cluster. `publish` is one `EVAL` of a fixed script
+///   (`PUBLISH_SCRIPT`), atomic on the server: `INCR` the counter, `ZADD` the message with the new
+///   sequence as its score, `ZREMRANGEBYRANK` keeping the newest 1,000, `PEXPIRE` the set by 24
+///   hours. The sequence and the insert happen together, so a reader never skips a message.
+/// - The cursor is the sequence. `poll` is `ZRANGEBYSCORE <key> (<cursor> +inf LIMIT 0 100
+///   WITHSCORES`: at most 100 messages after the cursor, oldest first, and the sequence of the
+///   last one (or the cursor it was given). `head` is `GET {<prefix><topic>}:seq`, or 0.
+/// - Each message is stored as its sequence in decimal, `:`, then the payload bytes (a sorted set
+///   keeps one copy of equal members), and read back by that prefix, never through a
+///   floating-point score.
+/// - The counter never expires, so cursors never go back; the set expires 24 hours after the
+///   topic's last publish, and a reader more than 1,000 messages behind loses the older ones. A
+///   server that evicts or loses the counter (`maxmemory` eviction, `FLUSHDB`, a failover before
+///   replication) starts the topic's sequence again, and readers past it miss messages until the
+///   sequence passes them.
+/// - A payload past 64 KiB or a topic past 512 bytes fails `TooLarge` and sends nothing. A
+///   connection, protocol or server error, or a reply of the wrong shape (a member that does not
+///   start with a sequence above the cursor, sequences out of order, more than 100 messages, a
+///   count that is not a decimal `u64`), fails `Backend` and logs `Warn` on `vein.cable` (`op`,
+///   `store: "redis"`, `error`: a fixed kind, never the URL, the password, a key or a payload).
+///   A publish whose reply was lost fails `Backend` and is not sent again (the message may be
+///   stored).
+/// - Back-off (lead ruling 34c-redis-backoff): after a failed call (a connection, protocol or
+///   server error), no call touches the network for a window: one second, doubling after each
+///   failure that follows a window up to thirty seconds, back to one second after a success.
+///   Inside the window `publish` and `head` fail `Backend` at once and `poll` answers its cursor
+///   with nothing new, so a tick over many topics neither stalls nor fails per topic. One `Warn`
+///   per window (the failing call's). A reply of the wrong shape opens no window.
+/// - One connection, opened at the first operation and kept; an operation that fails drops it
+///   and the first one after the window connects again, once. Connect, read and write each wait
+///   at most one second.
+///   No pooling: concurrent callers that find the connection in use each open their own (lead
+///   ruling 36-pool).
+/// - Replies are read under `reply_limits` (depth 4, at most 256 elements per aggregate, strings
+///   up to 65,600 bytes, frames up to 8 MiB).
+///
+/// Cost: `poll` is one round trip per call, answered from the server's memory (lead ruling
+/// 34a-cost); there is no notification path, because `redis.Client` 0.0.23 has no read of pushed
+/// messages that never waits.
+///
+/// The URL is read with `std.Redacted.expose` only to build the `redis.Config`.
+pub layer vein.cable.PubSub.Redis(config: Config): vein.cable.PubSub needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    let target: Option<redis.Config> = target_of(config)
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(open_gate())
+    let link: Shared<Mutex<Option<redis.Client>>> = Shared.new_mutex(.None)
+    defer hang_up(move link)
+
+    fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } {
+        live_publish(link, target, gate, config.prefix, topic, payload)?
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { vein.cable.Error } {
+        live_poll(link, target, gate, config.prefix, topic, cursor, mut out)?
+    }
+
+    fn head(topic: str) -> u64 fails { vein.cable.Error } {
+        live_head(link, target, gate, config.prefix, topic)?
+    }
+}
+
+/// The script `publish` runs with `EVAL`: `KEYS[1]` is the topic's set, `KEYS[2]` its counter,
+/// `ARGV[1]` the payload. It answers the new sequence.
+priv const PUBLISH_SCRIPT: str = r#"local seq = redis.call('INCR', KEYS[2])
+local s = string.format('%d', seq)
+redis.call('ZADD', KEYS[1], s, s .. ':' .. ARGV[1])
+redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -1001)
+redis.call('PEXPIRE', KEYS[1], 86400000)
+return seq
+"#
+
+/// The longest topic and the largest payload `vein.cable` publishes (contracts 20).
+priv const TOPIC_MAX: u64 = 512
+priv const PAYLOAD_MAX: u64 = 65_536
+
+/// The most messages one `poll` answers (W3-6).
+priv const POLL_LIMIT: u64 = 100
+
+/// The longest decimal `u64`, in bytes.
+priv const DIGITS_MAX: u64 = 20
+
+/// The window after a failed call in which no call reaches the network: one second after a
+/// first failure, doubling after each failure that follows a window, at most thirty; a
+/// successful call resets it (lead ruling 34c-redis-backoff).
+priv const BACKOFF_NS: u64 = 1_000_000_000
+priv const BACKOFF_MAX_NS: u64 = 30_000_000_000
+
+/// The back-off state of one `PubSub.Redis`.
+@derive(Copy)
+priv struct Gate {
+    /// `std.sys.Clock.now` before which calls fail fast; `.None` while calls go through.
+    priv until: Option<u64>
+    /// The length of the last window, 0 after a success.
+    priv wait_ns: u64
+}
+
+priv fn open_gate() -> Gate {
+    Gate { until: .None, wait_ns: 0 }
+}
+
+/// The limits replies are decoded under: nesting depth 4, at most 256 elements in one aggregate,
+/// strings up to 65,600 bytes (a sequence, `:` and a 64 KiB payload), frames up to 8 MiB, lines up
+/// to 64 KiB.
+priv fn reply_limits() -> redis.Limits {
+    redis.Limits { max_depth: 4, max_bulk_len: 65_600, max_aggregate_len: 256, max_frame_bytes: 8_388_608, max_line_len: 65_536 }
+}
+
+/// The `redis.Config` for `config`: its URL, read only here, with one-second connect, read and
+/// write limits and `reply_limits`; `.None` when the URL is refused (nothing of it is kept).
+priv fn target_of(config: Config) -> Option<redis.Config> {
+    let parsed: Option<redis.Config> = (try redis.Config.from_url(config.url.expose())).ok()
+    let .Some(c) = parsed else { return .None }
+    c.connect_timeout_ms = 1_000
+    c.read_timeout_ms = 1_000
+    c.write_timeout_ms = 1_000
+    c.limits = reply_limits()
+    .Some(c)
+}
+
+/// The key of `topic`'s set: `{`, `prefix`, `topic`, `}`, as bytes. The braces are a Redis
+/// Cluster hash tag: the counter's key starts with the same tag, so both keys live in one slot
+/// and the publish script may touch both. (Cluster hashes the text between the first `{` and the
+/// first `}` after it; the counter key begins with the set key, so whatever braces the prefix or
+/// topic hold, both keys hash the same text.)
+priv fn set_key(prefix: str, topic: str) -> Vec<u8> {
+    let out: Vec<u8> = ['{']
+    for b in std.bytes.of_str(prefix) { out.push(b) }
+    for b in std.bytes.of_str(topic) { out.push(b) }
+    out.push('}')
+    out
+}
+
+/// The key of `topic`'s counter: the set's key then `:seq`.
+priv fn seq_key(prefix: str, topic: str) -> Vec<u8> {
+    let out = set_key(prefix, topic)
+    for b in std.bytes.of_str(":seq") { out.push(b) }
+    out
+}
+
+// Reply readers. A reply comes from the server, so each reader takes any `redis.Value` and
+// answers `.None` for a shape it does not expect; none can trap.
+
+/// ASCII decimal `bytes` (1 to 20 digits) as a `u64`; `.None` past `u64::MAX` or for any other
+/// byte.
+priv fn decimal(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > DIGITS_MAX { return .None }
+    let n: u64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+/// A stored member: its sequence (the decimal before the first `:`) and the payload after it.
+priv fn member_parts(member: [u8]) -> Option<(u64, Vec<u8>)> {
+    let digits: Vec<u8> = []
+    let payload: Vec<u8> = []
+    let in_payload = false
+    for b in member {
+        if in_payload {
+            payload.push(b)
+        } else if b == ':' {
+            in_payload = true
+        } else {
+            if digits.len() >= DIGITS_MAX { return .None }
+            digits.push(b)
+        }
+    }
+    if !in_payload { return .None }
+    let seq = decimal(digits) ?? 0
+    if seq == 0 { return .None }
+    .Some((seq, payload))
+}
+
+/// A score as the server sends it: a bulk string (RESP2), a double or an integer.
+priv fn is_score(v: redis.Value) -> bool {
+    match v {
+        .Bulk(_) => true,
+        .Double(_) => true,
+        .Int(_) => true,
+        _ => false,
+    }
+}
+
+/// The answer to the `poll` range: at most 100 `(sequence, payload)` pairs, each sequence above
+/// `cursor` and above the one before. Takes RESP3's list of `[member, score]` pairs and RESP2's
+/// flat `member, score, …` list.
+priv fn range_reply(move v: redis.Value, cursor: u64) -> Option<Vec<(u64, Vec<u8>)>> {
+    let items: Vec<redis.Value> = match v.unwrap_attributed() {
+        .Array(items) => items,
+        _ => return .None,
+    }
+    let members: Vec<Vec<u8>> = []
+    let paired = !items.is_empty() && items.get_cloned(0) is .Some(.Array(_))
+    if paired {
+        for item in items {
+            let .Array(pair) = item else { return .None }
+            if pair.len() != 2 { return .None }
+            let .Some(.Bulk(m)) = pair.get_cloned(0) else { return .None }
+            let .Some(score) = pair.get_view(1) else { return .None }
+            if !is_score(score) { return .None }
+            members.push(m)
+        }
+    } else {
+        let at: u64 = 0
+        while at < items.len() {
+            let .Some(.Bulk(m)) = items.get_cloned(at) else { return .None }
+            let .Some(score) = items.get_view(at + 1) else { return .None }
+            if !is_score(score) { return .None }
+            members.push(m)
+            at += 2
+        }
+    }
+    if members.len() > POLL_LIMIT { return .None }
+    let out: Vec<(u64, Vec<u8>)> = []
+    let last = cursor
+    for m in members {
+        let .Some((seq, payload)) = member_parts(m) else { return .None }
+        if seq <= last { return .None }
+        last = seq
+        out.push((seq, payload))
+    }
+    .Some(out)
+}
+
+/// The answer to `GET` of a counter: 0 for a missing key, else its decimal value.
+priv fn head_reply(move v: redis.Value) -> Option<u64> {
+    match v.unwrap_attributed() {
+        .Null => .Some(0),
+        .Bulk(bytes) => decimal(bytes),
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The answer to `PUBLISH_SCRIPT`: the new sequence, a positive integer.
+priv fn published_reply(move v: redis.Value) -> Option<u64> {
+    match v.unwrap_attributed() {
+        .Int(n) => if n > 0 { .Some(n.to_u64()) } else { .None },
+        .Bulk(bytes) => decimal(bytes),
+        _ => .None,
+    }
+}
+
+// The operations over a `Wire`.
+
+/// A fixed name for a failure: what the log says, never the error's text (which may hold the
+/// address or the server's words).
+priv fn fault_name(e: redis.Error) -> str {
+    match e {
+        .Config(_) => "config",
+        .Io(_) => "io",
+        .Timeout(_) => "timeout",
+        .Protocol(_) => "protocol",
+        .Server(_) => "server",
+        .Auth(_) => "auth",
+        .Tls(_) => "tls",
+        .TypeMismatch { .. } => "type",
+        .Closed => "closed",
+        .BufferLimit(_) => "limit",
+        .Unsupported(_) => "unsupported",
+    }
+}
+
+/// Logs a failed `op` at `Warn` on `vein.cable`.
+priv fn warn(op: str, error: str) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "cable backend failed", [.Str("op", op), .Str("store", "redis"), .Str("error", error)])
+}
+
+/// Sends `args` and answers the reply; fails `Backend` (logged) when the wire fails or the
+/// server answers with an error.
+priv fn exchange(gate: Shared<Mutex<Gate>>, op: str, args: [redis.Arg]) -> redis.Value needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    if gate_shut(gate) { fail .Backend }
+    let v = match try Wire.call(args) {
+        .Ok(v) => v,
+        .Err(e) => {
+            close_gate(gate)
+            warn(op, fault_name(e))
+            fail .Backend
+        },
+    }
+    if v.is_error() {
+        close_gate(gate)
+        warn(op, "server")
+        fail .Backend
+    }
+    gate.with_mutex { g =>
+        g.until = .None
+        g.wait_ns = 0
+    }
+    v
+}
+
+/// True while the window after a failed call lasts: no call reaches the network then.
+priv fn gate_shut(gate: Shared<Mutex<Gate>>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    gate.with_mutex { g =>
+        match g.until {
+            .Some(t) => now < t,
+            .None => false,
+        }
+    }
+}
+
+/// Opens a window after a failed call that just returned: one second after a success, else
+/// twice the last window, at most thirty. Only a call outside a window can fail this way, so
+/// each window logs exactly one `Warn` (the caller's).
+priv fn close_gate(gate: Shared<Mutex<Gate>>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    gate.with_mutex { g =>
+        g.wait_ns = if g.wait_ns == 0 { BACKOFF_NS } else { std.num.min<u64>(std.u64.saturating_mul(g.wait_ns, 2), BACKOFF_MAX_NS) }
+        g.until = .Some(std.u64.saturating_add(now, g.wait_ns))
+    }
+}
+
+/// `PubSub.publish` over the wire: one `EVAL` of `PUBLISH_SCRIPT`.
+priv fn wire_publish(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, payload: [u8]) needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    if topic.len() > TOPIC_MAX || payload.len() > PAYLOAD_MAX { fail .TooLarge }
+    let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(PUBLISH_SCRIPT), .Str("2"), .Bytes(set_key(prefix, topic)), .Bytes(seq_key(prefix, topic)), .Bytes(payload.to_vec())]
+    let v = exchange(gate, "publish", args)?
+    if published_reply(move v) is .None {
+        warn("publish", "reply")
+        fail .Backend
+    }
+}
+
+/// `PubSub.poll` over the wire: one `ZRANGEBYSCORE`.
+priv fn wire_poll(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    // Inside a back-off window a poll answers nothing new, so a tick over many topics does not
+    // stall or fail per topic.
+    if gate_shut(gate) { return cursor }
+    let args: Vec<redis.Arg> = [.Str("ZRANGEBYSCORE"), .Bytes(set_key(prefix, topic)), .Str("($cursor"), .Str("+inf"), .Str("LIMIT"), .Str("0"), .Uint(POLL_LIMIT), .Str("WITHSCORES")]
+    let v = exchange(gate, "poll", args)?
+    let .Some(found) = range_reply(move v, cursor) else {
+        warn("poll", "reply")
+        fail .Backend
+    }
+    let next = cursor
+    for (seq, payload) in found {
+        out.push(payload.clone())
+        next = seq
+    }
+    next
+}
+
+/// `PubSub.head` over the wire: `GET` of the counter.
+priv fn wire_head(gate: Shared<Mutex<Gate>>, prefix: str, topic: str) -> u64 needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
+    let v = exchange(gate, "head", [.Str("GET"), .Bytes(seq_key(prefix, topic))])?
+    match head_reply(move v) {
+        .Some(n) => n,
+        .None => {
+            warn("head", "reply")
+            fail .Backend
+        },
+    }
+}
