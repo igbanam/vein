@@ -1,0 +1,136 @@
+namespace vein.storage
+
+// The reader of `ffprobe`'s JSON output. The output comes from a tool run on an uploaded file, so
+// it is untrusted: the reader takes at most 1 MiB, looks at no more than the first 64 streams,
+// reads numbers only where they are JSON integers of the right range and the duration only where
+// it is plain decimal text, and answers zero ("unknown") for anything else it does not like. Only
+// a document that is not a JSON object (or whose `streams` is not a list) is a failure.
+
+/// The most bytes of `ffprobe` output the reader takes: 1 MiB.
+priv const MAX_PROBE_BYTES: u64 = 1_048_576
+
+/// The most streams the reader looks at.
+priv const MAX_PROBE_STREAMS: u64 = 64
+
+/// The most digits a duration may have before its point (more cannot fit in milliseconds).
+priv const MAX_DURATION_DIGITS: u64 = 20
+
+/// The `Metadata` in `ffprobe -v error -print_format json -show_streams -show_format` output: the
+/// `width` and `height` of the first stream whose `codec_type` is `video` (among the first 64),
+/// and the format's `duration` (decimal seconds as text) in milliseconds. Over 1 MiB is
+/// `TooLarge`; output that is not a JSON object, or whose `streams` is not a list, is
+/// `Integrity`; a value of the wrong kind or range is zero.
+priv fn metadata_of_probe(output: [u8]) -> Metadata fails { Error } {
+    if output.len() > MAX_PROBE_BYTES {
+        fail .TooLarge
+    }
+    let read = probe_fields(output) catch { std.json.Bad { .. } => fail .Integrity }
+    let .Some(metadata) = read else { fail .Integrity }
+    metadata
+}
+
+/// The metadata in `output`, or `None` when it is not an object or `streams` is not a list.
+priv fn probe_fields(output: [u8]) -> Option<Metadata> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(output)
+    if !(root.kind()? is .Object) {
+        return .None
+    }
+    let width: u32 = 0
+    let height: u32 = 0
+    if root.opt_field("streams")? is .Some(streams) {
+        if !(streams.kind()? is .Array) {
+            return .None
+        }
+        let list = streams
+        let seen: u64 = 0
+        while seen < MAX_PROBE_STREAMS {
+            let .Some(stream) = list.next_elem()? else { break }
+            seen += 1
+            if !(stream.kind()? is .Object) {
+                continue
+            }
+            if stream.opt_str("codec_type")? == .Some("video") {
+                width = side_of(stream.opt_field("width")?)?
+                height = side_of(stream.opt_field("height")?)?
+                break
+            }
+        }
+    }
+    let duration: u64 = 0
+    if root.opt_field("format")? is .Some(format) {
+        if format.kind()? is .Object {
+            if format.opt_field("duration")? is .Some(d) {
+                if d.kind()? is .Str {
+                    duration = duration_ms_of(d.as_str()?)
+                }
+            }
+        }
+    }
+    .Some(Metadata { width, height, duration_ms: duration })
+}
+
+/// A side in pixels: a JSON integer from 0 to `u32::MAX`, else zero.
+priv fn side_of(value: Option<std.json.Cursor>) -> u32 fails { std.json.Bad } {
+    let .Some(v) = value else { return 0 }
+    if !(v.kind()? is .Number) {
+        return 0
+    }
+    let n = (try v.as_u64()).ok() ?? 0
+    if n > 4_294_967_295 {
+        return 0
+    }
+    n.to_u32()
+}
+
+/// The milliseconds in `text`, a duration written as decimal seconds (`2.000000`, `61.5`, `7`):
+/// digits, then optionally a point and more digits, of which the first three count. Anything
+/// else (`N/A`, a sign, an exponent, a second point, nothing) and a value past `u64::MAX`
+/// milliseconds are zero ("unknown"). Checked arithmetic throughout.
+priv fn duration_ms_of(text: str) -> u64 {
+    let ms: u64 = 0
+    let whole_digits: u64 = 0
+    let fraction_digits: u64 = 0
+    let after_point = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            if after_point || whole_digits == 0 {
+                return 0
+            }
+            after_point = true
+            continue
+        }
+        if b < '0' || b > '9' {
+            return 0
+        }
+        let digit = (b - '0').to_u64()
+        if !after_point {
+            whole_digits += 1
+            if whole_digits > MAX_DURATION_DIGITS {
+                return 0
+            }
+            let .Some(next) = shifted(ms, digit) else { return 0 }
+            ms = next
+        } else if fraction_digits < 3 {
+            fraction_digits += 1
+            let .Some(next) = shifted(ms, digit) else { return 0 }
+            ms = next
+        }
+    }
+    if whole_digits == 0 {
+        return 0
+    }
+    // Scale the seconds and the decimals read so far up to milliseconds.
+    while fraction_digits < 3 {
+        fraction_digits += 1
+        let .Some(next) = shifted(ms, 0) else { return 0 }
+        ms = next
+    }
+    ms
+}
+
+/// `n * 10 + digit`, or `None` past `u64::MAX`.
+priv fn shifted(n: u64, digit: u64) -> Option<u64> {
+    let tens = (try n.checked_mul(10)).ok()?
+    (try tens.checked_add(digit)).ok()
+}

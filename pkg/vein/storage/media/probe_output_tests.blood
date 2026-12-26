@@ -1,0 +1,193 @@
+namespace vein.storage
+
+// The `ffprobe` JSON reader (`metadata_of_probe`) on a recorded output and on edited copies of it.
+
+/// What `ffprobe -v error -print_format json -show_streams -show_format in.mp4` printed for a
+/// two-second 64×48 test clip (Task 9's real run, abridged to the fields the reader looks at and
+/// a few around them).
+priv fn recorded_probe() -> str {
+    """
+    {
+        "streams": [
+            {
+                "index": 0,
+                "codec_name": "h264",
+                "codec_type": "video",
+                "width": 64,
+                "height": 48,
+                "duration": "2.000000",
+                "disposition": { "default": 1 },
+                "tags": { "language": "und" }
+            }
+        ],
+        "format": {
+            "filename": "in.mp4",
+            "nb_streams": 1,
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "duration": "2.000000",
+            "size": "3672"
+        }
+    }
+    """
+}
+
+/// A probe output with an audio stream before a 1280×720 video stream.
+priv fn audio_first() -> str {
+    """
+    {"streams": [
+        {"index": 0, "codec_type": "audio", "sample_rate": "48000"},
+        {"index": 1, "codec_type": "video", "width": 1280, "height": 720}
+    ], "format": {"duration": "61.5"}}
+    """
+}
+
+priv fn read(text: str) -> Metadata fails { Error } {
+    metadata_of_probe(std.bytes.of_str(text))?
+}
+
+test "the probe reader reads the width of the first video stream" {
+    assert read(recorded_probe())?.width == 64
+}
+
+test "the probe reader reads the height of the first video stream" {
+    assert read(recorded_probe())?.height == 48
+}
+
+test "the probe reader reads the format's duration in milliseconds" {
+    assert read(recorded_probe())?.duration_ms == 2000
+}
+
+test "the probe reader skips an audio stream before the video stream" {
+    assert read(audio_first())?.width == 1280
+}
+
+test "the probe reader reads a duration with one decimal" {
+    assert read(audio_first())?.duration_ms == 61500
+}
+
+test "a duration's digits after the third decimal are dropped" {
+    assert duration_ms_of("1.2349") == 1234
+}
+
+test "a whole-second duration is read" {
+    assert duration_ms_of("7") == 7000
+}
+
+test "a duration too long for milliseconds in 64 bits is unknown" {
+    assert duration_ms_of("18446744073709552") == 0
+}
+
+test "the longest duration in milliseconds that fits 64 bits is read" {
+    assert duration_ms_of("18446744073709551.615") == 18_446_744_073_709_551_615
+}
+
+test "a duration of N/A is unknown" {
+    assert duration_ms_of("N/A") == 0
+}
+
+test "a negative duration is unknown" {
+    assert duration_ms_of("-1.5") == 0
+}
+
+test "an empty duration is unknown" {
+    assert duration_ms_of("") == 0
+}
+
+test "a duration with two points is unknown" {
+    assert duration_ms_of("1.2.3") == 0
+}
+
+test "a probe output without a video stream has no size" {
+    assert read("{\"streams\": [{\"codec_type\": \"audio\"}], \"format\": {}}")?.width == 0
+}
+
+test "a probe output without streams or format is all unknown" {
+    assert read("{}")?.duration_ms == 0
+}
+
+test "a width beyond 32 bits is unknown" {
+    assert read("{\"streams\": [{\"codec_type\": \"video\", \"width\": 4294967296, \"height\": 2}]}")?.width == 0
+}
+
+test "a negative width is unknown" {
+    assert read("{\"streams\": [{\"codec_type\": \"video\", \"width\": -5, \"height\": 2}]}")?.width == 0
+}
+
+test "a width written as text is unknown" {
+    assert read("{\"streams\": [{\"codec_type\": \"video\", \"width\": \"64\", \"height\": 2}]}")?.width == 0
+}
+
+test "a duration written as a number is unknown" {
+    assert read("{\"format\": {\"duration\": 2.5}}")?.duration_ms == 0
+}
+
+test "text that is not JSON is an integrity failure" {
+    assert (try read("not json")).err() is .Some(.Integrity)
+}
+
+test "a JSON value that is not an object is an integrity failure" {
+    assert (try read("[1, 2]")).err() is .Some(.Integrity)
+}
+
+test "a streams value that is not a list is an integrity failure" {
+    assert (try read("{\"streams\": 3}")).err() is .Some(.Integrity)
+}
+
+test "a video stream after the first 64 streams is not looked at" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"streams\": [")
+    for _ in 0..1_000 {
+        text.push_str("{\"codec_type\": \"data\", \"tags\": {\"x\": \"0123456789\"}},")
+    }
+    text.push_str("{\"codec_type\": \"video\", \"width\": 2, \"height\": 3}]}")
+    assert metadata_of_probe(text.view_of())?.height == 0
+}
+
+test "a video stream that is the 64th stream is read" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"streams\": [")
+    for _ in 0..63 {
+        text.push_str("{\"codec_type\": \"data\"},")
+    }
+    text.push_str("{\"codec_type\": \"video\", \"width\": 2, \"height\": 3}]}")
+    assert metadata_of_probe(text.view_of())?.height == 3
+}
+
+test "a probe output over 1 MiB is too large" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"streams\": [], \"pad\": \"")
+    for _ in 0..1_048_576 {
+        text.push_str("a")
+    }
+    text.push_str("\"}")
+    assert (try metadata_of_probe(text.view_of())).err() is .Some(.TooLarge)
+}
+
+test "a probe output nested 400,000 levels deep does not trap" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"streams\": [{\"x\": ")
+    for _ in 0..400_000 {
+        text.push_str("[")
+    }
+    for _ in 0..400_000 {
+        text.push_str("]")
+    }
+    text.push_str(", \"codec_type\": \"video\", \"width\": 2}], \"format\": {\"x\": ")
+    for _ in 0..200_000 {
+        text.push_str("[")
+    }
+    text.push_str("}")
+    let _ = try metadata_of_probe(text.view_of())
+    assert text.len() < 1_048_576
+}
+
+test "a probe output of exactly 1 MiB is read" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"pad\": \"")
+    while text.len() < 1_048_574 {
+        text.push_str("a")
+    }
+    text.push_str("\"}")
+    assert text.len() == 1_048_576
+    assert metadata_of_probe(text.view_of())?.width == 0
+}
