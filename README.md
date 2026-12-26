@@ -3,8 +3,11 @@
 Vein is a Rails-like web framework written in Blood (not Ruby): conventions over configuration, generators, an ORM-style record layer, templates, jobs and
 mail, compiled into one binary. Hotwire (Turbo and Stimulus) arrives in a later wave.
 
-Status: early. Wave 2b delivered the `vein` command line and the generators; the rest of the
-framework is still being built (see `plans/STATUS.md`). The cryptography (`vein.crypto`) is
+Status: early. Wave 2b delivered the `vein` command line and the generators; v0.3.0 (wave 2d)
+adopts Blood's `html` through the `vein.html` gate. The rest of the framework is still being built
+(see `plans/STATUS.md`). Upgrading an app from v0.2.0: add `Dep { name: "html", source: .Blood }`,
+change `vein.html.Markup` to `html.Html`, and replace `vein.html.escape`/`join`/`empty`/`concat`/
+`when` with `html.escape_text`/`html.each`/`html.Html.empty`/`html.Html.concat`/`html.when`. The cryptography (`vein.crypto`) is
 unaudited (decision D2): do not use it to protect anything that matters yet.
 
 ## Requirements

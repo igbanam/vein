@@ -788,7 +788,7 @@ loops between the calls and get the same escaping.
   `<app>.views.mailers.welcome_text` returning `str` with no escaping.
 - The generated function writes through the `vein.html` gate (`vein.html.begin`, `Builder.lit`,
   `Builder.val`, `Builder.finish`), never through upstream's interpolator directly (H8).
-- Layouts and partials are templates like any other. A layout takes `body: html.Html`.
+- Layouts and partials are templates like any other. A layout takes `content: html.Html`.
 - Hole positions are known when the file is compiled, so a hole in an unsafe position is
   refused then, with the template's path and line. The run-time builder stays as a second check.
 - Each generated file carries the digest of its template. A generated test in the app fails
@@ -1143,7 +1143,7 @@ Package {
     toolchain: "0.0.23"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.2.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.3.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1168,7 +1168,7 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.2.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.3.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
