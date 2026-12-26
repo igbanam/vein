@@ -44,9 +44,35 @@ AGENTS.md; COMMON.md (wave 3 conventions); the brief; STATUS WP-31; ledger "Wave
   defence that cannot be reached without the key). The signed id is `sign("vein.storage.direct",
   blob id (8 bytes big-endian), 1 h)`. The checksum comparison is a plain string comparison (a
   checksum is no secret) — cost if wrong: none.
-- Ruling 31b-twice: a second `disk_upload` of the same token and bytes stores the same bytes
-  again and answers 204 (idempotent, IM-6); a different body fails the checksum — cost if wrong:
-  none.
+- Ruling 31b-tmp (lead): `Blobs.Disk`'s `disk_put` writes through a temporary file of its own,
+  so two concurrent `PUT`s of one token cannot corrupt the stored file; the last rename wins and
+  the file is whole (lead-approved edit to merged WP-31 code). As built: the name is
+  `<path>.<n>.tmp`, `n` from the layer's write count, created exclusively (`.CreateNew`; an
+  existing name moves on, at most 16 tries, then `Io`) — the `Blobs.Disk` seam (`needs {
+  std.sys.Fs }`) has no random source, and the exclusive create is what keeps writers apart, also
+  across processes. Pinned by three tests with a scripted fs that runs a whole second write of
+  the key inside the first's `write_all`; the fixed-name mutation fails two of them — cost if
+  wrong: a crashed write leaves a `.tmp` file no later write reuses (was: truncated by the next).
+- Ruling 31b-quota (lead): the generated full app puts `POST /vein/files/direct_uploads` behind
+  `vein.web.rate_limit` (the facility Task 15's sign-in limit uses), 60 per hour per client,
+  key `"vein.storage.direct_uploads"`, 429 with `Retry-After` past it; `Site.Live` gains
+  `vein.web.Current, vein.cache.Store` in its needs (both already in scope in `Site.Web`); the
+  limit is a constant `UPLOAD_TARGETS_PER_HOUR` in `app/site.blood` and in the plan's notes
+  (`generators/scaffolding.blood`'s note list, one line; not in `deploy_files.blood`'s
+  `AGENTS.md`, Task 16's file). Generated test: 60 requests reach the files, the 61st is 429.
+  Unattached-blob clean-up stays WP-43's. No seam change.
+- Ruling 31b-inflight (lead): `disk_upload` reserves `byte_size` against `Files.Live`'s
+  in-flight count (31-serve, 256 MiB, shared with `show`) once the token verifies and before the
+  body is read, and releases it on every path (`defer`); over the cap → 503 with `Retry-After:
+  1`, nothing stored. Tests drive `disk_upload_reply` with a count set as if other uploads were in
+  hand (the count is the layer's own, so two concurrent uploads cannot be staged through
+  `http.call`); mutations (no reservation, no release) caught.
+- Ruling 31b-js-fix (lead): the script rejects on `abort` and `timeout` as on `error` (an
+  `vein:upload:error`, buttons re-enabled, no submit), and holds every submit control of
+  `form.elements` (`type` `submit` or `image`), which includes buttons outside the form naming it
+  with `form="id"`. 5,451 bytes; `signed_id` stays in `vein:upload:end`.
+- `check_head` now says that a chunked `PUT` with no `Content-Length` passes the gate, capped by
+  the route's plan and checked by `disk_upload`.
 - Ruling 31b-from-signed (concern for the lead): `blob_from_signed`'s seam has `needs { sql.Db,
   vein.crypto.Keys, std.sys.Clock }` and no `Blobs`, so it cannot check that the bytes exist (the
   plan's Decision "a blob whose bytes are absent (`Blobs.exists` false) is `NotFound`"). It answers
@@ -97,11 +123,15 @@ AGENTS.md; COMMON.md (wave 3 conventions); the brief; STATUS WP-31; ledger "Wave
 | generated root: `Content-Length` check | "the upload route with a valid token and another length is refused before its body" |
 | generated root: `on_send` headers | "a refusal the root answers itself carries the security headers" |
 | generated mount: `Post`/`Put` not forwarded | "a request for an upload target with the csrf token reaches the files" |
+| fix round: `disk_put` back to a fixed `<path>.tmp` | "two writes of one key interleaved both succeed", "… leave the last renamed file whole" |
+| fix round: no in-flight reservation | "an upload that would take the in-flight bytes past 256 MiB answers 503", "… says when to retry", "… leaves the count as it was" |
+| fix round: no release | "an upload that fits gives its count back", "… refused for its checksum …", "… to a backend that is down …" |
+| fix round: generated quota removed | "a client asking for more than 60 upload targets an hour is refused with 429" (run on gate 8's kept app) |
 
 Masked, kept as defence: `disk_upload`'s length check (any other length also fails the checksum),
 the row-checksum-equals-token check and the 512-byte token cap (`vein.crypto.verify` refuses long
 text itself). The generated-app mutations were run on gate 8's kept app (its own store).
-- Ruling 31b-s3: `Blobs.S3.upload_target` presigns a `PUT` signing `host`, `content-length`,
+- Ruling 31b-s3: `vein.storage.s3.Blobs.upload_target` (was `Blobs.S3`, renamed by Task 20) presigns a `PUT` signing `host`, `content-length`,
   `content-type` (`served_type`: a plain `type/subtype`, else `application/octet-stream`, so no
   header can be injected) and `x-amz-checksum-sha256` (standard base64 with padding of the hex
   digest, PF-15), `UNSIGNED-PAYLOAD`, `X-Amz-Expires` clamped as `url`; the target's `headers`
