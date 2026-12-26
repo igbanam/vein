@@ -87,23 +87,77 @@ with `// vein:previews`) and the `/vein/mail` controller (`MailPreviews`, 404 un
 wrote would conflict with the second once edited, and they name no `vein.mail` symbol — cost if
 wrong: a new app carries an empty preview page.
 
-Ruling: production delivery is `MailDelivery(production)`, a layer (`needs { vein.Secrets, … }`)
-that delivers through `Delivery.Smtp(smtp_config())` in production and `Delivery.File("tmp/mail")`
-otherwise; `smtp_config` reads `mail.smtp.host|port|username|password|implicit_tls` through
-`vein.Secrets` at each delivery —
-the `Settings` struct has no anchor; the brief asks for `Delivery.File("tmp/mail")` with
-`Delivery.Smtp` from settings in production — cost if wrong: one layer of indirection per message.
+Ruling (stop-and-report finding, for the lead): Blood 0.0.23 refuses, in a package an app
+fetches (a `Git` or `Local` source), any item declared in another package's namespace:
+"external package 'vein.mail.smtp' cannot declare anything in namespace 'vein.mail.Delivery'
+(must be 'vein.mail.smtp' or 'vein.mail.smtp.*')" (seen in the Local-source flow outside the
+workspace, `blood check`). Inside the workspace it builds, so no gate saw it. Six adapter layers
+are declared that way: `vein.mail.Delivery.Smtp` (vein.mail.smtp), `vein.storage.Blobs.S3`
+(vein.storage.s3), `vein.cache.Store.Db` (vein.cache.db), `vein.cache.Store.Redis`
+(vein.cache.redis), `vein.cable.PubSub.Pg` (vein.cable.pg), `vein.cable.PubSub.Redis`
+(vein.cable.redis); no generated app can use any of them. Fixing it renames six layers (seams in
+contracts 14, 17, 19, 20; packages this task does not own), so it is not done here.
+
+Ruling: production delivery is `MailDelivery(production)`: `.eml` files under `tmp/mail` outside
+production; in production each delivery logs at `Error` ("mail is not sent: this version of Vein
+has no delivery an app can use in production") and fails `Transport`, so the job stays in
+`jobs failed` to retry once mail can go; the mailer's notes say so. `mailer_packages()` is
+`["vein.mail"]` alone — the brief's `Delivery.Smtp` from settings would name `vein.mail.smtp`,
+and a generated app that names it does not build (finding above) — cost if wrong: generated apps
+send no mail in production until the layer is renamed; then `MailDelivery` gains the SMTP branch
+(`provide { vein.mail.smtp.<Layer>(config) } { deliver }`, settings read through `vein.Secrets`)
+and `mailer_packages` gains `vein.mail.smtp`.
 
 Ruling (seam addition, contract text for the lead): `pub fn package_text(text: str, packages:
-[str], source: Source) -> str fails { Error }` in `vein.gen`: the app's `package.blood` text with
-a `Dep` line per package not yet a dependency (before `// vein:deps`, in `dep_line`'s form for
-`source`) and, for `Git`/`Local`, the grants recomputed with `grants_for` (lines a new direct
-dependency makes invalid removed, new ones added before `// vein:grants`). The `vein` tool calls
-it for `generate mailer` (`vein.mail`, `vein.mail.smtp`). Why: `mailer(app, name, actions)` gets
-no `Source`, so it cannot write a `Git`/`Local` `Dep` line, and every full app's
-`Grant { via: ["vein.testing", "vein.mail"] }` must go once `vein.mail` is direct (a grant may not
-end at a direct dependency), which an insert-only `Edit` cannot do. Cost if wrong: one more pure
-function in contracts 22.
+[str], source: Source) -> str fails { Error }` and `pub fn mailer_packages() -> Vec<str>` in
+`vein.gen`: the app's `package.blood` text with a `Dep` line per package not yet a dependency
+(before `// vein:deps`, in `dep_line`'s form for `source`) and, for `Git`/`Local`, the grants
+recomputed with `grants_for` (lines a new direct dependency makes invalid removed, new ones added
+before `// vein:grants`, the developer's own kept). The `vein` tool calls it for `generate
+mailer`. Why: `mailer(app, name, actions)` gets no `Source`, so it cannot write a `Git`/`Local`
+`Dep` line, and every full app's `Grant { via: ["vein.testing", "vein.mail"] }` must go once
+`vein.mail` is direct (a grant may not end at a direct dependency), which an insert-only `Edit`
+cannot do. Cost if wrong: two more pure functions in contracts 22.
+
+Ruling: after `package.blood` changes (a first mailer), `vein generate` runs `blood pkg lock` in
+a non-workspace app, as `vein new` does (P94; no master key, `BLOOD_PKG_ALLOW_LOCAL=1` for
+`Local`); a failed lock leaves the files and exits 1 with the command to finish — without it
+`blood check` refuses ("`vein.mail` ... marked test_only in package.lock but declared in deps") —
+cost if wrong: one `blood` child per first mailer.
+
+Ruling: `std.Json` writes a tuple variant's value under `"0"` (`Jobs.Cleanup(Cleanup {})` is
+`{"Cleanup":{"0":{}}}`, probed), while `recurring_from_toml` writes `{"<job>":<args>}`; the
+generated `jobs schedule` reads each payload as written, else as `{"<job>":{"0":<args>}}`
+(`wrapped_payload`), and refuses a task neither reads — a generated job keeps its own struct
+(design 9.10) and Task 6's format is a seam — cost if wrong: one string rewrite of a payload
+`recurring_from_toml` produced; contracts 18's "`{"<job>": <args>}`" sentence needs the tuple
+form named (contract text for the lead).
+
+Ruling: new non-workspace apps get `blood-lint.json` `{"affine": ["<app>.Jobs"]}` — a new app's
+`Jobs` (only `Ping`) copies, and `unmarked_copy` asks for `Copy`, which W3-18 drops on purpose; a
+workspace member's lint reads the workspace's file, so `examples/blog` needs `"blog.Jobs"` there
+(hand-off to Task 17) — cost if wrong: one generated file.
+
+Ruling: a generated job derives `Copy` (`@derive(Copy, std.Json) pub struct <Name> {}`; its doc
+says to drop it when a field holds text) — the brief writes `@derive(std.Json)`, but an empty
+struct copies and `unmarked_copy` would be a finding in every generated app — cost if wrong: a
+developer adding a `str` field removes `Copy`.
+
+Ruling: the storage migration's `down` becomes one `execute` per table (`DROP TABLE vein_blobs`,
+then `vein_attachments`, then `vein_variant_records`, undone newest first) — `rollback` runs each
+`down` as one statement ("An `execute` whose `down` text holds several statements fails when it
+runs", migrator doc), so Task 12's multi-statement `down` could not roll back; a generated test
+rolls back to the job queue's migration and migrates again — cost if wrong: two empty `up`
+statements in the migration's script (run on SQLite in the tests; PostgreSQL unrun, WP-3A).
+
+Ruling: `/vein/mail`'s HTML part is `/vein/mail/{mailer}/{action}/html_part`, not `.../html` —
+`vein check`'s literal-markup scan reads `/html"` as upstream's `html"` (a false positive) — cost
+if wrong: none.
+
+Ruling: `config/recurring.toml`'s generated text (`config_files.blood`) is rewritten to the
+`[[task]]` shape `recurring_from_toml` reads, and `config/ci.toml` drops "not available" — `jobs
+schedule` now reads the file, and the old text said it was not read and used a shape it refuses;
+only those two constants change, before Tasks 19 and 13 take the file — cost if wrong: none.
 
 Ruling (seam addition, contract text for the lead): `controller` gains a trailing
 `api_only: bool = false` (as P91 did for `resource` and `scaffold`); with `true` it writes a JSON
@@ -114,6 +168,46 @@ one parameter.
 Ruling: `generate mailer` in an `--api` app is refused (exit 1): its templates need `html` and
 `vein views build`, which an API app has neither of — cost if wrong: API apps write mail by hand
 until a later version.
+
+Ruling: `vein generate` prints the plan's notes (`  note    ...`) after what it wrote — the
+model's "run `vein db migrate`" and the mailer's notes were never shown — cost if wrong: none.
+
+Ruling: the transactional-enqueue tests write the `provide` that `enqueue_in` holds rather than
+call it — a tested `pub fn` no production code reaches is a lint finding (`unwired_export`) —
+cost if wrong: `enqueue_in` itself is checked by `blood check`, not by a test.
+
+## Real SMTP transport's first run (Q7 (a); routed from WP-2A)
+
+`mailpit` v1.35.1 (`axllent/mailpit`) on loopback, `Delivery.Smtp` from a scratch workspace member
+(deleted; a fetched `vein.mail.smtp` does not build, see above), one message per run:
+
+| mailpit | host | outcome |
+|---|---|---|
+| no TLS | `127.0.0.1` | delivered (in mailpit: headers, quoted-printable text part, `Message-ID` at the From domain) |
+| no TLS | `localhost` | delivered |
+| no TLS | `mail.localtest.me` (not loopback, TLS required) | `Transport`: STARTTLS not offered, nothing sent |
+| STARTTLS offered, self-signed | `127.0.0.1` | delivered, not upgraded (the loopback rule) |
+| STARTTLS offered, self-signed | `localhost` | delivered, not upgraded |
+| STARTTLS offered, self-signed | `mail.localtest.me` | `Transport`: the certificate is not trusted |
+
+Blocked: a STARTTLS upgrade that succeeds (no certificate the system roots trust can be served on
+loopback here).
+
+## Smoke run of the built app (scratch app, SQLite, job + mailer + scaffold)
+
+`serve --prepare` made `db/zzapp.db` and applied 4 migrations, then served `/up` 200, `/vein/mail`
+200 (diagnostics on in development) listing `notifications/welcome`, the preview 200 and its HTML
+part `text/html`; `SIGTERM` exit 0. `jobs failed` printed the header, then a row with the reason's
+line feed written `?` and cut at 80 bytes; `retry 5` "no failed job 5" exit 1; `retry abc` exit 2;
+`retry all` "0 failed jobs retried"; `discard 1` then again exit 1. `jobs relay` without
+`queue.database` refused, exit 1; with it, one outbox row moved to the queue database with key
+`vein.outbox:1`, outbox emptied, `SIGTERM` exit 0. `jobs schedule` refused a task naming no job,
+exit 1; with `Cleanup` it started and stopped on `SIGTERM`, exit 0. `jobs work` ran a `Jobs.Mail`
+(an `.eml` written under `tmp/mail`) and a `Cleanup`, both `outcome=ok`.
+
+The Local-source flow outside the workspace (as gate 8 runs it): `vein new`, `generate job`,
+`generate mailer` (locked), `generate scaffold`, `vein check` (lint 0 findings, no allow list) and
+`vein test` 32/32.
 
 Ruling: `job` refuses (`BadName { name }`) `Mail` and `Ping` (variants the app has), the app's type
 names, a name `names_of` refuses and a reserved word; a plural equal to its singular is accepted
