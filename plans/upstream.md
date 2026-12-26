@@ -528,3 +528,81 @@ The tape (VM) engine refuses upstream `html`'s interpolator: a `fuzz:` test whos
 with "host effects require native execution". Seen in a scratch copy of `vein.html` on the gate
 (H6). Vein: the `fuzz:` test drives the pure scanner and `audit`, and a native
 `verify.property` drives the builder.
+
+## A custom column type cannot declare its SQL type (wave 3, W3-21)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `sql`.
+- Reproduction: a value type outside `sql` that implements `sql.ToVal` and `sql.FromVal` as a
+  64-bit integer (`vein.record.Time`: `to_val` answers `sql.Val.Int(ns)`), used as a field of a
+  `@derive(sql.Table)` struct without a field attribute. `create_table_sql` (and the field's
+  `sql.ColumnDef.sql_type`) makes it a `TEXT` column (as `vein.record.Time`'s documentation records),
+  and nothing on the type can change that; only `@sql.Table(sql_type: "BIGINT")` on every such field gets an integer column. In a
+  `TEXT` column SQLite stores and compares the bound integer as text, so `ORDER BY created_at`
+  and `WHERE created_at < $t` sort lexically, not by time.
+- Wanted: a way for the type itself to declare its column type once (for example an associated
+  constant or a `fn sql_type() -> str` on `sql.ToVal`, or a `sql.ColumnType` trait the deriver
+  consults), so every field of that type gets it without an attribute.
+- Vein: wave 3 (WP-37, Task 5) makes `Time.from_val` read integer values only again and adds
+  `vein.record.check_times<T>()`, which fails `SchemaMismatch` for every `Time` column that is not
+  integer-class; `<app> db check` calls it per model (Task 14). Generated models keep writing the
+  `sql_type: "BIGINT"` attribute.
+- Ruling: W3-21 (ledger, wave 3); the owner TODO of W2-34 (STATE 7).
+
+## `std.sys.Command` finds `program` on the caller's `PATH`, not on `env`'s (wave 3)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (2026-12-26, wave 3 Task 1 Step 5, `tools/vein-upstream/spikes/wave3_probes`,
+  `media`): `std.sys.Process.run_status(std.sys.Command { program: "ffmpeg", args: [...], cwd,
+  env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"]), stdout: .File { path },
+  stderr: .Capture, timeout_ns })`, with `ffmpeg` in `/opt/homebrew/bin`:
+  - the program started with that folder on its own `PATH`: runs, exit 0;
+  - the same binary started as `/usr/bin/env PATH=/usr/bin:/bin <binary> ...`: `run_status`
+    fails (not found); the `stdout` file is created anyway, empty.
+- `std.sys.Command.env` documents the child's environment; neither it nor `program` says which
+  `PATH` resolves a bare name. The behaviour matches `posix_spawnp` (the caller's environment).
+- Wanted: say so in `Command.program`'s documentation, or resolve a bare name on `env`'s `PATH`
+  when `env` is given (as `execvpe` does); and do not create a `Stream.File` target when the
+  program never starts.
+- Vein: `Previewer.Tools` (WP-32, Task 9) resolves `ffmpeg`, `ffprobe` and `pdftoppm` against
+  W3-19's fixed folders itself and passes the absolute path, so the fixed `PATH` decides; a
+  failed run's folder is removed (W3-19).
+- Ruling: Task 9's note (from the Task 1a report).
+
+## Spike S12: a WebSocket read and written from the server tick (wave 3)
+
+Not a bug report. Recorded so that an upstream change to the pieces it rests on is noticed.
+
+- Blood 0.0.23, first-party `http`. Spike: `tools/vein-upstream/spikes/websocket/` (README has
+  the runs).
+- Result: **PASS**, 12 of 12 recorded runs. An `http.Exchange` root upgrades `GET /ws`, takes the
+  `DetachedConn` in `on_upgrade` (`into_fd`), and a layer both the root and the `http.Ticker`
+  need keeps the descriptors in a `Shared<Mutex<Vec<…>>>`. The tick (50 ms) switches each one
+  non-blocking, reads with `std.sys.Net.recv_upto` (a `WouldBlock` failure matched as
+  `std.sys.IoError { kind: .WouldBlock, .. }`), decodes with `http.ws_decode_frame`, writes with
+  `http.ws_encode_frame` and `std.sys.Net.send`. Three echoes arrived in order after one tick
+  (49 to 51 ms); `GET /up` was answered throughout (up to 9,057 requests per run, all 200); the
+  worst tick gap was 57 ms, the worst tick body 61 µs. With the descriptor left blocking (negative
+  control) one tick blocked the reactor for 30 s.
+- Friction: upstream has no server-side WebSocket connection (only the client `WsClient` and
+  `WsConn`), so `vein.cable` writes the loop itself; `std.sys.Net.send` on a non-blocking socket
+  can fail `WouldBlock` after a partial write without saying how much went out, so the cable
+  writes with `send_from` and keeps an outgoing queue.
+- Ruling: S12 (ledger, wave 3). W3-31 does not apply; Task 13 runs.
+
+## Probe S13: two `sql.sqlite.Memory` layers in nested `provide` (wave 3)
+
+Not a bug report. Kept probe: `tools/vein-upstream/probes/nested_db/` (fact S13, expected
+`Passes`; `blood run vein_upstream.main -- probes`).
+
+- Blood 0.0.23, first-party `sql`, `sql.sqlite`.
+- Result: **PASS** (4 of 4 tests). Under `provide { sql.sqlite.Memory }` table `a` is created;
+  an inner `provide { sql.sqlite.Memory }` creates `b` and inserts a row; inside the inner block
+  `sql.Db` is the inner database (it holds `b` and its row, and not `a`); after the inner block
+  the outer database has `a` and not `b`. An inner `provide` of `sql.Db` shadows the outer one
+  for its block only.
+- Ruling: S13 (ledger, wave 3). The outbox relay of W3-10 stays: the generated `jobs relay` arm
+  reads the app's database and pushes into the queue's through a nested `provide` (Task 14).
