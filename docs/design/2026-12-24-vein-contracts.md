@@ -1219,8 +1219,10 @@ namespace vein.web.record
 
 /// The response for an action's outcome. On failure: logs the error with the request id and
 /// answers NotFound 404, Invalid 422, Stale 409, anything else 500, as HTML or JSON by the
-/// request's format; a diagnostic page when `Current.diagnostics()`.
-pub fn reply(move outcome: Result<http.Response, vein.record.Error>) -> http.Response
+/// request's format; a diagnostic page when `Current.diagnostics()`. With `json_errors` (the app's
+/// `Config.json_errors`) every failure answers the JSON shape, `errors` by field for `Invalid`,
+/// whatever the format; diagnostics never turn it into HTML (WP-38c).
+pub fn reply(move outcome: Result<http.Response, vein.record.Error>, json_errors: bool = false) -> http.Response
     needs { std.Log, vein.web.Current }
 ```
 
@@ -2262,7 +2264,11 @@ pub fn mailer_packages() -> Vec<str>          // ["vein.mail", "vein.mail.smtp"]
 /// stale grants are replaced, a developer's own grants kept, idempotent. `AnchorMissing` when an anchor is gone.
 pub fn package_text(text: str, packages: [str], source: Source) -> str fails { Error }
 pub fn channel(app: str, name: str) -> Plan fails { Error }
-pub fn authentication(app: str, version: i64) -> Plan fails { Error }
+/// Users migration at `version`; an `--api` app's sessions migration at `version + 1` (`BadName`
+/// when there is none). `database` is the app's engine (the tool reads it from `package.blood`): a
+/// full app's reset job opens the app's database itself. A full app also needs `mailer_packages()`
+/// (the tool adds them). Wave 3, WP-38c, rulings 38c-api and 38c-reset-job.
+pub fn authentication(app: str, version: i64, api_only: bool = false, database: Database = .Sqlite) -> Plan fails { Error }
 
 /// Apply one edit to a file's text: insert before the anchor line, once.
 pub fn apply_edit(text: str, edit: Edit) -> str fails { Error }
@@ -2293,6 +2299,18 @@ answers the nine grants `blood pkg add` prints (`plans/upstream.md`, F-P85).
 views return `html.Html`, and its layout template takes `content: html.Html`. Generated views
 write through `vein.html` (section 27), never a bare `html"..."`. An `--api` app gets no `html`
 dependency. `package_graph()` adds `html` to the rows section 1 gives it.
+
+**Authentication (wave 3, WP-38c).** A full app gets `app/models/user.blood`,
+`app/controllers/{authentication,sessions,passwords}.blood` (the first a request-scoped service,
+`user()` and `require()`), `app/mailers/passwords.blood` (through `mailer_plan`; four mailer files
+and the preview line replaced), three views plus the mail view, the users migration, edits at
+`// vein:jobs` (`PasswordReset { email: str }`), `// vein:job-arms`, `// vein:services`
+(`PasswordResets`) and `// vein:layers` (`PasswordResetMail(settings.database.clone())`), and the
+app's own tests. An `--api` app gets `User` and `Session` (`token_digest` = hex SHA-256 of
+`vein.crypto.token(32)`, 30 days), both migrations and JSON `POST`/`DELETE /session`; it has no
+reset. The reset purpose is `priv const RESET_PURPOSE: str = "<app>.password_reset"` (PF-22).
+`veincli`: `generate KIND [NAME] [WORDS...]`; `authentication` takes no NAME, other kinds need one
+(usage error, exit 2).
 
 **Scripts in the binary (wave 3, rulings W3-15, PF-5).** `pkg/vein/gen/generators/scripts/`
 holds one embedded file per script, each owned by the task that owns the script: `hotwire.blood`
