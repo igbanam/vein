@@ -1652,7 +1652,7 @@ claim: 1,000 rows, each claimed exactly once).
 namespace vein.storage
 
 pub enum Error { NotFound, Io, TooLarge, Integrity, Unavailable { tool: str }, Timeout, Database(sql.Error), Signature(vein.crypto.Error) }
-/// Ruling W3-9 (pending WP-31): `NotFound` 404, `Signature(_)` 404 (a bad token reveals
+/// Ruling W3-9: `NotFound` 404, `Signature(_)` 404 (a bad token reveals
 /// nothing), `TooLarge` 413, `Integrity` 422, `Unavailable { .. }` 503, `Timeout` 504, `Io` and
 /// `Database(_)` 500.
 impl http.Status for Error
@@ -1727,7 +1727,7 @@ pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error 
 pub fn preview(blob: Blob, spec: Variant) -> Blob
     needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 
-// `files.blood` (rulings W3-7, W3-8; operations pending WP-31 and, for the uploads, WP-31b)
+// `files.blood` (rulings W3-7, W3-8)
 /// The path the app mounts `Files` at.
 pub const FILES_PATH: str = "/vein/files"
 /// Serves blobs by signed path and accepts direct uploads; the app mounts it at `FILES_PATH` in
@@ -1763,7 +1763,10 @@ pub const DIRECT_UPLOADS_PATH: str = "/vein/files/direct_uploads"
 pub struct UploadTarget { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub fields: Vec<(str, str)> }
 /// The blob a form's signed id names (purpose `vein.storage.direct`, valid for one hour). A
 /// forged, expired or foreign signed id fails, so nothing is attached.
-pub fn blob_from_signed(signed_id: str) -> Blob needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error }   // pending WP-31 (31b)
+pub fn blob_from_signed(signed_id: str) -> Blob needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error }
+/// The number of bytes a disk-upload token lets its PUT carry, or .None when it does not verify
+/// (the app's Site.Root.check_head reads it before the body).
+pub fn disk_upload_bytes(token: str) -> Option<u64> needs { vein.crypto.Keys, std.sys.Clock }
 
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
@@ -1780,9 +1783,14 @@ own name as `signed_path` writes it (`/`, `\`, control bytes and DEL written `_`
 all-dots name `file`, then percent-encoded outside `[A-Za-z0-9._-]`); the segment never locates
 anything. A signed path lasts at most 7 days. `Blobs.Disk` and `Blobs.Memory` answer `NotFound`
 for a key that is not 28 characters of `[a-z0-9]` on every operation; `remove` of a missing key
-succeeds; `Blobs.Disk` creates files `0600` and its key folders `0700` and does not `fsync`.
+succeeds; `Blobs.Disk` creates files `0600` and its key folders `0700` and does not `fsync`; its
+`put` writes a temporary file `<path>.<n>.tmp` it creates exclusively (16 tries, then `Io`) and
+renames it over `<path>`, so two writes of one key at once each write their own file and the last
+rename wins (31b-tmp); a crash can leave a `.tmp` file (clean-up is WP-43's).
 `Files.Live` counts the bytes of whole-file replies being built and answers 503 with
-`Retry-After: 1` when a reply would take the count past 256 MiB (31-serve); a single-`Range` reply
+`Retry-After: 1` when a reply would take the count past 256 MiB (31-serve); `disk_upload` reserves
+its `byte_size` against the same 256 MiB count from before it reads the body until it answers, and
+past the cap it answers 503 with `Retry-After: 1` (31b-inflight); a single-`Range` reply
 is held only to its 64 MiB part. Peak memory per whole-file request is the file's size (at most
 the 100 MiB `store` takes); the count covers reading and building the reply, not the bytes the
 server is still writing to a slow client (31-residual: bounded only by the server's connection
@@ -1793,7 +1801,10 @@ mounted in `Site.Web`, not answered in `Site.Root` (PF-6). At 0.0.23 a body plan
 `Site.Root.routes` registers `PUT /vein/files/disk/{token}` with `RoutePolicy { max_body:
 .Some(104_857_600), body_plan: .Spool { max_bytes: 104_857_600 } }` (a route's `max_body`
 overrides `Config.max_body`; `Spool` arrives `Buffered`); `Site.Root.check_head` is that route's
-pre-body gate: 404 until direct uploads check the token there (Task 19).
+pre-body gate: it answers 404 for a disk token that does not verify (`disk_upload_bytes`) and 422
+for a `Content-Length` other than the token's size, before the body; `Site.Root` needs
+`std.sys.Clock` and adds `nosniff`, `Referrer-Policy` and `X-Frame-Options` to the heads it sends
+(`Exchange.on_send`, when absent).
 Task 1b declared `Files` with `@derive(http.Api)` and no layer, and Blood accepted it, so no
 fallback was needed. Every storage URL a view writes (`signed_path`, variant paths) goes through a
 URL hole of the gate; their values are relative paths of `[A-Za-z0-9._%/?=-]` with no `&`, `,` or
@@ -1877,7 +1888,7 @@ through presign parameters, so safety rests on the forced `attachment` and the s
 ### Direct uploads v1
 
 Vein's own protocol (ruling W3-29; owner Q2). The script is `pkg/vein/storage/js/vein_upload.js`
-(WP-31b, Task 19), written into full apps as `assets/vein/upload.js` and pinned `vein/upload`.
+(WP-31b, Task 19; applied), written into full apps as `assets/vein/upload.js` and pinned `vein/upload`.
 
 1. The script finds `input[type=file][data-direct-upload-url]` (the app passes
    `("data-direct-upload-url", vein.storage.DIRECT_UPLOADS_PATH)` in the field's attributes). On
@@ -1893,6 +1904,28 @@ Vein's own protocol (ruling W3-29; owner Q2). The script is `pkg/vein/storage/js
    `vein:upload:start {file}`, `vein:upload:progress {file, loaded, total}`,
    `vein:upload:end {file, key, signed_id}`, `vein:upload:error {file, status, message}`; an error
    re-enables the submit and does not submit.
+
+The request for a target answers 400 for a body that is not one JSON object with the four keys of
+their kinds, 413 for a body over 4 KiB or a size over 100 MiB, 422 for a value outside its limits
+(size 0 included); unknown keys are ignored. The disk target is `PUT FILES_PATH/disk/<token>` with
+the recorded type as `Content-Type`; `disk_upload` answers 404 for a bad token or a gone row, 422
+for another length or checksum, 204 when stored. The disk `PUT` passes the visit, so it carries the
+CSRF header too. `Site.Root.check_head` answers 404 for a disk token that does not verify and 422
+for a `Content-Length` other than its size, before the body. `Blobs.S3.upload_target` (now
+`vein.storage.s3.Blobs`) signs `host`, `content-length`, `content-type` (plain media type, else
+octet-stream) and `x-amz-checksum-sha256`, and hands back `Content-Type` and
+`x-amz-checksum-sha256`; the bucket's CORS must allow them.
+
+Limits as built (31b-from-signed, 31b-type, 31b-quota): `blob_from_signed` cannot check that the
+bytes exist (its seam has no `Blobs`), so a form submitted before its upload finished attaches a
+byte-less blob and `show` answers 404; checking would need `needs { Blobs, sql.Db,
+vein.crypto.Keys, std.sys.Clock }`, a seam change not made. An S3 direct upload is never sniffed,
+so its row keeps the W3-8 list type (often `application/octet-stream`, served as an attachment).
+In generated full apps `POST /vein/files/direct_uploads` is limited to 60 per hour per client
+through `vein.web.rate_limit` (`UPLOAD_TARGETS_PER_HOUR`, key `vein.storage.direct_uploads`, in
+`app/site.blood`; 429 with `Retry-After`); `Site.Live` needs `vein.web.Current, vein.cache.Store`.
+Without `web.trusted_proxies` every client shares one counter, and the memory cache counts per
+process, so set trusted proxies in production (Task 16's production config does).
 
 The blob key is reported in `vein:upload:end`; the server accepts only the signed id
 (`blob_from_signed`, purpose `vein.storage.direct`, 1 hour). The blob row is created at step 1;
@@ -2320,7 +2353,7 @@ holds one embedded file per script, each owned by the task that owns the script:
 [<source> <namespace.CONST> ...] <out>`, one or more pairs then the output file);
 they hold constants only. The registry `pub fn script_files(names: [str]) -> Vec<File> fails { Error }`
 (`BadName` for an unknown name, `Conflict` for a name given twice; `"turbo"` and `"stimulus"` each
-write the script and its `LICENSE-*`) lives in
+write the script and its `LICENSE-*`; `"vein_upload"` writes `assets/vein/upload.js` alone, no licence file) lives in
 `scripts/files.blood` (WP-30b; Tasks 19 and 13 also modify it and
 `tools/vein-check/scripts_tests.blood`). Paths in apps: `assets/vendor/turbo.js`,
 `assets/vendor/stimulus.js`, `assets/vendor/LICENSE-turbo`, `assets/vendor/LICENSE-stimulus`,
@@ -2338,20 +2371,24 @@ app-lifetime `provide` in `main.blood` holds `http.SseHub.Memory`, `vein.cable.L
 `vein.cable.PubSub.Db`, `vein.storage.Blobs.Disk("storage")`, `vein.storage.Previewer.Tools("tmp")`
 and `vein.storage.Files.Live`, once around the serve (before `// vein:layers`), and the serve
 provides `Site.Web(web)`, `Site.Root` and `Site.Tick` with `options.tick_ms = .Some(100)`.
-`Site.Root` (needs `{ http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners }`) answers
-the cable stream path and registers `PUT /vein/files/disk/{token}` with a 100 MiB `Spool` plan,
-which its `check_head` refuses with 404 until direct uploads (WP-31b, Task 19) check the token
-there; `Site.Tick` (needs `{ vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log }`)
-keeps its cursors in a `Shared<Mutex<Cursors>>`. `Site.Live` forwards only `GET` and `HEAD` to
-`Files` until Task 19 (`Files.Live.direct_upload` and `disk_upload` are pending bodies). The
+`Site.Root` (needs `{ http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, std.sys.Clock }`
+after Task 19) answers the cable stream path and registers `PUT /vein/files/disk/{token}` with a
+100 MiB `Spool` plan, whose `check_head` answers 404 for a token that does not verify
+(`vein.storage.disk_upload_bytes`) and 422 for another `Content-Length`, before the body; the root
+has no `std.Log` (the cable token stays out of every log) and adds `nosniff`, `Referrer-Policy`
+and `X-Frame-Options` to the heads it sends through `Exchange.on_send`, when absent; `Site.Tick` (needs `{ vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log }`)
+keeps its cursors in a `Shared<Mutex<Cursors>>`. `Site.Live` forwards `GET`, `HEAD`, `POST` and
+`PUT` to `Files` (every other method is 405 from the router, with a 404 arm kept as backstop), and
+needs `vein.web.Current, vein.cache.Store` for the upload-target quota (60 per hour per client on
+`POST /vein/files/direct_uploads`, `UPLOAD_TARGETS_PER_HOUR`; contracts 19). The
 cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
 `create_vein_storage_tables`, written from their `schema_sql`, after the job queue's migration 1
 `vein.job` (PF-4); the test provide lists gain `vein.storage.Blobs.Memory` and
 `vein.storage.Files.Live`. `config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus`
 (Task 12), `vein/upload` (Task 19) and `vein/cable` (Task 13); `assets/application.js` imports
-both Hotwire modules and runs `window.Stimulus = Application.start()` (Task 19 adds
-`import "vein/upload"`); `assets/vendor/{turbo,stimulus}.js` and `assets/vendor/LICENSE-*` are
-written from the binary (`script_files`). The generated `.gitignore` gains `storage/` (where
+both Hotwire modules, `import "vein/upload"` (Task 19) and runs `window.Stimulus =
+Application.start()`; `assets/vendor/{turbo,stimulus}.js`, `assets/vendor/LICENSE-*` and
+`assets/vein/upload.js` are written from the binary (`script_files`). The generated `.gitignore` gains `storage/` (where
 `Blobs.Disk` keeps files) and `/tmp/` (where `Previewer.Tools` runs its tools). `--api` apps are
 unchanged (their files are byte-identical, pinned by three digests). The
 generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
