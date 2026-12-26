@@ -173,10 +173,86 @@ cover frame then says "The cover cannot be shown." and logs `Warn … kind=not_f
 F3 (minor, fixed here): a recurring task named with a space is logged with the space written `?`
 (`task=hourly?cleanup`); the example's task is named `cleanup`.
 
+F4 (Important; not this task's code): `db reset` fails in every generated full app made by this
+wave's generator. The generated migration 1 is
+`Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(dialect), "DROP TABLE vein_jobs")`,
+but `vein.job.schema_sql` now also creates `vein_job_outbox` and `vein_recurring_runs` (W3-10,
+PF-4), which the `down` leaves; rolling every migration back keeps them, and applying migration 1
+again fails (`database error Error.UniqueViolation`; `.tables` after the failed reset:
+`schema_migrations vein_job_outbox vein_recurring_runs`). Seen on the built example. The fix
+belongs to the generator (`db/migrations.blood`: drop all three tables, as Task 14 split the
+storage migration's `down`), with a rollback-everything test; the example is not patched here
+(the same reason as F1).
+
+## The channel part (after Task 13 merged; `wave-3` at fd0973c merged into this branch)
+
+Task 13's generator output was taken from a scratch app made the same way with the new `vein`
+(`app/site.blood`, `main.blood`, `config/importmap.toml`, `app/test_layers.blood`,
+`app/app_tests.blood`, the new `app/channels.blood`, `assets/vein/cable.js`,
+`assets/channels/consumer.js`), and this task's edits put back on top (the `Site.Web` needs line,
+`Previewer.None` in the test lists). Then `vein generate channel Comments`, grown by hand:
+
+- `CommentsChannel.subscribed` keeps the generated deny-by-default (`"sign in first"` without an
+  identity) and follows `comments:<post>` for `{"post": <id>}` (a positive id), else `"no post"`.
+- `CommentsChannel.received` echoes a comment `{"post", "text"}` from a signed-in reader (text 1 to
+  500 bytes; any message over 2 KiB dropped before parsing) to every subscriber of that post as
+  `{"by": "user <id>", "text"}`, encoded with `std.json.encode`. Comments are not stored.
+- The post page carries `vein.view.meta_tag("vein-cable-token", vein.cable.signed_identity(user
+  id))` and the comments section for a signed-in reader, and "Sign in to comment." otherwise.
+- `assets/channels/comments.js` (the app's own module, pinned and imported on every page) opens
+  its socket on the first post page with a comments section and follows the page across Turbo
+  visits; comments are written with `textContent`.
+- `db/seeds.blood` stores two development readers (`db seed`; never outside development), since the
+  app has no sign-up page; `main.blood` opens the key ring for `db seed` and `db reset` only.
+
+Ruling: the comments section's token is written with `vein.view.meta_tag`, not a template hole —
+the gate refuses a hole in `meta content` (a refresh can redirect; W1-11) — cost if wrong: none.
+
+Ruling: `comments.js` creates its consumer on the first post page instead of importing
+`channels/consumer` — the generated consumer reads `<meta name="vein-cable-token">` when the
+module is first imported, which with Turbo Drive is the first page of the visit (often the index,
+which has no token), so the socket would stay anonymous — cost if wrong: a reader who signs in as
+someone else in the same tab keeps the first identity until a reload (said in the module and the
+manual check). Hand-off below: the generated consumer could read the token per connection.
+
+Ruling: development seeds with public passwords, guarded to `.Development` and mutation-checked
+("the production seeds store no reader") — the manual channel check needs two signed-in readers
+and the app has no sign-up — cost if wrong: none outside development.
+
+Ruling: `db seed` and `db reset` open the key ring through their own path (`seed_database`); the
+other `db` commands still run without the master key — `vein.crypto.Keys.Live` with an empty ring
+traps in `vein.crypto.key_ring` (found by the hand run: `db migrate` trapped with the first
+version) — cost if wrong: none.
+
+### The channel, run (2026-12-26)
+
+The built example, `db migrate`, `db seed`, served on `127.0.0.1:3100`; `ada` (user 1) and `grace`
+(user 2) signed in with `curl`; post 1 created; each reader's token read from the post page (81
+bytes; the anonymous page has none and shows the sign-in link). A stdlib-only client
+(`python3 -I`, a scratch file outside the repository, not kept) did the handshake and frames:
+
+| Check | Result |
+|---|---|
+| Two sockets with the readers' tokens, `Origin` the app's own | 101, `{"op":"welcome"}` each |
+| `subscribe` `Comments` `{"post":1}` on both | `{"op":"confirm","id":"s1"}` each |
+| A sends `{"post":1,"text":"hello from A <b>"}` | both receive `{"op":"message","id":"s1","data":{"by":"user 1","text":"hello from A <b>"}}` |
+| B sends `and back from B` | both receive it, `"by":"user 2"` |
+| A socket with no token, then `subscribe` | 101, `welcome`, `{"op":"reject","id":"s1","reason":"sign in first"}` |
+| A reader's token, `Origin: http://evil.example` | 403 |
+| A tampered token (last 4 characters replaced) | 403 |
+| Server log | no `Warn`, no `Error`, no `token=` anywhere |
+
+Not run here: the client script's reconnect after a restart, its resubscription and ping/pong in a
+browser (manual check section 6).
+
 ## Hand-offs opened
 
 - `vein.view` (WP-25's seam, wave 4): `Form.file_field(f, field, attrs: Vec<(str, str)> = [])`, so a
   direct-upload field needs no hand-written `void_tag`.
+- `vein.gen` (WP-34b's channel generator): the generated `assets/channels/consumer.js` reads the
+  identity token once, at import; with Turbo Drive that is the visit's first page. Reading the
+  meta tag per connection (or a documented "create it where the token is") would let a page signed
+  in later use its token.
 - `vein.gen` (WP-30b/WP-38b's generators, wave 4): a generated `Site.Web` could need
   `vein.storage.Blobs` and `vein.storage.Previewer` (and the generated test lists provide
   `Previewer.None`), so a controller can show a variant or a preview without editing the site.

@@ -26,7 +26,10 @@ Use `~/.blood/toolchains/v0.0.23` first on `PATH` in every terminal:
    `git checkout -- blog` to put every committed file back.
 3. `cd examples/blog`, then `/tmp/vein-0.4.0/vein build` (writes `./blog`; do not set `BLOOD_DB`
    to a folder inside the checkout, `blood` refuses it).
-4. `rm -f db/blog.db && ./blog db migrate` (expect `5 migrations applied`).
+4. `rm -f db/blog.db && ./blog db migrate && ./blog db seed` (expect `5 migrations applied`, then
+   `the seeds are loaded`: two development readers, `ada@example.com` / `ada-reads-the-blog` (user
+   1) and `grace@example.com` / `grace-reads-the-blog` (user 2); `db/seeds.blood`). Do not use
+   `db reset` (finding F4 in `plans/wp/WP-03c.md`).
 5. Make the test files (in `/tmp/vein-0.4.0`):
    - a 20 MiB image: `ffmpeg -f lavfi -i testsrc=size=2700x2000 -frames:v 1 -pix_fmt rgba -compression_level 0 /tmp/vein-0.4.0/cover-20m.png`
      (about 21.6 MB; check with `ls -l`);
@@ -119,11 +122,41 @@ passes) and record the 20 MiB result as the known failure.
 3. Expected on disk, in `examples/blog`: `tmp/` exists; no `vein-media-*` folder is left in
    `tmp/` after the page has loaded; `storage/` holds the files.
 
-## 6. Channels over WebSocket (W3-17, W3-28; S12 passed)
+## 6. Channels over WebSocket: a comment both ways, and a server restart (W3-17, W3-28, W3-30 (4))
 
-Task 13 (WebSocket channels, `vein_cable.js`, `vein generate channel`) merges after this file was
-first written; the `Comments` channel of the example and its steps are added then (Task 17's
-second commit series). Until that section is filled in, this check is NOT RUN.
+The example's `Comments` channel (`app/channels/comments.blood`, `assets/channels/comments.js`):
+a signed-in reader's post page carries `<meta name="vein-cable-token">` and a comments section;
+the page module opens one socket on the first such page and subscribes to that post's comments.
+
+1. Window A (a normal window): `http://localhost:3000/session/new`, sign in as `ada@example.com` /
+   `ada-reads-the-blog`. Window B (a private window, so it has its own cookies): sign in as
+   `grace@example.com` / `grace-reads-the-blog`.
+2. In window A create a post `Talk` (no cover). Open `http://localhost:3000/posts/<its id>` in both
+   windows and reload each once (the socket takes the token of the first post page it sees).
+3. Expected in each window: a "Comments" heading with a text field; the console shows
+   `Comments: connected`; the Network tab (filter `WS`) shows `/vein/cable/socket?token=…` with
+   status 101, and in its Messages: `{"op":"welcome"}` received, `{"op":"subscribe","id":"s1",
+   "channel":"Comments","params":{"post":<id>}}` sent, `{"op":"confirm","id":"s1"}` received, then a
+   `{"op":"ping"}` received and a `{"op":"pong"}` sent every 3 seconds.
+4. In window A type `hello from A` and press **Send**. Expected: both windows add
+   `user 1: hello from A` under Comments within a second. In window B send `and back from B`:
+   both add `user 2: and back from B`.
+5. Send `<b>bold?</b>` from A: both windows show it literally, as text (no bold).
+6. Server restart: in the server's terminal press Ctrl-C, then start it again
+   (`./blog serve --addr 127.0.0.1 --port 3000`) within about 10 seconds.
+   Expected in each window: `Comments: disconnected`; the browser's own lines for the refused
+   connection attempts while the server is down (record them; they are not the script's errors);
+   then a new socket with status 101, `welcome`, the `subscribe` sent again by itself, `confirm`, and
+   `Comments: connected`. Send a comment each way again: both arrive (step 4).
+7. Anonymous reader: a third window (private, not signed in) on the same post shows "Sign in to
+   comment." and opens no socket (Network, `WS`: nothing).
+8. Console in windows A and B over the whole section: no errors from `vein/cable.js`,
+   `channels/comments.js` or Turbo.
+
+What Task 17 checked without a browser (`plans/wp/WP-03c.md`): the same subscribe, both-ways
+comments, anonymous reject, a foreign `Origin` and a tampered token (both 403) over a real loopback
+socket. What only this section checks: the client script's reconnect, back-off and resubscription,
+its ping/pong, and the page module.
 
 ## 7. Two schedulers push each fire time once (W3-10, design 9.10)
 
