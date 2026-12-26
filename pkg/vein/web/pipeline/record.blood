@@ -22,7 +22,7 @@ priv fn log_request_fields(method: http.Method, path: str, query: str, request_i
     let params = filtered_query(query, filter)
     std.Log.log(.Info, "vein.web.request", "request", [
         .Str("method", method.name()),
-        .Str("path", path),
+        .Str("path", logged_path(path)),
         .Str("route", ""),
         .Uint("status", status.to_u64()),
         .Uint("duration_ms", duration_ms),
@@ -36,7 +36,7 @@ priv fn log_request_fields(method: http.Method, path: str, query: str, request_i
 priv fn log_overflow(closed: Closed) needs { std.Log } {
     std.Log.log(.Error, "vein.error", "session too large for its cookie", [
         .Str("request_id", closed.request_id),
-        .Str("route", closed.path),
+        .Str("route", logged_path(closed.path)),
         .Str("error", "CookieOverflow"),
         .Uint("size", closed.overflow_bytes),
     ])
@@ -92,6 +92,61 @@ priv fn filtered_query(query: str, filter: [str]) -> str {
     }
     out.into_str_lossy()
 }
+
+/// `path` as the logs write it (ruling 31b-logmask; contracts 24): under the stored-file mount
+/// (`vein.storage.FILES_PATH`, `/vein/files`; `vein.web` does not depend on `vein.storage`, so the
+/// names are repeated here) the segment holding a file token becomes `[FILTERED]`: the first one
+/// (`/vein/files/<token>/<name>`), or the one after `redirect` or `disk`
+/// (`/vein/files/redirect/<token>/<name>`, `/vein/files/disk/<token>`); `direct_uploads` holds
+/// none. Segments are compared percent-decoded and empty ones skipped, so `/vein/%66iles/<token>`
+/// and `//vein//files//<token>` are masked too; letter case is kept. Every other path is written
+/// as it came. Linear in `path`: one buffer grows.
+priv fn logged_path(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    // How many non-empty segments were read; whether they are `vein`, `files` so far; which
+    // segment holds the token (0: none).
+    let seen: u64 = 0
+    let under = true
+    let token_at: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        if end > at {
+            seen += 1
+            if under && seen <= 3 {
+                let name = if end - at <= MOST_MOUNT_NAME { form_decode(path, at, end) } else { "" }
+                if seen == 1 {
+                    under = name == "vein"
+                } else if seen == 2 {
+                    under = name == "files"
+                } else {
+                    token_at = if name == "redirect" || name == "disk" { 4 } else if name == "direct_uploads" { 0 } else { 3 }
+                }
+            }
+            if under && seen == token_at {
+                out.push_str(FILTERED)
+            } else {
+                for i in at..end {
+                    out.push_byte(path.byte(i))
+                }
+            }
+        }
+        if end >= n {
+            break
+        }
+        out.push_byte('/')
+        at = end + 1
+    }
+    out.into_str_lossy()
+}
+
+/// The longest segment `logged_path` decodes to compare with a mount name: `direct_uploads`
+/// with every byte percent-encoded.
+priv const MOST_MOUNT_NAME: u64 = 42
 
 /// Whether `key` (lower-cased) holds one of `words` (lower-cased).
 priv fn is_filtered_key(key: str, words: [str]) -> bool {
