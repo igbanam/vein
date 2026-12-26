@@ -4,7 +4,7 @@
 > opens a loopback port, so it is a recorded spike run, not a package test (PF-21). It may stop
 > building as Blood changes. Not current guidance.
 
-**Verdict: PASS** (17 of 17 recorded runs in batches A to C, plus 5 earlier runs before the idle phase was added).
+**Verdict: PASS** (22 of 22 recorded runs in batches A to D, plus 5 earlier runs before the idle phase was added).
 WebSocket channels can stay in version 1 (W3-31 does not apply; Task 13 runs).
 
 ## Question
@@ -101,13 +101,28 @@ Batch C (`websocket_spike 5`, after review: the verdict also requires `closes_an
 | 5 | one,two,three | 50 | 7933/7933 | 1 | 54 | 69 | 6 | 1 | 0 |
 
 (Run 5 counted 40 ticks.) Batches A and B were judged without the close criterion; every one of
-their runs also answered exactly one close.
+their runs also answered exactly one close. Batch B run 3 and batch C run 1 both answered 9,057
+`/up` requests; both figures are as the program printed them (a coincidence, not a copying
+error).
+
+Batch D (`websocket_spike 5`, after the second review: a close counts as answered only when
+`std.sys.Net.send` of the close frame succeeded; a failed send counts as an error):
+
+| run | echoes | echo_ms | `/up` 200 | `/up` max ms | max tick gap ms | max tick body µs | would_block | closes answered | errors |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | one,two,three | 50 | 9700/9700 | 0 | 54 | 56 | 6 | 1 | 0 |
+| 2 | one,two,three | 51 | 6066/6066 | 0 | 52 | 63 | 6 | 1 | 0 |
+| 3 | one,two,three | 51 | 10332/10332 | 0 | 55 | 45 | 6 | 1 | 0 |
+| 4 | one,two,three | 51 | 8580/8580 | 9 | 52 | 55 | 5 | 1 | 0 |
+| 5 | one,two,three | 52 | 8611/8611 | 8 | 54 | 45 | 5 | 1 | 0 |
+
+(Every run of batch D counted 40 ticks.)
 
 Earlier (before the idle phase; `/up` asked 4 times; same server code): 5 of 5 PASS, `echo_ms`
 49 to 51, max tick gap 51 to 52 ms, max tick body 21 to 80 µs, `would_block` 0.
 
 `echo_ms` ≈ 50 is one tick: the three messages arrive between two ticks and are echoed by the
-next one. The worst tick gap over 17 runs was 57 ms (period 50 ms); the worst tick body 69 µs.
+next one. The worst tick gap over 22 runs was 57 ms (period 50 ms); the worst tick body 69 µs.
 
 ## Negative control (the measurement catches a stall)
 

@@ -584,8 +584,8 @@ Not a bug report. Recorded so that an upstream change to the pieces it rests on 
 
 - Blood 0.0.23, first-party `http`. Spike: `tools/vein-upstream/spikes/websocket/` (README has
   the runs).
-- Result: **PASS**, 17 of 17 recorded runs (the last 5 also require the server to answer the
-  client's close frame). An `http.Exchange` root upgrades `GET /ws`, takes the
+- Result: **PASS**, 22 of 22 recorded runs (the last 10 also require the server to answer the
+  client's close frame; the last 5 count a close only when its send succeeded). An `http.Exchange` root upgrades `GET /ws`, takes the
   `DetachedConn` in `on_upgrade` (`into_fd`), and a layer both the root and the `http.Ticker`
   need keeps the descriptors in a `Shared<Mutex<Vec<…>>>`. The tick (50 ms) switches each one
   non-blocking, reads with `std.sys.Net.recv_upto` (a `WouldBlock` failure matched as
