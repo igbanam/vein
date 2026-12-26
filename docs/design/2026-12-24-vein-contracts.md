@@ -83,7 +83,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.richtext` | `pkg/vein/richtext` | http set | `vein.dom`, `vein.html`, `vein.record`, `vein.storage` | `sql`, `html` |
 | `vein.gen` | `pkg/vein/gen` | none | `vein.inflect` | |
 | `vein.template` | `pkg/vein/template` | none | `vein.html` | |
-| `veincli` | `apps/vein` | `.Fs, .Env, .Process, .Stdio, .Tty, .Clock, .Random` | `vein`, `vein.gen`, `vein.template`, `vein.assets`, `vein.crypto`, `vein.html` | |
+| `veincli` | `apps/vein` | `.Fs, .Env, .Process, .Stdio, .Tty, .Clock, .Random` | `vein`, `vein.gen`, `vein.template`, `vein.assets`, `vein.crypto`, `vein.html`, `toml` (first-party; reads `config/ci.toml`, ruling 38a-toml) | |
 
 The exact capability lists are confirmed in WP-00 by `blood pkg add --dry-run` for each
 first-party dependency; where upstream asks for more than shown, the manifest follows upstream
@@ -2236,6 +2236,52 @@ app's `package.blood` has no `vein.view` dependency: JSON actions only, no templ
 (args without the program name; 0 success, 1 failure, 2 usage error). `veincli.main` only
 provides `std.sys.Host` and calls it; a host package (design 9.16, "Installing `vein`") does the
 same, because only a root package's `main` may provide `std.sys.Host`.
+
+Wave 3 (WP-38a, Task 10). The tool's `Command` (private to `veincli`) gains
+`Dev(DevArgs { port: u16 = 3000 })`, `Assets(AssetsCommand { Build, Clean(CleanArgs { keep: u64 = 2 }) })`,
+`Credentials(CredentialsCommand { Show, Edit })` (the tool's own enum, not the app binary's `vein.CredentialsCommand`
+above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
+
+- **`vein dev`.** Polls every 500 ms over `app/`, `db/`, `config/`, `assets/` and `main.blood`
+  (SQLite files and names starting with `.` skipped; capped at 20,000 files, said once when reached).
+  A change rebuilds with `blood build --dev -o .vein/dev/<app>-dev-<n>` and serves with
+  `serve --port N --worker 1`; the new server is started first, and only when its log shows a
+  `vein.web.serve … listening` line (30 s) is the old one sent `SIGTERM` and its build removed. A failed
+  build, or a new server that does not listen, leaves the old one serving. Builds and
+  `server.log` live under `<app>/.vein/dev/`. Limits (documented in the code): an early exit of the new
+  server costs the whole 30 s wait; a later crash is not detected; a second `vein dev` in the same app is not
+  locked; a `SIGKILL`ed `vein dev` orphans its server; each restart leaves one zombie until `vein dev` ends
+  (0.0.23 cannot wait on a detached pid). Servers go through the `Servers` service (`Servers.Live` in `main.blood`).
+- **`vein credentials edit`.** The plain file is `<temp>/vein-credentials-<16 hex>/credentials.toml`: the
+  folder mode 0700, the file 0600 (`CreateNew`). The saved text is checked with `vein.key_ring` before
+  `credentials_save`; on a refusal the issue is printed (keys, never values) and the editor opens again on the
+  same text; unchanged text aborts without saving (exit 1), as do a failing editor and the 20th refusal. An
+  unchanged first text writes nothing and succeeds. `config/credentials.enc` is untouched on every failure.
+  The editor (`$EDITOR`, split on spaces, default `vi`, the file last; `;` is no shell) runs on its own path
+  (`Streams.Terminal`: `spawn_io`, stdio inherited, no process group of its own, no budget, `IoChild.wait`)
+  because a `Process.run_status` child gets stdin from `/dev/null` and a budgeted child leads its own
+  group. The plain file is zeroed and its folder removed on every exit after the folder is made;
+  folders `vein-credentials-*` older than 24 h are swept at the start (the owner cannot be checked at 0.0.23;
+  an editor left open more than a day can lose its folder to another `edit`). Editor swap and backup
+  files are removed but not zeroed: use `EDITOR="vim -n"`.
+- **Child environments (PF-18).** `Child.master_keys: MasterKeys { Withheld, VeinOnly }`. No `*_MASTER_KEY`
+  reaches any tool child (`blood`, `git`, the editor, each `vein ci` step). The app binary (`app_child`)
+  gets `VEIN_MASTER_KEY` only when `config/master.key` is absent.
+- **`vein ci`.** `config/ci.toml` is read with `toml.parse`: at most 16 KiB (checked first) and 50 steps,
+  `[[step]]` with `name` (1 to 4096 bytes, no control byte) and `run` (1 to 64 words of the same shape);
+  unknown keys refused; syntax errors keep their line, structural refusals name the step. Each step has a
+  60-minute budget, runs in the app with no master key, and prints `<name> … ok (12.3 s)` or
+  `… failed (exit N)`; it stops at the first failure (exit 1). An empty list or a missing file fails.
+- **`vein assets build|clean [--keep N]`.** `clean` keeps 2 older digested files per asset by default.
+- **`vein new --offline`.** A failed `blood pkg lock` is retried with `blood pkg lock --offline`; the message
+  says which one locked ("from the package cache; the first lock failed"), or that the cache does not hold
+  every package.
+- **The W3-12 warning** (`deprecation.blood`, step 8 of `vein check`). A text search for `<name>(` after a
+  non-identifier byte, where the marker sits directly above the `fn` line; warns as
+  `path:line: warning: <accessor> is deprecated: <reason>`, never fails. Templates are read with
+  `vein.template.tags` and warn at their template line. It misses calls through an alias, reports a
+  same-named function of another type, and skips lines that start `fn `, `pub fn ` or `priv fn `, so a call
+  inside a one-line fn body is not reported.
 
 ## 23. Anchors in generated apps
 
