@@ -1283,8 +1283,14 @@ pub service Store {
 pub layer Store.Memory(config: Config): Store needs { std.sys.Clock }
 pub layer Store.Null: Store
 // vein.cache.db:    pub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log }
-// vein.cache.redis: pub layer vein.cache.Store.Redis(config: vein.cache.redis.Config): vein.cache.Store needs { ... }
+// vein.cache.redis: pub layer vein.cache.Store.Redis(config: vein.cache.redis.Config): vein.cache.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 // vein.cache.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cache:" }
+
+// Conformance data for store layers (W3-13, PF-9; pkg/vein/cache/conformance/guarantees.blood):
+pub enum GuaranteeStep { Write { key: str, value: str, ttl: Option<std.time.Duration> }, Read { key: str, expect: Option<str> }, Increment { key: str, by: i64, ttl: Option<std.time.Duration>, expect: i64 }, Remove { key: str, expect: bool }, Clear }
+pub struct Guarantee { pub name: str, pub prefixed: bool = false, pub steps: Vec<GuaranteeStep> }
+pub fn store_guarantees() -> Vec<Guarantee>
+pub fn check_guarantee(g: Guarantee) -> Vec<str> needs { Store }
 
 pub fn fetch<T: bind.Pack>(key: str, ttl: Option<std.time.Duration>, compute: () -> T from { compute } fails E) -> T
     needs { Store } fails E
@@ -1296,11 +1302,14 @@ pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>
 `Store.Db` takes no argument (WP-02 ruling).
 
 Seam-level guarantees (wave 3, ruling W3-13), held by every layer and checked by one conformance
-table run against `Store.Memory`, `Store.Db` and `Store.Redis` (scripted):
+table run against `Store.Memory`, `Store.Db` and `Store.Redis` (16 rows; against Redis the table
+runs scripted in the package tests, which check its commands and its reading of each reply, and by
+hand against a real `redis:7`, which checks the semantics):
 
 - counts are ASCII decimal bytes;
 - `increment` on a missing key creates it at `by` with `ttl`; on a non-numeric value it counts it
-  as 0 and overwrites; arithmetic saturates at `i64` bounds;
+  as 0 and overwrites; arithmetic saturates at `i64` bounds; a count with a sign or leading zeros is read as its
+  number (`+007` + 1 = 8);
 - a `ttl` of zero or less stores nothing and removes the key (write and increment-create alike);
 - every key is stored under the layer's prefix, for the layers that have one (`Store.Memory`'s
   `key_prefix`, `Store.Redis`'s `prefix`); `Store.Db` takes no argument and stores keys as given,
@@ -1309,12 +1318,33 @@ table run against `Store.Memory`, `Store.Db` and `Store.Redis` (scripted):
 - no operation fails the caller: a backend error is logged at `Warn` on `vein.cache` and reads as
   a miss, and `increment` answers `by`.
 
-`Store.Redis` implements `increment` with one `EVAL` script so it matches. The table is data in one
-place: a `pub` function in `vein.cache` (`pkg/vein/cache/conformance/guarantees.blood`, documented
-as conformance data for store layers) called by both adapters' tests (PF-9; if Blood refuses it,
-one copy per adapter generated from the same rows, recorded in WP-36's note). `vein.cache.redis`
-keeps a private `Wire` (`Wire.Live`/`Wire.Script`, as `vein.mail.smtp`'s; P71); `vein.cable.redis`
-keeps its own, since contracts 1 has no edge between them (PF-10).
+`Store.Redis` implements `increment` with one `EVAL` script so it matches (it canonicalises a signed
+or zero-padded count before `INCRBY`, which refuses them). The table is data in one place:
+`store_guarantees` in `vein.cache` (`pkg/vein/cache/conformance/guarantees.blood`, compiled into the
+package and documented as conformance data for store layers), with the row types `Guarantee` and
+`GuaranteeStep` and the walker `check_guarantee`, all `pub` (PF-9): one walker keeps "identical
+across the three layers" mechanical, and the hand-run real Redis check needs it from outside the
+workspace. Each layer's tests run every row; a row marked `prefixed` runs only where the layer has
+a prefix.
+
+`vein.cache.redis` keeps a private `Wire` with one operation, `call`, that connects on demand
+(`Wire.Live`/`Wire.Script`, as `vein.mail.smtp`'s; P71); `vein.cable.redis` keeps its own, since
+contracts 1 has no edge between them (PF-10). Adapter behaviour (wave 3, WP-36):
+
+- `Store.Redis` connects, reads and writes with one-second limits. A failed call is never retried (a
+  lost `EVAL` reply must not count twice, IM-7): the connection is dropped and the next call
+  connects again. There is no pooling: `Wire.Live` keeps one client, and a burst opens one
+  connection per concurrent request.
+- `write` with a positive `ttl` sends `PX`, rounded up to whole milliseconds.
+- `clear` runs `SCAN MATCH <escaped prefix>*` and `DEL` in batches of 500, and never `FLUSHDB`. An
+  empty prefix clears the whole database (documented on the layer).
+- A failure log names the operation, the store and a fixed error kind, never the key, the value,
+  the URL or the server's words.
+- `Store.Db` stores keys as given (PF-8: no prefix). A key over 1,024 bytes is a miss and a no-op,
+  with no log line. It expires by the app's wall clock, not the database's, and `increment` runs in
+  one write transaction. On PostgreSQL, two first increments of one key are made safe by
+  `INSERT … ON CONFLICT DO NOTHING` and a locked re-read, which relies on `sql.tx_write` running at
+  READ COMMITTED (WP-3A confirms on a real server).
 
 ## 15. `vein.assets`
 

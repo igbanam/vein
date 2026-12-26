@@ -578,6 +578,23 @@ Ready to file.
   failed run's folder is removed (W3-19).
 - Ruling: Task 9's note (from the Task 1a report).
 
+## A non-entry function cannot `provide` another package's layer without `needs` of its service (WP-36, wave 3)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (schematic, from the WP-36 note's error text; not run as written): in package `a`, `pub service S { fn f() -> u64 }` and `pub layer S.L: S`; in package
+  `b` (depends on `a`), `priv fn helper() -> u64 { provide { a.S.L } { a.S.f() } }`: refused by
+  `service_wiring`: "cannot provide layer `a.S.L` in a non-entry function without holding its
+  service". It checks when the function declares `needs { a.S }` (and the caller provides the
+  layer), or inside an entry or a test body.
+- Wanted: allow a function to provide a layer it builds itself, or a message that says to add
+  `needs` of the service.
+- Vein: the SQL-pin helpers of `vein.cache.db`'s tests declare `needs { vein.cache.Store,
+  sql.RecorderCtrl }` and the tests provide the layers; the two-scope tests provide the inner
+  `Store.Db` in the test body (`plans/wp/WP-36.md`, test-harness notes).
+- Ruling: none; recorded in `plans/wp/WP-36.md`.
+
 ## Spike S12: a WebSocket read and written from the server tick (wave 3)
 
 Not a bug report. Recorded so that an upstream change to the pieces it rests on is noticed.
