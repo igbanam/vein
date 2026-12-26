@@ -583,11 +583,24 @@ Ready to file.
 Ready to file.
 
 - Blood 0.0.23.
-- Reproduction (schematic, from the WP-36 note's error text; not run as written): in package `a`, `pub service S { fn f() -> u64 }` and `pub layer S.L: S`; in package
-  `b` (depends on `a`), `priv fn helper() -> u64 { provide { a.S.L } { a.S.f() } }`: refused by
-  `service_wiring`: "cannot provide layer `a.S.L` in a non-entry function without holding its
-  service". It checks when the function declares `needs { a.S }` (and the caller provides the
-  layer), or inside an entry or a test body.
+- Reproduction (run at the wave 3 exit, 2026-12-26, with `blood check` and `blood test` in a scratch
+  workspace of three packages with its own `BLOOD_DB`, deleted afterwards). The schematic form
+  written earlier (a layer and its service in one package, nothing needed) **compiles**, so it is
+  not the trigger. What is refused: package `a` has `pub service S { fn f() -> u64 }`; package `c`
+  (depends on `a`, capability `.Clock`) has `pub layer S: a.S needs { std.sys.Clock } { fn f() -> u64 { 7 } }`;
+  package `b` (depends on `a` and `c`, capability `.Clock`) has
+  `priv fn helper() -> u64 { provide { c.S, std.sys.Clock.Live } { a.S.f() } }`. `blood check` and
+  `blood test` both answer `[check] rejected service_wiring: cannot provide layer `c.S` in a
+  non-entry function without holding its service: declare `needs { a.S }` on this function (naming
+  the service, not the layer `c.S`), or wire `provide { c.S }` at `main` / `test` (b.helper)`, with the
+  hint "layers go in `provide { ... }` at `main` or `test`; in a function signature's `needs { ... }`
+  clause, name the service". The same shape compiled in these variants, each run on its own: a layer
+  with no `needs`; a layer that `needs { a.T }` (a first-party service of `a`) with the helper
+  providing `a.T.Fixed` and `c.S`; the helper declaring `needs { std.sys.Clock }` and providing only `c.S`;
+  a layer declared under the service's namespace; and the helper in the layer's own package. So the
+  trigger is a non-entry function whose `provide` block lists a layer together with the std layer
+  that layer's `needs` asks for; the message's advice (`needs { a.S }`) was not tried with this
+  shape.
 - Wanted: allow a function to provide a layer it builds itself, or a message that says to add
   `needs` of the service.
 - Vein: the SQL-pin helpers of `vein.cache.db`'s tests declare `needs { vein.cache.Store,

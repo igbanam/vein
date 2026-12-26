@@ -930,7 +930,9 @@ the flash and the CSRF state. Upstream gives an app no peer address (ruling P78)
 `trusted_proxies` empty forwarded headers are ignored, the address is `""` and the scheme is `http`;
 with it non-empty, `X-Forwarded-For` is read right to left skipping trusted entries and
 `X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while directly exposed can be
-lied to; the generated deploy config sits behind a proxy (D2).
+lied to; the generated deploy config sits behind a proxy (D2). `Visit.open_within(req, config,
+max_body)` is `open` with its own 413 limit for a route that caps its body differently (the
+generated disk-upload `PUT`, 9.12); only the 413 reads `max_body` (WP-FIX17).
 
 - Sessions default to an encrypted cookie. `service SessionStore` allows a cache or database
   store instead. A cookie session that exceeds the browser limit answers 500 and logs the size;
@@ -1130,6 +1132,13 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
   one shared counter without `web.trusted_proxies`, per process with the memory cache);
   `blob_from_signed` cannot check that the bytes exist, and an S3 direct upload is never sniffed.
+  Up to 100 MiB (WP-FIX17, Task 21): the generated `Site.Web` opens the visit with
+  `Visit.open_within(req, config, body_limit(req, config))`, so the visit's own 413 is 100 MiB for
+  `PUT /vein/files/disk/{token}` and `params.max_bytes` (8 MiB) for every other request; the CSRF
+  body reader and `params` keep the 8 MiB limit, so an upload body is never parsed as a form.
+  `Form.file_field` takes attributes like `text_field` (pass `data-direct-upload-url`), the full
+  app's `Site.Web` needs `vein.storage.Blobs` and `vein.storage.Previewer` (test lists provide
+  `Previewer.None`), and the script's cable counterpart reads its token at every connect (9.13).
 
 ### 9.13 `vein.cable`
 
@@ -1167,7 +1176,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   channels: the identity token (`token`, 12 hours) is verified at the upgrade, an origin other than
   the request's `Host` or the app's list is refused (403), a socket past 8 per identity or a
   quarter of `max_sockets` anonymous is closed 1013, and a subscriber that cannot keep up with
-  broadcasts is told to reconnect and closed 1013 (contracts 20).
+  broadcasts is told to reconnect and closed 1013 (contracts 20). The script reads the token from
+  `<meta name="vein-cable-token">` at every connect and reconnect, not once at import, so a
+  reconnect after a Turbo visit sends the token of the page now shown (WP-FIX17).
 - The client script is Vein's own, `vein_cable.js` (owner, 2026-12-26; W3-22, W3-27): one small
   ES2017 module with no dependencies, speaking Vein's documented JSON protocol over the
   subprotocol `vein-cable-v1` (contracts 20, "Cable wire protocol v1", W3-28). Turbo Stream
