@@ -1,14 +1,39 @@
 namespace vein.job
 
-/// Resumable steps inside one job (continuations).
+/// Resumable steps inside one job (continuations). A job runs its steps in order with
+/// `Steps.run`; the job's cursor records each finished step and, inside a step, the position
+/// `Cursor.advance` last saved. When the job runs again after an interruption (a retry, a lapsed
+/// lease), finished steps are skipped and the step in progress starts at its saved position.
+/// Every save names the claim's fencing token, so a holder whose lease was taken over gets
+/// `LeaseLost` and saves nothing.
 pub struct Steps {
     priv claim: Claim
     priv cursor: Option<Vec<u8>>
+    /// How long each `Cursor.advance` extends the claim: the worker's lease.
+    priv lease: std.time.Duration = std.time.seconds(300)
 }
 
-// pending: WP-35
+/// Runs step `name` unless the job already finished it. `body` gets a `Cursor` at the step's
+/// saved position (`None` the first time). When `body` returns, the step is saved as finished;
+/// when it fails, nothing is saved and the failure passes through, so the step runs again next
+/// time. An empty `name` fails `Failed { message: "a step needs a name" }`; a stored cursor that
+/// does not read fails `Encoding`; a stale claim fails `LeaseLost`.
 pub fn Steps.run(mut s: Steps, name: str, body: (mut Cursor) -> () from { body } fails E) needs { Queue } fails { Error, E } {
-    assert false
+    if name.is_empty() {
+        fail Error.Failed { message: "a step needs a name" }
+    }
+    let saved = progress_of(s.cursor)?
+    if saved.done.contains(name) {
+        return
+    }
+    let position: Option<i64> = if saved.step == name { saved.position } else { .None }
+    let c = Cursor { claim: s.claim, step: name.clone(), position, done: saved.done.clone(), lease: s.lease }
+    body(mut c)?
+    let done = saved.done.clone()
+    done.push(name.clone())
+    let bytes = progress_encode(Progress { step: "", position: .None, done })?
+    Queue.checkpoint(s.claim, bytes)?
+    s.cursor = .Some(bytes)
 }
 
 /// Where one named step has got to.
@@ -16,15 +41,23 @@ pub struct Cursor {
     priv claim: Claim
     priv step: str
     priv position: Option<i64>
+    /// The steps finished before this one, saved again with each position.
+    priv done: Vec<str> = []
+    /// How long each `advance` extends the claim: the worker's lease.
+    priv lease: std.time.Duration = std.time.seconds(300)
 }
 
-// pending: WP-35
+/// The position saved for this step, or `None` when it starts fresh.
 pub fn Cursor.position(c: Cursor) -> Option<i64> {
-    assert false
-    .None
+    c.position
 }
 
-// pending: WP-35
+/// Saves `position` for this step in the job's cursor and extends the claim by the worker's
+/// lease. A stale claim fails `LeaseLost` and saves nothing; a cursor that would pass 64 KiB fails
+/// `Encoding`.
 pub fn Cursor.advance(mut c: Cursor, position: i64) needs { Queue } fails { Error } {
-    assert false
+    let bytes = progress_encode(Progress { step: c.step.clone(), position: .Some(position), done: c.done.clone() })?
+    Queue.checkpoint(c.claim, bytes)?
+    Queue.extend(c.claim, c.lease)?
+    c.position = .Some(position)
 }

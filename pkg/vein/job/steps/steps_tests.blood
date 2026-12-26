@@ -1,0 +1,180 @@
+namespace vein.job
+
+// Steps record which bodies ran by pushing a marker job named after the step onto the `ran`
+// queue, so a test reads the order back from the queue.
+
+priv fn job_of(name: str) -> Envelope {
+    Envelope { payload: "{\"job\":\"steps\"}", options: Options { queue: name.clone() } }
+}
+
+priv fn mark(step: str) needs { Queue } fails { Error } {
+    let _ = Queue.push(Envelope { payload: step.clone(), options: Options { queue: "ran" } })?
+}
+
+priv fn ran() -> Vec<str> needs { Queue.MemoryControl } {
+    let out: Vec<str> = []
+    for e in Queue.MemoryControl.pending() {
+        if e.options.queue == "ran" {
+            out.push(e.payload.clone())
+        }
+    }
+    out
+}
+
+priv fn claimed(queue: str) -> Claimed needs { Queue } fails { Error, NotFound } {
+    match Queue.claim([queue.clone()], std.time.seconds(300))? {
+        .Some(c) => c,
+        .None => fail NotFound {},
+    }
+}
+
+priv fn steps_of(got: Claimed) -> Steps {
+    Steps { claim: got.claim, cursor: got.cursor.clone(), lease: std.time.seconds(300) }
+}
+
+test "steps run in order and each body runs once" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let steps = steps_of(claimed("work")?)
+        steps.run("one") { mut _c => mark("one")? }?
+        steps.run("two") { mut _c => mark("two")? }?
+        assert ran() == ["one", "two"]
+    }
+}
+
+test "a job with three steps interrupted after the second resumes at the third" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let first = claimed("work")?
+        let steps = steps_of(first)
+        steps.run("one") { mut _c => mark("one")? }?
+        steps.run("two") { mut _c => mark("two")? }?
+        Queue.retry(first.claim, std.time.seconds(0), "interrupted")?
+        let again = steps_of(claimed("work")?)
+        again.run("one") { mut _c => mark("one again")? }?
+        again.run("two") { mut _c => mark("two again")? }?
+        again.run("three") { mut _c => mark("three")? }?
+        assert ran() == ["one", "two", "three"]
+    }
+}
+
+test "a step interrupted part way resumes at its saved position" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let first = claimed("work")?
+        let steps = steps_of(first)
+        steps.run("copy") { mut c =>
+            c.advance(5)?
+            fail Error.Failed { message: "crash" }
+        } catch {
+            _ => {},
+        }
+        Queue.retry(first.claim, std.time.seconds(0), "interrupted")?
+        let again = steps_of(claimed("work")?)
+        again.run("copy") { mut c =>
+            assert c.position() == .Some(5)
+        }?
+    }
+}
+
+test "a step starts with no position" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let steps = steps_of(claimed("work")?)
+        steps.run("copy") { mut c =>
+            assert c.position() is .None
+        }?
+    }
+}
+
+test "the position of one step is not handed to the next" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let steps = steps_of(claimed("work")?)
+        steps.run("copy") { mut c => c.advance(9)? }?
+        steps.run("send") { mut c =>
+            assert c.position() is .None
+        }?
+    }
+}
+
+test "advance saves the step and position in the job's cursor" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let first = claimed("work")?
+        let steps = steps_of(first)
+        steps.run("fetch") { mut _c => {} }?
+        steps.run("copy") { mut c => c.advance(3)? }?
+        Queue.retry(first.claim, std.time.seconds(0), "again")?
+        let cursor = claimed("work")?.cursor ?? []
+        assert std.text.from_utf8(cursor)? == "{\"step\":\"\",\"position\":null,\"done\":[\"fetch\",\"copy\"]}"
+    }
+}
+
+test "a step that fails is not marked done and runs again" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let first = claimed("work")?
+        let steps = steps_of(first)
+        steps.run("one") { mut _c => fail Error.Failed { message: "boom" } } catch {
+            _ => {},
+        }
+        Queue.retry(first.claim, std.time.seconds(0), "boom")?
+        let again = steps_of(claimed("work")?)
+        again.run("one") { mut _c => mark("one")? }?
+        assert ran() == ["one"]
+    }
+}
+
+test "a step needs a name" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let steps = steps_of(claimed("work")?)
+        let r = try steps.run("") { mut _c => mark("nameless")? }
+        assert r.err() is .Some(.Failed { message: "a step needs a name" })
+        assert ran().is_empty()
+    }
+}
+
+test "a stored cursor that does not read fails the step without running it" {
+    provide { Queue.Memory } {
+        Queue.push(job_of("work"))?
+        let got = claimed("work")?
+        let steps = Steps { claim: got.claim, cursor: .Some(std.bytes.of_str("{oops")), lease: std.time.seconds(300) }
+        let r = try steps.run("one") { mut _c => mark("one")? }
+        assert r.err() is .Some(.Encoding)
+        assert ran().is_empty()
+    }
+}
+
+// The database's clock reads the epoch under `Clock.Fixed`; this moves every live lease into the
+// past, as a lease that ran out.
+priv fn lapse_all() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE vein_jobs SET lease_until = -1000000000 WHERE state = 'claimed'", [])?
+}
+
+test "advance with a stale token fails LeaseLost and saves nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        sql.exec_script(schema_sql(.Sqlite))?
+        Queue.push(job_of("work"))?
+        let first = claimed("work")?
+        lapse_all()?
+        let second = claimed("work")?
+        let stale = steps_of(first)
+        let r = try stale.run("copy") { mut c => c.advance(7)? }
+        assert r.err() is .Some(.LeaseLost)
+        assert second.cursor is .None
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM vein_jobs WHERE cursor IS NULL", [])? == 1
+    }
+}
+
+test "advance extends the lease by the worker's lease" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        sql.exec_script(schema_sql(.Sqlite))?
+        Queue.push(job_of("work"))?
+        let got = Queue.claim(["work"], std.time.seconds(10))? ?? Claimed { claim: Claim { id: Id { raw: 0 }, token: 0 }, payload: "", attempt: 0, cursor: .None }
+        let steps = Steps { claim: got.claim, cursor: .None, lease: std.time.seconds(900) }
+        steps.run("copy") { mut c => c.advance(1)? }?
+        assert sql.scalar<i64>("SELECT lease_until FROM vein_jobs", [])? == 900000000000
+    }
+}
