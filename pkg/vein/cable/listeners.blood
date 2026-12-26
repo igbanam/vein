@@ -2,8 +2,7 @@ namespace vein.cable
 
 // What this process's streams listen to (ruling W3-4). `answer` runs in the app's `Site.Root`
 // and `pump` in its `Site.Tick`; `http.SseHub` cannot list its topics, so the cable keeps this
-// registry for the tick to read. WP-34 declares the layer `Listeners.Memory(limits:
-// ListenerLimits)`.
+// registry for the tick to read.
 
 /// The topics each open stream listens to, and the streams that asked to resume a topic.
 pub service Listeners {
@@ -23,4 +22,111 @@ pub service Listeners {
 pub struct ListenerLimits {
     pub max_topics: u64 = 10_000
     pub max_topics_per_conn: u64 = 32
+}
+
+/// The registry in this process, under one lock.
+///
+/// Guarantees:
+/// - At most `limits.max_topics` distinct topics are listed and each connection watches at most
+///   `limits.max_topics_per_conn` topics; `watch` answers `false` and changes nothing past either
+///   limit. Watching a topic the connection already watches is accepted and counts once.
+/// - `watch` with a cursor puts the connection in the topic's backlog, replacing any earlier
+///   entry of that connection for that topic; `backlog` answers the entries and clears them.
+/// - `unwatch_all` drops the connection's topics and its backlog entries; a topic no connection
+///   watches any more is no longer listed.
+///
+/// Limits: the order of `topics()` is not fixed. Topic names reach it only through signed stream
+/// names and `ConnId`s only from the server, so a plain `Map` is used (no request picks its keys).
+pub layer Listeners.Memory(limits: ListenerLimits): Listeners {
+    let state: Shared<Mutex<Registry>> = Shared.new_mutex(empty_registry())
+
+    fn watch(conn: http.ConnId, topic: str, after: Option<u64>) -> bool {
+        state.with_mutex { r => registry_watch(mut r, limits, conn, topic, after) }
+    }
+
+    fn unwatch_all(conn: http.ConnId) {
+        state.with_mutex { r => registry_unwatch_all(mut r, conn) }
+    }
+
+    fn topics() -> Vec<str> {
+        state.with_mutex { r => registry_topics(r) }
+    }
+
+    fn backlog(topic: str) -> Vec<(http.ConnId, u64)> {
+        state.with_mutex { r => registry_backlog(mut r, topic) }
+    }
+}
+
+/// What `Listeners.Memory` holds: the topics of each connection, how many connections watch each
+/// topic, and the backlog entries per topic.
+priv struct Registry {
+    priv by_conn: Map<http.ConnId, Vec<str>>
+    priv watchers: Map<str, u64>
+    priv waiting: Map<str, Vec<(http.ConnId, u64)>>
+}
+
+priv fn empty_registry() -> Registry {
+    Registry { by_conn: Map.new(), watchers: Map.new(), waiting: Map.new() }
+}
+
+priv fn registry_watch(mut r: Registry, limits: ListenerLimits, conn: http.ConnId, topic: str, after: Option<u64>) -> bool {
+    let watched = match r.by_conn.get_view(conn) {
+        .Some(list) => list.contains(topic.clone()),
+        .None => false,
+    }
+    if !watched {
+        let count: u64 = match r.by_conn.get_view(conn) {
+            .Some(list) => list.len(),
+            .None => 0,
+        }
+        if count >= limits.max_topics_per_conn {
+            return false
+        }
+        let listed = r.watchers.contains(topic.clone())
+        if !listed && r.watchers.len() >= limits.max_topics {
+            return false
+        }
+        let list: Vec<str> = r.by_conn.remove(conn) ?? []
+        list.push(topic.clone())
+        r.by_conn.insert(conn, move list)
+        let n: u64 = r.watchers.remove(topic.clone()) ?? 0
+        r.watchers.insert(topic.clone(), n + 1)
+    }
+    if after is .Some(cursor) {
+        let entries: Vec<(http.ConnId, u64)> = r.waiting.remove(topic.clone()) ?? []
+        entries.retain { e => e.0 != conn }
+        entries.push((conn, cursor))
+        r.waiting.insert(topic.clone(), move entries)
+    }
+    true
+}
+
+priv fn registry_unwatch_all(mut r: Registry, conn: http.ConnId) {
+    let .Some(list) = r.by_conn.remove(conn) else {
+        return
+    }
+    for topic in list {
+        let n: u64 = r.watchers.remove(topic.clone()) ?? 0
+        if n > 1 {
+            r.watchers.insert(topic.clone(), n - 1)
+        }
+        if r.waiting.remove(topic.clone()) is .Some(entries) {
+            entries.retain { e => e.0 != conn }
+            if !entries.is_empty() {
+                r.waiting.insert(topic.clone(), move entries)
+            }
+        }
+    }
+}
+
+priv fn registry_topics(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in r.watchers.keys_view() {
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn registry_backlog(mut r: Registry, topic: str) -> Vec<(http.ConnId, u64)> {
+    r.waiting.remove(topic) ?? []
 }

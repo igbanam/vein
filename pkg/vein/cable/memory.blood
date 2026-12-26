@@ -1,0 +1,84 @@
+namespace vein.cable
+
+/// Pub/sub inside one process, for tests and single-process apps.
+///
+/// Guarantees:
+/// - Cursors start at 1 and grow by one per publish across every topic of this layer, so a
+///   topic's cursors grow but need not be consecutive.
+/// - Each topic keeps its 1,000 newest messages; `poll` answers at most 100 messages after the
+///   cursor, oldest first, and the cursor of the last one (or the cursor it was given).
+/// - `head` answers the newest cursor of the topic, or 0 when it has none.
+/// - A payload past 64 KiB or a topic name past 512 bytes fails `TooLarge`.
+///
+/// Limits: nothing is shared with another process or kept across restarts; a reader more than
+/// 1,000 messages behind loses the older ones. Never waits; never fails otherwise.
+pub layer PubSub.Memory: PubSub {
+    let state: Shared<Mutex<Board>> = Shared.new_mutex(empty_board())
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        check_message(topic, payload)?
+        let bytes: Vec<u8> = payload.to_vec()
+        state.with_mutex { b => board_publish(mut b, topic, move bytes) }
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { Error } {
+        state.with_mutex { b => board_poll(b, topic, cursor, mut out) }
+    }
+
+    fn head(topic: str) -> u64 fails { Error } {
+        state.with_mutex { b => board_head(b, topic) }
+    }
+}
+
+/// The most messages `PubSub.Memory` keeps per topic.
+priv const KEPT_PER_TOPIC: u64 = 1_000
+
+/// What `PubSub.Memory` holds: the last cursor given out and each topic's kept messages.
+priv struct Board {
+    priv last: u64
+    priv topics: Map<str, Vec<(u64, Vec<u8>)>>
+}
+
+priv fn empty_board() -> Board {
+    Board { last: 0, topics: Map.new() }
+}
+
+priv fn board_publish(mut b: Board, topic: str, move payload: Vec<u8>) {
+    b.last = std.u64.saturating_add(b.last, 1)
+    let kept: Vec<(u64, Vec<u8>)> = b.topics.remove(topic) ?? []
+    kept.push((b.last, move payload))
+    if kept.len() > KEPT_PER_TOPIC {
+        let _ = try kept.remove(0)
+    }
+    b.topics.insert(topic.clone(), move kept)
+}
+
+priv fn board_poll(b: Board, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 {
+    let .Some(kept) = b.topics.get_view(topic) else {
+        return cursor
+    }
+    let next = cursor
+    let taken: u64 = 0
+    for m in kept.view_of() {
+        if taken == POLL_LIMIT {
+            break
+        }
+        if m.0 > cursor {
+            out.push(m.1.clone())
+            next = m.0
+            taken += 1
+        }
+    }
+    next
+}
+
+priv fn board_head(b: Board, topic: str) -> u64 {
+    let .Some(kept) = b.topics.get_view(topic) else {
+        return 0
+    }
+    let newest: u64 = 0
+    for m in kept.view_of() {
+        newest = m.0
+    }
+    newest
+}

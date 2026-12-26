@@ -1,0 +1,156 @@
+namespace vein.cable
+
+priv fn conn(slot: u32) -> http.ConnId {
+    http.ConnId { slot, gen: 1 }
+}
+
+/// `topics()` sorted, so a test does not depend on the registry's order.
+priv fn sorted_topics() -> Vec<str> needs { Listeners } {
+    let all = Listeners.topics()
+    all.sort()
+    all
+}
+
+test "a watched topic is listed" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        assert Listeners.watch(conn(1), "posts", .None)
+        assert Listeners.topics() == ["posts"]
+    }
+}
+
+test "a topic two streams watch is listed once" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .None)
+        let _ = Listeners.watch(conn(2), "posts", .None)
+        assert Listeners.topics() == ["posts"]
+    }
+}
+
+test "watching a topic twice from one stream is accepted and counted once" {
+    provide { Listeners.Memory(ListenerLimits { max_topics_per_conn: 1 }) } {
+        assert Listeners.watch(conn(1), "posts", .None)
+        assert Listeners.watch(conn(1), "posts", .None)
+    }
+}
+
+test "a stream past its topic limit is refused" {
+    provide { Listeners.Memory(ListenerLimits { max_topics_per_conn: 2 }) } {
+        assert Listeners.watch(conn(1), "a", .None)
+        assert Listeners.watch(conn(1), "b", .None)
+        assert !Listeners.watch(conn(1), "c", .None)
+    }
+}
+
+test "a refused watch lists nothing new" {
+    provide { Listeners.Memory(ListenerLimits { max_topics_per_conn: 1 }) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        let _ = Listeners.watch(conn(1), "b", .None)
+        assert Listeners.topics() == ["a"]
+    }
+}
+
+test "a stream listens to at most 32 topics by default" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        for i in 0u64..32 {
+            assert Listeners.watch(conn(1), "topic-$i", .None)
+        }
+        assert !Listeners.watch(conn(1), "topic-32", .None)
+    }
+}
+
+test "the registry past its topic limit refuses a new topic" {
+    provide { Listeners.Memory(ListenerLimits { max_topics: 2 }) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        let _ = Listeners.watch(conn(2), "b", .None)
+        assert !Listeners.watch(conn(3), "c", .None)
+    }
+}
+
+test "the registry at its topic limit still accepts a listed topic" {
+    provide { Listeners.Memory(ListenerLimits { max_topics: 2 }) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        let _ = Listeners.watch(conn(2), "b", .None)
+        assert Listeners.watch(conn(3), "a", .None)
+    }
+}
+
+test "a stream that closes stops listing its topics" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        let _ = Listeners.watch(conn(1), "b", .None)
+        let _ = Listeners.watch(conn(2), "b", .None)
+        Listeners.unwatch_all(conn(1))
+        assert Listeners.topics() == ["b"]
+    }
+}
+
+test "a closed stream frees its topic count" {
+    provide { Listeners.Memory(ListenerLimits { max_topics_per_conn: 1 }) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        Listeners.unwatch_all(conn(1))
+        assert Listeners.watch(conn(1), "b", .None)
+    }
+}
+
+test "forgetting a stream that watches nothing changes nothing" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        Listeners.unwatch_all(conn(2))
+        assert Listeners.topics() == ["a"]
+    }
+}
+
+test "a stream that resumes is in the topic's backlog" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .Some(3))
+        assert Listeners.backlog("posts") == [(conn(1), 3)]
+    }
+}
+
+test "a backlog is cleared when read" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .Some(3))
+        let _ = Listeners.backlog("posts")
+        assert Listeners.backlog("posts").is_empty()
+    }
+}
+
+test "a stream that does not resume is not in the backlog" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .None)
+        assert Listeners.backlog("posts").is_empty()
+    }
+}
+
+test "watching again with a cursor replaces the stream's backlog entry" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .Some(3))
+        let _ = Listeners.watch(conn(1), "posts", .Some(9))
+        assert Listeners.backlog("posts") == [(conn(1), 9)]
+    }
+}
+
+test "a closed stream leaves the backlog" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "posts", .Some(3))
+        let _ = Listeners.watch(conn(2), "posts", .Some(5))
+        Listeners.unwatch_all(conn(1))
+        assert Listeners.backlog("posts") == [(conn(2), 5)]
+    }
+}
+
+test "a refused watch adds no backlog" {
+    provide { Listeners.Memory(ListenerLimits { max_topics_per_conn: 1 }) } {
+        let _ = Listeners.watch(conn(1), "a", .None)
+        let _ = Listeners.watch(conn(1), "b", .Some(2))
+        assert Listeners.backlog("b").is_empty()
+    }
+}
+
+test "topics of several streams are all listed" {
+    provide { Listeners.Memory(ListenerLimits {}) } {
+        let _ = Listeners.watch(conn(1), "b", .None)
+        let _ = Listeners.watch(conn(2), "a", .None)
+        assert sorted_topics() == ["a", "b"]
+    }
+}
