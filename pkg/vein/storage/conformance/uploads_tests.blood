@@ -1,0 +1,197 @@
+namespace vein.storage
+
+// Direct uploads v1 as data (ruling W3-30 (1); contracts 19, "Direct uploads v1"): every request
+// the upload script can send for a target, and every disk upload, with the status the real
+// `Files.Live` answers, served through `Files.Http.App` as an app mounts it. PF-28: `byte_size` 0
+// is 422 and over 100 MiB is 413. Then the statements direct uploads send, per dialect.
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call, so each row's target
+/// draws its own key (a `priv layer` is seen only in its own file).
+priv layer Table.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(9_000)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// One request for a target and the status it must get.
+priv struct TargetRow {
+    priv name: str
+    priv body: str
+    priv status: u16
+}
+
+/// The SHA-256 of `"hello"` in lowercase hex, a well-formed checksum.
+priv const GOOD_SUM: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+priv fn request_of(filename: str, content_type: str, byte_size: str, checksum: str) -> str {
+    "{\"filename\":${std.json.encode(filename)},\"content_type\":${std.json.encode(content_type)},\"byte_size\":$byte_size,\"checksum\":${std.json.encode(checksum)}}"
+}
+
+priv fn target_rows() -> Vec<TargetRow> {
+    [
+        TargetRow { name: "a good request", body: request_of("a.txt", "text/plain", "5", GOOD_SUM), status: 200 },
+        TargetRow { name: "an empty declared type", body: request_of("a.txt", "", "5", GOOD_SUM), status: 200 },
+        TargetRow { name: "keys in another order and an unknown key", body: "{\"checksum\":\"$GOOD_SUM\",\"extra\":[1],\"byte_size\":5,\"content_type\":\"text/plain\",\"filename\":\"a.txt\"}", status: 200 },
+        TargetRow { name: "a filename of 255 bytes", body: request_of("f".repeat(255), "text/plain", "5", GOOD_SUM), status: 200 },
+        TargetRow { name: "an empty filename", body: request_of("", "text/plain", "5", GOOD_SUM), status: 422 },
+        TargetRow { name: "a filename of 256 bytes", body: request_of("f".repeat(256), "text/plain", "5", GOOD_SUM), status: 422 },
+        TargetRow { name: "a declared type of 255 bytes", body: request_of("a.txt", "t".repeat(255), "5", GOOD_SUM), status: 200 },
+        TargetRow { name: "a declared type of 256 bytes", body: request_of("a.txt", "t".repeat(256), "5", GOOD_SUM), status: 422 },
+        TargetRow { name: "a byte size of 0", body: request_of("a.txt", "text/plain", "0", GOOD_SUM), status: 422 },
+        TargetRow { name: "a byte size of 1", body: request_of("a.txt", "text/plain", "1", GOOD_SUM), status: 200 },
+        TargetRow { name: "a byte size of exactly 100 MiB", body: request_of("a.txt", "text/plain", "104857600", GOOD_SUM), status: 200 },
+        TargetRow { name: "a byte size one past 100 MiB", body: request_of("a.txt", "text/plain", "104857601", GOOD_SUM), status: 413 },
+        TargetRow { name: "a byte size of 101 MiB", body: request_of("a.txt", "text/plain", "105906176", GOOD_SUM), status: 413 },
+        TargetRow { name: "a negative byte size", body: request_of("a.txt", "text/plain", "-5", GOOD_SUM), status: 400 },
+        TargetRow { name: "a fractional byte size", body: request_of("a.txt", "text/plain", "5.5", GOOD_SUM), status: 400 },
+        TargetRow { name: "a byte size past u64", body: request_of("a.txt", "text/plain", "18446744073709551616", GOOD_SUM), status: 400 },
+        TargetRow { name: "a byte size written as text", body: request_of("a.txt", "text/plain", "\"5\"", GOOD_SUM), status: 400 },
+        TargetRow { name: "a checksum of 63 digits", body: request_of("a.txt", "text/plain", "5", GOOD_SUM[0..63]), status: 422 },
+        TargetRow { name: "a checksum of 65 digits", body: request_of("a.txt", "text/plain", "5", "${GOOD_SUM}0"), status: 422 },
+        TargetRow { name: "an upper-case checksum", body: request_of("a.txt", "text/plain", "5", GOOD_SUM.upper()), status: 422 },
+        TargetRow { name: "a checksum that is not hex", body: request_of("a.txt", "text/plain", "5", "g".repeat(64)), status: 422 },
+        TargetRow { name: "a missing filename", body: "{\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"$GOOD_SUM\"}", status: 400 },
+        TargetRow { name: "a missing byte size", body: "{\"filename\":\"a\",\"content_type\":\"text/plain\",\"checksum\":\"$GOOD_SUM\"}", status: 400 },
+        TargetRow { name: "a filename that is a number", body: "{\"filename\":5,\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"$GOOD_SUM\"}", status: 400 },
+        TargetRow { name: "a body that is an array", body: "[1,2,3]", status: 400 },
+        TargetRow { name: "an empty body", body: "", status: 400 },
+        TargetRow { name: "JSON cut short", body: "{\"filename\":\"a.txt\",", status: 400 },
+        TargetRow { name: "text after the object", body: "${request_of("a.txt", "text/plain", "5", GOOD_SUM)} x", status: 400 },
+        TargetRow { name: "a body that is not JSON", body: "filename=a.txt", status: 400 },
+        TargetRow { name: "a body over 4 KiB", body: "{\"p\":\"${"x".repeat(4_100)}\"}", status: 413 },
+    ]
+}
+
+test "every request for a target gets its status from the real server" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Table.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let wrong: Vec<str> = []
+        for row in target_rows() {
+            let got = http.call(.Post, "/direct_uploads", "Content-Type: application/json\r\n", row.body).status
+            if got != row.status {
+                wrong.push("${row.name}: $got")
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "a refused request for a target records no blob" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Table.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        for row in target_rows() {
+            if row.status != 200 {
+                let _ = http.call(.Post, "/direct_uploads", "Content-Type: application/json\r\n", row.body)
+            }
+        }
+        assert blob_rows() == 0
+    }
+}
+
+/// One disk upload against a target for `"hello"` and the status it must get.
+priv struct DiskRow {
+    priv name: str
+    priv body: str
+    priv status: u16
+}
+
+priv fn disk_rows() -> Vec<DiskRow> {
+    [
+        DiskRow { name: "the declared bytes", body: "hello", status: 204 },
+        DiskRow { name: "one byte short", body: "hell", status: 422 },
+        DiskRow { name: "one byte long", body: "hello!", status: 422 },
+        DiskRow { name: "no bytes", body: "", status: 422 },
+        DiskRow { name: "the right length and other bytes", body: "HELLO", status: 422 },
+    ]
+}
+
+test "every disk upload gets its status from the real server" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Table.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        // Each row asks for its own target, so a stored row cannot answer for the next one.
+        let wrong: Vec<str> = []
+        for row in disk_rows() {
+            let reply = http.call(.Post, "/direct_uploads", "Content-Type: application/json\r\n", request_of("a.txt", "text/plain", "5", GOOD_SUM))
+            let url = table_field(reply, "url")
+            let under = under_files(url)
+            let got = http.call(.Put, under, "", row.body).status
+            if got != row.status {
+                wrong.push("${row.name}: $got")
+            }
+        }
+        assert wrong == []
+    }
+}
+
+/// The text of the reply's `upload` object's field `name`.
+priv fn table_field(r: http.Response, name: str) -> str {
+    let text = match r.body {
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+    let doc = (try std.json.Doc.parse(text)).ok() ?? std.json.Doc.new()
+    let .Some(upload) = doc.root().get("upload") else { return "" }
+    let .Some(field) = upload.get(name) else { return "" }
+    field.as_str() ?? ""
+}
+
+// The statements direct uploads send, recorded once from a first run (listed in
+// plans/wp/WP-31b.md). Every value travels as a bound parameter.
+
+/// The text and parameters of every statement `blob_with_key` and `record_type` send, in order.
+priv fn upload_statements(dialect: sql.Dialect) -> Vec<(str, Vec<sql.Val>)> {
+    provide { sql.Recorder(dialect) } {
+        let _ = try blob_with_key("abcdefghijklmnopqrstuvwxyz01")
+        let _ = try record_type(7, "image/png")
+        let out: Vec<(str, Vec<sql.Val>)> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Exec { sql: text, params } => out.push((text.clone(), params.clone())),
+                .Query { sql: text, params } => out.push((text.clone(), params.clone())),
+                .Returning { sql: text, params } => out.push((text.clone(), params.clone())),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+priv fn upload_texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for (text, _) in upload_statements(dialect) {
+        out.push(text.clone())
+    }
+    out
+}
+
+test "the direct-upload statements are pinned for sqlite" {
+    assert upload_texts(.Sqlite) == [
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE key = ?",
+        "UPDATE vein_blobs SET content_type = ? WHERE id = ?",
+    ]
+}
+
+test "the direct-upload statements are pinned for postgres" {
+    assert upload_texts(.Postgres) == [
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE key = $1",
+        "UPDATE vein_blobs SET content_type = $1 WHERE id = $2",
+    ]
+}
+
+test "the direct-upload statements bind every value" {
+    let sent = upload_statements(.Postgres)
+    let params: Vec<sql.Val> = []
+    for (_, p) in sent {
+        for v in p { params.push(v.clone()) }
+    }
+    assert params == [sql.Val.Text("abcdefghijklmnopqrstuvwxyz01"), sql.Val.Text("image/png"), sql.Val.Int(7)]
+}

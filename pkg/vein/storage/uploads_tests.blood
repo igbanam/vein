@@ -1,0 +1,513 @@
+namespace vein.storage
+
+// Direct uploads v1 (W3-29) through `Files.Live` served by `Files.Http.App`, the routes an app
+// mounts at `FILES_PATH`: the request for a target, the disk upload, and the signed id a form
+// carries. Requests name the path under the mount. The protocol's rows are in
+// `conformance/uploads_tests.blood`; the whole sequence is in `transcript_tests.blood`.
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call, so two uploads draw two
+/// keys (as `Served.Keys` in `files_tests.blood`; a `priv layer` is seen only in its own file).
+priv layer Uploading.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(5_000)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// The bytes the tests upload, and their SHA-256 in lowercase hex.
+priv const HELLO: str = "hello, direct upload"
+
+priv fn hello_sum() -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(HELLO)))
+}
+
+/// A request for an upload target, as the script writes it.
+priv fn target_request(filename: str, content_type: str, byte_size: u64, checksum: str) -> str {
+    "{\"filename\":${std.json.encode(filename)},\"content_type\":${std.json.encode(content_type)},\"byte_size\":$byte_size,\"checksum\":${std.json.encode(checksum)}}"
+}
+
+priv const JSON_HEADERS: str = "Content-Type: application/json\r\n"
+
+/// Asks for a target for `HELLO` as `hello.txt`.
+priv fn asked() -> http.Response needs { http.App } {
+    http.call(.Post, "/direct_uploads", JSON_HEADERS, target_request("hello.txt", "text/plain", HELLO.len(), hello_sum()))
+}
+
+priv fn text_of(r: http.Response) -> str {
+    match r.body {
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+/// The text of the reply's field at `path` (`["upload", "url"]`); empty when there is none.
+priv fn reply_field(r: http.Response, path: [str]) -> str {
+    let doc = (try std.json.Doc.parse(text_of(r))).ok() ?? std.json.Doc.new()
+    text_in(doc.root(), path, 0)
+}
+
+/// The text at `path`, from its `at`th name on, under `node`; empty when there is none.
+priv fn text_in(node: std.json.DocNode, path: [str], at: u64) -> str {
+    if at >= path.len() {
+        return node.as_str() ?? ""
+    }
+    let name = path[at].clone()
+    let .Some(next) = node.get(name) else { return "" }
+    text_in(next, path, at + 1)
+}
+
+/// How many blob rows there are.
+priv fn blob_rows() -> u64 needs { sql.Db } {
+    let rows = (try sql"SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs".query_as<Blob>()).ok() ?? []
+    rows.len()
+}
+
+/// The upload URL of a reply, under the mount.
+priv fn upload_path(r: http.Response) -> str {
+    let url = reply_field(r, ["upload", "url"])
+    if !url.starts_with(FILES_PATH) {
+        return url
+    }
+    let cut = std.bytes.Bytes.new()
+    for i in FILES_PATH.len()..url.len() {
+        cut.push_byte(url.byte(i))
+    }
+    cut.to_str() ?? ""
+}
+
+/// The disk token of a reply.
+priv fn disk_token_in(r: http.Response) -> str {
+    let path = upload_path(r)
+    path.split("/").get_cloned(2) ?? ""
+}
+
+// The request for a target.
+
+test "a good request for a target answers 200" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert asked().status == 200
+    }
+}
+
+test "the reply to a request for a target is JSON" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert asked().content_type.starts_with("application/json")
+    }
+}
+
+test "the reply to a request for a target is never cached" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert asked().header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "the reply names a key of 28 characters" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert is_key(reply_field(asked(), ["key"]))
+    }
+}
+
+test "a memory backend's target is a PUT to the disk upload route" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        assert reply_field(r, ["upload", "method"]) == "PUT"
+        assert reply_field(r, ["upload", "url"]).starts_with("/vein/files/disk/")
+    }
+}
+
+test "the disk target sends the stored type as its Content-Type" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert reply_field(asked(), ["upload", "headers", "Content-Type"]) == "text/plain"
+    }
+}
+
+test "a declared type outside the kept list is recorded as octet-stream" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = http.call(.Post, "/direct_uploads", JSON_HEADERS, target_request("x.html", "text/html", 5, hello_sum()))
+        assert reply_field(r, ["upload", "headers", "Content-Type"]) == "application/octet-stream"
+    }
+}
+
+test "the request for a target records the blob with the declared size and checksum" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let blob = blob_from_signed(reply_field(asked(), ["signed_id"]))?
+        assert blob.byte_size == HELLO.len().to_i64()
+        assert blob.checksum == hello_sum()
+    }
+}
+
+test "the request for a target stores no bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert !Blobs.exists(reply_field(asked(), ["key"]))?
+    }
+}
+
+test "a backend that cannot answer a target records no blob" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Down.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert asked().status == 500
+        assert blob_rows() == 0
+    }
+}
+
+/// Answers every operation with a failure, as a backend that is down does.
+priv layer Down.Blobs: Blobs {
+    fn put(key: str, data: [u8], content_type: str) fails { Error } { fail .Io }
+    fn get(key: str) -> Vec<u8> fails { Error } { fail .Io }
+    fn get_range(key: str, from: u64, to: u64) -> Vec<u8> fails { Error } { fail .Io }
+    fn remove(key: str) fails { Error } { fail .Io }
+    fn exists(key: str) -> bool fails { Error } { fail .Io }
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error } { fail .Io }
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<UploadTarget> fails { Error }
+    {
+        fail .Io
+    }
+}
+
+/// `Blobs.Memory` with a target of its own, as an object store has.
+priv layer Remote.Blobs: Blobs needs { Blobs } {
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<UploadTarget> fails { Error }
+    {
+        .Some(UploadTarget {
+            method: "POST"
+            url: "https://bucket.example/"
+            headers: []
+            fields: [("key", key.clone()), ("policy", "p\"1")]
+        })
+    }
+
+    ..
+}
+
+test "a backend's own target is answered as it gives it" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, Remote.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        assert reply_field(r, ["upload", "method"]) == "POST"
+        assert reply_field(r, ["upload", "url"]) == "https://bucket.example/"
+        assert reply_field(r, ["upload", "fields", "policy"]) == "p\"1"
+        assert reply_field(r, ["upload", "fields", "key"]) == reply_field(r, ["key"])
+    }
+}
+
+test "every reply key of the protocol is in the reply" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let text = text_of(asked())
+        for k in ["key", "signed_id", "upload", "method", "url", "headers", "fields"] {
+            assert text.contains("\"$k\":")
+        }
+    }
+}
+
+test "a request body over 4 KiB answers 413 before it is read" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let padded = target_request("a.txt", "text/plain", 5, hello_sum())
+        let body = "{\"pad\":\"${"x".repeat(4_096)}\",${padded[1..padded.len()]}"
+        assert http.call(.Post, "/direct_uploads", JSON_HEADERS, body).status == 413
+    }
+}
+
+test "a large request body of 1 MiB is refused with 413 and records nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let body = "[${"0,".repeat(524_288)}0]"
+        assert http.call(.Post, "/direct_uploads", JSON_HEADERS, body).status == 413
+        assert blob_rows() == 0
+    }
+}
+
+test "the reader takes a request of exactly 4 KiB" {
+    let base = target_request("a.txt", "text/plain", 5, hello_sum())
+    let pad = 4_096 - base.len() - "\"p\":\"\",".len()
+    let body = "{\"p\":\"${"x".repeat(pad)}\",${base[1..base.len()]}"
+    assert body.len() == 4_096
+    assert read_upload_request(std.bytes.of_str(body)) is .Read(_)
+}
+
+/// A request for a target built from pieces that matter to the reader: the four keys, values of
+/// every kind and length, numbers at the limits, broken JSON, escapes and arbitrary text.
+priv fn drawn_request(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 40)
+    for _ in 0..pieces {
+        let p = match t.uint_span(0, 22) {
+            0 => "{",
+            1 => "}",
+            2 => "[",
+            3 => "]",
+            4 => ",",
+            5 => ":",
+            6 => "\"filename\"",
+            7 => "\"content_type\"",
+            8 => "\"byte_size\"",
+            9 => "\"checksum\"",
+            10 => "\"$GOOD_HEX\"",
+            11 => "104857601",
+            12 => "0",
+            13 => "-1",
+            14 => "1e3",
+            15 => "18446744073709551616",
+            16 => "\"\\u0000\\ud800\"",
+            17 => "null",
+            18 => "\"${t.ascii(8)}\"",
+            19 => t.utf8(8),
+            20 => "\"${"f".repeat(t.uint_span(250, 260))}\"",
+            _ => "5",
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// A well-formed checksum for drawn requests.
+priv const GOOD_HEX: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+test "fuzz: the request reader never traps and reads only requests inside the limits" (seed: u64, mut t: std.Tape) {
+    let body = if t.bool() { drawn_request(mut t) } else { t.utf8(64) }
+    let ok = match read_upload_request(std.bytes.of_str(body)) {
+        .Read(r) => r.filename.len() >= 1 && r.filename.len() <= 255 && r.content_type.len() <= 255
+            && r.byte_size >= 1 && r.byte_size <= 104_857_600 && is_checksum(r.checksum),
+        .Refused(status) => status == 400 || status == 413 || status == 422,
+    }
+    assert ok
+}
+
+test "fuzz: disk tokens never trap and arbitrary text allows nothing" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(600) } else { "v1.${t.ascii(120)}.${t.ascii(60)}" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        // Arbitrary text grants nothing: forging a token needs the key.
+        assert disk_upload_bytes(text) == .None
+    }
+}
+
+// The disk upload.
+
+test "the disk upload of the declared bytes answers 204" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        assert http.call(.Put, upload_path(r), "Content-Type: text/plain\r\n", HELLO).status == 204
+    }
+}
+
+test "the disk upload stores the bytes under the blob's key" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        let _ = http.call(.Put, upload_path(r), "", HELLO)
+        assert Blobs.get(reply_field(r, ["key"]))? == std.bytes.of_str(HELLO)
+    }
+}
+
+test "a disk upload of another length answers 422 and stores nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        assert http.call(.Put, upload_path(r), "", "$HELLO!").status == 422
+        assert !Blobs.exists(reply_field(r, ["key"]))?
+    }
+}
+
+test "a disk upload whose bytes do not match the checksum answers 422 and stores nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        let other = "HELLO, DIRECT UPLOAD"
+        assert other.len() == HELLO.len()
+        assert http.call(.Put, upload_path(r), "", other).status == 422
+        assert !Blobs.exists(reply_field(r, ["key"]))?
+    }
+}
+
+test "an expired disk token answers 404 and stores nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert http.call(.Put, upload_path(r), "", HELLO).status == 404
+        assert !Blobs.exists(reply_field(r, ["key"]))?
+    }
+}
+
+test "a tampered disk token answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let token = disk_token_in(asked())
+        let kept = token[0..token.len() - 1].clone()
+        let flipped = if token.ends_with("A") { "${kept}B" } else { "${kept}A" }
+        assert http.call(.Put, "/disk/$flipped", "", HELLO).status == 404
+    }
+}
+
+test "a signed id is not a disk token" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let signed = reply_field(asked(), ["signed_id"])
+        assert http.call(.Put, "/disk/$signed", "", HELLO).status == 404
+    }
+}
+
+test "a disk token longer than 512 bytes answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert http.call(.Put, "/disk/${"a".repeat(513)}", "", HELLO).status == 404
+    }
+}
+
+test "a disk upload for a blob row that is gone answers 404 and stores nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        let _ = try sql"DELETE FROM vein_blobs".exec()
+        assert http.call(.Put, upload_path(r), "", HELLO).status == 404
+        assert !Blobs.exists(reply_field(r, ["key"]))?
+    }
+}
+
+test "the disk upload records the type the bytes are sniffed as" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let gif = "GIF89a picture"
+        let bytes = std.bytes.of_str(gif)
+        let sum = std.enc.hex_str(std.crypto.sha256(bytes))
+        let r = http.call(.Post, "/direct_uploads", JSON_HEADERS, target_request("a.txt", "text/plain", bytes.len(), sum))
+        let _ = http.call(.Put, upload_path(r), "", gif)
+        assert blob_from_signed(reply_field(r, ["signed_id"]))?.content_type == "image/gif"
+    }
+}
+
+test "a disk upload sent twice stores the same bytes once" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        let _ = http.call(.Put, upload_path(r), "", HELLO)
+        assert http.call(.Put, upload_path(r), "", HELLO).status == 204
+    }
+}
+
+test "a disk upload to a backend that is down answers 500" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        provide { Down.Blobs, Files.Live, Files.Http.App } {
+            assert http.call(.Put, upload_path(r), "", HELLO).status == 500
+        }
+    }
+}
+
+// The size a disk token allows, read by the app's process root before the body arrives.
+
+test "a disk token allows the declared number of bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert disk_upload_bytes(disk_token_in(asked())) == .Some(HELLO.len())
+    }
+}
+
+test "a forged disk token allows nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed } {
+        assert disk_upload_bytes("v1.abc.def") == .None
+    }
+}
+
+test "an expired disk token allows nothing" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let token = disk_token_in(asked())
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert disk_upload_bytes(token) == .None
+    }
+}
+
+// The signed id a form carries.
+
+test "a signed id names its blob" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let r = asked()
+        assert blob_from_signed(reply_field(r, ["signed_id"]))?.key == reply_field(r, ["key"])
+    }
+}
+
+test "a forged signed id is refused" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        tables()?
+        assert (try blob_from_signed("v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAA")).is_err()
+    }
+}
+
+test "a signed id older than an hour is refused" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let signed = reply_field(asked(), ["signed_id"])
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert (try blob_from_signed(signed)).is_err()
+    }
+}
+
+test "a disk token is not a signed id" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert (try blob_from_signed(disk_token_in(asked()))).is_err()
+    }
+}
+
+test "a blob's signed path token is not a signed id" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("a.txt", "text/plain", std.bytes.of_str(HELLO))?
+        let path = signed_path(blob, std.time.seconds(60))
+        let token = path.split("/").get_cloned(3) ?? ""
+        assert (try blob_from_signed(token)).is_err()
+    }
+}
+
+test "a signed id longer than 512 bytes is not found" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        assert (try blob_from_signed("a".repeat(513))) is .Err(.NotFound)
+    }
+}
+
+test "a signed id for a blob row that is gone is not found" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let signed = reply_field(asked(), ["signed_id"])
+        let _ = try sql"DELETE FROM vein_blobs".exec()
+        assert (try blob_from_signed(signed)) is .Err(.NotFound)
+    }
+}
+
+// The backends with no target of their own.
+
+test "the memory backend has no upload target of its own" {
+    provide { Blobs.Memory } {
+        assert Blobs.upload_target("a".repeat(28), "text/plain", 5, hello_sum(), std.time.seconds(3_600))? is .None
+    }
+}
+
+test "the disk backend has no upload target of its own" {
+    provide { std.sys.MemFs(), Blobs.Disk("storage") } {
+        assert Blobs.upload_target("a".repeat(28), "text/plain", 5, hello_sum(), std.time.seconds(3_600))? is .None
+    }
+}

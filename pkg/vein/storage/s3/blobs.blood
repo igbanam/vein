@@ -70,13 +70,53 @@ pub layer vein.storage.Blobs.S3(config: Config): vein.storage.Blobs
         s3_url(config, key, expires_in)?
     }
 
-    // pending: WP-31
     fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
         -> Option<vein.storage.UploadTarget> fails { vein.storage.Error }
     {
-        assert false
-        .None
+        s3_upload_target(config, key, content_type, byte_size, checksum, expires_in)?
     }
+}
+
+/// A presigned `PUT` of `key` (ruling W3-29, PF-15): `X-Amz-Expires` clamped to 1 to 604,800
+/// seconds, `UNSIGNED-PAYLOAD`, and four signed headers the browser must send with exactly these
+/// values: `host`, `content-length` (`byte_size`), `content-type` (`content_type` when it is a
+/// plain `type/subtype`, else `application/octet-stream`) and `x-amz-checksum-sha256`, the
+/// standard base64 of the SHA-256 that `checksum` spells in lowercase hex, so S3 refuses other
+/// bytes. The target's `headers` are `Content-Type` and `x-amz-checksum-sha256`; the browser sets
+/// `Content-Length` itself. Nothing is sent to S3. A `checksum` that is not 64 lowercase hex
+/// digits is `Integrity`; a bad key, endpoint or bucket fails as every operation does. The
+/// bucket's CORS rules must allow `PUT` with those two headers from the app's origin.
+priv fn s3_upload_target(config: Config, key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+    -> Option<vein.storage.UploadTarget> needs { vein.crypto.Keys, std.sys.Clock } fails { vein.storage.Error }
+{
+    let target = target_of(config, key)?
+    let .Some(sum) = checksum_base64(checksum) else { fail .Integrity }
+    let kind = served_type(content_type)
+    let c = credential_at(config.access_key_id, config.signing_region, std.sys.Clock.wall())
+    let signed: Vec<(str, str)> = [("content-length", "$byte_size"), ("content-type", kind.clone()), ("x-amz-checksum-sha256", sum.clone())]
+    let query = presigned_put_query(config.secret_access_key, c, target.path, target.host, expires_of(expires_in), signed)
+    .Some(vein.storage.UploadTarget {
+        method: "PUT"
+        url: "${target.scheme}://${target.host}${target.path}?$query"
+        headers: [("Content-Type", kind), ("x-amz-checksum-sha256", sum)]
+        fields: []
+    })
+}
+
+/// The standard base64 (with padding) of the 32 bytes that `hex` spells as 64 lowercase hex
+/// digits, the form S3 reads in `x-amz-checksum-sha256` (PF-15); `.None` for any other text.
+priv fn checksum_base64(hex: str) -> Option<str> {
+    if hex.len() != 64 {
+        return .None
+    }
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return .None
+        }
+    }
+    let bytes = (try std.enc.hex_decode_vec(hex)).ok()?
+    .Some(std.enc.base64_str(bytes.view_of(), .Standard))
 }
 
 /// The most bytes `get` reads: 100 MiB, what `store` takes.

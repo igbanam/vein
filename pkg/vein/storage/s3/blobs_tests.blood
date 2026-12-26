@@ -652,6 +652,115 @@ test "a missing key is not logged" {
     }
 }
 
+// --- The direct-upload target (ruling W3-29, PF-15) ---
+//
+// AWS publishes no presigned PUT that signs headers, so the vector below was computed from the
+// inputs of AWS's own presign example ("Authenticating Requests: Using Query Parameters (AWS
+// Signature Version 4)", https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html:
+// the example credentials, `examplebucket`, `us-east-1`, 2013-05-24T00:00:00Z, 86,400 s) by a
+// stand-alone `openssl` HMAC-SHA-256 script that first reproduced that page's published signature
+// (`aeeed9bb…`); script and output in `plans/wp/WP-31b.md`. The checksum is the SHA-256 of AWS's
+// PUT Object example body, "Welcome to Amazon S3." (its hex is on the header-based page).
+
+/// SHA-256 of "Welcome to Amazon S3." in lowercase hex (AWS's PUT Object example).
+priv const WELCOME_HEX: str = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+
+/// The same digest in standard base64, as S3 reads `x-amz-checksum-sha256`.
+priv const WELCOME_BASE64: str = "RM591nyVng01JP+sF3Hfu6h9K2tLTpnkIDSouAP4sHI="
+
+priv const PRESIGNED_PUT_URL: str = "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bx-amz-checksum-sha256&X-Amz-Signature=883a64f0ac4a2f3cb28a1a026647e7f7099f491b36ea76b5e2f7e45bbea28400"
+
+/// The target `Blobs.S3` answers for 21 bytes of `text/plain` with the welcome checksum.
+priv fn put_target(key: str, kind: str, checksum: str) -> Option<vein.storage.UploadTarget> needs { vein.storage.Blobs } {
+    (try vein.storage.Blobs.upload_target(key, kind, 21, checksum, std.time.seconds(86_400))).ok() ?? .None
+}
+
+priv fn no_target() -> vein.storage.UploadTarget {
+    vein.storage.UploadTarget { method: "", url: "", headers: [], fields: [] }
+}
+
+test "the SHA-256 of nothing is written in base64 as S3 reads it" {
+    assert checksum_base64(EMPTY_SHA256) == .Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+}
+
+test "a hex checksum is written in standard base64 with padding" {
+    assert checksum_base64(WELCOME_HEX) == .Some(WELCOME_BASE64)
+}
+
+test "an upper-case checksum is not read" {
+    assert checksum_base64(WELCOME_HEX.upper()) == .None
+}
+
+test "a checksum of 63 digits is not read" {
+    assert checksum_base64(WELCOME_HEX[0..63]) == .None
+}
+
+test "a presigned PUT's canonical request hashes to the independently computed value" {
+    let headers: Vec<(str, str)> = [("content-length", "21"), ("content-type", "text/plain"), ("x-amz-checksum-sha256", WELCOME_BASE64)]
+    let r = presign_signable_for("PUT", aws_credential(), "/test.txt", AWS_HOST, 86_400, [], headers)
+    assert payload_sha256(std.bytes.of_str(canonical_request(r))) == "01094ee9aecef833409920b4f3fb33d0eea0c8041dfacceb611c30ff98b6cc43"
+}
+
+test "the upload target of test.txt is the independently computed presigned PUT, byte for byte" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (put_target("test.txt", "text/plain", WELCOME_HEX) ?? no_target()).url == PRESIGNED_PUT_URL
+    }
+}
+
+test "the upload target is a PUT" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (put_target("test.txt", "text/plain", WELCOME_HEX) ?? no_target()).method == "PUT"
+    }
+}
+
+test "the upload target tells the browser the two headers it signed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let t = put_target("test.txt", "text/plain", WELCOME_HEX) ?? no_target()
+        assert t.headers == [("Content-Type", "text/plain"), ("x-amz-checksum-sha256", WELCOME_BASE64)]
+        assert t.fields == []
+    }
+}
+
+test "the upload target sends nothing to S3" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = put_target("test.txt", "text/plain", WELCOME_HEX)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "another checksum changes the upload target's signature" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let other = put_target("test.txt", "text/plain", EMPTY_SHA256) ?? no_target()
+        assert other.url != PRESIGNED_PUT_URL
+        assert other.url.contains("X-Amz-Signature=")
+    }
+}
+
+test "a declared type that is not a plain media type is signed as octet-stream" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let t = put_target("test.txt", "text/plain\r\nx-amz-acl: public-read", WELCOME_HEX) ?? no_target()
+        assert t.headers.get_cloned(0) == .Some(("Content-Type", "application/octet-stream"))
+    }
+}
+
+test "an upload target for a checksum that is not hex is Integrity" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.upload_target("test.txt", "text/plain", 21, "z".repeat(64), std.time.seconds(60))) is .Err(.Integrity)
+    }
+}
+
+test "an upload target for a key with a dot segment is not found" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.upload_target("a/../b", "text/plain", 21, WELCOME_HEX, std.time.seconds(60))) is .Err(.NotFound)
+    }
+}
+
+test "the upload target never carries the secret" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert !(put_target("test.txt", "text/plain", WELCOME_HEX) ?? no_target()).url.contains("wJalrXUtnFEMI")
+    }
+}
+
 // --- Test layers ---
 
 /// The pauses `std.sys.Clock.sleep` was asked for, in milliseconds.
