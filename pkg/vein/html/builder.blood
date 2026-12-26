@@ -4,9 +4,10 @@ namespace vein.html
 /// `title` and `textarea`. `Tag` is inside a tag but outside any attribute name or value.
 /// `AttrName` is inside an attribute's name. `AttrValue` is inside a double-quoted value; `url`
 /// is true for `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, `background`,
-/// `ping`, `manifest`, `xlink:href`, `longdesc`, `usemap`, `lowsrc`, `dynsrc`, `codebase` and
-/// `imagesrcset` (every URL attribute `vein.dom`'s sanitizer checks). `srcset` is not a URL
-/// attribute here: its URLs are not checked. A `style` value is a plain `AttrValue`: a hole there
+/// `manifest`, `xlink:href`, `longdesc`, `usemap`, `lowsrc`, `dynsrc` and `codebase` (every URL
+/// attribute `vein.dom`'s sanitizer checks), and for the URL lists `ping`, `srcset` and
+/// `imagesrcset`, where every URL of the list is checked (each white space or `,` starts the
+/// next). A `style` value is a plain `AttrValue`: a hole there
 /// is only escaped, so CSS (loading a URL, restyling the page) can be injected, though not
 /// script in current browsers. `AttrUnquoted` is after `=` when the value is unquoted
 /// or single-quoted. `RawText` is inside `script`, `style`, the other raw-text elements
@@ -36,6 +37,9 @@ pub struct Builder {
     priv url_literal: std.bytes.Bytes
     // A URL value whose scheme was decided disallowed: every later hole in it is refused.
     priv poisoned_value: u64
+    // The bytes of the URL value `url_raw_id`, literal and hole alike, as written so far.
+    priv url_raw: std.bytes.Bytes
+    priv url_raw_id: u64
 }
 
 @interpolator
@@ -50,6 +54,8 @@ pub fn begin(holes: u64, static_bytes: u64) -> Builder {
         url_marked: false
         url_literal: std.bytes.Bytes.new()
         poisoned_value: 0
+        url_raw: std.bytes.Bytes.new()
+        url_raw_id: 0
     }
 }
 
@@ -68,7 +74,10 @@ pub fn Builder.lit(mut b: Builder, s: str) {
     for i in 0..s.len() {
         let c = s.byte(i)
         let tracking = b.url_marked && url_open(b.scan.url)
+        let in_url = scan_in_url_value(b.scan)
+        let id = scan_value_id(b.scan)
         scan_step(mut b.scan, c)
+        if in_url && scan_in_url_value(b.scan) && scan_value_id(b.scan) == id { push_url_raw(mut b, id, c) }
         // A literal `&` may begin a character reference that a browser decodes to `:` (`&colon;`,
         // `&#58;`), so after a hole it closes the undecided scheme as disallowed.
         let bad = scan_take_bad_scheme(mut b.scan) || (tracking && c == '&')
@@ -99,10 +108,12 @@ pub fn Builder.lit(mut b: Builder, s: str) {
 /// - Inside `title` or `textarea`: rendered inside `<textarea>`, where upstream escapes every
 ///   value, `html.Html` included; the result must hold no `<`.
 /// - `AttrValue`: rendered inside a double-quoted plain attribute, attribute-escaped; the result
-///   must hold no `"`, `<` or `>`. In a URL attribute, while the value's scheme is undecided, the
-///   value as a browser decodes it must not come to open a scheme other than `http`, `https` or
-///   `mailto` (after leading white space and control bytes): a hole that would is refused, and so
-///   is a later `:` in the literal text, which removes every hole byte of that value.
+///   must hold no `"`, `<` or `>`. In a URL attribute, the whole value so far with the hole
+///   appended, decoded as a browser decodes it (so a character reference begun in the literal
+///   text and completed by the hole counts), must not open a scheme other than `http`, `https` or
+///   `mailto` (after leading white space and control bytes), in any URL of a list attribute: a
+///   hole that would is refused, and so is a later `:` or `&` in the literal text while the
+///   scheme is undecided, which removes every hole byte of that value.
 ///
 /// A value upstream refuses (`Attr`, `Attrs`, and `Js` in an attribute) is refused here too. A
 /// refused hole writes nothing and adds one to the refused count. A borrowed `view str` is not a
@@ -113,7 +124,11 @@ pub fn Builder.lit(mut b: Builder, s: str) {
 ///   URL rule: an open redirect through `href` is possible.
 /// - A relative URL whose first segment holds a `:` before any `/`, `?` or `#` (`page:2`) reads
 ///   as a scheme and is refused; write `./page:2`.
-/// - `style` holes are only escaped and `srcset` holes are not URL-checked (see `Position`).
+/// - `style` holes are only escaped (see `Position`).
+/// - The builder's scanner reads only the literal text. An `html.Html` hole that opens `svg` or
+///   `math` without closing it passes the element-text check (it leaves element text as element
+///   text), but the scanner does not see the foreign element: a later `title` or `textarea` reads
+///   as escapable text, not as the ambiguous foreign case. Holes after it are still escaped.
 pub fn Builder.val<T: html.Render>(mut b: Builder, x: T) {
     match b.state {
         .Text => {
@@ -129,7 +144,7 @@ pub fn Builder.val<T: html.Render>(mut b: Builder, x: T) {
                 refuse_hole(mut b)
                 return
             }
-            if url && !url_hole_allowed(mut b, html.decode_entities_in(text, .Attribute)) {
+            if url && !url_hole_allowed(mut b, text) {
                 refuse_hole(mut b)
                 return
             }
@@ -141,7 +156,7 @@ pub fn Builder.val<T: html.Render>(mut b: Builder, x: T) {
 
 /// The written bytes, sealed as `html.Html`.
 pub fn Builder.finish(move b: Builder) -> html.Html {
-    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _ } = b
+    let Builder { out, state: _, refused: _, scan: _, url_mark: _, url_marked: _, url_literal: _, poisoned_value: _, url_raw: _, url_raw_id: _ } = b
     html.Html.raw_trusted(out.into_str_lossy())
 }
 
@@ -172,7 +187,14 @@ priv fn render_escapable<T: html.Render>(x: T) -> Option<str> {
     i.val(x)
     i.lit(TEXTAREA_CLOSE)
     let .Some(out) = (try i.finish_strict()).ok() else { return .None }
-    let .Some(middle) = between(out.into_str(), TEXTAREA_OPEN, TEXTAREA_CLOSE) else { return .None }
+    escapable_middle(out.into_str())
+}
+
+// The gate's own byte check on a `textarea` render: the value between the exact prefix and
+// suffix, if it holds no `<`. At 0.0.23 upstream never writes one there; this check stands behind
+// that (the canary tests in `conformance/render_tests.blood` say when it becomes load-bearing).
+priv fn escapable_middle(rendered: str) -> Option<str> {
+    let .Some(middle) = between(rendered, TEXTAREA_OPEN, TEXTAREA_CLOSE) else { return .None }
     if holds_any(middle, "<") { .None } else { .Some(middle) }
 }
 
@@ -187,7 +209,14 @@ priv fn render_quoted<T: html.Render>(x: T) -> Option<str> {
     i.val(x)
     i.lit(QUOTED_CLOSE)
     let .Some(out) = (try i.finish_strict()).ok() else { return .None }
-    let .Some(middle) = between(out.into_str(), QUOTED_OPEN, QUOTED_CLOSE) else { return .None }
+    quoted_middle(out.into_str())
+}
+
+// The gate's own byte check on a quoted-value render: the value between the exact prefix and
+// suffix, if it holds no `"`, `<` or `>`. At 0.0.23 upstream never writes one there; this check
+// stands behind that (see the canary tests in `conformance/render_tests.blood`).
+priv fn quoted_middle(rendered: str) -> Option<str> {
+    let .Some(middle) = between(rendered, QUOTED_OPEN, QUOTED_CLOSE) else { return .None }
     if holds_any(middle, "\"<>") { .None } else { .Some(middle) }
 }
 
@@ -211,22 +240,48 @@ priv fn holds_any(s: str, bytes: str) -> bool {
     false
 }
 
-// The URL rule for a hole about to be written into the current URL value.
+// The URL rule for a hole whose escaped bytes `text` are about to be written into the current URL
+// value. The rule reads the whole value so far with the hole appended, decoded as the browser
+// will decode it, so a character reference begun in the literal text and completed by the hole
+// (`&` then `#x6a;…`, `javascript&` then `colon;…`) is seen, and a literal reference cannot end
+// the scheme early (`&#106;ava` then `script:…`) (ruling W2D-3). The scan then continues from
+// that decoded reading, for the literal text that follows.
 priv fn url_hole_allowed(mut b: Builder, text: str) -> bool {
     let id = scan_value_id(b.scan)
     if b.poisoned_value == id { return false }
-    if url_open(b.scan.url) && !b.url_marked {
+    if b.url_raw_id != id {
+        b.url_raw.clear()
+        b.url_raw_id = id
+    }
+    let joint = std.bytes.Bytes.with_capacity(b.url_raw.len().saturating_add(text.len()))
+    joint.push_bytes(b.url_raw.view_of())
+    joint.push_str(text)
+    let decoded = html.decode_entities_in(joint.into_str_lossy(), .Attribute)
+    let trial = scan_url_start(b.scan)
+    if !url_accepts(mut trial, decoded) {
+        if b.url_marked { drop_url_holes(mut b) }
+        b.poisoned_value = id
+        return false
+    }
+    if !url_open(trial) {
+        unmark_url(mut b)
+    } else if !b.url_marked {
         b.url_marked = true
         b.url_mark = b.out.len()
         b.url_literal.clear()
     }
-    if url_accepts(mut b.scan.url, text) {
-        if !url_open(b.scan.url) { unmark_url(mut b) }
-        return true
+    b.scan.url = trial
+    b.url_raw.push_str(text)
+    true
+}
+
+// Appends one byte of the URL value `id` to `url_raw`, starting afresh for a new value.
+priv fn push_url_raw(mut b: Builder, id: u64, c: u8) {
+    if b.url_raw_id != id {
+        b.url_raw.clear()
+        b.url_raw_id = id
     }
-    if b.url_marked { drop_url_holes(mut b) }
-    b.poisoned_value = id
-    false
+    b.url_raw.push_byte(c)
 }
 
 // Removes every hole byte written into the marked URL value: the output goes back to the mark
