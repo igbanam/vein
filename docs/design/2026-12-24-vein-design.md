@@ -998,7 +998,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 ### 9.10 `vein.job`
 
 - A job is a struct deriving `std.Json` with a `perform` function. The app's `enum Jobs` lists
-  every job; `Jobs.run` is a generated `match`. A row stores `{"job": name, "args": {...}}`.
+  every job; `Jobs.run` is a generated `match`. A row stores the job enum as `std.Json` encodes it: `"Ping"` for a variant without fields,
+  `{"Cleanup": {...}}` for one with fields; `recurring_from_toml` writes `{"<job>": <args>}`.
 - `service Queue` has `push`, `claim`, `complete`, `retry`, `discard`, `extend`, `checkpoint`.
 - `Queue.Db` claims with one atomic statement (`UPDATE ... WHERE id = (SELECT ... LIMIT 1)
   RETURNING`, with `FOR UPDATE SKIP LOCKED` on PostgreSQL). Each claim increments a fencing
@@ -1012,7 +1013,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 - The outbox (W3-10): `Queue.Outbox` (`needs { sql.Db }`) stores each pushed job in
   `vein_job_outbox`; `<app> jobs relay` moves rows to the real queue with `outbox_take` and
   `outbox_done`, reading the app's database and pushing into the queue's through a nested
-  `provide` (probe S13 passed: an inner `sql.Db` shadows the outer one for its block only). A
+  `provide` (probe S13 passed: an inner `sql.Db` shadows the outer one for its block only). It
+  is provided inside the app's transaction (`provide { sql.InTx(t.id()), vein.job.Queue.Outbox }`). A
   relay that stops between the push and `outbox_done` pushes that job again (at-least-once).
 - Retries are bounded, with capped exponential back-off and jitter from the `schedule` package.
   A job that exhausts its attempts moves to a failed set, inspectable with `<app> jobs failed`
@@ -1023,14 +1025,16 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   most `limit` jobs sharing `key` at once; unlike the de-duplication key it holds jobs back
   instead of dropping them.
 - The worker runs as `<app> jobs work`. One worker process runs one job at a time; `--workers N`
-  starts N processes (C23). On `SIGTERM` a worker stops claiming, lets the running job reach a
-  step boundary, and releases its lease.
+  starts N processes (C23). On `SIGTERM` a worker finishes the job in hand; a step-boundary stop is
+  not in version 1; a killed worker's lease lapses and the job resumes from its saved cursor
+  (ruling 35-stop; `WorkerConfig.shutdown` is reserved, unused in v1).
 - Recurring jobs come from `config/recurring.toml` (`[[task]]` tables with `name`, `cron`, `job`,
   `args`, `queue`, `priority`; at most 1,000 tasks and 64 KiB; read by `recurring_from_toml`,
   W3-25), scheduled with `schedule` cron expressions by `<app> jobs schedule`, and de-duplicated
   across processes by a row per task and fire time in `vein_recurring_runs`, recorded before the
   push (W3-10): a de-duplication `key` frees when the job completes, so it cannot remember a fire
-  time.
+  time. A fire time is pushed at most once; fire times missed while no scheduler ran are not
+  back-filled.
 - Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
   progress; an interrupted job resumes at the saved step.
 - Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
