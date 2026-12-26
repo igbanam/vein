@@ -22,7 +22,10 @@ namespace vein.storage
 //   another purpose, over 512 bytes) or whose blob row is gone; 422 for a body that is not the
 //   token's size or whose SHA-256 is not the token's (nothing is stored); else it stores the bytes
 //   with the type `stored_type` gives them (the row's type is updated when the bytes sniff as
-//   another) and answers 204. The same upload sent twice stores the same bytes twice.
+//   another) and answers 204. Its size counts against `Files.Live`'s 256 MiB of bytes in hand
+//   (shared with `show`) while it runs: past it, 503 with `Retry-After: 1`. The same upload sent
+//   twice, even at once, stores the same whole bytes (`Blobs.Disk` writes each through its own
+//   temporary file).
 
 /// Where a form's file field points the upload script: the app passes
 /// `("data-direct-upload-url", DIRECT_UPLOADS_PATH)` in the field's attributes.
@@ -192,11 +195,22 @@ priv fn direct_upload_reply(req: http.Request) -> http.Response
         .with_header("Cache-Control", "no-store")
 }
 
-/// `Files.disk_upload` (see the top of this file).
-priv fn disk_upload_reply(token: str, req: http.Request) -> http.Response
+/// `Files.disk_upload` (see the top of this file). Once the token verifies, the upload's size is
+/// added to `in_flight`, `Files.Live`'s count of bytes being handled (31-serve, 256 MiB, shared
+/// with whole-file `show` replies), before any byte of the body is read; one that would take the
+/// count past the cap answers 503 with `Retry-After: 1` and stores nothing. The size is taken back
+/// off on every path when this function returns (ruling 31b-inflight).
+priv fn disk_upload_reply(in_flight: Shared<Mutex<u64>>, token: str, req: http.Request) -> http.Response
     needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
 {
     let .Some(grant) = disk_grant_of(token) else { return failure(.NotFound, "disk_upload") }
+    let size = grant.byte_size
+    if !reserved(in_flight, size) {
+        return refused(503, "Service Unavailable").with_header("Retry-After", "1")
+    }
+    defer {
+        released(in_flight, size)
+    }
     let body = req.body_bytes()
     if body.len() != grant.byte_size {
         return failure(.Integrity, "disk_upload")

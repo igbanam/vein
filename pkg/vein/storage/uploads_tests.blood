@@ -416,6 +416,103 @@ test "a disk upload to a backend that is down answers 500" {
     }
 }
 
+// The in-flight bytes (ruling 31b-inflight): `disk_upload` reserves its size against the same
+// 256 MiB count as `show` (31-serve). The count is `Files.Live`'s own, so these tests drive
+// `disk_upload_reply` with a count of their own, set as if other replies were being built.
+
+/// The request `PUT /disk/<token>` carrying `body`, as the server hands it over.
+priv fn put_request(token: str, body: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("PUT /disk/$token HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: body.len() }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+/// What one disk upload answered with some bytes already counted: its status, its
+/// `Retry-After`, and the count afterwards.
+priv struct Counted {
+    priv status: u16
+    priv retry_after: str
+    priv after: u64
+}
+
+/// A disk upload of `body` under a fresh target for `HELLO`, through `disk_upload_reply`, with
+/// `held` bytes already counted (as if other uploads or downloads were being handled).
+priv fn upload_counted(held: u64, body: str) -> Counted needs { http.App, Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log } {
+    let token = disk_token_in(asked())
+    let .Some(req) = put_request(token, body) else { return Counted { status: 0, retry_after: "", after: 0 } }
+    let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(held)
+    let r = disk_upload_reply(in_flight, token, req)
+    let after: u64 = in_flight.with_mutex { n => n }
+    Shared.release_mutex(move in_flight)
+    Counted { status: r.status, retry_after: r.header("Retry-After") ?? "", after }
+}
+
+test "an upload that would take the in-flight bytes past 256 MiB answers 503" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        // Another upload of 256 MiB less 5 bytes is being stored: this one's 20 bytes do not fit.
+        assert upload_counted(268_435_456 - 5, HELLO).status == 503
+    }
+}
+
+test "an upload refused for the in-flight cap says when to retry" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert upload_counted(268_435_456, HELLO).retry_after == "1"
+    }
+}
+
+test "an upload refused for the in-flight cap leaves the count as it was" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert upload_counted(268_435_456, HELLO).after == 268_435_456
+    }
+}
+
+test "an upload that fits is stored" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert upload_counted(1_000, HELLO).status == 204
+    }
+}
+
+test "an upload that fits gives its count back" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        assert upload_counted(0, HELLO).after == 0
+    }
+}
+
+test "an upload refused for its checksum gives its count back" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let c = upload_counted(0, "HELLO, DIRECT UPLOAD")
+        assert c.status == 422
+        assert c.after == 0
+    }
+}
+
+test "an upload to a backend that is down gives its count back" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Uploading.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        tables()?
+        let token = disk_token_in(asked())
+        provide { Down.Blobs } {
+            let .Some(req) = put_request(token, HELLO) else { return }
+            let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(0)
+            let status = disk_upload_reply(in_flight, token, req).status
+            let after: u64 = in_flight.with_mutex { n => n }
+            Shared.release_mutex(move in_flight)
+            assert status == 500
+            assert after == 0
+        }
+    }
+}
+
 // The size a disk token allows, read by the app's process root before the body arrives.
 
 test "a disk token allows the declared number of bytes" {
