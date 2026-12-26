@@ -9,8 +9,11 @@ Vein's own WebSocket client (owner decision O4, rulings W3-22 and W3-27). It is 
 the page's own scheme) with the subprotocol `vein-cable-v1`. When the page carries
 `<meta name="vein-cable-token" content="...">` (the app writes `vein.cable.signed_identity(id)`
 there), the token goes along as the `token` query parameter (so the app's log filter masks it), and
-the app's channels see that identity verified; without it the socket is anonymous. A token is good
-for 12 hours: an older page is refused (403) until it is reloaded.
+the app's channels see that identity verified; without it the socket is anonymous. The tag is read
+again at every connect and reconnect, so after a Turbo visit (which replaces the head's tags) the
+next socket carries the token of the page now shown, not the first page's. A token is good for 12
+hours: a socket that reconnects with an older one is refused (403) until a page with a fresh token
+is shown. An open socket keeps the identity it connected with.
 
 `consumer.subscribe(channel, params, { connected, received, rejected, disconnected })` answers
 `{ send(data), unsubscribe() }`. Subscriptions get the ids `s1`, `s2`, ... in order. `params` and
