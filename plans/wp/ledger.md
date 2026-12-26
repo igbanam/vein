@@ -655,6 +655,13 @@ Each spike is a standalone package with a README holding the method and every ra
   - A bare `// vein:trusted` with no reason is itself a finding.
   - Why: design 10.1 promised a way out. Without one, an app that really needs `html.Html.raw_trusted` (for example markup its own code generates) must leave `vein check` red. Requiring a reason keeps each use reviewable.
   - Cost if wrong: an annotation can silence a real finding. The printed count and the reason make that visible.
+- Ruling H20 (lead, binding; recorded by step 4): the H19 marker's exact form.
+  - `// vein:trusted <reason>` counts only when its `//` is the last `//` on the line, it is followed by ` vein:trusted` and then the line end, a space or a tab, and an even number of unescaped `"` precede it, so it is never inside a string literal.
+  - Inside a `.vein` code tag the marker ends at `%>`, and the template compiler strips it from the emitted expression (`strip_trusted_markers`, `pkg/vein/template/scan.blood`; golden tests).
+  - `vein check` (`apps/vein/audit.blood`, `trusted_marker_at`) uses the same rule. Its tests compile their rows with `vein.template.compile`, and a `fuzz:` test does the same for random bodies, so the two rules cannot drift.
+  - `vein check` prints file:line and the reason for every accepted marker, then their count.
+  - Mutations: dropping the quote-parity check fails the string-literal tests on both sides.
+  - Cost if wrong: none beyond H19's.
 
 ## Wave 2b final review and fix wave
 
