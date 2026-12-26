@@ -9,6 +9,7 @@ priv fn app_area_files(app: str) -> Vec<File> {
     let site = root_service_text("$FILES_MOUNT_TEXT\n$MAIL_MOUNT_TEXT", "$MAIL_NEEDS_TEXT\n$FILES_NEEDS_TEXT", "$FILES_IMPL_TEXT\n$MAIL_IMPL_TEXT")
     [
         File { path: "app/site.blood", contents: with_app_name("$site$SITE_WEB_TEXT$SITE_ROOT_TEXT", app) },
+        File { path: "app/channels.blood", contents: with_app_name(CHANNELS_TEXT, app) },
         File { path: "app/controllers/home.blood", contents: with_app_name(HOME_TEXT, app) },
         File { path: "app/mailers/previews.blood", contents: with_app_name(PREVIEWS_TEXT, app) },
         File { path: "app/views/mail_previews/index.html.vein", contents: with_app_name(PREVIEWS_INDEX_TEXT, app) },
@@ -290,17 +291,27 @@ priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
 priv const UPLOAD_TARGETS_PER_HOUR: u64 = 60
 priv const UPLOAD_TARGETS_KEY: str = "vein.storage.direct_uploads"
 
-/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`),
-/// which outlive a request, and hands every other request to `Site.Web`. It writes no log line
-/// (it has no `std.Log`), so the cable's token in a stream's query string is never logged.
+/// The id of the cable's socket route (`vein.cable.SOCKET_PATH`, an upgrade) on the root router.
+priv const SOCKET_ROUTE: u32 = 0x50CE
+
+/// Origins besides the app's own (the request's `Host`) whose pages may open a socket, each
+/// written as the browser sends it (`"https://admin.example.com"`). Empty: only the app's own
+/// pages; an upgrade from any other origin answers 403.
+priv const SOCKET_ORIGINS: [str; 0] = []
+
+/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`) and
+/// WebSocket upgrades (`vein.cable.SOCKET_PATH`), which outlive a request, and hands every other
+/// request to `Site.Web`. It writes no log line (it has no `std.Log`), so the cable's tokens in a
+/// stream's or a socket's query string are never logged.
 pub layer Site.Root: http.Exchange
-    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, std.sys.Clock }
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock }
 {
-    /// The site's routes, the cable's stream route, and the upload route with its own body
-    /// plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
+    /// The site's routes, the cable's stream and socket routes, and the upload route with its own
+    /// body plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         vein.cable.routes(mut b)?
+        b.add(.Get, vein.cable.SOCKET_PATH, SOCKET_ROUTE, http.RoutePolicy { route_kind: .Upgrade })?
         let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }
         b.add(.Put, DISK_UPLOAD_PATH, DISK_UPLOAD_ROUTE, upload)?
     }
@@ -319,9 +330,17 @@ pub layer Site.Root: http.Exchange
         .Proceed
     }
 
+    /// A socket upgrade first (the origin, the handshake and the identity token are checked
+    /// there), then a cable stream, then the site.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
         if vein.cable.answer(meta, req) is .Some(stream) { return stream }
         http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    /// A socket the upgrade answered `101` for goes to the cable, and `Site.Tick` serves it.
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        vein.cable.adopt(move detached)
     }
 
     /// Every head the root sends: the root's own answers (the cable's streams and refusals, the
@@ -359,13 +378,52 @@ priv fn with_root_headers(mut head: http.ResponseHead) {
 }
 
 /// The server tick (every 100 ms: `serve` sets `tick_ms`): moves new broadcasts to the open
-/// streams (`vein.cable.pump`).
-pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log } {
+/// streams (`vein.cable.pump`) and serves the WebSockets without waiting
+/// (`vein.cable.pump_sockets`), handing each client message to the app's channels
+/// (`Channels.receive`, `app/channels.blood`).
+pub layer Site.Tick: http.Ticker
+    needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, vein.cable.Sockets, std.sys.Net, std.sys.Clock, std.Log }
+{
     let cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
+    let socket_cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
 
     fn on_tick(_now_ms: u64) -> http.TickAction {
         cursors.with_mutex { mut c => vein.cable.pump(mut c) }
+        socket_cursors.with_mutex { mut c => vein.cable.pump_sockets(mut c) { incoming => Channels.receive(incoming) } }
         .Continue
+    }
+}
+"#
+
+/// `app/channels.blood` of a full app: the app's WebSocket channels (W3-17, contracts 23).
+/// `vein generate channel` adds a name at `// vein:channels` and an arm at `// vein:channel-arms`;
+/// a new app has none, so every subscription is rejected. (Blood refuses an enum with no
+/// variants, so the channels are matched by name.)
+priv const CHANNELS_TEXT: str = r#"// The app's WebSocket channels (design 9.13; contracts 20, "Cable wire protocol v1").
+// `vein generate channel NAME` writes `app/channels/<name>.blood`, its test and the page module
+// `assets/channels/<name>.js`, and adds the channel here at `// vein:channels` and
+// `// vein:channel-arms`.
+namespace __APP__
+
+/// The app's channels: `Site.Tick` hands every client message to `Channels.receive`.
+pub struct Channels {}
+
+/// The names of the app's channels, as a page subscribes to them.
+pub fn Channels.names() -> Vec<str> {
+    [
+        // vein:channels
+    ]
+}
+
+/// Answers one client message (`vein.cable.pump_sockets` calls it from `Site.Tick`): the channel
+/// it names answers it; a channel the app does not have rejects the subscription.
+/// `incoming.identity` is who the page's `signed_identity` token says, verified (`None` for a
+/// page without one).
+pub fn Channels.receive(incoming: vein.cable.Incoming) -> Vec<vein.cable.Outgoing> {
+    if !Channels.names().contains(incoming.channel) { return [vein.cable.Outgoing.Reject { reason: "unknown channel" }] }
+    match incoming.channel {
+        // vein:channel-arms
+        _ => [vein.cable.Outgoing.Reject { reason: "unknown channel" }],
     }
 }
 "#
@@ -515,8 +573,9 @@ priv const TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides 
 //
 // The request layers (`Session.Live` and the rest), `Locale.Fixed`, `sql.QueryBudget` and the
 // controllers are provided by `Site.Web` itself, per request. `test_config()` and `ready()` are in
-// `app/app_tests.blood`. A test of the cable's streams adds `http.SseHub.Memory(...)`,
-// `vein.cable.Listeners.Memory(...)` and `Site.Root` (see the stream tests there).
+// `app/app_tests.blood`. A test of the cable's streams and sockets adds
+// `http.SseHub.Memory(...)`, `vein.cable.Listeners.Memory(...)`, `vein.cable.Sockets.Memory(...)`
+// and `Site.Root` (see the stream and socket tests there).
 namespace __APP__
 "#
 
@@ -816,6 +875,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             ready()?
@@ -831,6 +891,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             ready()?
@@ -850,6 +911,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             let target = "/vein/files/disk/abc"
@@ -867,6 +929,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             let got = root_request("GET", "/")
@@ -883,6 +946,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             assert root_route(.Put, "/vein/files/disk/abc")?.1 == .Some(104_857_600)
@@ -896,6 +960,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             ready()?
@@ -914,6 +979,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             ready()?
@@ -940,6 +1006,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             let server = http.TestServer.new()?
@@ -956,6 +1023,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             let server = http.TestServer.new()?
@@ -973,6 +1041,7 @@ priv const APP_TESTS_TEXT: str = """
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
         } {
             ready()?
@@ -984,6 +1053,61 @@ priv const APP_TESTS_TEXT: str = """
             }
             assert seen == 1
         }
+    }
+
+    /// A WebSocket handshake for the cable's socket route from a page of `origin`, as the server
+    /// reads its head.
+    priv fn upgrade_request(origin: str) -> Option<http.Request> {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("GET $${vein.cable.SOCKET_PATH} HTTP/1.1\\r\\nHost: localhost\\r\\nOrigin: $$origin\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n")
+        rx.push_str("Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Protocol: vein-cable-v1\\r\\n\\r\\n")
+        let scan: u64 = 0
+        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+        if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+            return .Some(http.Request.from_wire(req, move rx))
+        }
+        .None
+    }
+
+    test "a socket upgrade from another site is refused" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            let got = upgrade_request("http://evil.example")
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            let refused = http.Exchange.handle(root_route(.Get, vein.cable.SOCKET_PATH)?.0, mut req, .Empty)
+            assert refused is .Reply(r) && r.status == 403
+        }
+    }
+
+    test "a socket upgrade from the app's own page switches protocols" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            let got = upgrade_request("http://localhost")
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            let switched = http.Exchange.handle(root_route(.Get, vein.cable.SOCKET_PATH)?.0, mut req, .Empty)
+            assert switched is .Upgrade { .. }
+        }
+    }
+
+    test "a subscription to a channel the app does not have is rejected" {
+        let incoming = vein.cable.Incoming { socket: 1, identity: .None, id: "s1", channel: "Nowhere", received: .Subscribe { params: "{}" } }
+        assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "unknown channel" }]
     }
 
     """
