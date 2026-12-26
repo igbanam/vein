@@ -408,6 +408,119 @@ test "a long backlog goes on at the next tick in order" {
     }
 }
 
+test "a stream whose queue refuses a backlog message stays in the backlog at its cursor" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert Listeners.backlog("posts") == [(conn(1), 0)]
+    }
+}
+
+test "a stream whose queue refuses a backlog message does not rejoin the hub" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert http.SseHub.subscriber_count("posts") == 0
+    }
+}
+
+/// The distinct connection slots among `frames`.
+priv fn slots_of(frames: Vec<(u32, str, str)>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (slot, _, _) in frames {
+        if !out.contains(slot) {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+test "at most 16 streams catch up per tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=20 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert slots_of(drained()).len() == 16
+    }
+}
+
+test "the streams left over catch up at the next tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=20 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let first = slots_of(drained())
+        pump(mut cursors)
+        let second = slots_of(drained())
+        let all = first.clone()
+        for s in second {
+            if !all.contains(s) { all.push(s) }
+        }
+        assert second.len() == 4 && all.len() == 20
+    }
+}
+
+test "a stream waiting for its turn gets no live message before its backlog" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        for slot in 1u32..=17 {
+            let _ = status_of(slot, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        publish_text("posts", "m2")?
+        pump(mut cursors)
+        let to_17: Vec<str> = []
+        for (slot, _, data) in drained() {
+            if slot == 17 { to_17.push(data.clone()) }
+        }
+        assert to_17 == ["m1", "m2"]
+    }
+}
+
+test "a carriage return in a payload cannot write an SSE field" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let _ = open(1, "posts")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "a\rid: 9\r\nevent: x")?
+        pump(mut cursors)
+        let wire = std.bytes.Bytes.new()
+        for d in http.SseHub.drain_pending() {
+            http.sse_event(mut wire, d.frame.event, d.frame.id, d.frame.data)
+        }
+        let text = wire.to_str() ?? ""
+        assert !text.contains("\nid: 9") && !text.contains("\nevent: x") && !text.contains("\r")
+    }
+}
+
+test "a Last-Event-ID past the head gets later messages live" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        publish_text("posts", "m1")?
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 9\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        publish_text("posts", "m2")?
+        pump(mut cursors)
+        assert drained_data() == ["m2"]
+    }
+}
+
 test "a topic the registry no longer lists is dropped from the cursors" {
     provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
         let _ = open(1, "posts")
@@ -539,5 +652,15 @@ test "a tick with nothing to deliver logs nothing" {
         pump(mut cursors)
         pump(mut cursors)
         assert record_lines().is_empty()
+    }
+}
+
+// `PubSub.Db`'s trim warning; it lives here because `Kept.Log` is private to this file.
+test "a failed trim logs a warning on vein.cable" {
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), Kept.Log } {
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(9)] }] })
+        let _ = try store_message("posts", [1], 200)
+        assert record_lines() == ["Level.Warn vein.cable op=trim topic=posts"]
     }
 }
