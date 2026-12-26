@@ -51,6 +51,21 @@ CREATE TABLE vein_job_outbox (
 Existing jobs have no concurrency key and run unchanged (a keyed row with a NULL limit counts as
 limit 1).
 
+## Direct uploads (WP-31b)
+
+New apps send files straight to storage. To enable it on a file field, give the input
+`data-direct-upload-url` with the value `vein.storage.DIRECT_UPLOADS_PATH` (`/vein/files/direct_uploads`)
+and import `vein/upload` (new apps pin it and import it in `assets/application.js`; an older app
+adds `assets/vein/upload.js`, the `vein/upload` import-map pin and the import by hand, widens its
+`Files` mount in `Site.Live` to `GET`, `HEAD`, `POST` and `PUT`, and gates the disk `PUT` in
+`Site.Root.check_head` with `vein.storage.disk_upload_bytes`). The form then submits the blob's
+signed id, and the server attaches it with `blob_from_signed`.
+
+A generated app allows 60 upload targets per hour per client (429 with `Retry-After` past it;
+`UPLOAD_TARGETS_PER_HOUR` in `app/site.blood`). Set `web.trusted_proxies` in production: without it
+every client shares one counter, and the memory cache counts per process. Blobs from uploads never
+finished or never attached stay until the clean-up of WP-43.
+
 ## Time columns (WP-37, W3-21)
 
 `Time` reads integers only again. Rows whose `created_at` or `updated_at` are stored as TEXT (W2-34

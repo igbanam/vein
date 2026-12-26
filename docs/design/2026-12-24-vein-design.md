@@ -487,7 +487,7 @@ pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.ca
 
 The sketch omits the files route: the generated `Site.Root` also registers `PUT
 /vein/files/disk/{token}` with a 100 MiB `Spool` plan, which its `check_head` answers 404 before
-the body until direct uploads check the token there (Task 19; contracts 19).
+the body unless the token verifies, and 422 unless `Content-Length` is the token's size (contracts 19).
 `Site.Web` and the controllers do not change. The exchange path measured within the run-to-run
 spread of the plain `http.App` path (spike S4, rows a and f).
 
@@ -1124,7 +1124,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
-  never finished leaves a blob row with no bytes; clean-up is WP-43's.
+  never finished leaves a blob row with no bytes; clean-up is WP-43's. As built (Task 19): the disk
+  `PUT` is gated by its signed token before the body (`Site.Root.check_head`, `disk_upload_bytes`)
+  and counts against the 256 MiB in-flight bound (503 past it); `Blobs.Disk` writes through an
+  exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
+  one shared counter without `web.trusted_proxies`, per process with the memory cache);
+  `blob_from_signed` cannot check that the bytes exist, and an S3 direct upload is never sniffed.
 
 ### 9.13 `vein.cable`
 
@@ -1242,7 +1247,7 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 
 - `vein new` full apps get live updates and files by default: `vein.cable`, `vein.turbo` and
   `vein.storage`, `Site.Root` and `Site.Tick` with `tick_ms: .Some(100)`, `Files` mounted at
-  `/vein/files` (reads only until direct uploads, Task 19), Turbo and Stimulus written from the
+  `/vein/files` (reads and direct uploads, Task 19), Turbo and Stimulus written from the
   binary into `assets/vendor/` and pinned in the import map, `Blobs.Disk("storage")` and
   `Previewer.Tools("tmp")` (the app's `storage/` and `tmp/` are git-ignored), and the cable and
   storage tables as migrations 2 and 3 after the job queue's (W3-16, W3-19b; owner Q4). The
