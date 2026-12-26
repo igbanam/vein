@@ -1,0 +1,111 @@
+namespace vein.storage
+
+// The readers of untrusted input in `media/`: `ffprobe`'s JSON (`metadata_of_probe`, its
+// `duration_ms_of`), and the sizes, crops and pads over a decoded upload. The large-input tests
+// are in `probe_output_tests.blood` (PF-26).
+
+/// JSON-ish text built from pieces that matter to the probe reader.
+priv fn drawn_probe(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 40)
+    for _ in 0..pieces {
+        let p = match t.uint_span(0, 22) {
+            0 => "{",
+            1 => "}",
+            2 => "[",
+            3 => "]",
+            4 => ",",
+            5 => ":",
+            6 => "\"streams\"",
+            7 => "\"format\"",
+            8 => "\"codec_type\"",
+            9 => "\"video\"",
+            10 => "\"width\"",
+            11 => "\"height\"",
+            12 => "\"duration\"",
+            13 => "\"${t.uint_span(0, 99)}.${t.uint_span(0, 999_999)}\"",
+            14 => "${t.uint_span(0, 5_000_000_000)}",
+            15 => "-1",
+            16 => "1e400",
+            17 => "null",
+            18 => "\"\\u0000\"",
+            19 => t.ascii(6),
+            20 => t.utf8(6),
+            _ => " ",
+        }
+        out.push(p)
+    }
+    out
+}
+
+test "fuzz: the probe reader never traps on JSON-ish text" (seed: u64, mut t: std.Tape) {
+    let text = drawn_probe(mut t)
+    let _ = try metadata_of_probe(std.bytes.of_str(text))
+    assert true
+}
+
+test "fuzz: the probe reader never traps on bytes" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(512)
+    let _ = try metadata_of_probe(bytes)
+    assert true
+}
+
+test "fuzz: a duration of whole seconds and three decimals is read exactly" (seed: u64, mut t: std.Tape) {
+    let whole = t.uint_span(0, 1_000_000_000)
+    let millis = t.uint_span(0, 999)
+    let pad = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    assert duration_ms_of("$whole.$pad$millis") == whole * 1000 + millis
+}
+
+test "fuzz: a duration never traps on any text" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.ascii(30) } else { "${t.uint_span(0, 18_446_744_073_709_551_615)}${t.ascii(4)}" }
+    let _ = duration_ms_of(text)
+    assert true
+}
+
+test "fuzz: a variant plan's output sides are within 1 and 4,096" (seed: u64, mut t: std.Tape) {
+    let sw = t.uint_span(1, 4_294_967_295).to_u32()
+    let sh = t.uint_span(1, 4_294_967_295).to_u32()
+    let fit = match t.uint_span(0, 2) {
+        0 => Fit.Limit,
+        1 => Fit.Fill,
+        _ => Fit.Pad,
+    }
+    let spec = Variant { width: t.uint_span(0, 10_000).to_u32(), height: t.uint_span(0, 10_000).to_u32(), fit }
+    let within = match variant_plan(sw, sh, spec) {
+        .Some(plan) => plan.out_w >= 1 && plan.out_w <= 4096 && plan.out_h >= 1 && plan.out_h <= 4096,
+        .None => true,
+    }
+    assert within
+}
+
+test "fuzz: a crop or pad of any buffer never traps and keeps four bytes per pixel" (seed: u64, mut t: std.Tape) {
+    let w = t.uint_span(0, 8).to_u32()
+    let h = t.uint_span(0, 8).to_u32()
+    // Half the time the buffer is whole (`w * h * 4` bytes), so the success paths are fuzzed too.
+    let pixels: Vec<u8> = []
+    let whole = t.bool()
+    let len = if whole { w.to_u64() * h.to_u64() * 4 } else { t.uint_span(0, 300) }
+    for _ in 0..len {
+        pixels.push(t.uint_span(0, 255).to_u8())
+    }
+    let img = image.Image { w, h, pixels }
+    let x = t.uint_span(0, 9).to_u32()
+    let y = t.uint_span(0, 9).to_u32()
+    let cw = t.uint_span(0, 9).to_u32()
+    let ch = t.uint_span(0, 9).to_u32()
+    let cropped_ok = match crop(img, x, y, cw, ch) {
+        .Some(out) => out.pixels.len() == out.w.to_u64() * out.h.to_u64() * 4,
+        .None => true,
+    }
+    let padded_ok = match pad(img, cw, ch, [1, 2, 3, 4]) {
+        .Some(out) => out.pixels.len() == out.w.to_u64() * out.h.to_u64() * 4,
+        .None => true,
+    }
+    assert cropped_ok
+    assert padded_ok
+    // A whole buffer and a region inside it always crop; a canvas at least the image always pads.
+    let inside = cw > 0 && ch > 0 && x.to_u64() + cw.to_u64() <= w.to_u64() && y.to_u64() + ch.to_u64() <= h.to_u64()
+    assert !(whole && inside) || crop(img, x, y, cw, ch) is .Some(_)
+    assert !(whole && cw >= w && ch >= h) || pad(img, cw, ch, [1, 2, 3, 4]) is .Some(_)
+}

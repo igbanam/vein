@@ -1,0 +1,107 @@
+namespace vein.storage
+
+// Sizes, crops and pads over `image.Image.pixels`. `image.decode` and `image.resize_with_cap`
+// answer 8-bit RGBA, 4 bytes per pixel, row-major from the top left with no row padding (Task 1a
+// probe), but the pixels come from an uploaded file, so nothing here indexes them unchecked: each
+// function checks that the buffer holds exactly `w * h * 4` bytes and the region lies inside, and
+// reads through `get_cloned`. Sides are `u32`, so every product of two sides fits in `u64`.
+
+/// The bytes of one pixel.
+priv const PIXEL_BYTES: u64 = 4
+
+/// `sw`×`sh` scaled to fit inside `bw`×`bh` with its aspect kept, rounded to the nearest pixel,
+/// each side at least 1 (it may grow). `None` when a side is zero.
+priv fn fit_size(sw: u32, sh: u32, bw: u32, bh: u32) -> Option<(u32, u32)> {
+    if sw == 0 || sh == 0 || bw == 0 || bh == 0 {
+        return .None
+    }
+    let (sw64, sh64, bw64, bh64) = (sw.to_u64(), sh.to_u64(), bw.to_u64(), bh.to_u64())
+    // Each product is of two `u32`s, below 2^64; adding half a side keeps it below 2^64.
+    if bw64 * sh64 <= bh64 * sw64 {
+        // The width binds; the height is at most `bh`.
+        .Some((bw, at_least_one((sh64 * bw64 + sw64 / 2) / sw64)?))
+    } else {
+        .Some((at_least_one((sw64 * bh64 + sh64 / 2) / sh64)?, bh))
+    }
+}
+
+/// `sw`×`sh` scaled to cover `bw`×`bh` with its aspect kept, rounded to the nearest pixel. `None`
+/// when a side is zero or a side passes `u32`.
+priv fn cover_size(sw: u32, sh: u32, bw: u32, bh: u32) -> Option<(u32, u32)> {
+    if sw == 0 || sh == 0 || bw == 0 || bh == 0 {
+        return .None
+    }
+    let (sw64, sh64, bw64, bh64) = (sw.to_u64(), sh.to_u64(), bw.to_u64(), bh.to_u64())
+    if bw64 * sh64 >= bh64 * sw64 {
+        // The width binds; the height is at least `bh`.
+        .Some((bw, at_least_one((sh64 * bw64 + sw64 / 2) / sw64)?))
+    } else {
+        .Some((at_least_one((sw64 * bh64 + sh64 / 2) / sh64)?, bh))
+    }
+}
+
+/// `n` as a side: at least 1, `None` past `u32`.
+priv fn at_least_one(n: u64) -> Option<u32> {
+    if n > 4_294_967_295 {
+        return .None
+    }
+    if n == 0 {
+        return .Some(1)
+    }
+    .Some(n.to_u32())
+}
+
+/// Whether `img` holds exactly `w * h * 4` bytes.
+priv fn is_whole(img: image.Image) -> bool {
+    img.pixels.len() == img.w.to_u64() * img.h.to_u64() * PIXEL_BYTES
+}
+
+/// The `w`×`h` region of `source` whose top-left pixel is (`x`, `y`). `None` when the region is
+/// empty or not inside the image, or the buffer is not `w * h * 4` bytes.
+priv fn crop(source: image.Image, x: u32, y: u32, w: u32, h: u32) -> Option<image.Image> {
+    if !is_whole(source) || w == 0 || h == 0 {
+        return .None
+    }
+    if x.to_u64() + w.to_u64() > source.w.to_u64() || y.to_u64() + h.to_u64() > source.h.to_u64() {
+        return .None
+    }
+    let row_bytes = w.to_u64() * PIXEL_BYTES
+    let stride = source.w.to_u64() * PIXEL_BYTES
+    let out = std.bytes.Bytes.with_capacity(row_bytes * h.to_u64())
+    for row in 0..h.to_u64() {
+        let start = (y.to_u64() + row) * stride + x.to_u64() * PIXEL_BYTES
+        for i in 0..row_bytes {
+            out.push_byte(source.pixels.get_cloned(start + i)?)
+        }
+    }
+    .Some(image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move out) })
+}
+
+/// `source` centred on a `w`×`h` canvas of `colour` (RGBA). `None` when the canvas is smaller
+/// than the image on either side, or the buffer is not `w * h * 4` bytes.
+priv fn pad(source: image.Image, w: u32, h: u32, colour: [u8; 4]) -> Option<image.Image> {
+    if !is_whole(source) || w < source.w || h < source.h {
+        return .None
+    }
+    let left = ((w - source.w) / 2).to_u64()
+    let top = ((h - source.h) / 2).to_u64()
+    let right = left + source.w.to_u64()
+    let bottom = top + source.h.to_u64()
+    let stride = source.w.to_u64() * PIXEL_BYTES
+    let out = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * PIXEL_BYTES)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            if y >= top && y < bottom && x >= left && x < right {
+                let at = (y - top) * stride + (x - left) * PIXEL_BYTES
+                for i in 0..PIXEL_BYTES {
+                    out.push_byte(source.pixels.get_cloned(at + i)?)
+                }
+            } else {
+                for b in colour {
+                    out.push_byte(b)
+                }
+            }
+        }
+    }
+    .Some(image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move out) })
+}

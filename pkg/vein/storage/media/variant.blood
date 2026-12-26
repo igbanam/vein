@@ -12,9 +12,258 @@ pub struct Variant {
 @derive(Copy, Eq, Show)
 pub enum Fit { Limit, Fill, Pad }
 
+/// The most bytes of a source `variant` reads: 50 MiB.
+priv const MAX_VARIANT_SOURCE: u64 = 52_428_800
+
+/// The most pixels a source may decode to, and a resized image may have: 16,777,216.
+priv const MAX_VARIANT_PIXELS: u64 = 16_777_216
+
+/// The longest side of a variant, in pixels.
+priv const MAX_VARIANT_SIDE: u32 = 4096
+
+/// The JPEG quality of a variant.
+priv const VARIANT_JPEG_QUALITY: u32 = 82
+
 /// The variant of `blob` described by `spec`, made and stored on first request.
-// pending: WP-32
+///
+/// A variant is recorded in `vein_variant_records` under `(blob.id, digest)`, the digest being
+/// the lowercase hex SHA-256 of `"<width>x<height>:<fit>:<format>"` (the fit in lower case); a
+/// recorded variant is answered without reading the source. Otherwise the source is decoded
+/// (over 50 MiB, or over 16,777,216 pixels, is `TooLarge`; bytes that are not an image `image`
+/// reads are `Integrity`) and sized in a box of `width`×`height`, a zero side being the
+/// source's, each side held at 4,096:
+///
+/// - `Limit` fits the image inside the box, never enlarging it;
+/// - `Fill` covers the box, then crops it from the centre;
+/// - `Pad` fits the image inside the box, then centres it on a box-sized canvas, transparent for
+///   PNG and WebP and white for JPEG.
+///
+/// It is encoded as `format`: `png`, `jpeg` (or `jpg`, quality 82) or `webp`; an empty format
+/// keeps a PNG, JPEG or WebP source's own, and anything else is PNG.
+///
+/// Cost: every variant is bounded (16,777,216 pixels in, 4,096 × 4,096 out), but a `Fill` or `Pad`
+/// to 4,096² decodes, resizes and encodes about 64 MiB of pixels on the request that first asks for
+/// it. Apps should fix their variant sizes in code, never take `width`/`height` from request
+/// parameters unchecked: each distinct spec is a new stored file. The file is stored through
+/// `store` (named after the source with the format's extension) and recorded; when another
+/// request recorded the same variant first, that one is answered and the one just made is purged.
 pub fn variant(blob: Blob, spec: Variant) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
-    assert false
-    fail .Io
+    let digest = variant_digest(spec)
+    if recorded_variant(blob.id, digest)? is .Some(found) {
+        return found
+    }
+    let source = source_bytes(blob)?
+    let (bytes, format) = variant_bytes(source, spec)?
+    let made = store(variant_filename(blob.filename, format), format.mime(), bytes)?
+    keep_variant(blob.id, digest, made)?
+}
+
+/// The digest a variant of `spec` is recorded under: the lowercase hex SHA-256 of
+/// `"<width>x<height>:<fit>:<format>"`.
+priv fn variant_digest(spec: Variant) -> str {
+    digest_of("${spec.width}x${spec.height}:${fit_name(spec.fit)}:${spec.format}")
+}
+
+/// The lowercase hex SHA-256 of `text`.
+priv fn digest_of(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn fit_name(fit: Fit) -> str {
+    match fit {
+        .Limit => "limit",
+        .Fill => "fill",
+        .Pad => "pad",
+    }
+}
+
+/// The bytes of `blob`, at most 50 MiB (by its row and by what `Blobs` answers).
+priv fn source_bytes(blob: Blob) -> Vec<u8> needs { Blobs } fails { Error } {
+    if blob.byte_size < 0 || blob.byte_size.to_u64() > MAX_VARIANT_SOURCE {
+        fail .TooLarge
+    }
+    let bytes = Blobs.get(blob.key)?
+    if bytes.len() > MAX_VARIANT_SOURCE {
+        fail .TooLarge
+    }
+    bytes
+}
+
+/// What a variant of `spec` writes for the image `source`, and its format.
+priv fn variant_bytes(source: [u8], spec: Variant) -> (Vec<u8>, image.Format) fails { Error } {
+    if source.len() > MAX_VARIANT_SOURCE {
+        fail .TooLarge
+    }
+    let caps = image.Caps { max_pixels: MAX_VARIANT_PIXELS }
+    let decoded = image.decode(source, caps) catch { e => fail image_failure(e) }
+    let source_format: Option<image.Format> = match image.probe(source, caps) {
+        .Some(header) => .Some(header.format),
+        .None => .None,
+    }
+    let format = encoded_format(spec.format, source_format)
+    let .Some(plan) = variant_plan(decoded.w, decoded.h, spec) else { fail .Integrity }
+    let resized = image.resize_with_cap(decoded, plan.resize_w, plan.resize_h, MAX_VARIANT_PIXELS) catch { e => fail image_failure(e) }
+    let shaped: Option<image.Image> = if plan.padded {
+        pad(resized, plan.out_w, plan.out_h, pad_colour(format))
+    } else if plan.out_w != plan.resize_w || plan.out_h != plan.resize_h {
+        crop(resized, plan.x, plan.y, plan.out_w, plan.out_h)
+    } else {
+        .Some(resized)
+    }
+    let .Some(out) = shaped else { fail .Integrity }
+    let encoded = try encoded_bytes(out, format)
+    match encoded {
+        .Ok(bytes) => (bytes, format),
+        .Err(e) => fail image_failure(e),
+    }
+}
+
+/// `img` encoded as `format` (PNG for any format but JPEG and WebP).
+priv fn encoded_bytes(img: image.Image, format: image.Format) -> Vec<u8> fails { image.Error } {
+    match format {
+        .Jpeg => image.jpeg_encode(img, VARIANT_JPEG_QUALITY)?,
+        .Webp => image.webp_encode(img)?,
+        _ => image.png_encode(img)?,
+    }
+}
+
+/// The storage failure for an `image` failure: a pixel limit is `TooLarge`, the rest `Integrity`.
+priv fn image_failure(e: image.Error) -> Error {
+    match e {
+        .PixelLimit { .. } => .TooLarge,
+        _ => .Integrity,
+    }
+}
+
+/// The canvas colour of a padded variant: white for JPEG, which has no alpha, else transparent.
+priv fn pad_colour(format: image.Format) -> [u8; 4] {
+    match format {
+        .Jpeg => [255, 255, 255, 255],
+        _ => [0, 0, 0, 0],
+    }
+}
+
+/// The format a variant is written in: `png`, `jpeg`, `jpg` or `webp` as asked; an empty
+/// `asked` keeps a PNG, JPEG or WebP `source`; anything else is PNG.
+priv fn encoded_format(asked: str, source: Option<image.Format>) -> image.Format {
+    match asked {
+        "png" => .Png,
+        "jpeg" => .Jpeg,
+        "jpg" => .Jpeg,
+        "webp" => .Webp,
+        "" => match source {
+            .Some(.Jpeg) => .Jpeg,
+            .Some(.Webp) => .Webp,
+            _ => .Png,
+        },
+        _ => .Png,
+    }
+}
+
+/// `filename` with its last extension replaced by `format`'s (`.png`, `.jpg`, `.webp`). A name
+/// whose only point is its first byte keeps it.
+priv fn variant_filename(filename: str, format: image.Format) -> str {
+    let ext = match format {
+        .Jpeg => "jpg",
+        .Webp => "webp",
+        _ => "png",
+    }
+    let end = filename.len()
+    let i = filename.len()
+    while i > 1 {
+        i -= 1
+        if filename.byte(i) == '.' {
+            end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for j in 0..end {
+        out.push_byte(filename.byte(j))
+    }
+    out.push_str(".")
+    out.push_str(ext)
+    // The stem ends on a `.` (ASCII) or at the end, so it is whole UTF-8.
+    out.to_str() ?? "variant.$ext"
+}
+
+/// How a variant is made from a `resize_w`×`resize_h` resize: cropped at (`x`, `y`) to
+/// `out_w`×`out_h`, or (`padded`) centred on an `out_w`×`out_h` canvas.
+@derive(Eq, Show, Copy)
+priv struct Plan {
+    priv resize_w: u32
+    priv resize_h: u32
+    priv x: u32
+    priv y: u32
+    priv out_w: u32
+    priv out_h: u32
+    priv padded: bool
+}
+
+/// The plan for a `sw`×`sh` source and `spec`; `None` when a side is zero or a size passes
+/// `u32`.
+priv fn variant_plan(sw: u32, sh: u32, spec: Variant) -> Option<Plan> {
+    let bw = box_side(spec.width, sw)
+    let bh = box_side(spec.height, sh)
+    match spec.fit {
+        .Limit => {
+            let (w, h) = if sw <= bw && sh <= bh { (sw, sh) } else { fit_size(sw, sh, bw, bh)? }
+            .Some(Plan { resize_w: w, resize_h: h, x: 0, y: 0, out_w: w, out_h: h, padded: false })
+        },
+        .Fill => {
+            let (w, h) = cover_size(sw, sh, bw, bh)?
+            // A cover is at least the box on both sides.
+            .Some(Plan { resize_w: w, resize_h: h, x: (w - bw) / 2, y: (h - bh) / 2, out_w: bw, out_h: bh, padded: false })
+        },
+        .Pad => {
+            let (w, h) = fit_size(sw, sh, bw, bh)?
+            .Some(Plan { resize_w: w, resize_h: h, x: 0, y: 0, out_w: bw, out_h: bh, padded: true })
+        },
+    }
+}
+
+/// A side of the box: `asked`, or the source's `side` when zero, held at 4,096.
+priv fn box_side(asked: u32, side: u32) -> u32 {
+    let wanted = if asked == 0 { side } else { asked }
+    if wanted > MAX_VARIANT_SIDE { MAX_VARIANT_SIDE } else { wanted }
+}
+
+/// The variant recorded for `blob_id` under `digest`, if any.
+priv fn recorded_variant(blob_id: i64, digest: str) -> Option<Blob> needs { sql.Db } fails { Error } {
+    select_variant_sql(blob_id, digest).query_opt<Blob>() catch { e => fail .Database(e) }
+}
+
+/// Records `made` as the variant of `blob_id` under `digest` and answers it; when a variant is
+/// already recorded there (another request was first), answers that one and purges `made`
+/// unless it is the very blob recorded.
+priv fn keep_variant(blob_id: i64, digest: str, made: Blob) -> Blob needs { Blobs, sql.Db, std.sys.Clock } fails { Error } {
+    if insert_variant_record(blob_id, digest, made.id)? {
+        return made.clone()
+    }
+    let .Some(existing) = recorded_variant(blob_id, digest)? else { fail .NotFound }
+    if existing.id != made.id {
+        purge(made)?
+    }
+    existing
+}
+
+/// Inserts the record; answers false when one is already there.
+priv fn insert_variant_record(blob_id: i64, digest: str, variant_id: i64) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.wall().ns
+    let inserted = insert_variant_record_sql(blob_id, digest, variant_id, now).returning_opt<VariantRecordId>() catch { e => fail .Database(e) }
+    inserted is .Some(_)
+}
+
+/// The id `insert_variant_record_sql` returns.
+@derive(sql.Row, Copy)
+priv struct VariantRecordId {
+    priv id: i64
+}
+
+priv fn select_variant_sql(blob_id: i64, digest: str) -> sql.Query {
+    sql"SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = $blob_id AND v.digest = $digest"
+}
+
+priv fn insert_variant_record_sql(blob_id: i64, digest: str, variant_id: i64, created_at: i64) -> sql.Query {
+    sql"INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES ($blob_id, $digest, $variant_id, $created_at) ON CONFLICT (blob_id, digest) DO NOTHING RETURNING id"
 }
