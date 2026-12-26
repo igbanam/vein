@@ -4,8 +4,9 @@ namespace vein.gen
 /// and `Site.Web` (design 7, with `finish_early` and the four anchors of contracts 23), the home
 /// controller and its views, the jobs, the test provide list and tests, the migrations and seeds.
 priv fn app_area_files(app: str) -> Vec<File> {
+    let site = root_service_text(FILES_MOUNT_TEXT, FILES_NEEDS_TEXT, FILES_IMPL_TEXT)
     [
-        File { path: "app/site.blood", contents: with_app_name("$SITE_TEXT$SITE_WEB_TEXT", app) },
+        File { path: "app/site.blood", contents: with_app_name("$site$SITE_WEB_TEXT$SITE_ROOT_TEXT", app) },
         File { path: "app/controllers/home.blood", contents: with_app_name(HOME_TEXT, app) },
         File { path: "app/jobs.blood", contents: with_app_name(JOBS_TEXT, app) },
         File { path: "app/test_layers.blood", contents: with_app_name(TEST_LAYERS_TEXT, app) },
@@ -13,12 +14,55 @@ priv fn app_area_files(app: str) -> Vec<File> {
         File { path: "app/views/layouts/application.html.vein", contents: LAYOUT_TEXT },
         File { path: "app/views/home/index.html.vein", contents: with_app_name(HOME_INDEX_TEXT, app) },
         views_fresh_file(app),
-        File { path: "db/migrations.blood", contents: with_app_name(MIGRATIONS_TEXT, app) },
+        File { path: "db/migrations.blood", contents: with_app_name(migrations_text(LIVE_MIGRATIONS_TEXT), app) },
         File { path: "db/seeds.blood", contents: with_app_name(SEEDS_TEXT, app) },
     ]
 }
 
-/// The root service `Site`, `Site.Live` and `site_router`: the same in a full and an API-only app.
+/// `SITE_TEXT` with the mount of `vein.storage.Files` filled in: `mount` among the operations,
+/// `needs` in `Site.Live`'s needs and `impl` among its operations (empty in an API-only app, which
+/// has no files).
+priv fn root_service_text(mount: str, needs: str, impl: str) -> str {
+    let text = fill_line(SITE_TEXT, "__FILES_MOUNT__", mount)
+    text = fill_line(text, "__FILES_NEEDS__", needs)
+    fill_line(text, "__FILES_IMPL__", impl)
+}
+
+/// `MIGRATIONS_TEXT` with `live` (the cable's and the files' tables; empty in an API-only app)
+/// after the job queue's migration.
+priv fn migrations_text(live: str) -> str {
+    fill_line(MIGRATIONS_TEXT, "__LIVE_MIGRATIONS__", live)
+}
+
+/// The mount of the app's stored files in `Site` (a full app; PF-6: through the visit, so the
+/// session and CSRF apply). The path is `vein.storage.FILES_PATH`, which the app's tests check.
+priv const FILES_MOUNT_TEXT: str = r#"
+/// The app's stored files (`vein.storage.Files`): what a signed path names (design 9.12).
+@http.mount(path: "/vein/files")
+fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response"#
+
+/// `Site.Live`'s need for the files.
+priv const FILES_NEEDS_TEXT: str = "vein.storage.Files,"
+
+/// `Site.Live`'s mount of the files: reads only, until direct uploads arrive (Task 19 forwards the
+/// upload operations).
+priv const FILES_IMPL_TEXT: str = r#"
+// Only reads reach the files in this version of Vein: their upload operations come with direct
+// uploads, so every other method answers 404.
+fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response {
+    match r.method() {
+        .Get | .Head => vein.storage.Files.Http.handle(mut r),
+        _ => http.Response.status(404),
+    }
+}"#
+
+/// The migrations of the cable's messages and the stored files, after the job queue's (a full
+/// app; ruling W3-16, PF-4).
+priv const LIVE_MIGRATIONS_TEXT: str = r#"vein.record.Migration.new(2, "create_vein_cable_messages").execute(vein.cable.schema_sql(sql.Db.dialect()), "DROP TABLE vein_cable_messages"),
+vein.record.Migration.new(3, "create_vein_storage_tables").execute(vein.storage.schema_sql(sql.Db.dialect()), "DROP TABLE vein_variant_records; DROP TABLE vein_attachments; DROP TABLE vein_blobs"),"#
+
+/// The root service `Site`, `Site.Live` and `site_router`: the same in a full and an API-only app
+/// but for the files' mount (`site_text`).
 priv const SITE_TEXT: str = r#"// The root service and the composition root of the request path (design 7).
 namespace __APP__
 
@@ -31,6 +75,7 @@ pub service Site {
 
     @http.mount(path: "/")
     fn home(mut r: http.At<Home.Http.Routes>) -> http.Response
+    __FILES_MOUNT__
 
     // vein:mounts
 }
@@ -38,11 +83,13 @@ pub service Site {
 pub layer Site.Live: Site
     needs {
         Home,
+        __FILES_NEEDS__
         // vein:site-needs
     }
 {
     fn up() -> http.Response { http.Response.text(200, "ok\n") }
     fn home(mut r: http.At<Home.Http.Routes>) -> http.Response { Home.Http.handle(mut r) }
+    __FILES_IMPL__
 
     // vein:mount-impls
 }
@@ -64,7 +111,8 @@ priv const SITE_WEB_TEXT: str = r#"
 pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
-        sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+        sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        std.Log,
     }
     fails { http.RouteConflict }
 {
@@ -94,6 +142,57 @@ pub layer Site.Web(config: vein.web.Config): http.App
             http.dispatch(router, mut req)
         }
         vein.web.finish(move visit, move reply, config)
+    }
+}
+"#
+
+/// The process root and the server tick of a full app, after `SITE_WEB_TEXT` (design 7; rulings
+/// W3-4, W3-16, PF-6).
+priv const SITE_ROOT_TEXT: str = r#"
+/// The upload route of the stored files, `PUT /vein/files/disk/{token}`: its pattern, its id on
+/// the root router and the most bytes its body may hold (100 MiB, what `vein.storage.store`
+/// takes).
+priv const DISK_UPLOAD_PATH: str = "/vein/files/disk/{token}"
+priv const DISK_UPLOAD_ROUTE: u32 = 0xF11E
+priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
+
+/// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`),
+/// which outlive a request, and hands every other request to `Site.Web`.
+pub layer Site.Root: http.Exchange
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners }
+{
+    /// The site's routes, the cable's stream route, and the upload route with its own body
+    /// plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        vein.cable.routes(mut b)?
+        let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }
+        b.add(.Put, DISK_UPLOAD_PATH, DISK_UPLOAD_ROUTE, upload)?
+    }
+
+    /// Runs before a body is read. Direct uploads are not in this version of Vein, so the upload
+    /// route is refused here and no request buffers its 100 MiB.
+    fn check_head(meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id == DISK_UPLOAD_ROUTE { return .Reply(http.Response.status(404)) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+        http.Outcome.Reply(http.App.handle(mut req))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+}
+
+/// The server tick (every 100 ms: `serve` sets `tick_ms`): moves new broadcasts to the open
+/// streams (`vein.cable.pump`).
+pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log } {
+    let cursors: std.sync.Shared<std.sync.Mutex<vein.cable.Cursors>> = std.sync.Shared.new_mutex(vein.cable.Cursors.new())
+
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        cursors.with_mutex { mut c => vein.cable.pump(mut c) }
+        .Continue
     }
 }
 "#
@@ -154,6 +253,8 @@ priv const TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides 
 //         vein.cache.Store.Null,
 //         vein.i18n.Catalog.Memory([]),
 //         sql.sqlite.Memory,                    // `ready()` applies migrations()
+//         vein.storage.Blobs.Memory,            // stored files, in memory
+//         vein.storage.Files.Live,
 //         Site.Web(test_config()),
 //     } {
 //         ready()?
@@ -163,7 +264,8 @@ priv const TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides 
 //
 // The request layers (`Session.Live` and the rest), `Locale.Fixed`, `sql.QueryBudget` and the
 // controllers are provided by `Site.Web` itself, per request. `test_config()` and `ready()` are in
-// `app/app_tests.blood`.
+// `app/app_tests.blood`. A test of the cable's streams adds `http.SseHub.Memory(...)`,
+// `vein.cable.Listeners.Memory(...)` and `Site.Root` (see the stream tests there).
 namespace __APP__
 "#
 
@@ -203,6 +305,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -216,6 +319,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -231,6 +335,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -238,6 +343,133 @@ priv const APP_TESTS_TEXT: str = """
             let missing = b.get("/nowhere")
             assert missing.status == 404
             assert missing.body.contains(NOT_FOUND_MARKER)
+        }
+    }
+
+    test "the files are mounted at the storage package's path" {
+        assert vein.storage.FILES_PATH == "/vein/files"
+    }
+
+    test "a write to the stored files is not found in this version" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let b = vein.testing.Browser.new()?
+            let home = b.get("/")
+            let token = vein.testing.select(home, "meta[name=csrf-token]").attr("content") ?? ""
+            let refused = b.post("/vein/files/direct_uploads", [(vein.web.CSRF_FIELD, token)])
+            assert refused.status == 404
+        }
+    }
+
+    /// The request `<method> <target>` as the server reads its head (no body).
+    priv fn root_request(method: str, target: str) -> Option<http.Request> {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("$$method $$target HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 0\\r\\n\\r\\n")
+        let scan: u64 = 0
+        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+        if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+            return .Some(http.Request.from_wire(req, move rx))
+        }
+        .None
+    }
+
+    /// What `Site.Root`'s router matches for `method target`: the route, as the server tells the root
+    /// about it, and that route's body cap.
+    priv fn root_route(method: http.Method, target: str) -> (http.RequestMeta, Option<u64>) needs { http.Exchange } fails { http.RouteConflict } {
+        let b = http.RouterBuilder.new()
+        http.Exchange.routes(mut b)?
+        let router = b.compile()?
+        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+        let conn_id = http.ConnId { slot: 1, gen: 1 }
+        match router.match_target_bytes(method, std.bytes.of_str(target).view_of(), mut spans) {
+            http.TargetMatch.Found { index, policy, .. } => (http.RequestMeta { conn_id, route_id: index.to_u32(), body_plan: policy.body_plan }, policy.max_body),
+            _ => (http.RequestMeta { conn_id }, .None),
+        }
+    }
+
+    test "a cable stream with no token is not found" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            ready()?
+            let server = http.TestServer.new()?
+            assert server.get(vein.cable.STREAM_PATH).status == 404
+        }
+    }
+
+    test "a signed cable stream opens an event stream" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            ready()?
+            let target = vein.cable.stream_path("posts")
+            let got = root_request("GET", target)
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            let opened = http.Exchange.handle(root_route(.Get, target)?.0, mut req, .Empty)
+            assert opened is .Sse { .. }
+        }
+    }
+
+    test "the upload route is refused before its body is read" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            let target = "/vein/files/disk/abc"
+            let got = root_request("PUT", target)
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Reply(_)
+        }
+    }
+
+    test "a page goes on past the head" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            let got = root_request("GET", "/")
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            assert http.Exchange.check_head(root_route(.Get, "/")?.0, req) is .Proceed
+        }
+    }
+
+    test "the upload route takes a body of up to 100 MiB" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            Site.Web(test_config()), Site.Root,
+        } {
+            assert root_route(.Put, "/vein/files/disk/abc")?.1 == .Some(104_857_600)
         }
     }
 
@@ -279,6 +511,7 @@ namespace __APP__
 pub fn migrations() -> Vec<vein.record.Migration> needs { sql.Db } {
     [
         vein.record.Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(sql.Db.dialect()), "DROP TABLE vein_jobs"),
+        __LIVE_MIGRATIONS__
         // vein:migrations
     ]
 }
