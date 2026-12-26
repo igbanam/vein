@@ -21,6 +21,22 @@ priv enum Streams {
     KeepOut
     /// Both kept, so `vein` can rewrite them before printing them (`vein check`).
     KeepBoth
+    /// Standard input, output and error all this process's, in this process's process group (the
+    /// terminal's foreground group), with no budget: an interactive program, such as `$EDITOR`,
+    /// that the user ends (lead ruling 38a-editor; `run_terminal`).
+    Terminal
+}
+
+/// Which master key variables a child's environment keeps (ruling PF-18).
+@derive(Copy, Eq)
+priv enum MasterKeys {
+    /// None: every variable whose name ends `_MASTER_KEY` is left out. Every tool child (`blood`,
+    /// `git`, `$EDITOR`, a `vein ci` step) and the app binary when `config/master.key` is there.
+    Withheld
+    /// Only `VEIN_MASTER_KEY`, as this process has it; every other `*_MASTER_KEY` is left out.
+    /// The app binary when `config/master.key` is absent: the variable is then its only key
+    /// source.
+    VeinOnly
 }
 
 /// One child process. `args` go to it one entry each, as they are: no shell reads them.
@@ -29,15 +45,13 @@ priv struct Child {
     args: Vec<str>
     /// The folder it runs in; this process's when empty.
     cwd: str
-    /// The child gets this process's environment plus `BLOOD_PKG_ALLOW_LOCAL=1` (ruling P86);
-    /// otherwise it inherits the environment as it is.
+    /// The child gets `BLOOD_PKG_ALLOW_LOCAL=1` (ruling P86).
     allow_local: bool
     streams: Streams
     /// The child is stopped after this many minutes; 0 for no limit.
     budget_minutes: u64
-    /// The child gets this process's environment without any variable whose name ends
-    /// `_MASTER_KEY` (`blood build`, `check` and `lint` need no secret).
-    drop_master_keys: bool
+    /// The master key variables its environment keeps (`child_environment`).
+    master_keys: MasterKeys
 }
 
 /// How a child ended, and the streams `vein` kept ("" for a stream it passed through).
@@ -56,23 +70,15 @@ priv service Children {
     fn run(child: Child) -> Finished fails { Error }
 }
 
-/// A `blood` child with the `blood` budget, keeping the master keys (`blood test` runs the app's
-/// code; `blood pkg lock`).
+/// A `blood` child with the `blood` budget and no master key (ruling PF-18): `build`, `check`,
+/// `lint`, `test` and `pkg lock` alike; the app's tests read their keys from the test layers.
 priv fn blood_child(args: Vec<str>, cwd: str, allow_local: bool, streams: Streams) -> Child {
-    Child { program: "blood", args: args.clone(), cwd: cwd.clone(), allow_local: allow_local, streams: streams, budget_minutes: BLOOD_BUDGET_MINUTES, drop_master_keys: false }
-}
-
-/// A `blood` child without the master keys (`blood build`, `check`, `lint`): they compile, and
-/// never need a secret.
-priv fn keyless_blood_child(args: Vec<str>, cwd: str, allow_local: bool, streams: Streams) -> Child {
-    let child = blood_child(args, cwd, allow_local, streams)
-    child.drop_master_keys = true
-    child
+    Child { program: "blood", args: args.clone(), cwd: cwd.clone(), allow_local: allow_local, streams: streams, budget_minutes: BLOOD_BUDGET_MINUTES, master_keys: .Withheld }
 }
 
 /// `git -C dir rev-parse HEAD`, its answer kept.
 priv fn git_head_child(dir: str) -> Child {
-    Child { program: "git", args: ["-C", dir.clone(), "rev-parse", "HEAD"], cwd: "", allow_local: false, streams: .KeepOut, budget_minutes: GIT_BUDGET_MINUTES, drop_master_keys: false }
+    Child { program: "git", args: ["-C", dir.clone(), "rev-parse", "HEAD"], cwd: "", allow_local: false, streams: .KeepOut, budget_minutes: GIT_BUDGET_MINUTES, master_keys: .Withheld }
 }
 
 /// Runs `child`; any exit but 0 is `Failed` naming the command line and the exit status.
@@ -92,10 +98,13 @@ priv fn succeeded(finished: Finished) -> bool {
 /// See `Children.run`: `std.sys.Process.run_status` with `child`'s arguments, folder, streams,
 /// budget and environment (`child_environment`).
 priv fn run_child(child: Child) -> Finished needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if child.streams == .Terminal {
+        return run_terminal(child)?
+    }
     let cmd = std.sys.command(child.program)
     cmd.args = child.args.clone()
     cmd.cwd = child.cwd.clone()
-    cmd.env = child_environment(child.allow_local, child.drop_master_keys)
+    cmd.env = .Some(child_environment(child.allow_local, child.master_keys))
     cmd.stdout = if child.streams == .Through { .Inherit } else { .Capture }
     cmd.stderr = if child.streams == .KeepBoth { .Capture } else { .Inherit }
     cmd.timeout_ns = budget_ns(child.budget_minutes)
@@ -106,6 +115,32 @@ priv fn run_child(child: Child) -> Finished needs { std.sys.Process, std.sys.Env
         fail .Failed { message: timed_out_message(child) }
     }
     Finished { status: output.status, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+}
+
+/// How a `Streams.Terminal` child is started: standard input, output and error inherited, in this
+/// process's process group, not detached. `std.sys.Process.run_status` cannot do this: it gives
+/// every child a null standard input, and a child with a budget its own process group (read with
+/// `blood show std.run_child` and `std.started_child_in` at 0.0.23; ruling 38a-stdin).
+priv fn terminal_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+}
+
+/// Runs a `Streams.Terminal` child (lead ruling 38a-editor): `std.sys.spawn_io` with
+/// `terminal_options`, the environment of `child_environment` (no `*_MASTER_KEY`, PF-18), no
+/// budget, and `IoChild.wait` until the user ends it. Nothing is kept of its output.
+priv fn run_terminal(child: Child) -> Finished needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(child.program)
+    cmd.args = child.args.clone()
+    cmd.cwd = child.cwd.clone()
+    cmd.env = .Some(child_environment(child.allow_local, child.master_keys))
+    cmd.timeout_ns = 0
+    let io = std.sys.spawn_io(cmd, terminal_options()) catch {
+        failure => fail spawn_error(child, failure)
+    }
+    let status = std.sys.IoChild.wait(move io) catch {
+        failure => fail .Failed { message: "`${command_line(child.program, child.args)}` could not be waited for: ${failure.kind.message()}" }
+    }
+    Finished { status: status, stdout: "", stderr: "" }
 }
 
 /// The error for `child` that `std.sys.Process.run_status` refused with `failure`: a program the
@@ -120,19 +155,16 @@ priv fn spawn_error(child: Child, failure: std.sys.IoError) -> Error {
     }
 }
 
-/// The environment for a child (ruling P86, fix round 1): `.None` (inherit this process's as it
-/// is) unless `allow_local` or `drop_master_keys`. Otherwise this process's UTF-8 entries, less
-/// any variable whose name ends `_MASTER_KEY` when `drop_master_keys`, and less any
+/// The environment for a child (rulings P86, PF-18): this process's UTF-8 entries, less every
+/// variable whose name ends `_MASTER_KEY` (but `VEIN_MASTER_KEY` for `VeinOnly`), and less any
 /// `BLOOD_PKG_ALLOW_LOCAL` when `allow_local`, which then ends the list as
 /// `BLOOD_PKG_ALLOW_LOCAL=1`. `std.sys.Command.env` replaces the whole environment, so the
 /// parent's other entries are copied, never left out.
-priv fn child_environment(allow_local: bool, drop_master_keys: bool) -> Option<Vec<str>> needs { std.sys.Env } {
-    if !allow_local && !drop_master_keys {
-        return .None
-    }
+priv fn child_environment(allow_local: bool, keys: MasterKeys) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
-        if key.is_empty() || (allow_local && key == ALLOW_LOCAL) || (drop_master_keys && is_master_key_name(key)) {
+        let kept_key = keys == .VeinOnly && key == MASTER_KEY_VARIABLE
+        if key.is_empty() || (allow_local && key == ALLOW_LOCAL) || (is_master_key_name(key) && !kept_key) {
             continue
         }
         let line = key.clone()
@@ -143,8 +175,11 @@ priv fn child_environment(allow_local: bool, drop_master_keys: bool) -> Option<V
     if allow_local {
         out.push("$ALLOW_LOCAL=1")
     }
-    .Some(out)
+    out
 }
+
+/// The one master key variable an app binary may be given (`MasterKeys.VeinOnly`).
+priv const MASTER_KEY_VARIABLE: str = "VEIN_MASTER_KEY"
 
 /// A variable name ending `_MASTER_KEY` (`VEIN_MASTER_KEY`, `<APP>_MASTER_KEY`).
 priv fn is_master_key_name(key: str) -> bool {

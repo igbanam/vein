@@ -10,6 +10,8 @@ priv struct NewRequest {
     api: bool
     flags: SourceFlags
     force: bool
+    /// When the lock fails, retry it from the package cache (`blood pkg lock --offline`).
+    offline: bool
 }
 
 /// `vein new`: writes a new app into the folder `NAME` under `cwd` (an absolute path), then its
@@ -30,8 +32,10 @@ priv struct NewRequest {
 /// 6. `config/master.key` and `config/credentials.enc`, each only when absent (`ensure_secrets`;
 ///    never replaced, ruling L1).
 /// 7. `blood pkg lock` in the app (ruling P94), without the master keys, with
-///    `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source (P86) and not at all for `Workspace`. A
-///    failing lock leaves the files, prints how to finish (`lock_new`), and exits 1.
+///    `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source (P86) and not at all for `Workspace`. With
+///    `--offline`, a lock that fails is retried as `blood pkg lock --offline` (Blood's package
+///    cache); the line `locked: ...` says which one locked. A failing lock leaves the files,
+///    prints how to finish (`lock_new`), and exits 1.
 ///
 /// Nothing is written before step 5. No line printed names a secret.
 priv fn new_app(request: NewRequest, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, Children, Planner } {
@@ -130,7 +134,7 @@ priv fn lock_new(request: NewRequest, target: str, source: vein.gen.Source) -> b
     }
     let retry = if local { "BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock" } else { "blood pkg lock" }
     let finish = "cd ${request.name} && $retry"
-    let child = keyless_blood_child(["pkg", "lock"], target, local, .Through)
+    let child = blood_child(["pkg", "lock"], target, local, .Through)
     let ran = try Children.run(child)
     let finished = match ran {
         .Ok(f) => f,
@@ -145,14 +149,34 @@ priv fn lock_new(request: NewRequest, target: str, source: vein.gen.Source) -> b
         },
     }
     if succeeded(finished) {
+        say("locked: blood pkg lock")
         return true
     }
     std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(finished.status)}")
+    if request.offline {
+        if lock_offline(target, local) {
+            return true
+        }
+        std.sys.Stdio.eprintln("vein: `blood pkg lock --offline` failed too: the package cache does not hold every package the app needs; lock once with a network connection")
+    }
     std.sys.Stdio.eprintln("vein: the app's files are written; to finish, run: $finish")
     if source is .Git { pin: .Tag { name }, .. } {
         std.sys.Stdio.eprintln("vein: if the tag $name is not published yet, pin a commit instead: vein new ${request.name} --vein-rev <SHA> --force")
     }
     false
+}
+
+/// `--offline`'s retry of a failed lock: `blood pkg lock --offline` in `target` (the same
+/// environment), which locks from the packages already in Blood's cache. True when it locked,
+/// which is said in one line.
+priv fn lock_offline(target: str, local: bool) -> bool needs { std.sys.Stdio, Children } {
+    let finished = try { Children.run(blood_child(["pkg", "lock", "--offline"], target, local, .Through))? }
+    let .Ok(f) = finished else { return false }
+    if !succeeded(f) {
+        return false
+    }
+    say("locked: blood pkg lock --offline (from the package cache; the first lock failed)")
+    true
 }
 
 /// The usage error for a value `vein.gen` refused, naming the flag that gave it.

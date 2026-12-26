@@ -1,0 +1,143 @@
+namespace veincli
+
+/// The folders under the app `vein dev` watches (design 9.16).
+priv const WATCHED_DIRS: [str; 4] = ["app", "db", "config", "assets"]
+
+/// The file at the app's top `vein dev` watches.
+priv const WATCHED_MAIN: str = "main.blood"
+
+/// The most files one snapshot records; files past it are not watched (said once by `vein dev`).
+priv const MAX_WATCHED: u64 = 20000
+
+/// One watched file: its path under the app, modification time and size.
+@derive(Eq)
+priv struct Watched {
+    path: str
+    modified_ns: i64
+    size: u64
+}
+
+/// What changed between two snapshots.
+@derive(Copy, Eq)
+priv struct Change {
+    /// Some file was added, removed or has another time or size.
+    any: bool
+    /// One of those files is under `assets/`.
+    assets: bool
+}
+
+/// The watched files of the app at `root`, sorted by path: every regular file under `app/`,
+/// `db/`, `config/` and `assets/`, and `main.blood` (design 9.16). Names starting with `.` are
+/// skipped (folders included), symbolic links are not followed, folders deeper than 32 are not
+/// read, and SQLite database files (`*.db`, `*.db-wal`, `*.db-shm`, `*.db-journal`,
+/// `*.sqlite*`) are skipped, since the running app writes them. At most `MAX_WATCHED` files
+/// (`snapshot_capped`). A folder that is missing is skipped; one that cannot be listed is `Io`.
+priv fn snapshot(root: str) -> Vec<Watched> needs { std.sys.Fs } fails { Error } {
+    snapshot_capped(root, MAX_WATCHED)?
+}
+
+/// `snapshot` with at most `cap` files: the first `cap` met in listing order (the rest are not
+/// watched; `vein dev` says so once), then sorted.
+priv fn snapshot_capped(root: str, cap: u64) -> Vec<Watched> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Watched> = []
+    for dir in WATCHED_DIRS {
+        let full = std.path.join(root, dir)
+        let present = std.sys.Fs.exists(full) catch { e => fail io_error(dir, e) }
+        if present {
+            watch_dir(full, dir, 0, cap, mut out)?
+        }
+    }
+    let main = std.path.join(root, WATCHED_MAIN)
+    let st = try std.sys.Fs.stat_os(std.path.OsPath.from_str(main))
+    if st is .Ok(s) {
+        if s.kind == .File && out.len() < cap {
+            out.push(Watched { path: WATCHED_MAIN, modified_ns: s.modified.ns, size: s.len })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out
+}
+
+/// Adds the watched files under `dir` (`rel` under the app) to `out`, up to `cap` in all.
+priv fn watch_dir(dir: str, rel: str, depth: u64, cap: u64, mut out: Vec<Watched>) needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_SCAN_DEPTH {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_error(rel, e) }
+    for entry in entries {
+        if out.len() >= cap {
+            return
+        }
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, entry.name)
+        let child = "$rel/${entry.name}"
+        match entry.kind {
+            .Dir => watch_dir(full, child, depth + 1, cap, mut out)?,
+            .File => {
+                if is_database_file(entry.name) {
+                    continue
+                }
+                let st = try std.sys.Fs.stat_os(std.path.OsPath.from_str(full))
+                if st is .Ok(s) {
+                    out.push(Watched { path: child, modified_ns: s.modified.ns, size: s.len })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A SQLite database file the running app writes (see `snapshot`).
+priv fn is_database_file(name: str) -> bool {
+    name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") || name.ends_with(".db-journal") || name.contains(".sqlite")
+}
+
+/// What changed from `before` to `after` (both sorted by path, as `snapshot` answers): a merge
+/// walk, linear in both.
+priv fn changes(before: Vec<Watched>, after: Vec<Watched>) -> Change {
+    let out = Change { any: false, assets: false }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() || j < after.len() {
+        let a = before.get_cloned(i)
+        let b = after.get_cloned(j)
+        let changed_path: Option<str> = match (a, b) {
+            (.Some(x), .Some(y)) => {
+                let order = std.text.cmp(x.path, y.path)
+                if order == .Less {
+                    i += 1
+                    .Some(x.path.clone())
+                } else if order == .Greater {
+                    j += 1
+                    .Some(y.path.clone())
+                } else {
+                    i += 1
+                    j += 1
+                    if x == y { .None } else { .Some(x.path.clone()) }
+                }
+            },
+            (.Some(x), .None) => {
+                i += 1
+                .Some(x.path.clone())
+            },
+            (.None, .Some(y)) => {
+                j += 1
+                .Some(y.path.clone())
+            },
+            (.None, .None) => {
+                i += 1
+                j += 1
+                .None
+            },
+        }
+        if changed_path is .Some(p) {
+            out.any = true
+            if p.starts_with("assets/") {
+                out.assets = true
+            }
+        }
+    }
+    out
+}

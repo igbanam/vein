@@ -1,0 +1,319 @@
+namespace veincli
+
+/// What the recording server runner was asked.
+priv struct ServersState {
+    /// Per start: whether the server writes its `listening` record.
+    listens: Vec<bool>
+    at: u64
+    calls: Vec<str>
+    keyless: Vec<bool>
+}
+
+/// The control surface of `Servers.Recorded`.
+pub service Servers.RecordedControl {
+    fn calls() -> Vec<str>
+    fn keyless() -> Vec<bool>
+}
+
+/// A server runner that runs nothing: each start is recorded as `start <program> <args> @ <cwd>`
+/// and answers the process id 101, 102, …; when its entry of `listens` is true (true past the
+/// last), it appends a `listening` record to the log. Each stop is recorded as `stop <pid>`.
+pub layer Servers.Recorded(move listens: Vec<bool>): Servers, Servers.RecordedControl needs { std.sys.Fs } {
+    let state: Shared<Mutex<ServersState>> = servers_state(listens)
+
+    fn start(child: Child, log: str) -> u64 fails { Error } {
+        let (pid, listens) = state.with_mutex { s => servers_start(mut s, child) }
+        if listens {
+            let text = std.sys.Fs.read_text(log) ?? ""
+            text.push("INFO vein.web.serve listening addr=127.0.0.1 port=4000 worker=1\n")
+            std.sys.write_text(log, text) catch { e => fail io_error(log, e) }
+        }
+        pid
+    }
+
+    fn stop(pid: u64) {
+        state.with_mutex { s => s.calls.push("stop $pid") }
+    }
+
+    fn calls() -> Vec<str> {
+        state.with_mutex { s => s.calls.clone() }
+    }
+
+    fn keyless() -> Vec<bool> {
+        state.with_mutex { s => s.keyless.clone() }
+    }
+}
+
+priv fn servers_state(move listens: Vec<bool>) -> Shared<Mutex<ServersState>> {
+    Shared.new_mutex(ServersState { listens: listens, at: 0, calls: [], keyless: [] })
+}
+
+priv fn servers_start(mut s: ServersState, child: Child) -> (u64, bool) {
+    let line = "start ${child.program}"
+    for a in child.args {
+        line.push(" ")
+        line.push(a)
+    }
+    line.push(" @ ")
+    line.push(child.cwd)
+    s.calls.push(line)
+    s.keyless.push(child.master_keys == .Withheld)
+    let listens = s.listens.get_cloned(s.at) ?? true
+    s.at += 1
+    (101 + s.at - 1, listens)
+}
+
+/// `vein dev` opened on the app at `/app` with port 4000 and its first build done.
+priv fn dev_started() -> DevState needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } fails { Error } {
+    let state = dev_open("/app", 4000)?
+    dev_rebuild(mut state, true)
+    state
+}
+
+/// The calls of `Children.Recorded` that were `blood build`.
+priv fn builds() -> u64 needs { Children.RecordedControl } {
+    let n: u64 = 0
+    for c in Children.RecordedControl.calls() {
+        if c.starts_with("blood build") {
+            n += 1
+        }
+    }
+    n
+}
+
+test "the first build starts the app with serve --port N --worker 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        dev_started()?
+        assert Servers.RecordedControl.calls() == ["start /app/.vein/dev/blog-dev-1 serve --port 4000 --worker 1 @ /app"]
+    }
+}
+
+test "the dev build is blood build --dev into .vein/dev" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        dev_started()?
+        assert Children.RecordedControl.calls() == ["blood build blog.main --dev -o /app/.vein/dev/blog-dev-1 @ /app"]
+    }
+}
+
+test "a pass with no change builds nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        dev_pass(mut state)
+        assert builds() == 1
+    }
+}
+
+test "a changed file triggers one rebuild" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n// one line\n")?
+        dev_pass(mut state)
+        dev_pass(mut state)
+        assert builds() == 2
+    }
+}
+
+test "the new server starts before the old one is stopped" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert Servers.RecordedControl.calls() == [
+            "start /app/.vein/dev/blog-dev-1 serve --port 4000 --worker 1 @ /app",
+            "start /app/.vein/dev/blog-dev-2 serve --port 4000 --worker 1 @ /app",
+            "stop 101",
+        ]
+    }
+}
+
+test "the old build is removed once its server is stopped" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        put("/app/.vein/dev/blog-dev-1", "binary")?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert !exists_at("/app/.vein/dev/blog-dev-1")
+    }
+}
+
+test "a failed build leaves the old server running" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .None]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert Servers.RecordedControl.calls() == ["start /app/.vein/dev/blog-dev-1 serve --port 4000 --worker 1 @ /app"]
+    }
+}
+
+test "a failed build says the running app keeps serving" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .None]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("dev: the build failed; the running app keeps serving")
+    }
+}
+
+/// The first line of the compiled `posts` unit whose line map names a template line (0: none).
+priv fn mapped_line() -> u64 needs { std.sys.Fs } {
+    let map = map_rows(std.sys.Fs.read_text("/app/gen/views/posts.map") ?? "")
+    for n in 1..5000 {
+        if vein.template.locate(map, n).is_some() {
+            return n
+        }
+    }
+    0
+}
+
+/// `vein dev` started on `/app`, then a build that fails with `diagnostic` (`$LINE` replaced by
+/// a mapped line of the compiled `posts` unit); answers standard error.
+priv fn failed_build_errors(diagnostic: str) -> str needs { std.sys.Fs, std.sys.Stdio.CaptureControl, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let ok = provide { Children.Recorded([.Some("")]), Servers.Recorded([]) } { try dev_started() }
+    let state = ok?
+    put("/app/app/controllers/posts.blood", "namespace blog\n") catch { e => fail io_error("posts", e) }
+    let text = diagnostic.replace("LINE", "${mapped_line()}")
+    provide { Children.Replying([exited(1, "", text)]), Servers.Recorded([]) } {
+        let _ = dev_pass(mut state)
+    }
+    std.sys.Stdio.Capture.stderr_text() ?? ""
+}
+
+test "a failed build's diagnostics in a compiled view name the template line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        full_app()?
+        assert failed_build_errors("error: bad\n  --> /app/gen/views/posts.blood:LINE:1\n")?.contains("--> /app/app/views/posts/")
+    }
+}
+
+test "a new build that does not listen within 30 s is stopped and the old keeps serving" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([true, false]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert Servers.RecordedControl.calls() == [
+            "start /app/.vein/dev/blog-dev-1 serve --port 4000 --worker 1 @ /app",
+            "start /app/.vein/dev/blog-dev-2 serve --port 4000 --worker 1 @ /app",
+            "stop 102",
+        ]
+    }
+}
+
+test "the dev build runs without master keys" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        dev_started()?
+        assert Children.RecordedControl.keyless() == [true]
+    }
+}
+
+test "the app server gets no master key variable when config/master.key is there" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        put("/app/config/master.key", "key")?
+        dev_started()?
+        assert Servers.RecordedControl.keyless() == [true]
+    }
+}
+
+test "the app server may get VEIN_MASTER_KEY when config/master.key is absent" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        dev_started()?
+        assert Servers.RecordedControl.keyless() == [false]
+    }
+}
+
+test "a change under assets/ rebuilds the assets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        put("/app/assets/application.js", "console.log(1)\n")?
+        dev_pass(mut state)
+        assert exists_at("/app/public/assets/.manifest.json")
+    }
+}
+
+test "a change outside assets/ does not rebuild the assets" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        std.sys.Fs.remove_tree("/app/public") ?? ()
+        put("/app/app/controllers/posts.blood", "namespace blog\n")?
+        dev_pass(mut state)
+        assert !exists_at("/app/public/assets/.manifest.json")
+    }
+}
+
+test "the server log is passed on to standard error" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        dev_started()?
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("vein.web.serve listening")
+    }
+}
+
+test "an earlier session's builds and log are removed when vein dev opens" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        full_app()?
+        put("/app/.vein/dev/blog-dev-7", "binary")?
+        dev_open("/app", 4000)?
+        assert !exists_at("/app/.vein/dev/blog-dev-7")
+    }
+}
+
+/// How many times `text` holds `part`.
+priv fn times_in(text: str, part: str) -> u64 {
+    (text.split(part).len()).saturating_sub(1)
+}
+
+test "reaching the watch cap is said once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, Children.Recorded([.Some(""), .Some(""), .Some("")]), Servers.Recorded([]) } {
+        full_app()?
+        let state = dev_started()?
+        state.watch_cap = 3
+        put("/app/app/a.blood", "x")?
+        dev_pass(mut state)
+        put("/app/app/b.blood", "x")?
+        dev_pass(mut state)
+        assert times_in(std.sys.Stdio.Capture.stdout_text() ?? "", "dev: watching only the first 3 files") == 1
+    }
+}
+
+test "the watch cap keeps the snapshot to its size" {
+    provide { std.sys.MemFs } {
+        put("/app/app/a.blood", "x")?
+        put("/app/app/b.blood", "x")?
+        put("/app/app/c.blood", "x")?
+        assert snapshot_capped("/app", 2)?.len() == 2
+    }
+}
+
+test "the .vein folder is not watched" {
+    provide { std.sys.MemFs } {
+        put("/app/.vein/dev/server.log", "x")?
+        assert watched_paths("/app")?.is_empty()
+    }
+}
+
+test "a listening record counts only as a whole line" {
+    assert !holds_listening("INFO vein.web.serve listening port=4000")
+}
+
+test "a whole listening line counts" {
+    assert holds_listening("INFO other\nINFO vein.web.serve listening port=4000 worker=1\n")
+}
+
+test "fuzz: looking for the listening record never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(300)
+    assert !holds_listening(s) || s.contains("listening")
+}
