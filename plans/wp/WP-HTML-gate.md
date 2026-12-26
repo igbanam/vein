@@ -105,6 +105,27 @@ The value's bytes are kept per URL value, and each hole re-decodes them, which i
 hole of a value. (2) A list URL whose path holds `,` or white space followed by `word:` is
 refused; descriptors (`2x`, `100w`) pass.
 
+W2D-3, addition from fix round 2: unterminated references at a hole joint.
+- The rule: while the scheme is undecided, a URL hole is refused when the value so far plus the
+  hole ends in an unterminated character reference (`&` and then only ASCII letters, digits and
+  `#`). "Undecided" means that the value before that `&`, decoded, has not decided its scheme
+  (for a list value, the scheme of the current URL).
+- Why: the literal text after the hole may close the reference, as in
+  `javascript&${"colon"};alert(1)`, or across two holes `&${"co"}${"lon"};`. It may also turn
+  it hexadecimal: `&#${"x"}6a;`, where the `#` had seemed to decide the value.
+- Why the check sits at the hole: a hole cannot write a raw `&`, which is escaped, so every
+  reference a hole takes part in begins in literal text before it. The check at each hole
+  therefore covers every split.
+- A literal `&` after a hole while the scheme is undecided was already refused (the rule from
+  before wave 2d).
+- Once a hole's check decides a single-URL value's scheme, later holes in it are not decoded
+  again, and the value's bytes stop being kept. So the check costs linear time for those values.
+- List values (`srcset`, `imagesrcset`, `ping`) are re-decoded at each hole, because a later
+  separator starts a new URL. That costs the value's length per hole, and the number of holes
+  is fixed by the template.
+- Cost if wrong: a hole that lands inside a reference in a value whose scheme is still undecided
+  is refused, even when that reference is harmless.
+
 Ruling: the byte checks are split out as `quoted_middle` and `escapable_middle`, with unit tests
 that kill their mutations. Canary tests assert that upstream still refuses a custom value's
 `lit`; their failure text says the byte checks have become load-bearing. Cost if wrong: none.
