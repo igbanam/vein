@@ -13,8 +13,20 @@ pub linear struct Visit {
 pub fn Visit.open(req: http.Request, config: Config) -> Visit
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
 {
+    Visit.open_within(req, config, config.params.max_bytes)
+}
+
+/// `Visit.open` for a route whose body has its own limit: an unsafe request whose body is over
+/// `max_body` bytes (rather than `config.params.max_bytes`) answers 413 from `refusal`. Only that
+/// 413 reads `max_body`: the CSRF check and `params` still read no body over
+/// `config.params.max_bytes`, so a larger body is never parsed as a form. The app's `Site.Web`
+/// passes a larger limit only for a route the server already caps at it (the disk-upload route's
+/// `RoutePolicy`, 100 MiB) and whose handler reads the body itself.
+pub fn Visit.open_within(req: http.Request, config: Config, max_body: u64) -> Visit
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, SessionStore }
+{
     let seed = draw_seed()
-    let state = open_state(req, config, move seed)
+    let state = open_state(req, config, max_body, move seed)
     Visit { state: Shared.new_mutex(move state) }
 }
 
@@ -71,8 +83,8 @@ pub fn Visit.share(v: Visit) -> Shared<Mutex<Visit.State>> {
 }
 
 /// A response to send instead of dispatching. In order: an unsafe request (not `GET`, `HEAD` or
-/// `OPTIONS`) whose body is over `config.params.max_bytes` answers a bare 413 (ruling
-/// W2-38); a failed CSRF check answers 422 (design 9.8).
+/// `OPTIONS`) whose body is over `config.params.max_bytes` (or the `max_body` given to
+/// `open_within`) answers a bare 413 (ruling W2-38); a failed CSRF check answers 422 (design 9.8).
 pub fn Visit.refusal(v: Visit) -> Option<http.Response> {
     let (too_large, refused) = v.state.with_mutex { st => (st.too_large, st.refused) }
     if too_large {
@@ -102,8 +114,8 @@ priv fn default_tag() -> vein.i18n.Tag {
     provide { vein.i18n.Locale.Default } { vein.i18n.Locale.current() }
 }
 
-/// What `Visit.open` reads from `req`.
-priv fn open_state(req: http.Request, config: Config, move seed: Vec<u8>) -> Visit.State
+/// What `Visit.open` reads from `req`; a body over `max_body` bytes is too large.
+priv fn open_state(req: http.Request, config: Config, max_body: u64, move seed: Vec<u8>) -> Visit.State
     needs { vein.crypto.Keys, std.sys.Clock, SessionStore }
 {
     let s = blank_state()
@@ -130,7 +142,7 @@ priv fn open_state(req: http.Request, config: Config, move seed: Vec<u8>) -> Vis
     open_session(mut s, config)
     s.locale = locale_from(req, s, config)
     s.refused = !csrf_passes(s, req, config)
-    s.too_large = !is_safe_method(s.method) && req.body_bytes().len() > config.params.max_bytes
+    s.too_large = !is_safe_method(s.method) && req.body_bytes().len() > max_body
     s
 }
 
