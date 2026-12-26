@@ -858,6 +858,16 @@ All nine answered; the owner's answer is quoted, the lead's recommendation in br
 - Ruling W3-32a (lead): the W3-32 URL alphabet includes `_` (base64url) — the set excludes `&`, `,`, white space; `_` is inert for the gate — none; Task 8 pins a `stream_path` holding `_` through the gate.
 - Findings: `http.SseHub` writes CR, LF and CRLF in `data` as new `data:` lines (a payload cannot inject a field; pinned); the hub's close is deferred until after `on_tick` (`forget` never runs inside `pump`). Parked minors: a never-draining stream re-sends each tick until the reactor closes it for overflow; cross-topic order of the 16 turns is unspecified.
 
+### Task 3 (WP-31, `vein.storage` core) — merged 2026-12-26
+- Review: task + security reviewers "Changes needed", 0 Critical; one fix round (af4bc6e, 62d2adf, 46da9a2); scoped re-review Clean. Gates: storage 166, all 3,166, pending 59, fuzz 4/4, cache 42 → 42. Implementer rulings in `plans/wp/WP-31.md` (accepted: filename segment must equal the blob's served name; `/`, `\`, controls written `_`; sniffed HTML/SVG stored with their type, always attachment; no `fsync`, documented).
+- Ruling 31-serve (lead): `Files.Live` caps whole-file bytes being built at 256 MiB process-wide (503 + `Retry-After: 1`) — bounded memory without a seam change — large downloads see 503 under load.
+- Ruling 31-residual (lead): the cap does not count bytes the server is still writing to a slow client (`http.Response` has no streamed body or on-drop hook at 0.0.23); the residual is bounded by the server's connection limit until `http` can stream — the best the seams allow — memory pressure from many slow readers of large files (STATE 7).
+- Ruling 31-redirect (lead): `redirect` sends only inline types to `Blobs.url` — stored HTML/SVG must not reach a backend URL that serves them inline — none.
+- Ruling 31-s3 (lead, for Task 7): presigned GETs carry `response-content-disposition` (W3-8) and `response-content-type` (stored type) — a second layer behind 31-redirect — two signed query parameters.
+- Ruling 31-csp, 31-inline, 31-modes (lead): CSP `default-src 'none'; sandbox` outside the inline list (PDF excluded); inline only when the sniffer agrees; files 0600, folders 0700 — defence in depth — a PDF the sniffer misses downloads.
+- Ruling 31-log (lead): `store` writes no record in wave 3 (no `std.Log` in its seam) — no seam change for one record — one missing audit record.
+- Hand-off to Task 12: provide `Files.Live` once around the serve (app-lifetime), else the cap is per request.
+
 ### Task 1 (open the wave)
 
 - Ruling T1-split (lead): Task 1 is cut into 1a (spikes/probes, plans/upstream.md), 1b (seams, kernel, vein-check, VEIN_VERSION), 1c (documents, ledger, STATE/STATUS, briefs; after 1a+1b merge, since S12 decides W3-31) — disjoint files, 1a‖1b runs two strong sessions — cost if wrong: one extra merge.

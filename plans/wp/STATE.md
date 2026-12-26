@@ -58,6 +58,7 @@ Routed by wave 3 Task 1 (the plan's "Open items routed"; each item below keeps i
 
 | Item | Goes to |
 |---|---|
+| WP-31 31-residual: whole-file `Files` replies are counted only while built; bytes still being written to slow clients are bounded only by the server's connection limit (`http.Response` cannot stream at 0.0.23) | an upstream streaming body (plans/upstream.md, Task 18 to file) or wave 4 (WP-42) |
 | P41: connection spread of `serve --workers` on Linux | Task 16 (in a Linux container, if Q8 allows) |
 | P39: re-measure the dev loop on an idle machine | Task 10 |
 | P32/P47, W2-34 TODO: `Time` columns | Task 5 (W3-21) and Task 14 (`db check` calls `check_times`) |

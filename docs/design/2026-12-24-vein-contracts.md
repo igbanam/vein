@@ -1635,7 +1635,24 @@ pub fn schema_sql(dialect: sql.Dialect) -> str
 
 `Files.show` always sends `X-Content-Type-Options: nosniff`, and `Content-Disposition: inline` only
 for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`; everything else,
-every `text/*`, `image/svg+xml` and HTML included, is an `attachment` (ruling W3-8). `Files` is
+every `text/*`, `image/svg+xml` and HTML included, is an `attachment` (ruling W3-8). `inline` needs
+a stored type in that list that the sniffer also names from the file's first bytes (31-inline);
+every type outside the list carries `Content-Security-Policy: default-src 'none'; sandbox`
+(31-csp); `redirect` sends only an inline file to `Blobs.url` and serves every other type itself
+(31-redirect). Bytes the sniffer recognises as HTML or SVG are stored as such and served as an
+attachment. `Files.show` and `Files.redirect` answer 404 unless the filename segment is the blob's
+own name as `signed_path` writes it (`/`, `\`, control bytes and DEL written `_`, an empty or
+all-dots name `file`, then percent-encoded outside `[A-Za-z0-9._-]`); the segment never locates
+anything. A signed path lasts at most 7 days. `Blobs.Disk` and `Blobs.Memory` answer `NotFound`
+for a key that is not 28 characters of `[a-z0-9]` on every operation; `remove` of a missing key
+succeeds; `Blobs.Disk` creates files `0600` and its key folders `0700` and does not `fsync`.
+`Files.Live` counts the bytes of whole-file replies being built and answers 503 with
+`Retry-After: 1` when a reply would take the count past 256 MiB (31-serve); a single-`Range` reply
+is held only to its 64 MiB part. Peak memory per whole-file request is the file's size (at most
+the 100 MiB `store` takes); the count covers reading and building the reply, not the bytes the
+server is still writing to a slow client (31-residual: bounded only by the server's connection
+limit until `http` can stream a body). The count is per `Files.Live` instance, so the app provides
+`Files.Live` once around its serve. `Files` is
 mounted in `Site.Web`, not answered in `Site.Root`; `Site.Root.check_head` only chooses the body
 plan (`Spool` up to 100 MiB for `PUT /vein/files/disk/{token}`, the default otherwise; PF-6).
 Task 1b declared `Files` with `@derive(http.Api)` and no layer, and Blood accepted it, so no
@@ -2109,7 +2126,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
-| `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes` |
+| `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes`; `store` writes no record (its seam has no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status` |
 | `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
