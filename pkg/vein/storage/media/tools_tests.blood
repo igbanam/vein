@@ -29,6 +29,8 @@ priv enum Ending {
     TimesOut
     /// It cannot be started.
     CannotStart
+    /// It dies by a signal (a crash) within its budget.
+    Killed
 }
 
 /// One scripted run.
@@ -107,6 +109,9 @@ priv fn scripted_run(step: Step, command: std.sys.Command) -> std.sys.Output nee
     if step.ending == .Hangs {
         return std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "", timed_out: true }
     }
+    if step.ending == .Killed {
+        return std.sys.Output { status: .Signal { number: 11 }, stdout: "", stderr: "" }
+    }
     std.sys.Output { status: .Code { code: step.exit }, stdout: "", stderr: "" }
 }
 
@@ -121,6 +126,15 @@ priv fn mp4() -> Vec<u8> {
     for b in std.bytes.of_str("ftypisom") {
         out.push(b)
     }
+    for _ in 0..16 {
+        out.push(0)
+    }
+    out
+}
+
+/// The start of a WebM file (the EBML magic), as `vein.mime.sniff` reads it.
+priv fn webm() -> Vec<u8> {
+    let out: Vec<u8> = [26, 69, 223, 163]
     for _ in 0..16 {
         out.push(0)
     }
@@ -236,31 +250,70 @@ test "a master key in this process's environment does not reach the tool" {
     }
 }
 
-test "ffmpeg is given the exact argument array" {
+test "ffmpeg is given the exact argument array for an MP4, with the mov demuxer pinned" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
         tmp()
         let _ = try tool_still(mp4(), "video/mp4")
         let dir = run_dir()
-        assert first_command().args == ["-nostdin", "-v", "error", "-ss", "1", "-i", "$dir/input", "-frames:v", "1", "-f", "image2", "-c:v", "png", "$dir/still.png"]
+        assert first_command().args == ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-ss", "1", "-i", "$dir/input", "-frames:v", "1", "-f", "image2", "-c:v", "png", "-fs", "20971520", "$dir/still.png"]
     }
 }
 
-test "pdftoppm is given the exact argument array" {
+test "ffmpeg is given the exact argument array for a WebM, with the matroska demuxer pinned" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_still(webm(), "video/webm")
+        let dir = run_dir()
+        assert first_command().args == ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "matroska,webm", "-ss", "1", "-i", "$dir/input", "-frames:v", "1", "-f", "image2", "-c:v", "png", "-fs", "20971520", "$dir/still.png"]
+    }
+}
+
+test "pdftoppm is given the exact argument array for a still, scaled to 4,096" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
         tmp()
         let _ = try tool_still(pdf(), "application/pdf")
+        let dir = run_dir()
+        assert first_command().args == ["-png", "-singlefile", "-r", "72", "-scale-to", "4096", "-f", "1", "-l", "1", "$dir/input", "$dir/page"]
+    }
+}
+
+test "pdftoppm is given the exact argument array for analysis, unscaled at 72 dpi" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_analyze(pdf(), "application/pdf")
         let dir = run_dir()
         assert first_command().args == ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", "$dir/input", "$dir/page"]
     }
 }
 
-test "ffprobe is given the exact argument array" {
+test "ffprobe is given the exact argument array for an MP4, with the mov demuxer pinned" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
         tmp()
         let _ = try tool_analyze(mp4(), "video/mp4")
         let dir = run_dir()
-        assert first_command().args == ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", "$dir/input"]
+        assert first_command().args == ["-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-print_format", "json", "-show_streams", "-show_format", "$dir/input"]
     }
+}
+
+test "ffprobe is given the exact argument array for a WebM, with the matroska demuxer pinned" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
+        tmp()
+        let _ = try tool_analyze(webm(), "video/webm")
+        let dir = run_dir()
+        assert first_command().args == ["-v", "error", "-protocol_whitelist", "file", "-f", "matroska,webm", "-print_format", "json", "-show_streams", "-show_format", "$dir/input"]
+    }
+}
+
+test "MP4 bytes declared video are MP4" {
+    assert media_of(mp4(), "video/mp4") == Media.Mp4
+}
+
+test "WebM bytes declared video are WebM" {
+    assert media_of(webm(), "video/webm") == Media.Webm
+}
+
+test "WebM bytes declared as MP4 are still read as WebM" {
+    assert media_of(webm(), "video/mp4") == Media.Webm
 }
 
 test "ffprobe's stdout goes to a file in the run's folder" {
@@ -335,8 +388,21 @@ test "a tool that cannot start is unavailable by name" {
     }
 }
 
-test "a nonzero exit is unavailable by name and holds nothing from stderr" {
+test "a nonzero exit is an integrity failure that holds nothing from stderr" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { exit: 1, stderr: "secret path /home/x: Invalid data" }]) } {
+        assert video_still().err() is .Some(.Integrity)
+    }
+}
+
+test "a pinned demuxer that refuses the input fails closed as an integrity failure" {
+    // `ffmpeg -f matroska,webm` on MP4 bytes exits 183 ("EBML header parsing failed"; real run).
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1], exit: 183 }]) } {
+        assert video_still().err() is .Some(.Integrity)
+    }
+}
+
+test "a tool killed by a signal is unavailable by name" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1], ending: .Killed }]) } {
         assert unavailable_tool(video_still().err()) == "ffmpeg"
     }
 }
@@ -351,7 +417,7 @@ priv fn unavailable_tool(e: Option<Error>) -> str {
 
 test "a nonzero exit's output file is never read" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArg, bytes: [1, 2], exit: 1 }]) } {
-        assert unavailable_tool(video_still().err()) == "ffmpeg"
+        assert video_still().err() is .Some(.Integrity)
     }
 }
 

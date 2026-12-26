@@ -12,16 +12,20 @@ namespace vein.storage
 //   `input` (mode `0600`, created new), stdout and stderr sent to files in that folder, and the
 //   folder removed afterwards whatever happened;
 // - has a 30-second budget: a child still running is killed and the run is `Timeout`;
-// - is `Unavailable { tool }` when it cannot start or exits other than 0 (signals included); the
-//   error carries nothing from stderr, whose first 200 bytes (printable ASCII only) go to one
-//   Debug record on `vein.storage`; the output of a failed run is never read;
+// - is `Unavailable { tool }` when it cannot start or dies by a signal, and `Integrity` when it
+//   exits with a code other than 0 (it ran and refused the input: a pinned demuxer that does not
+//   match fails closed, ruling 32-flags); the error carries nothing from stderr, whose first 200
+//   bytes (printable ASCII only) go to one Debug record on `vein.storage`; the output of a failed
+//   run is never read;
 // - reads its output file (or captured stdout) only up to 20 MiB: more is `TooLarge`; a missing
 //   output after a clean exit is `Integrity` (`ffmpeg` writes no frame for a clip shorter than
 //   the one-second seek).
 //
 // Only a video whose bytes `vein.mime.sniff` names `video/mp4` or `video/webm` goes to `ffmpeg` or
-// `ffprobe`, and only a PDF it names `application/pdf` goes to `pdftoppm`: a playlist or other
-// container that `ffmpeg` would follow elsewhere never reaches it.
+// `ffprobe`, and only a PDF it names `application/pdf` goes to `pdftoppm`. That sniff is weak
+// (`ftyp` at offset 4), so `ffmpeg` and `ffprobe` are also pinned to the container's demuxer and
+// to the `file` protocol (`job_args`): a playlist, concat list or other container that would make
+// `ffmpeg` read elsewhere is refused by the demuxer instead of being probed.
 
 /// The folders a tool is looked up in, in order (W3-19a).
 priv fn tool_dirs() -> Vec<str> {
@@ -78,7 +82,7 @@ priv fn live_is_program(path: str) -> bool needs { std.sys.Fs } {
 
 /// Stills of videos and PDFs, and their analysis, through `ffmpeg`, `ffprobe` and `pdftoppm` (see
 /// the guarantees above). `still` answers a PNG: a video's frame at one second, a PDF's first page
-/// at 72 dpi. `analyze` answers a video's first video stream's size and the format's duration,
+/// with its longer side at 4,096 pixels. `analyze` answers a video's first video stream's size and the format's duration,
 /// a PDF's first page's size at 72 dpi, and nothing for any other type. Any other type is
 /// `Integrity` for `still`.
 pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } {
@@ -91,16 +95,21 @@ pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sy
     }
 }
 
-/// What a file is to the tools.
+/// What a file is to the tools. The container decides the demuxer `ffmpeg` and `ffprobe` are
+/// pinned to (ruling 32-flags), so they never probe for one.
 @derive(Eq, Copy)
-priv enum Media { Video, Pdf, Other }
+priv enum Media { Mp4, Webm, Pdf, Other }
 
-/// What `data` declared as `content_type` is: a video only when the type is `video/*` and the
-/// bytes are MP4 or WebM, a PDF only when the type and the bytes are both PDF.
+/// What `data` declared as `content_type` is: MP4 or WebM only when the type is `video/*` and the
+/// bytes are MP4 (`ftyp` at offset 4) or WebM (the EBML magic) — the bytes pick which — and a PDF
+/// only when the type and the bytes are both PDF.
 priv fn media_of(data: [u8], content_type: str) -> Media {
     let sniffed = vein.mime.sniff(data) ?? ""
-    if content_type.starts_with("video/") && (sniffed == "video/mp4" || sniffed == "video/webm") {
-        return .Video
+    if content_type.starts_with("video/") && sniffed == "video/mp4" {
+        return .Mp4
+    }
+    if content_type.starts_with("video/") && sniffed == "video/webm" {
+        return .Webm
     }
     if content_type == "application/pdf" && sniffed == "application/pdf" {
         return .Pdf
@@ -109,21 +118,24 @@ priv fn media_of(data: [u8], content_type: str) -> Media {
 }
 
 /// A still PNG of `data`: a video's frame at one second through `ffmpeg`, a PDF's first page
-/// through `pdftoppm`.
+/// through `pdftoppm`, its longer side scaled to 4,096 pixels.
 priv fn tool_still(data: [u8], content_type: str) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } fails { Error } {
     match media_of(data, content_type) {
-        .Video => run_job(.Frame, data)?,
+        .Mp4 => run_job(.FrameMp4, data)?,
+        .Webm => run_job(.FrameWebm, data)?,
         .Pdf => run_job(.Page, data)?,
         .Other => fail .Integrity,
     }
 }
 
-/// The metadata of `data`: a video through `ffprobe`, a PDF's first page's size, nothing else.
+/// The metadata of `data`: a video through `ffprobe`, a PDF's first page's size in points (an
+/// unscaled render at 72 dpi), nothing else.
 priv fn tool_analyze(data: [u8], content_type: str) -> Metadata needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } fails { Error } {
     match media_of(data, content_type) {
-        .Video => metadata_of_probe(run_job(.Probe, data)?)?,
+        .Mp4 => metadata_of_probe(run_job(.ProbeMp4, data)?)?,
+        .Webm => metadata_of_probe(run_job(.ProbeWebm, data)?)?,
         .Pdf => {
-            let page = run_job(.Page, data)?
+            let page = run_job(.PageSize, data)?
             match image.probe(page, image.Caps { max_pixels: MAX_VARIANT_PIXELS }) {
                 .Some(header) => Metadata { width: header.w, height: header.h },
                 .None => fail .Integrity,
@@ -133,42 +145,63 @@ priv fn tool_analyze(data: [u8], content_type: str) -> Metadata needs { Tool, st
     }
 }
 
-/// One kind of tool run.
+/// One kind of tool run: a video frame or probe per container, a PDF page scaled for a still or
+/// unscaled for its size.
 @derive(Eq, Copy)
-priv enum Job { Frame, Page, Probe }
+priv enum Job { FrameMp4, FrameWebm, ProbeMp4, ProbeWebm, Page, PageSize }
 
 priv fn job_tool(job: Job) -> str {
     match job {
-        .Frame => "ffmpeg",
+        .FrameMp4 => "ffmpeg",
+        .FrameWebm => "ffmpeg",
+        .ProbeMp4 => "ffprobe",
+        .ProbeWebm => "ffprobe",
         .Page => "pdftoppm",
-        .Probe => "ffprobe",
+        .PageSize => "pdftoppm",
     }
 }
 
-/// The arguments of `job` working in `dir` (Task 1a probe: each writes what the same command
-/// typed in a shell writes).
+/// The `ffmpeg` demuxer pinned for `job`'s container (ruling 32-flags): `mov` for MP4,
+/// `matroska,webm` for WebM.
+priv fn job_demuxer(job: Job) -> str {
+    match job {
+        .FrameWebm => "matroska,webm",
+        .ProbeWebm => "matroska,webm",
+        _ => "mov",
+    }
+}
+
+/// The arguments of `job` working in `dir` (Task 1a probe, with the fix-round flags; each writes
+/// what the same command typed in a shell writes). Before `-i`, `ffmpeg` and `ffprobe` get
+/// `-protocol_whitelist file` (no network, no other protocol a container could name) and the
+/// pinned demuxer (`-f`), so a file the demuxer refuses fails the run instead of being probed as
+/// something else. `ffmpeg`'s output takes `-fs 20971520` (it stops writing past 20 MiB; the read
+/// cap still applies). The PDF still is scaled so its longer side is 4,096 pixels
+/// (`-scale-to 4096`); the size run is unscaled at 72 dpi, so its pixels are the page's points.
 priv fn job_args(job: Job, dir: str) -> Vec<str> {
     let input = "$dir/input"
+    let demuxer = job_demuxer(job)
     match job {
-        .Frame => ["-nostdin", "-v", "error", "-ss", "1", "-i", input, "-frames:v", "1", "-f", "image2", "-c:v", "png", "$dir/still.png"],
-        .Page => ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", input, "$dir/page"],
-        .Probe => ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", input],
+        .FrameMp4 | .FrameWebm => ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-ss", "1", "-i", input, "-frames:v", "1", "-f", "image2", "-c:v", "png", "-fs", "20971520", "$dir/still.png"],
+        .ProbeMp4 | .ProbeWebm => ["-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-print_format", "json", "-show_streams", "-show_format", input],
+        .Page => ["-png", "-singlefile", "-r", "72", "-scale-to", "4096", "-f", "1", "-l", "1", input, "$dir/page"],
+        .PageSize => ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", input, "$dir/page"],
     }
 }
 
 /// The file `job` leaves its result in.
 priv fn job_output(job: Job, dir: str) -> str {
     match job {
-        .Frame => "$dir/still.png",
-        .Page => "$dir/page.png",
-        .Probe => "$dir/probe.json",
+        .FrameMp4 | .FrameWebm => "$dir/still.png",
+        .ProbeMp4 | .ProbeWebm => "$dir/probe.json",
+        .Page | .PageSize => "$dir/page.png",
     }
 }
 
 /// Where `job`'s stdout goes: `ffprobe`'s to its result file, the others' to a file of its own.
 priv fn job_stdout(job: Job, dir: str) -> std.sys.Stream {
     match job {
-        .Probe => .File { path: "$dir/probe.json" },
+        .ProbeMp4 | .ProbeWebm => .File { path: "$dir/probe.json" },
         _ => .File { path: "$dir/stdout" },
     }
 }
@@ -262,6 +295,11 @@ priv fn run_in(job: Job, program: str, dir: str, data: [u8]) -> Vec<u8> needs { 
     }
     if output.status != (std.sys.Exit.Code { code: 0 }) {
         note_stderr(tool, dir)
+        // A tool that ran and refused the input (a pinned demuxer that does not match, a broken
+        // file) fails closed as `Integrity`; one that died by a signal is `Unavailable`.
+        if output.status is .Code { .. } {
+            fail .Integrity
+        }
         fail .Unavailable { tool }
     }
     read_capped(job_output(job, dir))?
