@@ -189,8 +189,10 @@ pub struct ServeArgs {
     pub addr: Option<str> = .None
     pub port: Option<u16> = .None
     pub workers: Option<u64> = .None
-    /// `--prepare`: create the database if it is missing and migrate it, under the migrator lock,
-    /// before serving, so a deploy needs no separate migrate step (ruling W3-11).
+    /// `--prepare`: migrate the database under the migrator lock before serving, so a deploy needs no
+    /// separate migrate step (ruling W3-11). SQLite: the database's folder is made and opening it
+    /// makes the file. PostgreSQL: the database must already exist (`createdb` once); `--prepare`
+    /// does not create it (as built, Task 14).
     pub prepare: bool = false
     /// Internal (ruling P81): set by a parent `serve` on each worker process it starts. Declared
     /// `@cli.Command(hidden: true)`, so `--worker N` is left out of the help text.
@@ -231,12 +233,27 @@ The app owns `Settings` (generated, `@derive(config.Config)`) and one function p
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
 
 Wave 3 (ruling W3-11; PF-0: `Failed`, `Retry` and `Discard` with `all` already existed, Task 1
-added `Schedule`, `Relay` and `prepare`). Until Task 14 writes these arms in the generated `main`
-(and Task 17 in `examples/blog`), the generated `main` and `examples/blog` answer `jobs schedule`, `jobs relay` and `serve --prepare` with
-"… is not available in this version of Vein" and exit 1, the wording `failed`, `retry` and
-`discard` used before (Task 1b ruling; pinned by golden facts in
-`pkg/vein/gen/conformance/app_files_tests.blood`). Task 14's generated arms keep `JobRef`'s `all`
-(PF-7).
+added `Schedule`, `Relay` and `prepare`). As built (Task 14, WP-38b), the generated `main` writes
+every arm; `examples/blog` answers `jobs schedule`, `jobs relay` and `serve --prepare` with
+"… is not available in this version of Vein" and exit 1 until Task 17 (the wording `failed`, `retry`
+and `discard` used before; Task 1b ruling). The generated arms:
+
+- The app-lifetime `provide` is the one in `run`, around the whole command `match`: log,
+  `vein.Secrets`, then `// vein:layers` (W3-18). `main` bundles `AppServices` (`// vein:services`) and
+  `HostServices`; `db check` calls `check_times<T>()` for each model at `// vein:models`.
+- `jobs schedule` reads `config/recurring.toml` with `recurring_from_toml`, decodes every payload
+  as the app's `Jobs` first and refuses at start-up when one does not decode; it restarts on
+  `Error.Database` with back-off.
+- `jobs relay` moves the outbox of the app's database to the queue (`Queue.Db` over the
+  `queue.database` setting) in a nested `provide`, 100 rows at a time with a 1 s sleep, and stops on
+  `SIGTERM` or `SIGINT`. It keeps a job's own `Options.key`, else writes `vein.outbox:<id>` (35-relay-key).
+- `jobs failed` prints a table (the reason cut to 80 bytes at a character boundary, control bytes
+  written `?`). `jobs retry` and `jobs discard` take `all` or one id (`Id.parse`; an unknown id prints
+  "no failed job <id>" and exits 1, a bad id exits 2) (PF-7).
+- `serve --prepare` opens, migrates under the migrator lock and only then starts workers. On SQLite it
+  first makes the database's folder. **On PostgreSQL the database must already exist**: `--prepare`
+  does not create it (this amends W3-11's "create the database if missing"; `createdb` once).
+- `db check` calls `check_times` per model (W3-21).
 
 ## 3. `vein.inflect`
 
@@ -1435,6 +1452,11 @@ pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
 // vein.mail.smtp.Config { pub host: str, pub port: u16 = 587, pub implicit_tls: bool = false,
 //     pub username: str = "", pub password: std.Redacted<str> = std.Redacted.new(""),
 //     pub timeout: std.time.Duration = std.time.seconds(30) }
+// Wave 3 (Task 14): generated apps cannot use `vein.mail.smtp`. Blood 0.0.23 refuses an item declared in
+// another package's namespace inside a fetched package ("external package ... cannot declare anything in
+// namespace"), so `Delivery.Smtp` cannot be used from an app until the adapter-layer rename (Task 20,
+// lead; ruling S14-split). Until then a generated mailer logs production delivery at `Error` and fails;
+// the job stays in `jobs failed`. Development writes `.eml` files (`Delivery.File`).
 
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
@@ -1472,6 +1494,9 @@ pub struct Envelope { pub payload: str, pub options: Options }
 /// The stored payload is the app's job enum as `std.Json` encodes it: `"Ping"` for a variant
 /// without fields, `{"<job>": <args>}` for one with fields. `recurring_from_toml` writes
 /// `{"<job>": <args>}`.
+/// A job variant that holds its own struct (`Cleanup(Cleanup)`) is stored in std.Json's tuple form,
+/// `{"Cleanup":{"0":{...}}}`. The generated `jobs schedule` reads a recurring payload as written
+/// first, then in the wrapped form, and refuses at start-up when neither decodes (Task 14).
 
 /// Proof of a live claim. `token` is the fencing token.
 @derive(Copy, Eq, Show) pub struct Claim { pub id: Id, pub token: i64 }
@@ -2201,12 +2226,16 @@ priv fn grants_for(direct: [str]) -> Vec<(Vec<str>, Vec<str>)>
 
 pub fn app(spec: AppSpec) -> Plan fails { Error }
 pub fn model(app: str, name: str, fields: [Field], version: i64) -> Plan fails { Error }
-pub fn controller(app: str, name: str, actions: [str]) -> Plan fails { Error }
+pub fn controller(app: str, name: str, actions: [str], api_only: bool = false) -> Plan fails { Error }   // JSON controller and tests when api_only (W2B-5)
 pub fn resource(app: str, name: str, fields: [Field], version: i64, api_only: bool = false) -> Plan fails { Error }     // model + routes, no views
 pub fn scaffold(app: str, name: str, fields: [Field], version: i64, api_only: bool = false) -> Plan fails { Error }
 pub fn migration(app: str, name: str, version: i64) -> Plan fails { Error }
 pub fn job(app: str, name: str) -> Plan fails { Error }
 pub fn mailer(app: str, name: str, actions: [str]) -> Plan fails { Error }
+pub fn mailer_packages() -> Vec<str>          // ["vein.mail"]: what a mailer adds to package.blood (Task 14)
+/// The manifest text with `packages` added at `// vein:deps` and `// vein:grants` for `source`;
+/// stale grants are replaced, a developer's own grants kept, idempotent. `AnchorMissing` when an anchor is gone.
+pub fn package_text(text: str, packages: [str], source: Source) -> str fails { Error }
 pub fn channel(app: str, name: str) -> Plan fails { Error }
 pub fn authentication(app: str, version: i64) -> Plan fails { Error }
 
@@ -2283,7 +2312,22 @@ written from the binary (`script_files`). The generated `.gitignore` gains `stor
 `Blobs.Disk` keeps files) and `/tmp/` (where `Previewer.Tools` runs its tools). `--api` apps are
 unchanged (their files are byte-identical, pinned by three digests). The
 generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
-`// vein:layers` inside that `provide`; `Jobs` no longer derives `Copy` (W3-18). `channel` is
+`// vein:layers` inside that `provide`; `Jobs` no longer derives `Copy` (W3-18). As built (Task 14, WP-38b): that one `provide` is the one in
+`run` (log, `vein.Secrets`, `// vein:layers`); `main` bundles `AppServices` (`// vein:services`) and
+`HostServices`; a non-workspace app gets `blood-lint.json` `{"affine": ["<app>.Jobs"]}` and a
+`/.vein/` line in `.gitignore`; a full app gets `app/mailers/previews.blood` (a `MailPreview` table,
+`// vein:previews`) served at `/vein/mail` and answering 404 unless `Current.diagnostics()`;
+`app/jobs.blood` gains `enqueue_in` and `enqueue_outboxed_in` (`Queue.Db` / `Queue.Outbox` inside
+`sql.InTx`) and `run_job needs { vein.job.Queue, AppServices } fails { vein.job.Error }`;
+`config/recurring.toml` is written in the `[[task]]` shape; the storage migration's `down` is one
+statement per table (the migrator runs one statement per `down`), with a rollback test (SQLite;
+PostgreSQL is WP-3A's). The `job` generator writes `app/jobs/<name>.blood`, its test and the two
+`app/jobs.blood` edits; the `mailer` generator writes the mailer, its templates and tests, adds
+`vein.mail` through `package_text` (the `vein` tool then runs `blood pkg lock` for a non-workspace
+app), adds a `Delivery` layer at `// vein:layers` and a preview at `// vein:previews`, and is refused
+in `--api` apps; `controller(.., api_only)` writes a JSON controller. The generated model's
+`T.insert_all` and `T.upsert_all` normalise each draft first. A generated mailer names no
+`vein.mail.smtp` (contracts 17). `channel` is
 written by Task 13 (`generators/channel.blood`, created there; today the `channel` arm is a
 pending body in `features.blood`, PF-0). Generated app code uses program-constant purposes it
 writes itself (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never an interpolated
@@ -2353,9 +2397,11 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `app/site.blood` | `// vein:controllers` | controller, resource, scaffold (the layer in the request `provide`) |
 | `app/site.blood` | `// vein:site-needs` | controller, resource, scaffold (the service in `Site.Live`'s `needs`) |
 | `app/jobs.blood` | `// vein:jobs`, `// vein:job-arms` | job, mailer |
-| `app/mailers/previews.blood` | `// vein:previews` | mailer |
+| `app/mailers/previews.blood` | `// vein:previews` | mailer (the file is written by `vein new`, full apps) |
 | `db/migrations.blood` | `// vein:migrations` | model, resource, scaffold, migration |
 | `main.blood` | `// vein:layers` | generators that add an app-lifetime service; from wave 3 it sits inside the one `provide` around the whole command `match` (W3-18, Task 14) |
+| `main.blood` | `// vein:services` | mailer (and any generator adding a layer at `// vein:layers`): the service in `AppServices` |
+| `main.blood` | `// vein:models` | model, resource, scaffold (`check_times` in `db check`) |
 | `package.blood` | `// vein:deps`, `// vein:grants` | generators that add a package |
 | `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; applied by Task 13) |
 

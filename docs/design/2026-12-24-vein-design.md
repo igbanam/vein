@@ -1006,7 +1006,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 
 - A job is a struct deriving `std.Json` with a `perform` function. The app's `enum Jobs` lists
   every job; `Jobs.run` is a generated `match`. A row stores the job enum as `std.Json` encodes it: `"Ping"` for a variant without fields,
-  `{"Cleanup": {...}}` for one with fields; `recurring_from_toml` writes `{"<job>": <args>}`.
+  `{"Cleanup": {...}}` for one with fields; `recurring_from_toml` writes `{"<job>": <args>}`. A
+  variant that holds its own struct is stored in std.Json's tuple form, `{"Cleanup":{"0":{...}}}`;
+  the generated scheduler reads a recurring payload as written, then in the wrapped form, and
+  refuses at start-up (before pushing anything) a payload that decodes as neither.
+- As built (Task 14): `jobs relay` keeps a job's own `Options.key`, else writes `vein.outbox:<id>`;
+  `jobs retry` and `jobs discard` take `all` or one id; `jobs failed` lists the failed set.
 - `service Queue` has `push`, `claim`, `complete`, `retry`, `discard`, `extend`, `checkpoint`.
 - `Queue.Db` claims with one atomic statement (`UPDATE ... WHERE id = (SELECT ... LIMIT 1)
   RETURNING`, with `FOR UPDATE SKIP LOCKED` on PostgreSQL). Each claim increments a fencing
@@ -1056,7 +1061,15 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   Interceptors are wrapping layers.
 - Sending later is the job `Jobs.Mail(message)`. Send after the transaction commits, by
   enqueuing in the transaction rather than calling SMTP inside it.
-- Previews in development: a generated table of preview functions served under `/vein/mail`.
+- Previews in development: a generated table of preview functions served under `/vein/mail`
+  (`app/mailers/previews.blood`; the route answers 404 unless diagnostics are on).
+- Production mail is a stopgap (Task 14). Blood 0.0.23 refuses an item declared in another
+  package's namespace inside a fetched package, so a generated app cannot use `vein.mail.smtp`
+  until the adapter-layer rename (Task 20, lead). A generated mailer in production logs the
+  delivery at `Error` and fails; the job stays in `jobs failed`. In development it writes `.eml`
+  files. The real SMTP transport was run against `mailpit` (plain delivery on loopback with and
+  without a STARTTLS offer; refusal off loopback); a successful STARTTLS upgrade is blocked, as
+  loopback has no trusted certificate.
 - `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
   `vein.storage`, routes it with a generated `match` over recipient patterns, and exposes a
   relay ingress endpoint. Provider-specific webhooks are later packages.
@@ -1207,11 +1220,16 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
 - The generated `main.blood` provides app-lifetime layers once, around the whole command `match`,
   with `// vein:layers` inside that `provide`, and its `Jobs` enum does not derive `Copy` (W3-18).
 - The app binary gains `jobs schedule` (the recurring scheduler), `jobs relay` (the outbox relay)
-  and `serve --prepare` (create the database if missing and migrate, under the migrator lock,
-  before serving, so a deploy needs no shell hook) (W3-11). Until Task 14 writes these arms in
-  the generated `main`, they answer "not available in this version of Vein".
-- `<app> db check` calls `vein.record.check_times` per model, which reports a `Time` column that
-  is not integer-class (W3-21).
+  and `serve --prepare` (migrate under the migrator lock before serving, so a deploy needs no shell
+  hook) (W3-11). As built (Task 14): on SQLite `--prepare` makes the database's folder and opening
+  it makes the file; **on PostgreSQL the database must already exist** (`createdb` once), which
+  amends W3-11's "create the database if missing". `examples/blog` answers the three arms with
+  "not available in this version of Vein" until Task 17.
+- `<app> db check` calls `vein.record.check_times` per model (the `// vein:models` anchor), which
+  reports a `Time` column that is not integer-class (W3-21).
+- Generators (Task 14, WP-38b): `vein generate job` and `mailer` (a mailer adds `vein.mail`,
+  locks a non-workspace app, and is refused in `--api` apps) and a JSON `controller` in `--api`
+  apps; the generated model normalises each draft in `insert_all` and `upsert_all`.
 - `vein check` reports, as a warning that does not fail the check, every call outside `gen/` to
   an accessor marked `// vein:deprecated <reason>` (W3-12). It reads templates with
   `vein.template.tags`, the compiler's own tokenizer (W2D-5).
