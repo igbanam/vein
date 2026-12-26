@@ -1,0 +1,303 @@
+namespace vein.cache.db
+
+/// The cache in the app's database: one table, `vein_cache_entries` (`schema_sql`).
+///
+/// Guarantees (the W3-13 table, `vein.cache.store_guarantees`, run against this layer):
+/// - A value reads back until its `ttl` has passed and misses from that instant on; a `ttl` of
+///   `None` never expires; a `ttl` of zero or less stores nothing and removes the key. Expiry is
+///   the wall time of `std.sys.Clock` in nanoseconds, so processes sharing the database should
+///   keep their clocks in step (a skewed clock expires values early or late by the skew).
+/// - `read` ignores an expired row and deletes it. `write` is one upsert. Every 256th write of
+///   this layer first deletes up to 500 expired rows.
+/// - `increment` reads, adds and writes in one write transaction (`sql.tx_write`: SQLite's write
+///   lock; `SELECT … FOR UPDATE` on PostgreSQL, where a key two callers create at once is added
+///   to under its row lock), so concurrent increments never lose a step. The count is ASCII
+///   decimal text. A missing or expired value starts at `by` with `ttl` (nothing is stored when
+///   `ttl` is zero or less); a non-numeric value counts as 0 and is overwritten; the sum
+///   saturates at the `i64` limits; an existing count keeps its expiry.
+/// - Keys are stored as given: this layer has no prefix (it takes no argument, WP-02 ruling), so
+///   two apps sharing one database share keys (PF-8). A key longer than 1,024 bytes is a miss and
+///   a no-op: `read` misses, `write` stores nothing, `remove` answers false, `increment` answers
+///   `by`, and nothing is sent to the database.
+/// - No operation fails the caller: a database error is logged at `Warn` on `vein.cache` (`op`,
+///   `store: "db"`, `error`, never the key or the value) and reads as a miss; `increment` answers
+///   `by` and `remove` answers false.
+/// - `clear` deletes every row of the table.
+///
+/// SQLite and PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
+pub layer vein.cache.Store.Db: vein.cache.Store needs { sql.Db, std.sys.Clock, std.Log } {
+    let writes: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn read(key: str) -> Option<Vec<u8>> {
+        read_entry(key)
+    }
+
+    fn write(key: str, value: [u8], ttl: Option<std.time.Duration>) {
+        let count = writes.with_mutex { n =>
+            n = std.u64.saturating_add(n, 1)
+            n
+        }
+        write_entry(key, value, ttl, count)
+    }
+
+    fn remove(key: str) -> bool {
+        remove_entry(key)
+    }
+
+    fn increment(key: str, by: i64, ttl: Option<std.time.Duration>) -> i64 {
+        add_counted(key, by, ttl) { => }
+    }
+
+    fn clear() {
+        clear_entries()
+    }
+}
+
+/// The longest key stored, in bytes; a longer key is a miss and a no-op.
+priv const KEY_MAX: u64 = 1024
+
+/// How often a write also cleans up: every 256th.
+priv const TRIM_EVERY: u64 = 256
+
+/// The most expired rows one clean-up deletes.
+priv const TRIM_BATCH: u64 = 500
+
+/// When a value written now with a `ttl` expires.
+@derive(Copy, Eq)
+priv enum Expiry {
+    /// No `ttl`: never.
+    Never
+    /// At this wall time, in nanoseconds.
+    At(i64)
+    /// A `ttl` of zero or less: nothing is stored.
+    Nothing
+}
+
+/// The expiry of a value written at `now` with `ttl`.
+priv fn expiry_of(ttl: Option<std.time.Duration>, now: i64) -> Expiry {
+    match ttl {
+        .None => .Never,
+        .Some(d) => if d.ns <= 0 { .Nothing } else { .At(std.i64.saturating_add(now, d.ns)) },
+    }
+}
+
+/// The `expires_at` column of an expiry that stores something.
+priv fn expires_at_of(e: Expiry) -> Option<i64> {
+    match e {
+        .At(at) => .Some(at),
+        _ => .None,
+    }
+}
+
+/// True when a row expiring at `expires_at` still holds its value at `now`.
+priv fn is_live(expires_at: Option<i64>, now: i64) -> bool {
+    match expires_at {
+        .Some(at) => at > now,
+        .None => true,
+    }
+}
+
+/// The count `bytes` hold as decimal text, or 0 when they are not one.
+priv fn count_of(bytes: [u8]) -> i64 {
+    (try std.num.parse_i64_bytes(bytes)).ok() ?? 0
+}
+
+/// The wall time now, in nanoseconds.
+priv fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+/// Logs a database failure of `op` at `Warn` on `vein.cache`: the operation and the error kind,
+/// never the key or the value.
+priv fn warn(op: str, e: sql.Error) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cache", "cache backend failed", [.Str("op", op), .Str("store", "db"), .Str("error", std.text.show(e))])
+}
+
+@derive(sql.Row)
+priv struct EntryRow {
+    priv value: Vec<u8>
+    priv expires_at: Option<i64>
+}
+
+/// `Store.read` over the database.
+priv fn read_entry(key: str) -> Option<Vec<u8>> needs { sql.Db, std.sys.Clock, std.Log } {
+    if key.len() > KEY_MAX { return .None }
+    let now = now_ns()
+    let found: Option<EntryRow> = match try select_sql(key).query_opt<EntryRow>() {
+        .Ok(r) => r,
+        .Err(e) => {
+            warn("read", e)
+            return .None
+        },
+    }
+    let .Some(row) = found else { return .None }
+    if is_live(row.expires_at, now) {
+        return .Some(row.value.clone())
+    }
+    if (try delete_expired_sql(key, now).exec()) is .Err(e) {
+        warn("read", e)
+    }
+    .None
+}
+
+/// `Store.write` over the database; `count` is this layer's running count of writes, from 1.
+priv fn write_entry(key: str, value: [u8], ttl: Option<std.time.Duration>, count: u64) needs { sql.Db, std.sys.Clock, std.Log } {
+    if key.len() > KEY_MAX { return }
+    let now = now_ns()
+    if count % TRIM_EVERY == 0 {
+        // Housekeeping: a failed clean-up is logged and the write still happens.
+        if (try trim_sql(now).exec()) is .Err(e) {
+            warn("trim", e)
+        }
+    }
+    let expiry = expiry_of(ttl, now)
+    let q = if expiry == .Nothing { delete_sql(key) } else { upsert_sql(key, value, expires_at_of(expiry)) }
+    if (try q.exec()) is .Err(e) {
+        warn("write", e)
+    }
+}
+
+/// `Store.remove` over the database: true when a live row was deleted.
+priv fn remove_entry(key: str) -> bool needs { sql.Db, std.sys.Clock, std.Log } {
+    if key.len() > KEY_MAX { return false }
+    match try remove_sql(key, now_ns()).exec() {
+        .Ok(n) => n > 0,
+        .Err(e) => {
+            warn("remove", e)
+            false
+        },
+    }
+}
+
+/// `Store.clear` over the database.
+priv fn clear_entries() needs { sql.Db, std.Log } {
+    if (try clear_sql().exec()) is .Err(e) {
+        warn("clear", e)
+    }
+}
+
+/// `Store.increment` over the database: reads, adds and writes in one write transaction and
+/// answers the new count, or `by` when the database fails. `between` runs after the read and
+/// before the write, inside the transaction (the layer passes nothing; the interleaving test runs
+/// another scope's increment there).
+priv fn add_counted(key: str, by: i64, ttl: Option<std.time.Duration>, between: () -> () from { between }) -> i64 needs { sql.Db, std.sys.Clock, std.Log } {
+    if key.len() > KEY_MAX { return by }
+    let dialect = sql.Db.dialect()
+    let counted: Result<i64, sql.Error> = try {
+        sql.tx_write { mut t =>
+            // The clock is read inside the transaction, once the write lock is held.
+            let now = now_ns()
+            let found: Option<EntryRow> = t.query_opt<EntryRow>(locked_select_sql(dialect, key))?
+            between()
+            match found {
+                .Some(row) => add_to_row(t, key, by, ttl, now, row)?,
+                .None => add_to_missing(t, dialect, key, by, ttl, now)?,
+            }
+        }?
+    }
+    match counted {
+        .Ok(total) => total,
+        .Err(e) => {
+            warn("increment", e)
+            by
+        },
+    }
+}
+
+/// Adds `by` to the existing `row` of `key` inside `t`: a live count gains `by` (saturating) and
+/// keeps its expiry; an expired one starts again at `by` with `ttl`, or is deleted when `ttl`
+/// stores nothing.
+priv fn add_to_row(t: sql.Tx, key: str, by: i64, ttl: Option<std.time.Duration>, now: i64, row: EntryRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    if is_live(row.expires_at, now) {
+        let total = std.i64.saturating_add(count_of(row.value), by)
+        let _ = t.exec(update_count_sql(key, total))?
+        return total
+    }
+    let expiry = expiry_of(ttl, now)
+    if expiry == .Nothing {
+        let _ = t.exec(delete_sql(key))?
+    } else {
+        let _ = t.exec(replace_sql(key, by, expires_at_of(expiry)))?
+    }
+    by
+}
+
+/// Creates `key` at `by` with `ttl` inside `t` (nothing when `ttl` stores nothing). When another
+/// transaction created it first (PostgreSQL), adds to that row under its lock instead.
+priv fn add_to_missing(t: sql.Tx, dialect: sql.Dialect, key: str, by: i64, ttl: Option<std.time.Duration>, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let expiry = expiry_of(ttl, now)
+    if expiry == .Nothing { return by }
+    let created = t.exec(create_sql(key, by, expires_at_of(expiry)))?
+    if created > 0 { return by }
+    // note: this branch relies on `sql.tx_write` running at READ COMMITTED on PostgreSQL: the
+    // re-read below must see the row another transaction committed after this one began (under
+    // REPEATABLE READ it would not, and the locked update would fail serialization instead).
+    // WP-3A to confirm on a real server.
+    match t.query_opt<EntryRow>(locked_select_sql(dialect, key))? {
+        .Some(row) => add_to_row(t, key, by, ttl, now, row)?,
+        .None => by,
+    }
+}
+
+/// The ASCII decimal bytes of `n`.
+priv fn decimal(n: i64) -> Vec<u8> {
+    std.bytes.of_str("$n")
+}
+
+priv fn select_sql(key: str) -> sql.Query {
+    sql"SELECT value, expires_at FROM vein_cache_entries WHERE key = $key"
+}
+
+/// The read of an increment: locks the row on PostgreSQL (SQLite's write transaction already
+/// holds the database's write lock).
+priv fn locked_select_sql(dialect: sql.Dialect, key: str) -> sql.Query {
+    match dialect {
+        .Postgres => sql"SELECT value, expires_at FROM vein_cache_entries WHERE key = $key FOR UPDATE",
+        _ => select_sql(key),
+    }
+}
+
+priv fn delete_expired_sql(key: str, now: i64) -> sql.Query {
+    sql"DELETE FROM vein_cache_entries WHERE key = $key AND expires_at IS NOT NULL AND expires_at <= $now"
+}
+
+priv fn upsert_sql(key: str, value: [u8], expires_at: Option<i64>) -> sql.Query {
+    let saved: Vec<u8> = value.to_vec()
+    let size = value.len().to_i64()
+    sql"INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES ($key, $saved, $expires_at, $size) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, byte_size = excluded.byte_size"
+}
+
+priv fn delete_sql(key: str) -> sql.Query {
+    sql"DELETE FROM vein_cache_entries WHERE key = $key"
+}
+
+priv fn remove_sql(key: str, now: i64) -> sql.Query {
+    sql"DELETE FROM vein_cache_entries WHERE key = $key AND (expires_at IS NULL OR expires_at > $now)"
+}
+
+priv fn clear_sql() -> sql.Query {
+    sql"DELETE FROM vein_cache_entries"
+}
+
+priv fn trim_sql(now: i64) -> sql.Query {
+    let batch = TRIM_BATCH.to_i64()
+    sql"DELETE FROM vein_cache_entries WHERE key IN (SELECT key FROM vein_cache_entries WHERE expires_at IS NOT NULL AND expires_at <= $now LIMIT $batch)"
+}
+
+priv fn create_sql(key: str, by: i64, expires_at: Option<i64>) -> sql.Query {
+    let value = decimal(by)
+    let size = value.len().to_i64()
+    sql"INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES ($key, $value, $expires_at, $size) ON CONFLICT (key) DO NOTHING"
+}
+
+priv fn update_count_sql(key: str, total: i64) -> sql.Query {
+    let value = decimal(total)
+    let size = value.len().to_i64()
+    sql"UPDATE vein_cache_entries SET value = $value, byte_size = $size WHERE key = $key"
+}
+
+priv fn replace_sql(key: str, by: i64, expires_at: Option<i64>) -> sql.Query {
+    let value = decimal(by)
+    let size = value.len().to_i64()
+    sql"UPDATE vein_cache_entries SET value = $value, expires_at = $expires_at, byte_size = $size WHERE key = $key"
+}
