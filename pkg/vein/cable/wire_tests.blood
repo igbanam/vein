@@ -1,0 +1,203 @@
+namespace vein.cable
+
+// `Wire.Script`: the in-process connection the socket tests run over (PF-21). A test feeds the
+// bytes a client sends, limits how much a socket takes per write, and reads back every byte the
+// server wrote; nothing touches the operating system.
+
+/// The controls of `Wire.Script`: what a test feeds the sockets and reads back.
+priv service Script {
+    /// Queues `bytes` for a later read of `raw`.
+    fn feed(raw: i32, bytes: [u8])
+    /// A later read of `raw` (once queued bytes are read) answers that the peer closed.
+    fn hang_up(raw: i32)
+    /// A later read of `raw` (once queued bytes are read) fails.
+    fn break_reads(raw: i32)
+    /// Each later write to `raw` takes at most `n` bytes (0: its buffer is full).
+    fn limit_writes(raw: i32, n: u64)
+    /// Every byte written to `raw` since the last call.
+    fn take_written(raw: i32) -> Vec<u8>
+    /// Whether `raw` was closed.
+    fn closed(raw: i32) -> bool
+    /// Whether `raw` was switched to non-blocking.
+    fn prepared(raw: i32) -> bool
+    /// How many reads `raw` got.
+    fn reads(raw: i32) -> u64
+}
+
+/// One scripted descriptor.
+priv struct Scripted {
+    inbound: Vec<Recv>
+    written: Vec<u8>
+    write_cap: u64
+    closed: bool
+    prepared: bool
+    reads: u64
+}
+
+priv fn fresh_scripted() -> Scripted {
+    Scripted { inbound: [], written: [], write_cap: std.u64.MAX, closed: false, prepared: false, reads: 0 }
+}
+
+/// Sockets answered from what the test fed. `pub` only so the other test files may provide it (a
+/// `priv` layer is provided only in its own file); it lives in a test file, so no build has it.
+pub layer Wire.Script: Wire, Script {
+    let state: Shared<Mutex<Map<i32, Scripted>>> = Shared.new_mutex(Map.new())
+
+    fn prepare(raw: i32) -> bool {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            let ok = !s.closed
+            s.prepared = true
+            all.insert(raw, move s)
+            ok
+        }
+    }
+
+    fn recv(raw: i32, max: u64) -> Recv {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.reads += 1
+            // As a socket does: every fed byte up to `max` in one read, up to a hang-up or failure.
+            let got: Vec<u8> = []
+            while got.len() < max {
+                match s.inbound.try_remove(0) {
+                    .None => break,
+                    .Some(.Data(bytes)) => {
+                        let room = max - got.len()
+                        if bytes.len() > room {
+                            got.push_bytes(bytes.view_range(0, room))
+                            s.inbound.insert(0, .Data(bytes.slice(room, bytes.len()))) ?? ()
+                        } else {
+                            got.push_bytes(bytes)
+                        }
+                    },
+                    .Some(other) => {
+                        if !got.is_empty() {
+                            s.inbound.insert(0, other) ?? ()
+                            break
+                        }
+                        all.insert(raw, move s)
+                        return other
+                    },
+                }
+            }
+            all.insert(raw, move s)
+            if got.is_empty() { .Empty } else { .Data(got) }
+        }
+    }
+
+    fn send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Sent {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            let offered = tx.len().saturating_sub(from)
+            let took = std.num.min(offered, s.write_cap)
+            let i: u64 = 0
+            for b in tx.view_of() {
+                if i >= from && i < from + took { s.written.push(b) }
+                i += 1
+            }
+            let closed = s.closed
+            all.insert(raw, move s)
+            if closed { .Failed } else if took == 0 && offered > 0 { .Full } else { .Wrote(took) }
+        }
+    }
+
+    fn close(raw: i32) {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.closed = true
+            all.insert(raw, move s)
+        }
+    }
+
+    fn feed(raw: i32, bytes: [u8]) {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.inbound.push(.Data([b for b in bytes]))
+            all.insert(raw, move s)
+        }
+    }
+
+    fn hang_up(raw: i32) {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.inbound.push(.Closed)
+            all.insert(raw, move s)
+        }
+    }
+
+    fn break_reads(raw: i32) {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.inbound.push(.Failed)
+            all.insert(raw, move s)
+        }
+    }
+
+    fn limit_writes(raw: i32, n: u64) {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            s.write_cap = n
+            all.insert(raw, move s)
+        }
+    }
+
+    fn take_written(raw: i32) -> Vec<u8> {
+        state.with_mutex { all =>
+            let s = all.remove(raw) ?? fresh_scripted()
+            let out = std.mem.replace(mut s.written, [])
+            all.insert(raw, move s)
+            out
+        }
+    }
+
+    fn closed(raw: i32) -> bool {
+        state.with_mutex { all => all.get_view(raw) is .Some(s) && s.closed }
+    }
+
+    fn prepared(raw: i32) -> bool {
+        state.with_mutex { all => all.get_view(raw) is .Some(s) && s.prepared }
+    }
+
+    fn reads(raw: i32) -> u64 {
+        state.with_mutex { all =>
+            match all.get_view(raw) {
+                .Some(s) => s.reads,
+                .None => 0,
+            }
+        }
+    }
+}
+
+test "a scripted read answers the fed bytes up to its limit and keeps the rest" {
+    provide { Wire.Script } {
+        Script.feed(7, b"abcdef")
+        assert Wire.recv(7, 4) is .Data(bytes) && bytes == std.bytes.of_str("abcd")
+    }
+}
+
+test "a scripted read after the fed bytes answers nothing waiting" {
+    provide { Wire.Script } {
+        Script.feed(7, b"ab")
+        let _ = Wire.recv(7, 64)
+        assert Wire.recv(7, 64) is .Empty
+    }
+}
+
+test "a scripted write with a full buffer takes nothing" {
+    provide { Wire.Script } {
+        Script.limit_writes(7, 0)
+        let tx = std.bytes.Bytes.new()
+        tx.push_str("hello")
+        assert Wire.send(7, tx, 0) is .Full
+    }
+}
+
+test "a scripted write records the bytes from its offset" {
+    provide { Wire.Script } {
+        let tx = std.bytes.Bytes.new()
+        tx.push_str("hello")
+        let _ = Wire.send(7, tx, 2)
+        assert Script.take_written(7) == std.bytes.of_str("llo")
+    }
+}

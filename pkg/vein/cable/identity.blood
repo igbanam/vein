@@ -1,0 +1,93 @@
+namespace vein.cable
+
+// The identity a socket carries (ruling W3-17): the app signs who the visitor is with
+// `signed_identity` and writes it into `<meta name="vein-cable-token">`; `vein_cable.js` sends it
+// as the `t` query parameter of the socket URL; the upgrade verifies it before the socket is
+// adopted, and the app's channels receive it verified (`Incoming.identity`), never a cookie. The
+// token is `vein.crypto.sign`'s message under `vein.cable.identity` with no expiry: it lasts until
+// the key rotates, like a stream name (W3-5).
+
+/// The purpose an identity is signed under.
+priv const IDENTITY_PURPOSE: str = "vein.cable.identity"
+
+/// The longest identity signed: 1,024 bytes.
+priv const MAX_IDENTITY_BYTES: u64 = 1_024
+
+/// The longest `t` read: 4 KiB (PF-26). The token of a 1,024-byte identity is under 1.5 KiB.
+priv const MAX_IDENTITY_TOKEN: u64 = 4_096
+
+/// The token a page gives `vein_cable.js` (in `<meta name="vein-cable-token" content="...">`) so
+/// its socket carries `id`: `vein.crypto.sign` under the purpose `vein.cable.identity`, with no
+/// expiry. URL-safe, so it needs no escaping in the socket URL. An empty `id`, or one over 1,024
+/// bytes, answers `""` (no token: the socket carries no identity).
+pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys } {
+    if id.is_empty() || id.len() > MAX_IDENTITY_BYTES {
+        return ""
+    }
+    vein.crypto.sign(IDENTITY_PURPOSE, std.bytes.of_str(id)) ?? ""
+}
+
+/// What a socket URL's `t` says about who is connecting.
+priv enum IdentityCheck {
+    /// No `t`, or an empty one: an anonymous socket.
+    Absent
+    /// The identity `signed_identity` signed.
+    Verified(str)
+    /// A `t` that is not a token `signed_identity` made with this app's keys (forged, another
+    /// purpose, over 4 KiB, not UTF-8 inside); the upgrade answers 403.
+    Refused
+}
+
+/// The identity the first `t` of `query` (the text after `?`) carries. Not percent-decoded: a
+/// token never needs it.
+priv fn identity_in_query(query: [u8]) -> IdentityCheck needs { vein.crypto.Keys, std.sys.Clock } {
+    let .Some(token) = query_value(query, 't') else {
+        return .Absent
+    }
+    if token.is_empty() {
+        return .Absent
+    }
+    if token.len() > MAX_IDENTITY_TOKEN {
+        return .Refused
+    }
+    let .Ok(text) = try std.text.from_utf8(token) else {
+        return .Refused
+    }
+    let .Ok(payload) = try vein.crypto.verify(IDENTITY_PURPOSE, text) else {
+        return .Refused
+    }
+    if payload.is_empty() || payload.len() > MAX_IDENTITY_BYTES {
+        return .Refused
+    }
+    match try std.text.from_utf8(payload) {
+        .Ok(id) => .Verified(id),
+        .Err(_) => .Refused,
+    }
+}
+
+/// The bytes of the first parameter of `query` named by the single byte `name` (`<name>=<value>`),
+/// at most 4 KiB plus one (so a longer value is seen as too long); `None` when there is none.
+priv fn query_value(query: [u8], name: u8) -> Option<Vec<u8>> {
+    // Every index below is checked against `n` first.
+    let at_pair = true
+    let i: u64 = 0
+    let n = query.len()
+    while i < n {
+        let b = query[i]
+        if at_pair && b == name && i + 1 < n && query[i + 1] == '=' {
+            let out: Vec<u8> = []
+            let j = i + 2
+            while j < n {
+                let c = query[j]
+                if c == '&' { break }
+                if out.len() > MAX_IDENTITY_TOKEN { break }
+                out.push(c)
+                j += 1
+            }
+            return .Some(out)
+        }
+        at_pair = b == '&'
+        i += 1
+    }
+    .None
+}

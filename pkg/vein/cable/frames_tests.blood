@@ -1,0 +1,180 @@
+namespace vein.cable
+
+// The frame reader over a socket's received bytes: split, masked, fragmented, oversized and
+// malformed input (W3-17; Review Focus 6: a frame over the limit closes 1009, an unmasked client
+// frame closes 1002).
+
+/// A client frame: masked, as a browser sends it.
+priv fn client_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move http.ws_encode_frame(fin, opcode, payload, .Some([0x11, 0x22, 0x33, 0x44])))
+}
+
+/// A whole masked text frame of `text`.
+priv fn client_text(text: str) -> Vec<u8> {
+    client_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text))
+}
+
+/// The events of reading `bytes` from a fresh reader, at most 64 KiB a message.
+priv fn events_of(bytes: [u8]) -> Vec<FrameEvent> {
+    let r = frame_reader([])
+    r.rx.push_bytes(bytes)
+    read_frames(mut r, 65_536, 64)
+}
+
+/// The text of a `Text` event, or a marker naming the event.
+priv fn shown(e: FrameEvent) -> str {
+    match e {
+        .Text(bytes) => std.text.from_utf8_lossy(bytes),
+        .Ping(_) => "<ping>",
+        .Pong => "<pong>",
+        .Close => "<close>",
+        .Fail(code) => "<fail $code>",
+    }
+}
+
+/// Every event of reading `bytes`, shown.
+priv fn shown_events(bytes: [u8]) -> Vec<str> {
+    [shown(e) for e in events_of(bytes)]
+}
+
+test "a masked text frame is read as its text" {
+    assert shown_events(client_text("hello")) == ["hello"]
+}
+
+test "two frames in one read are read in order" {
+    let bytes = client_text("one")
+    bytes.push_bytes(client_text("two"))
+    assert shown_events(bytes) == ["one", "two"]
+}
+
+test "a frame split across two reads is read once it is whole" {
+    let whole = client_text("split")
+    let r = frame_reader([])
+    r.rx.push_bytes(whole.slice(0, 4))
+    let first = read_frames(mut r, 65_536, 64)
+    r.rx.push_bytes(whole.slice(4, whole.len()))
+    let second = read_frames(mut r, 65_536, 64)
+    assert first.is_empty() && [shown(e) for e in second] == ["split"]
+}
+
+test "the bytes the upgrade buffered are read first" {
+    let r = frame_reader(client_text("early"))
+    assert [shown(e) for e in read_frames(mut r, 65_536, 64)] == ["early"]
+}
+
+test "an unmasked client frame fails with 1002" {
+    let bytes = std.bytes.Bytes.into_vec(move http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("hi"), .None))
+    assert shown_events(bytes) == ["<fail 1002>"]
+}
+
+test "a text message in two fragments is read as one text" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("hel"))
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("lo")))
+    assert shown_events(bytes) == ["hello"]
+}
+
+test "a ping between fragments is read before the message" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("a"))
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p")))
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("b")))
+    assert shown_events(bytes) == ["<ping>", "ab"]
+}
+
+test "a continuation with no message started fails with 1002" {
+    assert shown_events(client_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("x"))) == ["<fail 1002>"]
+}
+
+test "a new text frame inside a fragmented message fails with 1002" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("a"))
+    bytes.push_bytes(client_text("b"))
+    assert shown_events(bytes) == ["<fail 1002>"]
+}
+
+test "a binary frame fails with 1003" {
+    assert shown_events(client_frame(true, http.WS_OPCODE_BINARY, [1, 2, 3])) == ["<fail 1003>"]
+}
+
+test "a frame whose payload is over 64 KiB fails with 1009" {
+    assert shown_events(client_text("x".repeat(65_537))) == ["<fail 1009>"]
+}
+
+test "a frame announcing more than 64 KiB fails with 1009 before its payload arrives" {
+    let whole = client_text("x".repeat(70_000))
+    assert shown_events(whole.slice(0, 16)) == ["<fail 1009>"]
+}
+
+test "fragments adding up to more than 64 KiB fail with 1009" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, std.bytes.of_str("x".repeat(40_000)))
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str("y".repeat(30_000))))
+    assert shown_events(bytes) == ["<fail 1009>"]
+}
+
+test "a message of exactly 64 KiB is read" {
+    let events = events_of(client_text("x".repeat(65_536)))
+    assert events.len() == 1 && events.get_view(0) is .Some(.Text(bytes)) && bytes.len() == 65_536
+}
+
+test "fragments that are not UTF-8 together fail with 1007" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, [0xc3])
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, [0x28]))
+    assert shown_events(bytes) == ["<fail 1007>"]
+}
+
+test "a character split across fragments is read whole" {
+    let bytes = client_frame(false, http.WS_OPCODE_TEXT, [0xc3])
+    bytes.push_bytes(client_frame(true, http.WS_OPCODE_CONTINUATION, [0xa9]))
+    assert shown_events(bytes) == ["é"]
+}
+
+test "a frame with a reserved bit set fails with 1002" {
+    let bytes = client_text("x")
+    bytes.set(0, 0xc1) ?? ()
+    assert shown_events(bytes) == ["<fail 1002>"]
+}
+
+test "a close frame is read and nothing after it" {
+    let bytes = client_frame(true, http.WS_OPCODE_CLOSE, [0x03, 0xe8])
+    bytes.push_bytes(client_text("late"))
+    assert shown_events(bytes) == ["<close>"]
+}
+
+test "a pong control frame is read" {
+    assert shown_events(client_frame(true, http.WS_OPCODE_PONG, [])) == ["<pong>"]
+}
+
+test "nothing after a failure is read" {
+    let bytes = client_frame(true, http.WS_OPCODE_BINARY, [1])
+    bytes.push_bytes(client_text("late"))
+    assert shown_events(bytes) == ["<fail 1003>"]
+}
+
+test "at most the given number of texts is read and the rest waits" {
+    let r = frame_reader([])
+    for i in 0..5 { r.rx.push_bytes(client_text("m$i")) }
+    let first = read_frames(mut r, 65_536, 3)
+    let rest = read_frames(mut r, 65_536, 3)
+    assert [shown(e) for e in first] == ["m0", "m1", "m2"] && [shown(e) for e in rest] == ["m3", "m4"]
+}
+
+test "the reader keeps no bytes of the frames it read" {
+    let r = frame_reader(client_text("done"))
+    let _ = read_frames(mut r, 65_536, 64)
+    assert r.rx.is_empty()
+}
+
+test "a server text frame is unmasked and final" {
+    let f = text_frame("{\"op\":\"ping\"}")
+    assert http.ws_decode_frame(f.view_of(), 1_000) is .Frame { frame, .. } && !frame.masked && frame.fin && frame.opcode == http.WS_OPCODE_TEXT
+}
+
+test "a server close frame carries its code first" {
+    let f = close_frame(1009, "too big")
+    assert http.ws_decode_frame(f.view_of(), 1_000) is .Frame { frame, .. } && frame.payload.slice(0, 2) == [0x03, 0xf1]
+}
+
+test "a large input of many small frames is read in one pass" {
+    let r = frame_reader([])
+    for _ in 0..10_000 { r.rx.push_bytes(client_text("x")) }
+    let events = read_frames(mut r, 65_536, 20_000)
+    assert events.len() == 10_000
+}

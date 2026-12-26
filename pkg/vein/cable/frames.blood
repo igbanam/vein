@@ -1,0 +1,172 @@
+namespace vein.cable
+
+// RFC 6455 framing over an adopted socket (W3-17): the reader turns the bytes a client sent into
+// whole text messages and control events; the writers make the unmasked frames a server sends.
+// Upstream's `http.ws_decode_frame` sees one frame; masking, fragment order, the size of a whole
+// message and UTF-8 across fragments are checked here. The reader is a parser of untrusted input:
+// its limit is the caller's `max_message` (64 KiB, `SocketLimits.max_message_bytes`), and it never
+// traps (indices and slices below are checked against the lengths first).
+
+/// The reading state of one socket: bytes received but not yet decoded, and the text message
+/// being put together from fragments.
+priv struct FrameReader {
+    rx: Vec<u8>
+    message: Vec<u8>
+    assembling: bool
+}
+
+/// A reader that starts with `buffered` (bytes the server read after the upgrade request).
+priv fn frame_reader(buffered: [u8]) -> FrameReader {
+    let rx: Vec<u8> = []
+    rx.push_bytes(buffered)
+    FrameReader { rx, message: [], assembling: false }
+}
+
+/// What the reader found.
+priv enum FrameEvent {
+    /// A whole text message, valid UTF-8, at most `max_message` bytes.
+    Text(Vec<u8>)
+    /// A ping with its payload (the server answers with a pong).
+    Ping(Vec<u8>)
+    /// A pong.
+    Pong
+    /// The client's close frame.
+    Close
+    /// A protocol failure and the close code it calls for: 1002 (an unmasked frame, fragments out
+    /// of order, a malformed frame), 1003 (a binary frame), 1007 (fragments that are not UTF-8
+    /// together), 1009 (a message over `max_message`).
+    Fail(u16)
+}
+
+/// Close codes the cable sends (RFC 6455 section 7.4.1; 1013 is "try again later").
+priv const CLOSE_NORMAL: u16 = 1000
+priv const CLOSE_GOING_AWAY: u16 = 1001
+priv const CLOSE_PROTOCOL_ERROR: u16 = 1002
+priv const CLOSE_UNSUPPORTED: u16 = 1003
+priv const CLOSE_INVALID_DATA: u16 = 1007
+priv const CLOSE_POLICY: u16 = 1008
+priv const CLOSE_TOO_BIG: u16 = 1009
+priv const CLOSE_INTERNAL_ERROR: u16 = 1011
+priv const CLOSE_TRY_LATER: u16 = 1013
+
+/// The most a control frame carries (RFC 6455 section 5.5).
+priv const MAX_CONTROL_PAYLOAD: u64 = 125
+
+/// Decodes the whole frames in `r.rx`, in order, and drops their bytes. Stops after a `Close` or
+/// a `Fail` (nothing after either is read), after `max_texts` texts (the rest waits in `r.rx`),
+/// or at an incomplete frame (its bytes wait for the next read).
+priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64) -> Vec<FrameEvent> {
+    let out: Vec<FrameEvent> = []
+    let at: u64 = 0
+    let texts: u64 = 0
+    let n = r.rx.len()
+    while at < n && texts < max_texts {
+        let room = max_message.saturating_sub(r.message.len())
+        let cap = std.num.max(room, MAX_CONTROL_PAYLOAD)
+        let decoded = http.ws_decode_frame(r.rx.view_range(at, n), cap)
+        match decoded {
+            .Incomplete => break,
+            .TooLarge { .. } => {
+                out.push(.Fail(CLOSE_TOO_BIG))
+                return finish_read(mut r, n, move out)
+            },
+            .Malformed => {
+                out.push(.Fail(CLOSE_PROTOCOL_ERROR))
+                return finish_read(mut r, n, move out)
+            },
+            .Frame { frame, consumed } => {
+                at = std.num.min(at.saturating_add(std.num.max(consumed, 1)), n)
+                let event = frame_event(mut r, frame, max_message)
+                match event {
+                    .Some(.Text(bytes)) => {
+                        texts += 1
+                        out.push(.Text(bytes))
+                    },
+                    .Some(.Close) => {
+                        out.push(.Close)
+                        return finish_read(mut r, n, move out)
+                    },
+                    .Some(.Fail(code)) => {
+                        out.push(.Fail(code))
+                        return finish_read(mut r, n, move out)
+                    },
+                    .Some(e) => out.push(e),
+                    .None => {},
+                }
+            },
+        }
+    }
+    r.rx.drop_front(at)
+    out
+}
+
+/// Drops the first `used` bytes of `r.rx` and answers `out`.
+priv fn finish_read(mut r: FrameReader, used: u64, move out: Vec<FrameEvent>) -> Vec<FrameEvent> {
+    r.rx.drop_front(used)
+    out
+}
+
+/// What one decoded frame means for the reader: an event, or `None` for a fragment that did not
+/// end its message.
+priv fn frame_event(mut r: FrameReader, frame: http.WsFrame, max_message: u64) -> Option<FrameEvent> {
+    if !frame.masked {
+        return .Some(.Fail(CLOSE_PROTOCOL_ERROR))
+    }
+    let op = frame.opcode
+    if op == http.WS_OPCODE_PING { return .Some(.Ping(frame.payload.clone())) }
+    if op == http.WS_OPCODE_PONG { return .Some(.Pong) }
+    if op == http.WS_OPCODE_CLOSE { return .Some(.Close) }
+    if op == http.WS_OPCODE_BINARY { return .Some(.Fail(CLOSE_UNSUPPORTED)) }
+    if op == http.WS_OPCODE_TEXT {
+        if r.assembling { return .Some(.Fail(CLOSE_PROTOCOL_ERROR)) }
+        if frame.fin {
+            return .Some(checked_text(frame.payload.clone(), max_message))
+        }
+        r.assembling = true
+        r.message = frame.payload.clone()
+        return if r.message.len() > max_message { .Some(.Fail(CLOSE_TOO_BIG)) } else { .None }
+    }
+    if op == http.WS_OPCODE_CONTINUATION {
+        if !r.assembling { return .Some(.Fail(CLOSE_PROTOCOL_ERROR)) }
+        if r.message.len().saturating_add(frame.payload.len()) > max_message {
+            return .Some(.Fail(CLOSE_TOO_BIG))
+        }
+        r.message.push_bytes(frame.payload)
+        if !frame.fin { return .None }
+        r.assembling = false
+        let whole = std.mem.replace(mut r.message, [])
+        return .Some(checked_text(whole, max_message))
+    }
+    .Some(.Fail(CLOSE_PROTOCOL_ERROR))
+}
+
+/// `bytes` as a `Text` event when it is UTF-8 and within `max_message`.
+priv fn checked_text(move bytes: Vec<u8>, max_message: u64) -> FrameEvent {
+    if bytes.len() > max_message { return .Fail(CLOSE_TOO_BIG) }
+    if (try std.text.from_utf8_slice(bytes)).is_err() { return .Fail(CLOSE_INVALID_DATA) }
+    .Text(bytes)
+}
+
+/// A server text frame (final, unmasked) holding `text`.
+priv fn text_frame(text: str) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
+}
+
+/// A server close frame: `code` (two bytes, big-endian), then `reason` (at most 123 bytes, which
+/// the caller keeps ASCII).
+priv fn close_frame(code: u16, reason: str) -> std.bytes.Bytes {
+    let payload: Vec<u8> = []
+    payload.push_u16_be(code)
+    let i: u64 = 0
+    for b in std.bytes.of_str(reason) {
+        if i >= MAX_CONTROL_PAYLOAD - 2 { break }
+        payload.push(b)
+        i += 1
+    }
+    http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .None)
+}
+
+/// A server pong frame echoing `payload` (at most 125 bytes, as the ping that asked for it).
+priv fn pong_frame(payload: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_PONG, payload, .None)
+}
