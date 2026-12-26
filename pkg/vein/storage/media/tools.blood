@@ -8,7 +8,9 @@ namespace vein.storage
 // - passes an argument array (no shell) and an environment of exactly
 //   `PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin`, so no `*_MASTER_KEY` or other variable
 //   of this process reaches the child;
-// - works in a fresh folder under `std.sys.temp_dir()` (mode `0700`), with the input written as
+// - works in a fresh folder (mode `0700`) under the layer's work root (ruling W3-19b: a generated
+//   app's `tmp/`, resolved through `std.sys.Fs.resolve`; never `std.sys.temp_dir()`, which needs
+//   `std.sys.Env` and so the whole environment), with the input written as
 //   `input` (mode `0600`, created new), stdout and stderr sent to files in that folder, and the
 //   folder removed afterwards whatever happened;
 // - has a 30-second budget: a child still running is killed and the run is `Timeout`;
@@ -85,13 +87,19 @@ priv fn live_is_program(path: str) -> bool needs { std.sys.Fs } {
 /// with its longer side at 4,096 pixels. `analyze` answers a video's first video stream's size and
 /// the format's duration, a PDF's first page's size at 72 dpi, and nothing for any other type.
 /// Any other type is `Integrity` for `still`.
-pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } {
+///
+/// Runs work under `work_root` (ruling W3-19b): a folder relative to the working directory (a
+/// generated app passes `"tmp"`, its own `tmp/`; a layer argument cannot have a default at 0.0.23)
+/// or absolute, made if missing. It is refused (`Io`, no tool runs) when
+/// it is empty, starts with `-`, or, as given or once resolved to an absolute path, holds anything
+/// outside `[A-Za-z0-9/._-]`.
+pub layer Previewer.Tools(work_root: str): Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.Log } {
     fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error } {
-        provide { Tool.Live } { tool_still(data, content_type)? }
+        provide { Tool.Live } { tool_still(work_root, data, content_type)? }
     }
 
     fn analyze(data: [u8], content_type: str) -> Metadata fails { Error } {
-        provide { Tool.Live } { tool_analyze(data, content_type)? }
+        provide { Tool.Live } { tool_analyze(work_root, data, content_type)? }
     }
 }
 
@@ -119,23 +127,23 @@ priv fn media_of(data: [u8], content_type: str) -> Media {
 
 /// A still PNG of `data`: a video's frame at one second through `ffmpeg`, a PDF's first page
 /// through `pdftoppm`, its longer side scaled to 4,096 pixels.
-priv fn tool_still(data: [u8], content_type: str) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } fails { Error } {
+priv fn tool_still(root: str, data: [u8], content_type: str) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     match media_of(data, content_type) {
-        .Mp4 => run_job(.FrameMp4, data)?,
-        .Webm => run_job(.FrameWebm, data)?,
-        .Pdf => run_job(.Page, data)?,
+        .Mp4 => run_job(root, .FrameMp4, data)?,
+        .Webm => run_job(root, .FrameWebm, data)?,
+        .Pdf => run_job(root, .Page, data)?,
         .Other => fail .Integrity,
     }
 }
 
 /// The metadata of `data`: a video through `ffprobe`, a PDF's first page's size in points (an
 /// unscaled render at 72 dpi), nothing else.
-priv fn tool_analyze(data: [u8], content_type: str) -> Metadata needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } fails { Error } {
+priv fn tool_analyze(root: str, data: [u8], content_type: str) -> Metadata needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     match media_of(data, content_type) {
-        .Mp4 => metadata_of_probe(run_job(.ProbeMp4, data)?)?,
-        .Webm => metadata_of_probe(run_job(.ProbeWebm, data)?)?,
+        .Mp4 => metadata_of_probe(run_job(root, .ProbeMp4, data)?)?,
+        .Webm => metadata_of_probe(run_job(root, .ProbeWebm, data)?)?,
         .Pdf => {
-            let page = run_job(.PageSize, data)?
+            let page = run_job(root, .PageSize, data)?
             match image.probe(page, image.Caps { max_pixels: MAX_VARIANT_PIXELS }) {
                 .Some(header) => Metadata { width: header.w, height: header.h },
                 .None => fail .Integrity,
@@ -207,15 +215,15 @@ priv fn job_stdout(job: Job, dir: str) -> std.sys.Stream {
     }
 }
 
-/// Runs `job` on `data` in a fresh folder and answers its result file, at most 20 MiB. The
-/// folder is removed whatever happened.
-priv fn run_job(job: Job, data: [u8]) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log } fails { Error } {
+/// Runs `job` on `data` in a fresh folder under the work root `root` (`work_dir`) and answers its
+/// result file, at most 20 MiB. The folder is removed whatever happened.
+priv fn run_job(root: str, job: Job, data: [u8]) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     let tool = job_tool(job)
     let program = found_tool(tool)?
     if data.len() > MAX_TOOL_INPUT {
         fail .TooLarge
     }
-    let dir = fresh_dir(std.sys.temp_dir())?
+    let dir = fresh_dir(work_dir(root)?)?
     let result = try run_in(job, program, dir, data)
     // Best effort: a folder that cannot be removed stays behind in the temporary folder; the run's
     // own result is still the one reported.
@@ -239,8 +247,28 @@ priv fn found_tool(tool: str) -> str needs { Tool } fails { Error } {
     fail .Unavailable { tool: tool.clone() }
 }
 
+/// The absolute folder runs are made under, for the work root `root` (ruling W3-19b): `root` as
+/// given must be non-empty, must not start with `-` and must hold only `[A-Za-z0-9/._-]`; it is
+/// resolved against the working directory through `std.sys.Fs.resolve` (links expanded, `.` and
+/// `..` folded; the system file system answers an absolute path), a result that is still relative
+/// (an in-memory file system) is prefixed `./`, so no path a tool sees can start with `-`; the
+/// result must pass `is_plain_dir`, and it is made if missing. Anything else is `Io`, before any
+/// tool runs.
+priv fn work_dir(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() || root.starts_with("-") || !is_plain_text(root) {
+        fail .Io
+    }
+    let resolved = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => fail .Io }
+    let absolute = if resolved.starts_with("/") { resolved } else { "./$resolved" }
+    if !is_plain_dir(absolute) {
+        fail .Io
+    }
+    std.sys.Fs.make_dir_all(absolute) catch { std.sys.IoError { .. } => fail .Io }
+    absolute
+}
+
 /// A new folder under `root`, mode `0700`, named `vein-media-<wall clock ns>-<try>`. `root` must be
-/// an absolute path of `[A-Za-z0-9/._-]` (so no path the tools see can read as an option or an
+/// an absolute (or `./`) path of `[A-Za-z0-9/._-]` (so no path the tools see can read as an option or an
 /// `image2` pattern), else `Io`; a name already taken is skipped, 16 times at most.
 priv fn fresh_dir(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !is_plain_dir(root) {
@@ -259,11 +287,13 @@ priv fn fresh_dir(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { 
     fail .Io
 }
 
-/// Whether `root` starts with `/` and holds only `[A-Za-z0-9/._-]`.
+/// Whether `root` starts with `/` (or `./`, W3-19b) and holds only `[A-Za-z0-9/._-]`.
 priv fn is_plain_dir(root: str) -> bool {
-    if !root.starts_with("/") {
-        return false
-    }
+    (root.starts_with("/") || root.starts_with("./")) && is_plain_text(root)
+}
+
+/// Whether `root` holds only `[A-Za-z0-9/._-]`.
+priv fn is_plain_text(root: str) -> bool {
     for i in 0..root.len() {
         let b = root.byte(i)
         let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-'
