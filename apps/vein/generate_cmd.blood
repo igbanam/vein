@@ -29,18 +29,58 @@ priv struct GenerateRequest {
 /// file changed since is `Conflict` without `--force`, and a missing anchor is `AnchorMissing`;
 /// either leaves the app as it was. The plan's notes are printed after what it wrote.
 priv fn generate(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Stdio, Planner } {
+    generate_run(request, root, now).0
+}
+
+/// `generate`, and the app's Vein source when the plan changed `package.blood` (a mailer's
+/// packages), so the lock must follow.
+priv fn generate_run(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (u8, Option<vein.gen.Source>) needs { std.sys.Fs, std.sys.Stdio, Planner } {
     let done = try { generate_steps(request, root, now)? } catch {
-        e => return report_error(e)
+        e => return (report_error(e), .None)
     }
     report_applied(done.0)
     for note in done.1 {
         say("  note    $note")
     }
-    0
+    (0, done.2)
 }
 
-/// The steps of `generate` up to applying the plan: what it did and the plan's notes.
-priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (Applied, Vec<str>) needs { std.sys.Fs, Planner } fails { Error } {
+/// `vein generate` as the command runs it: `generate_run`, then, when `package.blood` changed in
+/// an app that is not a member of the Vein workspace, `blood pkg lock` in the app, as `vein new`
+/// does (ruling P94; no master key, `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source): the lock
+/// must list the new packages before `blood` builds the app. A failed lock leaves the files
+/// written, says how to finish and exits 1.
+priv fn generate_locked(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Stdio, Planner, Children } {
+    let done = generate_run(request, root, now)
+    if done.0 != 0 { return done.0 }
+    let .Some(source) = done.1 else { return 0 }
+    if source is .Workspace { return 0 }
+    let local = source is .Local { .. }
+    if local {
+        say("Setting BLOOD_PKG_ALLOW_LOCAL=1 for blood: the app reads Vein from a file:// source.")
+    }
+    let finish = if local { "BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock" } else { "blood pkg lock" }
+    let child = blood_child(["pkg", "lock"], root, local, .Through)
+    let ran = try Children.run(child)
+    match ran {
+        .Ok(f) => {
+            if succeeded(f) {
+                say("locked: blood pkg lock")
+                return 0
+            }
+            std.sys.Stdio.eprintln("vein: `${command_line(child.program, child.args)}` ended with ${exit_text(f.status)}")
+        },
+        .Err(e) => {
+            let _ = report_error(e)
+        },
+    }
+    std.sys.Stdio.eprintln("vein: package.blood gained packages and the lock does not list them yet; to finish, run: $finish")
+    1
+}
+
+/// The steps of `generate` up to applying the plan: what it did, the plan's notes, and the app's
+/// Vein source when `package.blood` changed.
+priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (Applied, Vec<str>, Option<vein.gen.Source>) needs { std.sys.Fs, Planner } fails { Error } {
     let later: Vec<str> = ["channel", "authentication"]
     if later.contains(request.kind) {
         fail .Failed { message: "generate ${request.kind} arrives in a later version of Vein" }
@@ -95,7 +135,9 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
         rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.mailer_packages())? })
     }
     let notes = plan.notes.clone()
-    (apply_plan_with(root, plan, rewrites, request.force)?, notes)
+    let applied = apply_plan_with(root, plan, rewrites, request.force)?
+    let relock: Option<vein.gen.Source> = if applied.edited.contains("package.blood") { opened.manifest.source.clone() } else { .None }
+    (applied, notes, relock)
 }
 
 /// The text of `root/package.blood` with `packages` added for the app's Vein `source`
