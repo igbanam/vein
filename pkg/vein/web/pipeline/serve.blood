@@ -39,11 +39,14 @@ pub struct ServeOptions {
 ///
 /// With `workers` above 1 and no `worker` (ruling P81) the process binds nothing: it starts
 /// `workers` children, each this program with `options.worker_args` and `--worker <n>`, sharing
-/// its environment and output streams. `SIGTERM` or `SIGINT` is passed on to each child, and
-/// each is waited for. A failed wait for signals is treated as a stop request: it is logged
-/// once at `Error`, the children are stopped and `serve` fails with that error. A child that exits by itself is logged at `Error`; the others are then
-/// stopped and `serve` fails `IoError`: restarting is the supervisor's job. An empty
-/// `worker_args` is logged at `Warn` and served by this one process.
+/// its environment and output streams; each start is logged at `Info` with the worker's number
+/// and process id. `SIGTERM` or `SIGINT` is passed on to each child, and each is waited for and
+/// logged at `Info` with its process id and exit status (`code 0`, `signal 15 (SIGTERM)`). A
+/// failed wait for signals is treated as a stop request: it is logged once at `Error`, the
+/// children are stopped and `serve` fails with that error. A child that exits by itself is
+/// logged at `Error` with its process id and exit status; the others are then stopped and
+/// `serve` fails `IoError` `Other { code: ESRCH }` ("No such process"): restarting is the
+/// supervisor's job. An empty `worker_args` is logged at `Warn` and served by this one process.
 pub fn serve(options: ServeOptions, config: Config)
     needs {
         http.Exchange, http.Ticker, http.SseHub,
@@ -190,17 +193,33 @@ priv fn server_config_of(options: ServeOptions, config: Config, addr: u32, reuse
 /// The parent of `options.workers` workers: start them, pass `SIGTERM` or `SIGINT` on, and stop
 /// them all when one exits by itself (then fail).
 priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError } {
+    provide { WorkerSignals.Live } {
+        supervise_workers(options)?
+    }
+}
+
+/// `supervise`, with the workers' signals sent through `WorkerSignals`. Each worker's process id
+/// is kept from the moment it starts: once its exit is read, `IoChild.pid` answers 0.
+priv fn supervise_workers(options: ServeOptions)
+    needs { WorkerSignals, std.sys.Signals, std.sys.Process, std.Log }
+    fails { std.sys.IoError }
+{
     let program = std.sys.Process.self_path()?
     let watcher = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move watcher) ?? () }
     let children = Vec.new_linear<std.sys.IoChild>()
+    let pids: Vec<u64> = []
     let started = try {
         for n in 1..options.workers + 1 {
-            children.push_linear(std.sys.spawn_io(worker_command(program, options.worker_args, n), inherited())?)
+            let child = std.sys.spawn_io(worker_command(program, options.worker_args, n), inherited())?
+            let pid = child.pid().to_u64()
+            pids.push(pid)
+            children.push_linear(move child)
+            std.Log.log(.Info, SERVE_TARGET, "worker started", [.Uint("worker", n), .Uint("pid", pid)])
         }
     }
     if started is .Err(e) {
-        stop_children(move children, std.sys.Signal.Term.number(), .None)
+        stop_children(move children, pids, std.sys.Signal.Term.number(), .None)
         std.Log.log(.Error, SERVE_TARGET, "a worker could not be started", [.Str("program", program)])
         fail e
     }
@@ -233,7 +252,7 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
             break
         }
     }
-    stop_children(move children, signal.number(), reaped)
+    stop_children(move children, pids, signal.number(), reaped)
     if wait_error is .Some(e) {
         std.Log.log(.Error, SERVE_TARGET, "waiting for signals failed; the workers were stopped", [
             .Str("program", program),
@@ -241,10 +260,40 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
         fail e
     }
     if exited is .Some(exit) {
-        std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
-            .Str("exit", exit_text(exit)),
-        ])
-        fail std.sys.IoError { kind: .Other { code: 0 }, path: program.clone() }
+        log_worker_exit(reaped ?? 0, exit)
+        fail worker_gone(program)
+    }
+}
+
+/// The error `serve` fails with when a worker exited by itself: `No such process` (`ESRCH`), with
+/// the program as its path; the record before it names the worker's pid and exit status.
+priv fn worker_gone(program: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: std.os.ESRCH }, path: program.clone() }
+}
+
+/// The `Error` record of a worker that exited by itself: its pid and how it ended.
+priv fn log_worker_exit(pid: u64, exit: std.sys.Exit) needs { std.Log } {
+    std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
+        .Uint("pid", pid),
+        .Str("exit", exit_text(exit)),
+    ])
+}
+
+/// The `Info` record of a worker the parent stopped: its pid and how it ended.
+priv fn log_worker_stopped(pid: u64, exit: std.sys.Exit) needs { std.Log } {
+    std.Log.log(.Info, SERVE_TARGET, "a worker stopped", [.Uint("pid", pid), .Str("exit", exit_text(exit))])
+}
+
+/// How the worker parent signals a worker (a test layer records instead).
+priv service WorkerSignals {
+    /// Sends `signal` to process `pid`.
+    fn send(pid: u64, signal: i32) fails { std.os.Errno }
+}
+
+/// The OS: `std.sys.Process.kill`.
+priv layer WorkerSignals.Live: WorkerSignals needs { std.sys.Process } {
+    fn send(pid: u64, signal: i32) fails { std.os.Errno } {
+        std.sys.Process.kill(pid, signal)?
     }
 }
 
@@ -326,35 +375,68 @@ priv fn reaped_pid(polled: Result<Option<std.sys.Exit>, std.sys.IoError>, pid: u
 }
 
 /// Send `signal` to every child except `reaped` (a child whose exit was already observed: its
-/// process id may belong to another process by now), then wait for each to exit. A signal that
-/// fails is logged at `Debug`; a wait that fails is logged.
-priv fn stop_children(move children: Vec<std.sys.IoChild>, signal: i32, reaped: Option<u64>) needs { std.sys.Process, std.Log } {
-    let signalled = Vec.new_linear<std.sys.IoChild>()
+/// process id may belong to another process by now), then wait for each to exit and log how it
+/// ended. `pids` are the children's process ids, in order, kept from when each started.
+priv fn stop_children(move children: Vec<std.sys.IoChild>, pids: Vec<u64>, signal: i32, reaped: Option<u64>)
+    needs { WorkerSignals, std.sys.Process, std.Log }
+{
+    signal_workers(pids, signal, reaped)
+    let i: u64 = 0
     for child in move children {
-        let pid = child.pid()
-        if reaped != .Some(pid.to_u64()) {
-            std.sys.Process.kill(pid.to_u64(), signal) catch {
-                std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid.to_u64())])
+        let pid = pids.get_cloned(i) ?? 0
+        i += 1
+        let exit = child.close_exit() catch {
+            std.sys.IoError { .. } => {
+                std.Log.log(.Warn, SERVE_TARGET, "a worker could not be waited for", [.Uint("pid", pid)])
+                continue
             }
         }
-        signalled.push_linear(move child)
-    }
-    for child in move signalled {
-        let pid = child.pid()
-        let _ = child.close_exit() catch {
-            std.sys.IoError { .. } => {
-                std.Log.log(.Warn, SERVE_TARGET, "a worker could not be waited for", [.Uint("pid", pid.to_u64())])
-                std.sys.Exit.Unknown
-            }
+        if reaped != .Some(pid) {
+            log_worker_stopped(pid, exit)
         }
     }
 }
 
-/// An exit status as text for the log: `code 1`, `signal 9` or `unknown`.
+/// Send `signal` to each of `pids` except `reaped` and 0 (never a process id: `kill(0)` signals
+/// the whole process group). A signal that fails is logged at `Debug` with the worker's pid.
+priv fn signal_workers(pids: [u64], signal: i32, reaped: Option<u64>) needs { WorkerSignals, std.Log } {
+    for pid in pids {
+        if pid == 0 || reaped == .Some(pid) {
+            continue
+        }
+        WorkerSignals.send(pid, signal) catch {
+            std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid)])
+        }
+    }
+}
+
+/// An exit status as text for the log: `code 1`, `signal 15 (SIGTERM)` (the common signals are
+/// named), `signal 64` or `unknown`.
 priv fn exit_text(exit: std.sys.Exit) -> str {
     match exit {
         .Code { code } => "code ${code}"
-        .Signal { number } => "signal ${number}"
+        .Signal { number } => {
+            let name = signal_name(number)
+            if name.is_empty() { "signal ${number}" } else { "signal ${number} (${name})" }
+        }
         .Unknown => "unknown"
+    }
+}
+
+/// The name of signal `number` where it is the same on Linux and macOS; `""` otherwise.
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        4 => "SIGILL"
+        6 => "SIGABRT"
+        8 => "SIGFPE"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        14 => "SIGALRM"
+        15 => "SIGTERM"
+        _ => ""
     }
 }

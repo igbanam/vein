@@ -70,6 +70,146 @@ test "only a child whose exit was read is recorded as reaped" {
     assert reaped_pid(.Err(std.sys.IoError { kind: .Invalid, path: "" }), 42) is .None
 }
 
+// The worker parent's signals go through `WorkerSignals`; a recording layer keeps them.
+
+/// What `WorkerSignals.Recorded` was asked to send, as `(pid, signal)`.
+priv service SentSignals {
+    fn sent() -> Vec<(u64, i32)>
+}
+
+/// A signaller that signals nothing: it records each request, and answers `ESRCH` (the process is
+/// gone) for every pid in `gone`.
+priv layer WorkerSignals.Recorded(move gone: Vec<u64>): WorkerSignals, SentSignals {
+    let kept: Shared<Mutex<Vec<(u64, i32)>>> = Shared.new_mutex([])
+
+    fn send(pid: u64, signal: i32) fails { std.os.Errno } {
+        kept.with_mutex { all => all.push((pid, signal)) }
+        if gone.contains(pid) {
+            fail std.os.Errno { code: std.os.ESRCH }
+        }
+    }
+
+    fn sent() -> Vec<(u64, i32)> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// One kept log record: level, message and fields as text.
+priv struct ServeRecord {
+    priv level: std.log.Level
+    priv msg: str
+    priv fields: Vec<(str, str)>
+}
+
+/// What `ServeLog.Kept` kept.
+priv service ServeLog {
+    fn records() -> Vec<ServeRecord>
+}
+
+/// A log that keeps every record.
+priv layer ServeLog.Kept: std.Log, ServeLog {
+    let kept: Shared<Mutex<Vec<ServeRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        kept.with_mutex { all => all.push(ServeRecord { level, msg: msg.clone(), fields: kept_fields }) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<ServeRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// Each kept record as `<message> <key>=<value>...`.
+priv fn kept_lines() -> Vec<str> needs { ServeLog } {
+    let out: Vec<str> = []
+    for r in ServeLog.records() {
+        let line = r.msg.clone()
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}
+
+test "the parent signals each running worker by the pid it was started with" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([4101, 4102, 4103], 15, .None)
+        assert SentSignals.sent() == [(4101, 15), (4102, 15), (4103, 15)]
+    }
+}
+
+test "the parent does not signal the worker whose exit it already read" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([4101, 4102, 4103], 15, .Some(4102))
+        assert SentSignals.sent() == [(4101, 15), (4103, 15)]
+    }
+}
+
+test "the parent never signals process zero" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([0, 4102], 2, .None)
+        assert SentSignals.sent() == [(4102, 2)]
+    }
+}
+
+test "a worker that cannot be signalled is logged with its real pid" {
+    provide { WorkerSignals.Recorded([4102]), ServeLog.Kept } {
+        signal_workers([4101, 4102], 15, .None)
+        assert kept_lines() == ["a worker could not be signalled pid=4102"]
+    }
+}
+
+test "a worker that exited by itself is logged with its pid and how it ended" {
+    provide { ServeLog.Kept } {
+        log_worker_exit(4102, std.sys.Exit.Code { code: 0 })
+        assert kept_lines() == ["a worker exited by itself; the others were stopped pid=4102 exit=code 0"]
+    }
+}
+
+test "a stopped worker is logged with its pid and how it ended" {
+    provide { ServeLog.Kept } {
+        log_worker_stopped(4101, std.sys.Exit.Signal { number: 15 })
+        assert kept_lines() == ["a worker stopped pid=4101 exit=signal 15 (SIGTERM)"]
+    }
+}
+
+test "an exit status is decoded as a code, a named signal or unknown" {
+    assert exit_text(std.sys.Exit.Code { code: 3 }) == "code 3"
+    assert exit_text(std.sys.Exit.Signal { number: 9 }) == "signal 9 (SIGKILL)"
+    assert exit_text(std.sys.Exit.Signal { number: 2 }) == "signal 2 (SIGINT)"
+    assert exit_text(std.sys.Exit.Signal { number: 11 }) == "signal 11 (SIGSEGV)"
+    assert exit_text(std.sys.Exit.Signal { number: 64 }) == "signal 64"
+    assert exit_text(std.sys.Exit.Unknown) == "unknown"
+}
+
+test "a worker's own exit fails serve with a message that is not an unknown error" {
+    let std.sys.IoError { kind, path } = worker_gone("/app/blog")
+    assert kind == .Other { code: std.os.ESRCH }
+    assert !kind.message().starts_with("Unknown error")
+    assert path == "/app/blog"
+}
+
 test "serve options have no server tick by default" {
     assert ServeOptions {}.tick_ms is .None
 }
