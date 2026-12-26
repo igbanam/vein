@@ -63,6 +63,14 @@ priv fn refused() -> http.StubReply {
     http.StubReply.Err { kind: .Connect { detail: "refused" } }
 }
 
+priv fn reset() -> http.StubReply {
+    http.StubReply.Err { kind: .Transport { detail: "connection reset" } }
+}
+
+priv fn no_such_host() -> http.StubReply {
+    http.StubReply.Err { kind: .Dns { host: "h", detail: "no such host" } }
+}
+
 priv fn s3_error(status: u16, code: str) -> http.StubReply {
     ok(status, "<?xml version=\"1.0\"?><Error><Code>$code</Code><Message>m</Message><Key>$SPACED_KEY</Key><RequestId>REQ123</RequestId></Error>")
 }
@@ -366,16 +374,92 @@ test "three timeouts are Timeout" {
     }
 }
 
-test "a refused connection is not retried" {
+test "a refused connection is retried" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (vein.storage.Blobs.get("k") ?? []) == std.bytes.of_str("data")
+    }
+}
+
+test "a reset connection is retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([reset(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "three refused connections are three attempts" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), refused(), refused(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "three refused connections are Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused(), refused(), refused()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "a DNS failure is not retried" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([no_such_host(), ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
         let _ = try vein.storage.Blobs.get("k")
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
 
-test "a refused connection is Io" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([refused()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+test "a DNS failure is Io" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([no_such_host()])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
         assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "every request carries a 30 second total timeout" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert request(0).timeout.total_ms == 30_000
+    }
+}
+
+test "a missing bucket is Io for a get" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a remove" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.remove("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for exists when the reply says so" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.exists("k")) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a url" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.url("k", std.time.seconds(60))) is .Err(.Io)
+    }
+}
+
+test "a missing bucket is Io for a ranged get" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([s3_error(404, "NoSuchBucket")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get_range("k", 0, 9)) is .Err(.Io)
+    }
+}
+
+test "a body that stops before it is done is Io, never a short success" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(stalling([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(aws_config()) } {
+        assert (try vein.storage.Blobs.get("k")) is .Err(.Io)
+    }
+}
+
+test "an endpoint's host is written in lower case" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Scripted.Client(script([ok(200, "data")])), At.AwsTime, vein.crypto.Keys.Fixed, Kept.Log, vein.storage.Blobs.S3(config_at("https://S3.Example.COM", "bucket")) } {
+        let _ = try vein.storage.Blobs.get("k")
+        assert request(0).url == "https://bucket.s3.example.com/k"
     }
 }
 
@@ -598,11 +682,18 @@ priv layer At.AwsTime: std.sys.Clock, Pauses {
 priv struct Script {
     priv replies: Vec<http.StubReply>
     priv next: u64
+    /// Every body read answers no bytes and "not done" (a stalled or broken transport).
+    priv empty_reads: bool
 }
 
 /// A script of `replies`, for `Scripted.Client`.
 priv fn script(replies: Vec<http.StubReply>) -> Shared<Mutex<Script>> {
-    Shared.new_mutex(Script { replies: replies.clone(), next: 0 })
+    Shared.new_mutex(Script { replies: replies.clone(), next: 0, empty_reads: false })
+}
+
+/// A script of `replies` whose body reads answer no bytes before the body is done.
+priv fn stalling(replies: Vec<http.StubReply>) -> Shared<Mutex<Script>> {
+    Shared.new_mutex(Script { replies: replies.clone(), next: 0, empty_reads: true })
 }
 
 /// Hands the stub below it one planned reply per request, in order; past the plan, the stub
@@ -619,6 +710,9 @@ priv layer Scripted.Client(move plan: Shared<Mutex<Script>>): http.Client needs 
     }
 
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if (plan.with_mutex { s => s.empty_reads }) {
+            return http.ClientBodyChunk { data: [], done: false }
+        }
         http.Client.read_body(mut handle, max_bytes)?
     }
 

@@ -6,32 +6,42 @@ namespace vein.storage.s3
 /// `<endpoint>/<bucket>/<key>` when `config.path_style`. The key is URI-encoded segment by
 /// segment (RFC 3986 unreserved set, `/` kept). `config.endpoint` must be `https://host[:port]` or
 /// `http://host[:port]` with nothing after it but one `/`; the bucket must be 3 to 63 characters of
-/// `[a-z0-9.-]`. A key must be 1 to 1,024 bytes with no control byte, no empty, `.` or `..`
-/// segment; any other key, endpoint or bucket answers `NotFound` (key) or `Io` (configuration)
-/// before anything is sent.
+/// `[a-z0-9.-]`; the endpoint's host is lower-cased. A key must be 1 to 1,024 bytes with no
+/// control byte, no empty, `.` or `..` segment; any other key, endpoint or bucket answers
+/// `NotFound` (key) or `Io` (configuration) before anything is sent.
 ///
 /// Every request is signed with AWS Signature V4 (`sigv4.blood`) through
 /// `vein.crypto.Keys.mac_with`, at the wall clock's time, and carries `x-amz-content-sha256`
 /// (the payload's SHA-256 on `PUT`, the empty payload's elsewhere) and `x-amz-date`, both signed
-/// with `host` and any `Content-Type` or `Range`.
+/// with `host` and any `Content-Type` or `Range`. A header value holding CR or LF is refused
+/// (`Io`, nothing sent); a tab is signed as sent. Every attempt has a 30 s total timeout, so a
+/// `get` of a large object over a slow link fails at 30 s (ruling 33-timeout).
 ///
 /// - `put` sends `Content-Type` and the bytes. `get` reads at most 100 MiB (a longer object is
 ///   `TooLarge`). `get_range(key, from, to)` sends `Range: bytes=from-to`; `to` before `from`, or
 ///   64 MiB or more, is `TooLarge` before anything is sent; a start past the end answers no bytes.
-///   `exists` is `HEAD` (404 is `false`); `remove` is `DELETE` (404 is success).
-/// - `url(key, expires_in)` reads the stored type with `HEAD`, then presigns a `GET` with
-///   `X-Amz-Expires` clamped to 1 to 604,800 seconds, `UNSIGNED-PAYLOAD`, and two signed
-///   parameters (ruling 31-s3): `response-content-type` (the stored type when it is a plain
-///   `type/subtype`, else `application/octet-stream`) and `response-content-disposition` (`inline`
-///   for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`, else
-///   `attachment`; W3-8). The seam gives no filename, so neither carries one.
-/// - Retries: a reply of 500, 502, 503 or 504, or a transport timeout, is sent again, at most 3
-///   attempts in all, after 100 ms then 200 ms (`backoff_of`); nothing else is retried.
-/// - Errors: 404 or `NoSuchKey` is `NotFound`; 413 or `EntityTooLarge` is `TooLarge`; a timeout on
-///   the last attempt is `Timeout`; everything else is `Io`. An error body is read to at most
-///   64 KiB and only its `Code` and `RequestId` are kept (`errors_xml.blood`). `Io` and `Timeout`
-///   are logged at `Warn` on `vein.storage` with `op`, `status`, `code` and `request_id` only: no
-///   key, URL, header, signature or credential appears in an error value or a log field.
+///   A body read that answers nothing before the body is done is `Io`, never a short success.
+/// - `exists` is `HEAD`: 404 is `false`. S3 answers 403, not 404, for a missing key when the
+///   credentials lack `s3:ListBucket`, so `exists` is then `Io`. `remove` is `DELETE`: 404 is
+///   success.
+/// - `url(key, expires_in)` reads the stored type with `HEAD` (a missing key is `NotFound`), then
+///   presigns a `GET` with `X-Amz-Expires` clamped to 1 to 604,800 seconds, `UNSIGNED-PAYLOAD`,
+///   and two signed parameters (ruling 31-s3): `response-content-type` (the stored type when it is
+///   a plain `type/subtype`, else `application/octet-stream`) and `response-content-disposition`
+///   (`inline` for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`,
+///   else `attachment`; W3-8). The seam gives no filename, so neither carries one. S3 cannot send
+///   `X-Content-Type-Options: nosniff` through presign parameters: safety rests on the forced
+///   `attachment` for every type outside the inline list and on the signed type.
+/// - Retries (ruling 33-retry): a reply of 500, 502, 503 or 504, a timeout, a refused connection
+///   (`Connect`) or a broken one (`Transport`) is sent again, at most 3 attempts in all, after
+///   100 ms then 200 ms (`backoff_of`, ruling 33-backoff); a DNS failure and everything else is
+///   not retried.
+/// - Errors: `NoSuchBucket` is `Io` for every operation (ruling 33-bucket); otherwise 404 or
+///   `NoSuchKey` is `NotFound` and 413 or `EntityTooLarge` is `TooLarge`; a timeout on the last
+///   attempt is `Timeout`; everything else is `Io`. An error body is read to at most 64 KiB and
+///   only its `Code` and `RequestId` are kept (`errors_xml.blood`). `Io` and `Timeout` are logged
+///   at `Warn` on `vein.storage` with `op`, `status`, `code` and `request_id` only: no key, URL,
+///   header, signature or credential appears in an error value or a log field.
 pub layer vein.storage.Blobs.S3(config: Config): vein.storage.Blobs
     needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log }
 {
@@ -88,6 +98,10 @@ priv const BACKOFF_MS: i64 = 100
 
 /// The longest pause between attempts, in milliseconds.
 priv const BACKOFF_CAP_MS: i64 = 1_000
+
+/// The total time one attempt may take, in milliseconds (ruling 33-timeout). A `get` of a large
+/// object over a slow link fails at 30 s.
+priv const TIMEOUT_MS: u64 = 30_000
 
 /// The most bytes asked for per body read.
 priv const READ_CHUNK: u64 = 65_536
@@ -188,7 +202,7 @@ priv fn s3_remove(config: Config, key: str)
     let target = target_of(config, key)?
     let plan = Plan { op: "remove", method: .Delete, target, headers: [], body: [], ok_cap: MAX_ERROR_BODY }
     let reply = send(config, plan)?
-    if is_success(reply.status) || reply.status == 404 {
+    if is_success(reply.status) || (reply.status == 404 && !is_missing_bucket(reply)) {
         return
     }
     fail failure_of("remove", reply)
@@ -203,7 +217,7 @@ priv fn s3_exists(config: Config, key: str) -> bool
     if is_success(reply.status) {
         return true
     }
-    if reply.status == 404 {
+    if reply.status == 404 && !is_missing_bucket(reply) {
         return false
     }
     fail failure_of("exists", reply)
@@ -295,9 +309,10 @@ priv fn backoff_of(attempt: u64) -> std.time.Duration {
 }
 
 /// Sends `plan`, signed afresh for each attempt, at most `MAX_ATTEMPTS` times: again after a
-/// transient status or a transport timeout, never after anything else. The last transient reply is
-/// returned for the caller to map; a timeout on the last attempt is `Timeout`; any other transport
-/// failure, or a request that cannot be built, is `Io`.
+/// transient status, a timeout, a refused connection or a broken one (`Connect`, `Transport`;
+/// ruling 33-retry), never after anything else (a DNS failure included). The last transient reply
+/// is returned for the caller to map; on the last attempt a timeout is `Timeout` and any other
+/// transport failure `Io`; a request that cannot be built is `Io`.
 priv fn send(config: Config, plan: Plan) -> Reply
     needs { http.Client, vein.crypto.Keys, std.sys.Clock, std.Log } fails { vein.storage.Error }
 {
@@ -316,10 +331,10 @@ priv fn send(config: Config, plan: Plan) -> Reply
                 return reply
             },
             .Err(e) => {
+                if is_retryable(e) && !last {
+                    continue
+                }
                 if is_timeout(e) {
-                    if !last {
-                        continue
-                    }
                     warn(plan.op, 0, "Timeout", "")
                     fail .Timeout
                 }
@@ -336,6 +351,18 @@ priv fn send(config: Config, plan: Plan) -> Reply
 priv fn is_timeout(e: http.ClientError) -> bool {
     match e {
         .Request { kind: .Timeout { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a client failure is worth another attempt (ruling 33-retry): a timeout, a refused
+/// connection (`Connect`) or a broken one (`Transport`). A DNS failure, TLS failure, bad URL or
+/// header, or a failed body read is not.
+priv fn is_retryable(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => true,
+        .Request { kind: .Connect { .. }, .. } => true,
+        .Request { kind: .Transport { .. }, .. } => true,
         _ => false,
     }
 }
@@ -368,6 +395,7 @@ priv fn signed_request(config: Config, plan: Plan, payload_hash: str, now: std.t
         request = request.with_bytes_body(plan.body.clone())
     }
     request.with_max_response_bytes(if plan.ok_cap > MAX_ERROR_BODY { plan.ok_cap + 1 } else { MAX_ERROR_BODY + 1 })
+        .with_timeout(http.ClientTimeout { total_ms: TIMEOUT_MS })
 }
 
 /// One exchange: the status, the `Content-Type`, and the body read to the plan's cap (a success)
@@ -382,7 +410,9 @@ priv fn exchange(request: http.ClientRequest, ok_cap: u64) -> Reply needs { http
     Reply { status, content_type: headers.get("Content-Type") ?? "", body, over }
 }
 
-/// At most `cap` bytes of a body, and whether there were more.
+/// At most `cap` bytes of a body, and whether there were more. A read that answers no bytes
+/// before the body is done fails (`BodyRead`, not retried; ruling 33-chunk), so a cut body is
+/// never a short success.
 priv fn read_capped(mut handle: http.BodyHandle, cap: u64) -> (Vec<u8>, bool) needs { http.Client } fails { http.ClientError } {
     let out: Vec<u8> = []
     loop {
@@ -396,17 +426,29 @@ priv fn read_capped(mut handle: http.BodyHandle, cap: u64) -> (Vec<u8>, bool) ne
             return (out, true)
         }
         out.push_bytes(chunk.data.view_of())
-        if chunk.done || n == 0 {
+        if chunk.done {
             return (out, false)
+        }
+        if n == 0 {
+            fail http.ClientError.Request { method: .Get, url: "", kind: .BodyRead { detail: "empty read before the end of the body" } }
         }
     }
 }
 
-/// The error an unsuccessful reply means. 404 or `NoSuchKey` is `NotFound`; 413 or
-/// `EntityTooLarge` is `TooLarge`; anything else is `Io`, logged at `Warn` with the S3 code and
-/// request id.
+/// Whether a reply says the bucket itself is missing (`NoSuchBucket`; ruling 33-bucket).
+priv fn is_missing_bucket(reply: Reply) -> bool {
+    error_of(reply.body.view_of()).code == "NoSuchBucket"
+}
+
+/// The error an unsuccessful reply means. `NoSuchBucket` is `Io` (a configuration fault, never a
+/// missing key); otherwise 404 or `NoSuchKey` is `NotFound`; 413 or `EntityTooLarge` is
+/// `TooLarge`; anything else is `Io`. `Io` is logged at `Warn` with the S3 code and request id.
 priv fn failure_of(op: str, reply: Reply) -> vein.storage.Error needs { std.Log } {
     let said = error_of(reply.body.view_of())
+    if said.code == "NoSuchBucket" {
+        warn(op, reply.status.to_u64(), said.code, said.request_id)
+        return .Io
+    }
     if reply.status == 404 || said.code == "NoSuchKey" {
         return .NotFound
     }
@@ -500,7 +542,8 @@ priv fn endpoint_of(endpoint: str) -> Option<(str, str)> {
     } else {
         return .None
     }
-    let authority = if rest.ends_with("/") { text_between(rest, 0, rest.len() - 1) } else { rest }
+    // Host names are compared without case; the signed `host` must be what the client sends.
+    let authority = std.text.ascii_lower_str(if rest.ends_with("/") { text_between(rest, 0, rest.len() - 1) } else { rest })
     if authority.is_empty() || authority.len() > 255 {
         return .None
     }
