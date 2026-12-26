@@ -443,17 +443,24 @@ pub fn user_for_reset(token: str) -> Option<User> needs { vein.crypto.Keys, std.
         return .None
     }
     let .Ok(payload) = try vein.crypto.verify(RESET_PURPOSE, token) else { return .None }
-    let .Ok(text) = try std.text.from_utf8(payload) else { return .None }
+    let .Some((id, mark)) = reset_claim(payload) else { return .None }
+    let .Some(user) = user_with_id(id)? else { return .None }
+    if !vein.crypto.secure_eq(std.bytes.of_str(mark), std.bytes.of_str(password_mark(user))) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// The user id and password mark a reset token's payload (`<id>:<mark>`) holds; `.None` for any
+/// other bytes.
+priv fn reset_claim(payload: [u8]) -> Option<(i64, str)> {
+    let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
     let .Ok(cut) = try text.find(":") else { return .None }
     let .Some(id_text) = std.text.get_view(text, 0, cut) else { return .None }
     let .Some(mark) = std.text.get_view(text, cut.saturating_add(1), text.len()) else { return .None }
     let parsed: Option<i64> = try std.num.parse_i64(id_text.to_owned())
     let .Some(id) = parsed else { return .None }
-    let .Some(user) = user_with_id(id)? else { return .None }
-    if !vein.crypto.secure_eq(std.bytes.of_str(mark.to_owned()), std.bytes.of_str(password_mark(user))) {
-        return .None
-    }
-    .Some(user)
+    .Some((id, mark.to_owned()))
 }
 
 /// The user whose id is `id`, if there is one.
@@ -1432,6 +1439,39 @@ test "a reset link works within fifteen minutes" {
     }
 }
 
+test "a reset token of a megabyte names no user" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = seed_ada()?
+        assert user_for_reset(std.text.repeat("a", 1_048_576))? is .None
+    }
+}
+
+test "a reset token signed for another purpose names no user" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let ada = seed_ada()?
+        let token = vein.crypto.sign("another.purpose", std.bytes.of_str("${ada.id}:0000000000000000"))?
+        assert user_for_reset(token)? is .None
+    }
+}
+
+test "a reset token's payload reads as its user id and mark" {
+    assert reset_claim(std.bytes.of_str("42:0123456789abcdef")) == .Some((42, "0123456789abcdef"))
+}
+
+test "a reset token's payload with no user id reads as nothing" {
+    assert reset_claim(std.bytes.of_str(":0123456789abcdef")) is .None
+}
+
+test "fuzz: any payload bytes read as a claim or nothing, without a trap" (seed: u64, mut t: std.Tape) {
+    let payload = std.bytes.Bytes.new()
+    if t.bool() { payload.push_str("${t.uint_span(0, 1_000_000)}:") }
+    payload.push_bytes(t.bytes(256))
+    let claim = reset_claim(payload.view_of())
+    assert claim is .None || claim is .Some(_)
+}
+
 test "a new password signs out the sessions that signed in with the old one" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -1662,5 +1702,16 @@ test "a header that is not a bearer token has no token" {
 
 test "a bearer token over 256 bytes is not read" {
     assert bearer_token("Bearer ${std.text.repeat("a", 257)}") is .None
+}
+
+test "a header of a megabyte is not read as a bearer token" {
+    assert bearer_token("Bearer ${std.text.repeat("a", 1_048_576)}") is .None
+}
+
+test "fuzz: any header text is read without a trap, and never as a token over 256 bytes" (seed: u64, mut t: std.Tape) {
+    let raw = std.bytes.Bytes.new()
+    if t.bool() { raw.push_str("Bearer ") }
+    raw.push_bytes(t.bytes(512))
+    assert (bearer_token(raw.into_str_lossy()) ?? "").len() <= 256
 }
 "#
