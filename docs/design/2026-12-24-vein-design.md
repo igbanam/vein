@@ -61,7 +61,7 @@ not how its source is written, and we write our own code, tests and documentatio
 | Browser-driven system tests | Request tests through the loopback caller, plus HTML assertions. Extension point documented. |
 | YAML fixtures | Typed fixture functions written in Blood. |
 | Template files read or interpreted at run time | Template files are compiled into Blood view functions before the build (D11). |
-| A bundled rich-text editor, Action Cable client JS, direct-upload JS, `importmap pin` downloads | Server sides are built; each client script is a future owner decision (section 14). |
+| A bundled rich-text editor, `importmap pin` downloads | The editor is an open owner decision (section 14, O4). The WebSocket client and the direct-upload script are in version 1 as Vein's own small scripts (owner, 2026-12-26; W3-22), not third-party bundles. |
 | Importing bcrypt password hashes | Argon2id from `std.crypto`. |
 | Windows | Blood marks Windows experimental. Revisit when upstream does. |
 | Google Cloud Storage and Azure native clients | Disk and S3-compatible storage. Rails 8.1 itself removed its Azure service. |
@@ -131,7 +131,7 @@ Rejected.
 |---|---|
 | D1 | Approach 1: idiomatic Blood. |
 | D2 | Cryptography and TLS are pure Blood (`std.crypto`, `tls`), behind one swappable seam, shipped with a clear "unaudited" notice. Production HTTPS is expected to terminate at a reverse proxy the operator runs. |
-| D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code. |
+| D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code, and the two Vein-authored scripts of O4 (owner, 2026-12-26; W3-22). |
 | D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
 | D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
 | D6 | The toolchain is Blood 0.0.23. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
@@ -151,6 +151,7 @@ Anything not on this list is a decision point: stop and ask the owner.
 | Blood standard library | all of `std` |
 | First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
 | Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256 |
+| Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26): `pkg/vein/cable/js/vein_cable.js` and `pkg/vein/storage/js/vein_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27; contracts 20, "Vein-authored scripts") |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
 | Generated text | Dockerfile, Kamal `deploy.yml`, CI config |
 | Vein itself, in generated apps | `.Git { url: "https://github.com/igbanam/vein.git", tag \| rev, path: "pkg/vein/<x>" }` (D9); never inside the Vein workspace |
@@ -975,11 +976,24 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   `importmap` script and preload links. Pins are local files; nothing is downloaded.
 - `vendor/hotwire/` holds the Turbo and Stimulus builds with their versions and checksums.
   WP-30 embeds them in the `vein` binary as text constants checked against `SHA256SUMS` and
-  writes them into the app's `assets/vendor/` (P92, G1); no other package copies them.
+  writes them into the app's `assets/vendor/` (P92, G1); no other package copies them. The
+  constants live in `pkg/vein/gen/generators/scripts/`, one file per script and owner
+  (`hotwire.blood` WP-30b, `vein_cable.blood` WP-34b, `vein_upload.blood` WP-31b), written by the
+  Blood program `tools/vein-embed`; the registry `script_files` is in `scripts/files.blood`
+  (W3-15, PF-5; contracts 22). A `tools/vein-check` test compares each constant's SHA-256 with its
+  `SHA256SUMS` line.
+- Generated full apps carry Turbo and Stimulus by default (W3-16; owner Q4): the import map pins
+  `@hotwired/turbo` and `@hotwired/stimulus`, and the app's own entry module
+  `assets/application.js` imports them and starts Stimulus. That module is the app's code, not
+  Vein's JavaScript, so D3 holds for it (owner Q9). `--api` apps are unchanged.
 - `vein.turbo` renders frames and the stream actions (`append`, `prepend`, `replace`, `update`,
   `remove`, `before`, `after`, `refresh`), answers with the Turbo Stream content type, and
   broadcasts streams over `vein.cable.PubSub`. A page subscribes with Turbo's built-in stream
-  source element pointing at a signed SSE URL served by Vein. No Vein-authored JavaScript.
+  source element pointing at a signed SSE URL served by Vein (`vein.cable.stream_path`). Its
+  markup is written through `vein.html"..."`; `frame`'s and `stream_from`'s `src` go through URL
+  holes, and each attribute value is one whole hole (W3-32, PF-16). `vein.turbo` itself has no
+  JavaScript; the only Vein-authored scripts are the cable client and the upload script (section
+  5, W3-22).
 
 ### 9.10 `vein.job`
 
@@ -995,13 +1009,28 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 - Enqueuing inside `sql.InTx` commits or rolls back with the surrounding transaction when the
   queue shares the app database (the default). With a separate queue database, `enqueue` writes
   to an outbox table in the app database and a relay moves rows across.
+- The outbox (W3-10): `Queue.Outbox` (`needs { sql.Db }`) stores each pushed job in
+  `vein_job_outbox`; `<app> jobs relay` moves rows to the real queue with `outbox_take` and
+  `outbox_done`, reading the app's database and pushing into the queue's through a nested
+  `provide` (probe S13 passed: an inner `sql.Db` shadows the outer one for its block only). A
+  relay that stops between the push and `outbox_done` pushes that job again (at-least-once).
 - Retries are bounded, with capped exponential back-off and jitter from the `schedule` package.
-  A job that exhausts its attempts moves to a failed set, inspectable with `<app> jobs failed`.
+  A job that exhausts its attempts moves to a failed set, inspectable with `<app> jobs failed`
+  and handled with `jobs retry ID|all` and `jobs discard ID|all`, through `Queue.failed`,
+  `revive`, `remove` and `trim_failed` (W3-10, W3-11). Failed rows older than
+  `ScheduleConfig.failed_retention` (30 days) are trimmed by the scheduler (section 10.3).
+- Concurrency limits (W3-10): `Options.concurrency = .Some(Concurrency { key, limit })` claims at
+  most `limit` jobs sharing `key` at once; unlike the de-duplication key it holds jobs back
+  instead of dropping them.
 - The worker runs as `<app> jobs work`. One worker process runs one job at a time; `--workers N`
   starts N processes (C23). On `SIGTERM` a worker stops claiming, lets the running job reach a
   step boundary, and releases its lease.
-- Recurring jobs come from `config/recurring.toml`, scheduled with `schedule` cron expressions
-  and de-duplicated across processes by a unique key per task and fire time.
+- Recurring jobs come from `config/recurring.toml` (`[[task]]` tables with `name`, `cron`, `job`,
+  `args`, `queue`, `priority`; at most 1,000 tasks and 64 KiB; read by `recurring_from_toml`,
+  W3-25), scheduled with `schedule` cron expressions by `<app> jobs schedule`, and de-duplicated
+  across processes by a row per task and fire time in `vein_recurring_runs`, recorded before the
+  push (W3-10): a de-duplication `key` frees when the job completes, so it cannot remember a fire
+  time.
 - Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
   progress; an interrupted job resumes at the saved step.
 - Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
@@ -1028,12 +1057,35 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   the `http` client with `vein.crypto`). Mirroring to a second backend is not in version 1.
 - Tables: blobs, attachments, variant records. Attaching links a blob to a record by name;
   accessors are generated one-liners (`Post.cover(post)`).
-- Files are addressed by signed, expiring URLs served through redirect or proxy endpoints.
+- Files are addressed by signed, expiring URLs served through redirect or proxy endpoints: the
+  `@derive(http.Api)` service `Files` (`show`, `redirect`, `direct_upload`, `disk_upload`), which
+  the app mounts at `FILES_PATH` (`/vein/files`) in `Site.Web`, so CSRF and the session apply to
+  uploads (W3-7, PF-6). `signed_path(blob, expires_in)` reads the clock to turn the duration into
+  an expiry. A bad or expired token answers 404 and reveals nothing (W3-9).
+- `Files.show` always sends `X-Content-Type-Options: nosniff`; it answers `inline` only for
+  PNG, JPEG, GIF, WebP and PDF and `attachment` for everything else, every `text/*`, SVG and HTML
+  included (W3-8).
 - Image variants (resize, crop, format) use the `image` package and are stored on first request.
-- `service Previewer` produces a still image for video and PDF. `Previewer.Tools` runs
-  `ffmpeg` or `pdftoppm` with an argument array (never a shell string), a time limit and an
-  output size limit; `Previewer.None` answers unavailable. Analysis of video uses `ffprobe`.
-- Upload content types are detected from bytes, not trusted from the client.
+  `image` has no crop or pad function, so crop and pad are written over the decoded pixel buffer
+  (8-bit RGBA, row-major, no padding; Task 1a probe).
+- `service Previewer` produces a still image for video and PDF (`still`) and analyses a file
+  (`analyze`, giving `Metadata`: width, height, duration). `Previewer.Tools` runs `ffmpeg`,
+  `ffprobe` or `pdftoppm` with an argument array (never a shell string), a 30 s time limit, a
+  20 MiB output limit and an environment that is exactly a fixed `PATH` with no `*_MASTER_KEY`.
+  Because `std.sys.Command` looks a bare name up on the parent's `PATH`, not the child's, it finds
+  each tool itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` and runs it by
+  absolute path; a tool not found there is unavailable (W3-19, W3-19a). `Previewer.None` answers
+  unavailable. `analyze(blob)` and `preview(blob, spec)` are the package functions (W3-7).
+- Upload content types are detected from bytes, not trusted from the client: `store` keeps
+  `vein.mime.sniff(bytes)` when it answers, otherwise the declared type only if it is plain text,
+  CSV, octet-stream, PDF or ZIP, else `application/octet-stream` (W3-8). `Blob.checksum` is the
+  lowercase hex SHA-256 of the bytes.
+- Direct uploads (W3-29; owner Q2): an original script, `vein_upload.js`, asks
+  `Files.direct_upload` for a target, sends the bytes there (`Files.disk_upload` for `Blobs.Disk`
+  and `Blobs.Memory`, a presigned S3 `PUT` for `Blobs.S3`, through `Blobs.upload_target`) with
+  progress events, and submits the form with the blob's signed id; the server accepts only that
+  signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
+  never finished leaves a blob row with no bytes; clean-up is WP-43's.
 
 ### 9.13 `vein.cable`
 
@@ -1045,12 +1097,24 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   and hands them to upstream's SSE hub. The streams are answered by the app's root
   `http.Exchange` (`Site.Root`, section 7) through `vein.cable.routes`, `answer` and `forget`,
   and the tick is the app's `http.Ticker` layer calling `vein.cable.pump` (ruling S4: two
-  events from the tick reached a client through `http.SseHub.Memory`).
-- The WebSocket endpoint and channels (an app `enum Channels` with a generated `match`) follow
-  in wave 3. The same root reaches the upgrade path: `Outcome.Upgrade` answers `101`, and
-  `Exchange.on_upgrade` receives the detached connection, which the cable then owns (ruling
-  S4). No second listener is needed.
-- No client script is bundled; the wire format is documented JSON.
+  events from the tick reached a client through `http.SseHub.Memory`). The tick runs only when
+  `vein.web.ServeOptions.tick_ms` is set; generated apps with live updates pass `.Some(100)`
+  (W3-3). `http.SseHub` cannot list its topics, so `service Listeners` carries what the streams
+  listen to from `answer` (in the root) to `pump` (in the tick) (W3-4). Stream names are signed
+  with `Keys.mac` under `vein.cable.stream`, with no expiry; a bad token answers 404 and
+  subscribes nothing (W3-5). `PubSub.Db` is best-effort: on PostgreSQL concurrent publishers may
+  commit ids out of order, so a reader may miss a message; use `PubSub.Pg` there (W3-6).
+- WebSocket channels (an app `enum Channels` with a generated `match`) are in version 1, on the
+  same root: `Outcome.Upgrade` answers `101`, and `Exchange.on_upgrade` receives the detached
+  connection, which the cable then owns (ruling S4). No second listener is needed. Spike S12
+  (wave 3 Task 1, 22 of 22 recorded runs) proved that the server tick can read and write an
+  adopted socket without blocking the reactor (a non-blocking descriptor read with
+  `std.sys.Net.recv_upto`; worst tick gap 57 ms at a 50 ms tick), so the owner's fallback (Q3:
+  SSE only, W3-31) is not applied. Task 13 (WP-34b) adds the endpoint (W3-17).
+- The client script is Vein's own, `vein_cable.js` (owner, 2026-12-26; W3-22, W3-27): one small
+  ES2017 module with no dependencies, speaking Vein's documented JSON protocol over the
+  subprotocol `vein-cable-v1` (contracts 20, "Cable wire protocol v1", W3-28). Turbo Stream
+  broadcasts over SSE need no Vein script (C15).
 
 ### 9.14 `vein.dom`, `vein.mime`, `vein.richtext`
 
@@ -1097,7 +1161,37 @@ file without `--force`.
 | `vein ci` | Runs the steps in `config/ci.toml` in order and reports each (Rails 8.1 local CI). |
 
 `vein generate authentication` writes a sessions controller, a user model with an Argon2id
-password, a password-reset mailer with signed expiring tokens, and rate limiting on sign-in.
+password, a password-reset mailer with signed expiring tokens, and rate limiting on sign-in. A
+wrong password and an unknown email take the same path, the session is renewed on sign-in, and a
+reset token works once and expires. Its purposes are program constants the generator writes into
+the app (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never interpolated at run time
+(PF-22).
+
+Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
+
+- `vein new` full apps get live updates and files by default: `vein.cable`, `vein.turbo` and
+  `vein.storage`, `Site.Root` and `Site.Tick` with `tick_ms: .Some(100)`, `Files` mounted at
+  `/vein/files`, Turbo and Stimulus written from the binary and pinned in the import map, and the
+  cable and storage tables in the initial migration (W3-16; owner Q4). `--api` apps are unchanged.
+- The generated `main.blood` provides app-lifetime layers once, around the whole command `match`,
+  with `// vein:layers` inside that `provide`, and its `Jobs` enum does not derive `Copy` (W3-18).
+- The app binary gains `jobs schedule` (the recurring scheduler), `jobs relay` (the outbox relay)
+  and `serve --prepare` (create the database if missing and migrate, under the migrator lock,
+  before serving, so a deploy needs no shell hook) (W3-11). Until Tasks 14 and 16 write them,
+  they answer "not available in this version of Vein".
+- `<app> db check` calls `vein.record.check_times` per model, which reports a `Time` column that
+  is not integer-class (W3-21).
+- `vein check` reports, as a warning that does not fail the check, every call outside `gen/` to
+  an accessor marked `// vein:deprecated <reason>` (W3-12). It reads templates with
+  `vein.template.tags`, the compiler's own tokenizer (W2D-5).
+- `vein generate channel` writes `app/channels.blood` entries at `// vein:channels` and
+  `// vein:channel-arms` (Task 13; W3-17).
+- `vein dev`, `vein ci`, `vein assets` and `vein credentials edit` are WP-38a's (Task 10). Child
+  processes it starts (`$EDITOR`, `blood`) take argument arrays, a timeout and an environment with
+  no `*_MASTER_KEY`; the app binary is the master key's consumer and gets `VEIN_MASTER_KEY` only
+  when `config/master.key` is absent (PF-18). Task 10 also makes `vein new` work offline
+  (`blood pkg lock --offline`) when the package cache holds every package; the message says so
+  otherwise.
 
 The central acceptance test is a Blood tool, `tools/vein-accept`. In a temporary folder outside
 the workspace it runs `vein new blog`, `vein generate scaffold Post title:str body:str`,
@@ -1185,6 +1279,17 @@ a health route at `/up`. The app handles `SIGTERM` by draining requests for the 
 The generated config assumes a proxy terminates TLS (D2) and sets `force_tls` and trusted proxy
 addresses accordingly. The server compresses and caches static assets itself, so no accelerator
 proxy is required.
+
+Wave 3 (WP-39, Task 16): `vein.web.Config.health_path` (default `/up`) is exempt, by exact path
+match, from the host guard and the TLS redirect, and is still answered with the security headers,
+because Kamal's health probe reaches the app over plain HTTP with the container's address as
+`Host` (W3-26). The container runs `serve --prepare`, so the database is created and migrated
+before serving without a shell hook; the Dockerfile `CMD` stays an argument array (W3-11, C18).
+The Dockerfile and Kamal config set `VEIN_ENV=production` and install zone data. The real
+`docker build` of a generated app is allowed in WP-39 and at the checkpoint (owner Q8), first with
+a build context that carries the trunk's Vein as a local path source; if Docker cannot build that,
+the `--prepare` and `/up` checks are recorded blocked and run at the checkpoint against the
+published `v0.4.0` (PF-23).
 
 ### 9.18 API-only apps
 
@@ -1483,10 +1588,10 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 | | S3-compatible storage | 3 | `vein.storage.s3` |
 | | Mirroring to a second backend | X | Later |
 | | Image variants; video and PDF previews | 3 | `image`; `Previewer.Tools` |
-| | Direct uploads | X | Needs a client script |
+| | Direct uploads | 3 | `vein_upload.js`, Vein's own script and protocol (owner, 2026-12-26; W3-22, W3-29) |
 | Action Cable | Broadcast to pages | 3 | SSE through Turbo |
-| | WebSocket channels | 3 | `vein.cable` |
-| | Client library | X | Needs a client script |
+| | WebSocket channels | 3 | `vein.cable` (spike S12 passed; W3-17) |
+| | Client library | 3 | `vein_cable.js`, Vein's own client and protocol (owner, 2026-12-26; W3-22, W3-28) |
 | Action Mailbox | Inbound mail, relay ingress | 4 | `vein.mailbox` |
 | | Provider webhooks | X | Later packages |
 | Action Text | Rich content model, sanitising, attachments | 4 | `vein.richtext` |
@@ -1516,11 +1621,11 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 ## 14. Open for the owner
 
 The owner settled the earlier open items on 2026-12-24; they are recorded as decisions D6 to
-D10 in section 5. Three things remain open, and none blocks the first two waves.
+D10 in section 5. O6 and O7 are closed; O4 is closed for two of its three scripts.
 
 | # | Question | Until answered |
 |---|---|---|
-| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Left out. The lead raises it when wave 3 reaches those features. |
+| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor: it stays with WP-41; the owner may choose an existing library vendored like Turbo and Stimulus, and the lead proposes candidates when WP-41 starts (STATE 6 item 1). |
 | O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
 | O7 | A spend or time limit for the run. | None is assumed. The per-wave checkpoint (D8) is where the owner can stop or redirect. |
 

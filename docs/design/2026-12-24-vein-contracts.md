@@ -63,7 +63,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.model` | `pkg/vein/model` | none | `vein.inflect` | `regex` |
 | `vein.cache` | `pkg/vein/cache` | `.Clock` | | `cache` |
 | `vein.assets` | `pkg/vein/assets` | `.Fs` | `vein.html` | `toml` |
-| `vein.job` | `pkg/vein/job` | `.Clock, .Process` | | `sql`, `schedule` |
+| `vein.job` | `pkg/vein/job` | `.Clock, .Process` | | `sql`, `schedule`, `toml` |
 | `vein.mail` | `pkg/vein/mail` | `.Fs, .Clock, .Random` | `vein.mime`, `vein.html` | `html` |
 | `vein.record` | `pkg/vein/record` | `.Clock, .Random` | `vein.model`, `vein.crypto`, `vein.inflect` | `sql` |
 | `vein.web` | `pkg/vein/web` | http set | `vein.crypto`, `vein.mime`, `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets` | `http`, `html` |
@@ -98,6 +98,16 @@ normal dependency of either. `tools/vein-check` holds this as a per-package list
 dependencies. `vein.model` is a dependency of `vein.web.record` (ruling P83): the bridge writes
 `Invalid` errors by field and kind key, which needs `Errors.items` and `Kind.key`. `vein.html` is a
 dependency of `vein.web.record` (ruling W2-26): its diagnostic page is a `vein.html` template.
+
+Wave 3 (ruling W3-25): `sql.sqlite` is also an allowed test dependency of `vein.cable`,
+`vein.storage` and `vein.cache.db`, with the dependency's caps `.Clock, .Fs, .Stdio`: `PubSub.Db`,
+the storage tables, `Store.Db` and the run-row de-duplication are only proved against a real
+engine. The packages' own `test_caps` are the http set and `.Stdio` (`vein.cable`,
+`vein.storage`; their caps plus `.Stdio`, Task 1b ruling) and `.Clock, .Fs, .Stdio`
+(`vein.cache.db`). `vein.job` gains
+the first-party dependency `toml` (approved list, no capabilities) for `recurring_from_toml`, so
+`config/recurring.toml` is read by a pure parser in `vein.job`. `tools/vein-check/table.blood` and
+`pkg/vein/gen/graph.blood` hold the same rows.
 
 `html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.23 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
@@ -179,15 +189,21 @@ pub struct ServeArgs {
     pub addr: Option<str> = .None
     pub port: Option<u16> = .None
     pub workers: Option<u64> = .None
+    /// `--prepare`: create the database if it is missing and migrate it, under the migrator lock,
+    /// before serving, so a deploy needs no separate migrate step (ruling W3-11).
+    pub prepare: bool = false
     /// Internal (ruling P81): set by a parent `serve` on each worker process it starts. Declared
     /// `@cli.Command(hidden: true)`, so `--worker N` is left out of the help text.
     @cli.Command(hidden: true) pub worker: Option<u64> = .None
 }
 @derive(Copy, cli.Command)
 pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
-/// `jobs retry ID` and `jobs discard ID`; the id `all` means every failed job (ruling P58).
+/// `jobs work [--workers N] | schedule | relay | failed | retry ID | discard ID`; the id `all`
+/// means every failed job (ruling P58). `schedule` pushes the recurring jobs of
+/// `config/recurring.toml` when they are due; `relay` moves jobs from the outbox to the queue
+/// (ruling W3-11).
 @derive(cli.Command)
-pub enum JobsCommand { Work(WorkArgs), Failed, Retry(JobRef), Discard(JobRef) }
+pub enum JobsCommand { Work(WorkArgs), Schedule, Relay, Failed, Retry(JobRef), Discard(JobRef) }
 /// The job's id as text: the kernel does not depend on `vein.job`.
 @derive(cli.Command)
 pub struct JobRef { @cli.Command(positional: true) pub id: str }
@@ -213,6 +229,14 @@ its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `b
 
 The app owns `Settings` (generated, `@derive(config.Config)`) and one function per package that
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
+
+Wave 3 (ruling W3-11; PF-0: `Failed`, `Retry` and `Discard` with `all` already existed, Task 1
+added `Schedule`, `Relay` and `prepare`). Until Tasks 14 and 16 write their arms, the generated
+`main` and `examples/blog` answer `jobs schedule`, `jobs relay` and `serve --prepare` with
+"… is not available in this version of Vein" and exit 1, the wording `failed`, `retry` and
+`discard` used before (Task 1b ruling; pinned by golden facts in
+`pkg/vein/gen/conformance/app_files_tests.blood`). Task 14's generated arms keep `JobRef`'s `all`
+(PF-7).
 
 ## 3. `vein.inflect`
 
@@ -845,7 +869,52 @@ pub fn Sealed.open(s: Sealed, purpose: str) -> Vec<u8> needs { vein.crypto.Keys 
 pub fn signed_id<T: Model + vein.model.Named>(row: T, purpose: str, options: vein.crypto.SignOptions = vein.crypto.SignOptions {}) -> str needs { vein.crypto.Keys }
 pub fn require_signed<T: Model + sql.Table + sql.Row + vein.model.Named>(token: str, purpose: str) -> T
     needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error }
+/// A sealed value is stored as one bytes column (ruling W3-12). Pending WP-37.
+impl sql.ToVal for Sealed
+impl sql.FromVal for Sealed
+impl sql.Param for Sealed
+
+// Extras added in wave 3 (ruling W3-12, P52; files under `pkg/vein/record/extras/`; bodies pending WP-37)
+/// `enums.blood`. Type attribute keys accepted by `@vein.record.Enum(...)`: `storage` is `"text"`
+/// (the variant names) or `"integer"` (their positions).
+pub struct EnumAttrs { pub storage: str = "text" }
+/// An app's payload-free enum stored in one column. The deriver also emits `sql.ToVal`,
+/// `sql.FromVal` and `sql.Param` for the enum. An enum with a payload is refused.
+@deriver(vein.record.derive_enum, attrs: vein.record.EnumAttrs)
+pub trait Enum {
+    fn to_text(x: Self) -> str
+    fn from_text(text: str) -> Option<Self>
+    fn to_int(x: Self) -> i64
+    fn from_int(n: i64) -> Option<Self>
+}
+pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan
+/// `bulk.blood`. Validates every draft, then inserts them all in one statement; one invalid
+/// draft fails `Invalid` and inserts nothing.
+pub fn insert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>) -> u64
+    needs { sql.Db, std.sys.Clock } fails { Error }
+/// As `insert_all`, but a row whose `unique_by` columns match an existing row updates it.
+pub fn upsert_all<T: Model + sql.Table, D: Draft + vein.model.Validate>(move drafts: Vec<D>, unique_by: [str]) -> u64
+    needs { sql.Db, std.sys.Clock } fails { Error }
+/// `through.blood`. Rows of `C` linked to owner `id` through the join table `J` that holds both
+/// columns: `owner_fk` names the owner, `target_fk` the row of `C`.
+pub fn has_many_through<C: sql.Table, J: sql.Table>(owner_fk: sql.Col<i64>, target_fk: sql.Col<i64>, id: i64) -> Relation<C>
+/// Rows of `C` whose owner is (`kind`, `id`), for an owner enum stored in two columns.
+pub fn has_many_as<C: sql.Table>(owner_kind: sql.Col<str>, owner_id: sql.Col<i64>, kind: str, id: i64) -> Relation<C>
+/// `times.blood` (ruling W3-21). Fails `SchemaMismatch { table, detail: "<column> stores a Time
+/// but is not an integer column" }` for `created_at`, `updated_at` and every other `Time` column
+/// of `T` whose database column is not integer-class; `<app> db check` calls it per model (Task 14).
+pub fn check_times<T: Model + sql.Table>() needs { sql.Db } fails { Error }
 ```
+
+Wave 3 (W3-12, W3-21; PF-25). The deprecated-accessor lint is a line comment
+`// vein:deprecated <reason>` directly above an accessor `fn`; `vein check` (WP-38a) reports every
+call site outside `gen/` as a warning that does not fail the check (Blood 0.0.23 has no deprecation
+attribute). W3-21 (WP-37): `Time.from_val` reads only integer values again, which retires W2-34's
+`.Text` reading; `check_times` is the Model-aware check W2-34 asked for, and the upstream request
+("a custom column type cannot declare its SQL type") is in `plans/upstream.md`. WP-37 adds
+recorded-SQL tests (both dialects) for `has_many_through` and `has_many_as`, and the payload-enum
+refusal is a `DerivePlan.Refuse` unit test (PF-25). The three `Sealed` impls and every extra are
+declared with pending bodies (Task 1b: Blood accepted pending impls, so no fallback).
 
 `vein.record` has no `http` dependency and no `http.Status` impl (design F15, F16).
 Generator-written companions per model (ordinary source, not derived): `T.create(move draft)`,
@@ -880,6 +949,10 @@ pub struct Config {
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
     pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
+    /// The health probe's path (Kamal's `/up`). Matched exactly, it is exempt from the host guard
+    /// and the TLS redirect and still answered with the security headers (ruling W3-26). The
+    /// field exists from wave 3 Task 1; the exemption arrives with WP-39 (Task 16).
+    pub health_path: str = "/up"
 }
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
 
@@ -1024,6 +1097,11 @@ pub struct ServeOptions {
     /// The arguments a parent passes to each child, followed by `--worker <n>`. A process with
     /// `workers` above 1 and no `worker` starts each child as its own binary with these.
     pub worker_args: Vec<str> = []
+    /// How often, in milliseconds, the server calls `http.Ticker.on_tick`; `.None` never calls it.
+    /// An app with live updates passes `.Some(100)`, so its `Site.Tick` pumps the cable into
+    /// `http.SseHub` (ruling W3-3; passed to `http.ServerConfig.tick_ms` by the private
+    /// `server_config_of`).
+    pub tick_ms: Option<u64> = .None
 }
 pub fn serve(options: ServeOptions, config: Config)
     needs { http.Exchange, http.Ticker, http.SseHub,
@@ -1160,8 +1238,7 @@ namespace vein.cache
 pub struct Config { pub max_entries: u64 = 10_000, pub key_prefix: str = "" }
 
 /// A byte cache. Operations never fail the caller: a backend error is logged and reads as a miss.
-/// WP-36 decides which `Store.Memory` guarantees are seam-level (for example a non-numeric value
-/// counting as 0 and saturating arithmetic in `increment`) and which are only that layer's.
+/// The seam-level guarantees every layer holds are listed below the block (ruling W3-13).
 pub service Store {
     fn read(key: str) -> Option<Vec<u8>>
     fn write(key: str, value: [u8], ttl: Option<std.time.Duration>)
@@ -1184,6 +1261,27 @@ pub fn write_as<T: bind.Pack>(key: str, value: T, ttl: Option<std.time.Duration>
 
 `vein.cache.db` also exposes `schema_sql(dialect: sql.Dialect) -> str`. It has no `Config`, because
 `Store.Db` takes no argument (WP-02 ruling).
+
+Seam-level guarantees (wave 3, ruling W3-13), held by every layer and checked by one conformance
+table run against `Store.Memory`, `Store.Db` and `Store.Redis` (scripted):
+
+- counts are ASCII decimal bytes;
+- `increment` on a missing key creates it at `by` with `ttl`; on a non-numeric value it counts it
+  as 0 and overwrites; arithmetic saturates at `i64` bounds;
+- a `ttl` of zero or less stores nothing and removes the key (write and increment-create alike);
+- every key is stored under the layer's prefix, for the layers that have one (`Store.Memory`'s
+  `key_prefix`, `Store.Redis`'s `prefix`); `Store.Db` takes no argument and stores keys as given,
+  so a `Store.Db` shared by two apps in one database shares keys (PF-8); the table's prefix rows
+  run only where a prefix exists;
+- no operation fails the caller: a backend error is logged at `Warn` on `vein.cache` and reads as
+  a miss, and `increment` answers `by`.
+
+`Store.Redis` implements `increment` with one `EVAL` script so it matches. The table is data in one
+place: a `pub` function in `vein.cache` (`pkg/vein/cache/conformance/guarantees.blood`, documented
+as conformance data for store layers) called by both adapters' tests (PF-9; if Blood refuses it,
+one copy per adapter generated from the same rows, recorded in WP-36's note). `vein.cache.redis`
+keeps a private `Wire` (`Wire.Live`/`Wire.Script`, as `vein.mail.smtp`'s; P71); `vein.cable.redis`
+keeps its own, since contracts 1 has no edge between them (PF-10).
 
 ## 15. `vein.assets`
 
@@ -1296,7 +1394,15 @@ pub struct Options {
     pub run_at: Option<std.time.Timestamp> = .None
     pub key: Option<str> = .None                    // de-duplication key
     pub max_attempts: u32 = 5
+    /// At most `limit` jobs with the same `key` are claimed at once (ruling W3-10).
+    pub concurrency: Option<Concurrency> = .None
 }
+/// A concurrency limit: jobs sharing `key` are claimed at most `limit` at a time. Unlike the
+/// de-duplication key, it holds jobs back instead of dropping them (ruling W3-10).
+pub struct Concurrency { pub key: str, pub limit: u32 = 1 }
+/// A job that failed for good, as `Queue.failed` lists it (ruling W3-10). `job` is the job's
+/// name, from its payload.
+pub struct Failed { pub id: Id, pub queue: str, pub job: str, pub attempts: u32, pub reason: str, pub failed_at: std.time.Timestamp }
 
 /// A stored job: the JSON of the app's job enum plus scheduling facts.
 pub struct Envelope { pub payload: str, pub options: Options }
@@ -1314,6 +1420,16 @@ pub service Queue {
     fn discard(claim: Claim, reason: str) fails { Error }
     fn extend(claim: Claim, lease: std.time.Duration) fails { Error }
     fn checkpoint(claim: Claim, cursor: [u8]) fails { Error }
+    // Wave 3 (ruling W3-10); pending WP-35 in `Queue.Db`, `Queue.Memory` and `Queue.Null`.
+    /// Up to `limit` failed jobs in id order, after `after`.
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error }
+    /// Makes failed job `id` ready now with its attempts at 0; `false` when no failed job has it.
+    fn revive(id: Id) -> bool fails { Error }
+    /// Deletes failed job `id`; `false` when no failed job has it (a ready or running job is
+    /// never removed).
+    fn remove(id: Id) -> bool fails { Error }
+    /// Deletes the failed jobs that failed more than `older_than` ago; answers how many.
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error }
 }
 pub layer Queue.Db: Queue needs { sql.Db }
 pub layer Queue.Memory: Queue, Queue.MemoryControl
@@ -1351,10 +1467,49 @@ pub fn Cursor.position(c: Cursor) -> Option<i64>
 pub fn Cursor.advance(mut c: Cursor, position: i64) needs { Queue } fails { Error }
 
 pub struct Recurring { pub name: str, pub cron: str, pub payload: str, pub options: Options }
-pub fn schedule(tasks: [Recurring]) needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
+/// How often the scheduler looks for due tasks, and how long it keeps failed jobs and its own
+/// run records before trimming them (ruling W3-10).
+@derive(Copy)
+pub struct ScheduleConfig {
+    pub poll: std.time.Duration = std.time.seconds(1)
+    pub failed_retention: std.time.Duration = std.time.seconds(2_592_000)    // 30 days
+    pub runs_retention: std.time.Duration = std.time.seconds(604_800)        // 7 days
+}
+/// Push each task's job when its cron time comes, until signalled. A fire time is pushed once
+/// across every scheduler sharing the database: the run is recorded in `vein_recurring_runs`
+/// (`task`, `fire_at`) before the push (ruling W3-10). Each pass also trims failed jobs and run
+/// records older than `config`'s retentions.
+pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
+    needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
+/// The tasks of `config/recurring.toml`: `[[task]]` tables with `name`, `cron`, `job`, `args`
+/// (an inline table), `queue` and `priority`; at most 1,000 tasks and 64 KiB (ruling W3-25).
+pub fn recurring_from_toml(text: str) -> Vec<Recurring> fails { Error }       // pending WP-35
+
+// The outbox (ruling W3-10; `pkg/vein/job/outbox/outbox.blood`; pending WP-35)
+// WP-35 declares: pub layer Queue.Outbox: Queue needs { sql.Db }
+/// A job waiting in the outbox: its row id and envelope.
+pub struct Outboxed { pub id: i64, pub envelope: Envelope }
+/// Up to `limit` outboxed jobs, oldest first.
+pub fn outbox_take(limit: u64) -> Vec<Outboxed> needs { sql.Db } fails { Error }
+/// Deletes the outbox rows `ids`, once their jobs are pushed.
+pub fn outbox_done(ids: [i64]) needs { sql.Db } fails { Error }
 
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
+
+Wave 3 (ruling W3-10). New tables `vein_recurring_runs (task TEXT, fire_at BIGINT, PRIMARY KEY
+(task, fire_at))` and `vein_job_outbox`; `vein_jobs` gains `concurrency_key TEXT NULL`,
+`concurrency_limit INTEGER NULL`. `schema_sql` carries them, so new apps get them through the
+generated initial migration's existing `vein.job.schema_sql` step (PF-4). Apps made by v0.1.0 to
+v0.3.0 add the two columns by hand: the v0.4.0 release notes give the two `ALTER TABLE` lines and
+`vein generate migration` (owner Q6, C17). `Queue.Outbox` stores each pushed job in
+`vein_job_outbox` inside the app's own transaction; `jobs relay` moves the rows to the real queue
+with `outbox_take` and `outbox_done`, reading the app's database and pushing into the queue's
+through a nested `provide` (probe S13 passed). A relay that stops between the push and
+`outbox_done` pushes that job again (at-least-once). `schedule`'s loop body is a private function
+(one pass at a given time) that tests call directly, including two schedulers against one database
+(PF-13). `ScheduleConfig` derives `Copy` (lint `unmarked_copy`), and `Queue.Db` carries the four
+new operations as pending bodies too (Task 1b rulings).
 
 Guarantees, stated exactly: at-least-once execution; no ordering guarantee between jobs beyond
 priority then id among ready jobs on one queue; a job runs under at most one valid claim at a
@@ -1369,6 +1524,9 @@ claim: 1,000 rows, each claimed exactly once).
 namespace vein.storage
 
 pub enum Error { NotFound, Io, TooLarge, Integrity, Unavailable { tool: str }, Timeout, Database(sql.Error), Signature(vein.crypto.Error) }
+/// Ruling W3-9 (pending WP-31): `NotFound` 404, `Signature(_)` 404 (a bad token reveals
+/// nothing), `TooLarge` 413, `Integrity` 422, `Unavailable { .. }` 503, `Timeout` 504, `Io` and
+/// `Database(_)` 500.
 impl http.Status for Error
 
 pub service Blobs {
@@ -1379,36 +1537,175 @@ pub service Blobs {
     fn exists(key: str) -> bool fails { Error }
     /// A URL the client can fetch directly, when the backend has one.
     fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error }
+    /// Where the browser sends a direct upload of `byte_size` bytes whose SHA-256 is `checksum`
+    /// (lowercase hex), valid for `expires_in` (ruling W3-29). `Blobs.Disk` and `Blobs.Memory`
+    /// answer `.None`, so `Files.disk_upload` is the target; `Blobs.S3` answers a presigned `PUT`
+    /// with a signed `x-amz-checksum-sha256` (base64 of the digest, PF-15).
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<UploadTarget> fails { Error }
 }
 pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs }
 pub layer Blobs.Memory: Blobs
 // vein.storage.s3: pub layer vein.storage.Blobs.S3(config: vein.storage.s3.Config): vein.storage.Blobs needs { http.Client, vein.crypto.Keys, std.sys.Clock }
+//   (Task 7 adds `std.Log` and whatever 0.0.23 needs for the capped back-off, and updates this line; PF-14)
 // vein.storage.s3.Config { pub endpoint: str, pub signing_region: str = "us-east-1", pub bucket: str,
 //     pub access_key_id: str, pub secret_access_key: std.Redacted<str>, pub path_style: bool = false }
 
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "vein_blobs")
 pub struct Blob { pub id: i64, pub key: str, pub filename: str, pub content_type: str, pub byte_size: i64, pub checksum: str, pub created_at: i64 }   // created_at: ns since the epoch, as std.time.Timestamp.ns
+// `checksum`: the lowercase hex SHA-256 of the bytes (ruling W3-7).
 
+/// Store `data` under a new key and record it. The stored type is `vein.mime.sniff(data)` when it
+/// answers; otherwise `content_type` only if it is `text/plain`, `text/csv`,
+/// `application/octet-stream`, `application/pdf` or `application/zip`, else
+/// `application/octet-stream` (ruling W3-8).
 pub fn store(filename: str, content_type: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 pub fn attach(record: str, record_id: i64, name: str, blob: Blob) needs { sql.Db, std.sys.Clock } fails { Error }
 pub fn attached(record: str, record_id: i64, name: str) -> Vec<Blob> needs { sql.Db } fails { Error }
 pub fn detach(record: str, record_id: i64, name: str) needs { sql.Db } fails { Error }
 pub fn purge(blob: Blob) needs { Blobs, sql.Db } fails { Error }
-pub fn signed_path(blob: Blob, expires_in: std.time.Duration) -> str needs { vein.crypto.Keys }
+/// A signed path under `FILES_PATH` that `Files.show` serves until `expires_in` from now (the
+/// clock turns it into `SignOptions.expires_at`, ruling W3-7).
+pub fn signed_path(blob: Blob, expires_in: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock }
 
 pub struct Variant { pub width: u32 = 0, pub height: u32 = 0, pub fit: Fit = .Limit, pub format: str = "" }
 @derive(Copy, Eq, Show) pub enum Fit { Limit, Fill, Pad }
 pub fn variant(blob: Blob, spec: Variant) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 
-pub service Previewer { fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error } }
-pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
-pub layer Previewer.None: Previewer
+// `media/previewer.blood` (ruling W3-7; `analyze` and `preview` pending WP-32)
+/// What analysis learned about a file: its size in pixels and, for a video, its length. Zero
+/// means unknown.
+@derive(Copy)
+pub struct Metadata { pub width: u32 = 0, pub height: u32 = 0, pub duration_ms: u64 = 0 }
+/// Produces a still image for a video or a PDF, and analyses a file.
+pub service Previewer {
+    fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error }
+    fn analyze(data: [u8], content_type: str) -> Metadata fails { Error }
+}
+pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock }   // declared by WP-32
+pub layer Previewer.None: Previewer       // `still` and `analyze` fail `Unavailable { tool: "none" }`
+/// The size and length of `blob`: an image is probed, a video or PDF goes to `Previewer`.
+pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error }
+/// A still image of a video or PDF `blob`, as the variant `spec` describes, made through
+/// `Previewer` and stored on first request.
+pub fn preview(blob: Blob, spec: Variant) -> Blob
+    needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 
-/// The `@derive(http.Api)` service that serves blobs by signed path; the app mounts it.
-pub service Files { ... }                         // frozen as `pub service Files {}`; operations in WP-31
+// `files.blood` (rulings W3-7, W3-8; operations pending WP-31 and, for the uploads, WP-31b)
+/// The path the app mounts `Files` at.
+pub const FILES_PATH: str = "/vein/files"
+/// Serves blobs by signed path and accepts direct uploads; the app mounts it at `FILES_PATH` in
+/// `Site.Web`, so CSRF and the session apply to `direct_upload` (PF-6).
+/// WP-31 declares `pub layer Files.Live: Files needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }`.
+@derive(http.Api)
+pub service Files {
+    /// The bytes of the blob a `signed_path` token names. A bad or expired token answers 404.
+    @http.get(path: "/{token}/{filename}")
+    @http.request(req)
+    fn show(token: str, filename: str, req: http.Request) -> http.Response
+    /// A redirect to the backend's own URL for the blob (`Blobs.url`), or to `show` when it has none.
+    @http.get(path: "/redirect/{token}/{filename}")
+    fn redirect(token: str, filename: str) -> http.Response
+    /// Step 1 of a direct upload (W3-29): records the blob and answers its key, signed id and
+    /// upload target as JSON. `byte_size` 0 answers 422, over 100 MiB 413 (PF-28).
+    @http.post(path: "/direct_uploads")
+    @http.request(req)
+    fn direct_upload(req: http.Request) -> http.Response
+    /// The upload target of `Blobs.Disk` and `Blobs.Memory` (W3-29): the bytes of the blob the
+    /// token names, checked against its size and checksum (422 when they differ).
+    @http.put(path: "/disk/{token}")
+    @http.request(req)
+    fn disk_upload(token: str, req: http.Request) -> http.Response
+}
+
+// `uploads.blood` (ruling W3-29; owned by WP-31b, Task 19, PF-1, PF-2)
+/// Where a form's file field points the upload script: the app passes
+/// `("data-direct-upload-url", DIRECT_UPLOADS_PATH)` in the field's attributes.
+pub const DIRECT_UPLOADS_PATH: str = "/vein/files/direct_uploads"
+/// Where and how the browser sends a file's bytes: `PUT` the raw bytes with `headers`, or `POST`
+/// a `multipart/form-data` body of `fields` then `file`.
+pub struct UploadTarget { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub fields: Vec<(str, str)> }
+/// The blob a form's signed id names (purpose `vein.storage.direct`, valid for one hour). A
+/// forged, expired or foreign signed id fails, so nothing is attached.
+pub fn blob_from_signed(signed_id: str) -> Blob needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { Error }   // pending WP-31 (31b)
+
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
+
+`Files.show` always sends `X-Content-Type-Options: nosniff`, and `Content-Disposition: inline` only
+for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`; everything else,
+every `text/*`, `image/svg+xml` and HTML included, is an `attachment` (ruling W3-8). `Files` is
+mounted in `Site.Web`, not answered in `Site.Root`; `Site.Root.check_head` only chooses the body
+plan (`Spool` up to 100 MiB for `PUT /vein/files/disk/{token}`, the default otherwise; PF-6).
+Task 1b declared `Files` with `@derive(http.Api)` and no layer, and Blood accepted it, so no
+fallback was needed. Every storage URL a view writes (`signed_path`, variant paths) goes through a
+URL hole of the gate; their values are relative paths of `[A-Za-z0-9._%/?=-]` with no `&`, `,` or
+white space, so every token of a `srcset` passes (W3-32).
+
+`Previewer.Tools` (WP-32, rulings W3-19 and W3-19a): it looks each of `ffmpeg`, `ffprobe` and
+`pdftoppm` up itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` (that order),
+runs it by absolute path with `env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"])`
+(no `*_MASTER_KEY`), `timeout_ns` 30 s, stdout to a file in a fresh folder under
+`std.sys.temp_dir()` (`Stream.File`), an output cap of 20 MiB on every file a tool writes and on
+captured stdout (PF-17), the folder removed afterwards; a tool not found fails
+`Unavailable { tool: "<name>" }`, and a failed run's output file is never read. `std.sys.Command`
+resolves a bare program name on the parent's `PATH`, not `env`'s (Task 1a probe; `plans/upstream.md`
+"Command PATH"). Package tests drive it through a private `Tool` service (`Tool.Live`,
+`Tool.Script`), as P71.
+
+`Blobs.S3` (WP-33, ruling W3-14) signs with AWS Signature V4 through `vein.crypto.Keys.mac_with`
+(the derived signing key chain), hashes payloads with `std.crypto.sha256`, sends
+`x-amz-content-sha256` with the payload hash on `PUT` and `UNSIGNED-PAYLOAD` on presigned `GET`
+URLs; it retries only `500`, `502`, `503`, `504` and transport timeouts, at most 3 attempts with
+capped back-off from `schedule`.
+
+### Direct uploads v1
+
+Vein's own protocol (ruling W3-29; owner Q2). The script is `pkg/vein/storage/js/vein_upload.js`
+(WP-31b, Task 19), written into full apps as `assets/vein/upload.js` and pinned `vein/upload`.
+
+1. The script finds `input[type=file][data-direct-upload-url]` (the app passes
+   `("data-direct-upload-url", vein.storage.DIRECT_UPLOADS_PATH)` in the field's attributes). On
+   form submit it holds the submit, and per file computes SHA-256 with `crypto.subtle.digest` and
+   sends `POST <url>` with JSON `{"filename","content_type","byte_size","checksum"}` and the
+   `X-CSRF-Token` header from `<meta name="csrf-token">` (sent only when the URL is same-origin).
+2. The reply is `{"key":K,"signed_id":T,"upload":{"method":"PUT"|"POST","url":U,"headers":{…},"fields":{…}}}`:
+   `PUT` sends the raw bytes with `headers`; `POST` sends `multipart/form-data` with `fields`
+   then `file` (an S3-style form). The script uploads with `XMLHttpRequest` (fetch has no upload
+   progress) and never adds the CSRF header to a cross-origin `U`.
+3. On success it adds `<input type="hidden" name=<the file input's name> value=T>`, disables the
+   file input, and submits the form. Events on the input, bubbling, `CustomEvent` with `detail`:
+   `vein:upload:start {file}`, `vein:upload:progress {file, loaded, total}`,
+   `vein:upload:end {file, key, signed_id}`, `vein:upload:error {file, status, message}`; an error
+   re-enables the submit and does not submit.
+
+The blob key is reported in `vein:upload:end`; the server accepts only the signed id
+(`blob_from_signed`, purpose `vein.storage.direct`, 1 hour). The blob row is created at step 1;
+an upload never finished leaves an orphan row and no bytes (clean-up is WP-43's). `direct_upload`
+answers 422 for `byte_size` 0 and 413 over 100 MiB (PF-28). `data-direct-upload-url` is not a URL
+position for the gate, so the app passes the constant and Vein never writes a request value there
+(W3-32).
+
+The lists the script must agree with are `tools/vein-check/js.blood`'s constants (rule
+`JsProtocol`, W3-30), copied here:
+
+| Constant | Values |
+|---|---|
+| `UPLOAD_REQUEST_KEYS` | `filename`, `content_type`, `byte_size`, `checksum` |
+| `UPLOAD_REPLY_KEYS` | `key`, `signed_id`, `upload`, `method`, `url`, `headers`, `fields` |
+| `UPLOAD_DETAIL_KEYS` | `file`, `loaded`, `total`, `key`, `signed_id`, `status`, `message` |
+| `UPLOAD_EVENTS` | `vein:upload:start`, `vein:upload:progress`, `vein:upload:end`, `vein:upload:error` |
+| `UPLOAD_TEXTS` | `data-direct-upload-url`, `csrf-token`, `X-CSRF-Token` |
+| budget | 6,144 bytes (`allowed_scripts`) |
+
+How `JsProtocol` reads the script (Task 1b ruling 8): every `vein:upload:*` name is an event of the
+list and every event appears; every lowercase snake_case name is a protocol key (JavaScript is
+camelCase, so a misspelt key is caught); every request, reply and detail key appears as a whole
+word; the three texts appear; every non-comment line naming `X-CSRF-Token` has `location.origin`
+on it or within the 5 lines above (so the header name sits on a line inside the same-origin
+branch, with no `const` alias). The script's form and style are W3-27 (`JsStyle`; contracts 20,
+"Vein-authored scripts").
 
 ## 20. `vein.cable`
 
@@ -1431,23 +1728,78 @@ pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock }
 // vein.cable.redis.Config { pub url: std.Redacted<str> = std.Redacted.new("redis://127.0.0.1:6379"), pub prefix: str = "vein:cable:" }
 //   (`url` may embed a password; ruling P33)
 
+// What this process's streams listen to (ruling W3-4; `listeners.blood`). `answer` runs in the
+// app's `Site.Root` and `pump` in its `Site.Tick`; `http.SseHub` cannot list its topics, so the
+// cable keeps this registry for the tick to read.
+/// The topics each open stream listens to, and the streams that asked to resume a topic.
+pub service Listeners {
+    /// Records that `conn` listens to `topic`, resuming after the cursor `after` when the client
+    /// sent `Last-Event-ID`. `false` when a limit of `ListenerLimits` refuses it.
+    fn watch(conn: http.ConnId, topic: str, after: Option<u64>) -> bool
+    /// Forgets every topic `conn` listens to.
+    fn unwatch_all(conn: http.ConnId)
+    /// Every topic some stream listens to.
+    fn topics() -> Vec<str>
+    /// Connections that asked to resume `topic` after a cursor (`Last-Event-ID`); cleared when read.
+    fn backlog(topic: str) -> Vec<(http.ConnId, u64)>
+}
+/// The limits of a listener registry: topics in all, and topics per connection.
+@derive(Copy)
+pub struct ListenerLimits { pub max_topics: u64 = 10_000, pub max_topics_per_conn: u64 = 32 }
+// WP-34a declares: pub layer Listeners.Memory(limits: ListenerLimits): Listeners
+
 // The cable's part of the app's root `http.Exchange` (`Site.Root`, design 7; ruling S4).
+/// The path the stream routes answer under; a page subscribes with
+/// `STREAM_PATH?s=<signed_stream(name)>` (`stream_path`, ruling W3-4).
+pub const STREAM_PATH: str = "/vein/cable/stream"
 /// Registers the stream routes on the root exchange's router.
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
-/// The outcome for a stream route: an SSE stream subscribed in `http.SseHub`; `None` otherwise.
+/// The outcome for a stream route: an SSE stream subscribed in `http.SseHub` for the topic the
+/// signed stream name carries, and recorded in `Listeners`. A bad token answers 404 and
+/// subscribes nothing (ruling W3-5). `None` for any other route.
 pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
-    needs { http.SseHub, vein.crypto.Keys }
-/// Forgets the subscriptions of a stream that closed (from `Exchange.on_close`).
-pub fn forget(meta: http.RequestMeta) needs { http.SseHub }
+    needs { http.SseHub, vein.crypto.Keys, Listeners }
+/// Forgets the subscriptions of a stream that closed (from `Exchange.on_close`), in
+/// `http.SseHub` and in `Listeners`.
+pub fn forget(meta: http.RequestMeta) needs { http.SseHub, Listeners }
 /// The read position of each listened topic, kept by the app's `Site.Tick` between pumps.
 pub struct Cursors { priv ... }
 pub fn Cursors.new() -> Cursors
+/// The signed stream name a client subscribes with: `<base64url(name)>--<hex mac>`, made with
+/// `Keys.mac` under the purpose `vein.cable.stream`, with no expiry (ruling W3-5).
 pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys }
-/// Called from the server tick (`http.Ticker.on_tick`): move new messages for listened topics to
-/// connected clients through `http.SseHub`. Never waits.
-pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, std.Log }
+/// The path a page subscribes to stream `name` with: `STREAM_PATH?s=<signed_stream(name)>`
+/// (ruling W3-4).
+pub fn stream_path(name: str) -> str needs { vein.crypto.Keys }
+/// Called from the server tick (`http.Ticker.on_tick`): moves new messages for the topics
+/// `Listeners` holds to the connected clients through `http.SseHub`, serving each
+/// `Listeners.backlog` first. Never waits.
+pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, Listeners, std.Log }
 pub fn schema_sql(dialect: sql.Dialect) -> str
 ```
+
+Wave 3 (rulings W3-4, W3-5, W3-6). Every function above is pending WP-34 (34a, Task 2) except
+`Cursors.new`; the layers `PubSub.Memory`, `PubSub.Db` and `Listeners.Memory` are declared by
+WP-34a. A stream token is checked with `Keys.mac_matches` (constant time, rotation): a token that
+is forged, truncated, signed for another purpose or another name, or longer than 4 KiB answers 404
+and subscribes nothing in `Listeners` or the hub (Review Focus 1). `vein.crypto.verify` is not
+used: it needs `std.sys.Clock`, which `answer` does not have, and stream names are long-lived page
+attributes (Turbo's model), so a leaked page keeps its subscription until the key rotates.
+`SseHub.publish` writes every `\n` in `data` as a new `data:` line and ends the frame with a blank
+line (Task 1a probe), so a multi-line Turbo Stream goes out as one frame's `data` unescaped. The
+tick runs only when `ServeOptions.tick_ms` is set (W3-3; Task 1a probe: 0 ticks in 800 ms with
+`.None`, 9 with `.Some(100)`).
+
+`PubSub.Db` (W3-6): table `vein_cable_messages (id <autoincrement key>, topic TEXT NOT NULL,
+payload BYTES NOT NULL, created_at BIGINT NOT NULL)`, index `(topic, id)`; `poll` reads at most
+100 rows after the cursor; `head` is the highest id; retention 24 h, trimmed in batches of 500 on
+every 100th publish; a payload over 64 KiB fails `TooLarge`. Guarantee: best-effort; on PostgreSQL
+concurrent publishers may commit ids out of order, so a reader may miss a message (use `PubSub.Pg`
+there). Task 2 writes `PubSub.Db`'s store and read steps as two `pub fn`s in `vein.cable` (names
+and signatures its choice, in its note; the lead adds them here at merge), and Task 11's
+`PubSub.Pg` calls them instead of copying SQL (PF-11). Task 11 gives `PubSub.Pg` the `needs` it
+really uses (for example `sql.pg.Pool` for the listening lease) and updates the comment line above
+(PF-12).
 
 Guarantees: best-effort fan-out; a subscriber that reconnects resumes from its cursor within the
 retention window (`PubSub.Db`), otherwise it starts from now. No delivery guarantee to a
@@ -1457,6 +1809,107 @@ The streams are not a mounted `@derive(http.Api)` service: an `http.App` answers
 response and cannot hold a stream open (ruling S4). The WebSocket endpoint (wave 3) uses the
 same root: `Outcome.Upgrade` answers `101` and `Exchange.on_upgrade` hands the detached
 connection to the cable.
+
+### WebSocket endpoint (W3-17; applied by Task 13)
+
+Spike S12 passed (22 of 22 recorded runs; `tools/vein-upstream/spikes/websocket/README.md`), so
+WebSocket channels stay in version 1 and W3-31 is not applied. Task 13 (WP-34b) adds this seam
+and the wire protocol below; until it merges they are not in the code.
+
+```blood
+pub const SOCKET_PATH: str = "/vein/cable/socket"
+pub service Sockets { ... }      // adopt, read, write, close; layer Sockets.Memory(limits: SocketLimits)
+pub fn upgrade(meta, req, allowed_origins: [str]) -> Option<http.Outcome>
+pub fn adopt(move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { Sockets }
+pub fn pump_sockets(mut cursors: Cursors, receive: (Incoming) -> Vec<Outgoing> from { receive } fails E)
+    needs { Sockets, PubSub, std.sys.Net, std.sys.Clock, std.Log } fails { E }
+pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys }
+```
+
+Contracts 23 gains `app/channels.blood` with `// vein:channels` and `// vein:channel-arms`. What
+S12 established for Task 13: the tick reads each adopted socket with one
+`std.sys.Net.recv_upto(fd, mut buf, n)` on a descriptor made non-blocking with
+`std.sys.Net.set_nonblocking(fd, true)`; `WouldBlock` is matched as
+`std.sys.IoError { kind: .WouldBlock, .. }`. `std.sys.Net.send` on a non-blocking socket can fail
+`WouldBlock` after a partial write without saying how much went out, so writes use
+`std.sys.Net.send_from(fd, tx, from) -> u64` with a per-socket outgoing queue. A message waits up
+to one tick before it is read (generated apps tick every 100 ms). A subscription is authorised by
+the identity token (`t`) and the channel's own `subscribed` function; the subscribe frame carries
+no stream token (PF-20). A foreign `Origin` answers 403 and does not upgrade; a frame over the
+limit closes with 1009; a socket whose outgoing queue passes its limit is closed (Review Focus 6).
+Package tests run over an in-process connection service with a scripted layer; the loopback
+`http.WsConn` run is a recorded integration run (PF-21).
+
+### Cable wire protocol v1 (W3-28; applied by Task 13)
+
+Vein's own protocol (owner Q1). WebSocket subprotocol `vein-cable-v1`; every frame is one UTF-8
+JSON object of at most 64 KiB with an `op` field.
+
+- Client to server: `{"op":"subscribe","id":S,"channel":C,"params":{…}}`,
+  `{"op":"unsubscribe","id":S}`, `{"op":"message","id":S,"data":{…}}`, `{"op":"pong"}`.
+- Server to client: `{"op":"welcome"}`, `{"op":"confirm","id":S}`,
+  `{"op":"reject","id":S,"reason":R}`, `{"op":"message","id":S,"data":{…}}`, `{"op":"ping"}`
+  (every 3 s), `{"op":"close","reason":R,"reconnect":B}`.
+- `S` is a client-chosen id of 1 to 64 bytes `[A-Za-z0-9_-]`; `C` matches
+  `[A-Za-z][A-Za-z0-9_]{0,63}`; at most 32 subscriptions per socket.
+- The identity token (`signed_identity`) travels as the `t` query parameter of the socket URL,
+  read by the script from `<meta name="vein-cable-token">`.
+- Client behaviour: reconnect after a close or error with back-off 0.5 s doubling to 30 s with
+  ±20 % jitter, reset after `welcome`; a socket with no `ping` for 10 s is treated as dead; every
+  live subscription is re-sent after `welcome`; `reconnect: false` stops it.
+- Unknown `op` from either side: the server closes with 1003, the client ignores it.
+
+The script is `pkg/vein/cable/js/vein_cable.js` (WP-34b, Task 13), written into full apps as
+`assets/vein/cable.js` and pinned `vein/cable`. The lists it must agree with are
+`tools/vein-check/js.blood`'s constants (rule `JsProtocol`, W3-30), copied here:
+
+| Constant | Values |
+|---|---|
+| `CABLE_CLIENT_OPS` | `subscribe`, `unsubscribe`, `message`, `pong` |
+| `CABLE_SERVER_OPS` | `welcome`, `confirm`, `reject`, `message`, `ping`, `close` |
+| `CABLE_KEYS` | `op`, `id`, `channel`, `params`, `data`, `reason`, `reconnect` |
+| `CABLE_TEXTS` | `vein-cable-v1`, `vein-cable-token` |
+| budget | 8,192 bytes (`allowed_scripts`) |
+
+How `JsProtocol` reads the script (Task 1b ruling 7, review round 1): an op is the string after one
+of `op:`, `"op":`, `'op':`, `op ===`, `op !==`, `op ==`, `op !=` or `case` (so `switch` is used
+only on `op`); every op found is in the lists; every client op must be sent; server ops are not
+required; `vein-cable-v1` and `vein-cable-token` must appear; comment lines (`//`, `/*`, `*`) are
+skipped.
+
+### Vein-authored scripts (W3-22, W3-27, W3-30)
+
+The only Vein-authored JavaScript is `pkg/vein/cable/js/vein_cable.js` (WP-34b) and
+`pkg/vein/storage/js/vein_upload.js` (WP-31b), each with `js/SHA256SUMS` and `js/README.md`
+(purpose, protocol pointer to these contracts, size budget, how it is checked). Embedded per W3-15
+(`pkg/vein/gen/generators/scripts/vein_cable.blood`, `vein_upload.blood`, written by
+`tools/vein-embed`). **Form:** one ES2017 module each, no dependencies, no build step, not
+minified, readable source with a header comment naming the contracts section; exports only
+(`vein_cable.js`: `createConsumer(url)`; `vein_upload.js`: `start(root = document)`, which also
+runs on import). **Budget:** `vein_cable.js` at most 8 KiB, `vein_upload.js` at most 6 KiB (bytes,
+as committed).
+
+`tools/vein-check` rules (Task 1b), which pass vacuously until each script exists:
+
+- `ScriptPlace`: a `.js` file under `pkg/`, `apps/` or `tools/` other than the two paths above.
+  An example app's own `assets/application.js` is the app's code (Q9) and is not covered.
+- `JsStyle` (W3-27): ASCII only, LF endings, final newline, no tab, no trailing space, two-space
+  indentation (a line whose first non-space byte is `*` may sit one space in, for block-comment
+  star lines), at most 100 columns, the size budget, and none of `FORBIDDEN_JS`: `eval(`,
+  `new Function`, `Function(`, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`,
+  `import(`, `setTimeout("`, `setInterval("` (a token that starts with a letter counts only after a
+  byte that does not continue a name).
+- `JsProtocol` (W3-30): the agreement checks above.
+- `Checksum`: each existing script's line in its folder's `SHA256SUMS`.
+- `ScriptOwner` (PF-5): the per-file owners of `pkg/vein/gen/generators/scripts/` in
+  `plans/wp_map.yml` (`files.blood`, `hotwire.blood` WP-30; `vein_upload.blood` WP-31;
+  `vein_cable.blood` WP-34).
+
+Fixtures for these rules are in-memory strings in the test source, never `.js` files (PF-24).
+Behaviour is tested without a browser (W3-30, owner Q5 (a)): the protocol is data in
+`pkg/vein/cable/conformance/protocol_tests.blood` and `pkg/vein/storage/conformance/uploads_tests.blood`,
+run against the real server code; a transcript test in Blood replays the exact sequence the script
+sends; the checkpoint's manual browser check (Task 17, recorded) covers the rest.
 
 ## 21. `vein.testing`
 
@@ -1511,7 +1964,7 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.3.0"         // wave 2d (H3); 0.2.0 before
+pub const VEIN_VERSION: str = "0.4.0"         // wave 3 (W3-1); 0.3.0 in wave 2d (H3)
 pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
@@ -1564,6 +2017,36 @@ views return `html.Html`, and its layout template takes `content: html.Html`. Ge
 write through `vein.html` (section 27), never a bare `html"..."`. An `--api` app gets no `html`
 dependency. `package_graph()` adds `html` to the rows section 1 gives it.
 
+**Scripts in the binary (wave 3, rulings W3-15, PF-5).** `pkg/vein/gen/generators/scripts/`
+holds one embedded file per script, each owned by the task that owns the script: `hotwire.blood`
+(WP-30b: `priv const` byte strings for Turbo, Stimulus and both licences), `vein_cable.blood`
+(WP-34b) and `vein_upload.blood` (WP-31b), each written by the Blood program `tools/vein-embed`
+(WP-30b creates it; kept in the repository; `blood run vein_embed.main -- <source> <namespace const> <out>`);
+they hold constants only. The registry `pub fn script_files(names: [str]) -> Vec<File>` lives in
+`scripts/files.blood` (WP-30b; Tasks 19 and 13 also modify it and
+`tools/vein-check/scripts_tests.blood`). Paths in apps: `assets/vendor/turbo.js`,
+`assets/vendor/stimulus.js`, `assets/vendor/LICENSE-turbo`, `assets/vendor/LICENSE-stimulus`,
+`assets/vein/cable.js`, `assets/vein/upload.js`. A test in `tools/vein-check` asserts the SHA-256
+of each embedded script equals its line in `vendor/hotwire/SHA256SUMS` or in the owning package's
+`js/SHA256SUMS`. The constants live in `vein.gen` because `veincli` depends on neither
+`vein.turbo`, `vein.cable` nor `vein.storage` (section 1).
+
+**Full apps in wave 3 (rulings W3-16, W3-18; owner Q4, Q9).** Generated full apps get live updates
+and files by default: `Site.Root`, `Site.Tick`, `http.SseHub.Memory`, `vein.cable.PubSub.Db`,
+`vein.cable.Listeners.Memory`, `tick_ms: .Some(100)`; `vein.storage.Blobs.Disk("storage")` and
+`Files` mounted at `FILES_PATH` in `Site.Web` (PF-6); dependencies `vein.cable`, `vein.turbo`,
+`vein.storage`; the initial migration creates the cable and storage tables from their
+`schema_sql` (the job tables come through the existing `vein.job.schema_sql` step, PF-4);
+`config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus` (Task 12), `vein/upload`
+(Task 19) and `vein/cable` (Task 13); `assets/application.js` holds the import lines,
+`Application.start()` and (Task 19) `import "vein/upload"`. `--api` apps are unchanged. The
+generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
+`// vein:layers` inside that `provide`; `Jobs` no longer derives `Copy` (W3-18). `channel` is
+written by Task 13 (`generators/channel.blood`, created there; today the `channel` arm is a
+pending body in `features.blood`, PF-0). Generated app code uses program-constant purposes it
+writes itself (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never an interpolated
+purpose (PF-22).
+
 **`api_only` (ruling P91).** The `vein` tool passes `true` to `resource` and `scaffold` when the
 app's `package.blood` has no `vein.view` dependency: JSON actions only, no templates.
 
@@ -1584,8 +2067,9 @@ same, because only a root package's `main` may provide `std.sys.Host`.
 | `app/jobs.blood` | `// vein:jobs`, `// vein:job-arms` | job, mailer |
 | `app/mailers/previews.blood` | `// vein:previews` | mailer |
 | `db/migrations.blood` | `// vein:migrations` | model, resource, scaffold, migration |
-| `main.blood` | `// vein:layers` | generators that add an app-lifetime service |
+| `main.blood` | `// vein:layers` | generators that add an app-lifetime service; from wave 3 it sits inside the one `provide` around the whole command `match` (W3-18, Task 14) |
 | `package.blood` | `// vein:deps`, `// vein:grants` | generators that add a package |
+| `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; applied by Task 13) |
 
 ## 24. Log targets
 
@@ -1601,21 +2085,23 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
-| `vein.storage` | Info | `op`, `key`, `bytes` |
-| `vein.cable` | Debug | `op`, `topic`, `count` |
+| `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes` |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
 | `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b) |
 
 Recipient addresses, parameter values matching the filter list, and secrets never appear in
-any field.
+any field. Wave 3 (Global Constraints): secrets, tokens, signed ids, stream names' signatures,
+blob keys' tokens, S3 keys, Redis passwords, cookie values and recipient addresses never appear
+in an error value, a log field or a message.
 
 ## 25. Upstream APIs Vein relies on
 
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
 `tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
@@ -1645,6 +2131,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
 | service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (user `veincli`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
 | `html` (wave 2d) | The markup type: `Html` (`raw_trusted`, `empty`, `concat`, `into_str`, `as_str`) — users `vein.html`, `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.turbo`, `vein.view`; the engine behind the `vein.html` gate (section 5): `Render`, `begin`, `Interpolator` (`lit`, `val`, `finish_strict`), `Error`, `decode_entities_in`, `DecodeContext` (user `vein.html`); `escape_text`, `escape_attr` (`vein.view`); `each`, `when`, the replacements for the removed `vein.html.join` and `when` (ruling H7; named by `vein.html`'s contract tests). Upstream items Vein's tests name only to probe the gate (`Url`, `Attrs`, `attr`, `Css`, `Js`, `Style`, `Srcset`, `is_safe_url`) are not tracked: a removal fails those tests to compile, and none is part of a Vein signature |
+| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw`, `http.WsConn.connect` (Task 13); `image.decode`, `image.probe`, `image.Image`, `image.Header`, `std.sys.Process.run_status` (Task 9) |
 | `schedule`, `image`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 
