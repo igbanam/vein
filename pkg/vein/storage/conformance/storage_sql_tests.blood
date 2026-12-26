@@ -1,0 +1,123 @@
+namespace vein.storage
+
+// The statements `store`, `attach`, `attached`, `detach`, `purge` and `Files.show`'s lookup send,
+// per dialect, recorded once from a first run (listed in plans/wp/WP-31.md). A change to a
+// statement fails these tests. Every value travels as a bound parameter.
+
+/// One statement as the recorder saw it.
+priv struct Sent {
+    priv text: str
+    priv params: Vec<sql.Val>
+}
+
+priv fn sample() -> Blob {
+    Blob { id: 7, key: "abcdefghijklmnopqrstuvwxyz01", filename: "a.png", content_type: "image/png", byte_size: 3, checksum: "c", created_at: 0 }
+}
+
+/// Every statement sent by store, attach, attached, detach, load_blob and purge, in that order.
+priv fn sent_by_each_operation(dialect: sql.Dialect) -> Vec<Sent> {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Blobs.Memory, sql.Recorder(dialect) } {
+        let _ = try store("a.png", "image/png", [1, 2, 3])
+        let _ = try attach("posts", 7, "cover", sample())
+        let _ = try attached("posts", 7, "cover")
+        let _ = try detach("posts", 7, "cover")
+        let _ = try load_blob(7)
+        let _ = try purge(sample())
+        let out: Vec<Sent> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .Exec { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .Query { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxReturning { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxExec { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxQuery { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+priv fn texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sent_by_each_operation(dialect) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+priv fn sqlite_statements() -> Vec<str> {
+    [
+        "INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_attachments a JOIN vein_blobs b ON b.id = a.blob_id WHERE a.record = ? AND a.record_id = ? AND a.name = ? ORDER BY a.id",
+        "DELETE FROM vein_attachments WHERE record = ? AND record_id = ? AND name = ?",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = ? ORDER BY v.id",
+        "DELETE FROM vein_variant_records WHERE blob_id = ? OR variant_id = ?",
+        "DELETE FROM vein_attachments WHERE blob_id = ?",
+        "DELETE FROM vein_blobs WHERE id = ? RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
+    ]
+}
+
+priv fn postgres_statements() -> Vec<str> {
+    [
+        "INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_attachments a JOIN vein_blobs b ON b.id = a.blob_id WHERE a.record = $1 AND a.record_id = $2 AND a.name = $3 ORDER BY a.id",
+        "DELETE FROM vein_attachments WHERE record = $1 AND record_id = $2 AND name = $3",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = $1 ORDER BY v.id",
+        "DELETE FROM vein_variant_records WHERE blob_id = $1 OR variant_id = $2",
+        "DELETE FROM vein_attachments WHERE blob_id = $1",
+        "DELETE FROM vein_blobs WHERE id = $1 RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
+    ]
+}
+
+test "the storage statements are pinned for sqlite" {
+    assert texts(.Sqlite) == sqlite_statements()
+}
+
+test "the storage statements are pinned for postgres" {
+    assert texts(.Postgres) == postgres_statements()
+}
+
+test "attach binds every value it writes" {
+    let sent = sent_by_each_operation(.Sqlite)
+    let attach = sent.get_cloned(1) ?? Sent { text: "", params: [] }
+    assert attach.params == [sql.Val.Text("posts"), sql.Val.Int(7), sql.Val.Text("cover"), sql.Val.Int(7), sql.Val.Int(0)]
+}
+
+test "store binds the key, name, type, size, checksum and time" {
+    let sent = sent_by_each_operation(.Postgres)
+    let insert = sent.get_cloned(0) ?? Sent { text: "", params: [] }
+    assert insert.params.len() == 6
+    assert insert.params.get_cloned(1) == .Some(sql.Val.Text("a.png"))
+    assert insert.params.get_cloned(2) == .Some(sql.Val.Text("application/octet-stream"))
+    assert insert.params.get_cloned(3) == .Some(sql.Val.Int(3))
+}
+
+test "purge deletes its rows inside one write transaction" {
+    for dialect in [sql.Dialect.Sqlite, sql.Dialect.Postgres] {
+        provide { Blobs.Memory, sql.Recorder(dialect) } {
+            let _ = try purge(sample())
+            let begun: u64 = 0
+            let committed: u64 = 0
+            let outside: u64 = 0
+            for call in sql.RecorderCtrl.calls() {
+                match call {
+                    .Begin { .. } => begun += 1,
+                    .Commit { .. } => committed += 1,
+                    .Exec { .. } => outside += 1,
+                    .Query { .. } => outside += 1,
+                    .Returning { .. } => outside += 1,
+                    _ => {},
+                }
+            }
+            assert begun == 1
+            assert committed == 1
+            assert outside == 0
+        }
+    }
+}
