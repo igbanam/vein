@@ -2128,10 +2128,10 @@ response and cannot hold a stream open (ruling S4). The WebSocket endpoint (wave
 same root: `Outcome.Upgrade` answers `101` and `Exchange.on_upgrade` hands the detached
 connection to the cable.
 
-### WebSocket endpoint (W3-17; applied by Task 13)
+### WebSocket endpoint (W3-17)
 
 Spike S12 passed (22 of 22 recorded runs; `tools/vein-upstream/spikes/websocket/README.md`), so
-WebSocket channels stay in version 1 and W3-31 is not applied. Task 13 (WP-34b) added this seam
+WebSocket channels stay in version 1 and W3-31 is not applied. WP-34b (Task 13) built this seam
 and the wire protocol below (as built; `sockets.blood`, `upgrade.blood`, `identity.blood`,
 `wire.blood`, `frames.blood`, `protocol.blood`).
 
@@ -2142,8 +2142,10 @@ pub struct SocketLimits {
     pub max_sockets: u64 = 1_024          // one more is closed with 1013
     pub max_message_bytes: u64 = 65_536   // a larger message (fragments together) closes 1009
     pub max_subscriptions: u64 = 32       // per socket; one more is rejected
-    pub max_queue_bytes: u64 = 262_144    // queued for one socket; past it the socket closes 1008
+    pub max_queue_bytes: u64 = 262_144    // queued for one socket; past it by its own replies it closes 1008, by broadcasts 1013 ("slow")
     pub idle_ms: u64 = 60_000             // no frame from the client for this long closes 1001
+    pub max_per_identity: u64 = 8         // one more for one identity is closed 1013
+    pub max_anonymous: u64 = 256          // a quarter of max_sockets; one more anonymous socket is closed 1013
 }
 pub struct Incoming { pub socket: u64, pub identity: Option<str>, pub id: str, pub channel: str, pub received: Received }
 @derive(Eq, Show) pub enum Received { Subscribe { params: str }, Message { data: str }, Unsubscribe }
@@ -2164,6 +2166,8 @@ pub service Sockets {
     fn put(move sockets: Vec<Socket>)
     fn refused() -> Vec<i32>
     fn count() -> u64
+    fn hold(stream: str, payloads: Vec<Vec<u8>>)          // broadcasts deferred to the next tick, in order
+    fn held() -> Vec<(str, Vec<Vec<u8>>)>
 }
 pub layer Sockets.Memory(limits: SocketLimits): Sockets
 pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]) -> Option<http.Outcome>
@@ -2171,7 +2175,7 @@ pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]
 pub fn adopt(move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { Sockets }
 pub fn pump_sockets(mut cursors: Cursors, receive: (Incoming) -> Vec<Outgoing> from { receive } fails E)
     needs { Sockets, PubSub, std.sys.Net, std.sys.Clock, std.Log } fails { E }
-pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys }
+pub fn signed_identity(id: str) -> str needs { vein.crypto.Keys, std.sys.Clock }
 ```
 
 As built (Task 13; rulings in `plans/wp/WP-34b.md`). `upgrade` answers `None` off `SOCKET_PATH`;
@@ -2179,44 +2183,62 @@ on it, in order: an `Origin` that is not `http://` or `https://` followed by exa
 `Host` (case-insensitive, port included) and not in `allowed_origins` answers 403 (a missing
 `Origin` and `null` too); a handshake without `Upgrade: websocket`, `Connection: Upgrade`,
 `Sec-WebSocket-Version: 13`, a 16-byte base64 `Sec-WebSocket-Key` or `vein-cable-v1` among the
-offered subprotocols answers 400; a `t` that `signed_identity` did not make answers 403; no room
-answers 503; else `101` with `Sec-WebSocket-Accept` and `Sec-WebSocket-Protocol: vein-cable-v1`,
-the verified identity held in `Sockets` for `adopt` (`upgrade` gained `needs { Sockets,
-vein.crypto.Keys, std.sys.Clock }`: `vein.crypto.verify` needs the clock, and the identity has to
-reach the socket `on_upgrade` adopts). `signed_identity` is `vein.crypto.sign` under
-`vein.cable.identity` with no expiry; an empty identity or one over 1,024 bytes gives `""`; `t`
-is read up to 4 KiB. The app registers `GET SOCKET_PATH` itself (`RoutePolicy { route_kind:
-.Upgrade }`; `routes` above registers only the stream route). `pump_sockets` provides a private
-descriptor service (`Wire.Live`; tests use `Wire.Script`, PF-21) and per tick: closes the refused
-sockets with 1013; reads each socket once without waiting (64 KiB, 1 MiB across sockets, the rest
+offered subprotocols answers 400; a `token` that `signed_identity` did not make (or made more than
+12 hours ago) answers 403; no room answers 503; else `101` with `Sec-WebSocket-Accept` and
+`Sec-WebSocket-Protocol: vein-cable-v1`, the verified identity held in `Sockets` for `adopt`
+(`upgrade` needs `{ Sockets, vein.crypto.Keys, std.sys.Clock }`: `vein.crypto.verify` needs the
+clock, and the identity has to reach the socket `on_upgrade` adopts). `signed_identity` is
+`vein.crypto.sign` under `vein.cable.identity`, expiring 12 hours after the wall clock (so it
+needs `std.sys.Clock` too); an empty identity or one over 1,024 bytes gives `""`; the query
+parameter is `token` (not `t`, so `vein.web.Config.filter_parameters` masks it in logs), read up
+to 4 KiB, matched by its exact name; an absent or empty `token` is an anonymous socket. The app
+registers `GET SOCKET_PATH` itself (`RoutePolicy { route_kind: .Upgrade }`; `routes` above
+registers only the stream route). Limits at `adopt`, with the verified identity: at most
+`max_per_identity` (8) sockets per identity and `max_anonymous` (256, `max_sockets / 4`)
+anonymous ones, else the socket is closed 1013; limits per client address are the reverse proxy's
+(the server gives the app no peer address, P78). `pump_sockets` provides a private descriptor
+service (`Wire.Live`; tests use `Wire.Script`, PF-21) and per tick: closes the refused sockets
+with 1013; rejects `refused` every subscription a failed `receive` left unanswered last tick (its
+id is free again); reads each socket once without waiting (64 KiB, 1 MiB across sockets, the rest
 first next tick), welcoming a new one; decodes frames (unmasked 1002, binary 1003, over the
-message limit 1009, fragments not UTF-8 1007, ping answered, close echoed); reads each text
-message as a protocol frame (unknown `op` 1003, invalid 1007); rejects a reused id or one past
-`max_subscriptions` without asking the app; hands at most 32 messages per socket and 1,024 in all
-to `receive`, which runs while no socket is held (a failure stops the pump and fails with it; the
-sockets stay); polls at most 64 subscribed streams round-robin (a new stream from now; a payload
-that is not a JSON object is not for sockets and is skipped); pings every 3 s; closes after
-`idle_ms`; writes each socket once (the rest stays queued); a queue that would pass
-`max_queue_bytes` closes the socket 1008 at once (so a burst over the limit in one tick closes even
-a reading client); a closing socket is closed when its queue is written or after 1 s. Answers that
-break the protocol are dropped with a `Warn` (`op: "answer"`); no identity, token or content is
-logged.
+message limit 1009, fragments not UTF-8 1007, ping answered, close echoed; a control frame that is
+not final or carries more than 125 bytes 1002); reads each text message as a protocol frame (a
+frame with no `op`, or one that is not a string, or otherwise invalid 1007; unknown `op` 1003);
+rejects a reused id or one past `max_subscriptions` without asking the app; hands `receive` at
+most 32 messages and 32 KiB per socket (the message reaching the budget included) and 1,024
+messages in all, `receive` running while no socket is held (a failure stops the pump and fails
+with it; the sockets stay and the messages read after it that tick are dropped); sends the
+broadcasts deferred last tick, then polls at most 64 subscribed streams round-robin (a new stream
+from now; a payload that is not a JSON object is not for sockets and is skipped), queueing at
+most 1 MiB of broadcast frames per tick across all sockets (a payload counts once per
+subscription it reaches; the first payload of a tick always goes; the rest is deferred in order
+by `Sockets.hold`, a stream with payloads kept is not polled meanwhile, and payloads of streams
+no one follows any more are dropped), so the kept payloads are bounded by one poll batch per
+stream; the CPU of the fan-out grows with payloads × sockets × subscriptions per socket (documented
+on `pump_sockets`); pings every 3 s; closes after `idle_ms`; writes each socket once (the rest
+stays queued); a queue that its own replies would take past `max_queue_bytes` closes the socket
+1008; one that broadcasts would take past it gets `{"op":"close","reason":"slow","reconnect":true}`
+and close 1013, so one slow subscriber is told to come back and a flood of broadcasts does not
+evict it for good; a closing socket is closed when its queue is written or after 1 s. Answers
+that break the protocol are dropped with a `Warn` (`op: "answer"`); no identity, token or content
+is logged. The app's channels are `struct Channels` in `app/channels.blood` (`names()`, and
+`receive`, a `match` on the channel name; Blood 0.0.23 refuses an enum with no variants, 34b-no-enum);
+`app/channels.blood` has the anchors `// vein:channels` and `// vein:channel-arms` (contracts 23).
 
-Contracts 23 gains `app/channels.blood` with `// vein:channels` and `// vein:channel-arms`. What
-S12 established for Task 13: the tick reads each adopted socket with one
+What S12 established for Task 13: the tick reads each adopted socket with one
 `std.sys.Net.recv_upto(fd, mut buf, n)` on a descriptor made non-blocking with
 `std.sys.Net.set_nonblocking(fd, true)`; `WouldBlock` is matched as
 `std.sys.IoError { kind: .WouldBlock, .. }`. `std.sys.Net.send` on a non-blocking socket can fail
 `WouldBlock` after a partial write without saying how much went out, so writes use
 `std.sys.Net.send_from(fd, tx, from) -> u64` with a per-socket outgoing queue. A message waits up
 to one tick before it is read (generated apps tick every 100 ms). A subscription is authorised by
-the identity token (`t`) and the channel's own `subscribed` function; the subscribe frame carries
-no stream token (PF-20). A foreign `Origin` answers 403 and does not upgrade; a frame over the
+the identity token (`token`) and the channel's own `subscribed` function, which a generated channel
+denies by default (contracts 22); the subscribe frame carries no stream token (PF-20). A foreign `Origin` answers 403 and does not upgrade; a frame over the
 limit closes with 1009; a socket whose outgoing queue passes its limit is closed (Review Focus 6).
 Package tests run over an in-process connection service with a scripted layer; the loopback
 `http.WsConn` run is a recorded integration run (PF-21).
 
-### Cable wire protocol v1 (W3-28; applied by Task 13)
+### Cable wire protocol v1 (W3-28)
 
 Vein's own protocol (owner Q1). WebSocket subprotocol `vein-cable-v1`; every frame is one UTF-8
 JSON object of at most 64 KiB with an `op` field.
@@ -2228,14 +2250,21 @@ JSON object of at most 64 KiB with an `op` field.
   (every 3 s), `{"op":"close","reason":R,"reconnect":B}`.
 - `S` is a client-chosen id of 1 to 64 bytes `[A-Za-z0-9_-]`; `C` matches
   `[A-Za-z][A-Za-z0-9_]{0,63}`; at most 32 subscriptions per socket.
-- The identity token (`signed_identity`) travels as the `t` query parameter of the socket URL,
-  read by the script from `<meta name="vein-cable-token">`.
+- The identity token (`signed_identity`) travels as the `token` query parameter of the socket URL
+  (so `vein.web.Config.filter_parameters` masks it in logs; valid 12 hours), read by the script
+  from `<meta name="vein-cable-token">`.
 - Client behaviour: reconnect after a close or error with back-off 0.5 s doubling to 30 s with
-  ±20 % jitter, reset after `welcome`; a socket with no `ping` for 10 s is treated as dead; every
+  ±20 % jitter, reset after a `confirm` or 10 s connected; a socket with no `ping` for 10 s is treated as dead; every
   live subscription is re-sent after `welcome`; `reconnect: false` stops it.
-- Unknown `op` from either side: the server closes with 1003, the client ignores it.
+- A frame with no `op`, or an `op` that is not a string, closes 1007. An unknown `op` from either
+  side: the server closes with 1003, the client ignores it. Control frames that are not final or
+  carry more than 125 bytes close 1002.
+- The server's limits: `SocketLimits` (contracts 20, "WebSocket endpoint"), including 8 sockets
+  per identity and a quarter of `max_sockets` for anonymous ones (past them, close 1013). A
+  subscriber that cannot keep up with broadcasts gets `{"op":"close","reason":"slow",
+  "reconnect":true}` and close 1013.
 
-The script is `pkg/vein/cable/js/vein_cable.js` (WP-34b, Task 13), written into full apps as
+The script is `pkg/vein/cable/js/vein_cable.js` (WP-34b, Task 13; 5,795 bytes), written into full apps as
 `assets/vein/cable.js` and pinned `vein/cable`. The lists it must agree with are
 `tools/vein-check/js.blood`'s constants (rule `JsProtocol`, W3-30), copied here:
 
@@ -2459,7 +2488,7 @@ cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
 `create_vein_storage_tables`, written from their `schema_sql`, after the job queue's migration 1
 `vein.job` (PF-4); the test provide lists gain `vein.storage.Blobs.Memory` and
 `vein.storage.Files.Live`. `config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus`
-(Task 12), `vein/upload` (Task 19) and `vein/cable` (Task 13); `assets/application.js` imports
+(Task 12), `vein/upload` (Task 19), `vein/cable` and `channels/consumer` (Task 13); `assets/application.js` imports
 both Hotwire modules, `import "vein/upload"` (Task 19) and runs `window.Stimulus =
 Application.start()`; `assets/vendor/{turbo,stimulus}.js`, `assets/vendor/LICENSE-*` and
 `assets/vein/upload.js` are written from the binary (`script_files`). The generated `.gitignore` gains `/storage/` (anchored since Task 16; where
@@ -2481,9 +2510,26 @@ PostgreSQL is WP-3A's). The `job` generator writes `app/jobs/<name>.blood`, its 
 app), adds a `Delivery` layer at `// vein:layers` and a preview at `// vein:previews`, and is refused
 in `--api` apps; `controller(.., api_only)` writes a JSON controller. The generated model's
 `T.insert_all` and `T.upsert_all` normalise each draft first. A generated mailer names no
-`vein.mail.smtp` (contracts 17). `channel` is
-written by Task 13 (`generators/channel.blood`, created there; today the `channel` arm is a
-pending body in `features.blood`, PF-0). Generated app code uses program-constant purposes it
+`vein.mail.smtp` (contracts 17). `channel(app, name)` (Task 13, WP-34b;
+`generators/channel.blood`) writes `app/channels/<snake>.blood` (`@derive(Copy) pub struct
+<Type>Channel {}` with `receive`, `subscribed` and `received`: deny by default, 34b-deny-default —
+a page with an identity may subscribe and follows the stream `<snake>`, one without is rejected,
+`"sign in first"`; a message does nothing until the app says, and the comment shows the
+broadcast), its test through `Channels.receive`, and the page module `assets/channels/<snake>.js`
+(imports `channels/consumer`), and edits `// vein:channels` (`"<Type>",`) and
+`// vein:channel-arms` (`"<Type>" => <Type>Channel.receive(incoming),`); its notes give the
+import-map pin and the import line, since `config/importmap.toml` and `assets/application.js` have
+no anchor (34b-js-wiring). The `vein` tool refuses it in `--api` apps (exit 1, "an --api app has
+no pages, sockets or channels"). Full apps get `app/channels.blood` (`struct Channels`, `names()`,
+`receive`), `assets/vein/cable.js`, `assets/channels/consumer.js`, the pins `vein/cable` and
+`channels/consumer` (`application.js` imports neither, so a page opens a socket only when it
+imports a channel module), `vein.cable.Sockets.Memory(SocketLimits {})` in the outer provide;
+`Site.Root` needs `vein.cable.Sockets` (socket route `0x50CE`, `upgrade` first with
+`SOCKET_ORIGINS`, `on_upgrade` → `adopt`); `Site.Tick` needs `vein.cable.Sockets, std.sys.Net,
+std.sys.Clock` and calls `pump_sockets` with `Channels.receive`; the app's tests gain three socket
+and channel tests. A reverse proxy other than kamal-proxy must forward the original `Host` and
+WebSocket upgrades, because the upgrade compares `Origin` with `Host` (a README line follows in the
+doc sweep, Task 18). Generated app code uses program-constant purposes it
 writes itself (`priv const RESET_PURPOSE: str = "<app>.password_reset"`), never an interpolated
 purpose (PF-22).
 
@@ -2604,7 +2650,7 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `main.blood` | `// vein:services` | mailer (and any generator adding a layer at `// vein:layers`): the service in `AppServices` |
 | `main.blood` | `// vein:models` | model, resource, scaffold (`check_times` in `db check`) |
 | `package.blood` | `// vein:deps`, `// vein:grants` | generators that add a package |
-| `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; applied by Task 13) |
+| `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; Task 13). The file is written by `vein new` (full apps). `config/importmap.toml` and `assets/application.js` have no anchor: `generate channel` prints the pin and import line as notes (candidate anchors `# vein:pins` and `// vein:imports` for wave 4) |
 
 The deploy files (`Dockerfile`, `.dockerignore`, `config/deploy.yml`, `.kamal/secrets`, `README.md`;
 contracts 22) carry no anchor: a generator never edits them, and `vein new` rewrites them from the
@@ -2686,7 +2732,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
 | service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (users `veincli`, and for `run_status` also `vein.storage`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
 | `html` (wave 2d) | The markup type: `Html` (`raw_trusted`, `empty`, `concat`, `into_str`, `as_str`) — users `vein.html`, `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.turbo`, `vein.view`; the engine behind the `vein.html` gate (section 5): `Render`, `begin`, `Interpolator` (`lit`, `val`, `finish_strict`), `Error`, `decode_entities_in`, `DecodeContext` (user `vein.html`); `escape_text`, `escape_attr` (`vein.view`); `each`, `when`, the replacements for the removed `vein.html.join` and `when` (ruling H7; named by `vein.html`'s contract tests). Upstream items Vein's tests name only to probe the gate (`Url`, `Attrs`, `attr`, `Css`, `Js`, `Style`, `Srcset`, `is_safe_url`) are not tracked: a removal fails those tests to compile, and none is part of a Vein signature |
-| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw`, `http.WsConn.connect` (Task 13). The `image` symbols and `std.sys.Process.run_status` of Task 9 are tracked in the rows below |
+| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw` (Task 13; `http.WsConn.connect` was used only by Task 13's deleted loopback program). The `image` symbols and `std.sys.Process.run_status` of Task 9 are tracked in the rows below |
 | `http`, `html` (wave 3, Task 8, WP-30a) | `vein.turbo`: `http.Response.html(status: u16, move body: html.Html) -> Response`, `Response.with_content_type`; and as an added user of `html.Html.concat`, `as_str`, `into_str`, `html.decode_entities_in` and `http.Body` |
 | `image`, `std.json`, `std.sys` (wave 3, Task 9, WP-32) | `vein.storage` media: `image.decode(bytes: [u8], caps: Caps) -> Image fails { Error }`, `image.probe(bytes: [u8], caps: Caps) -> Option<Header>`, `Image`, `Header`, `Caps` (`max_pixels`, `max_chunks`), `Format` (`mime`), `Error`, `resize_with_cap`, `png_encode`, `jpeg_encode`, `webp_encode`; `std.json.Cursor.opt_field` and `as_u64`; `std.sys.Env.Empty`, and in tests `Env.Fixed` and `EnvMap.from` (`vein.storage` is an added user of both) |
 | `http`, `std.sync` (wave 3, Task 12, WP-30b) | The generated apps (`vein.gen`): `RoutePolicy`, `BodyPlan`, `RouterBuilder` (`new`, `add` with a policy, `compile`), `ExchangeHeadVerdict`, `StreamCloseReason`, `At.method`; the generated app tests: `TargetMatch`, `ParamSpan`, `Router.match_target_bytes`, `ConnLimits`, `next_request_with_limits`, `Request.from_wire`, `TestServer` (`new`, `get`). `std.sync.Shared.new_mutex` and `Shared.with_mutex` (users `vein.cable`, `vein.cache`, `vein.cache.redis`, `vein.job`, `vein.mail`, `vein.mail.smtp`, `vein.storage`, `vein.web`, `vein.zone`; the listed `std.sync.Shared` and `Mutex` are their types) |
