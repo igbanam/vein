@@ -1,34 +1,52 @@
 namespace vein.cable
 
-// The identity token a socket URL carries as `t` (W3-17): signed with `vein.crypto.sign` under
-// `vein.cable.identity`, no expiry, verified by the upgrade before any socket is adopted.
+// The identity token a socket URL carries as `token` (W3-17; lead ruling 34b-token): signed with
+// `vein.crypto.sign` under `vein.cable.identity`, valid 12 hours, verified by the upgrade before
+// any socket is adopted. The parameter is `token` so `vein.web`'s `filter_parameters` masks it.
 
-/// What the query `t=<signed_identity(id)>` reads as.
+/// What the query `query` reads as.
 priv fn checked(query: str) -> IdentityCheck needs { vein.crypto.Keys, std.sys.Clock } {
     identity_in_query(std.bytes.of_str(query))
 }
 
+/// Moves the test clock on by `ms` milliseconds.
+priv fn identity_later(ms: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(ms * 1_000_000))
+}
+
 test "a signed identity reads back as its id" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
-        assert checked("t=${signed_identity("user-42")}") is .Verified(id) && id == "user-42"
+        assert checked("token=${signed_identity("user-42")}") is .Verified(id) && id == "user-42"
     }
 }
 
 test "the identity is read after other parameters" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
-        assert checked("x=1&t=${signed_identity("7")}") is .Verified(id) && id == "7"
+        assert checked("x=1&token=${signed_identity("7")}") is .Verified(id) && id == "7"
     }
 }
 
-test "a query without t carries no identity" {
+test "a parameter named t is not the identity" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert checked("t=${signed_identity("7")}") is .Absent
+    }
+}
+
+test "a parameter whose name only ends in token is not the identity" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        assert checked("xtoken=${signed_identity("7")}") is .Absent
+    }
+}
+
+test "a query without a token carries no identity" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         assert checked("x=1") is .Absent
     }
 }
 
-test "an empty t carries no identity" {
+test "an empty token carries no identity" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
-        assert checked("t=") is .Absent
+        assert checked("token=") is .Absent
     }
 }
 
@@ -36,44 +54,60 @@ test "a tampered identity is refused" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         let token = signed_identity("user-42")
         let forged = token.replace("v1.", "v1.A")
-        assert checked("t=$forged") is .Refused
+        assert checked("token=$forged") is .Refused
     }
 }
 
 test "a message signed for another purpose is refused" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         let other = vein.crypto.sign("vein.cable.other", std.bytes.of_str("user-42")) ?? ""
-        assert checked("t=$other") is .Refused
+        assert checked("token=$other") is .Refused
     }
 }
 
 test "a stream token is refused as an identity" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
-        assert checked("t=${signed_stream("user-42")}") is .Refused
+        assert checked("token=${signed_stream("user-42")}") is .Refused
     }
 }
 
 test "an identity token over 4 KiB is refused" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
-        assert checked("t=${"a".repeat(4_097)}") is .Refused
+        assert checked("token=${"a".repeat(4_097)}") is .Refused
     }
 }
 
 test "a signed payload that is not UTF-8 is refused" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         let token = vein.crypto.sign(IDENTITY_PURPOSE, [0xff, 0xfe]) ?? ""
-        assert checked("t=$token") is .Refused
+        assert checked("token=$token") is .Refused
+    }
+}
+
+test "an identity token is still good just before 12 hours" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test } {
+        let token = signed_identity("user-42")
+        identity_later(43_199_999)
+        assert checked("token=$token") is .Verified(_)
+    }
+}
+
+test "an identity token 12 hours old is refused" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test } {
+        let token = signed_identity("user-42")
+        identity_later(43_200_000)
+        assert checked("token=$token") is .Refused
     }
 }
 
 test "an empty id signs as no token" {
-    provide { vein.crypto.Keys.Fixed } {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         assert signed_identity("") == ""
     }
 }
 
 test "an id over 1,024 bytes signs as no token" {
-    provide { vein.crypto.Keys.Fixed } {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         assert signed_identity("u".repeat(1_025)) == ""
     }
 }
@@ -81,12 +115,12 @@ test "an id over 1,024 bytes signs as no token" {
 test "an id of 1,024 bytes reads back" {
     provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         let id = "u".repeat(1_024)
-        assert checked("t=${signed_identity(id)}") is .Verified(back) && back == id
+        assert checked("token=${signed_identity(id)}") is .Verified(back) && back == id
     }
 }
 
 test "a signed identity needs no escaping in a URL" {
-    provide { vein.crypto.Keys.Fixed } {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
         let token = signed_identity("a b/c?d&e")
         let plain = true
         for i in 0..token.len() {

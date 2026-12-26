@@ -23,18 +23,26 @@ pub struct SocketLimits {
     pub max_message_bytes: u64 = 65_536
     /// Subscriptions per socket; one past this is rejected.
     pub max_subscriptions: u64 = 32
-    /// Bytes waiting to be written to one socket; a client that reads too slowly to keep its
-    /// queue under this is closed with 1008.
+    /// Bytes waiting to be written to one socket. Past it on the socket's own replies, the socket
+    /// closes 1008; past it on broadcasts, it is told `close` "slow" with `reconnect: true` and
+    /// closed 1013.
     pub max_queue_bytes: u64 = 262_144
     /// How long a socket may send nothing (no `pong`, no other frame) before it is closed (1001).
     pub idle_ms: u64 = 60_000
+    /// Open sockets one verified identity may hold; one more is closed with 1013 (lead ruling
+    /// 34b-caps). Limits per client address are the reverse proxy's: the server gives the app no
+    /// peer address (P78).
+    pub max_per_identity: u64 = 8
+    /// Open anonymous sockets (no identity token), a quarter of `max_sockets` by default; one more
+    /// is closed with 1013, so anonymous pages cannot take every socket.
+    pub max_anonymous: u64 = 256
 }
 
 /// One client message for the app's channels (`receive`), with what the upgrade verified.
 pub struct Incoming {
     /// The socket it came on (a number this process gave it).
     pub socket: u64
-    /// The identity the socket URL's `t` carried, verified (`signed_identity`); `None` for an
+    /// The identity the socket URL's `token` carried, verified (`signed_identity`); `None` for an
     /// anonymous socket. Never taken from a cookie.
     pub identity: Option<str>
     /// The client's subscription id (`[A-Za-z0-9_-]{1,64}`).
@@ -98,7 +106,10 @@ pub struct Socket {
     priv last_seen_ms: u64
     priv last_ping_ms: u64
     priv closing_since: Option<u64>
+    /// Its own replies took the queue past the limit (closed 1008).
     priv overflowed: bool
+    /// Broadcasts took the queue past the limit (told to come back later, closed 1013).
+    priv slow: bool
     priv dead: bool
 }
 
@@ -120,10 +131,15 @@ pub service Sockets {
     /// Gives back the sockets `take` took that are still open (in the order the next `take`
     /// answers them); the ones left out are closed.
     fn put(move sockets: Vec<Socket>)
-    /// The descriptors past `max_sockets`, once each.
+    /// The descriptors past `max_sockets` (or an identity's or the anonymous limit), once each.
     fn refused() -> Vec<i32>
     /// How many sockets are open.
     fn count() -> u64
+    /// Keeps broadcasts of `stream` that the tick's fan-out budget left for the next tick, after
+    /// any already kept (lead ruling 34b-fanout).
+    fn hold(stream: str, payloads: Vec<Vec<u8>>)
+    /// The broadcasts kept by `hold`, in order, once each.
+    fn held() -> Vec<(str, Vec<Vec<u8>>)>
 }
 
 /// The most descriptors waiting to be closed with 1013; past it a detached connection is handed
@@ -138,11 +154,25 @@ priv struct SocketTable {
     expected: Vec<(http.ConnId, Option<str>)>
     refusing: Vec<i32>
     next_id: u64
+    /// Broadcasts deferred to the next tick, per stream, in order.
+    deferred: Vec<(str, Vec<Vec<u8>>)>
 }
 
 /// A table with no socket.
 priv fn empty_table() -> SocketTable {
-    SocketTable { open: [], out: 0, expected: [], refusing: [], next_id: 1 }
+    SocketTable { open: [], out: 0, expected: [], refusing: [], next_id: 1, deferred: [] }
+}
+
+/// Whether one more socket for `identity` passes its identity's or the anonymous limit.
+priv fn identity_has_room(open: Vec<Socket>, identity: Option<str>, limits: SocketLimits) -> bool {
+    let same: u64 = 0
+    for s in open {
+        if s.identity == identity { same += 1 }
+    }
+    match identity {
+        .Some(_) => same < limits.max_per_identity,
+        .None => same < limits.max_anonymous,
+    }
 }
 
 /// The sockets in this process, under one lock.
@@ -182,7 +212,7 @@ pub layer Sockets.Memory(limits: SocketLimits): Sockets {
                 if e.0 == conn { identity = e.1.clone() } else { kept.push(e) }
             }
             t.expected = kept
-            if t.open.len().saturating_add(t.out) >= limits.max_sockets {
+            if t.open.len().saturating_add(t.out) >= limits.max_sockets || !identity_has_room(t.open, identity, limits) {
                 t.refusing.push(raw)
                 return false
             }
@@ -202,10 +232,19 @@ pub layer Sockets.Memory(limits: SocketLimits): Sockets {
                 last_ping_ms: 0,
                 closing_since: .None,
                 overflowed: false,
+                slow: false,
                 dead: false,
             })
             true
         }
+    }
+
+    fn hold(stream: str, payloads: Vec<Vec<u8>>) {
+        state.with_mutex { t => t.deferred.push((stream.clone(), payloads.clone())) }
+    }
+
+    fn held() -> Vec<(str, Vec<Vec<u8>>)> {
+        state.with_mutex { t => std.mem.replace(mut t.deferred, []) }
     }
 
     fn take() -> Vec<Socket> {
@@ -274,6 +313,15 @@ priv const READ_BUDGET: u64 = 1_048_576
 priv const TEXTS_PER_SOCKET: u64 = 32
 priv const TEXTS_PER_TICK: u64 = 1_024
 
+/// The most message bytes one socket hands the app per tick (the message that reaches it is the
+/// last; lead ruling 34b-fanout), beside the 32 messages.
+priv const TEXT_BYTES_PER_SOCKET: u64 = 32_768
+
+/// The most broadcast bytes queued per tick across all sockets: a payload counts its frame once
+/// per subscription it reaches. Payloads past it wait, in order, for the next tick; at least one
+/// payload goes out per tick (lead ruling 34b-fanout).
+priv const FANOUT_BYTES_PER_TICK: u64 = 1_048_576
+
 /// The most streams polled per tick, round-robin across ticks.
 priv const STREAMS_PER_TICK: u64 = 64
 
@@ -325,6 +373,7 @@ priv fn read_sockets(now: u64, limits: SocketLimits) -> Vec<Pending> needs { Soc
     let waiting: Vec<Socket> = []
     let served: Vec<Socket> = []
     for s in move Sockets.take() {
+        reject_unanswered(mut s, limits)
         if budget == 0 || texts == 0 {
             waiting.push(move s)
             continue
@@ -335,6 +384,15 @@ priv fn read_sockets(now: u64, limits: SocketLimits) -> Vec<Pending> needs { Soc
     waiting.append_move(move served)
     Sockets.put(move waiting)
     pending
+}
+
+/// Rejects ("refused") every subscription of `s` still waiting for an answer from an earlier
+/// tick: the channel failed before it answered (`pump_sockets` stopped), so the id is free again
+/// (lead ruling 34b-asked).
+priv fn reject_unanswered(mut s: Socket, limits: SocketLimits) {
+    for sub in move std.mem.replace(mut s.asked, []) {
+        queue_text(mut s, reject_text(sub.id, "refused"), limits)
+    }
 }
 
 /// One socket's turn of reading: prepare it when new, read once, decode, and act on each event.
@@ -365,7 +423,7 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
             },
         }
     }
-    let events = read_frames(mut s.reader, limits.max_message_bytes, std.num.min(TEXTS_PER_SOCKET, texts))
+    let events = read_frames(mut s.reader, limits.max_message_bytes, std.num.min(TEXTS_PER_SOCKET, texts), TEXT_BYTES_PER_SOCKET)
     for e in events {
         if s.closing_since is .Some(_) { break }
         s.last_seen_ms = now
@@ -593,10 +651,13 @@ priv fn deliver(mut cursors: Cursors, now: u64, limits: SocketLimits) needs { So
     Sockets.put(move kept)
 }
 
-/// Polls at most 64 of the streams the sockets follow (those polled go to the back, so every
-/// stream gets its turn) and queues each broadcast to the subscriptions following it. Streams no
-/// socket follows any more are forgotten; a new one starts from now.
-priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: SocketLimits) needs { PubSub, std.Log } {
+/// Queues the broadcasts the last tick deferred, then polls at most 64 of the streams the sockets
+/// follow (those polled go to the back, so every stream gets its turn) and queues each broadcast
+/// to the subscriptions following it, within `FANOUT_BYTES_PER_TICK`: what passes it is kept with
+/// `Sockets.hold`, in order, and a stream with broadcasts kept is not polled until they are out.
+/// Streams no socket follows any more are forgotten, with what was kept for them; a new one
+/// starts from now.
+priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: SocketLimits) needs { Sockets, PubSub, std.Log } {
     let wanted: Vec<str> = []
     for s in sockets {
         if s.dead { continue }
@@ -612,12 +673,25 @@ priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: Soc
     for name in wanted {
         follow_stream(mut cursors, name)
     }
-    let turn: Vec<(str, u64)> = []
-    let rest: Vec<(str, u64)> = []
-    for (t, c) in move std.mem.replace(mut cursors.positions, []) {
-        if turn.len() < STREAMS_PER_TICK { turn.push((t, c)) } else { rest.push((t, c)) }
+    let budget = FANOUT_BYTES_PER_TICK
+    let spent: u64 = 0
+    let kept: Vec<(str, Vec<Vec<u8>>)> = []
+    let waiting: Vec<str> = []
+    for (stream, payloads) in move Sockets.held() {
+        if !wanted.contains(stream.clone()) { continue }
+        let left = fan_out_batch(mut sockets, stream, move payloads, mut budget, mut spent, limits)
+        if !left.is_empty() {
+            waiting.push(stream.clone())
+            kept.push((stream, left))
+        }
     }
-    for (stream, cursor) in turn {
+    let unpolled: Vec<(str, u64)> = []
+    let polled: Vec<(str, u64)> = []
+    for (stream, cursor) in move std.mem.replace(mut cursors.positions, []) {
+        if polled.len() >= STREAMS_PER_TICK || waiting.contains(stream.clone()) {
+            unpolled.push((stream, cursor))
+            continue
+        }
         let out: Vec<Vec<u8>> = []
         let next = match try PubSub.poll(stream, cursor, mut out) {
             .Ok(n) => n,
@@ -626,12 +700,51 @@ priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: Soc
                 cursor
             },
         }
-        for payload in out {
-            fan_out(mut sockets, stream, payload, limits)
-        }
-        rest.push((stream.clone(), next))
+        let left = fan_out_batch(mut sockets, stream, move out, mut budget, mut spent, limits)
+        if !left.is_empty() { kept.push((stream.clone(), left)) }
+        polled.push((stream, next))
     }
-    cursors.positions = rest
+    unpolled.append_move(move polled)
+    cursors.positions = unpolled
+    for (stream, left) in move kept {
+        Sockets.hold(stream, left)
+    }
+}
+
+/// The most a broadcast frame adds to its payload (`{"op":"message","id":<64 bytes>,"data":}`).
+priv const MESSAGE_OVERHEAD: u64 = 96
+
+/// Queues `payloads` of `stream`, in order, while the tick's fan-out budget lasts (the first
+/// payload of the tick always goes, so a tick never stalls); answers the payloads left for the
+/// next tick, in order.
+priv fn fan_out_batch(mut sockets: Vec<Socket>, stream: str, move payloads: Vec<Vec<u8>>, mut budget: u64, mut spent: u64, limits: SocketLimits) -> Vec<Vec<u8>> {
+    let left: Vec<Vec<u8>> = []
+    for payload in move payloads {
+        if !left.is_empty() {
+            left.push(payload)
+            continue
+        }
+        let cost = fan_out_cost(sockets, stream, payload)
+        if spent > 0 && cost > budget {
+            left.push(payload)
+            continue
+        }
+        fan_out(mut sockets, stream, payload, limits)
+        spent = spent.saturating_add(cost)
+        budget = budget.saturating_sub(cost)
+    }
+    left
+}
+
+/// What queuing `payload` costs: its frame, once per subscription of an open socket following
+/// `stream`.
+priv fn fan_out_cost(sockets: Vec<Socket>, stream: str, payload: [u8]) -> u64 {
+    let followers: u64 = 0
+    for s in sockets {
+        if s.dead || s.closing_since is .Some(_) { continue }
+        followers = followers.saturating_add(following_ids(s.subs, stream).len())
+    }
+    followers.saturating_mul(payload.len().saturating_add(MESSAGE_OVERHEAD))
 }
 
 /// Queues `payload` (a broadcast on `stream`) to every subscription following `stream`, when it is
@@ -645,9 +758,22 @@ priv fn fan_out(mut sockets: Vec<Socket>, stream: str, payload: [u8], limits: So
         let ids = following_ids(s.subs, stream)
         for id in ids {
             let text = message_text(id, data)
-            if text.len() <= MAX_FRAME_BYTES { queue_text(mut s, text, limits) }
+            if text.len() <= MAX_FRAME_BYTES { queue_broadcast(mut s, text, limits) }
         }
     }
+}
+
+/// Queues a broadcast frame of `text` for `s`; one that would take its queue past
+/// `max_queue_bytes` is not queued and marks the socket slow: it is told to come back later and
+/// closed (lead ruling 34b-fanout), not closed for good, since the server sent the flood.
+priv fn queue_broadcast(mut s: Socket, text: str, limits: SocketLimits) {
+    if s.closing_since is .Some(_) || s.slow { return }
+    let frame = text_frame(text)
+    if queued(s).saturating_add(frame.len()) > limits.max_queue_bytes {
+        s.slow = true
+        return
+    }
+    s.tx.push_bytes(frame.view_of())
 }
 
 /// The ids of the subscriptions in `subs` that follow `stream`.
@@ -668,6 +794,10 @@ priv fn finish_socket(mut s: Socket, now: u64, limits: SocketLimits) -> bool nee
     }
     if s.overflowed {
         overflow_close(mut s)
+        return false
+    }
+    if s.slow {
+        slow_close(mut s)
         return false
     }
     if s.prepared && s.closing_since is .None {
@@ -704,6 +834,17 @@ priv fn overflow_close(mut s: Socket) needs { Wire, std.Log } {
     let _ = Wire.send(s.raw, close_frame(CLOSE_POLICY, "too slow"), 0)
     Wire.close(s.raw)
     closed_debug("overflow")
+}
+
+/// Closes a subscriber the broadcasts overflowed: what is queued is dropped,
+/// `{"op":"close","reason":"slow","reconnect":true}` and a close frame 1013 are offered once,
+/// and the descriptor is closed; the client reconnects after its back-off.
+priv fn slow_close(mut s: Socket) needs { Wire, std.Log } {
+    let out = text_frame(close_text("slow", true))
+    out.push_bytes(close_frame(CLOSE_TRY_LATER, "slow").view_of())
+    let _ = Wire.send(s.raw, out, 0)
+    Wire.close(s.raw)
+    closed_debug("slow")
 }
 
 /// The bytes queued for `s` and not yet written.

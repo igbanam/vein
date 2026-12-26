@@ -8,18 +8,22 @@ Vein's own WebSocket client (owner decision O4, rulings W3-22 and W3-27). It is 
 `createConsumer(url = "/vein/cable/socket")` opens one WebSocket to the app (`ws:` or `wss:` from
 the page's own scheme) with the subprotocol `vein-cable-v1`. When the page carries
 `<meta name="vein-cable-token" content="...">` (the app writes `vein.cable.signed_identity(id)`
-there), the token goes along as the `t` query parameter, and the app's channels see that identity
-verified; without it the socket is anonymous.
+there), the token goes along as the `token` query parameter (so the app's log filter masks it), and
+the app's channels see that identity verified; without it the socket is anonymous. A token is good
+for 12 hours: an older page is refused (403) until it is reloaded.
 
 `consumer.subscribe(channel, params, { connected, received, rejected, disconnected })` answers
 `{ send(data), unsubscribe() }`. Subscriptions get the ids `s1`, `s2`, ... in order. `params` and
-`data` must be plain objects (else `TypeError`); a frame over 64 KiB throws `RangeError`. `send`
+`data` must be plain objects (else `TypeError`); a frame over 64 KiB throws `RangeError`, from
+`subscribe` before anything is stored, so one bad subscription cannot stop the others. `send`
 answers `false` until the subscription is confirmed. `connected` runs on each `confirm`,
 `received(data)` on each `message`, `rejected(reason)` on a `reject` (the subscription is then
 gone), `disconnected` when a confirmed subscription's socket closes.
 
 After a close or an error the consumer reconnects after 0.5 s, doubling to 30 s, each wait varied
-by up to 20 % either way; a `welcome` resets the wait and re-sends every live subscription. A
+by up to 20 % either way; a `confirm`, or 10 s connected, resets the wait (a `welcome` alone does
+not, so a server that welcomes and drops cannot be hammered); a `welcome` re-sends every live
+subscription. A
 socket that sees no `ping` (the server sends one every 3 s) for 10 s is treated as dead and
 replaced. A server `close` with `reconnect: false` stops it. Frames that are not JSON objects, and
 ops it does not know, are ignored. It never writes to the page.

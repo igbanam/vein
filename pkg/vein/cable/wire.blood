@@ -18,13 +18,26 @@ namespace vein.cable
 /// message is read as a protocol frame (`protocol.blood`): an unknown `op` closes 1003, an invalid
 /// frame 1007, `pong` only keeps the socket alive; a `subscribe` past `max_subscriptions` or
 /// reusing an id is rejected without asking the app; a `message` or `unsubscribe` for an id the
-/// socket has not subscribed is ignored. At most 32 messages per socket and 1,024 in all reach
-/// `receive` per tick. Then the subscribed streams are polled from `PubSub` (at most 64 a tick,
-/// round-robin; a stream seen for the first time starts from now) and each broadcast that is a
-/// JSON object is queued to every subscription following it as a `message`. Then each socket gets
-/// `{"op":"ping"}` every 3 s, is closed 1001 after `idle_ms` without a frame, and is written once
-/// (what the socket does not take stays queued); a queue past `max_queue_bytes` closes the socket
-/// 1008 at once; a closing socket is closed once its queue is written, or after 1 s.
+/// socket has not subscribed is ignored. At most 32 messages (and 32 KiB, the message reaching it
+/// included) per socket and 1,024 messages in all reach `receive` per tick; a subscription a
+/// failed `receive` left unanswered is rejected (`refused`) at the start of the next tick, so its
+/// id is free again. Then the broadcasts deferred last tick go out, then the subscribed streams
+/// are polled from `PubSub` (at most 64 a tick, round-robin; a stream seen for the first time
+/// starts from now) and each broadcast that is a JSON object is queued to every subscription
+/// following it as a `message`, within 1 MiB of frames per tick across all sockets (a payload
+/// counts once per subscription it reaches); the rest waits, in order, for the next tick, and a
+/// stream with broadcasts waiting is not polled. Then each socket gets `{"op":"ping"}` every 3 s,
+/// is closed 1001 after `idle_ms` without a frame, and is written once (what the socket does not
+/// take stays queued). A queue that its own replies take past `max_queue_bytes` closes the socket
+/// 1008; one that broadcasts take past it gets `{"op":"close","reason":"slow","reconnect":true}`
+/// and a close frame 1013 (the client comes back after its back-off). A closing socket is closed
+/// once its queue is written, or after 1 s.
+///
+/// Work per tick (lead ruling 34b-fanout): reading is bounded by 1 MiB and 1,024 messages; the
+/// fan-out's queued bytes by 1 MiB, but its CPU grows with payloads × sockets × subscriptions per
+/// socket, since each payload is matched against every subscription of every open socket (at the
+/// defaults up to 6,400 payloads × 1,024 sockets × 32 subscriptions in the worst tick; in practice
+/// the byte budget stops the payload loop after a few).
 ///
 /// `receive` runs while no socket is held, so a failure leaves every socket in place: the pump
 /// stops there and fails with it; the messages read after it this tick are dropped and the

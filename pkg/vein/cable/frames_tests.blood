@@ -14,11 +14,14 @@ priv fn client_text(text: str) -> Vec<u8> {
     client_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text))
 }
 
+/// No byte budget on the texts of one call.
+priv const NO_BYTE_CAP: u64 = 1 << 40
+
 /// The events of reading `bytes` from a fresh reader, at most 64 KiB a message.
 priv fn events_of(bytes: [u8]) -> Vec<FrameEvent> {
     let r = frame_reader([])
     r.rx.push_bytes(bytes)
-    read_frames(mut r, 65_536, 64)
+    read_frames(mut r, 65_536, 64, NO_BYTE_CAP)
 }
 
 /// The text of a `Text` event, or a marker naming the event.
@@ -51,15 +54,15 @@ test "a frame split across two reads is read once it is whole" {
     let whole = client_text("split")
     let r = frame_reader([])
     r.rx.push_bytes(whole.slice(0, 4))
-    let first = read_frames(mut r, 65_536, 64)
+    let first = read_frames(mut r, 65_536, 64, NO_BYTE_CAP)
     r.rx.push_bytes(whole.slice(4, whole.len()))
-    let second = read_frames(mut r, 65_536, 64)
+    let second = read_frames(mut r, 65_536, 64, NO_BYTE_CAP)
     assert first.is_empty() && [shown(e) for e in second] == ["split"]
 }
 
 test "the bytes the upgrade buffered are read first" {
     let r = frame_reader(client_text("early"))
-    assert [shown(e) for e in read_frames(mut r, 65_536, 64)] == ["early"]
+    assert [shown(e) for e in read_frames(mut r, 65_536, 64, NO_BYTE_CAP)] == ["early"]
 }
 
 test "an unmasked client frame fails with 1002" {
@@ -151,14 +154,14 @@ test "nothing after a failure is read" {
 test "at most the given number of texts is read and the rest waits" {
     let r = frame_reader([])
     for i in 0..5 { r.rx.push_bytes(client_text("m$i")) }
-    let first = read_frames(mut r, 65_536, 3)
-    let rest = read_frames(mut r, 65_536, 3)
+    let first = read_frames(mut r, 65_536, 3, NO_BYTE_CAP)
+    let rest = read_frames(mut r, 65_536, 3, NO_BYTE_CAP)
     assert [shown(e) for e in first] == ["m0", "m1", "m2"] && [shown(e) for e in rest] == ["m3", "m4"]
 }
 
 test "the reader keeps no bytes of the frames it read" {
     let r = frame_reader(client_text("done"))
-    let _ = read_frames(mut r, 65_536, 64)
+    let _ = read_frames(mut r, 65_536, 64, NO_BYTE_CAP)
     assert r.rx.is_empty()
 }
 
@@ -175,6 +178,32 @@ test "a server close frame carries its code first" {
 test "a large input of many small frames is read in one pass" {
     let r = frame_reader([])
     for _ in 0..10_000 { r.rx.push_bytes(client_text("x")) }
-    let events = read_frames(mut r, 65_536, 20_000)
+    let events = read_frames(mut r, 65_536, 20_000, NO_BYTE_CAP)
     assert events.len() == 10_000
+}
+
+test "the texts stop once they reach the byte budget, the one reaching it included" {
+    let r = frame_reader([])
+    for i in 0..4 { r.rx.push_bytes(client_text("abcd$i")) }
+    let first = read_frames(mut r, 65_536, 64, 11)
+    let rest = read_frames(mut r, 65_536, 64, 11)
+    assert [shown(e) for e in first] == ["abcd0", "abcd1", "abcd2"] && [shown(e) for e in rest] == ["abcd3"]
+}
+
+test "a ping that is not final fails with 1002" {
+    assert shown_events(client_frame(false, http.WS_OPCODE_PING, std.bytes.of_str("p"))) == ["<fail 1002>"]
+}
+
+test "a ping of more than 125 bytes fails with 1002" {
+    assert shown_events(client_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p".repeat(126)))) == ["<fail 1002>"]
+}
+
+test "a close of more than 125 bytes fails with 1002" {
+    let payload: Vec<u8> = [0x03, 0xe8]
+    payload.push_bytes(std.bytes.of_str("r".repeat(124)))
+    assert shown_events(client_frame(true, http.WS_OPCODE_CLOSE, payload)) == ["<fail 1002>"]
+}
+
+test "a ping of 125 bytes is read" {
+    assert shown_events(client_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p".repeat(125)))) == ["<ping>"]
 }

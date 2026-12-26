@@ -3,12 +3,12 @@
  * v1" (subprotocol vein-cable-v1).
  *
  * createConsumer(url) opens one socket to the app (default /vein/cable/socket), sending the token
- * of <meta name="vein-cable-token"> as the t parameter. consumer.subscribe(channel, params,
+ * of <meta name="vein-cable-token"> as the token parameter. consumer.subscribe(channel, params,
  * callbacks) answers { send(data), unsubscribe() }; the callbacks are connected, received,
  * rejected and disconnected. After a close or an error the socket reconnects (0.5 s doubling to
- * 30 s, 20 % jitter, reset by welcome); 10 s without a ping means it is dead; every live
- * subscription is sent again after each welcome; reconnect: false stops it. One ES2017 module,
- * no dependencies, no build step. It never writes to the page.
+ * 30 s, 20 % jitter, reset by a confirm or 10 s connected); 10 s without a ping means it is dead;
+ * every live subscription is sent again after each welcome; reconnect: false stops it. One
+ * ES2017 module, no dependencies, no build step. It never writes to the page.
  */
 
 const PROTOCOL = "vein-cable-v1"
@@ -27,7 +27,7 @@ function socketUrl(path) {
   if (target.protocol === "http:") target.protocol = "ws:"
   const meta = document.querySelector("meta[name=vein-cable-token]")
   const token = meta ? meta.getAttribute("content") : ""
-  if (token) target.searchParams.set("t", token)
+  if (token) target.searchParams.set("token", token)
   return target.toString()
 }
 
@@ -46,13 +46,16 @@ class Consumer {
     this.welcomed = false
     this.retry = 0
     this.watch = 0
+    this.stable = 0
     this.open()
   }
 
   subscribe(channel, params = {}, callbacks = {}) {
     if (!isObject(params)) throw new TypeError("params must be an object")
+    const id = "s" + (this.count + 1)
+    frameText({ op: "subscribe", id, channel, params })
     this.count += 1
-    const sub = { id: "s" + this.count, channel, params, callbacks, confirmed: false }
+    const sub = { id, channel, params, callbacks, confirmed: false }
     this.subs.set(sub.id, sub)
     if (this.welcomed) this.sendSubscribe(sub)
     return {
@@ -70,6 +73,10 @@ class Consumer {
     socket.onclose = () => this.onClose(socket)
     socket.onerror = () => socket.close()
     this.watchPings()
+    clearTimeout(this.stable)
+    this.stable = setTimeout(() => {
+      if (socket === this.socket) this.delay = FIRST_DELAY
+    }, STALE_AFTER)
   }
 
   onMessage(socket, event) {
@@ -84,9 +91,14 @@ class Consumer {
     switch (msg.op) {
       case "welcome":
         this.welcomed = true
-        this.delay = FIRST_DELAY
         this.watchPings()
-        for (const sub of this.subs.values()) this.sendSubscribe(sub)
+        for (const sub of this.subs.values()) {
+          try {
+            this.sendSubscribe(sub)
+          } catch (error) {
+            this.reject(sub.id, "too large")
+          }
+        }
         break
       case "ping":
         this.watchPings()
@@ -112,6 +124,7 @@ class Consumer {
     this.socket = null
     this.welcomed = false
     clearTimeout(this.watch)
+    clearTimeout(this.stable)
     for (const sub of this.subs.values()) {
       if (sub.confirmed) {
         sub.confirmed = false
@@ -152,6 +165,7 @@ class Consumer {
     const sub = this.subs.get(id)
     if (!sub) return
     sub.confirmed = true
+    this.delay = FIRST_DELAY
     this.notify(sub, "connected")
   }
 
@@ -171,9 +185,13 @@ class Consumer {
   write(frame) {
     const socket = this.socket
     if (!socket || !this.welcomed || socket.readyState !== WebSocket.OPEN) return false
-    const text = JSON.stringify(frame)
-    if (new TextEncoder().encode(text).length > MAX_FRAME) throw new RangeError("frame over 64 KiB")
-    socket.send(text)
+    socket.send(frameText(frame))
     return true
   }
+}
+
+function frameText(frame) {
+  const text = JSON.stringify(frame)
+  if (new TextEncoder().encode(text).length > MAX_FRAME) throw new RangeError("frame over 64 KiB")
+  return text
 }

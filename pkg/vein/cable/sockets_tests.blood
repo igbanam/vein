@@ -85,6 +85,13 @@ priv fn chat(incoming: Incoming) -> Vec<Outgoing> {
     }
 }
 
+/// The digit after `"i":` in a frame's text (a broadcast's index), or the whole text when absent.
+priv fn broadcast_index(frame: str) -> str {
+    let at = frame.find("\"i\":") ?? frame.len()
+    if at + 5 > frame.len() { return frame.clone() }
+    frame[at + 4..at + 5].clone()
+}
+
 /// One tick of the pump with the test channels.
 priv fn tick(mut cursors: Cursors) needs { Sockets, PubSub, Wire, std.sys.Clock, std.Log } {
     pump_wire(mut cursors) { incoming => chat(incoming) }
@@ -535,7 +542,7 @@ test "a frame the socket takes in pieces arrives whole over several ticks" {
     }
 }
 
-test "a client that never reads is closed with 1008 when its queue passes the limit" {
+test "a subscriber that never reads is closed when broadcasts pass its queue limit" {
     provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
         let c = Cursors.new()
         let _ = open_socket(5)
@@ -564,7 +571,7 @@ test "a client that never reads stays open while its queue is under the limit" {
     }
 }
 
-test "a burst queued in one tick past the limit closes the socket even when it reads" {
+test "a subscriber whose queue the broadcasts overflow is told to come back later" {
     provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
         let c = Cursors.new()
         let _ = open_socket(5)
@@ -574,8 +581,140 @@ test "a burst queued in one tick past the limit closes the socket even when it r
         let blob = "y".repeat(500)
         for _ in 0..5 { PubSub.publish("chat", std.bytes.of_str("{\"t\":\"$blob\"}"))? }
         tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"close\",\"reason\":\"slow\",\"reconnect\":true}", "<close 1013>"]
+    }
+}
+
+test "a subscriber the broadcasts overflowed is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let blob = "y".repeat(500)
+        for _ in 0..5 { PubSub.publish("chat", std.bytes.of_str("{\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        assert Script.closed(5) && Sockets.count() == 0
+    }
+}
+
+test "a client whose own replies overflow its queue is closed with 1008" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        let blob = "y".repeat(600)
+        for _ in 0..5 { send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"t\":\"$blob\"}}") }
+        tick(mut c)
         assert server_frames(5) == ["<close 1008>"]
     }
+}
+
+test "a subscription left waiting by a failed channel is rejected next tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Chat")
+        let _ = try pump_wire(mut c) { _ => fail Error.Backend }
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"refused\"}"]
+    }
+}
+
+test "the id of a subscription a failed channel left waiting can be used again" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        subscribe(5, "s1", "Chat")
+        let _ = try pump_wire(mut c) { _ => fail Error.Backend }
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Chat")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"confirm\",\"id\":\"s1\"}"]
+    }
+}
+
+test "one socket's messages reach the channel up to 32 KiB a tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        let blob = "y".repeat(12_000)
+        let bytes: Vec<u8> = []
+        for _ in 0..5 { bytes.push_bytes(client_text("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"t\":\"$blob\"}}")) }
+        Script.feed(5, bytes)
+        tick(mut c)
+        let first = server_frames(5).len()
+        tick(mut c)
+        assert first == 3 && server_frames(5).len() == 2
+    }
+}
+
+test "broadcasts past the tick's fan-out budget wait for the next tick, in order" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        for n in 1..=8 {
+            let raw = n.to_i32()
+            let _ = open_socket(raw)
+            subscribe(raw, "a", "Chat")
+        }
+        tick(mut c)
+        for n in 1..=8 { let _ = server_frames(n.to_i32()) }
+        let blob = "y".repeat(30_000)
+        for i in 0..6 { PubSub.publish("chat", std.bytes.of_str("{\"i\":$i,\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        let first = [broadcast_index(f) for f in server_frames(8)]
+        tick(mut c)
+        let second = [broadcast_index(f) for f in server_frames(8)]
+        assert first == ["0", "1", "2", "3"] && second == ["4", "5"]
+    }
+}
+
+test "a socket past the sockets one identity may hold is refused with 1013" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_per_identity: 2 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket_as(5, "u")
+        let _ = open_socket_as(6, "u")
+        let third = open_socket_as(7, "u")
+        tick(mut c)
+        assert !third && server_frames(7) == ["<close 1013>"]
+    }
+}
+
+test "another identity is not counted against one identity's sockets" {
+    provide { Sockets.Memory(SocketLimits { max_per_identity: 1 }) } {
+        let _ = open_socket_as(5, "u")
+        assert open_socket_as(6, "v")
+    }
+}
+
+test "an anonymous socket past the anonymous limit is refused" {
+    provide { Sockets.Memory(SocketLimits { max_anonymous: 1 }) } {
+        let _ = open_socket(5)
+        assert !open_socket(6)
+    }
+}
+
+test "a signed socket is not counted against the anonymous limit" {
+    provide { Sockets.Memory(SocketLimits { max_anonymous: 0 }) } {
+        assert open_socket_as(5, "u")
+    }
+}
+
+test "one identity may hold 8 sockets by default" {
+    assert SocketLimits {}.max_per_identity == 8
+}
+
+test "anonymous sockets are a quarter of the default socket limit" {
+    assert SocketLimits {}.max_anonymous == 256
 }
 
 test "the default queue limit is 256 KiB" {

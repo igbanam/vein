@@ -53,14 +53,16 @@ priv const CLOSE_TRY_LATER: u16 = 1013
 priv const MAX_CONTROL_PAYLOAD: u64 = 125
 
 /// Decodes the whole frames in `r.rx`, in order, and drops their bytes. Stops after a `Close` or
-/// a `Fail` (nothing after either is read), after `max_texts` texts (the rest waits in `r.rx`),
-/// or at an incomplete frame (its bytes wait for the next read).
-priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64) -> Vec<FrameEvent> {
+/// a `Fail` (nothing after either is read), after `max_texts` texts or once the texts reach
+/// `max_text_bytes` together (the text that reaches it is the last; the rest waits in `r.rx`), or
+/// at an incomplete frame (its bytes wait for the next read).
+priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64, max_text_bytes: u64) -> Vec<FrameEvent> {
     let out: Vec<FrameEvent> = []
     let at: u64 = 0
     let texts: u64 = 0
+    let text_bytes: u64 = 0
     let n = r.rx.len()
-    while at < n && texts < max_texts {
+    while at < n && texts < max_texts && text_bytes < max_text_bytes {
         let room = max_message.saturating_sub(r.message.len())
         let cap = std.num.max(room, MAX_CONTROL_PAYLOAD)
         let decoded = http.ws_decode_frame(r.rx.view_range(at, n), cap)
@@ -80,6 +82,7 @@ priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64) -> Vec
                 match event {
                     .Some(.Text(bytes)) => {
                         texts += 1
+                        text_bytes = text_bytes.saturating_add(bytes.len())
                         out.push(.Text(bytes))
                     },
                     .Some(.Close) => {
@@ -113,6 +116,11 @@ priv fn frame_event(mut r: FrameReader, frame: http.WsFrame, max_message: u64) -
         return .Some(.Fail(CLOSE_PROTOCOL_ERROR))
     }
     let op = frame.opcode
+    let control = op == http.WS_OPCODE_PING || op == http.WS_OPCODE_PONG || op == http.WS_OPCODE_CLOSE
+    if control && (!frame.fin || frame.payload.len() > MAX_CONTROL_PAYLOAD) {
+        // RFC 6455 section 5.5: control frames are final and carry at most 125 bytes.
+        return .Some(.Fail(CLOSE_PROTOCOL_ERROR))
+    }
     if op == http.WS_OPCODE_PING { return .Some(.Ping(frame.payload.clone())) }
     if op == http.WS_OPCODE_PONG { return .Some(.Pong) }
     if op == http.WS_OPCODE_CLOSE { return .Some(.Close) }
