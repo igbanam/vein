@@ -79,16 +79,17 @@ pub fn site_router() -> http.Router fails { http.RouteConflict } {
 
 /// The site (`Site.Root` hands it every request but the cable's streams): answers what needs no
 /// routing (`before_routing`, finished by `finish_early`: security headers and the request log),
-/// opens the visit, provides the request layers and the controllers for this one request,
-/// dispatches through `site_router`, and finishes the reply (cookies, security headers, error
-/// pages, the log).
+/// opens the visit (a body over `body_limit` answers 413), provides the request layers and the
+/// controllers for this one request, dispatches through `site_router`, and finishes the reply
+/// (cookies, security headers, error pages, the log). The stored files' backend and previewer
+/// (`main` provides them once) reach the controllers, so `vein.storage.store`, `variant` and
+/// `preview` work in a request.
 pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
         sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
-        std.Log,
-        // By hand: the posts' cover frame shows variants and previews (Task 17).
         vein.storage.Blobs, vein.storage.Previewer,
+        std.Log,
     }
     fails { http.RouteConflict }
 {
@@ -100,7 +101,7 @@ pub layer Site.Web(config: vein.web.Config): http.App
 
     fn handle(mut req: http.Request) -> http.Response {
         if vein.web.before_routing(mut req, config) is .Some(early) { return vein.web.finish_early(req, early, config) }
-        let visit = vein.web.Visit.open(req, config)
+        let visit = vein.web.Visit.open_within(req, config, body_limit(req, config))
         if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
             vein.web.Session.Live(visit.share()),
@@ -198,6 +199,15 @@ pub layer Site.Root: http.Exchange
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+}
+
+/// The most body bytes the visit lets `req` carry: `MOST_UPLOAD_BYTES` on the upload route (a
+/// `PUT` to `DISK_UPLOAD_PREFIX` and one token segment, which `Site.Root` caps at that size and
+/// `vein.storage.Files.disk_upload` checks against its token), `config.params.max_bytes`, the
+/// limit of every form and parameter, everywhere else.
+priv fn body_limit(req: http.Request, config: vein.web.Config) -> u64 {
+    if req.method() is .Put && !upload_token(req).is_empty() { return MOST_UPLOAD_BYTES }
+    config.params.max_bytes
 }
 
 /// The token of an upload route's path (what follows `DISK_UPLOAD_PREFIX`); empty for any other

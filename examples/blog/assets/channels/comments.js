@@ -4,9 +4,11 @@
 //
 // On a post page with <section id="comments" data-comments-post="ID"> (a signed-in reader's), it
 // subscribes to that post's comments, writes each comment it receives as a list item (as text,
-// never markup), and sends the section's form as a comment. The socket opens on the first such
-// page, not at import, so it carries that page's <meta name="vein-cable-token">; it is kept across
-// Turbo visits (reload the page after signing in as someone else).
+// never markup), and sends the section's form as a comment. It makes its own consumer on the
+// first such page rather than importing channels/consumer, which opens a socket at import on
+// every page, signed out or not. vein/cable reads <meta name="vein-cable-token"> at each
+// (re)connect, but an open socket keeps the identity it connected with across Turbo visits
+// (reload the page after signing in as someone else).
 import { createConsumer } from "vein/cable"
 
 let consumer = null
