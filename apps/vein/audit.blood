@@ -99,16 +99,27 @@ priv struct Holes {
     chunks: Vec<str>
     /// The template line each `<%= %>` tag opens on.
     lines: Vec<u64>
+    /// The code of each `<%= %>` and `<% %>` tag, in order.
+    code: Vec<CodeTag>
+}
+
+/// The code between a hole's `<%=` (or a code tag's `<%`) and its `%>`, and the template line it
+/// starts on.
+priv struct CodeTag {
+    text: str
+    line: u64
 }
 
 /// Splits a template's text at its `<%= %>` holes. `<%@ %>`, `<% %>` and `<%# %>` tags are left
-/// out of the chunks. A tag ends at the first `%>` (for a code tag or a hole, the first outside a
-/// `"..."` string, `\` escaping one byte). A tag that never ends ends the text. The text a
-/// standalone tag line would drop (its indentation and line feed) stays in the chunks, so a
-/// chunk can hold white space the compiled view does not write. Linear; never traps.
+/// out of the chunks; the code of holes and `<% %>` tags is kept in `code`. A tag ends at the
+/// first `%>` (for a code tag or a hole, the first outside a `"..."` string, `\` escaping one
+/// byte). A tag that never ends ends the text. The text a standalone tag line would drop (its
+/// indentation and line feed) stays in the chunks, so a chunk can hold white space the compiled
+/// view does not write. Linear; never traps.
 priv fn template_chunks(text: str) -> Holes {
     let chunks: Vec<str> = []
     let lines: Vec<u64> = []
+    let code: Vec<CodeTag> = []
     let current = std.bytes.Bytes.new()
     let line: u64 = 1
     let i: u64 = 0
@@ -150,6 +161,10 @@ priv fn template_chunks(text: str) -> Holes {
                 current = std.bytes.Bytes.new()
                 lines.push(open_line)
             }
+            if kind != '#' && kind != '@' {
+                let start = std.num.min(if kind == '=' { i + 3 } else { i + 2 }, j)
+                code.push(CodeTag { text: bytes_between(text, start, j), line: open_line })
+            }
             if !closed {
                 i = n
             } else {
@@ -164,7 +179,7 @@ priv fn template_chunks(text: str) -> Holes {
         i += 1
     }
     chunks.push(current.into_str_lossy())
-    Holes { chunks: chunks, lines: lines }
+    Holes { chunks: chunks, lines: lines, code: code }
 }
 
 /// The URL rule the compiler cannot apply (`vein.template.compile` leaves it to the run-time
@@ -213,19 +228,167 @@ priv fn last_quote(text: str) -> Option<u64> {
     .None
 }
 
-/// The texts that call `vein.html`'s literal writer (ruling P61).
+/// The texts that write markup outside the `vein.html` gate, matched anywhere in a line: the
+/// gate's own literal writer (ruling P61) and the upstream items contracts 5 flags (rulings H13,
+/// H13a). `html.begin`, `html.build` and `with_buffer` carry no `(`, so Blood's trailing-closure
+/// call (`html.build { b => ... }`) is matched too. Bare `html"`, `html.strict` and
+/// `namespace html` have rules of their own (`flagged_text`).
 priv fn builder_calls() -> Vec<str> {
-    ["vein.html.begin(", "Builder.lit", "Builder.finish", ".lit(", "raw_trusted"]
+    [
+        "vein.html.begin(", "Builder.lit", "Builder.finish", ".lit(", "raw_trusted", "html.begin",
+        "html.Interpolator", "html.build", "html.Buffer", "html.Tag", "impl html.Render", "Render for",
+        "render_into", "with_buffer",
+    ]
 }
 
-/// Ruling P61: only generated views (`gen/`) and Vein's own packages may write literal markup.
-/// Every `.blood` file under `root` outside `gen/` (names starting with `.` skipped, symbolic
-/// links not followed, at most 32 folders deep) is read, and each line that is not a `//`
-/// comment and holds `vein.html.begin(`, `Builder.lit`, `Builder.finish`, `.lit(` or
-/// `raw_trusted` is a finding, `path:line: ...`. A text search: it does not see a call through an
-/// alias, and a match inside a string literal counts.
-priv fn builder_findings(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let out: Vec<str> = []
+/// The texts that count only when the byte before them is not `.`, `"` or an identifier byte, so
+/// `vein.html"..."` (the gate) is not upstream's `html"..."` (ruling H13), nor is the string
+/// `"html"` (as in `Dep { name: "html" }`).
+priv fn bare_calls() -> Vec<str> {
+    ["html\"", "html.strict"]
+}
+
+/// The minting text `code` holds, if any, in this order: `builder_calls`, `bare_calls`, then a
+/// line that starts `namespace html` followed by its end, a space or `.` (an app namespace that
+/// shadows the package; H13a). `code` is one line, without a counted trusted marker.
+priv fn flagged_text(code: str) -> Option<str> {
+    for call in builder_calls() {
+        if code.contains(call) {
+            return .Some(call.clone())
+        }
+    }
+    for call in bare_calls() {
+        if holds_bare(code, call) {
+            return .Some(call.clone())
+        }
+    }
+    let trimmed = code.trim()
+    let word = "namespace html"
+    if trimmed.starts_with(word) {
+        if trimmed.len() == word.len() {
+            return .Some(word)
+        }
+        let next = trimmed.byte(word.len())
+        if next == ' ' || next == '.' || next == '\t' {
+            return .Some(word)
+        }
+    }
+    .None
+}
+
+/// Whether `call` occurs in `text` at a place where the byte before it is not `.`, `"` or an
+/// identifier byte (or where it starts `text`). Linear in `text` for each start of `call`.
+priv fn holds_bare(text: str, call: str) -> bool {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(call, from) ?? text.len()
+        if at >= text.len() {
+            return false
+        }
+        if at == 0 {
+            return true
+        }
+        let before = text.byte(at - 1)
+        if before != '.' && before != '"' && !is_identifier_byte(before) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+/// An ASCII letter, digit or `_`.
+priv fn is_identifier_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The text after `//` that makes a trusted marker (ruling H19).
+priv const TRUSTED_MARKER: str = " vein:trusted"
+
+/// The offset of the `//` that starts a counted `// vein:trusted` marker on `line`, if there is
+/// one (ruling H20). The same rule as `vein.template`'s `trusted_marker_at`, which strips the
+/// marker from compiled views: the marker's `//` is the last `//` on the line (found left to right
+/// in steps of two), it is followed by ` vein:trusted` and then the line end, a space or a tab,
+/// and an even number of `"` precede it, a `\` skipping the byte after it (so never inside a
+/// string literal). `audit_tests.blood` compiles its rows with `vein.template.compile` to hold
+/// the two rules equal.
+priv fn trusted_marker_at(line: str) -> Option<u64> {
+    let n = line.len()
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < n {
+        if line.byte(i) == '/' && line.byte(i + 1) == '/' {
+            last = .Some(i)
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let .Some(at) = last else { return .None }
+    let rest = bytes_between(line, at + 2, n)
+    if !rest.starts_with(TRUSTED_MARKER) { return .None }
+    let after = TRUSTED_MARKER.len()
+    if after < rest.len() {
+        let c = rest.byte(after)
+        if c != ' ' && c != '\t' { return .None }
+    }
+    let quotes: u64 = 0
+    let j: u64 = 0
+    while j < at {
+        let c = line.byte(j)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '"' { quotes += 1 }
+        j += 1
+    }
+    if quotes % 2 != 0 { return .None }
+    .Some(at)
+}
+
+/// What the literal-markup scan found: its findings, and one `path:line: reason` per flagged line
+/// that a reasoned `// vein:trusted` marker let through (ruling H19, H20).
+priv struct MarkupScan {
+    findings: Vec<str>
+    trusted: Vec<str>
+}
+
+/// Judges one line of code at `at` (`path:line: `). A line whose trimmed text starts with `//`
+/// is a comment and is skipped. A counted trusted marker (`trusted_marker_at`) cuts the line
+/// there: with no reason (nothing but spaces and tabs after `vein:trusted`) it is a finding;
+/// with a reason, a minting text before it is let through and listed in `trusted`. Without a
+/// marker, a minting text (`flagged_text`) is a finding. At most one finding per line.
+priv fn judge_code_line(at: str, line: str, mut scan: MarkupScan) {
+    if line.trim().starts_with("//") {
+        return
+    }
+    let .Some(cut) = trusted_marker_at(line) else {
+        if flagged_text(line) is .Some(call) {
+            scan.findings.push("${at}calls `$call`; only generated views (gen/) may write literal markup (ruling P61)")
+        }
+        return
+    }
+    let reason = bytes_between(line, cut + 2 + TRUSTED_MARKER.len(), line.len()).trim()
+    if reason.is_empty() {
+        scan.findings.push("${at}`// vein:trusted` needs a reason after it (ruling H19)")
+        return
+    }
+    if flagged_text(bytes_between(line, 0, cut)).is_some() {
+        scan.trusted.push("${at}${printable(reason)}")
+    }
+}
+
+/// The literal-markup scan (rulings P61, H13, H13a, H19, H20): only generated views (`gen/`) and
+/// Vein's own packages may write markup outside the `vein.html` gate. Every line of every
+/// `.blood` file under `root` outside `gen/` (names starting with `.` skipped, symbolic links not
+/// followed, at most 32 folders deep), and every line of code inside the `<%= %>` and `<% %>`
+/// tags of every template under `app/views` (`template_chunks`' tag reader; literal template
+/// text, comments and directives are not read), is judged by `judge_code_line`. Findings are
+/// `path:line: ...`, templates at `app/views/<path>:<line>: ...`. A text search: it does not see
+/// a call through an alias, and a match inside a string literal counts.
+priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let scan = MarkupScan { findings: [], trusted: [] }
     for rel in blood_files(root)? {
         let text = std.sys.Fs.read_text(std.path.join(root, rel)) catch {
             std.sys.IoError { kind, path } => fail io_error(rel, std.sys.IoError { kind, path }),
@@ -234,19 +397,29 @@ priv fn builder_findings(root: str) -> Vec<str> needs { std.sys.Fs } fails { Err
         let number: u64 = 0
         for line in text.split("\n") {
             number += 1
-            let trimmed = line.trim()
-            if trimmed.starts_with("//") {
-                continue
-            }
-            for call in builder_calls() {
-                if trimmed.contains(call) {
-                    out.push("${printable(rel)}:$number: calls `$call`; only generated views (gen/) may write literal markup (ruling P61)")
-                    break
-                }
+            judge_code_line("${printable(rel)}:$number: ", line, mut scan)
+        }
+    }
+    let views = std.path.join(root, VIEWS_DIR)
+    let present = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
+    if !present {
+        return scan
+    }
+    for source in collect_templates(root)? {
+        for tag in template_chunks(source.text).code {
+            let number = tag.line
+            for line in tag.text.split("\n") {
+                judge_code_line(template_at(source.path, number), line, mut scan)
+                number = number.saturating_add(1)
             }
         }
     }
-    out
+    scan
+}
+
+/// The findings of `markup_scan`.
+priv fn builder_findings(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    markup_scan(root)?.findings
 }
 
 /// The `.blood` files under `root` outside the top-level `gen` folder, as paths relative to it,
