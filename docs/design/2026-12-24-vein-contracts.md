@@ -1672,7 +1672,7 @@ pub service Previewer {
     fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error }
     fn analyze(data: [u8], content_type: str) -> Metadata fails { Error }
 }
-pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log }   // WP-32 (ruling 32-needs): Env for std.sys.temp_dir(), Log for the failed-tool Debug record
+pub layer Previewer.Tools(work_root: str): Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.Log }   // WP-32, W3-19b: runs under work_root, Log for the failed-tool Debug record
 pub layer Previewer.None: Previewer       // `still` and `analyze` fail `Unavailable { tool: "none" }`
 /// The size and length of `blob`: an image is probed, a video or PDF goes to `Previewer`.
 pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error }
@@ -1742,8 +1742,12 @@ the 100 MiB `store` takes); the count covers reading and building the reply, not
 server is still writing to a slow client (31-residual: bounded only by the server's connection
 limit until `http` can stream a body). The count is per `Files.Live` instance, so the app provides
 `Files.Live` once around its serve. `Files` is
-mounted in `Site.Web`, not answered in `Site.Root`; `Site.Root.check_head` only chooses the body
-plan (`Spool` up to 100 MiB for `PUT /vein/files/disk/{token}`, the default otherwise; PF-6).
+mounted in `Site.Web`, not answered in `Site.Root` (PF-6). At 0.0.23 a body plan is a route's
+`RoutePolicy` (`check_head` answers only `Proceed`, `ProceedNoContinue` or `Reply`).
+`Site.Root.routes` registers `PUT /vein/files/disk/{token}` with `RoutePolicy { max_body:
+.Some(104_857_600), body_plan: .Spool { max_bytes: 104_857_600 } }` (a route's `max_body`
+overrides `Config.max_body`; `Spool` arrives `Buffered`); `Site.Root.check_head` is that route's
+pre-body gate: 404 until direct uploads check the token there (Task 19).
 Task 1b declared `Files` with `@derive(http.Api)` and no layer, and Blood accepted it, so no
 fallback was needed. Every storage URL a view writes (`signed_path`, variant paths) goes through a
 URL hole of the gate; their values are relative paths of `[A-Za-z0-9._%/?=-]` with no `&`, `,` or
@@ -1753,7 +1757,7 @@ white space, so every token of a `srcset` passes (W3-32).
 `pdftoppm` up itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` (that order),
 runs it by absolute path with `env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"])`
 (no `*_MASTER_KEY`), `timeout_ns` 30 s, stdout to a file in a fresh folder under
-`std.sys.temp_dir()` (`Stream.File`), the folder removed afterwards; a tool not found fails
+the layer's `work_root` (W3-19b; `Stream.File`), the folder removed afterwards; a tool not found fails
 `Unavailable { tool: "<name>" }`, and a failed run's output file is never read. `std.sys.Command`
 resolves a bare program name on the parent's `PATH`, not `env`'s (Task 1a probe; `plans/upstream.md`
 "Command PATH"). Package tests drive it through a private `Tool` service (`Tool.Live`,
@@ -1781,8 +1785,15 @@ The rest of `Previewer.Tools` as built (WP-32, rulings 32-needs, 32-flags, 32-fs
   `Timeout` (the folder is removed all the same). Every output file and captured stdout is read only up to
   20 MiB (PF-17; `TooLarge` past it, files opened `NoFollow`); a clean exit with no output is
   `Integrity`; input over 100 MiB is `TooLarge` before any tool runs.
-- The run folder is `<temp_dir>/vein-media-<ns>-<try>` (mode `0700`, created new; a taken name is
-  skipped, at most 16 tries); `temp_dir` must be absolute and made of `[A-Za-z0-9/._-]`, else `Io`.
+- The run folder is `<root>/vein-media-<ns>-<try>` (mode `0700`, created new; a taken name is
+  skipped, at most 16 tries). `work_root` is refused (`Io`, no tool runs) when empty, starting
+  with `-` or holding anything outside `[A-Za-z0-9/._-]`; it is resolved through
+  `std.sys.Fs.resolve` (absolute on the system file system; a result still relative is prefixed
+  `./`, so no tool argument starts with `-`), must then start with `/` or `./` in the same
+  alphabet, and is made if missing. A layer parameter has no default value at Blood 0.0.23, so a
+  generated app passes `"tmp"` (its own `tmp/`, ignored by git). `std.sys.temp_dir()` is not used
+  because it needs `std.sys.Env`, which `vein.storage`'s ceiling does not grant (W3-19b: the
+  storage package never reads the environment).
   The input is the file `input` (mode `0600`, created new); stderr goes to a file in the folder,
   and for a failed run its first 200 printable bytes go to one Debug record (contracts 24); the
   error carries nothing from stderr.
@@ -2233,8 +2244,11 @@ dependency. `package_graph()` adds `html` to the rows section 1 gives it.
 holds one embedded file per script, each owned by the task that owns the script: `hotwire.blood`
 (WP-30b: `priv const` byte strings for Turbo, Stimulus and both licences), `vein_cable.blood`
 (WP-34b) and `vein_upload.blood` (WP-31b), each written by the Blood program `tools/vein-embed`
-(WP-30b creates it; kept in the repository; `blood run vein_embed.main -- <source> <namespace const> <out>`);
-they hold constants only. The registry `pub fn script_files(names: [str]) -> Vec<File>` lives in
+(WP-30b created it; kept in the repository; `blood run vein_embed.main -- <source> <namespace.CONST>
+[<source> <namespace.CONST> ...] <out>`, one or more pairs then the output file);
+they hold constants only. The registry `pub fn script_files(names: [str]) -> Vec<File> fails { Error }`
+(`BadName` for an unknown name, `Conflict` for a name given twice; `"turbo"` and `"stimulus"` each
+write the script and its `LICENSE-*`) lives in
 `scripts/files.blood` (WP-30b; Tasks 19 and 13 also modify it and
 `tools/vein-check/scripts_tests.blood`). Paths in apps: `assets/vendor/turbo.js`,
 `assets/vendor/stimulus.js`, `assets/vendor/LICENSE-turbo`, `assets/vendor/LICENSE-stimulus`,
@@ -2245,13 +2259,29 @@ of each embedded script equals its line in `vendor/hotwire/SHA256SUMS` or in the
 
 **Full apps in wave 3 (rulings W3-16, W3-18; owner Q4, Q9).** Generated full apps get live updates
 and files by default: `Site.Root`, `Site.Tick`, `http.SseHub.Memory`, `vein.cable.PubSub.Db`,
-`vein.cable.Listeners.Memory`, `tick_ms: .Some(100)`; `vein.storage.Blobs.Disk("storage")` and
-`Files` mounted at `FILES_PATH` in `Site.Web` (PF-6); dependencies `vein.cable`, `vein.turbo`,
-`vein.storage`; the initial migration creates the cable and storage tables from their
-`schema_sql` (the job tables come through the existing `vein.job.schema_sql` step, PF-4);
-`config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus` (Task 12), `vein/upload`
-(Task 19) and `vein/cable` (Task 13); `assets/application.js` holds the import lines,
-`Application.start()` and (Task 19) `import "vein/upload"`. `--api` apps are unchanged. The
+`vein.cable.Listeners.Memory`, `tick_ms: .Some(100)`; `vein.storage.Blobs.Disk("storage")`,
+`vein.storage.Previewer.Tools("tmp")` and `Files` mounted at `FILES_PATH` in `Site.Web` (PF-6);
+dependencies `vein.cable`, `vein.turbo`, `vein.storage`. As built (WP-30b, Task 12): the outer
+app-lifetime `provide` in `main.blood` holds `http.SseHub.Memory`, `vein.cable.Listeners.Memory`,
+`vein.cable.PubSub.Db`, `vein.storage.Blobs.Disk("storage")`, `vein.storage.Previewer.Tools("tmp")`
+and `vein.storage.Files.Live`, once around the serve (before `// vein:layers`), and the serve
+provides `Site.Web(web)`, `Site.Root` and `Site.Tick` with `options.tick_ms = .Some(100)`.
+`Site.Root` (needs `{ http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners }`) answers
+the cable stream path and registers `PUT /vein/files/disk/{token}` with a 100 MiB `Spool` plan,
+which its `check_head` refuses with 404 until direct uploads (WP-31b, Task 19) check the token
+there; `Site.Tick` (needs `{ vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log }`)
+keeps its cursors in a `Shared<Mutex<Cursors>>`. `Site.Live` forwards only `GET` and `HEAD` to
+`Files` until Task 19 (`Files.Live.direct_upload` and `disk_upload` are pending bodies). The
+cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
+`create_vein_storage_tables`, written from their `schema_sql`, after the job queue's migration 1
+`vein.job` (PF-4); the test provide lists gain `vein.storage.Blobs.Memory` and
+`vein.storage.Files.Live`. `config/importmap.toml` pins `@hotwired/turbo` and `@hotwired/stimulus`
+(Task 12), `vein/upload` (Task 19) and `vein/cable` (Task 13); `assets/application.js` imports
+both Hotwire modules and runs `window.Stimulus = Application.start()` (Task 19 adds
+`import "vein/upload"`); `assets/vendor/{turbo,stimulus}.js` and `assets/vendor/LICENSE-*` are
+written from the binary (`script_files`). The generated `.gitignore` gains `storage/` (where
+`Blobs.Disk` keeps files) and `/tmp/` (where `Previewer.Tools` runs its tools). `--api` apps are
+unchanged (their files are byte-identical, pinned by three digests). The
 generated `main.blood` provides app-lifetime layers once, around the whole command `match`, with
 `// vein:layers` inside that `provide`; `Jobs` no longer derives `Copy` (W3-18). `channel` is
 written by Task 13 (`generators/channel.blood`, created there; today the `channel` arm is a
