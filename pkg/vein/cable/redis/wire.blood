@@ -1,0 +1,86 @@
+namespace vein.cable.redis
+
+/// The connection to one Redis server, as `PubSub.Redis` sees it (rulings P71, PF-10): one
+/// operation, a command and its reply. The shape of `vein.cache.redis`'s private `Wire`, kept
+/// separately (contracts 1 has no edge between the two packages). Tests provide a scripted layer
+/// (`Wire.Script` in `pubsub_tests.blood`); `Wire.Live` is the real one.
+priv service Wire {
+    /// Sends `args` as one command and answers the server's reply, error replies included.
+    /// Connects first when no connection is open, one attempt; a call that fails closes the
+    /// connection, so the next call connects again. Never retries a command, so a publish whose
+    /// reply was lost is never sent twice.
+    fn call(args: [redis.Arg]) -> redis.Value fails { redis.Error }
+}
+
+/// The real wire: one `redis.Client` in `link`, connected to `target` on first use. `target` is
+/// `.None` when the URL was refused: every call then fails `Config` without connecting.
+///
+/// No pooling (lead ruling 36-pool, copied knowingly): one client slot. Concurrent callers that
+/// find the slot empty each open a connection of their own, and `put_back` closes whichever
+/// client the slot already holds, so under a burst it is one connection per publish.
+///
+/// Not exercised against a server by package tests, which open no port (ruling P71, PF-21); its
+/// run against a real server is recorded in `plans/wp/WP-34c.md`.
+priv layer Wire.Live(link: Shared<Mutex<Option<redis.Client>>>, target: Option<redis.Config>): Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn call(args: [redis.Arg]) -> redis.Value fails { redis.Error } {
+        link_call(link, target, args)?
+    }
+}
+
+/// `Wire.call` over `link`: takes the client out (connecting one when there is none), sends the
+/// command, and puts the client back unless the call failed, in which case it is closed.
+priv fn link_call(link: Shared<Mutex<Option<redis.Client>>>, target: Option<redis.Config>, args: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+    let taken: Option<redis.Client> = link.with_mutex { slot => std.mem.replace(mut slot, .None) }
+    let client: redis.Client = match move taken {
+        .Some(c) => c,
+        .None => {
+            let .Some(config) = target else { fail .Config("unusable url") }
+            redis.Client.connect(config)?
+        },
+    }
+    let answered: Result<redis.Value, redis.Error> = try client.cmd_raw(args)
+    match answered {
+        .Ok(v) => {
+            put_back(link, move client)
+            v
+        },
+        .Err(e) => {
+            client.close()
+            fail e
+        },
+    }
+}
+
+/// Puts `client` back into `link`; a client another caller put there meanwhile is closed.
+priv fn put_back(link: Shared<Mutex<Option<redis.Client>>>, move client: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<redis.Client> = link.with_mutex { slot => std.mem.replace(mut slot, .Some(move client)) }
+    match move old {
+        .Some(c) => c.close(),
+        .None => {},
+    }
+}
+
+/// Closes the connection when the `PubSub.Redis` `provide` ends.
+priv fn hang_up(move link: Shared<Mutex<Option<redis.Client>>>) needs { std.sys.Net, std.sys.Poll } {
+    Shared.release_mutex_with(move link) { move kept =>
+        match move kept {
+            .Some(c) => c.close(),
+            .None => {},
+        }
+    }
+}
+
+// Each operation of `PubSub.Redis` over `Wire.Live`. Here because a private layer is provided
+// only in its own file (Blood 0.0.22 and 0.0.23).
+
+priv fn live_publish(link: Shared<Mutex<Option<redis.Client>>>, target: Option<redis.Config>, prefix: str, topic: str, payload: [u8]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+    provide { Wire.Live(link, target) } { wire_publish(prefix, topic, payload)? }
+}
+
+priv fn live_poll(link: Shared<Mutex<Option<redis.Client>>>, target: Option<redis.Config>, prefix: str, topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+    provide { Wire.Live(link, target) } { wire_poll(prefix, topic, cursor, mut out)? }
+}
+
+priv fn live_head(link: Shared<Mutex<Option<redis.Client>>>, target: Option<redis.Config>, prefix: str, topic: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+    provide { Wire.Live(link, target) } { wire_head(prefix, topic)? }
+}
