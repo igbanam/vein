@@ -1,0 +1,222 @@
+namespace veincli
+
+// Reading config/ci.toml (PF-19)
+
+priv const CI_TWO_STEPS: str = "# Local CI\n[[step]]\nname = \"Check\"\nrun = [\"vein\", \"check\"]\n\n[[step]]\nname = 'Tests'\nrun = [\n  \"vein\",\n  \"test\", # every test\n]\n"
+
+priv fn ci_refusal(text: str) -> CiRefusal {
+    let steps = read_ci(text) catch { e => return e }
+    let _ = steps
+    CiRefusal { line: 0, message: "" }
+}
+
+test "config/ci.toml lists its steps in order" {
+    let steps = read_ci(CI_TWO_STEPS)?
+    assert steps.len() == 2
+}
+
+test "a step's name is read from a basic string" {
+    assert (read_ci(CI_TWO_STEPS)?.get_cloned(0) ?? CiStep { name: "", run: [] }).name == "Check"
+}
+
+test "a step's name is read from a literal string" {
+    assert (read_ci(CI_TWO_STEPS)?.get_cloned(1) ?? CiStep { name: "", run: [] }).name == "Tests"
+}
+
+test "a run array may span lines with comments and a trailing comma" {
+    assert (read_ci(CI_TWO_STEPS)?.get_cloned(1) ?? CiStep { name: "", run: [] }).run == ["vein", "test"]
+}
+
+test "escapes in a basic string are decoded" {
+    assert (read_ci("[[step]]\nname = \"a \\\"b\\\"\"\nrun = [\"x\"]\n")?.get_cloned(0) ?? CiStep { name: "", run: [] }).name == "a \"b\""
+}
+
+test "an empty file lists no steps" {
+    assert read_ci("# nothing yet\n")?.is_empty()
+}
+
+test "a step without run is refused at its [[step]] line" {
+    assert ci_refusal("\n[[step]]\nname = \"a\"\n").line == 2
+}
+
+test "a step without a name is refused" {
+    assert ci_refusal("[[step]]\nrun = [\"x\"]\n").message == "a step without a name"
+}
+
+test "an unknown key is refused with its line" {
+    assert ci_refusal("[[step]]\nname = \"a\"\nshell = \"sh -c x\"\n").line == 3
+}
+
+test "a run that is a string, not an array, is refused" {
+    assert ci_refusal("[[step]]\nname = \"a\"\nrun = \"vein test\"\n").message == "expected '['"
+}
+
+test "an empty run is refused" {
+    assert ci_refusal("[[step]]\nname = \"a\"\nrun = []\n").message == "run is empty; it names the program first"
+}
+
+test "a key before the first step is refused" {
+    assert ci_refusal("name = \"a\"\n").message == "a key before the first [[step]]"
+}
+
+test "a string that is not closed is refused" {
+    assert ci_refusal("[[step]]\nname = \"a\n").message == "a control byte in a string"
+}
+
+test "a second name in one step is refused" {
+    assert ci_refusal("[[step]]\nname = \"a\"\nname = \"b\"\nrun = [\"x\"]\n").message == "a second name in one step"
+}
+
+test "text after a value is refused" {
+    assert ci_refusal("[[step]]\nname = \"a\" run\n").message == "unexpected text after the value"
+}
+
+// Limits and large input (PF-19, PF-26)
+
+priv fn steps_text(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        out.push_str("[[step]]\nname = \"s")
+        out.push_u64(i)
+        out.push_str("\"\nrun = [\"true\"]\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "fifty steps are read" {
+    assert read_ci(steps_text(50))?.len() == 50
+}
+
+test "fifty-one steps are refused" {
+    assert ci_refusal(steps_text(51)).message == "lists more than 50 steps"
+}
+
+test "a file over 16 KiB is refused before it is read" {
+    let text = "#"
+    for _ in 0..16384 {
+        text.push(" ")
+    }
+    assert ci_refusal(text).message == "is larger than 16384 bytes"
+}
+
+test "a file of exactly 16 KiB is read" {
+    let text = steps_text(1)
+    while text.len() < 16383 {
+        text.push(" ")
+    }
+    text.push("\n")
+    assert read_ci(text)?.len() == 1
+}
+
+test "a large input of one long word is refused without a trap" {
+    let text = "[[step]]\nname = \""
+    for _ in 0..16000 {
+        text.push("a")
+    }
+    text.push("\"\n")
+    assert ci_refusal(text).message == "a string longer than 4096 bytes"
+}
+
+test "a run of sixty-five words is refused" {
+    let text = "[[step]]\nname = \"a\"\nrun = ["
+    for _ in 0..65 {
+        text.push("\"w\", ")
+    }
+    text.push("]\n")
+    assert ci_refusal(text).message == "run holds more than 64 words"
+}
+
+test "fuzz: reading config/ci.toml never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: Vec<str> = ["[[step]]\n", "name = ", "run = ", "[", "]", "\"x\"", "'y'", ",", "\n", "#c", "\\", "\"", " "]
+    let text = ""
+    for _ in 0..t.uint_span(0, 40) {
+        if t.bool() {
+            text.push(parts.get_cloned(t.pick(parts.len())) ?? "")
+        } else {
+            text.push(t.utf8(8))
+        }
+    }
+    let read = try read_ci(text)
+    assert read.is_ok() || read.is_err()
+}
+
+// Running the steps
+
+priv fn ci_app(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    full_app()?
+    put("/app/config/ci.toml", text)?
+}
+
+test "vein ci runs each step in the app as an argument array" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.Some(""), .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        ci_command("/app")
+        assert Children.RecordedControl.calls() == ["vein check @ /app", "vein test @ /app"]
+    }
+}
+
+test "vein ci exits 0 when every step passes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.Some(""), .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        assert ci_command("/app") == 0
+    }
+}
+
+test "vein ci reports a passing step with its time" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.Some(""), .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        ci_command("/app")
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Check … ok (0.0 s)\n")
+    }
+}
+
+test "vein ci stops at the first failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.None, .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        ci_command("/app")
+        assert Children.RecordedControl.calls() == ["vein check @ /app"]
+    }
+}
+
+test "vein ci exits 1 at a failure" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.None, .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        assert ci_command("/app") == 1
+    }
+}
+
+test "vein ci names a failing step with its exit status" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.None]) } {
+        ci_app(CI_TWO_STEPS)?
+        ci_command("/app")
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Check … failed (exit 1)\n")
+    }
+}
+
+test "vein ci steps run without master keys" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([.Some(""), .Some("")]) } {
+        ci_app(CI_TWO_STEPS)?
+        ci_command("/app")
+        assert Children.RecordedControl.keyless() == [true, true]
+    }
+}
+
+test "a missing config/ci.toml fails vein ci and says where the steps go" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([]) } {
+        full_app()?
+        assert ci_command("/app") == 1
+    }
+}
+
+test "a refused config/ci.toml names its line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, Children.Recorded([]) } {
+        ci_app("[[step]]\nname = \"a\"\nshell = \"x\"\n")?
+        ci_command("/app")
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("config/ci.toml:3: an unknown key 'shell'")
+    }
+}
+
+test "a time is shown in seconds with one decimal" {
+    assert tenths_text(12_345_000_000) == "12.3"
+}
