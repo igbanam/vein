@@ -231,13 +231,16 @@ pub fn site_router() -> http.Router fails { http.RouteConflict } {
 priv const SITE_WEB_TEXT: str = r#"
 /// The site (`Site.Root` hands it every request but the cable's streams): answers what needs no
 /// routing (`before_routing`, finished by `finish_early`: security headers and the request log),
-/// opens the visit, provides the request layers and the controllers for this one request,
-/// dispatches through `site_router`, and finishes the reply (cookies, security headers, error
-/// pages, the log).
+/// opens the visit (a body over `body_limit` answers 413), provides the request layers and the
+/// controllers for this one request, dispatches through `site_router`, and finishes the reply
+/// (cookies, security headers, error pages, the log). The stored files' backend and previewer
+/// (`main` provides them once) reach the controllers, so `vein.storage.store`, `variant` and
+/// `preview` work in a request.
 pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
         sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        vein.storage.Blobs, vein.storage.Previewer,
         std.Log,
     }
     fails { http.RouteConflict }
@@ -250,7 +253,7 @@ pub layer Site.Web(config: vein.web.Config): http.App
 
     fn handle(mut req: http.Request) -> http.Response {
         if vein.web.before_routing(mut req, config) is .Some(early) { return vein.web.finish_early(req, early, config) }
-        let visit = vein.web.Visit.open(req, config)
+        let visit = vein.web.Visit.open_within(req, config, body_limit(req, config))
         if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
             vein.web.Session.Live(visit.share()),
@@ -348,6 +351,15 @@ pub layer Site.Root: http.Exchange
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+}
+
+/// The most body bytes the visit lets `req` carry: `MOST_UPLOAD_BYTES` on the upload route (a
+/// `PUT` to `DISK_UPLOAD_PREFIX` and one token segment, which `Site.Root` caps at that size and
+/// `vein.storage.Files.disk_upload` checks against its token), `config.params.max_bytes`, the
+/// limit of every form and parameter, everywhere else.
+priv fn body_limit(req: http.Request, config: vein.web.Config) -> u64 {
+    if req.method() is .Put && !upload_token(req).is_empty() { return MOST_UPLOAD_BYTES }
+    config.params.max_bytes
 }
 
 /// The token of an upload route's path (what follows `DISK_UPLOAD_PREFIX`); empty for any other
@@ -564,6 +576,7 @@ priv const TEST_LAYERS_TEXT: str = r#"// The layers a test of this app provides 
 //         vein.i18n.Catalog.Memory([]),
 //         sql.sqlite.Memory,                    // `ready()` applies migrations()
 //         vein.storage.Blobs.Memory,            // stored files, in memory
+//         vein.storage.Previewer.None,          // no preview tools in tests
 //         vein.storage.Files.Live,
 //         Site.Web(test_config()),
 //     } {
@@ -616,7 +629,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -630,7 +643,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -646,7 +659,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -671,12 +684,22 @@ priv const APP_TESTS_TEXT: str = """
         }
     }
 
+    test "rolling every migration back drops every table, so migrating again creates them" {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            let _ = vein.record.migrate(migrations())?
+            // What `db reset` does: every `down`, newest first, then every `up` again. A table a
+            // `down` left behind would make its `up` fail.
+            let _ = vein.record.rollback(migrations(), migrations().len())?
+            assert vein.record.migrate(migrations())? == migrations().len()
+        }
+    }
+
     test "the mail previews are not found without diagnostics" {
         provide {
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -692,7 +715,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(c),
         } {
             ready()?
@@ -706,7 +729,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -721,7 +744,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -739,7 +762,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -787,7 +810,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -800,7 +823,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -813,7 +836,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             Site.Web(test_config()),
         } {
             ready()?
@@ -824,7 +847,17 @@ priv const APP_TESTS_TEXT: str = """
     /// The upload URL `vein.storage.Files` answers for a target of `size` bytes, asked for straight
     /// from the files (no visit), as a test's way to get a real disk-upload token.
     priv fn disk_upload_url(size: u64) -> str needs { vein.storage.Files } {
-        let request = "{\\"filename\\":\\"a.txt\\",\\"content_type\\":\\"text/plain\\",\\"byte_size\\":$${size},\\"checksum\\":\\"$${"0".repeat(64)}\\"}"
+        disk_upload_url_checked(size, "0".repeat(64))
+    }
+
+    /// The upload URL for exactly `body`: its size and its SHA-256.
+    priv fn upload_url_for(body: str) -> str needs { vein.storage.Files } {
+        disk_upload_url_checked(body.len(), std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(body))))
+    }
+
+    /// The upload URL for a target of `size` bytes whose SHA-256 is `checksum` (lower-case hex).
+    priv fn disk_upload_url_checked(size: u64, checksum: str) -> str needs { vein.storage.Files } {
+        let request = "{\\"filename\\":\\"a.txt\\",\\"content_type\\":\\"text/plain\\",\\"byte_size\\":$${size},\\"checksum\\":\\"$${checksum}\\"}"
         let reply = provide { vein.storage.Files.Http.App } {
             http.call(.Post, "/direct_uploads", "Content-Type: application/json\\r\\n", request)
         }
@@ -832,6 +865,90 @@ priv const APP_TESTS_TEXT: str = """
         let .Some(upload) = doc.root().get("upload") else { return "" }
         let .Some(url) = upload.get("url") else { return "" }
         url.as_str() ?? ""
+    }
+
+    // The upload route takes the 100 MiB its root route allows; every other request keeps the
+    // parameter limit (8 MiB by default), and the visit answers 413 past it.
+
+    test "an upload of 8,388,609 bytes to the upload route is stored" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let body = "a".repeat(8_388_609)
+            assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        }
+    }
+
+    test "an upload of 100 MiB to the upload route is stored" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let body = "a".repeat(104_857_600)
+            assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        }
+    }
+
+    test "an upload of 100 MiB and one byte to the upload route is refused with 413" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let body = "a".repeat(104_857_601)
+            assert http.call(.Put, disk_upload_url(5), visit_headers(), body).status == 413
+        }
+    }
+
+    test "a body of 8,388,609 bytes anywhere else is refused with 413" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            assert http.call(.Post, "/", visit_headers(), "a".repeat(8_388_609)).status == 413
+        }
+    }
+
+    test "a post of 8,388,609 bytes to the upload route's path is refused with 413" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            assert http.call(.Post, disk_upload_url(5), visit_headers(), "a".repeat(8_388_609)).status == 413
+        }
+    }
+
+    test "a put of 8,388,609 bytes beside the upload route is refused with 413" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            assert http.call(.Put, "/vein/files/disk/abc/more", visit_headers(), "a".repeat(8_388_609)).status == 413
+        }
     }
 
     /// The request `<method> <target>` as the server reads its head (no body).
@@ -874,7 +991,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -890,7 +1007,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -910,7 +1027,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -928,7 +1045,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -945,7 +1062,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -959,7 +1076,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -978,7 +1095,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1005,7 +1122,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1022,7 +1139,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1040,7 +1157,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1075,7 +1192,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1093,7 +1210,7 @@ priv const APP_TESTS_TEXT: str = """
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
-            vein.storage.Blobs.Memory, vein.storage.Files.Live,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
             http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
             Site.Web(test_config()), Site.Root,
@@ -1144,11 +1261,12 @@ priv const HOME_INDEX_TEXT: str = r#"<%@ params() %>
 priv const MIGRATIONS_TEXT: str = r#"// The migrations compiled into the binary.
 namespace __APP__
 
-/// Every migration, oldest first. The first creates the job queue's table in the open database's
-/// dialect (`vein.job.schema_sql`).
+/// Every migration, oldest first. The first creates the job queue's tables in the open database's
+/// dialect (`vein.job.schema_sql`); `rollback` runs each `down` as one statement, so each of the
+/// three tables is dropped by one `execute`.
 pub fn migrations() -> Vec<vein.record.Migration> needs { sql.Db } {
     [
-        vein.record.Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(sql.Db.dialect()), "DROP TABLE vein_jobs"),
+        vein.record.Migration.new(1, "create_vein_jobs").execute(vein.job.schema_sql(sql.Db.dialect()), "DROP TABLE vein_jobs").execute("", "DROP TABLE vein_job_outbox").execute("", "DROP TABLE vein_recurring_runs"),
         __LIVE_MIGRATIONS__
         // vein:migrations
     ]
