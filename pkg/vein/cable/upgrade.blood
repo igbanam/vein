@@ -1,0 +1,100 @@
+namespace vein.cable
+
+// The WebSocket handshake on the app's root (ruling W3-17). The root registers `GET SOCKET_PATH`
+// as an upgrade route, asks `upgrade` in `handle` and gives `adopt` the detached connection in
+// `on_upgrade`. `upgrade` reads request headers only; its limits are `MAX_ORIGIN_BYTES` and the
+// identity reader's (`identity.blood`).
+
+/// The longest `Origin` read: 2 KiB; a longer one is refused.
+priv const MAX_ORIGIN_BYTES: u64 = 2_048
+
+/// The outcome for a request to `SOCKET_PATH` (`None` for any other path), checked in this order:
+///
+/// - `Origin` must be the page's own: `http://` or `https://` followed by exactly the request's
+///   `Host` (letters compared without regard to case; the port too, so another port is another
+///   origin), or equal (without regard to case) to one of `allowed_origins`. Anything else, a
+///   missing `Origin` and `null` included, answers 403 and upgrades nothing (Review Focus 6): a
+///   page on another site cannot open a socket with this site's cookies or token. The scheme of
+///   the request itself is not known behind a proxy, so `http` and `https` both match.
+/// - The handshake (RFC 6455 section 4.2.1): `Upgrade` lists `websocket`, `Connection` lists
+///   `Upgrade`, `Sec-WebSocket-Version` is `13`, `Sec-WebSocket-Key` is 16 bytes in base64, and
+///   `Sec-WebSocket-Protocol` offers `vein-cable-v1` (W3-28); else 400.
+/// - The query's `t`, when present, must be a token `signed_identity` made (else 403).
+/// - There must be room for the socket (`Sockets.expect`; else 503).
+///
+/// Then it answers `101` with `Sec-WebSocket-Accept` and `Sec-WebSocket-Protocol: vein-cable-v1`,
+/// and `Sockets` holds the verified identity for `adopt`. Refusals are bodiless and say nothing
+/// about why.
+pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]) -> Option<http.Outcome>
+    needs { Sockets, vein.crypto.Keys, std.sys.Clock }
+{
+    if (std.text.from_utf8_slice(req.path()) ?? "") != SOCKET_PATH {
+        return .None
+    }
+    if !origin_allowed(req.header("Origin") ?? "", req.header("Host") ?? "", allowed_origins) {
+        return .Some(refused(403))
+    }
+    if !lists_token(req.header("Upgrade") ?? "", "websocket") || !lists_token(req.header("Connection") ?? "", "upgrade") {
+        return .Some(refused(400))
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        return .Some(refused(400))
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if accept.is_empty() || !offers_cable(req.header("Sec-WebSocket-Protocol") ?? "") {
+        return .Some(refused(400))
+    }
+    let identity: Option<str> = match identity_in_query(req.query()) {
+        .Absent => .None,
+        .Verified(id) => .Some(id),
+        .Refused => return .Some(refused(403)),
+    }
+    if !Sockets.expect(meta.conn_id, identity) {
+        return .Some(refused(503))
+    }
+    let head: Option<http.ResponseHead> = try {
+        http.ResponseHead.new(101)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+            .with_header("Sec-WebSocket-Protocol", SUBPROTOCOL)?
+    }
+    match head {
+        .Some(h) => .Some(http.Outcome.Upgrade { head: h }),
+        .None => .Some(refused(500)),
+    }
+}
+
+/// Whether `origin` may open a socket on `host`: the page's own origin, or one the app lists.
+priv fn origin_allowed(origin: str, host: str, allowed: [str]) -> bool {
+    if origin.is_empty() || origin.len() > MAX_ORIGIN_BYTES || host.is_empty() {
+        return false
+    }
+    for a in allowed {
+        if !a.is_empty() && a.eq_ignore_ascii_case(origin) { return true }
+    }
+    let authority: str = if origin.starts_with("https://") {
+        origin[8..].clone()
+    } else if origin.starts_with("http://") {
+        origin[7..].clone()
+    } else {
+        return false
+    }
+    !authority.is_empty() && !authority.contains("/") && authority.eq_ignore_ascii_case(host)
+}
+
+/// Whether the comma-separated header `value` lists `token` (without regard to case).
+priv fn lists_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if part.trim().eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+/// Whether the comma-separated `Sec-WebSocket-Protocol` value offers `vein-cable-v1` exactly.
+priv fn offers_cable(value: str) -> bool {
+    for part in value.split(",") {
+        if part.trim() == SUBPROTOCOL { return true }
+    }
+    false
+}
