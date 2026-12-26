@@ -1078,7 +1078,14 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
 - `service Previewer` produces a still image for video and PDF (`still`) and analyses a file
   (`analyze`, giving `Metadata`: width, height, duration). `Previewer.Tools` runs `ffmpeg`,
   `ffprobe` or `pdftoppm` with an argument array (never a shell string), a 30 s time limit, a
-  20 MiB output limit and an environment that is exactly a fixed `PATH` with no `*_MASTER_KEY`.
+  20 MiB read limit on every output and an environment that is exactly a fixed `PATH` with no
+  `*_MASTER_KEY`. Only bytes the sniffer names MP4, WebM or PDF reach a tool; `ffmpeg` and
+  `ffprobe` take `-protocol_whitelist file` and a demuxer pinned from the sniff, so they never
+  probe a format or follow a reference in a container. `ffmpeg`'s `-fs 20971520` is checked
+  between packets, so one frame is written whole and the read limit is the real bound. A tool that
+  runs and exits non-zero is `Integrity`; one that cannot start or dies by a signal is
+  `Unavailable`; over 30 s is `Timeout`. `Previewer.Tools` needs `std.sys.Process`, `Fs`,
+  `Clock`, `Env` and `std.Log` (contracts 19).
   Because `std.sys.Command` looks a bare name up on the parent's `PATH`, not the child's, it finds
   each tool itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` and runs it by
   absolute path; a tool not found there is unavailable (W3-19, W3-19a). `Previewer.None` answers

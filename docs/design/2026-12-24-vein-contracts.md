@@ -1623,9 +1623,16 @@ pub fn signed_path(blob: Blob, expires_in: std.time.Duration) -> str needs { vei
 
 pub struct Variant { pub width: u32 = 0, pub height: u32 = 0, pub fit: Fit = .Limit, pub format: str = "" }
 @derive(Copy, Eq, Show) pub enum Fit { Limit, Fill, Pad }
+/// The digest is the lowercase hex SHA-256 of `"<width>x<height>:<fit>:<format>"` with the fit in
+/// lower case; a preview is recorded under `"preview:" + that text`, its still under
+/// `"preview:still"`. Sources over 50 MiB or 16,777,216 pixels are `TooLarge`; each side is held
+/// at 4,096; `Fill` and `Pad` may enlarge (a `Fill` or `Pad` to 4,096² is bounded but costly, so
+/// an app fixes sizes in code rather than taking them from request parameters); a zero side is the
+/// source's. Formats: `png`, `jpeg` or `jpg` (quality 82), `webp`; `""` keeps PNG, JPEG or WebP,
+/// else PNG.
 pub fn variant(blob: Blob, spec: Variant) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 
-// `media/previewer.blood` (ruling W3-7; `analyze` and `preview` pending WP-32)
+// `media/previewer.blood` (ruling W3-7; built by WP-32)
 /// What analysis learned about a file: its size in pixels and, for a video, its length. Zero
 /// means unknown.
 @derive(Copy)
@@ -1635,7 +1642,7 @@ pub service Previewer {
     fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error }
     fn analyze(data: [u8], content_type: str) -> Metadata fails { Error }
 }
-pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock }   // declared by WP-32
+pub layer Previewer.Tools: Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log }   // WP-32 (ruling 32-needs): Env for std.sys.temp_dir(), Log for the failed-tool Debug record
 pub layer Previewer.None: Previewer       // `still` and `analyze` fail `Unavailable { tool: "none" }`
 /// The size and length of `blob`: an image is probed, a video or PDF goes to `Previewer`.
 pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error }
@@ -1716,12 +1723,45 @@ white space, so every token of a `srcset` passes (W3-32).
 `pdftoppm` up itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` (that order),
 runs it by absolute path with `env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"])`
 (no `*_MASTER_KEY`), `timeout_ns` 30 s, stdout to a file in a fresh folder under
-`std.sys.temp_dir()` (`Stream.File`), an output cap of 20 MiB on every file a tool writes and on
-captured stdout (PF-17), the folder removed afterwards; a tool not found fails
+`std.sys.temp_dir()` (`Stream.File`), the folder removed afterwards; a tool not found fails
 `Unavailable { tool: "<name>" }`, and a failed run's output file is never read. `std.sys.Command`
 resolves a bare program name on the parent's `PATH`, not `env`'s (Task 1a probe; `plans/upstream.md`
 "Command PATH"). Package tests drive it through a private `Tool` service (`Tool.Live`,
 `Tool.Script`), as P71.
+
+The rest of `Previewer.Tools` as built (WP-32, rulings 32-needs, 32-flags, 32-fs, 32-scale):
+
+- Only bytes `vein.mime.sniff` names `video/mp4` or `video/webm` (declared `video/*`) reach
+  `ffmpeg` or `ffprobe`, and only bytes it names `application/pdf` (declared so) reach `pdftoppm`;
+  anything else is `Integrity` for `still` and `Metadata {}` for `analyze`, with no tool run.
+- `ffmpeg` and `ffprobe` take, before `-i`, `-protocol_whitelist file` and the demuxer pinned
+  from the sniff (`-f mov` for MP4, `-f matroska,webm` for WebM), so they never probe for a
+  format and a container cannot name another file or a URL. A file the pinned demuxer refuses
+  fails closed (`Integrity`); a valid file that only another demuxer would open is refused too.
+- `ffmpeg`'s output takes `-fs 20971520`. `-fs` is checked between packets, so a single `image2`
+  frame is written whole: the 20 MiB read cap below is the real bound on a tool's disk writes, not
+  `-fs`. `still` of a video is the frame at one second as a PNG.
+- The PDF still is `pdftoppm -png -singlefile -r 72 -scale-to 4096 -f 1 -l 1` (longer side 4,096
+  pixels); `pdftoppm` has no write cap, so a dense page at that size may pass 20 MiB (`TooLarge`).
+  `analyze` of a PDF is a second, unscaled run at 72 dpi (no `-scale-to`) and answers the first
+  page's size in points; of a video, `ffprobe -print_format json -show_streams -show_format`'s
+  first video stream's size and the format's duration (the JSON read is at most 1 MiB).
+- Error mapping: a tool that ran and exited with a non-zero code is `Integrity` (it refused the
+  input); one that cannot start or dies by a signal is `Unavailable { tool }`; a run over 30 s is
+  `Timeout` (the folder is removed all the same). Every output file and captured stdout is read only up to
+  20 MiB (PF-17; `TooLarge` past it, files opened `NoFollow`); a clean exit with no output is
+  `Integrity`; input over 100 MiB is `TooLarge` before any tool runs.
+- The run folder is `<temp_dir>/vein-media-<ns>-<try>` (mode `0700`, created new; a taken name is
+  skipped, at most 16 tries); `temp_dir` must be absolute and made of `[A-Za-z0-9/._-]`, else `Io`.
+  The input is the file `input` (mode `0600`, created new); stderr goes to a file in the folder,
+  and for a failed run its first 200 printable bytes go to one Debug record (contracts 24); the
+  error carries nothing from stderr.
+- `Tool.Live` finds a tool in the four folders above without checking their owner or mode (system
+  folders; accepted). A folder that cannot be removed is left behind and the run's own result is
+  still the one reported.
+- `Previewer.analyze` of an image reads at most 1 MiB of it through `image.probe`; `preview` makes
+  the still through `Previewer.still`, records it as a variant of the source (`"preview:still"`)
+  and answers the variant of that still.
 
 `Blobs.S3` (WP-33, ruling W3-14) signs with AWS Signature V4 through `vein.crypto.Keys.mac_with`
 (the derived signing key chain), hashes payloads with `std.crypto.sha256`, sends
@@ -2179,7 +2219,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`) |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
-| `vein.storage` | Info | `op` (wave 3 adds the values `variant`, `preview`, `direct_upload`), `key`, `bytes`; `store` writes no record (its seam has no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status` |
+| `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32) |
 | `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic` |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
@@ -2223,11 +2263,21 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `md`, `decimal` (wave 2a) | `vein.view`: `md.to_html`, `decimal.Rounding`, `Decimal.round_dp_with`, `Decimal.to_str` |
 | `http`, `std.json` (wave 2b) | `vein.web` (`routes`): `http.ApiContract`, `EndpointContract`, `ApiContract.openapi`; `std.json.Value` (`parse`, `get`; `get` fails with `std.NotFound`, also used by `veincli` for `path.parent`), `json.object`, `ObjectBuilder` (`push`, `finish`) |
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
-| service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (user `veincli`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
+| service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (users `veincli`, and for `run_status` also `vein.storage`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
 | `html` (wave 2d) | The markup type: `Html` (`raw_trusted`, `empty`, `concat`, `into_str`, `as_str`) — users `vein.html`, `vein.dom`, `vein.mail`, `vein.web`, `vein.web.record`, `vein.turbo`, `vein.view`; the engine behind the `vein.html` gate (section 5): `Render`, `begin`, `Interpolator` (`lit`, `val`, `finish_strict`), `Error`, `decode_entities_in`, `DecodeContext` (user `vein.html`); `escape_text`, `escape_attr` (`vein.view`); `each`, `when`, the replacements for the removed `vein.html.join` and `when` (ruling H7; named by `vein.html`'s contract tests). Upstream items Vein's tests name only to probe the gate (`Url`, `Attrs`, `attr`, `Css`, `Js`, `Style`, `Srcset`, `is_safe_url`) are not tracked: a removal fails those tests to compile, and none is part of a Vein signature |
-| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw`, `http.WsConn.connect` (Task 13); `image.decode`, `image.probe`, `image.Image`, `image.Header`, `std.sys.Process.run_status` (Task 9) |
+| `http` (wave 3) | `vein.cable` (`Listeners.watch`, `unwatch_all`, `backlog`; ruling W3-4): `ConnId` (`@derive(std.Eq, std.Show, std.Hash, Copy) pub struct ConnId { pub slot: u32, pub gen: u32 }` at 0.0.23). `ServerConfig.tick_ms` (W3-3) belongs to the listed `http.ServerConfig`. Symbols wave 3 tasks will name (Task 1a report, not yet tracked; each is added at the merge of the task that first calls it): `std.sys.Net.recv_upto`, `set_nonblocking`, `send`, `send_from`, `http.DetachedConn.into_fd`, `http.websocket_accept_key`, `http.WS_OPCODE_*`, `std.os.from_raw`, `into_raw`, `http.WsConn.connect` (Task 13); `image.decode`, `image.probe`, `image.Image`, `image.Header`, `std.sys.Process.run_status` (Task 9; named by `vein.storage` at its merge) |
 | `schedule`, `image`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
+
+Symbols `vein.storage` (WP-32) calls that the table does not yet list (Task 9 report; the lead adds
+them to the table, `symbols()` and the inventory, and re-records the baseline, in the P48 batch, so
+this paragraph is outside the table the tests read): `image.decode(bytes: [u8], caps: Caps) -> Image
+fails { Error }`, `image.probe(bytes: [u8], caps: Caps) -> Option<Header>`, `image.Image`,
+`image.Header`, `image.Caps` (`max_pixels`, `max_chunks`), `image.Format` (`mime`), `image.Error`,
+`image.resize_with_cap`, `image.png_encode`, `image.jpeg_encode`, `image.webp_encode`;
+`std.json.Cursor.opt_field` and `as_u64`; the `std.sys.Fs` operations `stat_follow_os`,
+`open_mode_os`, `create_dir_mode`, `remove_tree`, `open`, `read_at`, `stat_fd`, `write_all` and
+`close`; in tests only, `std.sys.Env.Empty`, `Env.Fixed` and `EnvMap.from`.
 
 The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
 
