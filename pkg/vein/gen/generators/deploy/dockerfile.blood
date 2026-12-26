@@ -1,0 +1,110 @@
+namespace vein.gen
+
+// The generated `Dockerfile` (design 9.17; Task 16, WP-39).
+
+/// The `Dockerfile` of `app` on `database` with Vein at `source`: build with the pinned Blood
+/// toolchain and Clang, run on a small glibc image as the user `app` with `VEIN_ENV=production`,
+/// zone data and CA certificates, and `serve --prepare` as an argument array (W3-11; no shell).
+/// The master key is never copied. With `api_only` it copies no compiled views, assets or import
+/// map (design 9.18), and keeps no uploaded files.
+priv fn dockerfile_text(app: str, database: Database, source: Source, api_only: bool) -> str {
+    let docker = fill_line(DOCKERFILE_TEXT, "__COPY_NOTE__", if api_only { "" } else { "# Run `vein build` before `docker build`: the image copies gen/." })
+    docker = fill_line(docker, "__FETCH__", docker_fetch(source))
+    docker = docker.replace("__TOOLCHAIN__", VEIN_TOOLCHAIN)
+    docker = fill_line(docker, "__COPY_GEN__", if api_only { "" } else { "COPY gen gen" })
+    docker = fill_line(docker, "__COPY_ASSETS__", if api_only { "" } else { "COPY assets assets" })
+    docker = fill_line(docker, "__COPY_CONFIG__", if api_only { "COPY config/app.toml config/recurring.toml config/credentials.enc config/" } else { "COPY config/app.toml config/importmap.toml config/recurring.toml config/credentials.enc config/" })
+    docker = fill_line(docker, "__WRITABLE__", writable_folders(database, api_only))
+    docker = fill_line(docker, "__PREPARE_NOTE__", prepare_note(database))
+    with_app_name(docker, app)
+}
+
+/// How the image gets Vein: `blood pkg fetch` from GitHub for a `Git` source; otherwise a note
+/// that the image needs one (a `Local` or `Workspace` app names Vein on this machine).
+priv fn docker_fetch(source: Source) -> str {
+    match source {
+        .Git { .. } => "# Vein and the other packages come from their Git sources in package.lock.\nRUN blood pkg fetch",
+        _ => "# This app finds Vein on the machine that generated it, so the image build needs a Git source:\n# regenerate with `vein new --vein-tag TAG` or `--vein-rev SHA`, or edit package.blood to name\n# https://github.com/igbanam/vein.git, then add `RUN blood pkg fetch` here.",
+    }
+}
+
+/// The folders the app writes, made and handed to the user `app`, each on its volume: `db/` for
+/// SQLite; `storage/` (`Blobs.Disk`) and `tmp/` (`Previewer.Tools("tmp")`, ruling W3-19b) for a
+/// full app. Empty for an API-only app on PostgreSQL, which writes nothing.
+priv fn writable_folders(database: Database, api_only: bool) -> str {
+    let names: Vec<str> = []
+    if database is .Sqlite { names.push("db") }
+    if !api_only {
+        names.push("storage")
+        names.push("tmp")
+    }
+    if names.is_empty() {
+        return ""
+    }
+    let list = std.text.join(names, " ")
+    let out = "# The app writes only these folders; everything else in the image belongs to root.\nRUN mkdir -p $list && chown app:app $list"
+    if database is .Sqlite {
+        out.push("\n# The SQLite database lives on a volume (config/deploy.yml mounts one).\nVOLUME /app/db")
+    }
+    if !api_only {
+        out.push("\n# Uploaded files (vein.storage.Blobs.Disk) live on a volume (config/deploy.yml mounts one).\nVOLUME /app/storage")
+    }
+    out
+}
+
+/// What `serve --prepare` does on `database` (W3-11; contracts 2: it does not create a
+/// PostgreSQL database).
+priv fn prepare_note(database: Database) -> str {
+    match database {
+        .Sqlite => "# No HEALTHCHECK: Kamal's proxy probes /up (config/deploy.yml). `serve --prepare` creates the\n# database if it is missing and migrates it before serving: no shell, no entry-point script.",
+        .Postgresql => "# No HEALTHCHECK: Kamal's proxy probes /up (config/deploy.yml). `serve --prepare` migrates the\n# database before serving (on PostgreSQL the database itself must exist already).",
+    }
+}
+
+priv const DOCKERFILE_TEXT: str = r#"# The image of __APP__ (design 9.17): built with the pinned Blood toolchain and Clang, run on a
+# small glibc image with the binary, the files it reads at run time and zone data.
+#
+__COPY_NOTE__
+# The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
+
+FROM debian:bookworm-slim AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && rm -rf /var/lib/apt/lists/*
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins, asked for that version (with no version it installs the latest release).
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v__TOOLCHAIN__/tools/install/install.sh -o /tmp/install.sh \
+ && sh /tmp/install.sh --version __TOOLCHAIN__ \
+ && /root/.blood/bin/blood toolchain install __TOOLCHAIN__
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /app
+COPY package.blood package.lock main.blood ./
+COPY app app
+COPY db db
+__COPY_GEN__
+__FETCH__
+# On x86-64 the build targets x86-64-v3 (AVX2) by default; for a host without AVX2, build with
+# BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
+RUN blood build __APP__.main --release -o /app/bin/__APP__
+
+FROM debian:bookworm-slim
+# Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+# The app runs as its own user, never root.
+RUN useradd --system --user-group --uid 1000 --home-dir /app --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY --from=build /app/bin/__APP__ ./__APP__
+COPY public public
+__COPY_ASSETS__
+__COPY_CONFIG__
+COPY config/locales config/locales
+__WRITABLE__
+USER app:app
+ENV VEIN_ENV=production
+EXPOSE 3000
+STOPSIGNAL SIGTERM
+__PREPARE_NOTE__
+CMD ["./__APP__", "serve", "--prepare", "--addr", "0.0.0.0", "--port", "3000"]
+"#

@@ -1,0 +1,420 @@
+namespace vein.gen
+
+// Golden texts of every deploy file (design 9.17; Task 16, WP-39), and the rules no golden text
+// can show alone: no master key in any of them, the probe path and the container's CMD.
+
+/// Vein at the tag `v0.4.0` on GitHub, as `vein new` writes it by default.
+priv fn deploy_source() -> Source {
+    .Git { url: VEIN_REPOSITORY, pin: .Tag { name: "v0.4.0" } }
+}
+
+/// The text of `path` among the deploy files of `blog` on `database` (a full app, or an API-only
+/// one with `api_only`); empty when there is no such file.
+priv fn deploy_text(database: Database, api_only: bool, path: str) -> str {
+    for f in deploy_files("blog", database, deploy_source(), api_only) {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// Whether `text` holds 64 hex digits in a row: the shape of a master key.
+priv fn holds_key_shape(text: str) -> bool {
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        run = if hex { run + 1 } else { 0 }
+        if run >= 64 { return true }
+    }
+    false
+}
+
+priv const FULL_SQLITE_DOCKERFILE: str = r#"# The image of blog (design 9.17): built with the pinned Blood toolchain and Clang, run on a
+# small glibc image with the binary, the files it reads at run time and zone data.
+#
+# Run `vein build` before `docker build`: the image copies gen/.
+# The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
+
+FROM debian:bookworm-slim AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && rm -rf /var/lib/apt/lists/*
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins, asked for that version (with no version it installs the latest release).
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o /tmp/install.sh \
+ && sh /tmp/install.sh --version 0.0.23 \
+ && /root/.blood/bin/blood toolchain install 0.0.23
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /app
+COPY package.blood package.lock main.blood ./
+COPY app app
+COPY db db
+COPY gen gen
+# Vein and the other packages come from their Git sources in package.lock.
+RUN blood pkg fetch
+# On x86-64 the build targets x86-64-v3 (AVX2) by default; for a host without AVX2, build with
+# BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
+RUN blood build blog.main --release -o /app/bin/blog
+
+FROM debian:bookworm-slim
+# Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+# The app runs as its own user, never root.
+RUN useradd --system --user-group --uid 1000 --home-dir /app --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY --from=build /app/bin/blog ./blog
+COPY public public
+COPY assets assets
+COPY config/app.toml config/importmap.toml config/recurring.toml config/credentials.enc config/
+COPY config/locales config/locales
+# The app writes only these folders; everything else in the image belongs to root.
+RUN mkdir -p db storage tmp && chown app:app db storage tmp
+# The SQLite database lives on a volume (config/deploy.yml mounts one).
+VOLUME /app/db
+# Uploaded files (vein.storage.Blobs.Disk) live on a volume (config/deploy.yml mounts one).
+VOLUME /app/storage
+USER app:app
+ENV VEIN_ENV=production
+EXPOSE 3000
+STOPSIGNAL SIGTERM
+# No HEALTHCHECK: Kamal's proxy probes /up (config/deploy.yml). `serve --prepare` creates the
+# database if it is missing and migrates it before serving: no shell, no entry-point script.
+CMD ["./blog", "serve", "--prepare", "--addr", "0.0.0.0", "--port", "3000"]
+"#
+
+priv const API_POSTGRESQL_DOCKERFILE: str = r#"# The image of blog (design 9.17): built with the pinned Blood toolchain and Clang, run on a
+# small glibc image with the binary, the files it reads at run time and zone data.
+#
+# The master key is never copied: give the container VEIN_MASTER_KEY (config/deploy.yml does).
+
+FROM debian:bookworm-slim AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+ && rm -rf /var/lib/apt/lists/*
+# Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
+# pins, asked for that version (with no version it installs the latest release).
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh -o /tmp/install.sh \
+ && sh /tmp/install.sh --version 0.0.23 \
+ && /root/.blood/bin/blood toolchain install 0.0.23
+ENV PATH=/root/.blood/bin:$PATH
+WORKDIR /app
+COPY package.blood package.lock main.blood ./
+COPY app app
+COPY db db
+# Vein and the other packages come from their Git sources in package.lock.
+RUN blood pkg fetch
+# On x86-64 the build targets x86-64-v3 (AVX2) by default; for a host without AVX2, build with
+# BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
+RUN blood build blog.main --release -o /app/bin/blog
+
+FROM debian:bookworm-slim
+# Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+# The app runs as its own user, never root.
+RUN useradd --system --user-group --uid 1000 --home-dir /app --shell /usr/sbin/nologin app
+WORKDIR /app
+COPY --from=build /app/bin/blog ./blog
+COPY public public
+COPY config/app.toml config/recurring.toml config/credentials.enc config/
+COPY config/locales config/locales
+USER app:app
+ENV VEIN_ENV=production
+EXPOSE 3000
+STOPSIGNAL SIGTERM
+# No HEALTHCHECK: Kamal's proxy probes /up (config/deploy.yml). `serve --prepare` migrates the
+# database before serving (on PostgreSQL the database itself must exist already).
+CMD ["./blog", "serve", "--prepare", "--addr", "0.0.0.0", "--port", "3000"]
+"#
+
+priv const FULL_SQLITE_DEPLOY: str = r#"# Kamal deploy configuration (https://kamal-deploy.org). Replace the hosts, the registry and the
+# public name (proxy.host here, web.hosts in config/app.toml). No secret is written here: each one
+# named under env.secret is read from .kamal/secrets when Kamal runs.
+service: blog
+image: blog
+
+servers:
+  web:
+    hosts:
+      - 192.0.2.10
+  jobs:
+    hosts:
+      - 192.0.2.10
+    cmd: ./blog jobs work
+
+proxy:
+  # kamal-proxy terminates TLS (design D2) and forwards plain HTTP to the app on port 3000.
+  ssl: true
+  host: example.com
+  app_port: 3000
+  # The probe comes over plain HTTP with the container's address as Host; the app answers this
+  # path whatever web.hosts and web.force_tls say (vein.web.Config.health_path).
+  healthcheck:
+    path: /up
+
+# Seconds kamal-proxy lets requests finish before the old container is stopped. After SIGTERM the
+# app itself drains for vein.web.Config.drain (5 seconds): change both together.
+drain_timeout: 5
+
+registry:
+  username: your-user
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    VEIN_ENV: production
+  secret:
+    - VEIN_MASTER_KEY
+
+volumes:
+  - "blog_db:/app/db"
+  - "blog_storage:/app/storage"
+
+builder:
+  arch: amd64
+"#
+
+priv const FULL_POSTGRESQL_DEPLOY_ENV: str = r#"env:
+  clear:
+    VEIN_ENV: production
+  secret:
+    - VEIN_MASTER_KEY
+    # The database URL holds a password (database.url, read from BLOG_DATABASE__URL).
+    - BLOG_DATABASE__URL
+
+volumes:
+  - "blog_storage:/app/storage"
+
+builder:"#
+
+priv const SQLITE_KAMAL_SECRETS: str = r#"# The secrets Kamal passes to the app (env.secret in config/deploy.yml) and the registry password.
+# Each line reads a secret from your environment or from a file on this machine when Kamal runs
+# (https://kamal-deploy.org/docs/configuration/environment-variables/). This file is committed:
+# never paste a secret itself here.
+KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD
+# The master key opens config/credentials.enc. It stays in config/master.key, which is never
+# committed and never copied into the image.
+VEIN_MASTER_KEY=$(cat config/master.key)
+"#
+
+priv const POSTGRESQL_KAMAL_SECRETS_TAIL: str = r#"VEIN_MASTER_KEY=$(cat config/master.key)
+# The database URL, with its password: export it before running Kamal.
+BLOG_DATABASE__URL=$BLOG_DATABASE__URL
+"#
+
+test "a full sqlite app's dockerfile is the golden text" {
+    assert deploy_text(.Sqlite, false, "Dockerfile") == FULL_SQLITE_DOCKERFILE
+}
+
+test "an api postgresql app's dockerfile is the golden text" {
+    assert deploy_text(.Postgresql, true, "Dockerfile") == API_POSTGRESQL_DOCKERFILE
+}
+
+test "a full sqlite app's kamal configuration is the golden text" {
+    assert deploy_text(.Sqlite, false, "config/deploy.yml") == FULL_SQLITE_DEPLOY
+}
+
+test "a full postgresql app's kamal configuration names the database url as a secret and mounts no database" {
+    let text = deploy_text(.Postgresql, false, "config/deploy.yml")
+    assert text.contains(FULL_POSTGRESQL_DEPLOY_ENV)
+    assert !text.contains("_db:/app/db")
+}
+
+test "an api sqlite app's kamal configuration mounts the database and no file storage" {
+    let text = deploy_text(.Sqlite, true, "config/deploy.yml")
+    assert text.contains("volumes:\n  - \"blog_db:/app/db\"\n\nbuilder:")
+    assert !text.contains("storage")
+}
+
+test "an api postgresql app's kamal configuration has no volumes" {
+    assert !deploy_text(.Postgresql, true, "config/deploy.yml").contains("volumes:")
+}
+
+test "a sqlite app's kamal secrets are the golden text" {
+    assert deploy_text(.Sqlite, false, ".kamal/secrets") == SQLITE_KAMAL_SECRETS
+}
+
+test "a postgresql app's kamal secrets read the database url from the environment" {
+    assert deploy_text(.Postgresql, false, ".kamal/secrets").ends_with(POSTGRESQL_KAMAL_SECRETS_TAIL)
+}
+
+test "an api app's kamal secrets are a full app's" {
+    assert deploy_text(.Sqlite, true, ".kamal/secrets") == SQLITE_KAMAL_SECRETS
+}
+
+test "the deploy files are the dockerfile, the kamal configuration and secrets, and the readme" {
+    let paths: Vec<str> = []
+    for f in deploy_files("blog", .Sqlite, deploy_source(), false) {
+        paths.push(f.path.clone())
+    }
+    assert paths == ["Dockerfile", "config/deploy.yml", ".kamal/secrets", "README.md"]
+}
+
+test "no deploy file holds anything shaped like a master key" {
+    let found: Vec<str> = []
+    for database in [Database.Sqlite, Database.Postgresql] {
+        for api_only in [false, true] {
+            for f in deploy_files("blog", database, deploy_source(), api_only) {
+                if holds_key_shape(f.contents) { found.push(f.path.clone()) }
+            }
+        }
+    }
+    assert found.is_empty()
+}
+
+test "the key shape check sees 64 hex digits in a row" {
+    assert holds_key_shape("VEIN_MASTER_KEY=${"0a".repeat(32)}\n")
+}
+
+test "the key shape check passes a git commit" {
+    assert !holds_key_shape("rev: \"68154dea0b671fd1c9325bdb0dcc3d06de7a5901\"")
+}
+
+test "the only master key line in the deploy files reads config/master.key" {
+    let lines: Vec<str> = []
+    for database in [Database.Sqlite, Database.Postgresql] {
+        for f in deploy_files("blog", database, deploy_source(), false) {
+            for l in f.contents.split("\n") {
+                if l.contains("MASTER_KEY=") { lines.push(l.clone()) }
+            }
+        }
+    }
+    assert lines == ["VEIN_MASTER_KEY=$(cat config/master.key)", "VEIN_MASTER_KEY=$(cat config/master.key)"]
+}
+
+test "the kamal configuration names the master key only as a secret" {
+    let text = deploy_text(.Sqlite, false, "config/deploy.yml")
+    assert text.contains("  secret:\n    - VEIN_MASTER_KEY\n")
+    assert lines_equal(text, "- VEIN_MASTER_KEY") == 1
+    assert !text.contains("VEIN_MASTER_KEY:")
+}
+
+test "the container serves with prepare on every address at port 3000" {
+    let cmd = "CMD [\"./blog\", \"serve\", \"--prepare\", \"--addr\", \"0.0.0.0\", \"--port\", \"3000\"]"
+    assert lines_equal(deploy_text(.Sqlite, false, "Dockerfile"), cmd) == 1
+    assert lines_equal(deploy_text(.Postgresql, true, "Dockerfile"), cmd) == 1
+}
+
+test "the container runs as its own user" {
+    assert lines_equal(deploy_text(.Sqlite, false, "Dockerfile"), "USER app:app") == 1
+    assert lines_equal(deploy_text(.Postgresql, true, "Dockerfile"), "USER app:app") == 1
+}
+
+test "the web role runs the image's command" {
+    let text = deploy_text(.Sqlite, false, "config/deploy.yml")
+    assert !text.contains("cmd: ./blog serve")
+    assert !text.contains("/app/bin/")
+}
+
+test "the kamal health check is the app's health path" {
+    assert deploy_text(.Sqlite, false, "config/deploy.yml").contains("  healthcheck:\n    path: /up\n")
+}
+
+test "the kamal drain time is the app's default drain time of five seconds" {
+    assert lines_equal(deploy_text(.Sqlite, false, "config/deploy.yml"), "drain_timeout: 5") == 1
+}
+
+priv const FULL_SQLITE_README: str = r#"# blog
+
+A Vein app: a Rails-like web framework written in Blood. `AGENTS.md` says where things live.
+
+## Develop
+
+- `vein dev`: serves the app on http://localhost:3000 and rebuilds it when a file changes.
+- `vein test` runs the tests; `vein check` compiles, lints and runs Vein's own checks.
+- `vein db migrate`, `vein routes`, `vein generate ...`: see `AGENTS.md`.
+
+## Secrets
+
+`config/credentials.enc` holds the secrets, sealed with `config/master.key`; open them with
+`vein credentials edit`. The key is never committed (`.gitignore` lists it) and never copied into
+the image: production reads it from `VEIN_MASTER_KEY`, which Kamal passes from `.kamal/secrets`.
+
+Mail in production goes out through SMTP. Set `mail.smtp.host`, `mail.smtp.port`,
+`mail.smtp.implicit_tls` and `mail.smtp.username` in `[production]` of `config/app.toml`, and
+put the password in the credentials as `mail.smtp.password`, never in `config/app.toml`.
+
+## Deploy
+
+The app ships as a Docker image (`Dockerfile`) deployed with Kamal (`config/deploy.yml`,
+`.kamal/secrets`):
+
+1. In `config/deploy.yml` set the servers, the registry and `proxy.host`; in `config/app.toml`
+   set `web.hosts` of `[production]` to the same public name.
+2. `vein build`: the image copies the compiled views in `gen/`.
+3. `export KAMAL_REGISTRY_PASSWORD=...`: `.kamal/secrets` reads it, and the master key from
+   `config/master.key`.
+4. `kamal setup` the first time, then `kamal deploy`.
+
+What the deployed app does:
+
+- The container runs `blog serve --prepare` as the user `app`: it creates the SQLite database
+  on its volume if it is missing, applies the pending migrations, then serves on port 3000.
+- kamal-proxy terminates TLS and forwards plain HTTP. `web.trusted_proxies` in `[production]`
+  is the Docker network range kamal-proxy reaches the app from (`172.16.0.0/12`); with any proxy
+  listed the app believes `X-Forwarded-For` and `X-Forwarded-Proto` from every peer, so publish
+  no port of the container itself: let only the proxy reach it.
+- kamal-proxy probes `/up` over plain HTTP with the container's address as `Host`. That path,
+  and only that exact path, passes the host check and the HTTPS redirect (it still gets the
+  security headers), so it must never answer anything secret.
+- On `SIGTERM` the app stops taking connections and finishes the requests in flight for 5
+  seconds; `drain_timeout` in `config/deploy.yml` matches.
+- The `jobs` role runs `blog jobs work`. For recurring jobs (`config/recurring.toml`) add a role
+  that runs `blog jobs schedule`, on one host only.
+- Uploaded files are kept under `storage/` on their own volume, and the media tools run in
+  `tmp/`; both, and the database's `db/`, are the only folders the app can write.
+
+## Time zones
+
+The image installs the system's zone data (`tzdata`). `Zones.System` answers `UTC` itself; a
+zone name that is a symbolic link in `/usr/share/zoneinfo` (an alias such as `US/Eastern`) is
+refused upstream, so store canonical names (`America/New_York`).
+
+## Unaudited cryptography
+
+Vein's cryptography and TLS are pure Blood (`std.crypto`, `tls`) and have not been audited.
+Production HTTPS terminates at the proxy in front of the app (kamal-proxy here). Weigh this
+before the app holds data that matters.
+"#
+
+test "a full sqlite app's readme is the golden text" {
+    assert deploy_text(.Sqlite, false, "README.md") == FULL_SQLITE_README
+}
+
+test "a postgresql app's readme says the database must already exist" {
+    let text = deploy_text(.Postgresql, false, "README.md")
+    assert text.contains("- The container runs `blog serve --prepare` as the user `app`: it applies the pending\n  migrations to the PostgreSQL database, which must exist already (`createdb`), then serves on\n  port 3000.\n")
+}
+
+test "an api app's readme builds no views and keeps no uploaded files" {
+    let text = deploy_text(.Sqlite, true, "README.md")
+    assert !text.contains("vein build")
+    assert !text.contains("storage/")
+    assert text.contains("2. `export KAMAL_REGISTRY_PASSWORD=...`")
+}
+
+test "every readme carries the unaudited cryptography notice" {
+    let missing: Vec<str> = []
+    for database in [Database.Sqlite, Database.Postgresql] {
+        for api_only in [false, true] {
+            if !deploy_text(database, api_only, "README.md").contains("## Unaudited cryptography\n\nVein's cryptography and TLS are pure Blood") {
+                missing.push("${api_only}")
+            }
+        }
+    }
+    assert missing.is_empty()
+}
+
+test "a local app's deploy dockerfile says the image needs a git source and fetches nothing" {
+    let text = deploy_files("blog", .Sqlite, .Local { dir: "/v", rev: "68154dea0b671fd1c9325bdb0dcc3d06de7a5901" }, false)
+    let docker = ""
+    for f in text {
+        if f.path == "Dockerfile" { docker = f.contents.clone() }
+    }
+    assert docker.contains("needs a Git source")
+    assert lines_equal(docker, "RUN blood pkg fetch") == 0
+}
