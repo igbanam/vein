@@ -1,0 +1,330 @@
+namespace vein_check
+
+// Fixture scripts are strings here, never `.js` files: a `.js` fixture would itself be a
+// `ScriptPlace` finding (PF-24).
+
+priv const CABLE: str = "pkg/vein/cable/js/vein_cable.js"
+priv const UPLOAD: str = "pkg/vein/storage/js/vein_upload.js"
+
+/// `lines` joined with LF and ended with one.
+priv fn script(lines: [str]) -> str {
+    let text = std.text.join(lines.to_vec(), "\n")
+    text.push("\n")
+    text
+}
+
+priv fn rules_in(findings: Vec<Finding>) -> Vec<Rule> { [f.rule for f in findings] }
+
+/// A cable client that speaks every operation of the protocol.
+priv fn good_cable() -> Vec<str> {
+    [
+        "// vein_cable.js: the cable client (contracts 20, Cable wire protocol v1).",
+        "const PROTOCOL = \"vein-cable-v1\";",
+        "export function createConsumer(url) {",
+        "  const meta = document.querySelector(\"meta[name=vein-cable-token]\");",
+        "  const socket = new WebSocket(url, PROTOCOL);",
+        "  const send = (frame) => socket.send(JSON.stringify(frame));",
+        "  socket.onmessage = (event) => {",
+        "    const msg = JSON.parse(event.data);",
+        "    if (msg.op === \"welcome\" || msg.op === \"confirm\" || msg.op === \"reject\") {",
+        "      return;",
+        "    }",
+        "    if (msg.op === \"message\" || msg.op === \"close\") {",
+        "      return;",
+        "    }",
+        "    if (msg.op === \"ping\") {",
+        "      send({ op: \"pong\" });",
+        "    }",
+        "  };",
+        "  return {",
+        "    subscribe(id, channel, params) {",
+        "      send({ op: \"subscribe\", id: id, channel: channel, params: params });",
+        "    },",
+        "    perform(id, data) {",
+        "      send({ op: \"message\", id: id, data: data });",
+        "    },",
+        "    unsubscribe(id) {",
+        "      send({ op: \"unsubscribe\", id: id });",
+        "    },",
+        "  };",
+        "}",
+    ]
+}
+
+/// A direct-upload script that names every key, event and guard of the protocol.
+priv fn good_upload() -> Vec<str> {
+    [
+        "// vein_upload.js: direct uploads (contracts 19, Direct uploads v1).",
+        "const SELECTOR = \"input[type=file][data-direct-upload-url]\";",
+        "function emit(input, name, detail) {",
+        "  input.dispatchEvent(new CustomEvent(name, { bubbles: true, detail: detail }));",
+        "}",
+        "function request(input, file, checksum) {",
+        "  const url = new URL(input.dataset.directUploadUrl, location.href);",
+        "  const headers = { \"Content-Type\": \"application/json\" };",
+        "  const meta = document.querySelector(\"meta[name=csrf-token]\");",
+        "  if (meta && url.origin === location.origin) {",
+        "    headers[\"X-CSRF-Token\"] = meta.content;",
+        "  }",
+        "  const body = { filename: file.name, content_type: file.type, byte_size: file.size,",
+        "    checksum: checksum };",
+        "  return fetch(url, { method: \"POST\", headers: headers, body: JSON.stringify(body) });",
+        "}",
+        "function done(input, file, reply) {",
+        "  const target = reply.upload;",
+        "  const sent = [target.method, target.url, target.headers, target.fields];",
+        "  emit(input, \"vein:upload:start\", { file: file });",
+        "  emit(input, \"vein:upload:progress\", { file: file, loaded: 1, total: 1 });",
+        "  emit(input, \"vein:upload:end\", { file: file, key: reply.key, signed_id: reply.signed_id });",
+        "  emit(input, \"vein:upload:error\", { file: file, status: 0, message: \"\" });",
+        "  return sent;",
+        "}",
+        "export function start(root = document) {",
+        "  return root.querySelectorAll(SELECTOR);",
+        "}",
+        "start();",
+    ]
+}
+
+/// `lines` with line `at` replaced by `line`.
+priv fn replaced(lines: [str], at: u64, line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for l in lines {
+        out.push(if i == at { line.clone() } else { l.clone() })
+        i += 1
+    }
+    out
+}
+
+// The allow-list (W3-22).
+
+test "the cable script is an allowed place for javascript" {
+    assert check_script_place(CABLE).is_empty()
+}
+
+test "the upload script is an allowed place for javascript" {
+    assert check_script_place(UPLOAD).is_empty()
+}
+
+test "javascript anywhere else in a package is reported" {
+    assert rules_in(check_script_place("pkg/vein/turbo/turbo.js")) == [Rule.ScriptPlace]
+}
+
+test "a second script beside an allowed one is reported" {
+    assert rules_in(check_script_place("pkg/vein/cable/js/extra.js")) == [Rule.ScriptPlace]
+}
+
+test "javascript in a tool or the command is reported" {
+    assert rules_in(check_script_place("tools/vein-embed/x.js")) == [Rule.ScriptPlace]
+    assert rules_in(check_script_place("apps/vein/x.js")) == [Rule.ScriptPlace]
+}
+
+test "an example app's own entry module is the app's code, not Vein's" {
+    assert check_script_place("examples/blog/assets/application.js").is_empty()
+}
+
+test "a file that is not javascript is not a script finding" {
+    assert check_script_place("pkg/vein/cable/js/README.md").is_empty()
+}
+
+test "the cable script's budget is 8 KiB and the upload script's 6 KiB" {
+    assert script_budget(CABLE) == .Some(8_192)
+    assert script_budget(UPLOAD) == .Some(6_144)
+    assert script_budget("pkg/vein/turbo/turbo.js") is .None
+}
+
+// JsStyle (W3-27).
+
+priv fn style(text: str) -> Vec<Rule> {
+    rules_in(check_js_style(CABLE, std.bytes.of_str(text), 8_192))
+}
+
+test "a clean script has no style finding" {
+    assert style(script(good_cable())).is_empty()
+}
+
+test "a tab is a style finding" {
+    assert style(script(replaced(good_cable(), 9, "\treturn;"))) == [Rule.JsStyle]
+}
+
+test "trailing white space is a style finding" {
+    assert style(script(replaced(good_cable(), 9, "      return; "))) == [Rule.JsStyle]
+}
+
+test "a byte outside ASCII is a style finding" {
+    assert style(script(replaced(good_cable(), 0, "// vein_cable.js café"))) == [Rule.JsStyle]
+}
+
+test "a carriage return is a style finding" {
+    assert style(script(replaced(good_cable(), 9, "      return;\r"))) == [Rule.JsStyle]
+}
+
+test "a script without a final newline is a style finding" {
+    assert style(std.text.join(good_cable(), "\n")) == [Rule.JsStyle]
+}
+
+test "indentation that is not a multiple of two spaces is a style finding" {
+    assert style(script(replaced(good_cable(), 9, "     return;"))) == [Rule.JsStyle]
+}
+
+test "a block comment's star lines may sit one space in" {
+    let lines: Vec<str> = ["/*", " * vein_cable.js (contracts 20)", " */"]
+    for l in good_cable() { lines.push(l.clone()) }
+    assert style(script(lines)).is_empty()
+}
+
+test "a line over 100 columns is a style finding" {
+    let long = "  // "
+    while long.len() < 101 { long.push("x") }
+    assert style(script(replaced(good_cable(), 9, long))) == [Rule.JsStyle]
+}
+
+test "a line of exactly 100 columns passes" {
+    let line = "  // "
+    while line.len() < 100 { line.push("x") }
+    assert style(script(replaced(good_cable(), 9, line))).is_empty()
+}
+
+/// The clean cable script padded with comment lines to exactly `size` bytes, every line within
+/// 100 columns.
+priv fn padded_to(size: u64) -> str {
+    let big = script(good_cable())
+    let filler = "//"
+    while filler.len() < 49 { filler.push("x") }
+    while big.len() + 100 <= size {
+        big.push(filler)
+        big.push("\n")
+    }
+    let last = "//"
+    while big.len() + last.len() + 1 < size { last.push("x") }
+    big.push(last)
+    big.push("\n")
+    big
+}
+
+test "the padded fixture is the size it was asked for" {
+    assert padded_to(8_193).len() == 8_193
+}
+
+test "a script one byte over its budget is a style finding" {
+    assert style(padded_to(8_193)) == [Rule.JsStyle]
+}
+
+test "a script exactly at its budget passes" {
+    assert style(padded_to(8_192)).is_empty()
+}
+
+test "every forbidden token planted in a script is reported" {
+    for token in FORBIDDEN_JS {
+        let line = "  x = $token;"
+        assert style(script(replaced(good_cable(), 9, line))) == [Rule.JsStyle]
+    }
+}
+
+test "the forbidden tokens are the ten of W3-27" {
+    assert FORBIDDEN_JS.len() == 10
+}
+
+test "a longer name that ends like a forbidden token is not one" {
+    assert style(script(replaced(good_cable(), 9, "  x = retrieval(1);"))).is_empty()
+    assert style(script(replaced(good_cable(), 9, "  x = isFunction(1);"))).is_empty()
+}
+
+// JsProtocol (W3-30), cable.
+
+priv fn cable_rules(lines: [str]) -> Vec<Rule> {
+    rules_in(check_js_protocol(CABLE, script(lines)))
+}
+
+test "a cable client that speaks the protocol has no protocol finding" {
+    assert cable_rules(good_cable()).is_empty()
+}
+
+test "an op that is not in the cable protocol is reported" {
+    assert cable_rules(replaced(good_cable(), 15, "      send({ op: \"pong\" }); send({ op: \"hello\" });")) == [Rule.JsProtocol]
+}
+
+test "an op compared that is not in the cable protocol is reported" {
+    assert cable_rules(replaced(good_cable(), 14, "    if (msg.op === \"pinged\") {")) == [Rule.JsProtocol]
+}
+
+test "a case label is read as an op" {
+    assert cable_rules(replaced(good_cable(), 9, "      switch (msg.op) { case \"hello\": return; }")) == [Rule.JsProtocol]
+}
+
+test "a client message missing from the cable script is reported" {
+    assert cable_rules(replaced(good_cable(), 26, "      send({ id: id });")) == [Rule.JsProtocol]
+}
+
+test "a client message the script only compares and never sends is reported" {
+    assert cable_rules(replaced(good_cable(), 23, "      send({ id: id, data: data });")) == [Rule.JsProtocol]
+}
+
+test "a cable script that does not name its subprotocol is reported" {
+    assert cable_rules(replaced(good_cable(), 1, "const PROTOCOL = \"v1\";")) == [Rule.JsProtocol]
+}
+
+test "a cable script that does not read the identity token meta is reported" {
+    assert cable_rules(replaced(good_cable(), 3, "  const meta = null;")) == [Rule.JsProtocol]
+}
+
+// JsProtocol (W3-30), uploads.
+
+priv fn upload_rules(lines: [str]) -> Vec<Rule> {
+    rules_in(check_js_protocol(UPLOAD, script(lines)))
+}
+
+test "an upload script that speaks the protocol has no protocol finding" {
+    assert upload_rules(good_upload()).is_empty()
+}
+
+test "a csrf branch without location.origin is reported" {
+    assert upload_rules(replaced(good_upload(), 9, "  if (meta) {")) == [Rule.JsProtocol]
+}
+
+test "an upload script that never sends the csrf header is reported" {
+    assert upload_rules(replaced(good_upload(), 10, "    headers.token = meta.content;")) == [Rule.JsProtocol]
+}
+
+test "an upload event that is not in the protocol is reported" {
+    assert upload_rules(replaced(good_upload(), 22, "  emit(input, \"vein:upload:failed\", { file: file, status: 0, message: \"\" });")) == [Rule.JsProtocol, Rule.JsProtocol]
+}
+
+test "a protocol key spelled another way is reported" {
+    assert upload_rules(replaced(good_upload(), 13, "    check_sum: checksum };")) == [Rule.JsProtocol]
+}
+
+test "a request key missing from the upload script is reported" {
+    assert upload_rules(replaced(good_upload(), 12, "  const body = { filename: file.name, content_type: file.type,")) == [Rule.JsProtocol]
+}
+
+test "an upload script that does not find its inputs by the data attribute is reported" {
+    assert upload_rules(replaced(good_upload(), 1, "const SELECTOR = \"input[type=file]\";")) == [Rule.JsProtocol]
+}
+
+test "a script with no protocol of its own has no protocol finding" {
+    assert check_js_protocol("pkg/vein/turbo/x.js", "eval(1)\n").is_empty()
+}
+
+// The protocol table (copied verbatim from W3-28 and W3-29; contracts 19 and 20 copy it).
+
+test "the cable client sends subscribe, unsubscribe, message and pong" {
+    assert CABLE_CLIENT_OPS == ["subscribe", "unsubscribe", "message", "pong"]
+}
+
+test "the cable server sends welcome, confirm, reject, message, ping and close" {
+    assert CABLE_SERVER_OPS == ["welcome", "confirm", "reject", "message", "ping", "close"]
+}
+
+test "an upload request carries filename, content type, byte size and checksum" {
+    assert UPLOAD_REQUEST_KEYS == ["filename", "content_type", "byte_size", "checksum"]
+}
+
+test "an upload reply carries key, signed id and the upload target" {
+    assert UPLOAD_REPLY_KEYS == ["key", "signed_id", "upload", "method", "url", "headers", "fields"]
+}
+
+test "the upload events are start, progress, end and error" {
+    assert UPLOAD_EVENTS == ["vein:upload:start", "vein:upload:progress", "vein:upload:end", "vein:upload:error"]
+}

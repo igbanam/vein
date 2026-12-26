@@ -1,0 +1,414 @@
+/// The two Vein-authored scripts (owner decision O4, rulings W3-22, W3-27, W3-30): where
+/// JavaScript may live, its style, and its agreement with the protocol tables of contracts 19
+/// and 20. No JavaScript tool is allowed, so these rules are Blood.
+namespace vein_check
+
+/// The two scripts and their size budgets in bytes, as committed (W3-27).
+priv fn allowed_scripts() -> Vec<(str, u64)> {
+    [("pkg/vein/cable/js/vein_cable.js", 8_192), ("pkg/vein/storage/js/vein_upload.js", 6_144)]
+}
+
+/// The size budget of an allowed script; `.None` for any other path.
+pub fn script_budget(path: str) -> Option<u64> {
+    for (file, budget) in allowed_scripts() {
+        if file == path { return .Some(budget) }
+    }
+    .None
+}
+
+/// The folders the allow-list covers: Vein's packages, its command and its tools. An example
+/// app's own entry module is the app's code (owner, Q9), and `vendor/hotwire` has its own
+/// checksum rule.
+priv const SCRIPT_SCOPES: [str; 3] = ["pkg/", "apps/", "tools/"]
+
+/// Reports a `.js` file under `pkg/`, `apps/` or `tools/` other than the two allowed scripts.
+pub fn check_script_place(path: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if !path.ends_with(".js") || script_budget(path) is .Some(_) { return out }
+    let covered = (for scope in SCRIPT_SCOPES { if path.starts_with(scope) { break true } } else { false })
+    if covered {
+        out.push(finding(.ScriptPlace, path, "JavaScript is allowed only at pkg/vein/cable/js/vein_cable.js and pkg/vein/storage/js/vein_upload.js (W3-22)"))
+    }
+    out
+}
+
+/// The texts no Vein-authored script may hold (W3-27). A token that starts with a letter counts
+/// only where the byte before it does not continue a name (`retrieval(` is not `eval(`).
+pub const FORBIDDEN_JS: [str; 10] = [
+    "eval(",
+    "new Function",
+    "Function(",
+    "innerHTML",
+    "outerHTML",
+    "insertAdjacentHTML",
+    "document.write",
+    "import(",
+    "setTimeout(\"",
+    "setInterval(\"",
+]
+
+/// The widest line a script may have, in columns (bytes, since a script is ASCII).
+priv const MAX_JS_COLUMNS: u64 = 100
+
+/// Whether `c` continues a JavaScript name.
+priv fn is_js_name_byte(c: u8) -> bool {
+    is_ident_byte(c) || c == '$'
+}
+
+/// The lines of `bytes`, split at LF; the empty text after a final LF is not a line.
+priv fn byte_lines(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let line: Vec<u8> = []
+    for b in bytes {
+        if b == '\n' {
+            out.push(std.mem.take(mut line))
+        } else {
+            line.push(b)
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// Reports every way the script at `path` breaks W3-27's style: over `budget` bytes, no final
+/// newline, and per line a byte outside ASCII, a carriage return, a tab, trailing white space,
+/// indentation that is not a multiple of two spaces (a block comment's ` *` lines excepted), more
+/// than 100 columns, or a forbidden token.
+pub fn check_js_style(path: str, bytes: [u8], budget: u64) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if bytes.len() > budget {
+        out.push(finding(.JsStyle, path, "${bytes.len()} bytes, over the budget of $budget (W3-27)"))
+    }
+    let final_byte: Option<u8> = .None
+    for b in bytes { final_byte = .Some(b) }
+    if final_byte != .Some('\n') {
+        out.push(finding(.JsStyle, path, "does not end with a newline"))
+    }
+    let line_no: u64 = 0
+    for line in byte_lines(bytes) {
+        line_no += 1
+        let wide = false
+        let cr = false
+        let tab = false
+        for b in line {
+            if b >= 128 { wide = true }
+            if b == '\r' { cr = true }
+            if b == '\t' { tab = true }
+        }
+        if wide { out.push(finding(.JsStyle, path, "line $line_no: a byte outside ASCII")) }
+        if cr { out.push(finding(.JsStyle, path, "line $line_no: a carriage return; use LF endings")) }
+        if tab { out.push(finding(.JsStyle, path, "line $line_no: a tab; indent with spaces")) }
+        let last = if line.is_empty() { Option<u8>.None } else { line.get_cloned(line.len() - 1) }
+        if last == .Some(' ') {
+            out.push(finding(.JsStyle, path, "line $line_no: trailing white space"))
+        }
+        let indent: u64 = 0
+        while indent < line.len() && line.get_cloned(indent) == .Some(' ') { indent += 1 }
+        let star = line.get_cloned(indent) == .Some('*')
+        if indent % 2 == 1 && !star {
+            out.push(finding(.JsStyle, path, "line $line_no: indentation of $indent spaces; indent by two"))
+        }
+        if line.len() > MAX_JS_COLUMNS {
+            out.push(finding(.JsStyle, path, "line $line_no: ${line.len()} columns, over $MAX_JS_COLUMNS"))
+        }
+        let text = std.text.from_utf8_lossy(line)
+        for token in FORBIDDEN_JS {
+            if names_token(text, token) {
+                out.push(finding(.JsStyle, path, "line $line_no: $token is forbidden (W3-27)"))
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` holds `token` where the byte before it does not continue a name (for a token
+/// that starts with a name byte).
+priv fn names_token(text: str, token: str) -> bool {
+    let named = is_js_name_byte(token.byte(0))
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(text, token, from) ?? text.len()
+        if at >= text.len() { break }
+        if !named || at == 0 || !is_js_name_byte(text.byte(at - 1)) { return true }
+        from = at + 1
+    }
+    false
+}
+
+// The protocol tables, copied verbatim from rulings W3-28 and W3-29. Contracts 19 ("Direct
+// uploads v1") and 20 ("Cable wire protocol v1") hold the same lists; change them together.
+
+/// W3-28: the operations the cable client sends.
+pub const CABLE_CLIENT_OPS: [str; 4] = ["subscribe", "unsubscribe", "message", "pong"]
+
+/// W3-28: the operations the cable server sends.
+pub const CABLE_SERVER_OPS: [str; 6] = ["welcome", "confirm", "reject", "message", "ping", "close"]
+
+/// W3-28: the keys of a cable frame.
+pub const CABLE_KEYS: [str; 7] = ["op", "id", "channel", "params", "data", "reason", "reconnect"]
+
+/// W3-28: the WebSocket subprotocol and the meta tag the identity token is read from.
+pub const CABLE_TEXTS: [str; 2] = ["vein-cable-v1", "vein-cable-token"]
+
+/// W3-29: the keys of the request for an upload target.
+pub const UPLOAD_REQUEST_KEYS: [str; 4] = ["filename", "content_type", "byte_size", "checksum"]
+
+/// W3-29: the keys of the reply, and of its `upload` object.
+pub const UPLOAD_REPLY_KEYS: [str; 7] = ["key", "signed_id", "upload", "method", "url", "headers", "fields"]
+
+/// W3-29: the keys of the events' `detail`.
+pub const UPLOAD_DETAIL_KEYS: [str; 7] = ["file", "loaded", "total", "key", "signed_id", "status", "message"]
+
+/// W3-29: the events the upload script dispatches on the file input.
+pub const UPLOAD_EVENTS: [str; 4] = ["vein:upload:start", "vein:upload:progress", "vein:upload:end", "vein:upload:error"]
+
+/// W3-29: the field attribute the script finds its inputs by, the CSRF meta tag and header.
+pub const UPLOAD_TEXTS: [str; 3] = ["data-direct-upload-url", "csrf-token", "X-CSRF-Token"]
+
+/// How many lines above a line naming `X-CSRF-Token` the same-origin test may sit.
+priv const CSRF_GUARD_LINES: u64 = 5
+
+/// Reports where an allowed script disagrees with its protocol table (W3-30). Comment lines
+/// (starting `//`, `/*` or `*`) are not read.
+///
+/// `vein_cable.js`: every op it writes or compares (a string after `op:`, `"op":`, `op ===`,
+/// `op !==`, `op ==`, `op !=`, or after `case`, so a `switch` is only ever on `op`) is in the
+/// protocol; every client operation is sent (written as `op: "x"` or `"op": "x"`, not only
+/// compared); the subprotocol and the token meta are named.
+///
+/// `vein_upload.js`: every `vein:upload:` name is an event of the protocol and every event
+/// appears; every snake_case name is a protocol key and every key appears as a whole word; the
+/// attribute, the CSRF meta and header are named; and `location.origin` appears on every line
+/// naming `X-CSRF-Token` or in the five lines above it, so the header goes only to the same
+/// origin. Any other path has no protocol.
+pub fn check_js_protocol(path: str, text: str) -> Vec<Finding> {
+    if path.ends_with("/vein_cable.js") { return cable_protocol(path, text) }
+    if path.ends_with("/vein_upload.js") { return upload_protocol(path, text) }
+    []
+}
+
+/// Whether `list` holds `x`.
+priv fn listed(list: [str], x: str) -> bool {
+    for item in list {
+        if item == x { return true }
+    }
+    false
+}
+
+/// The lines of `text` with their numbers, comment lines left out.
+priv fn code_lines(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        let t = line.trim()
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with("*") { continue }
+        out.push((n, line.clone()))
+    }
+    out
+}
+
+/// The text of the string literal that starts after any spaces at `at`; `.None` when there is
+/// none or it does not close on the line.
+priv fn literal_after(line: str, at: u64) -> Option<str> {
+    let i = at
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    if i >= line.len() { return .None }
+    let quote = line.byte(i)
+    if quote != '"' && quote != '\'' { return .None }
+    let body: Vec<u8> = []
+    let j = i + 1
+    while j < line.len() {
+        let c = line.byte(j)
+        if c == quote { return .Some(std.text.from_utf8_lossy(body)) }
+        body.push(c)
+        j += 1
+    }
+    .None
+}
+
+/// The ops a line writes or compares, each with whether it is written (`op: "x"`, `"op": "x"`,
+/// an object literal the client sends) rather than compared or a `case` label.
+priv fn op_literals(line: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(line, "op", from) ?? line.len()
+        if at >= line.len() { break }
+        from = at + 2
+        let before = if at == 0 { 0 } else { line.byte(at - 1) }
+        if is_js_name_byte(before) { continue }
+        let after = at + 2
+        if before == '"' || before == '\'' {
+            if after >= line.len() || line.byte(after) != before { continue }
+            after += 1
+        } else if after < line.len() && is_js_name_byte(line.byte(after)) {
+            continue
+        }
+        while after < line.len() && line.byte(after) == ' ' { after += 1 }
+        let width: u64 = if starts_at(line, after, "===") || starts_at(line, after, "!==") {
+            3
+        } else if starts_at(line, after, "==") || starts_at(line, after, "!=") {
+            2
+        } else if starts_at(line, after, ":") {
+            1
+        } else {
+            0
+        }
+        if width == 0 { continue }
+        if literal_after(line, after + width) is .Some(op) { out.push((op, width == 1)) }
+    }
+    let from_case: u64 = 0
+    while true {
+        let at = std.text.find_from(line, "case", from_case) ?? line.len()
+        if at >= line.len() { break }
+        from_case = at + 4
+        let starts = at == 0 || !is_js_name_byte(line.byte(at - 1))
+        let ends = at + 4 < line.len() && line.byte(at + 4) == ' '
+        if starts && ends && literal_after(line, at + 4) is .Some(op) { out.push((op, false)) }
+    }
+    out
+}
+
+priv fn cable_protocol(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let sent: Vec<str> = []
+    for (n, line) in code_lines(text) {
+        for (op, written) in op_literals(line) {
+            if !listed(CABLE_CLIENT_OPS, op) && !listed(CABLE_SERVER_OPS, op) {
+                out.push(finding(.JsProtocol, path, "line $n: op \"$op\" is not in the cable protocol (contracts 20)"))
+            }
+            if written { sent.push(op.clone()) }
+        }
+    }
+    for op in CABLE_CLIENT_OPS {
+        if !sent.contains(op.clone()) {
+            out.push(finding(.JsProtocol, path, "the client message \"$op\" is never sent (contracts 20)"))
+        }
+    }
+    for needed in CABLE_TEXTS {
+        if !text.contains(needed) {
+            out.push(finding(.JsProtocol, path, "does not name $needed (contracts 20)"))
+        }
+    }
+    out
+}
+
+/// The names in `line`: maximal runs of name bytes that do not start with a digit.
+priv fn names_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let name: Vec<u8> = []
+    for i in 0..line.len() + 1 {
+        let c = if i < line.len() { line.byte(i) } else { ' ' }
+        if is_js_name_byte(c) {
+            name.push(c)
+        } else if !name.is_empty() {
+            let first = name.get(0) ?? '0'
+            if !(first >= '0' && first <= '9') { out.push(std.text.from_utf8_lossy(name)) }
+            name.clear()
+        }
+    }
+    out
+}
+
+/// Whether `name` is snake_case: lowercase letters and digits joined by single `_`, with at least
+/// one `_`, not at either end.
+priv fn is_snake(name: str) -> bool {
+    if name.is_empty() || name.byte(0) == '_' || name.byte(name.len() - 1) == '_' { return false }
+    let joined = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' {
+            joined = true
+        } else if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            return false
+        }
+    }
+    joined
+}
+
+/// Every key of the upload protocol.
+priv fn upload_keys() -> Vec<str> {
+    let out: Vec<str> = []
+    for k in UPLOAD_REQUEST_KEYS { out.push(k.clone()) }
+    for k in UPLOAD_REPLY_KEYS { if !out.contains(k.clone()) { out.push(k.clone()) } }
+    for k in UPLOAD_DETAIL_KEYS { if !out.contains(k.clone()) { out.push(k.clone()) } }
+    out
+}
+
+/// The `vein:upload:` names in `line`.
+priv fn event_names(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while true {
+        let at = std.text.find_from(line, "vein:upload:", from) ?? line.len()
+        if at >= line.len() { break }
+        let end = at
+        while end < line.len() {
+            let c = line.byte(end)
+            if !(is_ident_byte(c) || c == ':' || c == '-') { break }
+            end += 1
+        }
+        let name: Vec<u8> = []
+        for i in at..end { name.push(line.byte(i)) }
+        out.push(std.text.from_utf8_lossy(name))
+        from = if end > at { end } else { at + 1 }
+    }
+    out
+}
+
+priv fn upload_protocol(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let lines = code_lines(text)
+    let keys = upload_keys()
+    let events: Vec<str> = []
+    let words: Vec<str> = []
+    for (n, line) in lines {
+        for event in event_names(line) {
+            if !listed(UPLOAD_EVENTS, event) {
+                out.push(finding(.JsProtocol, path, "line $n: event \"$event\" is not in the upload protocol (contracts 19)"))
+            }
+            events.push(event.clone())
+        }
+        for name in names_in(line) {
+            if is_snake(name) && !keys.contains(name.clone()) {
+                out.push(finding(.JsProtocol, path, "line $n: \"$name\" is not a key of the upload protocol (contracts 19)"))
+            }
+            words.push(name.clone())
+        }
+    }
+    for event in UPLOAD_EVENTS {
+        if !events.contains(event.clone()) {
+            out.push(finding(.JsProtocol, path, "the event \"$event\" never appears (contracts 19)"))
+        }
+    }
+    for key in keys {
+        if !words.contains(key.clone()) {
+            out.push(finding(.JsProtocol, path, "the key \"$key\" never appears (contracts 19)"))
+        }
+    }
+    let code = ""
+    for (_, line) in lines {
+        code.push(line)
+        code.push("\n")
+    }
+    for needed in UPLOAD_TEXTS {
+        if !code.contains(needed) {
+            out.push(finding(.JsProtocol, path, "does not name $needed (contracts 19)"))
+        }
+    }
+    for i in 0..lines.len() {
+        let .Some(entry) = lines.get_view(i) else { continue }
+        if !entry.1.contains("X-CSRF-Token") { continue }
+        let guarded = false
+        for j in 0..lines.len() {
+            let .Some(above) = lines.get_view(j) else { continue }
+            let near = above.0 <= entry.0 && above.0 + CSRF_GUARD_LINES >= entry.0
+            if near && above.1.contains("location.origin") { guarded = true }
+        }
+        if !guarded {
+            out.push(finding(.JsProtocol, path, "line ${entry.0}: X-CSRF-Token is sent without a location.origin test above it (W3-29)"))
+        }
+    }
+    out
+}

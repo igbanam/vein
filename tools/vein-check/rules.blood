@@ -3,7 +3,17 @@ namespace vein_check
 
 /// Which rule a finding breaks.
 @derive(Copy, Eq, Show)
-pub enum Rule { UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice, KeysFixedOutsideTests, ReservedPurpose }
+pub enum Rule {
+    UndeclaredDep, UnapprovedPackage, Ffi, GitSource, KeyedCrypto, Checksum, Unowned, SpecFileName, Capability, OwnedTwice, KeysFixedOutsideTests, ReservedPurpose,
+    /// A `.js` file outside the two Vein-authored scripts (W3-22).
+    ScriptPlace,
+    /// A Vein-authored script breaks the style rules of W3-27.
+    JsStyle,
+    /// A Vein-authored script disagrees with its protocol table (W3-30).
+    JsProtocol,
+    /// An embedded script file whose map owner is not the work package W3-15 gives it (PF-5).
+    ScriptOwner,
+}
 
 /// One broken rule, at a repository-relative `path`.
 pub struct Finding { pub rule: Rule, pub path: str, pub detail: str }
@@ -79,7 +89,8 @@ pub fn check_manifest(path: str, manifest: Manifest, table: [Allowed]) -> Vec<Fi
 /// Checks one entry of `deps` (or of `test_deps` when `as_test`) of package `name`. `verify` is
 /// approved only as a test dependency (design 5), and as one it is allowed for every package;
 /// every other test dependency is held to the same rules as a dependency, plus the row's
-/// `test_first_party` list (`sql.sqlite` for `vein.record` and `vein.job`).
+/// `test_first_party` list (`sql.sqlite` for `vein.record`, `vein.job`, `vein.cable`,
+/// `vein.storage` and `vein.cache.db`).
 priv fn check_dep(path: str, name: str, dep: ManifestDep, row: Option<Allowed>, as_test: bool) -> Vec<Finding> {
     let out: Vec<Finding> = []
     let approved = approved_first_party()
@@ -145,7 +156,8 @@ pub fn check_file_name(path: str) -> Vec<Finding> {
 /// That is any `std.crypto` function not on the unkeyed list, and the keyed `std.hash` BLAKE3
 /// modes. A use is a call (`name(`) or the function named as a value (`let f = std.crypto.name`);
 /// a capitalised last segment with no call is a type name (`std.crypto.AeadError`) and is left
-/// alone. Comment lines are skipped. The one exception is `std.crypto.SipKey.random`, which
+/// alone. Text inside `//` comments and string literals (plain, block and raw, W3-20) is not
+/// code and is not read. The one exception is `std.crypto.SipKey.random`, which
 /// seeds a HashDoS-safe map and protects no data (W2-18).
 pub fn check_source(path: str, text: str) -> Vec<Finding> {
     let out: Vec<Finding> = []
@@ -153,11 +165,12 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
     let unkeyed = unkeyed_crypto()
     let keyed_hash = keyed_hashes()
     let line_no: u64 = 0
+    let mode: u8 = 0
     for line in text.lines() {
         line_no += 1
-        if line.trim().starts_with("//") { continue }
+        let code = code_of(line, false, mut mode)
         for prefix in ["std.crypto.", "std.hash."] {
-            for used in uses_after(line, prefix) {
+            for used in uses_after(code, prefix) {
                 let keyed = if prefix == "std.crypto." { !unkeyed.contains(used.clone()) } else { keyed_hash.contains(used.clone()) }
                 // `SipKey.random` seeds a HashDoS-safe map (`std.SecureMap`); it protects no data,
                 // so it is allowed anywhere. `SipKey.from_bytes` and the rest stay flagged (W2-18).
@@ -266,13 +279,33 @@ priv fn starts_at(text: str, at: u64, prefix: str) -> bool {
     true
 }
 
+/// The most `#` marks a raw string's opener is read with; more are read as this many.
+priv const MAX_RAW_HASHES: u8 = 200
+
+/// Whether the raw string opened with `hashes` marks closes at byte `i` of `line`: a `"` followed
+/// by exactly that many `#` (ruling W3-20).
+priv fn raw_closes_at(line: str, i: u64, hashes: u8) -> bool {
+    if line.byte(i) != '"' { return false }
+    let h = hashes.to_u64()
+    if i + 1 + h > line.len() { return false }
+    for j in 0..h {
+        if line.byte(i + 1 + j) != '#' { return false }
+    }
+    true
+}
+
 /// `line` without its trailing `//` comment. With `keep_strings` false, the contents of string
 /// literals are blanked to spaces (same length), so searches cannot match inside them. `mode` is
-/// the state carried from line to line: `0` code, `1` inside a `"""` block string, `2` inside a
-/// raw `r"..."` string. A char literal such as `'"'` is a char, not a string opener.
+/// the state carried from line to line: `0` code, `1` inside a `"""` block string, `2 + n` inside
+/// a raw string opened `r` + `n` `#` + `"` (`r"..."`, `r#"..."#`; ruling W3-20), which only a `"`
+/// followed by `n` `#` closes. A char literal such as `'"'` is a char, not a string opener. The
+/// body of a `${…}` interpolation in a plain string is code and stays visible, nested holes and
+/// the strings inside them included; only the string's literal text is blanked.
 priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
     let out: Vec<u8> = []
     let in_string = false
+    // The open `${…}` holes of plain strings, innermost last, each with its count of open `{`.
+    let holes: Vec<u64> = []
     let i: u64 = 0
     while i < line.len() {
         let c = line.byte(i)
@@ -287,13 +320,16 @@ priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
             i += 1
             continue
         }
-        if mode == 2 {
-            if c == '"' {
+        if mode >= 2 {
+            let hashes = mode - 2
+            if raw_closes_at(line, i, hashes) {
                 mode = 0
-                out.push(c)
-            } else {
-                out.push(if keep_strings { c } else { ' ' })
+                let width = 1 + hashes.to_u64()
+                for j in 0..width { out.push(line.byte(i + j)) }
+                i += width
+                continue
             }
+            out.push(if keep_strings { c } else { ' ' })
             i += 1
             continue
         }
@@ -301,6 +337,15 @@ priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
             if c == '\\' && i + 1 < line.len() {
                 out.push(if keep_strings { c } else { ' ' })
                 out.push(if keep_strings { line.byte(i + 1) } else { ' ' })
+                i += 2
+                continue
+            }
+            // `${…}` is code inside the string: kept visible until its matching `}`.
+            if c == '$' && i + 1 < line.len() && line.byte(i + 1) == '{' {
+                in_string = false
+                holes.push(0)
+                out.push(c)
+                out.push('{')
                 i += 2
                 continue
             }
@@ -312,6 +357,20 @@ priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
             }
         } else {
             if c == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' { break }
+            if !holes.is_empty() && (c == '{' || c == '}') {
+                let depth = holes.pop() ?? 0
+                if c == '{' {
+                    holes.push(depth + 1)
+                } else if depth > 0 {
+                    holes.push(depth - 1)
+                } else {
+                    // The hole's own `}`: back inside the string it interrupted.
+                    in_string = true
+                }
+                out.push(c)
+                i += 1
+                continue
+            }
             if c == '\'' {
                 let width: u64 = 0
                 if i + 2 < line.len() && line.byte(i + 1) != '\\' && line.byte(i + 2) == '\'' { width = 3 }
@@ -328,12 +387,17 @@ priv fn code_of(line: str, keep_strings: bool, mut mode: u8) -> str {
                 i += 3
                 continue
             }
-            if c == 'r' && i + 1 < line.len() && line.byte(i + 1) == '"' && (i == 0 || !is_ident_byte(line.byte(i - 1))) {
-                mode = 2
-                out.push(c)
-                out.push('"')
-                i += 2
-                continue
+            if c == 'r' && (i == 0 || !is_ident_byte(line.byte(i - 1))) {
+                let at = i + 1
+                while at < line.len() && line.byte(at) == '#' { at += 1 }
+                if at < line.len() && line.byte(at) == '"' {
+                    let counted = at - i - 1
+                    let hashes: u8 = if counted > MAX_RAW_HASHES.to_u64() { MAX_RAW_HASHES } else { counted.to_u8() }
+                    mode = 2 + hashes
+                    for j in i..at + 1 { out.push(line.byte(j)) }
+                    i = at + 1
+                    continue
+                }
             }
             if c == '"' { in_string = true }
             out.push(c)
