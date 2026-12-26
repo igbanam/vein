@@ -110,6 +110,61 @@ priv fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+// `Files.Live` over `Blobs.Disk` (Review Focus 2): a hostile filename segment reads no file, and
+// a good signed path reads only its own. One blob each, so `Keys.Fixed` draws the one key.
+
+/// Filename segments a client may send instead of the blob's own: none reaches a file.
+priv fn hostile_names() -> Vec<str> {
+    ["..", "..%2f..", "..%2F..%2Fetc%2Fpasswd", "a%2fb", "a%00b", "a%5cb", "%2e%2e", ".", "a.png%00.html"]
+}
+
+test "a filename segment holding .., a slash, an encoded slash or a NUL answers 404 and reads no file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let before = Seen.calls().len()
+        let answered: Vec<str> = []
+        for name in hostile_names() {
+            if http.call(.Get, "/$token/$name").status != 404 {
+                answered.push(name.clone())
+            }
+        }
+        assert answered.is_empty()
+        assert Seen.calls().len() == before
+    }
+}
+
+test "a filename segment the router lets through is never used to find a file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let before = Seen.calls().len()
+        assert Files.show(token, "../../etc/passwd", http_get("/x")).status == 404
+        assert Files.show(token, "a.png/../../x", http_get("/x")).status == 404
+        assert Seen.calls().len() == before
+    }
+}
+
+test "a stored file read through a signed path touches only its own file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        let before = Seen.calls().len()
+        assert http.call(.Get, path).status == 200
+        let own = key_path("storage", blob.key)
+        let calls = Seen.calls()
+        let elsewhere: Vec<str> = []
+        for i in before..calls.len() {
+            let call = calls.get_cloned(i) ?? ""
+            if call != "read $own" {
+                elsewhere.push(call)
+            }
+        }
+        assert calls.len() > before
+        assert elsewhere.is_empty()
+    }
+}
+
 test "a stored file reads back from disk" {
     provide { std.sys.MemFs, Blobs.Disk("storage") } {
         Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?

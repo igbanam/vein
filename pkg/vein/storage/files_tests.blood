@@ -1,0 +1,526 @@
+namespace vein.storage
+
+// `Files.Live` served through `Files.Http.App`, the routes an app mounts at `FILES_PATH`, so the
+// router's own decoding and refusals are part of every test. Requests name the path under the
+// mount (`signed_path` without `FILES_PATH`).
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call, so two `store`s draw two
+/// keys (a `priv layer` is seen only in its own file; `blob_tests.blood` has the same one).
+priv layer Served.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(1_000)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// Answers every operation with a failure, as a backend that is down does.
+priv layer Broken.Blobs: Blobs {
+    fn put(key: str, data: [u8], content_type: str) fails { Error } { fail .Io }
+    fn get(key: str) -> Vec<u8> fails { Error } { fail .Io }
+    fn get_range(key: str, from: u64, to: u64) -> Vec<u8> fails { Error } { fail .Io }
+    fn remove(key: str) fails { Error } { fail .Io }
+    fn exists(key: str) -> bool fails { Error } { fail .Io }
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error } { fail .Io }
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<UploadTarget> fails { Error }
+    {
+        fail .Io
+    }
+}
+
+/// `Blobs.Memory` with a direct URL for every key, as an object store has.
+priv layer Hosted.Blobs: Blobs needs { Blobs } {
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error } {
+        .Some("https://bucket.example/$key?sig=1&ttl=${expires_in.ns / 1_000_000_000}")
+    }
+
+    ..
+}
+
+priv fn png_file() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+}
+
+/// The path under the mount that `signed_path` gives for `blob`, valid for `seconds`.
+priv fn under_mount(blob: Blob, seconds: i64) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    let path = signed_path(blob, std.time.seconds(seconds))
+    let cut = std.bytes.Bytes.new()
+    for i in FILES_PATH.len()..path.len() {
+        cut.push_byte(path.byte(i))
+    }
+    cut.to_str() ?? ""
+}
+
+/// The token of a path under the mount.
+priv fn token_in(path: str) -> str {
+    path.split("/").get_cloned(1) ?? ""
+}
+
+priv fn body_of(r: http.Response) -> Vec<u8> {
+    match r.body {
+        .Bytes(b) => b.clone(),
+        .Text(t) => std.bytes.of_str(t),
+        _ => [],
+    }
+}
+
+/// Makes the storage tables and stores `data` as `filename`.
+priv fn stored(filename: str, content_type: str, data: [u8]) -> Blob
+    needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
+{
+    let _ = try sql.exec_script(schema_sql(.Sqlite))
+    store(filename, content_type, data)?
+}
+
+test "a signed path serves the blob's bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60))
+        assert r.status == 200
+        assert body_of(r) == png_file()
+    }
+}
+
+test "a served file names its stored type" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "text/plain", png_file())?
+        assert http.call(.Get, under_mount(blob, 60)).content_type == "image/png"
+    }
+}
+
+test "a served file carries a strong etag of its checksum and takes ranges" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60))
+        assert r.header("ETag") == .Some("\"${blob.checksum}\"")
+        assert r.header("Accept-Ranges") == .Some("bytes")
+    }
+}
+
+test "a served file says nosniff" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        assert http.call(.Get, under_mount(blob, 60)).header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "a PNG is served inline" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let disposition = http.call(.Get, under_mount(blob, 60)).header("Content-Disposition") ?? ""
+        assert disposition.starts_with("inline;")
+    }
+}
+
+test "an SVG upload is served as an attachment with nosniff" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg onload=\"alert(1)\"></svg>"))?
+        let r = http.call(.Get, under_mount(blob, 60))
+        assert r.status == 200
+        assert (r.header("Content-Disposition") ?? "").starts_with("attachment;")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "an HTML upload is served as an attachment with nosniff" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.html", "text/html", std.bytes.of_str("<html><script>alert(1)</script>"))?
+        let r = http.call(.Get, under_mount(blob, 60))
+        assert (r.header("Content-Disposition") ?? "").starts_with("attachment;")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "a plain text upload is served as an attachment" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.txt", "text/plain", std.bytes.of_str("hello"))?
+        assert (http.call(.Get, under_mount(blob, 60)).header("Content-Disposition") ?? "").starts_with("attachment;")
+    }
+}
+
+test "the disposition names the file plainly and encoded" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("résumé \"v2\".txt", "text/plain", std.bytes.of_str("hello"))?
+        let disposition = http.call(.Get, under_mount(blob, 60)).header("Content-Disposition") ?? ""
+        assert disposition == "attachment; filename=\"r__sum__ _v2_.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%22v2%22.txt"
+    }
+}
+
+test "a filename with a line break adds no header" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a\r\nSet-Cookie: x=1\r\n.txt", "text/plain", std.bytes.of_str("hello"))?
+        let r = http.call(.Get, under_mount(blob, 60))
+        assert r.status == 200
+        assert r.header("Set-Cookie") is .None
+        assert !(r.header("Content-Disposition") ?? "\r").contains("\r")
+    }
+}
+
+test "a served file may be kept privately for the seconds its path has left" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        assert http.call(.Get, path).header("Cache-Control") == .Some("private, max-age=60")
+        std.sys.Clock.Test.advance(std.time.seconds(45))
+        assert http.call(.Get, path).header("Cache-Control") == .Some("private, max-age=15")
+    }
+}
+
+test "a served file is kept privately for at most five minutes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        assert http.call(.Get, under_mount(blob, 3_600)).header("Cache-Control") == .Some("private, max-age=300")
+    }
+}
+
+test "an expired path answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert http.call(.Get, path).status == 404
+    }
+}
+
+test "a path asked to last 30 days expires after 7" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 2_592_000)
+        std.sys.Clock.Test.advance(std.time.seconds(604_799))
+        assert http.call(.Get, path).status == 200
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert http.call(.Get, path).status == 404
+    }
+}
+
+test "a token for blob 2 on blob 1's path answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let one = stored("one.png", "image/png", png_file())?
+        let two = stored("two.png", "image/png", png_file())?
+        let token_two = token_in(under_mount(two, 60))
+        assert http.call(.Get, "/$token_two/one.png").status == 404
+        assert http.call(.Get, "/$token_two/two.png").status == 200
+    }
+}
+
+/// `token` with the byte at `at` changed to another URL-safe base64 character.
+priv fn tampered(token: str, at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if i == at {
+            out.push_byte(if b == 'A' { 'B' } else { 'A' })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "a tampered token answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let refused: Vec<u64> = []
+        let places: Vec<u64> = [4, 20, 40, token.len() - 2]
+        for at in places {
+            if http.call(.Get, "/${tampered(token, at)}/a.png").status == 404 {
+                refused.push(at)
+            }
+        }
+        assert refused.len() == 4
+    }
+}
+
+test "a token signed for another purpose answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let payload = std.bytes.Bytes.new()
+        payload.push_u64_be(blob.id.to_u64())
+        let token = vein.crypto.sign("vein.storage.direct", payload.view_of())?
+        assert http.call(.Get, "/$token/a.png").status == 404
+    }
+}
+
+test "a token for a blob that is gone answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        purge(blob)?
+        assert http.call(.Get, path).status == 404
+    }
+}
+
+test "no token answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let _ = stored("a.png", "image/png", png_file())?
+        assert http.call(.Get, "/x/a.png").status == 404
+        assert http.call(.Get, "/v1.AAAA.AAAA/a.png").status == 404
+    }
+}
+
+test "a 404 says nothing about why" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        let token = token_in(path)
+        let forged = http.call(.Get, "/${tampered(token, 20)}/a.png")
+        let wrong_name = http.call(.Get, "/$token/b.png")
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let expired = http.call(.Get, path)
+        assert body_of(forged) == body_of(expired)
+        assert body_of(wrong_name) == body_of(expired)
+        assert forged.headers == expired.headers
+    }
+}
+
+test "a stored filename with slashes and dots still serves under its own path" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let names = ["../../etc/passwd", "..", "a\\b.png", "a\u{0}b.png", "my photo (1).png", "日本.pdf", "100%.txt"]
+        let refused: Vec<str> = []
+        for name in names {
+            let blob = stored(name, "image/png", png_file())?
+            if http.call(.Get, under_mount(blob, 60)).status != 200 {
+                refused.push(name.clone())
+            }
+        }
+        assert refused.is_empty()
+    }
+}
+
+/// A request for `target` with `headers`, read by upstream's own request reader.
+priv fn http_get(target: str) -> http.Request {
+    http_get_with(target, "")
+}
+
+priv fn http_get_with(target: str, headers: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET $target HTTP/1.1\r\nHost: example.com\r\n$headers\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 1_048_576, max_headers: 256, max_body: 16_777_216 }
+    let .Whole { req } = http.next_request_with_limits(rx.view_of(), mut scan, limits) else {
+        assert false
+        return http_get("/")
+    }
+    http.Request.from_wire(req, move rx)
+}
+
+test "a filename segment of a megabyte answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let long = ""
+        for _ in 0..1_048_576 {
+            long.push("a")
+        }
+        assert Files.show(token, long, http_get("/x")).status == 404
+    }
+}
+
+test "a token of a megabyte answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live } {
+        let _ = stored("a.png", "image/png", png_file())?
+        let long = "v1."
+        for _ in 0..1_048_576 {
+            long.push("A")
+        }
+        long.push(".A")
+        assert Files.show(long, "a.png", http_get("/x")).status == 404
+    }
+}
+
+test "a range of bytes 0 to 3 answers 206 with four bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=0-3\r\n")
+        assert r.status == 206
+        assert body_of(r) == [137, 80, 78, 71]
+        assert r.header("Content-Range") == .Some("bytes 0-3/16")
+    }
+}
+
+test "an open range reads to the end" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=14-\r\n")
+        assert r.status == 206
+        assert body_of(r) == [68, 82]
+        assert r.header("Content-Range") == .Some("bytes 14-15/16")
+    }
+}
+
+test "a suffix range reads the last bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=-3\r\n")
+        assert r.status == 206
+        assert body_of(r) == [72, 68, 82]
+    }
+}
+
+test "a range past the end is cut to the end" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=10-99\r\n")
+        assert r.header("Content-Range") == .Some("bytes 10-15/16")
+    }
+}
+
+test "a range that starts past the end answers 416" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=16-20\r\n")
+        assert r.status == 416
+        assert r.header("Content-Range") == .Some("bytes */16")
+    }
+}
+
+test "several ranges answer the whole file" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "Range: bytes=0-1, 4-5\r\n")
+        assert r.status == 200
+        assert body_of(r) == png_file()
+    }
+}
+
+test "a malformed range answers the whole file" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        let whole: Vec<str> = []
+        for h in ["Range: bytes=3-1\r\n", "Range: items=0-1\r\n", "Range: bytes=x-1\r\n", "Range: bytes=-\r\n", "Range: bytes=99999999999999999999999-\r\n"] {
+            if http.call(.Get, path, h).status == 200 {
+                whole.push(h.clone())
+            }
+        }
+        assert whole.len() == 5
+    }
+}
+
+test "a range under an If-Range that does not match answers the whole file" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        assert http.call(.Get, path, "Range: bytes=0-3\r\nIf-Range: \"other\"\r\n").status == 200
+        assert http.call(.Get, path, "Range: bytes=0-3\r\nIf-Range: \"${blob.checksum}\"\r\n").status == 206
+    }
+}
+
+test "a request that holds the etag answers 304" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, under_mount(blob, 60), "If-None-Match: \"${blob.checksum}\"\r\n")
+        assert r.status == 304
+        assert r.header("ETag") == .Some("\"${blob.checksum}\"")
+    }
+}
+
+/// Keeps every log record as one line: level, target, message, then `key=value` fields.
+priv shareable service Lines {
+    fn lines() -> Vec<str>
+}
+
+priv layer Kept.Log: std.Log, Lines {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+test "a backend failure answers 500 and names no key, token or filename" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = stored("secret-name.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        let token = token_in(path)
+        provide { Broken.Blobs, Kept.Log, Files.Live, Files.Http.App } {
+            let r = http.call(.Get, path)
+            assert r.status == 500
+            let answered = std.text.from_utf8(body_of(r)) ?? ""
+            assert !answered.contains(blob.key)
+            let lines = Lines.lines()
+            assert lines.len() == 1
+            let line = lines.get_cloned(0) ?? ""
+            assert line.contains("vein.storage")
+            assert line.contains("op=show")
+            assert !line.contains(blob.key)
+            assert !line.contains(token)
+            assert !line.contains("secret-name")
+        }
+    }
+}
+
+test "redirect sends the client to the backend's own url" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let r = http.call(.Get, "/redirect${under_mount(blob, 60)}")
+        assert r.status == 302
+        assert r.header("Location") == .Some("https://bucket.example/${blob.key}?sig=1&ttl=300")
+    }
+}
+
+test "redirect serves the bytes when the backend has no url" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("x.svg", "image/svg+xml", std.bytes.of_str("<svg></svg>"))?
+        let r = http.call(.Get, "/redirect${under_mount(blob, 60)}")
+        assert r.status == 200
+        assert body_of(r) == std.bytes.of_str("<svg></svg>")
+        assert (r.header("Content-Disposition") ?? "").starts_with("attachment;")
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "redirect with a bad token answers 404" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Served.Keys, sql.sqlite.Memory, Blobs.Memory, Hosted.Blobs, std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let r = http.call(.Get, "/redirect$path")
+        assert r.status == 404
+        assert r.header("Location") is .None
+    }
+}
+
+test "every storage failure answers its W3-9 status" {
+    assert http.Status.status(Error.NotFound) == 404
+    assert http.Status.status(Error.Signature(.BadSignature)) == 404
+    assert http.Status.status(Error.Signature(.Expired)) == 404
+    assert http.Status.status(Error.TooLarge) == 413
+    assert http.Status.status(Error.Integrity) == 422
+    assert http.Status.status(Error.Unavailable { tool: "ffmpeg" }) == 503
+    assert http.Status.status(Error.Timeout) == 504
+    assert http.Status.status(Error.Io) == 500
+    assert http.Status.status(Error.Database(.Busy)) == 500
+}
