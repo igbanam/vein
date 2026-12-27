@@ -10,7 +10,7 @@ export const DOCS = [
       { slug: 'introduction', title: 'Introduction', summary: 'What Vein is, what it aims for, and what it is not trying to be.' },
       { slug: 'status', title: 'Status and roadmap', summary: 'What is built, what is being built, and what comes later.' },
       { slug: 'installation', title: 'Installation', summary: 'Getting the Blood toolchain and the vein command onto your machine.' },
-      { slug: 'first-pulse', title: 'First Pulse', summary: 'A preview of the tutorial: a small blog, from new app to first request.' },
+      { slug: 'first-pulse', title: 'First Pulse', summary: 'The tutorial: a small blog, from an empty folder to a live page behind sign-in.' },
     ],
   },
   {

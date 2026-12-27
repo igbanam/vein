@@ -61,7 +61,7 @@ export const PARITY = [
   // Design section 12 has one row, "Multiple databases, replicas", with one status (wave 3) and
   // the form "Scoped provide". It is two rows here so the untried half says so beside itself.
   { area: 'Active Record', feature: 'A second database', vein: 'Scoped provide', wave: '3', status: 'built', note: 'No package code: provide another sql.Db around a call. A generated app does it for a job queue in a database of its own (queue.database).' },
-  { area: 'Active Record', feature: 'Read replicas', vein: 'Scoped provide', wave: '3', status: 'built', note: 'Never tried. Nothing in Vein is specific to replicas: you would provide a second sql.Db around the reads you send to one.' },
+  { area: 'Active Record', feature: 'Read replicas', vein: 'Scoped provide', wave: 'later', status: 'later', note: 'Never tried, and no wave schedules a test. Nothing in Vein is specific to replicas: you would provide a second sql.Db around the reads you send to one.' },
   { area: 'Active Record', feature: 'Deprecated associations', vein: 'Lint in vein check', wave: '3', status: 'built', note: 'A warning for each call of an accessor marked // vein:deprecated.' },
   { area: 'Active Record', feature: 'Callbacks with side effects, STI, lazy loading', vein: 'Explicit operations', wave: '—', status: 'not-planned' },
   { area: 'Active Record', feature: 'MySQL', vein: 'Later adapter', wave: 'later', status: 'later' },
