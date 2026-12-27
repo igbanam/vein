@@ -132,3 +132,49 @@ Ruling: `docs/website.md` gains step 10 (the upgrade steps are the ones run on a
   `circulation-model.js`, `progress.js`, `docs-nav.js`.
 - The recipe, built for real: see Step 1 (`rev:` in place of the tag).
 - Not done: any look at a page in a browser (the lead's pass).
+
+## The real runs put into what users read (task "notes", 2026-12-27)
+
+Branch `w3b/notes` from `wave-3b` (a86582c). No code: no file under `pkg/`, `apps/`, `tools/`,
+`examples/` or `site/assets/`. Sources: the lead's browser pass
+(`plans/wp/browser-checks-0.5.0.md` is its record in the repository) and the Linux runs
+(`plans/wp/WP-39.md`, "Real runs on Blood 0.0.25"). Each fact was read in those two records;
+where a page states Vein's behaviour it was read in the code too: `MAX_VARIANT_SOURCE` (50 MiB),
+`MAX_VARIANT_PIXELS` (16,777,216) and `image_failure` (every `image` failure but `PixelLimit` is
+`Integrity`) in `pkg/vein/storage/media/variant.blood`; the default policy `default-src 'self';
+script-src 'self' 'nonce-{nonce}'` in `pkg/vein/web/config.blood`; `COVER_UNAVAILABLE` and the
+`cover not shown` warning in `examples/blog/app/controllers/posts.blood`; the one `RUN blood
+build` line of `examples/blog/Dockerfile`. Nothing was run again: no browser, no Docker.
+
+What changed:
+
+- Linux: the deployment page's note and its "Before you rely on it" bullet describe the 0.0.25
+  runs and what has never been run; the status page says it under wave 3b and in "Not yet
+  exercised"; the install page's Requirements say arm64 was run and x86-64 was not.
+- Finding 3 (a second `blood` command in a later image layer): the deployment page
+  (`#one-blood-command`), the known limits (notes and upgrading page), `plans/upstream.md`.
+- Finding 1 (a PNG file over about 16 MiB): the files page (variants, "Before you rely on it",
+  a Planned item), the known limits, `plans/upstream.md`.
+- Finding 2 (Turbo's progress-bar style and the policy): the security page (`#csp-turbo`, a
+  Planned item), the live-updates page (`#progress-bar`), the known limits.
+- The record: `plans/wp/browser-checks-0.5.0.md` (new); four dated notes in
+  `plans/wp/manual-checks-0.4.0.md`; "Real runs on 0.5.0" in the release notes.
+
+Ruling: the two upstream entries sit above "Re-tried on Blood 0.0.25", with a sentence there saying they are not in its table — that section is the file's last by its own header, and neither entry was part of the re-try — cost if wrong: two entries to move.
+
+Ruling: the deployment page says `kamal config` was run for v0.4.0 and not again for v0.5.0 — the 0.0.25 runs did not repeat it, and the old note read as if they had — cost if wrong: none; it is what the two records say.
+
+Ruling: the deployment note says the generated `config/deploy.yml` builds for `amd64` while only arm64 was run — a reader deploying with Kamal builds on the architecture nobody tried, and the page already showed `arch: amd64` — cost if wrong: one sentence to cut.
+
+Ruling: the status page says the example app's own tests were not run on Linux, beside "What you can try" naming Linux for them — what ran on Linux was a generated app's 112 tests — cost if wrong: one clause; the claim under "What you can try" stays as the lead ruled.
+
+Ruling: the Planned items for findings 1 and 2 name WP-43's options as options ("which of the two is not decided", "neither is chosen yet") — the lead routes both to WP-43 without choosing — cost if wrong: reworded when WP-43 decides. They rest on the lead adding the three findings to STATUS WP-43 (text in the task's report).
+
+Ruling: the landing page is unchanged — its Linux line stays by the dispatch, and its "Know first" lines and `coming` section were not given the three findings; they link to the full list — cost if wrong: the lead adds a line there at the wave's exit (`docs/website.md`, step 5).
+
+Checks: a script kept outside the repository (Node 24) over the seven changed pages: markup
+balanced, one `h1` each, every `h2` and `h3` of the article has an id (the status page's nine
+wave-list `h3`s have none, as before), no duplicate id, every relative link and anchor resolves
+(the new anchors `#one-blood-command`, `#csp-turbo`, `#progress-bar`, `#limit-png`, `#limit-csp`,
+`#limit-image-layer` among them). `blood run vein_check.main` exit 0. Not done: any look at a
+page in a browser.
