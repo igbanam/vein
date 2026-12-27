@@ -117,12 +117,13 @@ the digests pin the new text.
 
 `examples/blog` built with this branch's first draft (the layer ended the process with 130 on a
 second `SIGINT`), a TCP connection that sent no bytes (`sleep 30 | nc 127.0.0.1 3922`), `kill
--INT` twice one second apart:
+-INT` twice one second apart. The `stopping` line below is the first draft's wording (first
+draft, not shipped): the shipped record has no "Ctrl-C again stops now".
 
 ```
 == serve no-bytes, INT then INT at 1 s: exit code 0 after 5.01 s (from the first signal)
 INFO  vein.web.serve: listening addr=127.0.0.1 port=3922 worker=0
-INFO  vein.web.serve: stopping: finishing open requests for up to 5 s; Ctrl-C again stops now signal=SIGINT
+INFO  vein.web.serve: stopping: finishing open requests for up to 5 s; Ctrl-C again stops now signal=SIGINT   <- (first draft, not shipped)
 INFO  vein.web.serve: stopped drain_ms=5002
 ```
 
@@ -303,6 +304,22 @@ their guards are the mutations below. The worker, scheduler and relay tests were
 Not mutation-checked by a unit test: the `log_stopping_workers` call in `supervise_workers` and
 the `provide { StopNotice.Signals(..) }` in `run_server` (both need real processes); the runs
 above show both.
+
+## Review round (approved with minors)
+
+- Minor 2: the layer's read → note → write-back is now the free function `read_keeping(first, w,
+  drain_ms)` over the shared state, with `kept_since(first)`; the layer's `try_recv` is one call.
+  Three tests pin it (the shared state keeps the time of the first stop signal; …keeps no time
+  before a stop signal, and the first one's after a later signal; a server that stopped reports
+  the time since the signal its shared state kept). They were watched failing against
+  `read_keeping` without the write-back (which is also the mutation: write-back removed → all
+  three fail), then passed with it. Ruling stop-layer-test's cost shrinks to the layer's four
+  delegating one-line operations.
+- Minor 1: `stopped` is logged only when the run returns cleanly; a failed run passes its error on
+  without it. Behaviour kept; said in `serve`'s and `run_server`'s doc comments.
+- Minor 6: the first draft's log line is labelled above.
+- Real run after the round (`./blog serve --port 3921`, a no-bytes connection, `kill -INT`): the
+  two records, `stopped drain_ms` about 5000 (lines in the report's follow-up).
 
 ## Left out, and why
 

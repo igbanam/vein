@@ -35,7 +35,9 @@ pub struct ServeOptions {
 /// loopback, ruling P70), and runs until `SIGTERM` or `SIGINT`, then stops accepting and drains
 /// for `config.drain`. At that signal it logs `Info` `stopping: finishing open requests for up to
 /// 5 s` (the drain; just `stopping` with none) with `signal=SIGINT` or `SIGTERM`, and when the
-/// server has returned `Info` `stopped` with `drain_ms`, how long the stop took. The drain is
+/// server has returned `Info` `stopped` with `drain_ms`, how long the stop took. `stopped` is
+/// logged only when the server returns cleanly: a run that fails passes its error on without it.
+/// The drain is
 /// upstream's: a connection that has sent no complete request counts as open, so with such a
 /// connection (browsers keep them) the stop takes the whole drain, and a second signal does not
 /// shorten it (no signal is read while draining). With `config.force_tls` and no `config.trusted_proxies` it first logs a
@@ -172,7 +174,9 @@ priv fn drain_ms(drain: std.time.Duration) -> u64 {
     drain.ns.to_u64() / 1_000_000
 }
 
-/// Bind and serve until `SIGTERM` or `SIGINT`, then drain.
+/// Bind and serve until `SIGTERM` or `SIGINT`, then drain. `stopped` is logged only when the run
+/// returns cleanly: a run that fails (a failed bind, a failed signal read, a route conflict)
+/// passes its error on without it.
 priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
     needs {
         http.Exchange, http.Ticker, http.SseHub,
@@ -230,10 +234,7 @@ priv layer StopNotice.Signals(drain_ms: u64): std.sys.Signals, StopNotice
     }
 
     fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
-        let since = first.with_mutex { f => f }
-        let got = read_noting(mut since, w, drain_ms)?
-        first.with_mutex { f => f = since }
-        got
+        read_keeping(first, w, drain_ms)?
     }
 
     fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
@@ -245,8 +246,27 @@ priv layer StopNotice.Signals(drain_ms: u64): std.sys.Signals, StopNotice
     }
 
     fn since() -> Option<u64> {
-        first.with_mutex { f => f }
+        kept_since(first)
     }
+}
+
+/// `StopNotice.Signals.try_recv` over the layer's shared state: read the kept time of the first
+/// stop signal, read one signal with `read_noting`, write the time back (so `kept_since`, and
+/// with it `stopped`'s `drain_ms`, sees the first stop signal) and answer what was read. A failed
+/// read writes nothing back.
+priv fn read_keeping(first: Shared<Mutex<Option<u64>>>, w: std.sys.SignalWatcher, drain_ms: u64) -> Option<std.sys.Signal>
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+    fails { std.sys.IoError }
+{
+    let since = kept_since(first)
+    let got = read_noting(mut since, w, drain_ms)?
+    first.with_mutex { f => f = since }
+    got
+}
+
+/// The time of the first stop signal that `read_keeping` kept in `first`; `None` before one.
+priv fn kept_since(first: Shared<Mutex<Option<u64>>>) -> Option<u64> {
+    first.with_mutex { f => f }
 }
 
 /// `StopNotice.Signals.try_recv`: read one signal from the provided `std.sys.Signals` and answer

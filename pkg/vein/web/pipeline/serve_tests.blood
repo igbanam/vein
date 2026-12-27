@@ -378,6 +378,58 @@ test "a server that returns logs that it stopped and how long the stop took" {
     }
 }
 
+// The layer's own `try_recv` is `read_keeping` over its shared state: these pin that the time of
+// the first stop signal is written back to that state, which `stopped` is then measured from.
+
+test "the shared state keeps the time of the first stop signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Int)
+        assert read_keeping(first, watcher, 5_000)? == .Some(.Int)
+        assert kept_since(first) == .Some(40_000_000_000)
+    }
+}
+
+test "the shared state keeps no time before a stop signal, and the first one's after a later signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        assert read_keeping(first, watcher, 5_000)? is .None
+        assert kept_since(first) is .None
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Term)
+        let _ = read_keeping(first, watcher, 5_000)?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        std.sys.Signals.Test.inject(.Int)
+        let _ = read_keeping(first, watcher, 5_000)?
+        assert kept_since(first) == .Some(40_000_000_000)
+    }
+}
+
+test "a server that stopped reports the time since the signal its shared state kept" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Int)
+        let _ = read_keeping(first, watcher, 5_000)?
+        std.sys.Clock.Test.advance(std.time.nanos(5_002_000_000))
+        log_stopped(kept_since(first))
+        assert kept_lines() == [
+            "stopping: finishing open requests for up to 5 s signal=SIGINT",
+            "stopped drain_ms=5002",
+        ]
+    }
+}
+
 test "a server that returns without a stop signal logs that it stopped in no time" {
     provide { std.sys.Clock.Test, ServeLog.Kept } {
         std.sys.Clock.Test.advance(std.time.seconds(40))
