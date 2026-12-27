@@ -213,7 +213,8 @@ measured on Blood 0.0.25 only.
   'nonce-…'`, with no `style-src`, and Turbo adds an inline `<style>` with no nonce. A browser's
   console shows one policy error on every page load of a full app, and the progress bar of a slow
   visit is unstyled. Nothing else is refused. Seen in Chromium. The fix changes a security header
-  and is WP-43's.
+  and is WP-43's. The console shows one more line, once per browser session: a 404 for
+  `/favicon.ico`, which the browser asks for by itself and a new app does not have (WP-43).
 - A second `blood` command in a later image layer fails on Blood 0.0.25 (found by the 0.5.0 runs;
   not measured on 0.0.23). The generated Dockerfile runs one `blood` command on the app's code and
   is not affected. A `RUN blood test` or `RUN blood check` added after its build line, and any

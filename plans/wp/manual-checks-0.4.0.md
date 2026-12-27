@@ -69,7 +69,8 @@ version (Safari → About Safari); in Safari turn on the developer tools first (
    one request to `/vein/cable/stream?s=…`, type `eventsource`, status 200, still pending.
 2. Console of window A: no errors. (Note, 2026-12-27: one Content-Security-Policy error per page
    load, about Turbo's inline style, is expected until finding 2 of
-   `plans/wp/browser-checks-0.5.0.md` is fixed.)
+   `plans/wp/browser-checks-0.5.0.md` is fixed; so is one 404 for `/favicon.ico` per browser
+   session, which a new app does not have.)
 3. Window B (a second window of the same browser): `http://localhost:3000/posts/new`, title
    `Live one`, body `x`, no cover, **Create Post**.
 4. Expected in window A, without a reload: `Live one` appears at the top of the list within about
