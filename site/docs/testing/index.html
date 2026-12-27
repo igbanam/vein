@@ -100,34 +100,35 @@
 <p>A Vein test is a Blood <code>test</code> block named with a sentence, in a <code>*_tests.blood</code> file beside the code it tests. An app test runs the whole app in the test process: it provides the same layers <code>main.blood</code> does, with in-memory stand-ins, and visits pages with <code>vein.testing.Browser</code>. No server starts and no port opens.</p>
 
 <h2 id="a-request-test">A request test</h2>
-<p>This test from the example app submits the new-post form, follows the redirect, and checks that the flash shows once:</p>
-<figure class="code-block"><figcaption>blog/blog_tests.blood</figcaption><pre data-copy><code data-lang="blood">test "creating a post through the form redirects to it and flashes once" {
+<p>This test, which <code>vein generate scaffold Post title:str body:str</code> writes, submits the new-post form, follows the redirect, and checks that the flash shows once:</p>
+<figure class="code-block"><figcaption>app/controllers/posts_tests.blood</figcaption><pre data-copy><code data-lang="blood">test "creating a post through the form redirects to it and flashes once" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
-        let b = vein.testing.Browser.new()?
-        assert b.get("/posts/new").status == 200
-        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "World")])
-        assert sent.status == 303
-        assert sent.redirect() == .Some("/posts/1")
-        let shown = b.follow()
-        assert shown.status == 200
-        assert vein.testing.select(shown, "h1").text() == "Hello"
-        assert vein.testing.select(shown, ".flash").text() == "Post created."
-        let again = b.get("/posts/1")
-        assert again.status == 200
-        assert vein.testing.select(again, ".flash").count() == 0
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/new").status == 200
+        let _sent = _b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert _sent.status == 303
+        assert _sent.redirect() == .Some("/posts/1")
+        let _shown = _b.follow()
+        assert _shown.status == 200
+        assert vein.testing.select(_shown, ".flash").text() == "Post created."
+        let _again = _b.get("/posts/1")
+        assert vein.testing.select(_again, ".flash").count() == 0
+        assert posts_stored()? == 1
     }
 }</code></pre></figure>
 <p><code>submit</code> fills the form found on the last page, including its hidden fields, so the CSRF token goes along exactly as it would from a real browser. The same file has a test that posts without the token and checks the answer is 422 and that no post was stored.</p>
 
 <h2 id="the-wiring">The test wiring</h2>
-<p>Every service <code>Site.Web</code> needs is answered without the network, a shared database or the real file system: a fixed clock and random source, an in-memory file system, fixed keys, a null cache and an in-memory SQLite database. The app keeps this list, with notes, in <code>app/test_layers.blood</code>, and each test copies it. It cannot be one named bundle, because a Blood bundle cannot hold a layer that takes arguments, such as <code>Site.Web(test_config())</code>.</p>
-<p><code>test_config()</code> is the app's own web configuration with two changes: <code>force_tls</code> off, since the test browser speaks plain <code>http://localhost</code>, and a query budget of 100, so a page that runs away with queries fails its test.</p>
+<p>Every service <code>Site.Web</code> needs is answered without the network, a shared database or the real file system: a fixed clock and random source, an in-memory file system, fixed keys, a null cache, an in-memory SQLite database and, since v0.4.0, stored files in memory with no preview tools. The app keeps this list, with notes, in <code>app/test_layers.blood</code>, and each test copies it. It cannot be one named bundle, because a Blood bundle cannot hold a layer that takes arguments, such as <code>Site.Web(test_config())</code>.</p>
+<p><code>test_config()</code> is the app's default web configuration with <code>localhost</code> as the only host, <code>force_tls</code> off, since the test browser speaks plain <code>http://localhost</code>, and a query budget of 100, so a page that runs away with queries fails its test.</p>
+<p>A test of a live-update stream or a WebSocket needs the process root as well. It adds <code>http.SseHub.Memory(...)</code>, <code>vein.cable.Listeners.Memory(...)</code>, <code>vein.cable.Sockets.Memory(...)</code> and <code>Site.Root(test_config())</code> to the list; a new app's <code>app/app_tests.blood</code> has such tests to copy. An app made before v0.4.0 must add the three storage layers to every list that names <code>Site.Web</code>; see <a href="../upgrading/">Upgrading</a>.</p>
 
 <h2 id="browser">Browser and selections</h2>
 <ul>
@@ -137,30 +138,31 @@
 </ul>
 
 <h2 id="database-per-test">A database per test</h2>
-<p>Each test gets its own in-memory SQLite database. The example app's tests apply the migrations first, in a small helper every test calls:</p>
-<figure class="code-block"><figcaption>blog/blog_tests.blood</figcaption><pre data-copy><code data-lang="blood">priv fn ready() needs { sql.Db, std.sys.Fs } fails { vein.record.Error, std.sys.IoError } {
+<p>Each test gets its own in-memory SQLite database. A generated app's tests apply the migrations first, in a small helper every test calls, and the scaffold writes a fixture function for its model:</p>
+<figure class="code-block"><figcaption>app/app_tests.blood and app/controllers/posts_tests.blood</figcaption><pre data-copy><code data-lang="blood">/// Applies the migrations and writes the not-found page; every test starts here.
+priv fn ready() needs { sql.Db, std.sys.Fs } fails { vein.record.Error, std.sys.IoError } {
     let _ = vein.record.migrate(migrations())?
     std.sys.Fs.make_dir_all("public")?
-    std.sys.Fs.write("public/404.html", std.bytes.of_str(NOT_FOUND_PAGE))?
-    std.sys.Fs.write("public/422.html", std.bytes.of_str(REFUSED_PAGE))?
+    std.sys.Fs.write("public/404.html", std.bytes.of_str("&lt;!doctype html&gt;\n&lt;h1&gt;$NOT_FOUND_MARKER&lt;/h1&gt;\n"))?
 }
 
-priv fn seed(title: str, body: str) -&gt; Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
-    Post.create(PostDraft { title: title.clone(), body: body.clone() })?
+/// Stores a post whose title is `label`.
+priv fn seed_post(label: str) -&gt; Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    Post.create(PostDraft { title: label.clone(), body: "Body text" })?
 }</code></pre></figure>
-<p>Fixtures are typed functions like <code>seed</code>: the compiler checks them against your models, and there is no YAML to decode. To move time, provide <code>std.sys.Clock.Test</code> and call <code>std.sys.Clock.TestControl.advance(std.time.seconds(60))</code>.</p>
+<p>Fixtures are typed functions like <code>seed_post</code>: the compiler checks them against your models, and there is no YAML to decode. To move time, provide <code>std.sys.Clock.Test</code> and call <code>std.sys.Clock.TestControl.advance(std.time.seconds(60))</code>.</p>
 
 <h2 id="jobs-and-mail">Jobs and mail</h2>
 <ul>
-  <li>With <code>vein.job.Queue.Memory</code> provided, <code>vein.testing.run_jobs(Jobs.run)</code> runs queued jobs until none are left and returns how many ran.</li>
+  <li>With <code>vein.job.Queue.Memory</code> provided, <code>vein.testing.run_jobs</code> runs queued jobs until none are left and returns how many ran. It takes the function that performs a job, as the test <code>vein generate job</code> writes shows; see <a href="../jobs/#in-tests">Jobs</a>.</li>
   <li>With <code>vein.mail.Delivery.Memory</code> provided, <code>vein.testing.sent()</code> returns every message delivered.</li>
   <li>For a unit test of one controller layer, the request services have memory layers too: <code>vein.web.Session.Memory</code>, <code>Flash.Memory</code> and the rest.</li>
 </ul>
 
 <h2 id="running">Running tests</h2>
-<p>Today the tests run with Blood's own runner, from the workspace:</p>
-<pre data-copy>blood test examples/blog</pre>
-<p>In a generated app, <code>vein test</code> will compile the templates first and then run <code>blood test</code> with the app's test capabilities.</p>
+<p>In your app, <code>vein test</code> compiles the templates first and then runs <code>blood test</code> with the app's test capabilities:</p>
+<pre data-copy>vein test</pre>
+<p><code>vein ci</code> runs <code>vein check</code> and then <code>vein test</code>, the steps of <code>config/ci.toml</code>; see <a href="../cli/#check-and-test">The vein command</a>. In a checkout of Vein itself, the example app's tests run with Blood's own runner: <code>blood test examples/blog</code>.</p>
 
 <h2 id="differences">How it differs from Rails</h2>
 <ul>
@@ -174,6 +176,7 @@ priv fn seed(title: str, body: str) -&gt; Post needs { sql.Db, std.sys.Clock } f
 <ul>
   <li><strong>Built (wave 2a):</strong> <code>vein.testing</code> with the browser, selections, <code>run_jobs</code> and <code>sent</code>; typed fixtures; a database per test; the example app's acceptance tests.</li>
   <li><strong>Built (wave 2b):</strong> <code>vein test</code>; generated tests in scaffolds; a generated test that fails when compiled views are older than their templates; an end-to-end acceptance tool that creates an app, scaffolds, migrates, tests, builds and requests a page.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein ci</code>; the tests the job, mailer, channel and authentication generators write; in-memory layers for stored files, live-update streams and sockets; a generated test that rolls every migration back and applies them again.</li>
   <li><strong>Later:</strong> system tests in a real browser.</li>
 </ul>
 </article>
