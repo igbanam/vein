@@ -2564,7 +2564,7 @@ anything else: a tag outside `[A-Za-z0-9._-]{1,64}`; a rev that is not 40 lowerc
 dir containing `"`, `\` or a control byte, or not starting with `/`; a url that is not `https://`
 followed by at least one byte, with the same character rules.
 
-**Grants (ruling P87).** Blood 0.0.22, 0.0.23 and 0.0.25 (ruling B10) ask for one `Grant` per package an app reaches only
+**Grants (ruling P87).** Blood 0.0.22, 0.0.23 and 0.0.25 (ruling B10: a generated app's grants are accepted; kept probe F19 `dep_and_grant`: the refusal below, both under 0.0.25) ask for one `Grant` per package an app reaches only
 indirectly and that has capabilities, along any path from a direct dependency; a grant whose path
 ends at a direct dependency is refused ("a direct dependency's authority stays on its Dep edge").
 `grants_for(direct)` walks the roots in the order given, each breadth first; the first path to reach

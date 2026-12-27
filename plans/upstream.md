@@ -735,12 +735,15 @@ says `Spool`, `Pipe` and `Worker` honour caps "until their dedicated runtime lan
 
 Recorded for the owner; none needs Vein code.
 
-- **A pin below 0.0.24 is refused.** In a folder pinned `toolchain: "0.0.23"`, every verb of the
-  0.0.25 `blood` answers `blood: ./package.blood pins Blood 0.0.23, which is older than the minimum
-  allowed checkout pin 0.0.24; raise the pin, or set BLOOD_TOOLCHAIN=0.0.23 (or
-  BLOOD_TOOLCHAIN=local) if you trust this checkout` (exit 2). Not friction: the same rule as
-  0.0.23's minimum of 0.0.23. It decides the first step of upgrading an app made by `vein` v0.4.0
-  (ledger B11).
+- **A pin below 0.0.24 is refused.** In a folder pinned `toolchain: "0.0.23"`, the 0.0.25 `blood`
+  answers, for `check`, `lint`, `test`, `build`, `run` and `pkg lock`: `blood: ./package.blood pins
+  Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24; raise the pin, or set
+  BLOOD_TOOLCHAIN=0.0.23 (or BLOOD_TOOLCHAIN=local) if you trust this checkout` (exit 2) for a
+  standalone package, and the same sentence starting `blood: ./workspace.blood pins` in a
+  workspace. Not friction: the same rule as 0.0.23's minimum of 0.0.23. It stops the published
+  v0.4.x install recipe at its first command on a fresh Blood, and every `blood` command in an app
+  made by `vein` v0.4.0; `BLOOD_TOOLCHAIN=0.0.23` exported gets both working again, through `vein`
+  too (ledger B11).
 - **`blood rewrite` notes by method name (ready to file).** `blood rewrite --to 0.0.24 --from
   0.0.23` on the Vein workspace printed 114 notes, all of the form "receiver dot call
   `.close(...)` may target `http.Pool.close`: removed" (also `.clear(`, `.send(`, and `.format(`

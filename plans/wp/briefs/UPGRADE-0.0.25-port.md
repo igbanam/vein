@@ -43,8 +43,13 @@ moved yet.
 - **0.0.25 refuses a pin below 0.0.24** (B11): in a folder still pinned 0.0.23 every verb answers
   `blood: ./workspace.blood pins Blood 0.0.23, which is older than the minimum allowed checkout pin
   0.0.24; raise the pin, or set BLOOD_TOOLCHAIN=0.0.23 (or BLOOD_TOOLCHAIN=local) if you trust this
-  checkout` (exit 2). So set the pin first, then `blood pkg update`. Anything you must still run on
-  0.0.23 (a comparison) needs `~/.blood/toolchains/v0.0.23` first on `PATH`.
+  checkout` (exit 2; a standalone package says `./package.blood`). So set the pin first, then
+  `blood pkg update`. Anything you must still run on 0.0.23 (a comparison) needs
+  `~/.blood/toolchains/v0.0.23` first on `PATH`. The same refusal stops the published v0.4.x
+  install recipe (a host package pinned 0.0.23) and every command in an app made by v0.4.0 on a
+  fresh Blood; `BLOOD_TOOLCHAIN=0.0.23` exported makes both work, through `vein` too (measured,
+  B11). That is Task 3's to write; it is here so you know why gate 8's host package, the adapters
+  package and every generated manifest must carry the new pin in the same commit.
 - A program started by `blood run` or `blood test` that itself starts `blood` gets the binary on
   `PATH`, whatever `BLOOD_TOOLCHAIN` says (U8, still true on 0.0.25). With 0.0.25 first on `PATH`
   and the pin at 0.0.25 this is what you want for gate 8.
@@ -92,6 +97,8 @@ The quotes are in the ledger. "Not used" rows give the search that shows it (all
 | `http.Pool`, `FetchRequest` removed | Not used: `http\.Pool` 0, `http\.Fetch` 0; `FetchRequest` 14 hits, all the JavaScript class inside the vendored Turbo text (`pkg/vein/gen/generators/scripts/hotwire.blood`). | None. Do not touch the vendored text. |
 | `http.TraceContext` moved to `std.log.SpanContext` (`RequestMeta.trace`) | Not used: `TraceContext` 0; `RequestMeta` 39 hits, `.trace` 0. | None. |
 | `blood --version` without `(#hash)` | Prints `blood 0.0.25 (store vintage #e480e909)`. `version_word` (`tools/vein-upstream/baseline.blood:397`) still answers `0.0.25`. `vein about` prints `VEIN_TOOLCHAIN` and runs no `blood --version`. | Add that line as a row of the test at `tools/vein-upstream/baseline_tests.blood:187`. |
+| `pkg/image` 4:4:4 JPEG rounding | `image.jpeg_encode` at `pkg/vein/storage/media/variant.blood:124`. JPEG variants made after the upgrade may differ in bytes; stored ones are reused (keyed by blob and the spec's digest). No test pins JPEG bytes (B14). | None. If a golden or digest of yours moves because of it, say so in your note. |
+| Verified witness impls, sealed `priv` trait ops, non-capitalized enum variants | Not used: `priv trait` 0, lowercase variant patterns 0 (B14). | None. |
 | Build-cache format changed | Stores are per worktree or temporary. | None. |
 | `Self` and primitive names refused as type names | The copy checks clean. | None. |
 | `blood rewrite --to 0.0.24 --from 0.0.23` (135 rules) | **Run dry by Task 1 (B9): nothing to apply.** One diff (the pin line, to 0.0.24, which you do not use) and 114 notes, all guesses by method name about `http.Pool.close`/`.clear`/`.send` and `http.TraceContext.format`; no package skipped; no `.Rename` old name occurs in Vein. In a generated app: 0 files, 5 notes of the same kind. | Do not run `--apply` on the workspace. Set the pin by hand. |
@@ -105,8 +112,19 @@ The quotes are in the ledger. "Not used" rows give the search that shows it (all
    (B1); `tools/vein-accept/steps.blood:229` `HOST_TOOLCHAIN`; every golden, digest and test that
    holds either value (each re-recording explained in your note).
 4. The pin texts of Review Focus 4 that are yours: `AGENTS.md:32`,
-   `plans/wp/briefs/COMMON.md:17` and `:19` (and add "Wave 3b conventions" only if a rule changed;
-   none did), work-packages section 9 (lines 30 and 289), design line 6, D6 (137), 292, 1368 and
+   `plans/wp/briefs/COMMON.md:17` and `:19`, its lines 37 to 39 (the temporary-workspace rule's
+   "0.0.23 refuses `BLOOD_DB` there ... on 0.0.23 default stores ... are never freed": still true
+   on 0.0.25 for the refusal, re-tried; say "0.0.23 and 0.0.25") and line 165 (U15, "0.0.23 first
+   on PATH"). One rule did change (B11), so add a short "Wave 3b conventions" section to
+   `COMMON.md`: `~/.blood/toolchains/v0.0.25` first on `PATH` and `blood --version` printing
+   0.0.25 once; a 0.0.25 `blood` refuses a folder pinned below 0.0.24, so a checkout or
+   worktree still on the old pin (an older branch, the spikes) needs `BLOOD_TOOLCHAIN=0.0.23`
+   or the 0.0.23 folder first on `PATH`; never change the default toolchain. Also: `script/reviewer_prompt.md:7` ("in Blood 0.0.23"); the golden Dockerfiles in
+   `pkg/vein/gen/generators/deploy/files_tests.blood` (lines 46 to 48 and 104 to 106); the
+   assertions `toolchain: \"0.0.23\"` at `tools/vein-accept/steps_tests.blood:374` and `:400`
+   (the reviewer named test names in `tools/vein-check/graph_tests.blood`; a grep for `0.0.23`
+   there finds none, and in `tools/vein-check/` only the comments at `table.blood:147` and
+   `namespaces.blood:8`, which state limits and stay); work-packages section 9 (lines 30 and 289), design line 6, D6 (137), 292, 1368 and
    R1 (1754), contracts 112, 130 and 2520, `docs/upgrading-blood.md` (the pin sentence; "Done for
    0.0.25" is Task 4's), `examples/blog/Dockerfile:15`–`17`, the generated Dockerfile
    (`pkg/vein/gen/generators/deploy/dockerfile.blood:112`: the installer URL
@@ -151,7 +169,7 @@ Measured on a file with one finding, 0.0.23 against 0.0.25:
 | `blood --version` | `blood 0.0.25 (store vintage #e480e909)` | `version_word` test row. |
 | `blood test --help` | Differs from 0.0.23 only by `--read-only-store` in the `global:` line. | `VALUE_FLAGS` unchanged; say so in your note. |
 | `blood lint --help` | Now documents `blood-lint.json` (`allow`, `affine`, `lexicon`, `cache_keys`) and the exit codes: 0 clean or advice only, 1 warnings, 2 invalid config or usage. | None. |
-| A pin below the minimum | The message of "Running `blood`" above, exit 2. The v0.4.0 `vein check` shows only "ended with exit status 2". | Nothing for old pins (B6). If `vein`'s child runner drops Blood's stderr on exit 2, note it for the lead; do not add a compatibility message. |
+| A pin below the minimum | The message of "Running `blood`" above, exit 2. `vein` 0.4.0 shows Blood's sentence (the child's standard error goes through) and then its own line: `vein test` the sentence, exit 2; `vein check` the sentence and "vein: `blood check <app>` ended with exit status 2", the same for lint, then "vein: check failed: blood check, blood lint", exit 1; `vein build` and `vein db migrate` the sentence and "vein: `blood build blog.main --release -o blog` ended with exit status 2", exit 1; `vein new` writes the files, then the sentence and "vein: `blood pkg lock` ended with exit status 2". | Nothing for old pins (B6): the message is already shown. No code. |
 
 Run each for real again on your branch (the plan's Step 5) and record the output in your note.
 
