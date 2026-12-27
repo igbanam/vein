@@ -216,8 +216,10 @@ Window C: a private window, not signed in.
    no post is created, changed or deleted (`http://localhost:3000/posts` is unchanged).
 2. In the console of window C:
    `fetch("/vein/files/direct_uploads", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({filename: "a.png", content_type: "image/png", byte_size: 10, checksum: "0".repeat(64)})}).then(r => console.log(r.status))`.
-   Expected: not 200 (a refusal: 401, 403 or 422 for the missing CSRF token, as the example's
-   `Files` mount answers an anonymous caller); no `vein_blobs` row appears
+   Expected: 422 (no CSRF token). Run it again with the page's token added to the headers
+   (`"X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content`): expected 403
+   (the example's `Files` mount refuses an anonymous caller's upload request; it is the upload
+   script's `fetch`, so there is no sign-in redirect). Never 200; no `vein_blobs` row appears
    (`sqlite3 db/blog.db "SELECT count(*) FROM vein_blobs"` unchanged).
 3. The same as a signed-in reader (window A) does work (sections 2 to 5).
 
