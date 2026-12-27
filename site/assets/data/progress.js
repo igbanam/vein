@@ -112,5 +112,5 @@ export const PARITY = [
 
   { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2b · 3', status: 'built', note: 'Core in wave 2b; job, mailer, channel and authentication in wave 3.' },
   { area: 'Tooling', feature: 'Dev server with reload', vein: 'vein dev', wave: '3', status: 'built', note: 'Rebuilds and restarts the app on a change; the browser page is not reloaded for you.' },
-  { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'built', note: 'The image was built and run with Docker; no real kamal setup has been run.' },
+  { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'built', note: 'The Dockerfile was built and run with Vein from a local source, and kamal config was run; kamal setup never was.' },
 ];

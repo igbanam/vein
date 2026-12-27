@@ -94,9 +94,21 @@ all of them in one commit:
      descriptions;
    - the canonical link and `og:url`: `https://igbanam.github.io/vein/docs/<slug>/`;
    - the group name in the `.docs-crumbs` line, keeping its "All docs" link;
-   - everything inside `<article class="docs-content">`: exactly one `h1`, then the preview
-     callout (`<aside class="note preview" role="note">`) as it is, then the content. Give every
-     `h2` and `h3` an `id`.
+   - everything inside `<article class="docs-content">`: exactly one `h1`, then the callout
+     (`<aside class="note preview" role="note">`; the class name is historical) with exactly
+     this paragraph, then the content:
+
+     ```html
+     <p><strong>Experimental:</strong> Vein is early. This page describes the current release unless a part is marked Planned; names may change between versions.</p>
+     ```
+
+     The callout is a promise about the page: everything on it is in the version the
+     installation page names, except a part marked Planned in the page's own way (a
+     `Planned (wave …)` item in its "Built and planned" list, a `Planned` status badge, or the
+     word beside the thing itself). So a page may not describe a design that has not shipped
+     without marking it, and what is built but not yet run for real (PostgreSQL, a real
+     `kamal setup`) is said in plain words where a reader would rely on it. Give every `h2` and
+     `h3` an `id`.
 3. Keep the inline view-transition `<style>` exactly as it is in every head, right after the
    viewport meta:
 
@@ -125,7 +137,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release` and in a tagged version (`v0.4.0` is the newest). |
+| Built | Merged into `release` and in the version named on the installation page (`v0.4.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
