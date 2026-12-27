@@ -94,13 +94,15 @@
 <article class="docs-content">
 <h1>Security</h1>
 <aside class="note preview" role="note">
-  <p><strong>Preview:</strong> this describes the design; names may change.</p>
+  <p><strong>Experimental:</strong> Vein is early. This page describes the current release unless a part is marked Planned; names may change between versions.</p>
 </aside>
 
 <p>This page states what Vein does by default, as exact guarantees rather than labels, and where those guarantees stop. Most of it is on without any setting. Read the last section before you put anything in front of real users.</p>
 <aside class="note" role="note">
-  <p><strong>Unaudited.</strong> Vein's cryptography is built on Blood's <code>std.crypto</code>, and its TLS on Blood's <code>tls</code> package. Neither has been audited. Terminate TLS for production traffic at a reverse proxy, not in the app. Vein is experimental and not for production use.</p>
+  <p><strong>Unaudited.</strong> Vein's cryptography is built on Blood's <code>std.crypto</code>, and its TLS on Blood's <code>tls</code> package. Neither has been audited. Terminate TLS for production traffic at a reverse proxy, not in the app. Do not use Vein to protect anything that matters yet.</p>
 </aside>
+
+<p><strong>What you can build with it.</strong> An app with accounts, uploads and live pages whose safe behaviour is the default, not a checklist. Forms are protected against forgery, output is escaped by where it lands, sessions and cookies are encrypted, passwords are hashed with Argon2id, uploads are served so that they cannot run as pages, secrets stay out of logs, and a link to a file or a record is signed, so a guessed or altered one is refused. Each of those is stated below as what exactly is guaranteed and where the guarantee stops, so you can decide what your own app still has to do.</p>
 
 <h2 id="csrf">CSRF</h2>
 <ul>
@@ -114,7 +116,7 @@
 <h2 id="sessions-and-cookies">Sessions and cookies</h2>
 <ul>
   <li>The session is an encrypted cookie by default, sealed with AES-256-GCM through <code>vein.crypto</code>. A cache-backed store is the alternative.</li>
-  <li>A generated app's session is designed to hold only an id and the CSRF secret (wave 2b).</li>
+  <li>A generated app's session holds only an id and the CSRF secret; with the authentication generator it also holds the signed-in user's id and a mark of their password.</li>
   <li>A cookie session larger than browsers accept is answered with 500 and logged with its size. It is never silently cut short.</li>
   <li>Cookies default to <code>HttpOnly; Secure; SameSite=Lax; Path=/</code>. Signed and encrypted cookie jars go through <code>vein.crypto</code>.</li>
   <li>A session lasts 14 days unless you set <code>session_ttl</code>.</li>
@@ -131,27 +133,85 @@
 </ul>
 <p>The key ring is a list: the first key signs and seals, and every key verifies and opens. To rotate, put a new <code>secret_key_base</code> first and keep the old one as <code>secret_key_base_previous</code> until old tokens expire. Every signed or sealed output starts with a format version, so the algorithms can change later. Signed messages can carry an expiry, and an expired one fails with <code>Expired</code>.</p>
 
+<h2 id="authentication">Authentication</h2>
+<p><code>vein generate authentication</code> (v0.4.0) writes users, sign-in and password reset into your app as source you own. What that code guarantees:</p>
+<ul>
+  <li><strong>Passwords are Argon2id digests.</strong> A new password must be 12 to 1,024 bytes.</li>
+  <li><strong>Sign-in does not tell which addresses have accounts.</strong> An unknown address and a wrong password get the same answer, and both run one Argon2id hash, so the time does not tell them apart either.</li>
+  <li><strong>Signing in renews the session.</strong> It gets a new id and a new CSRF secret and drops its data, so a session id or token planted before sign-in is worth nothing after it.</li>
+  <li><strong>A password change signs every other session out.</strong> The session holds a mark of the password it signed in with.</li>
+  <li><strong>A reset link works once and for 15 minutes.</strong> It is signed for one purpose and names the user and the mark of their password, so it stops working when the password changes. The queued reset job holds only the address; the worker makes the link when it sends the mail, so no secret sits in a queue row.</li>
+  <li><strong>A reset request answers the same</strong> whether or not an account has that address.</li>
+  <li><strong>Sign-in and reset requests are rate limited</strong> per client address: 10 in 180 seconds each.</li>
+</ul>
+<p>Where those guarantees stop:</p>
+<ul>
+  <li><strong>The rate limit is per client address, and there is no per-account limit,</strong> by design: one would let anyone lock a user out by failing as them. The address is known only behind a proxy listed in <code>web.trusted_proxies</code>; without one, every client shares one limit. Add a second factor or a challenge where you need more.</li>
+  <li><strong>Limits count per worker process</strong> with the memory cache, so several workers multiply them.</li>
+  <li><strong>Signing out does not end a copied cookie.</strong> With the default cookie session store, a copy of the old cookie stays valid until it expires. Provide <code>vein.web.SessionStore.Cache</code> when signing out must end the session everywhere.</li>
+  <li><strong>Reset links start with <code>SITE_URL</code>,</strong> a constant in <code>app/controllers/passwords.blood</code> that is <code>http://localhost:3000</code> until you set it to your site's <code>https://</code> address. Reset mail is sent by the worker, so none goes out unless <code>jobs work</code> is running.</li>
+  <li><strong>The generator protects no page for you.</strong> An action is open to everyone unless it calls <code>Authentication.require()</code>; add that call to each action that is for signed-in users.</li>
+  <li>There is no sign-up page: you add users with <code>User.register</code>, from <code>db/seeds.blood</code> or an action of your own.</li>
+  <li>All of it rests on <code>vein.crypto</code>, which is unaudited.</li>
+</ul>
+<p><a href="../authentication/">Authentication</a> is the how-to.</p>
+
+<h2 id="uploads">Uploads and served files</h2>
+<ul>
+  <li><strong>A stored file's type comes from its bytes,</strong> not from what the client declared. A declared type is kept only when the bytes are not recognised and it is one of a few plain types.</li>
+  <li><strong>A file is served by a signed path,</strong> valid for at most seven days. A forged, changed, expired or foreign token, and a filename that is not the file's own, all answer the same 404.</li>
+  <li><strong>Only PNG, JPEG, GIF, WebP and PDF are served inline,</strong> and only when their first bytes are that type. Every other file, HTML, SVG and all text included, is served as an attachment with <code>Content-Security-Policy: default-src 'none'; sandbox</code>. Every answer says <code>nosniff</code>.</li>
+  <li><strong>A direct upload is pinned by its token:</strong> the upload route refuses a token that does not verify and a length other than the one the token allows before it reads the body, and the stored bytes are checked against the length and checksum the token names.</li>
+  <li>Asking for an upload target needs the session's CSRF token, and a generated app allows 60 targets an hour per client.</li>
+</ul>
+<p>Where those guarantees stop:</p>
+<ul>
+  <li><strong>A new app lets any visitor ask for an upload target.</strong> Require sign-in for it, as the example app does. One holder of a valid upload token can occupy all four upload slots of a process with slow or aborted uploads for up to two minutes at a time.</li>
+  <li><strong>Upload bodies are held in memory</strong> before the handler runs, up to 100 MiB each. The bound is the cap of four at once per process.</li>
+  <li><strong>Unattached uploads are not cleaned up.</strong> A blob from a direct upload that was never attached stays, with its bytes, until your app purges it. Until then a client can store up to 60 files an hour of up to 100 MiB each.</li>
+  <li><strong>A signed path is a bearer token.</strong> Whoever has the link can read the file until the link expires.</li>
+  <li>Previews run <code>ffmpeg</code>, <code>ffprobe</code> and <code>pdftoppm</code> on uploaded bytes. Each runs by absolute path with an argument array, without the master key in its environment, for at most 30 seconds, but a tool process has no memory limit of its own: limit the container's memory in production. A preview also blocks every other request of its worker while the tool runs, so make previews in a job.</li>
+</ul>
+<p><a href="../files/">Files</a> is the how-to.</p>
+
+<h2 id="live-tokens">Streams and channels</h2>
+<ul>
+  <li><strong>A page listens to a stream by its signed name.</strong> The stream route answers only a name signed with the app's keys; a request without one is answered 404.</li>
+  <li><strong>A signed stream name cannot be revoked and does not expire.</strong> Whoever once saw it (a page shown to a user who has since lost access, a log, a shared link) can listen for as long as the app's keys sign it. Rotating the key is the only way to end every old name. Put nothing on a stream that its page's past viewers must not see, or name streams per viewer.</li>
+  <li><strong>A WebSocket carries an identity token good for 12 hours.</strong> It cannot be revoked short of rotating the key either, and signing out elsewhere does not close a socket that is already open.</li>
+  <li><strong>Channels are deny by default.</strong> A generated channel rejects a subscription without an identity, and a message does nothing until you write what it does. A message reaches your code with the stream the server confirmed for its subscription; route by that, never by data the client sent.</li>
+  <li><strong>A socket upgrade from another origin is refused</strong> (403) unless you list the origin. Behind a proxy other than kamal-proxy, the proxy must pass the client's <code>Host</code> header through unchanged, or every upgrade is refused.</li>
+  <li>Limits per client address belong in the proxy: for a socket the app sees no client address.</li>
+  <li><strong>Stream topics and socket streams share one namespace</strong> in the cable's store, so do not give a channel's stream the name of a page's stream unless you mean them to be the same.</li>
+  <li><strong>With the Redis cable store, the per-topic counters never expire.</strong> Run Redis with <code>maxmemory-policy noeviction</code>.</li>
+</ul>
+<p><a href="../live-updates/">Live updates</a> and <a href="../channels/">Channels</a> are the how-tos.</p>
+
 <h2 id="secrets">Credentials and secrets</h2>
 <ul>
-  <li>Credentials are one TOML document sealed with AES-256-GCM in <code>config/credentials.enc</code>. The master key comes from <code>VEIN_MASTER_KEY</code> or <code>config/master.key</code>. See <a href="../the-app/#credentials">The app</a>.</li>
+  <li>Credentials are one TOML document sealed with AES-256-GCM in <code>config/credentials.enc</code>. The master key is read from <code>VEIN_MASTER_KEY</code> whenever that variable is set and not empty, in every environment, and otherwise from <code>config/master.key</code>. See <a href="../the-app/#credentials">The app</a>.</li>
   <li>A secret is a <code>std.Redacted&lt;str&gt;</code> from loading to use, so it does not appear in logs or error pages.</li>
-  <li>The request log filters parameters whose names match <code>password</code>, <code>token</code>, <code>secret</code>, <code>key</code> or <code>email</code>; you can change the list.</li>
+  <li>The request log filters parameters whose names match <code>password</code>, <code>token</code>, <code>secret</code>, <code>key</code> or <code>email</code>; you can change the list. It also masks the signed name of a live-update stream and the token in a stored file's path. Any other path is logged as it came, so keep secrets out of paths; see <a href="../pipeline/#request-log">the request pipeline</a>.</li>
+  <li><code>vein credentials edit</code> writes the plain text into a private temporary folder (mode 0700, the file 0600), runs your editor on it, seals what you saved, then overwrites the file with zeros and removes the folder. A swap or backup file your editor left there is removed but not zeroed.</li>
+  <li>The master key never goes into the generated Docker image, and the tools <code>vein</code> runs (<code>blood</code>, your editor, the steps of <code>vein ci</code>) do not get it in their environment.</li>
 </ul>
 
 <h2 id="escaping">Escaping and SQL</h2>
 <ul>
   <li>Views escape by default, by where each value lands, and refuse values in places that run code. Raw markup needs <code>html.Html.raw_trusted</code>, which <code>vein check</code> flags in app code (wave 2b), as it flags a bare <code>html"..."</code> and Blood's other <code>html</code> writers that bypass the <code>vein.html</code> gate (v0.3.0). A flagged line passes only with <code>// vein:trusted &lt;reason&gt;</code>. See <a href="../views/#escaping">Views and templates</a>.</li>
-  <li>SQL is written only through the <code>sql"..."</code> string and the <code>sql</code> builders, which bind values as parameters. <code>vein check</code> is designed to flag <code>sql.unsafe_raw</code>, and <code>sql.frag</code> with text that is not a literal (a later wave; wave 2b did not ship this check).</li>
+  <li>SQL is written only through the <code>sql"..."</code> string and the <code>sql</code> builders, which bind values as parameters. The design has <code>vein check</code> flag <code>sql.unsafe_raw</code>, and <code>sql.frag</code> with text that is not a literal; that check is designed, not in v0.4.0 and not yet scheduled, so review those two calls yourself.</li>
   <li>Limits of the escaping, as the design documents them: a protocol-relative URL such as <code>//evil.example</code> passes the URL check in <code>href</code> and <code>src</code>, and a hole in a <code>style</code> attribute is only escaped, so its CSS is not checked.</li>
 </ul>
 
 <h2 id="headers-and-hosts">Headers, hosts and redirects</h2>
 <ul>
-  <li>Every reply carries <code>X-Content-Type-Options: nosniff</code>, a <code>Referrer-Policy</code>, <code>X-Frame-Options</code> and an <code>X-Request-Id</code>.</li>
+  <li>Every reply the site answers carries <code>X-Content-Type-Options: nosniff</code>, a <code>Referrer-Policy</code>, <code>X-Frame-Options</code> and an <code>X-Request-Id</code>. A reply the process root answers itself (a live-update stream, a socket refusal, an upload refused before its body) carries the first three but no <code>X-Request-Id</code>; of the root's replies only a refused host or an HTTPS redirect carries the id.</li>
+  <li><strong>The root's own replies write no access log line.</strong> Only a request the host check or the redirect refuses is logged there; everything that reaches the site is logged as usual.</li>
   <li>HTML replies carry a <code>Content-Security-Policy</code>. The default is <code>default-src 'self'; script-src 'self' 'nonce-{nonce}'</code>, with a fresh nonce for each request.</li>
   <li>The <code>Host</code> header must match the configured <code>hosts</code> list.</li>
   <li><code>vein.web.redirect</code> refuses off-site targets. Redirecting to another host needs <code>redirect_to_host</code> with an explicit allow-list.</li>
-  <li>With <code>force_tls</code> on, plain-HTTP requests are redirected and secure replies carry HSTS. Forwarded headers are believed only from <code>trusted_proxies</code>; see <a href="../pipeline/#proxies">the request pipeline</a>.</li>
+  <li>With <code>force_tls</code> on, plain-HTTP requests are redirected and secure replies carry HSTS. Both checks hold for every route, the live-update stream and the WebSocket included; only the exact path <code>/up</code>, the health probe, is exempt, so it must answer nothing secret.</li>
+  <li><strong><code>web.trusted_proxies</code> is not matched against the peer.</strong> The app cannot see who connected, so with any entry listed it believes <code>X-Forwarded-For</code> and <code>X-Forwarded-Proto</code> from everyone who reaches it. Entries are compared as exact text, so the range a new app lists (<code>172.16.0.0/12</code>) matches nothing and only turns the trust on. Make the app's port reachable only through your proxy. See <a href="../pipeline/#proxies">the request pipeline</a>.</li>
 </ul>
 
 <h2 id="input-limits">Input limits</h2>
@@ -160,17 +220,25 @@
   <li>The design requires every parser of untrusted input (parameters, multipart, MIME, cookies, HTML, locale tags, byte ranges) to have explicit size limits, a property test and a fuzz test.</li>
   <li>Vein's web-facing packages follow one rule: no indexing with <code>v[i]</code> and no unchecked arithmetic on values that come from a request, so request data cannot trap the process that way. Reviewers check it on every such package.</li>
   <li>Maps keyed by request data use <code>std.SecureMap</code>, so chosen keys cannot degrade them.</li>
-  <li>External tools (<code>$EDITOR</code>, <code>blood</code>, and later <code>ffmpeg</code>) are run with argument arrays, never a shell string.</li>
+  <li>External tools (<code>$EDITOR</code>, <code>blood</code>, the steps of <code>vein ci</code>, <code>ffmpeg</code>, <code>ffprobe</code> and <code>pdftoppm</code>) are run with argument arrays, never a shell string.</li>
+  <li>An upload body may be up to 100 MiB on the one direct-upload route; every other request keeps the 8 MiB limit.</li>
 </ul>
 
 <h2 id="personal-data">Personal data</h2>
-<p>The design starts generated apps from minimisation: the session holds an id and a CSRF secret, and the request log filters sensitive parameters. Failed-job rows and live-update messages are to be trimmed after a configured retention period, and each store that can hold personal data is to document its retention setting and how to delete from it. Encrypted columns for fields that must be encrypted at rest are planned for wave 3.</p>
+<p>Generated apps start from minimisation: the session holds an id and a CSRF secret, and the request log filters sensitive parameters. What each store keeps, and for how long:</p>
+<ul>
+  <li><strong>Failed jobs</strong> are trimmed after 30 days, and the scheduler's run records after 7, by <code>jobs schedule</code>. An app that does not run the scheduler keeps them until you discard them.</li>
+  <li><strong>Live-update messages</strong> in the database older than 24 hours are deleted as new ones are published: every 100th publish deletes up to 500 of them. An app that stops publishing keeps what it has.</li>
+  <li><strong>Stored files have no automatic expiry.</strong> A blob, its bytes and its links stay until your app purges them: <code>vein.storage.purge(blob)</code> is the deletion path, to run when the owning record is deleted or when a person asks for their data to be erased. Backups keep deleted files until they expire.</li>
+  <li><strong>Sealed columns</strong> (<code>vein.record.Sealed</code>, v0.4.0) hold a field as ciphertext at rest; see <a href="../models/#sealed">Models and records</a> for what their integrity does and does not cover.</li>
+</ul>
 
 <h2 id="unaudited">What is unaudited</h2>
 <ul>
   <li><strong>Blood's <code>std.crypto</code> is unaudited.</strong> Every primitive Vein uses (HKDF, HMAC, AES-GCM, Argon2id) comes from it. <code>vein.crypto</code> is one seam on purpose: replacing the backend later means writing one new layer.</li>
-  <li><strong>Blood's <code>tls</code> is unaudited.</strong> Vein's SMTP client uses it for STARTTLS and implicit TLS. For incoming traffic, put a reverse proxy in front of the app and let it terminate TLS; the deploy files Vein will generate assume exactly that.</li>
-  <li><strong>Blood is pre-alpha</strong> with no backward compatibility, and Vein is unreleased and follows the same rule.</li>
+  <li><strong>Blood's <code>tls</code> is unaudited.</strong> Vein's SMTP client uses it for STARTTLS and implicit TLS. For incoming traffic, put a reverse proxy in front of the app and let it terminate TLS; the deploy files a new app comes with assume exactly that (kamal-proxy).</li>
+  <li><strong>Blood is pre-alpha</strong> with no backward compatibility, and Vein is experimental and follows the same rule.</li>
+  <li><strong>PostgreSQL has not been run against a server,</strong> so nothing on this page has been checked there, and S3 has been run against MinIO only.</li>
   <li><strong>Not for production.</strong> Nothing on this page has been through an external security review.</li>
 </ul>
 
@@ -182,13 +250,25 @@
   <li><strong>One crypto seam.</strong> Everything keyed goes through <code>vein.crypto.Keys</code>, so there is one place to audit and one place to replace.</li>
 </ul>
 
-<h2 id="status">Built and planned</h2>
+<h2 id="status">What is built</h2>
 <ul>
   <li><strong>Built (wave 1):</strong> <code>vein.crypto</code> with key rotation; encrypted credentials; the escaper and audit in <code>vein.html</code>; the HTML sanitiser.</li>
   <li><strong>Built (wave 2a):</strong> sessions, cookies, flash and CSRF; host authorisation, forced TLS, security headers and the CSP nonce; rate limiting; parameter limits; Argon2id password hashing.</li>
   <li><strong>Built (wave 2b):</strong> the template and raw-markup checks in <code>vein check</code>.</li>
-  <li><strong>Planned (wave 3):</strong> <code>vein generate authentication</code> (a user model with an Argon2id password, a password-reset mailer with signed, expiring tokens, and rate-limited sign-in); encrypted columns; signed ids; deploy files that put the app behind a TLS-terminating proxy.</li>
-  <li><strong>Planned (wave 4):</strong> a hardening sweep across every package.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein generate authentication</code> (a user model with an Argon2id password, password reset with signed, expiring links, and rate-limited sign-in); sealed columns and signed ids; signed file paths and the serving rules for uploads; signed stream names, identity tokens and deny-by-default channels; the host check on every route; deploy files that put the app behind a TLS-terminating proxy and run it as a non-root user.</li>
+</ul>
+
+<h2 id="what-is-coming">What is coming</h2>
+<p>None of this is in v0.4.0. Every item is on the list of the wave 4 hardening sweep.</p>
+<ul>
+  <li><strong>Planned (wave 4):</strong> a security review of every package against the design's security rules, with longer fuzz campaigns on each parser of untrusted input. It is the project's own review, not an external audit: no audit of the cryptography is scheduled.</li>
+  <li><strong>Planned (wave 4), waiting on Blood:</strong> <code>web.trusted_proxies</code> matched, ranges included, against the connection's own address, once Blood's server gives an app that address. Forwarded headers will then be believed only from your proxy.</li>
+  <li><strong>Planned (wave 4), waiting on Blood:</strong> upload bodies spooled to disk instead of held in memory, once Blood's server builds body spooling.</li>
+  <li><strong>Planned (wave 4):</strong> clean-up of unattached uploads and of the temporary files a crash leaves in the disk store, and an upload quota per user instead of per client address. Together they will bound what a visitor can make an app keep.</li>
+  <li><strong>Planned (wave 4):</strong> a way to revoke a signed stream name or a cable identity token without rotating the key, so an app will be able to cut off one viewer who has lost access to a page.</li>
+  <li><strong>Planned (wave 4):</strong> an access log line for the replies the process root answers itself.</li>
+  <li><strong>Planned (wave 4):</strong> the Blood installer that the generated <code>Dockerfile</code> downloads pinned by checksum. Today it is fetched at the toolchain's tag and not verified.</li>
+  <li><strong>Planned (wave 4):</strong> the retention setting of every store that can hold personal data checked, store by store.</li>
 </ul>
 </article>
 

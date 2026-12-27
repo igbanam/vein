@@ -10,7 +10,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>@media (prefers-reduced-motion: no-preference) { @view-transition { navigation: auto; } }</style>
 <title>The request pipeline: Vein docs</title>
-<meta name="description" content="The ten stages a request passes through in a Vein app, from the host check to the request log, and about forty lines of your own source that run them.">
+<meta name="description" content="The ten stages a request passes through in a Vein app, from the host check to the request log, and the few lines of your own source that run them.">
 <link rel="canonical" href="https://igbanam.github.io/vein/docs/pipeline/">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#F5F1ED" media="(prefers-color-scheme: light)">
@@ -94,14 +94,16 @@
 <article class="docs-content">
 <h1>The request pipeline</h1>
 <aside class="note preview" role="note">
-  <p><strong>Preview:</strong> this describes the design; names may change.</p>
+  <p><strong>Experimental:</strong> Vein is early. This page describes the current release unless a part is marked Planned; names may change between versions.</p>
 </aside>
 
-<p>Every request to a Vein app passes through one function in your own source: <code>Site.Web.handle</code> in <code>app/site.blood</code>. It is about forty lines, yours to read and edit, written once by <code>vein new</code> (wave 2b). There is no middleware stack assembled at boot; the order of the stages is the order of the lines.</p>
+<p>A request for a page passes through one function in your own source: <code>Site.Web.handle</code> in <code>app/site.blood</code>. It is about twenty lines, yours to read and edit, written once by <code>vein new</code>. There is no middleware stack assembled at boot; the order of the stages is the order of the lines. Since v0.4.0 a second layer in the same file, <code>Site.Root</code>, sits one step further out and answers the few requests that outlive a page: the live-update streams and the WebSockets. See <a href="#the-root">The process root</a>.</p>
+
+<p><strong>What you can build with it.</strong> An app whose every request is already looked after before your action runs and after it returns. The host is checked, plain HTTP is sent to HTTPS, static files and digested assets are served with the right cache headers, the session and flash are opened, a forged form is refused, and the reply leaves with security headers, a nonce for its scripts, compression and one log line. You get that without assembling a middleware stack, and when you need a step of your own, such as a maintenance page or a tenant lookup, you add a line to a function you can read from top to bottom.</p>
 
 <h2 id="stages">The stages, in order</h2>
 <ol>
-  <li><strong>Host check.</strong> The <code>Host</code> header must be in the configured <code>hosts</code> list. With <code>force_tls</code> on, a plain-HTTP request is redirected to HTTPS, and secure replies carry HSTS. Cross-origin preflight requests are answered here when the app allows cross-origin calls.</li>
+  <li><strong>Host check.</strong> The <code>Host</code> header must be in the configured <code>hosts</code> list; any other host is refused with 403. With <code>force_tls</code> on, a request that is not secure is redirected to HTTPS, and secure replies carry HSTS. One path is exempt from both: a request whose path is exactly <code>/up</code>, the health probe (see <a href="#health">The health probe</a>). Cross-origin preflight requests are answered here when the app allows cross-origin calls.</li>
   <li><strong>Static files.</strong> Files from <code>public/</code> and the digested asset table are served through Blood's <code>http.serve_file</code>, with byte ranges, <code>ETag</code> and <code>If-Modified-Since</code>. Digested assets get a one-year immutable cache header.</li>
   <li><strong>Method override.</strong> A form POST with <code>_method=patch</code> (or <code>put</code>, or <code>delete</code>) in its body becomes that method.</li>
   <li><strong>Visit · session · CSRF.</strong> <code>vein.web.Visit.open</code> reads the request id (or makes one), the client address, the session, the flash and the CSRF state. An unsafe method without a valid token is refused with 422 here, and a body over the size limit with 413. Your action never runs.</li>
@@ -110,7 +112,7 @@
   <li><strong>Model.</strong> Record calls run under the request's query budget.</li>
   <li><strong>View.</strong> The action's markup becomes a response through <code>vein.web.html</code>.</li>
   <li><strong>Finish · cookies · headers.</strong> <code>vein.web.finish</code> writes the session and flash cookies; adds the security headers, including a <code>Content-Security-Policy</code> with a fresh nonce; replaces a bare 404, 409, 422 or 500 with the app's static page for HTML requests; adds a weak <code>ETag</code>; and compresses with gzip or zstd when the client accepts it.</li>
-  <li><strong>Request log.</strong> One structured record per request, target <code>vein.web.request</code>, with the request id and with sensitive parameters filtered out.</li>
+  <li><strong>Request log.</strong> One structured record per request, target <code>vein.web.request</code>, with the request id and with secrets masked (see <a href="#request-log">What the request log hides</a>).</li>
 </ol>
 
 <h2 id="early-replies">Early replies</h2>
@@ -118,11 +120,13 @@
 <p>A visit the pipeline refuses, such as a POST without a CSRF token, also skips the router and your action. Its 422 goes through <code>vein.web.finish</code> with the visit, so the app's <code>public/422.html</code> page is used and the log record is written.</p>
 
 <h2 id="the-code">The code</h2>
-<p>This is the root layer of the <a href="https://github.com/igbanam/vein/tree/release/examples/blog">example app</a>, in full:</p>
-<figure class="code-block"><figcaption>blog/app/site.blood</figcaption><pre data-copy><code data-lang="blood">pub layer Site.Web(config: vein.web.Config): http.App
+<p>This is <code>Site.Web</code> in a new app after <code>vein generate scaffold Post title:str body:str</code>, in full:</p>
+<figure class="code-block"><figcaption>app/site.blood</figcaption><pre data-copy><code data-lang="blood">pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
-        sql.Db, vein.i18n.Catalog, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log,
+        sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
+        vein.storage.Blobs, vein.storage.Previewer,
+        std.Log,
     }
     fails { http.RouteConflict }
 {
@@ -134,7 +138,7 @@
 
     fn handle(mut req: http.Request) -&gt; http.Response {
         if vein.web.before_routing(mut req, config) is .Some(early) { return vein.web.finish_early(req, early, config) }
-        let visit = vein.web.Visit.open(req, config)
+        let visit = vein.web.Visit.open_within(req, config, body_limit(req, config))
         if visit.refusal() is .Some(early) { return vein.web.finish(move visit, move early, config) }
         let reply = provide {
             vein.web.Session.Live(visit.share()),
@@ -144,8 +148,10 @@
             vein.web.Current.Live(visit.share()),
             vein.i18n.Locale.Fixed(visit.locale()),
             sql.QueryBudget(config.query_budget),
-            // vein:controllers
             Posts.Live,
+            // vein:controllers
+            Home.Live,
+            MailPreviews.Live,
             Site.Live,
             Site.Http.App,
         } {
@@ -154,7 +160,24 @@
         vein.web.finish(move visit, move reply, config)
     }
 }</code></pre></figure>
-<p>The server sees two catch-all routes. <code>Site.Web</code> keeps its own compiled router for the <code>Site</code> table, so it can run the steps before routing first.</p>
+<p><code>Site.Web</code> keeps its own compiled router for the <code>Site</code> table, so it can run the steps before routing first. <code>Visit.open_within</code> is <code>Visit.open</code> with a body limit of its own for one route: the direct-upload route may carry 100 MiB, and every other request keeps the 8 MiB limit of forms and parameters.</p>
+
+<h2 id="the-root">The process root</h2>
+<p>A live-update stream and a WebSocket stay open long after a request would have finished, so they cannot be answered by a function that returns a response. <code>Site.Root</code>, the outermost layer of a full app, takes every request first:</p>
+<figure class="code-block"><figcaption>app/site.blood (Site.Root)</figcaption><pre data-copy><code data-lang="blood">fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -&gt; http.Outcome {
+    if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }
+    if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
+    if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+    http.Outcome.Reply(http.App.handle(mut req))
+}</code></pre></figure>
+<ul>
+  <li><strong>The host check and the HTTPS redirect come first, for every route.</strong> <code>vein.web.guard</code> is those two steps alone, so the cable's stream and socket obey <code>web.hosts</code> and <code>web.force_tls</code> exactly as a page does.</li>
+  <li>A WebSocket upgrade is answered next (the origin, the handshake and the identity token are checked there), then a live-update stream, then everything else goes to <code>Site.Web</code>.</li>
+  <li>Before a body is read, the root refuses a direct upload whose token does not verify (404) or whose announced length is not the one the token allows (422), and takes at most four upload bodies at once per process (a fifth is answered 503 with <code>Retry-After: 1</code>).</li>
+  <li>The root's own replies get the same <code>nosniff</code>, referrer and frame headers as a page.</li>
+  <li><strong>The root's own replies write no request log line.</strong> Only a request the guard refuses is logged. A request that reaches <code>Site.Web</code> is logged as before.</li>
+</ul>
+<p><code>Site.Tick</code>, the third layer in the file, runs every 100 ms: it moves new broadcasts to the open streams and serves the sockets. <a href="../live-updates/">Live updates</a> and <a href="../channels/">Channels</a> cover what travels over them. An API-only app has neither layer.</p>
 
 <h2 id="request-state">Request state</h2>
 <p><code>Visit.open</code> decodes the cookies into one shared state. Five request layers hand controllers narrow services over it: <code>Session</code>, <code>Flash</code>, <code>Cookies</code>, <code>Csrf</code> and <code>Current</code>. They are five layers, not one, because their operations share names such as <code>get</code> and <code>set</code>. After the action, <code>finish</code> reads the state back and writes <code>Set-Cookie</code>.</p>
@@ -164,10 +187,47 @@
 <p>An action passes the result of its <code>try { ... }</code> block to <code>vein.web.record.reply</code>. On failure it logs the error with the request id and answers <code>NotFound</code> with 404, <code>Invalid</code> with 422, <code>Stale</code> with 409 and anything else with 500. With diagnostics on, as in development, the answer is a page showing the error value, the route and the request. Otherwise the app's static page is used.</p>
 
 <h2 id="proxies">Proxies and client addresses</h2>
-<p>Blood's server gives an app no peer address. With <code>trusted_proxies</code> empty, Vein ignores forwarded headers: the client address is empty and the scheme is <code>http</code>. With it set, <code>X-Forwarded-For</code> is read right to left, skipping trusted entries, and <code>X-Forwarded-Proto</code> is believed. Set it only when the app sits behind that proxy; an exposed app that trusts forwarded headers can be lied to. With <code>force_tls</code> on and no trusted proxies, <code>serve</code> logs a warning at start, because every request, health checks included, would be redirected.</p>
+<p>Blood's server gives an app no peer address. With <code>web.trusted_proxies</code> empty, Vein ignores forwarded headers: the client address is empty and the scheme is <code>http</code>. With it set, <code>X-Forwarded-For</code> is read right to left, skipping trusted entries, and <code>X-Forwarded-Proto</code> is believed.</p>
+<ul>
+  <li><strong>The list is not matched against the connection.</strong> The app cannot see who connected, so with any entry in the list it believes <code>X-Forwarded-For</code> and <code>X-Forwarded-Proto</code> from every peer that reaches it. The app's port must be reachable only through the proxy: publish no port of the container itself. <code>serve</code> logs a warning at start when the list is set and the address is not loopback.</li>
+  <li><strong>An entry is compared as exact text,</strong> and only with the entries of <code>X-Forwarded-For</code>: an entry of that header equal to one in the list is skipped as a proxy. A range such as <code>172.16.0.0/12</code> therefore matches nothing; what it does is turn the trust on. Planned (wave 4): matching the list, ranges included, against the peer.</li>
+  <li>With <code>web.force_tls</code> on and no trusted proxy, no request can show that it came over TLS, so every request but the health probe is redirected; <code>serve</code> warns about that at start too.</li>
+  <li>Rate limits count by client address. With no trusted proxy the address is empty, so every client shares one counter per limit. Behind kamal-proxy the address is the rightmost <code>X-Forwarded-For</code> entry, which that proxy appends; a CDN in front of it makes the clients behind one of its edges share a counter.</li>
+  <li>A new app's <code>[production]</code> section sets <code>web.trusted_proxies = ["172.16.0.0/12"]</code>, the Docker network range kamal-proxy reaches the app from. In v0.4.0 that entry names the range for a reader and switches the trust on; it is not checked against anything.</li>
+</ul>
+
+<h2 id="health">The health probe</h2>
+<p>Every app has the route <code>GET /up</code>, which answers <code>ok</code> with no session. A request whose path is exactly <code>/up</code> skips the host check and the HTTPS redirect, because the proxy's probe comes over plain HTTP with the container's address as its host. <code>/up/</code> and <code>/UP</code> are not exempt. The reply still carries the security headers, and it goes to any host name over plain HTTP, so the route must never answer anything secret.</p>
+
+<h2 id="request-log">What the request log hides</h2>
+<ul>
+  <li>In the query string, the value of every field whose name holds <code>password</code>, <code>token</code>, <code>secret</code>, <code>key</code> or <code>email</code> is written <code>[FILTERED]</code>. The list is <code>filter_parameters</code> in <code>vein.web.Config</code>.</li>
+  <li>The signed name of a live-update stream (the <code>s</code> field of <code>/vein/cable/stream</code>) is masked the same way: it is a bearer token for the stream.</li>
+  <li>Under <code>/vein/files</code>, the path segment that holds a file's token is written <code>[FILTERED]</code>.</li>
+  <li><strong>Any other path is logged as it came.</strong> A secret in a path of your own, such as <code>/reset/&lt;token&gt;</code>, is not masked: keep secrets out of paths.</li>
+</ul>
 
 <h2 id="processes">Processes</h2>
-<p>One process runs one reactor, and handlers run inline. That suits SQLite, where a query is an in-process call. <code>blog serve --workers N</code> starts N processes on the same port with <code>SO_REUSEPORT</code>. On macOS the kernel hands every new connection to one of them, so there it adds nothing; whether Linux spreads connections evenly has not been measured yet.</p>
+<p>One process runs one reactor, and handlers run inline. That suits SQLite, where a query is an in-process call. <code>blog serve --workers N</code> (or <code>server.workers</code>) starts N processes on the same port with <code>SO_REUSEPORT</code>.</p>
+<ul>
+  <li>On macOS the kernel hands every new connection to one of them, so there it adds nothing. On Linux, in runs inside Docker, new connections spread across the workers; no throughput figure is quoted for it.</li>
+  <li>A worker that exits by itself is logged with its process id and exit status. The parent then stops the others and fails: restarting is the supervisor's job.</li>
+  <li><strong>State held in memory is per process.</strong> With the memory cache, each worker counts rate limits on its own, so a client gets up to N times a limit; the cap on upload bodies is per process too.</li>
+</ul>
+
+<h2 id="stopping">Stopping</h2>
+<p>On <code>SIGTERM</code> or <code>SIGINT</code> the server stops accepting connections and finishes the requests in flight for up to the drain time, then exits. It logs both ends:</p>
+<pre><code>INFO  vein.web.serve: stopping: finishing open requests for up to 1 s signal=SIGINT
+INFO  vein.web.serve: stopped drain_ms=1001</code></pre>
+<p><code>drain_ms</code> is how long the stop took, in milliseconds; this one is a development server with a browser's spare connection open. <code>stopped</code> is logged only when the server returns cleanly.</p>
+<ul>
+  <li><strong><code>vein dev</code> exits at once on Ctrl-C</strong> while its server finishes open requests in the background, for up to the drain time, still holding the port; the two records above are not shown then.</li>
+  <li><code>web.drain_ms</code> sets the drain in milliseconds: 5000 by default, 0 for no wait, at most ten minutes. A new app sets 1000 in <code>[development]</code>.</li>
+  <li><strong>With a browser open, a stop takes the whole drain.</strong> A connection that has sent no complete request counts as open, and browsers keep such spare connections.</li>
+  <li><strong>A second Ctrl-C does not shorten it.</strong> The server reads no signal while it drains.</li>
+  <li>A request that takes longer than the drain is cut when the server stops. In development that means longer than a second.</li>
+  <li>If you change <code>web.drain_ms</code> in production, change <code>drain_timeout</code> in <code>config/deploy.yml</code> to match; see <a href="../deployment/">Deployment</a>.</li>
+</ul>
 
 <h2 id="differences">How it differs from Rails</h2>
 <ul>
@@ -176,11 +236,23 @@
   <li><strong>CSRF is checked before routing.</strong> Every unsafe request is checked in one place, before any controller code runs.</li>
 </ul>
 
-<h2 id="status">Built and planned</h2>
+<h2 id="status">What is built</h2>
 <ul>
   <li><strong>Built (wave 2a):</strong> every stage above, <code>finish_early</code>, rate limiting, host authorisation, forced TLS, security headers and the CSP nonce, format negotiation, conditional GET, and <code>serve</code> with <code>--workers</code>.</li>
   <li><strong>Built (wave 2b):</strong> <code>Site.Web</code> generated by <code>vein new</code>; API-only apps, which turn off sessions and CSRF and turn on cross-origin rules.</li>
-  <li><strong>Planned (wave 3):</strong> live page updates through server-sent events and Turbo, served from a root one step further out (<code>Site.Root</code> and <code>Site.Tick</code>); WebSocket channels.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>Site.Root</code> and <code>Site.Tick</code> for live updates and WebSocket channels; the host check and HTTPS redirect on the cable's routes; the <code>/up</code> exemption; masks for stream names and file tokens in the request log; <code>web.drain_ms</code> and the <code>stopping</code> and <code>stopped</code> log records; a crashed worker logged.</li>
+</ul>
+
+<h2 id="what-is-coming">What is coming</h2>
+<p>None of this is in v0.4.0. Every item is on the list of the wave 4 hardening sweep unless it says otherwise.</p>
+<ul>
+  <li><strong>Planned (wave 4), waiting on Blood:</strong> matching <code>web.trusted_proxies</code>, ranges included, against the connection's own address. Blood's server does not give an app that address yet. When it does, forwarded headers will be believed only from your proxy, and the start-up warning will go.</li>
+  <li><strong>Planned (wave 4), waiting on Blood:</strong> upload bodies written to disk as they arrive instead of held in memory. It needs body spooling in Blood's server. Today the cap of four uploads at once per process is what bounds that memory.</li>
+  <li><strong>Planned (wave 4):</strong> an access log line for the replies the process root answers itself, so a live-update stream or a refused upload will show in the log like any other request.</li>
+  <li><strong>Planned (wave 4):</strong> a 411 answer for a chunked upload that announces no length.</li>
+  <li><strong>Planned (wave 4):</strong> <code>vein dev</code> waiting for its server's drain on Ctrl-C, or saying that it is still going, so you will know when the port is free.</li>
+  <li><strong>Planned (wave 4):</strong> measured baselines, taken with <code>blood bench</code>, for a plain route, a database-backed page, a 50-row index and a job round trip, kept as regression gates. Until they exist this site quotes no figure for the pipeline.</li>
+  <li><strong>Later:</strong> metrics and tracing exporters, once Blood's packages for them mature.</li>
 </ul>
 </article>
 

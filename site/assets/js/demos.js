@@ -5,6 +5,8 @@ import { tokenize } from './highlight.js';
 import { initTabs } from './ui.js';
 import {
   renderHole, decodeParams, queryCount, budgetResult, publish, fencedWrite, routeInfo, routeUrl,
+  liveStart, livePublish, liveToggle, uploadPlan, sizeText, channelSubscribe, channelMessage,
+  signIn, SIGN_IN_LIMIT,
 } from './demos-model.js';
 
 const reducedMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -452,8 +454,8 @@ const BUDGET = 20;
 const ROWS = 50;
 const BUDGET_CODE = {
   head: [
-    '// In development and test, Site.Web provides sql.QueryBudget(config.query_budget)',
-    '// for each request; here the budget is 20.',
+    '// Site.Web provides sql.QueryBudget(config.query_budget) for each request: 100 in a',
+    '// generated app\'s tests (web.query_budget under [test]). Here the budget is 20.',
     'fn index() -> http.Response {',
     '    vein.web.record.reply(try {',
     '        let posts = Post.all().limit(50).load()?',
@@ -603,9 +605,351 @@ function visit(stage, article) {
   draw();
 }
 
+// ---------- 8. A page that updates itself ----------
+
+/** Paints every static template sample of a demo (`code[data-paint-template]`). */
+function paintTemplates(article) {
+  for (const code of article.querySelectorAll('code[data-paint-template]')) paintTemplate(code, code.textContent);
+}
+
+function live(stage, article) {
+  paintTemplates(article);
+  const status = stage.querySelector('[data-status]');
+  const drop = stage.querySelector('[data-drop]');
+  const messages = stage.querySelector('[data-messages]');
+  const readers = Object.fromEntries([...stage.querySelectorAll('[data-reader]')].map((box) => [box.dataset.reader, {
+    page: box.querySelector('[data-page]'),
+    conn: box.querySelector('[data-conn]'),
+  }]));
+  let state = liveStart();
+  let busy = false;
+
+  const eventText = (m) => `<turbo-stream action="prepend" target="posts">… ${m.title} …`;
+  // `fresh` maps a reader to how many posts just arrived at the top of its list.
+  const draw = ({ fresh = {}, pending = null, dropping = false, arrived = false } = {}) => {
+    for (const [name, ui] of Object.entries(readers)) {
+      const r = state.readers[name];
+      const items = r.posts.slice(0, 3).map((title, i) => el('li', { class: i < (fresh[name] ?? 0) ? 'is-new' : null },
+        el('span', { class: 'browser__link', text: title })));
+      ui.page.replaceChildren(...[
+        el('p', { class: 'browser__h1', text: 'Posts' }),
+        items.length ? el('ul', { class: 'browser__list' }, items) : el('p', { class: 'browser__empty', text: 'No posts yet.' }),
+        r.posts.length > 3 ? el('p', { class: 'browser__more', text: `and ${r.posts.length - 3} older` }) : null,
+      ].filter(Boolean));
+      ui.conn.textContent = r.online ? `listening · last id ${r.last}` : `offline · last id ${r.last}`;
+      ui.conn.dataset.state = r.online ? 'held' : 'free';
+    }
+    const rows = state.messages.slice(-3).map((m, i, shown) => el('tr', { class: !pending && arrived && i === shown.length - 1 ? 'is-new' : null },
+      el('td', { text: String(m.id) }), el('td', { text: eventText(m) })));
+    if (pending) {
+      rows.push(el('tr', { class: dropping ? 'is-dropping' : 'is-pending' },
+        el('td', { text: String(pending.id) }), el('td', { text: eventText(pending) })));
+    }
+    messages.replaceChildren(...(rows.length ? rows.slice(-3) : [el('tr', { class: 'minitable__empty' }, el('td', { colspan: 2, text: 'no rows' }))]));
+  };
+
+  const names = (list) => list.map((n) => `reader ${n.toUpperCase()}`).join(' and ');
+  const run = async (commit) => {
+    if (busy) return;
+    busy = true;
+    const next = livePublish(state, true);
+    draw({ pending: next.message });
+    say(status, 'Transaction open: the post and its broadcast are written, not yet committed. No page has heard.');
+    await wait(700);
+    if (commit) {
+      state = next.state;
+      const got = next.delivered;
+      draw({ fresh: Object.fromEntries(got.map((n) => [n, 1])), arrived: true });
+      const off = Object.keys(state.readers).filter((n) => !state.readers[n].online);
+      say(status, `Committed: event ${next.message.id} went to ${got.length ? names(got) : 'no page'}${off.length ? `; ${names(off)} is offline and missed it` : ''}.`);
+    } else {
+      draw({ pending: next.message, dropping: true });
+      await wait(450);
+      draw();
+      say(status, 'Rolled back: no post, no message row, and no page heard anything.');
+    }
+    busy = false;
+  };
+  stage.querySelector('[data-commit]').addEventListener('click', () => run(true));
+  stage.querySelector('[data-rollback]').addEventListener('click', () => run(false));
+  drop.addEventListener('click', () => {
+    if (busy) return;
+    const res = liveToggle(state, 'b');
+    state = res.state;
+    drop.setAttribute('aria-pressed', String(!res.online));
+    if (!res.online) {
+      draw();
+      say(status, `Reader B is offline. The last event it saw was ${res.lastEventId}.`);
+      return;
+    }
+    draw({ fresh: res.caughtUp.length ? { b: res.caughtUp.length } : {} });
+    say(status, res.caughtUp.length
+      ? `Reader B reconnected with Last-Event-ID: ${res.lastEventId} and was sent ${res.caughtUp.length === 1 ? `event ${res.caughtUp[0]}` : `events ${res.caughtUp.join(', ')}`} before rejoining the stream.`
+      : `Reader B reconnected with Last-Event-ID: ${res.lastEventId}. It had missed nothing.`);
+  });
+  stage.querySelector('[data-reset]').addEventListener('click', () => {
+    if (busy) return;
+    state = liveStart();
+    drop.setAttribute('aria-pressed', 'false');
+    draw();
+    say(status, 'Reset: two pages listening, no posts.');
+  });
+  draw();
+}
+
+// ---------- 9. An upload that goes straight to storage ----------
+
+const UPLOAD_FILES = {
+  png: { name: 'cover.png', type: 'image/png', size: 2516582, checksum: '9f2c41d0…e7a3' },
+  mp4: { name: 'talk.mp4', type: 'video/mp4', size: 50331648, checksum: '41b7c9a6…08fd' },
+  mov: { name: 'raw.mov', type: 'video/quicktime', size: 188743680, checksum: '' },
+};
+
+function upload(stage, article) {
+  paintTemplates(article);
+  const radios = [...stage.querySelectorAll('input[type="radio"]')];
+  const corrupt = stage.querySelector('[data-corrupt]');
+  const box = stage.querySelector('[data-upload]');
+  const bar = stage.querySelector('[data-bar]');
+  const count = stage.querySelector('[data-count]');
+  const timeline = stage.querySelector('[data-timeline]');
+  const events = stage.querySelector('[data-events]');
+  const error = stage.querySelector('[data-out-error]');
+  const errorText = stage.querySelector('[data-out-error-text]');
+  const ok = stage.querySelector('[data-out-ok]');
+  const status = stage.querySelector('[data-status]');
+  let runId = 0;
+
+  const chosen = () => UPLOAD_FILES[radios.find((r) => r.checked)?.value ?? 'png'];
+  const setBar = (fraction, file) => {
+    bar.style.inlineSize = `${Math.round(fraction * 100)}%`;
+    count.textContent = fraction === 0 ? 'nothing sent' : `${sizeText(Math.round(file.size * fraction))} of ${sizeText(file.size)}`;
+  };
+  const showEvents = (list) => {
+    events.replaceChildren(...(list.length
+      ? list.map((name) => el('code', { class: name.endsWith('error') ? 'events__item is-error' : 'events__item', text: name }))
+      : [el('span', { class: 'events__none', text: 'none yet' })]));
+  };
+  const reset = () => {
+    runId += 1;
+    box.dataset.state = 'idle';
+    setBar(0, chosen());
+    timeline.replaceChildren();
+    showEvents([]);
+    error.hidden = true;
+    ok.hidden = true;
+  };
+  const item = (s) => el('li', { class: 'timeline__item is-current', 'data-who': s.who, 'data-verdict': s.ok ? null : 'refused' },
+    el('span', { class: 'timeline__who', text: s.who }),
+    el('code', { class: 'timeline__what', text: s.text }),
+    el('span', { class: 'timeline__result', text: s.result }));
+
+  const run = async () => {
+    reset();
+    const id = runId;
+    const file = chosen();
+    const plan = uploadPlan(file, { corrupt: corrupt.checked });
+    const seen = [];
+    const push = (name) => { if (!seen.includes(name)) { seen.push(name); showEvents(seen); } };
+    push('vein:upload:start');
+    box.dataset.state = 'busy';
+    for (const s of plan.steps) {
+      if (id !== runId) return;
+      for (const li of timeline.children) li.className = 'timeline__item is-done';
+      if (s.who === 'storage') {
+        push('vein:upload:progress');
+        // The whole body travels before storage answers, whether it is then stored or refused.
+        for (let i = 1; i <= 10; i++) {
+          if (id !== runId) return;
+          setBar(i / 10, file);
+          await wait(70);
+        }
+      }
+      timeline.append(item(s));
+      await wait(520);
+    }
+    if (id !== runId) return;
+    showEvents(plan.events);
+    if (plan.attached) {
+      box.dataset.state = 'done';
+      ok.hidden = false;
+      ok.textContent = `303 · the post has its cover: ${file.name}, ${sizeText(file.size)}, stored as ${file.type}`;
+      say(status, `Stored and attached. The form sent a signed id, never the ${sizeText(file.size)} of the file.`);
+    } else {
+      box.dataset.state = 'refused';
+      if (plan.status === 422) count.textContent = `${sizeText(file.size)} sent, nothing stored`;
+      error.hidden = false;
+      errorText.textContent = plan.status === 413
+        ? `status 413 · file too large: ${file.name} is ${sizeText(file.size)} and the limit is 100 MiB. The script never read it, and the form was not submitted.`
+        : 'status 422 · storage refused the bytes: their SHA-256 is not the one the target was signed for. Nothing was stored, and the form was not submitted.';
+      say(status, plan.status === 413 ? 'Refused before a byte was read: the file is over 100 MiB.' : 'Refused by storage: the checksum did not match, so nothing was stored.');
+    }
+  };
+  stage.querySelector('[data-run]').addEventListener('click', run);
+  stage.querySelector('[data-reset]').addEventListener('click', () => { reset(); say(status, 'Reset: nothing has been sent.'); });
+  for (const r of radios) r.addEventListener('change', reset);
+  corrupt.addEventListener('change', reset);
+  reset();
+}
+
+// ---------- 10. A channel that denies by default ----------
+
+function channel(stage, article) {
+  const whoRadios = [...stage.querySelectorAll('input[name="d10-who"]')];
+  const paramRadios = [...stage.querySelectorAll('input[name="d10-params"]')];
+  const text = stage.querySelector('[data-text]');
+  const smuggle = stage.querySelector('[data-smuggle]');
+  const frames = stage.querySelector('[data-frames]');
+  const token = stage.querySelector('[data-token]');
+  const send = stage.querySelector('[data-send]');
+  const status = stage.querySelector('[data-status]');
+  const heard = { 1: stage.querySelector('[data-heard="1"]'), 2: stage.querySelector('[data-heard="2"]') };
+  const code = article.querySelector('[data-channel-code]');
+  const src = code.textContent;
+  let stream = null;
+  let log = [];
+  let received = { 1: [], 2: [] };
+
+  const frame = (dir, obj) => ({ dir, text: JSON.stringify(obj) });
+  const draw = (marks = {}) => {
+    frames.replaceChildren(...log.slice(-5).map((f) => el('li', { class: `frames__item frames__item--${f.dir}` },
+      el('span', { class: 'frames__dir', text: f.dir === 'out' ? 'page →' : '← app' }),
+      el('code', { class: 'frames__text', text: f.text }))));
+    for (const n of [1, 2]) {
+      heard[n].replaceChildren(...(received[n].length
+        ? received[n].slice(-3).map((c, i, shown) => el('tr', { class: i === shown.length - 1 && marks.fresh === n ? 'is-new' : null }, el('td', { text: `${c.by}: ${c.text}` })))
+        : [el('tr', { class: 'minitable__empty' }, el('td', { text: 'nothing' }))]));
+    }
+    token.textContent = stream ? `confirmed on ${stream}` : 'no subscription';
+    token.dataset.state = stream ? 'held' : 'free';
+    paintLines(code, src, marks.lines ?? {});
+  };
+
+  const identity = () => (whoRadios.find((r) => r.checked)?.value === 'user' ? '7' : null);
+  const params = () => {
+    const v = paramRadios.find((r) => r.checked)?.value;
+    return v === 'none' ? {} : { post: Number(v) };
+  };
+  const subscribe = ({ quiet = false } = {}) => {
+    const p = params();
+    const answer = channelSubscribe(identity(), p);
+    log = [frame('out', { op: 'subscribe', id: 's1', channel: 'Comments', params: p })];
+    received = { 1: [], 2: [] };
+    if (answer.op === 'confirm') {
+      stream = answer.stream;
+      log.push(frame('in', { op: 'confirm', id: 's1' }));
+      draw({ lines: { 4: 'is-live' } });
+      if (!quiet) say(status, `Confirmed. The server recorded this subscription on the stream ${stream}; the page never chose that name.`);
+    } else {
+      stream = null;
+      log.push(frame('in', { op: 'reject', id: 's1', reason: answer.reason }));
+      draw({ lines: { [answer.reason === 'sign in first' ? 2 : 3]: 'is-error' } });
+      if (!quiet) say(status, answer.reason === 'sign in first'
+        ? 'Rejected: “sign in first”. A page with no identity gets no stream.'
+        : 'Rejected: “no post”. The subscription named no post, so there is no stream to follow.');
+    }
+  };
+  for (const r of [...whoRadios, ...paramRadios]) r.addEventListener('change', () => subscribe());
+  send.addEventListener('click', () => {
+    const data = { text: text.value };
+    if (smuggle.checked) data.post = 2;
+    if (!stream) {
+      say(status, 'Nothing sent: the client script sends only on a confirmed subscription, and this one was rejected.');
+      return;
+    }
+    log.push(frame('out', { op: 'message', id: 's1', data }));
+    const out = channelMessage(identity(), stream, data);
+    if (!out.length) {
+      draw({ lines: { 14: 'is-error' } });
+      say(status, 'Dropped: a comment must be 1 to 500 bytes of text. Nobody received anything.');
+      return;
+    }
+    const post = Number(out[0].stream.split(':')[1]);
+    received[post].push(out[0].data);
+    log.push(frame('in', { op: 'message', id: 's1', data: out[0].data }));
+    draw({ fresh: post, lines: { 9: 'is-live', 16: 'is-live' } });
+    const other = post === 1 ? 2 : 1;
+    say(status, smuggle.checked && post !== 2
+      ? `Sent to ${out[0].stream}, the confirmed stream. The message's "post": 2 was never read, so the reader of post ${other} received nothing.`
+      : `Sent to ${out[0].stream}, the confirmed stream. The reader of post ${other} received nothing.`);
+  });
+  stage.querySelector('[data-reset]').addEventListener('click', () => { subscribe({ quiet: true }); say(status, 'Cleared: subscribed again with the same choices.'); });
+  subscribe({ quiet: true });
+}
+
+// ---------- 11. Sign-in from one command ----------
+
+const SIGN_IN_USERS = { 'ada@example.com': 'ada-reads-the-desk' };
+
+function signin(stage, article) {
+  const email = stage.querySelector('[data-email]');
+  const password = stage.querySelector('[data-password]');
+  const meter = stage.querySelector('[data-meter]');
+  const cellsBox = stage.querySelector('[data-cells]');
+  const count = stage.querySelector('[data-count]');
+  const outReply = stage.querySelector('[data-out-reply]');
+  const outWork = stage.querySelector('[data-out-work]');
+  const status = stage.querySelector('[data-status]');
+  const code = article.querySelector('[data-signin-code]');
+  const src = code.textContent;
+  const cells = Array.from({ length: SIGN_IN_LIMIT + 1 }, (_, i) => el('span', { class: i === SIGN_IN_LIMIT ? 'meter__cell meter__cell--over' : 'meter__cell' }));
+  cellsBox.replaceChildren(...cells);
+  let attempts = 0;
+
+  const fill = () => {
+    const over = attempts > SIGN_IN_LIMIT;
+    cells.forEach((c, i) => c.classList.toggle('is-on', i < Math.min(attempts, SIGN_IN_LIMIT + 1)));
+    meter.dataset.state = over ? 'over' : attempts ? 'ok' : 'idle';
+    count.textContent = `${Math.min(attempts, SIGN_IN_LIMIT + 1)} / ${SIGN_IN_LIMIT}`;
+  };
+  const submit = () => {
+    const r = signIn(email.value, password.value, attempts, SIGN_IN_USERS);
+    attempts += 1;
+    fill();
+    stage.dataset.state = r.status === 429 ? 'limited' : r.signedIn ? 'in' : 'refused';
+    if (r.status === 429) {
+      outReply.textContent = `429 Too Many Requests\nRetry-After: ${r.retryAfter}`;
+      outWork.textContent = 'rate_limit: over 10 attempts counted in 180 s\nno lookup, no password work';
+      paintLines(code, src, { 2: 'is-error' });
+      say(status, 'The eleventh attempt in three minutes: 429, before any address is looked up.');
+      return;
+    }
+    if (r.signedIn) {
+      outReply.textContent = '303 See Other\nLocation: /\na new session cookie';
+      outWork.textContent = 'lookup: a user has this address\nArgon2id: verified the password against the user\u2019s digest\nsession: renewed (new id, new CSRF secret), then the user\u2019s id';
+      paintLines(code, src, { 5: 'is-live', 6: 'is-live', 7: 'is-live' });
+      say(status, 'Signed in. The session was renewed first, so nothing planted before sign-in survives it.');
+      return;
+    }
+    outReply.textContent = `303 See Other\nLocation: /session/new\nflash: ${r.flash}`;
+    outWork.textContent = r.lookup === 'found'
+      ? 'lookup: a user has this address\nArgon2id: verified the password against the user\u2019s digest: no match'
+      : 'lookup: no user has this address\nArgon2id: hashed the password anyway and dropped the result';
+    paintLines(code, src, { 9: 'is-live', 10: 'is-live', 11: 'is-live' });
+    say(status, r.lookup === 'found'
+      ? 'Wrong password for a real address. The visitor gets the same redirect and the same sentence as for an unknown address.'
+      : 'Unknown address. The server still did one Argon2id run, and the visitor gets the same redirect and sentence as for a wrong password.');
+  };
+  stage.querySelector('[data-submit]').addEventListener('click', submit);
+  for (const input of [email, password]) {
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  }
+  stage.querySelector('[data-reset]').addEventListener('click', () => {
+    attempts = 0;
+    fill();
+    outReply.textContent = 'nothing yet';
+    outWork.textContent = 'nothing yet';
+    delete stage.dataset.state;
+    paintLines(code, src, {});
+    say(status, 'A new window: the count starts again at the next attempt.');
+  });
+  fill();
+  paintLines(code, src, {});
+}
+
 // ---------- entry ----------
 
-const DEMOS = { escaping, routes, shapes, effects, pulse, budget, visit };
+const DEMOS = { escaping, routes, shapes, effects, pulse, budget, visit, live, upload, channel, signin };
 
 /** Wires every demo stage inside `root` (the element with data-demos). Safe to call twice. */
 export function initDemos(root) {

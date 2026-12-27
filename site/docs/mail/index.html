@@ -94,10 +94,12 @@
 <article class="docs-content">
 <h1>Mail</h1>
 <aside class="note preview" role="note">
-  <p><strong>Preview:</strong> this describes the design; names may change.</p>
+  <p><strong>Experimental:</strong> Vein is early. This page describes the current release unless a part is marked Planned; names may change between versions.</p>
 </aside>
 
 <p>A mailer in Vein is a function that returns a <code>vein.mail.Message</code>. Sending is a separate service, <code>vein.mail.Delivery</code>, and which layer answers it decides where mail goes: an SMTP server in production, files on disk in development, memory in tests. To send after a request, enqueue a job in the same transaction as the change.</p>
+
+<p><strong>What you can build with it.</strong> The mail an app sends: welcome messages, receipts, password resets, digests. You write each mail as a function with an HTML and a text template, look at it in the browser while you design it, check it in a test without sending anything, and hand it to the job queue in the same transaction as the change that caused it, so a mail never goes out for something that did not happen. In development nothing leaves your machine; in production it goes through your SMTP provider.</p>
 
 <h2 id="a-message">A message</h2>
 <figure class="code-block"><figcaption>pkg/vein/mail (contract)</figcaption><pre data-copy><code data-lang="blood">@derive(std.Json)
@@ -115,33 +117,72 @@ pub struct Message {
 }
 
 pub fn Message.with_html(move m: Message, move body: html.Html) -&gt; Message</code></pre></figure>
-<p>A mailer builds one from a model and two views. The text part comes from a <code>.text.vein</code> template, which returns a plain <code>str</code> with no escaping; the HTML part comes from an <code>.html.vein</code> template, which returns escaped markup:</p>
-<figure class="code-block"><figcaption>Sketch · a welcome mailer</figcaption><pre data-copy><code data-lang="blood">pub fn welcome(user: User) -&gt; vein.mail.Message {
-    vein.mail.Message {
-        from: vein.mail.Address { email: "hello@example.com" },
-        to: [vein.mail.Address { email: user.email.clone() }],
-        subject: "Welcome",
-        text: .Some(views.mailers.welcome_text(user)),
-    }.with_html(views.mailers.welcome_html(user))
-}</code></pre></figure>
 <p><code>Message.encode</code> writes the message as RFC 5322 with MIME parts, attachments and encoded headers, through <code>vein.mime</code>.</p>
 
+<h2 id="a-mailer">A mailer</h2>
+<p><code>vein generate mailer</code> takes the mailer's name and its mails:</p>
+<pre data-copy><code>vein generate mailer Welcome hello</code></pre>
+<pre><code>  create  app/mailers/welcome.blood
+  create  app/mailers/welcome_tests.blood
+  create  app/mailers/mail.blood
+  create  app/views/welcome_mailer/hello.html.vein
+  create  app/views/welcome_mailer/hello.text.vein
+  edit    package.blood
+  edit    app/mailers/previews.blood
+  edit    app/jobs.blood
+  edit    main.blood</code></pre>
+<p>A mailer builds a message from two views. The text part comes from a <code>.text.vein</code> template, which returns a plain <code>str</code> with no escaping; the HTML part comes from an <code>.html.vein</code> template, which returns escaped markup:</p>
+<figure class="code-block"><figcaption>app/mailers/welcome.blood</figcaption><pre data-copy><code data-lang="blood">@derive(Copy)
+pub struct WelcomeMailer {}
+
+pub fn WelcomeMailer.hello(move to: vein.mail.Address) -&gt; vein.mail.Message {
+    let message = vein.mail.Message {
+        from: vein.mail.Address { email: MAIL_FROM }
+        to: [to]
+        subject: "Hello"
+        text: .Some(views.welcome_mailer.hello_text())
+    }
+    message.with_html(views.welcome_mailer.hello())
+}</code></pre></figure>
+<p>The first mailer also writes <code>app/mailers/mail.blood</code>, shared by every mailer of the app: the sender address <code>MAIL_FROM</code> (change it to one your server may send as), the function the worker sends mail with, and the layer that decides how mail leaves the app. It adds the <code>vein.mail</code> and <code>vein.mail.smtp</code> packages to <code>package.blood</code>, a <code>Mail</code> variant to the app's jobs, and the delivery layer to <code>main.blood</code>.</p>
+
 <h2 id="delivery">Delivery</h2>
-<p><code>Delivery</code> has one operation: send one message. You pick the layer in <code>main.blood</code>:</p>
+<p><code>Delivery</code> has one operation: send one message. The layers are:</p>
 <ul>
-  <li><code>vein.mail.smtp.Delivery</code>, from the adapter package <code>vein.mail.smtp</code>: SMTP with STARTTLS or implicit TLS, and <code>AUTH PLAIN</code> or <code>LOGIN</code>. The password is a <code>std.Redacted&lt;str&gt;</code>.</li>
-  <li><code>Delivery.File</code>: writes each message as an <code>.eml</code> file. The development default.</li>
+  <li><code>vein.mail.smtp.Delivery(config)</code>, from the adapter package <code>vein.mail.smtp</code>: SMTP with STARTTLS or implicit TLS, and <code>AUTH PLAIN</code> or <code>LOGIN</code>. The password is a <code>std.Redacted&lt;str&gt;</code>. Before v0.4.0 this layer was named <code>vein.mail.Delivery.Smtp</code>; its arguments and behaviour are unchanged.</li>
+  <li><code>Delivery.File(dir)</code>: writes each message as an <code>.eml</code> file.</li>
   <li><code>Delivery.Log</code>: writes a log record instead of sending.</li>
   <li><code>Delivery.Null</code>: drops every message.</li>
   <li><code>Delivery.Memory</code>: keeps messages for tests to read.</li>
 </ul>
 <p>An interceptor, such as one that rewrites recipients on a staging server, is a wrapping layer around the real one.</p>
+<p>A generated app picks between two of them by environment, in the <code>MailDelivery</code> layer of <code>app/mailers/mail.blood</code>:</p>
+<ul>
+  <li><strong>Outside production,</strong> mail is written as <code>.eml</code> files under <code>tmp/mail</code>. Nothing is sent.</li>
+  <li><strong>In production,</strong> mail goes through SMTP. Set <code>mail.smtp.host</code>, and if you need them <code>mail.smtp.port</code> (587 when unset), <code>mail.smtp.implicit_tls</code> (port 465 turns it on unless this setting says otherwise) and <code>mail.smtp.username</code> (with none, the client does not authenticate), in <code>[production]</code> of <code>config/app.toml</code>. Put <code>mail.smtp.password</code> in the credentials, never in <code>config/app.toml</code>.</li>
+  <li>Until <code>mail.smtp.host</code> is set, each production delivery is logged as an error and fails, and the job that carried it stays in <code>jobs failed</code>. Run <code>jobs retry</code> once the settings are right.</li>
+</ul>
+
+<h2 id="previews">Previews</h2>
+<p>While <code>web.diagnostics</code> is on, which is the development default, <code>/vein/mail</code> lists every mail of the app and shows each one's subject, text part and HTML part. With diagnostics off the three preview routes answer 404. The previews are a plain list in <code>app/mailers/previews.blood</code>, and the generator adds a line per mail at <code>// vein:previews</code>:</p>
+<figure class="code-block"><figcaption>app/mailers/previews.blood</figcaption><pre data-copy><code data-lang="blood">pub fn mail_previews() -&gt; Vec&lt;MailPreview&gt; {
+    [
+        preview_of("welcome/hello", WelcomeMailer.hello(preview_address())),
+        // vein:previews
+    ]
+}</code></pre></figure>
+<p>A preview builds the message for a placeholder address and sends nothing.</p>
 
 <h2 id="sending-later">Sending after the commit</h2>
-<p>Do not talk to an SMTP server inside a database transaction. If the transaction rolls back, the mail has already gone, and a slow server holds the transaction open. Instead, enqueue a mail job in the transaction (<code>Jobs.Mail(message)</code> in the design). The job is committed with the change, and a worker sends it afterwards. Jobs run at least once, so a crash at the wrong moment can send a message twice; it never sends one for a change that did not commit.</p>
+<p>Do not talk to an SMTP server inside a database transaction. If the transaction rolls back, the mail has already gone, and a slow server holds the transaction open. Instead, enqueue a mail job in the transaction: <code>Jobs.Mail(message)</code> with <code>enqueue_in</code> (see <a href="../jobs/#in-the-transaction">Jobs</a>). The job is committed with the change, and a worker sends it afterwards with <code>deliver_mail</code>. Jobs run at least once, so a crash at the wrong moment can send a message twice; it never sends one for a change that did not commit.</p>
+<p>The message is stored in the job's row as JSON. Do not put a secret such as a reset link in a queued message: the authentication generator's reset job carries only the address, and the worker makes the link when it sends the mail.</p>
 
 <h2 id="in-tests">In tests</h2>
-<p>Provide <code>vein.mail.Delivery.Memory</code>. <code>vein.testing.sent()</code> returns every message delivered so far, so a test can check the recipient, the subject and the body.</p>
+<p>Provide <code>vein.mail.Delivery.Memory</code>. <code>vein.testing.sent()</code> returns every message delivered so far, so a test can check the recipient, the subject and the body. A mailer is a function, so its own tests need no delivery at all; the generator writes these:</p>
+<figure class="code-block"><figcaption>app/mailers/welcome_tests.blood</figcaption><pre data-copy><code data-lang="blood">test "the hello mail goes to the address it is given" {
+    let message = WelcomeMailer.hello(vein.mail.Address { email: "ada@example.com" })
+    assert message.to.get_view(0) is .Some(a) &amp;&amp; a.email == "ada@example.com"
+}</code></pre></figure>
 
 <h2 id="differences">How it differs from Rails</h2>
 <ul>
@@ -150,16 +191,23 @@ pub fn Message.with_html(move m: Message, move body: html.Html) -&gt; Message</c
   <li><strong>Sending later is an ordinary job.</strong> It goes through the same queue, retries and guarantees as every other job.</li>
 </ul>
 
-<h2 id="status">Built and planned</h2>
+<h2 id="status">What is built</h2>
 <ul>
-  <li><strong>Built (wave 2a):</strong> messages with multipart bodies, attachments and encoding; the <code>Delivery</code> service and its layers; the SMTP client. The SMTP client has not yet talked to a real mail server; its first run moved out of the wave 2b acceptance test to a later wave.</li>
-  <li><strong>Planned (wave 3):</strong> <code>vein generate mailer</code>, and previews in development: a generated table of preview functions served under <code>/vein/mail</code>.</li>
-  <li><strong>Planned (wave 4):</strong> inbound mail with <code>vein.mailbox</code>: parsing, storage, routing by recipient and a relay endpoint.</li>
-  <li><strong>Later:</strong> webhooks for specific mail providers.</li>
+  <li><strong>Built (wave 2a):</strong> messages with multipart bodies, attachments and encoding; the <code>Delivery</code> service and its layers; the SMTP client.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein generate mailer</code>; previews at <code>/vein/mail</code>; the SMTP layer under its own namespace, <code>vein.mail.smtp.Delivery</code>; the <code>mail.smtp.*</code> settings of a generated app.</li>
+  <li><strong>Not yet exercised:</strong> the SMTP client has delivered to a local test server only, over a plain connection. A successful STARTTLS upgrade and a real mail provider have not been run.</li>
 </ul>
 <aside class="note" role="note">
   <p>SMTP over TLS uses Blood's <code>tls</code> package, which, like <code>std.crypto</code>, is unaudited. See <a href="../security/">Security</a>.</p>
 </aside>
+
+<h2 id="what-is-coming">What is coming</h2>
+<p>None of this is in v0.4.0.</p>
+<ul>
+  <li><strong>Planned (wave 4):</strong> inbound mail with <code>vein.mailbox</code>. It will parse a received message, keep the raw message in the app's file storage, route it to your code with a generated <code>match</code> over recipient patterns, take mail in through a relay endpoint guarded by a shared secret, and clean up old messages with a job. It is what will let an app act on a reply: a comment by email, a support inbox, an address per record.</li>
+  <li><strong>Planned (wave 4):</strong> the PostgreSQL sweep, which will run the password-reset mail's path in a PostgreSQL app against a real server for the first time.</li>
+  <li><strong>Later:</strong> webhooks for specific mail providers, as packages of their own, for providers that deliver inbound mail by HTTP instead of a relay.</li>
+</ul>
 </article>
 
 <nav id="docs-pager" class="docs-pager" aria-label="Previous and next"></nav>
