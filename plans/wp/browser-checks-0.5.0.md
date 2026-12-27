@@ -83,8 +83,16 @@ of `jobs schedule` or `jobs relay` (steps 3 and 4), so those count as not run he
 `[FILTERED]`.
 
 **The console:** one Content-Security-Policy error on every page load (finding 2), so the
-"Console: no errors" lines of sections 1, 2 and 6 did not hold in Chromium. The lead's record
-names no other console error but the browser's own refused connections during the restart.
+"Console: no errors" lines of sections 1, 2 and 6 did not hold in Chromium. One more, once per
+browser session: "Failed to load resource: the server responded with a status of 404" for
+`/favicon.ico`, which the browser asks for by itself and neither the example nor a new app has
+(the server logs `path=/favicon.ico … status=404`; confirmed by a second run on trunk 59e8d84
+that listed every failed request and console error over `/`, `/posts`, sign-in, a new post and
+`/vein/mail`: nothing else but these two and the event stream the browser itself aborts when a
+page is left). Routed to WP-43 (ship a `public/favicon.ico` in a new app; a `data:` icon would
+be refused by the policy). During the restart the browser also logged its own refused
+connections. Sections 11 and 12 and steps 3 and 4 of section 13 were indeed not run in this
+pass.
 
 ## Finding 1: a PNG file over about 16 MiB cannot be shown (not new in 0.5.0)
 
@@ -110,6 +118,10 @@ names no other console error but the browser's own refused connections during th
 
   So the limit is on a PNG's size as a file (between 16,699,429 and 16,853,813 bytes: about
   2^24), not on its pixel count or its decoded size, and JPEG is not affected at 36 MB.
+  The files above over the limit are all level 0 (stored, not compressed). A later run on 0.0.25
+  added ordinary compressed PNGs (noise at level 6): 16,351,727 bytes decodes; 17,138,993,
+  18,335,138 and 22,635,217 bytes answer `Malformed`; 4000×4000 pixels decode at 14,653,944
+  bytes. So the limit holds for compressed PNGs too (rows and commands: `plans/upstream.md`).
 - What it means in Vein: `vein.storage` accepts an image of up to 50 MiB for variants
   (`MAX_VARIANT_SOURCE`, `pkg/vein/storage/media/variant.blood`) and answers `TooLarge` above
   that or above 16,777,216 pixels. A PNG between about 16 MiB and 50 MiB is stored and served as

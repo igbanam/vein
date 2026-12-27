@@ -121,7 +121,11 @@ Run every command from the repository root (or any folder under it), with
    workspace cache moves to `<cache>/v1/ws/`, and `git worktree remove` does not free it, so
    delete the old worktrees' entries by hand when disk is short. Done for 0.0.23 (wave 2c,
    2026-12-25): the pin moved, the output `vein check` parses is unchanged, and `VALUE_FLAGS`
-   gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`.
+   gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`. Done for 0.0.25 (wave
+   3b, 2026-12-27; 0.0.24 was skipped): the pin moved; the `ok: 0 lint findings` line is
+   unchanged, but a lint finding now starts with its place (`path:line:col:`) where 0.0.23 wrote
+   the symbol, and `vein check` reads the new form (ruling B12); `VALUE_FLAGS` is unchanged (the
+   one new flag, `--read-only-store`, takes no value).
 
    Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
 

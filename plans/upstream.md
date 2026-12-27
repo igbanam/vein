@@ -690,9 +690,14 @@ Ready to file.
 - Reproduction (2026-12-27): a scratch program calling `image.decode(bytes, image.Caps {
   max_pixels: 16_777_216 })` and `image.probe` on each file. The 21,668,027-byte file is
   `cover-20m.png` of `plans/wp/manual-checks-0.4.0.md` section 0 (`ffmpeg -f lavfi -i
-  testsrc=size=2700x2000 -frames:v 1 -pix_fmt rgba -compression_level 0`); the commands for the
-  other files are not in the lead's record (`.superpowers/sdd/2026-12-27-vein-wave-3b/
-  lead-browser-pass.md`), which gives their format, level, bytes and pixels as below.
+  testsrc=size=2700x2000 -frames:v 1 -pix_fmt rgba -compression_level 0`). The other `testsrc`
+  files are the same command with another `size`, `-pix_fmt` (`rgba` or `rgb24`) and
+  `-compression_level`; a noise file is `ffmpeg -f lavfi -i
+  "nullsrc=s=WxH,geq=r='random(1)*N':g='random(2)*N':b='random(3)*N'" -frames:v 1 -pix_fmt rgb24
+  -compression_level 6` (N 255, 127 or 15 sets how well it compresses). Level 0 writes stored
+  deflate blocks; the noise files at level 6 are ordinary compressed PNGs (dynamic Huffman
+  blocks, IDAT chunks of 4,096 bytes), and they fail at the same size, so the limit is not about
+  stored blocks.
 - Seen: `image.probe` answers the right size and format for every file; `image.decode` answers
   `Error.Malformed` when the PNG file is larger than about 16 MiB, whatever its pixels:
 
@@ -706,13 +711,21 @@ Ready to file.
   | PNG, RGBA, level 6 | 32,342 | 2700×2000 | ok |
   | PNG, RGBA, level 1 | 111,742 | 2700×2000 | ok |
   | PNG, noise | 8,392,442 | 2400×2400 | ok |
+  | PNG, noise (N 15), level 6 | 14,653,944 | 4000×4000 | ok |
+  | PNG, noise (N 127), level 6 | 16,351,727 | 3400×3400 | ok |
+  | PNG, noise (N 127), level 6 | 17,138,993 | 3480×3480 | `Malformed` |
+  | PNG, noise (N 127), level 6 | 18,335,138 | 3600×3600 | `Malformed` |
+  | PNG, noise (N 127), level 6 | 22,635,217 | 4000×4000 | `Malformed` |
   | JPEG, noise | 20,194,632 | 3000×3000 | ok |
   | JPEG, noise | 35,894,963 | 4000×4000 | ok |
 
   The limit is on a PNG's size as a file, between 16,699,429 and 16,853,813 bytes (about 2^24),
   not on its pixel count or its decoded size: the same 2700×2000 RGBA pixels decode at 32,342
-  bytes and not at 21,668,027. JPEG is not affected at 36 MB. The cause inside `image` was not
-  looked for.
+  bytes and not at 21,668,027, and the same 4000×4000 pixels decode at 14,653,944 bytes and not
+  at 22,635,217. In the compressed files the image data (the IDAT chunks together) is 16,303,889
+  bytes in the largest that decodes and 17,088,851 in the smallest that does not, so a limit of
+  2^24 bytes on the compressed stream fits every row. JPEG is not affected at 36 MB. The cause
+  inside `image` was not looked for.
 - Wanted: decode a well-formed PNG of any file size within `Caps`; or, if a limit on the
   compressed size is meant, a failure that says so (a size or limit error, not `Malformed`), and
   the limit written in `image.decode`'s documentation.
