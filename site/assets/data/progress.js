@@ -36,7 +36,7 @@ export const PARITY = [
   { area: 'Core', feature: 'Environments, layered settings', vein: 'vein.Env, config loader', wave: '1', status: 'built' },
   { area: 'Core', feature: 'Encrypted credentials, credentials:fetch', vein: 'config/credentials.enc, <app> credentials fetch', wave: '1 · 3', status: 'built', note: 'The file and fetch in wave 1; vein credentials edit in wave 3.' },
   { area: 'Core', feature: 'Initialisers, engines, plugins', vein: 'Explicit wiring in main.blood; a plugin is a package with layers', wave: '2b', status: 'built' },
-  { area: 'Core', feature: 'Console', vein: 'Scripts and db console', wave: '—', status: 'not-planned' },
+  { area: 'Core', feature: 'Console', vein: "Scripts, or the database's own client", wave: '—', status: 'not-planned', note: 'A generated app parses db console and answers that it is not available.' },
   { area: 'Core', feature: 'Local CI (bin/ci)', vein: 'vein ci, config/ci.toml', wave: '3', status: 'built' },
   { area: 'Core', feature: 'Structured event reporting', vein: 'std.Log targets', wave: '1', status: 'built' },
 
@@ -53,12 +53,15 @@ export const PARITY = [
   { area: 'Active Record', feature: 'Models, create, update, destroy', vein: 'vein.record', wave: '2', status: 'built' },
   { area: 'Active Record', feature: 'Query interface, scopes, batches, calculations', vein: 'Relation<T>', wave: '2', status: 'built' },
   { area: 'Active Record', feature: 'Migrations with rollback, schema snapshot', vein: 'Migration DSL, structure.sql', wave: '2', status: 'built' },
-  { area: 'Active Record', feature: 'Associations, preloading, counter cache', vein: 'Accessors and preload', wave: '2 · 3', status: 'built', note: 'Basic in wave 2; through and polymorphic in wave 3.' },
+  { area: 'Active Record', feature: 'Associations, preloading, counter cache', vein: 'Accessors and preload', wave: '2 · 3', status: 'built', note: 'Basic in wave 2; through and polymorphic in wave 3. There is no counter-cache helper: you write the UPDATE yourself.' },
   { area: 'Active Record', feature: 'Transactions, savepoints', vein: 'sql directly', wave: '2', status: 'built' },
   { area: 'Active Record', feature: 'Optimistic locking', vein: 'lock_version', wave: '2', status: 'built' },
   { area: 'Active Record', feature: 'Pessimistic locking', vein: 'lock()', wave: '3', status: 'built', note: 'FOR UPDATE on PostgreSQL; nothing is added on SQLite.' },
   { area: 'Active Record', feature: 'Enums, encryption, signed ids, bulk upsert', vein: 'Enum derive, Sealed, helpers', wave: '3', status: 'built' },
-  { area: 'Active Record', feature: 'Multiple databases, replicas', vein: 'Scoped provide', wave: '3', status: 'built', note: 'No package code: provide another sql.Db around a call. A generated app does it for a queue database of its own; replicas have not been tried.' },
+  // Design section 12 has one row, "Multiple databases, replicas", with one status (wave 3) and
+  // the form "Scoped provide". It is two rows here so the untried half says so beside itself.
+  { area: 'Active Record', feature: 'A second database', vein: 'Scoped provide', wave: '3', status: 'built', note: 'No package code: provide another sql.Db around a call. A generated app does it for a job queue in a database of its own (queue.database).' },
+  { area: 'Active Record', feature: 'Read replicas', vein: 'Scoped provide', wave: '3', status: 'built', note: 'Never tried. Nothing in Vein is specific to replicas: you would provide a second sql.Db around the reads you send to one.' },
   { area: 'Active Record', feature: 'Deprecated associations', vein: 'Lint in vein check', wave: '3', status: 'built', note: 'A warning for each call of an accessor marked // vein:deprecated.' },
   { area: 'Active Record', feature: 'Callbacks with side effects, STI, lazy loading', vein: 'Explicit operations', wave: '—', status: 'not-planned' },
   { area: 'Active Record', feature: 'MySQL', vein: 'Later adapter', wave: 'later', status: 'later' },
