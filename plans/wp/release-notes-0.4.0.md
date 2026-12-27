@@ -2,47 +2,63 @@
 
 ## What's new
 
-Version 0.4.0 is the rest of the default stack (wave 3). New apps get all of it; older apps take the
-sections below by hand.
+Version 0.4.0 is the rest of the default stack (wave 3). New apps get all of it; older apps take
+the steps below by hand.
 
 - **Live updates.** Turbo (frames, streams, drive) and Stimulus are vendored and served by every full
   app. `vein.turbo` writes frames and stream tags and broadcasts a change to every page that
   listens; pages receive it over server-sent events from the app's own process (`vein.cable`,
-  signed stream names, a database-backed message table, catch-up after a reconnect).
+  signed stream names, a database-backed message table, catch-up after a reconnect where every
+  event carries its own id).
 - **Files.** `vein.storage` stores uploads on disk (or in S3 through `vein.storage.s3.Blobs`), serves
   them by signed path with the right headers, makes image variants, and previews video and PDF
   through `ffmpeg` and `pdftoppm` when they are installed. Direct uploads (`vein_upload.js`) send
   files of up to 100 MiB straight to storage with progress events.
 - **Jobs.** Recurring jobs from `config/recurring.toml` (two schedulers never fire the same job
-  twice), resumable steps, concurrency limits, a transactional outbox, and `jobs failed`, `retry`
-  and `discard`.
+  twice), resumable steps, concurrency limits, a transactional outbox, and `jobs schedule`,
+  `relay`, `failed`, `retry` and `discard`.
 - **Cache.** Database and Redis stores (`vein.cache.db.Store`, `vein.cache.redis.Store`) behind the
   same guarantees as the memory store.
 - **Record.** Enums, sealed (encrypted) columns, signed ids, `insert_all` and `upsert_all`,
   `has_many_through` and `has_many_as`, a deprecated-accessor warning in `vein check`, and
   `check_times` in `db check`.
 - **Authentication.** `vein generate authentication` writes sessions, sign-in, password reset (a
-  job, no secret in a queue row), rate limits and API tokens for `--api` apps.
+  job, no secret in a queue row), rate limits and API tokens for `--api` apps; `db seed` can
+  register the first user.
 - **Channels.** WebSocket channels (`vein generate channel`, `vein_cable.js`) with deny-by-default
-  subscriptions, identity tokens and origin checks.
+  subscriptions, identity tokens, origin checks, and a confirmed stream on every message (a channel
+  routes by the stream the server confirmed, never by client data).
 - **Deploy.** `vein generate` writes a Dockerfile, `.dockerignore`, Kamal config and README;
-  `serve --prepare` migrates before serving; `/up` answers Kamal's probe; `serve --workers` logs a
-  crashed worker.
-- **Dev loop.** `vein dev` watches and rebuilds with a running server kept alive, `vein credentials
-  edit` opens your editor on the decrypted file, `vein new` can run offline when the packages are
-  cached, and `vein test` reads `config/ci.toml`.
+  `serve --prepare` migrates before serving; `/up` answers Kamal's probe; the cable's own routes
+  follow `web.hosts` and `force_tls`; `serve --workers` logs a crashed worker.
+- **Dev loop.** `vein dev` watches and rebuilds with a running server kept alive, `vein ci` runs
+  the steps of `config/ci.toml` (a generated app's are `vein check` and `vein test`), `vein
+  credentials edit` opens your editor on the decrypted file, and `vein new` can run offline when
+  the packages are cached.
 
-Everything below is what an app made by 0.1.0–0.3.0 has to do.
+## Upgrading an app made by 0.1.0–0.3.0
 
-## Jobs tables (WP-35)
+Do the steps in order; after step 1 the old app compiles and passes its tests, and each later step
+adds one feature. Compare any file with a freshly generated app: run `vein new NAME` (same
+`--database` and `--api` choice) in an empty folder, with its own `BLOOD_DB` if you like, and
+delete it afterwards.
+
+### 1. Repin and rebuild
+
+In `package.blood` set every `vein*` dependency to `v0.4.0` (or the commit you take), run `blood pkg
+lock`, and rebuild the `vein` tool from the README recipe. The old app then compiles and its tests
+pass. (Adapter layers were renamed; see step 7.)
+
+### 2. Jobs tables (WP-35)
 
 Apps made by 0.1.0 to 0.3.0 have the old `vein_jobs` table in every database that already ran
-migration 1. Their migration 1 calls `vein.job.schema_sql` when it runs, so any database created
-after the upgrade (a new deployment, a CI or test database) already gets the new columns and
-tables from migration 1. So do **not** add the statements below as a migration — it would fail on
-those fresh databases. Run them **once, by hand**, against each database that existed before the
-upgrade (each production and staging database), before deploying 0.4.0. Vein ships no
-compatibility code for this (owner decision Q6). The text below is what `schema_sql` creates
+migration 1. Migration 1 calls `vein.job.schema_sql`, so any database created after the upgrade (a
+new deployment, a CI or test database) already gets the new columns and tables from it. So do
+**not** add the statements below as a migration: it would fail on those fresh databases. Run them
+**once, by hand**, against each database that existed before the upgrade (each production and
+staging database), **before you start the 0.4.0 worker**: a worker that finds no `vein_recurring_runs`
+or `vein_job_outbox` loops on `database error Error.NotFound`. Vein ships no compatibility code
+for this (owner decision Q6). The text below is what `schema_sql` creates
 (`pkg/vein/job/db.blood`).
 
 SQLite:
@@ -88,148 +104,149 @@ CREATE TABLE vein_job_outbox (
 Existing jobs have no concurrency key and run unchanged (a keyed row with a NULL limit counts as
 limit 1).
 
-## Deploy (WP-39)
+**Migration 1's `down`.** Migration 1 (`create_vein_jobs`, `db/migrations.blood`) creates all three
+tables from `vein.job.schema_sql`, but its `down` of 0.1.0–0.3.0 drops only `vein_jobs`, so `db
+reset` (roll back, migrate again) fails with a unique violation. Give it one statement per table:
 
-**A `Dockerfile` generated by 0.1.0 to 0.3.0 cannot build.** It uses `debian:bookworm-slim`
-(Debian 12), whose Clang 14 is too old: `blood build` stops with "found Clang 14, but Blood
-requires Clang 16+". Fix it one of two ways:
+```blood
+Migration.new(1, "create_vein_jobs")
+    .execute(vein.job.schema_sql(dialect), "DROP TABLE vein_jobs")
+    .execute("", "DROP TABLE vein_job_outbox")
+    .execute("", "DROP TABLE vein_recurring_runs")
+```
 
-- Regenerate the deploy files. In an empty folder run `vein new NAME` with the same name,
-  `--database` and `--api` choice as your app and the same Vein pin (`--vein-tag TAG` or
-  `--vein-rev SHA`), then copy `Dockerfile`, `.dockerignore`, `config/deploy.yml`,
-  `.kamal/secrets` and `README.md` into your app and set the hosts, registry and `proxy.host` in
-  `config/deploy.yml` again. (`vein new NAME --force` inside your app would also replace every
-  other generated file that differs from the template, including ones you edited.)
-- Or change two things by hand: both `FROM debian:bookworm-slim` lines become
-  `FROM debian:trixie-slim` (Debian 13), and the build stage's `apt-get install` adds `lld`
-  beside `clang`.
+A freshly generated app's `app/app_tests.blood` has a test that rolls every migration back and
+migrates again; copy it.
 
-The new Dockerfile also runs as the non-root user `app` (it owns only `db/`, `storage/` and
-`tmp/`), copies `config/credentials.enc` as `root:app` mode 0640, copies `config/recurring.toml`,
-and starts `serve --prepare`, which creates and migrates a SQLite database before serving
-(PostgreSQL must exist already). If you only edit by hand, the credentials line matters: `vein`
-writes that file 0600, which the `app` user cannot read, so the container exits at start with
-"config/credentials.enc could not be read: Permission denied" unless it is copied as above.
-`config/deploy.yml` no longer overrides the command (the web role runs the image's), mounts a
-`<app>_storage` volume for uploaded files, and sets `drain_timeout: 5`; the master key is read
-from `.kamal/secrets` (which holds references only).
+### 3. Wire the new job commands
 
-A generated `.dockerignore` keeps `config/master.key`, `.env` files, `.kamal/`, local databases,
-uploads and Blood's store out of the build context. `README.md` explains the steps.
+The job commands of 0.4.0 live in the app's `main.blood` and `app/jobs.blood`, which an old app
+does not have in this shape. Copy these from a freshly generated app's `main.blood`:
 
-**`web.trusted_proxies` is not a network check.** The generated `[production]` section of
-`config/app.toml` sets `web.trusted_proxies = ["172.16.0.0/12"]`, but `vein.web` matches the list
-as text and cannot see the peer's address (upstream gives the app none): with any entry it trusts
-`X-Forwarded-For` and `X-Forwarded-Proto` from every peer. Publish no port of the container
-(Kamal publishes none for a proxied role) so that only kamal-proxy reaches it; `serve` logs a
-`Warn` at start when the list is set and the address is not loopback. CIDR matching is planned.
-Behind a CDN, clients share one rate-limit bucket (the README says why), and kamal-proxy's
-`forward_headers: true` passes a client's `X-Forwarded-Proto` to the app: keep TLS on kamal-proxy.
+- the `jobs` arms of the command `match`: `.Jobs(.Work(args))`, `.Jobs(.Schedule)` (with
+  `recurring_tasks()` and `schedule_jobs`), `.Jobs(.Relay)` (`relay_jobs`, `relay_once`,
+  `relay_batch`), `.Jobs(.Failed)`, `.Jobs(.Retry(job))`, `.Jobs(.Discard(job))` and the functions
+  they call; `config/recurring.toml` (a sample, `nightly_ping`, is generated);
+- in `app/jobs.blood`: `run_job` is now
+  `pub fn run_job(move job: Jobs, mut steps: vein.job.Steps) needs { vein.job.Queue, AppServices } fails { vein.job.Error }`,
+  and the `Jobs` enum is `@derive(std.Json)` only, without `Copy` (a job may hold text);
+- to enqueue with the outbox (a queue database of its own, `queue.database`), write
+  `enqueue_outboxed_in` and run `jobs relay` (one relay per outbox).
 
-Also: Kamal's health probe `/up` is answered over plain HTTP for the container's address (exact
-path only); the request log hides the token of `/vein/files/...` paths and the cable stream's `s`
-parameter; a crashed worker of `serve --workers N` is logged with its real pid and exit status.
+`vein generate job` in an older app writes code against the 0.4.0 `run_job` signature; do this step
+first or it will not compile. It refuses with the real cause (a reserved word, a type the app
+declares, `Mail`, `Ping`) when the name is not usable.
 
-## Direct uploads (WP-31b)
+### 4. Generators in an older app
 
-New apps send files straight to storage. To enable it on a file field, give the input
-`data-direct-upload-url` with the value `vein.storage.DIRECT_UPLOADS_PATH` (`/vein/files/direct_uploads`)
-and import `vein/upload` (new apps pin it and import it in `assets/application.js`; an older app
-adds `assets/vein/upload.js`, the `vein/upload` import-map pin and the import by hand, widens its
-`Files` mount in `Site.Live` to `GET`, `HEAD`, `POST` and `PUT`, and gates the disk `PUT` in
-`Site.Root.check_head` with `vein.storage.disk_upload_bytes`). The form then submits the blob's
-signed id, and the server attaches it with `blob_from_signed`.
+`vein generate` edits by anchors: comment lines it finds in your files. An app made before 0.4.0
+has only some of them.
 
-A generated app allows 60 upload targets per hour per client (429 with `Retry-After` past it;
-`UPLOAD_TARGETS_PER_HOUR` in `app/site.blood`). Set `web.trusted_proxies` in production: without it
-every client shares one counter, and the memory cache counts per process. Blobs from uploads never
-finished or never attached stay until the clean-up of WP-43.
+- Work as they are: `controller`, `migration`, and `model` and `scaffold` — their one edit at
+  `// vein:models` (the model's `check_times` line in `db check`) is optional now and is skipped
+  with a note naming the line to add by hand.
+- Need an anchor, each on its own line, indented as the list around it:
+  - `// vein:services` in `main.blood`'s `AppServices` bundle (the services a generator adds:
+    `vein.mail.Delivery`, `PasswordResets`);
+  - `// vein:models` in the `.Check` arm of `run_database` (`vein.record.check_times<T>()?`, see
+    step 6);
+  - `// vein:previews` in `app/mailers/previews.blood`, after the previews list (a mailer adds its
+    previews there);
+  - `// vein:channels` and `// vein:channel-arms` in `app/channels.blood` (the channel names, and
+    the `match` arms that route a message to a channel);
+  - `// vein:jobs` and `// vein:job-arms` in `app/jobs.blood` (a job's variant and its arm).
+- Live updates, files, channels and authentication also change `main.blood` and `app/site.blood`
+  (the `Site.Web`, `Site.Root` and `Site.Tick` layers, the `Files` mount, the cable, the
+  `Previewer` and `Blobs` providers): take both files from a freshly generated app and move your
+  own routes and layers into them, rather than patching the old ones.
+- A full app's `Site.Web` needs `vein.storage.Blobs, vein.storage.Previewer`, and every `provide`
+  list in your tests that names `Site.Web` provides `vein.storage.Previewer.None` after
+  `vein.storage.Blobs.Memory`. `Site.Root` takes the site's `vein.web.Config` (`Site.Root(web)`)
+  and calls `vein.web.guard(req, config)` first, so the cable's routes obey `web.hosts` and
+  `force_tls`.
+- `Form.file_field(f, "cover", [("data-direct-upload-url", vein.storage.DIRECT_UPLOADS_PATH)])`
+  takes attributes (the default is none, so existing calls compile).
 
-## Fixes found by the example app (Task 21, WP-FIX17)
+### 5. Deploy files
 
-Apps generated before this fix carry four defects that 0.4.0's generator no longer writes. Each
-needs a hand edit; compare with a freshly generated app's files (`vein new NAME` in an empty folder).
+A `Dockerfile` generated by 0.1.0 to 0.3.0 cannot build: it uses `debian:bookworm-slim` (Debian 12),
+whose Clang 14 is too old (`blood build` stops with "found Clang 14, but Blood requires Clang
+16+"). In an empty folder run `vein new NAME` with the same name, `--database` and `--api` choice
+as your app and the same Vein pin (`--vein-tag TAG` or `--vein-rev SHA`), then copy `Dockerfile`,
+`.dockerignore`, `config/deploy.yml`, `.kamal/secrets` and `README.md` into your app and set the
+hosts, registry and `proxy.host` in `config/deploy.yml` again. (`vein new NAME --force` inside your
+app would also replace every other generated file that differs from the template, including ones
+you edited.) Then:
 
-1. **Direct uploads over 8 MiB answer 413.** In `app/site.blood`, `Site.Web` opens the visit with
-   `Visit.open(req, config)`, which refuses any body over `web.params.max_bytes` (8 MiB) before
-   `Files` sees it. Copy `MOST_UPLOAD_BYTES`, `body_limit` and `upload_token` from a freshly
-   generated `app/site.blood` and open the visit with
-   `vein.web.Visit.open_within(req, config, body_limit(req, config))`. `body_limit` answers 100 MiB
-   only for `PUT /vein/files/disk/{token}` (one path segment) and `params.max_bytes` for every other
-   request; the CSRF check and the parameters keep the 8 MiB limit.
-2. **`db reset` fails after the jobs migration.** Migration 1 (`create_vein_jobs`, `db/migrations.blood`)
-   creates `vein_jobs`, `vein_job_outbox` and `vein_recurring_runs` from `vein.job.schema_sql`, but its
-   `down` dropped only `vein_jobs`, so rolling back and migrating again fails with a unique violation.
-   Give it one statement per table:
+- **`serve --prepare` needs your `main.blood`.** The new Dockerfile starts `serve --prepare`,
+  which an old `main.blood` ignores, so the container would start without migrating. Either add
+  the `prepare` function and its call at the top of `serve` (`if args.prepare { let prepared =
+  prepare(settings); if prepared != 0 { return prepared } }`) from a freshly generated
+  `main.blood` (step 4 recommends the whole file), or keep running `db migrate` yourself before
+  each start.
+- **`builder: { context: . }`** in `config/deploy.yml` is generated now: without it `kamal setup`
+  builds from a Git clone, which lacks the git-ignored `gen/` and `public/assets/`. If you hand
+  edit, add it. Run `vein build` before every deploy.
+- Debian 13: if you edit by hand, both `FROM debian:bookworm-slim` lines become
+  `FROM debian:trixie-slim`, and the build stage's `apt-get install` adds `lld` beside `clang`.
+- The new Dockerfile runs as the non-root user `app` (it owns only `db/`, `storage/` and `tmp/`),
+  copies `config/credentials.enc` as `root:app` mode 0640 (`vein` writes the file 0600, which `app`
+  cannot read: the container would exit with "config/credentials.enc could not be read: Permission
+  denied"), and copies `config/recurring.toml`. `config/deploy.yml` no longer overrides the
+  command, mounts a `<app>_storage` volume for uploaded files, sets `drain_timeout: 5`, reads the
+  master key from `.kamal/secrets` (references only) and has a commented `schedule` role for
+  `jobs schedule`. The README adds the `SITE_URL` and `MAIL_FROM` step.
+- A generated `.dockerignore` keeps `config/master.key`, `.env` files, `.kamal/`, local databases,
+  uploads and Blood's store out of the build context. Kamal's health probe `/up` is answered over
+  plain HTTP for the container's address (exact path only).
+- `config/ci.toml`: `vein ci` reads `run = ["vein", "check"]` arrays. An app generated before
+  0.4.0 has `run = "vein check"` strings, which `vein ci` refuses; change them to arrays.
+- PostgreSQL full apps made before 0.4.0 provide `vein.cable.PubSub.Db`, which skips events when
+  they arrive out of order; switch to `vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool)`
+  over a pool of its own, as a freshly generated PostgreSQL app does.
+- `db seed` of an older app keeps its old `seed()` (no key ring) until you change it: the new
+  shape is `seed() needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error }`,
+  with `db seed` and `db reset` providing the key ring; that is what lets `User.register` run
+  from `db/seeds.blood`.
 
-   ```blood
-   Migration.new(1, "create_vein_jobs")
-       .execute(vein.job.schema_sql(dialect), "DROP TABLE vein_jobs")
-       .execute("", "DROP TABLE vein_job_outbox")
-       .execute("", "DROP TABLE vein_recurring_runs")
-   ```
-
-   The generator also writes a test that rolls every migration back and migrates again; copy it from
-   a fresh app's `app/app_tests.blood` (API apps get it too). The statements under "Jobs tables"
-   above are run once by hand against existing databases, not added as a migration.
-3. **`Site.Web` cannot show a variant or a preview.** The full app's `Site.Web` now needs
-   `vein.storage.Blobs, vein.storage.Previewer`, both already provided once in `main.blood`. Add them to
-   its `needs` in `app/site.blood`. Then every `provide` list in your tests that names `Site.Web`
-   must also provide `vein.storage.Previewer.None` (after `vein.storage.Blobs.Memory`), or the test
-   fails to compile with a missing provider; the generator adds the line to `app/test_layers.blood`,
-   the controller tests and the authentication tests.
-4. **`Form.file_field` takes attributes.** `Form.file_field(f, "cover", [("data-direct-upload-url",
-   vein.storage.DIRECT_UPLOADS_PATH)])` replaces a hand-written `vein.view.void_tag("input", ...)`
-   (the attributes follow `void_tag`'s rules; the default is none, so existing calls compile).
-
-`vein_cable.js` now reads the identity token from `<meta name="vein-cable-token">` at every connect
-and reconnect, not once at import, so a page reached by a Turbo visit sends its own token. Apps made
-by 0.1.0–0.3.0 have no cable script; one that adds channels by hand takes `assets/vein/cable.js` from
-a freshly generated app. An open socket keeps the identity it connected with until it reconnects.
-
-## Channels (WP-34b)
-
-`vein generate channel NAME` (full apps; refused in `--api` apps) writes `app/channels/<name>.blood`,
-its test and a page module `assets/channels/<name>.js`, and registers the channel in
-`app/channels.blood`. New apps get the WebSocket endpoint (`/vein/cable/socket`, wire protocol
-`vein-cable-v1`), `vein_cable.js` and a shared consumer; the generator prints the import-map pin and
-import line for the page module, which you add by hand. Pages with a signed identity token connect;
-a page open for more than 12 hours must reload, because the token expires then.
-
-Channels are deny by default: a generated channel rejects a subscription without an identity
-(`"sign in first"`), and a message does nothing until you write what it does (the generated comment
-shows a broadcast). A socket upgrade from another origin is refused (403); one identity may hold 8
-sockets and anonymous pages a quarter of `max_sockets` (past them: close 1013).
-
-A reverse proxy other than kamal-proxy must forward the original `Host` header and WebSocket
-upgrades to the app, or every upgrade is refused; kamal-proxy does both. Limits per client address
-belong in the proxy: the app sees no client address.
-
-## Time columns (WP-37, W3-21)
+### 6. Time columns (WP-37, W3-21)
 
 `Time` reads integers only again. Rows whose `created_at` or `updated_at` are stored as TEXT (W2-34
 let `Time` read a decimal text) are no longer readable: a read fails `Database(.Decode)`, and a
-`create` on such a table writes the row and then fails on `RETURNING`. `<app> db check` reports
-each such column (`check_times`). Convert them to integer nanoseconds before upgrading.
+`create` on such a table writes the row and then fails on `RETURNING`.
 
-Each statement below is an example of the shape; adapt table and column names, and check what your
-text holds (decimal digits only) before running it.
+Apps from 0.1.0–0.3.0 have no `check_times` in `db check`. Add one line per model to the `.Check`
+arm of `run_database` in `main.blood`, before the `("the schema is up to date", true)` line,
+after the `// vein:models` anchor you add there:
 
-SQLite (a column's type cannot change in place; rebuild the table, or add a column):
+```blood
+vein.record.check_times<Post>()?
+// vein:models
+```
+
+or give one SQL check per dialect instead (SQLite: `SELECT count(*) FROM articles WHERE
+typeof(created_at) != 'integer'`; PostgreSQL: look at `information_schema.columns.data_type`).
+`check_times` covers `created_at` and `updated_at` **only**. Any other `Time` field stored in a
+TEXT column is not reported by it and fails on read; check those columns yourself.
+
+Convert each reported column to integer nanoseconds before you take the upgrade. Adapt names, and
+check first that the text holds decimal digits only. SQLite cannot change a column's type in
+place; add a column, copy, drop and rename (needs SQLite 3.35 for `DROP COLUMN`):
 
 ```sql
 ALTER TABLE articles ADD COLUMN created_at_ns INTEGER;
 UPDATE articles SET created_at_ns = CAST(created_at AS INTEGER);
--- then rebuild the table with created_at INTEGER NOT NULL, copying created_at_ns into it
+ALTER TABLE articles DROP COLUMN created_at;
+ALTER TABLE articles RENAME COLUMN created_at_ns TO created_at;
 ```
 
-PostgreSQL:
+(A `NOT NULL` constraint is lost this way; rebuild the table if you need it back.) PostgreSQL:
 
 ```sql
 ALTER TABLE articles ALTER COLUMN created_at TYPE BIGINT USING created_at::BIGINT;
 ```
 
-## Adapter layer names (Task 20, owner decision F4)
+### 7. Adapter layer names (Task 20, owner decision F4)
 
 Blood 0.0.23 refuses a declaration outside a fetched package's own name, so no app could use
 Vein's adapter layers. Each is now named after the service it provides, in its adapter's own
@@ -248,8 +265,69 @@ An app made by 0.1.0 to 0.3.0 that named `vein.mail.Delivery.Smtp` writes
 `vein.mail.smtp.Delivery`; arguments and behaviour are unchanged. Only `Delivery.Smtp` existed in
 those versions (and, fetched, did not build); the other five are new in 0.4.0.
 
-`vein generate mailer` (new in 0.4.0) adds `vein.mail` and `vein.mail.smtp` to the app and
-delivers production mail through `vein.mail.smtp.Delivery`: set `mail.smtp.host` (and
-`mail.smtp.port`, `mail.smtp.username`) in `config/app.toml` and `mail.smtp.password` in the
-credentials. Until `mail.smtp.host` is set, each production delivery is logged and fails, and the
-job stays in `jobs failed`.
+`vein generate mailer` adds `vein.mail` and `vein.mail.smtp` to the app and delivers production
+mail through `vein.mail.smtp.Delivery`: set `mail.smtp.host` (and `mail.smtp.port`,
+`mail.smtp.username`) in `config/app.toml` and `mail.smtp.password` in the credentials. Until
+`mail.smtp.host` is set, each production delivery is logged and fails, and the job stays in `jobs
+failed`.
+
+## Features that need a fresh app's files
+
+- **Direct uploads (WP-31b).** New apps send files straight to storage. It needs the `Files`
+  mount of a fresh app's `app/site.blood` (it forwards `GET`, `HEAD`, `POST` and `PUT`, opens the
+  visit with `Visit.open_within(req, config, body_limit(req, config))` so a `PUT
+  /vein/files/disk/{token}` may carry 100 MiB while every other request keeps the 8 MiB limit, and
+  gates the disk `PUT` in `Site.Root.check_head` with `vein.storage.disk_upload_bytes`) and the
+  `vein/upload` script (`assets/vein/upload.js`, the import-map pin and the import in
+  `assets/application.js`). Then give a file input `data-direct-upload-url` with the value
+  `vein.storage.DIRECT_UPLOADS_PATH` (`/vein/files/direct_uploads`); the form submits the blob's
+  signed id and the server attaches it with `blob_from_signed`. A generated app allows 60 upload
+  targets per hour per client (429 with `Retry-After` past it; `UPLOAD_TARGETS_PER_HOUR` in
+  `app/site.blood`), and `Site.Root` takes at most 4 upload bodies at once per process (a fifth is
+  503 with `Retry-After: 1`). Set `web.trusted_proxies` in production: without it every client
+  shares one counter, and the memory cache counts per process.
+- **Channels (WP-34b).** `vein generate channel NAME` (full apps; refused in `--api` apps) writes
+  `app/channels/<name>.blood`, its test and a page module `assets/channels/<name>.js`, and registers
+  the channel in `app/channels.blood`. It needs the WebSocket endpoint (`/vein/cable/socket`, wire
+  protocol `vein-cable-v1`) and `vein_cable.js`, which come with a fresh app's `main.blood` and
+  `app/site.blood`; the generator prints the import-map pin and import line for the page module,
+  which you add by hand. Pages with a signed identity token connect; a page open for more than 12
+  hours must reload, because the token expires then. `vein_cable.js` reads the identity token from
+  `<meta name="vein-cable-token">` and, on every `subscribe` and `turbo:load`, reopens the socket at
+  once when the page's token differs (another user, or none after sign-out). Channels are deny by
+  default: a generated channel rejects a subscription without an identity (`"sign in first"`), and
+  a message does nothing until you write what it does; a message reaches `received` with the
+  stream its subscription was confirmed with, and a channel routes by that, never by client data. A
+  socket upgrade from another origin is refused (403); one identity may hold 8 sockets and
+  anonymous pages a quarter of `max_sockets` (past them: close 1013). A reverse proxy other than
+  kamal-proxy must forward the original `Host` header and WebSocket upgrades, or every upgrade is
+  refused. Limits per client address belong in the proxy: the app sees no client address.
+- **Authentication.** Needs the `main.blood` and `app/site.blood` of a fresh app. The first user:
+  `db seed` provides the key ring, so `User.register` works in `db/seeds.blood`.
+
+## Known limits in 0.4.0
+
+- Upload bodies are held in memory before the handler runs (0.0.23 has no body spooling); the bound
+  is the per-process cap of 4 concurrent disk-upload bodies in `Site.Root`, up to 100 MiB each.
+- `web.trusted_proxies` is not matched against the peer (upstream gives the app no address): with
+  any entry the app trusts `X-Forwarded-For` and `X-Forwarded-Proto` from every peer. Publish no
+  port of the container (Kamal publishes none for a proxied role); CIDR matching is planned.
+- Unattached blobs and stale `.tmp` files are not cleaned (WP-43); an upload target can be
+  requested 60 times an hour per client, each up to 100 MiB (6 GB an hour per client) until then.
+- Replies answered by the process root (`Site.Root`: the cable's stream and socket routes, upload
+  targets) write no access log; only a guard refusal is logged (through `finish_early`, masked).
+- The PostgreSQL job claim can exceed a concurrency limit in a narrow race (a key appearing between
+  the lock statement and the claim) and locks every open key (WP-3A, owner ruling D45).
+- A recurring job is pushed at most once per fire time, except after a push with an unknown outcome
+  (it failed after committing), which is retried and may run twice.
+- Signed stream names and 12-hour cable tokens cannot be revoked short of rotating the key; a
+  sign-out elsewhere does not close an open socket. Redis cable counters never expire: run Redis
+  with `maxmemory-policy noeviction`.
+- A recorded `Integrity` or `TooLarge` failed still is cleared only by `purge`; a `Timeout` is
+  retried after an hour. Tool children (`ffmpeg`, `pdftoppm`) have no memory limit of their own.
+- Previews, analysis and S3 retries block the single-threaded server for every other request of
+  the worker: make previews in a job and answer only recorded previews from a request.
+- Rate limits count per worker process.
+- PostgreSQL behaviour (the claim, `vein.cable.pg`, locks) is recorded SQL, not yet run against a
+  server (WP-3A).
+- A real S3 (MinIO) run was not done: the registry the image needs is not on the allowed list.
