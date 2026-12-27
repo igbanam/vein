@@ -651,7 +651,9 @@ Ready to file.
 - Blood 0.0.23, first-party `http` (`BoundServer.run_on_signals`, `LiveServerSignals.drain`,
   `bound_server_turn`).
 - Reproduction (2026-12-27, `examples/blog`, `./blog serve --addr 127.0.0.1 --port 3917`, then
-  `kill -INT <pid>`; the drain is Vein's `web.drain`, 5 s):
+  `kill -INT <pid>`; the drain was `vein.web.Config.drain`, 5 s; since WP-DRAIN a generated app
+  reads it from `web.drain_ms`, default 5000 and 1000 in development, so the waits below are the
+  drain set in the app):
 
   | Open at the signal | Exit after |
   |---|---|

@@ -38,9 +38,17 @@ the steps below by hand.
 
 - **Stopping.** A server, the worker parent, `jobs work`, `jobs schedule` and `jobs relay` each log
   `stopping` with the signal (`signal=SIGINT` or `SIGTERM`) when Ctrl-C or `SIGTERM` stops them: the
-  server says `stopping: finishing open requests for up to 5 s`, the worker parent `stopping the
+  server says `stopping: finishing open requests for up to 5 s` (1 s in a new app's development),
+  the worker parent `stopping the
   workers`. When `serve` returns cleanly it logs `stopped` with `drain_ms`, how long the stop took (a
   run that fails passes its error on without it).
+
+- **The drain is a setting.** `web.drain_ms` is how long a stopping server finishes the requests in
+  flight, in milliseconds (default 5000; 0 is no wait; at most ten minutes). A new app sets
+  `web.drain_ms = 1000` in `[development]` of `config/app.toml`, so a stop with a browser open takes
+  about a second (the server says `stopping: finishing open requests for up to 1 s`). Production
+  keeps 5 s; an app that changes it there changes `drain_timeout` in `config/deploy.yml` to match.
+  An older app adds the setting by hand (upgrade step 8).
 
 ## Upgrading an app made by 0.1.0–0.3.0
 
@@ -287,6 +295,29 @@ mail through `vein.mail.smtp.Delivery`: set `mail.smtp.host` (and `mail.smtp.por
 `mail.smtp.host` is set, each production delivery is logged and fails, and the job stays in `jobs
 failed`.
 
+### 8. The drain setting (optional, WP-DRAIN)
+
+A fresh app reads how long a stopping server finishes the requests in flight from the setting
+`web.drain_ms`, and its development section sets it to one second. To get the setting, in
+`main.blood` add to `Settings`
+
+```
+@config.Config(key: "web.drain_ms")
+pub drain_ms: u64 = 5000
+```
+
+and to the `vein.web.Config { … }` of `web_config` the line
+
+```
+drain: std.time.nanos(std.num.min(settings.drain_ms, 600_000) * 1_000_000),
+```
+
+(a fresh app writes the same thing as `drain: drain_time(settings.drain_ms),` with a small
+`drain_time` function and a `MOST_DRAIN_MS` constant). Then in `config/app.toml`, under
+`[development]`, add `web.drain_ms = 1000`. Without these an app keeps the 5 s drain everywhere. An
+app that sets `web.drain_ms` in `[production]` also changes `drain_timeout` in `config/deploy.yml`
+to match.
+
 ## Features that need a fresh app's files
 
 - **Direct uploads (WP-31b).** New apps send files straight to storage. It needs the `Files`
@@ -323,12 +354,14 @@ failed`.
 
 ## Known limits in 0.4.0
 
-- Stopping can take the whole drain. With a browser open, a stop waits the whole 5 s: upstream
-  counts a browser's spare sockets as open requests. A second Ctrl-C does not shorten it
-  (upstream reads no signal while draining; `plans/upstream.md`). `jobs work` says `stopping` only
-  when the job in hand ends (it reads signals between jobs). `vein dev` exits at once on Ctrl-C
-  while its server drains for up to 5 s in the background, still holding the port, and its
-  `stopping` and `stopped` records are not shown.
+- Stopping can take the whole drain. With a browser open, a stop waits the whole drain: upstream
+  counts a browser's spare sockets as open requests. That is 1 s in development in a new app
+  (`web.drain_ms = 1000`) and 5 s elsewhere, or in an app that has not added the setting. In
+  development a request that takes more than a second is cut when the server stops. A second
+  Ctrl-C does not shorten the drain (upstream reads no signal while draining; `plans/upstream.md`).
+  `jobs work` says `stopping` only when the job in hand ends (it reads signals between jobs).
+  `vein dev` exits at once on Ctrl-C while its server drains in the background (up to the drain
+  time), still holding the port, and its `stopping` and `stopped` records are not shown.
 - Upload bodies are held in memory before the handler runs (0.0.23 has no body spooling); the bound
   is the per-process cap of 4 concurrent disk-upload bodies in `Site.Root`, up to 100 MiB each.
 - `web.trusted_proxies` is not matched against the peer (upstream gives the app no address): with
@@ -366,4 +399,7 @@ failed`.
 - Rate limits count per worker process.
 - PostgreSQL behaviour (the claim, `vein.cable.pg`, locks) is recorded SQL, not yet run against a
   server (WP-3A).
-- A real S3 (MinIO) run was not done: the registry the image needs is not on the allowed list.
+- No run against a real S3 server was done: MinIO's images are no longer public on Docker Hub or
+  quay.io (`quay.io/minio/minio` answers 401 to an anonymous pull, 2026-12-27). A runner for the
+  eight checks, to be run by hand, is recorded in `plans/wp/WP-33.md`; only the retry rule was
+  exercised against a real socket (a closed port).

@@ -1015,6 +1015,8 @@ pub struct Config {
     pub query_budget: u64 = 1_000_000                // per-request query limit; small in development and test
     pub params: ParamLimits = ParamLimits {}         // parameter tree limits (ruling P50)
     pub drain: std.time.Duration = std.time.seconds(5)
+    // `drain` is how long a stopping server finishes the requests in flight. A generated app sets it
+    // from its setting `web.drain_ms` (contracts 22); `vein.web` itself reads no setting.
     /// The health probe's path (Kamal's `/up`). Matched exactly, it is exempt from the host guard
     /// and the TLS redirect and still answered with the security headers (ruling W3-26). As built
     /// (Task 16, ruling 39-up-exact): the request path as sent is compared byte for byte (the
@@ -1248,14 +1250,16 @@ cable's `PubSub` carries messages between processes.
 A stopping server says so (WP-STOP). `serve` provides a private `std.sys.Signals` layer
 (`StopNotice.Signals`) around `run_on_signals`; it delegates every operation and passes every
 answer on unchanged. The first signal it reads that is not `SIGHUP` is logged at `Info` on
-`vein.web.serve`: `stopping: finishing open requests for up to 5 s` (the drain: whole seconds, or
+`vein.web.serve`: `stopping: finishing open requests for up to <n> s` (the drain, `Config.drain`: 5 s by default,
+1 s in a generated app's development; whole seconds, or
 milliseconds when it is not a whole number of seconds; just `stopping` with a drain of 0), field
 `signal` (`SIGINT` or `SIGTERM`). When the server has returned, `Info` `stopped` with `drain_ms`,
 the time since that signal on the monotonic clock (0 when it returned without one). The worker
 parent logs `Info` `stopping the workers` with `signal` before it passes the signal on; each
 worker then logs its own two records. A second signal does not shorten the drain: upstream reads
 no signal while draining, and counts a connection that has sent no complete request as in flight
-(a browser's spare sockets), so with a browser open a stop waits the whole drain (`plans/upstream.md`).
+(a browser's spare sockets), so with a browser open a stop waits the whole drain (`plans/upstream.md`; which is why generated apps set a one-second
+drain in development, WP-DRAIN).
 `stopped` is logged only when the server returns cleanly: a run that fails (a failed bind, a
 failed signal read, a route conflict) passes its error on without it.
 
@@ -2729,15 +2733,18 @@ holds a master key; a test checks every deploy file of all four app kinds.
   folder is meant).
 - *`config/deploy.yml`.* A `web` role (no `cmd`: it runs the image's) and a `jobs` role (`cmd: ./<app>
   jobs work`); `proxy` with `ssl: true`, `app_port: 3000` and `healthcheck.path: /up`;
-  `drain_timeout: 5` (equal to `vein.web.Config.drain`; `vein.gen` repeats the number as
-  `DRAIN_SECONDS`); `env.clear` `VEIN_ENV`; `env.secret` `VEIN_MASTER_KEY`, and on PostgreSQL
+  `drain_timeout: 5` (equal to the default of the app's `web.drain_ms`, 5000; `vein.gen` repeats
+  the number as `DRAIN_SECONDS` and does not compute it from the setting: the comment above it and
+  the README say an app that sets `web.drain_ms` in `[production]` changes `drain_timeout` to
+  match); `env.clear` `VEIN_ENV`; `env.secret` `VEIN_MASTER_KEY`, and on PostgreSQL
   `<APP>_DATABASE__URL`; `volumes` `<app>_db:/app/db` (SQLite) and `<app>_storage:/app/storage`
   (full app).
 - *`.kamal/secrets`.* Committed, references only: `KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD`,
   `VEIN_MASTER_KEY=$(cat config/master.key)` and on PostgreSQL `<APP>_DATABASE__URL=$<APP>_DATABASE__URL`.
 - *`README.md`.* Develop, Secrets (including the `mail.smtp.*` keys; the password belongs in the
   credentials), Deploy (the steps, what `serve --prepare` does on the database, the exact-path
-  health probe, the 5-second drain, the folders the app can write), Time zones (`UTC` is answered
+  health probe, the 5-second drain and the setting that changes it (`web.drain_ms`, with
+  `drain_timeout` to match), the folders the app can write), Time zones (`UTC` is answered
   by `Zones.System`; a symbolic-link zone name such as `US/Eastern` is refused upstream), and the
   unaudited-cryptography notice. Its kamal-proxy notes: `web.trusted_proxies` is not matched
   against the connection (only kamal-proxy may reach the container's port; publish none); the
@@ -2748,7 +2755,15 @@ holds a master key; a test checks every deploy file of all four app kinds.
   layer overwrite the header (ruling 39-trusted-doc, amended).
 - *`config/app.toml`* `[production]` (written by `config_files.blood`): `web.trusted_proxies =
   ["172.16.0.0/12"]`, with a comment that the list is not matched against the peer, and the
-  `mail.smtp.{host,port,implicit_tls,username}` keys commented out.
+  `mail.smtp.{host,port,implicit_tls,username}` keys commented out. `[development]` sets
+  `web.drain_ms = 1000` (with a comment saying why: a browser's spare connections hold a stop for
+  the whole drain); no other section sets it, so `[test]` and `[production]` drain for 5 s.
+- *The drain setting (WP-DRAIN).* `Settings` has `drain_ms: u64 = 5000` at the key
+  `web.drain_ms`, and `web_config` sets `vein.web.Config.drain` from it through `priv fn
+  drain_time(ms: u64) -> std.time.Duration`: a value above `MOST_DRAIN_MS` (600 000, ten minutes)
+  is read as ten minutes, 0 is no drain, and a value that is not a `u64` fails the settings at
+  start like any other. Full and `--api` apps, both databases. The example follows
+  (`examples/blog`).
 - *Tests.* `master key` checks treat a value starting with `$` as a reference (`assigns_master_key`)
   and a second check (`holds_key_shape`, 64 hex digits) runs over every deploy file.
 - The three `--api` digests were re-recorded (deploy files and `[production]`).
@@ -2915,6 +2930,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `std`, `std.text`, `std.hash`, `std.sys`, `sql.pg` (wave 3 final review fix wave, the P48 tail) | The types `std.Map`, `std.Vec` and `std.bytes.of_str` (inventory) are named too. `vein.storage`: `std.Map.get_view` (`Blobs.Memory.get_range` copies only the range); in its tests `std.hash.crc32`, `std.Vec.set`, `std.sys.Clock.Test` (layer) and `std.sys.Clock.Test.advance`. `vein.gen` (generated apps and their tests): `std.Vec.retain` (the upload-slot list in `Site.Root`), `sql.pg.Pool.open_url` and `close` (a PostgreSQL app's own cable pool), `std.text.find_from` and `std.text.from_utf8_lossy` (tests; `vein-upstream` probes use the latter too). `vein-accept`: `std.text.get_view`. `veincli` tests: `std.sys.Stdio.Capture`. Not tracked (everyday std named by the cable part: `std.Map.retain`, `keys_view`, `std.num.min`); `http.Exchange.on_send`, `on_close` and `check_head` and the `http.RequestMeta` fields `request_id` and `start_ns` belong to the listed `http.Exchange` and `RequestMeta` |
 | service operations (wave 3 exit) | Named by the inventory because the baseline cannot record them (printed without `pub`): `std.sys.Net.send_from` and `close` (user `vein.cable`; `recv_upto` and `set_nonblocking` are named above), `http.Exchange.on_send` and `on_upgrade` (the generated apps' `Site.Root`), `http.ClientStubCtrl.request_count` (`vein.storage.s3` tests), `std.sys.Clock.TestControl.advance` (generated tests; `TestControl` itself is a `pub` service and is in the baseline) |
 | `std.sys`, `std.os` (wave 3 checkpoint fix, WP-STOP, the P48 tail) | New users of listed symbols: `vein.web` (`serve`'s stop notice and its tests): `std.os.BorrowedFd` (the stop notice layer's `poll_fd`), `std.sys.Clock.Test` (layer), `std.sys.Clock.Test.advance` and the new `std.sys.Clock.Test.set_step` (`pub fn std.sys.Clock.Test.set_step(d: std.time.Duration) needs { std.sys.Clock.TestControl }`); `vein.job` (the worker's stopping record): `std.sys.Signal.number` |
+| `std.time`, `config` (wave 3 checkpoint fix, WP-DRAIN, the P48 tail) | `std.time.nanos` gains the user `vein.gen` (the generated `main.blood`'s `drain_time`; `examples/blog` writes the same). New: `std.time.millis` (`pub fn std.time.millis(n: i64) -> std.time.Duration`; user `blog`, in a test only) and `config.Snapshot.decode` (`pub fn Snapshot.decode<C: Config>(s: Snapshot) -> C from {} fails { Error }`; users `vein.gen`, which writes the call into every app's `main.blood`, and `blog`). `std.num.min` is a numeric helper and is not tracked |
 | `schedule`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 

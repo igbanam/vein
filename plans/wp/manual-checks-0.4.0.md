@@ -266,11 +266,14 @@ A stop must not look like a hang. Messages below are exact; the time stamps diff
 
 1. With the server of section 0 step 6 running (`./blog serve --addr 127.0.0.1 --port 3000`) and a
    browser tab open on `http://localhost:3000/posts`, press Ctrl-C once. Expected at once:
-   `INFO  vein.web.serve: stopping: finishing open requests for up to 5 s signal=SIGINT`. Then,
-   within about 5 seconds, `INFO  vein.web.serve: stopped drain_ms=…` (about 5000 when the browser
-   holds a spare socket) and the prompt. The wait is upstream's drain (it counts a browser's spare
-   sockets as open requests); pressing Ctrl-C again changes nothing: no new line, the same wait
-   (`plans/upstream.md`).
+   `INFO  vein.web.serve: stopping: finishing open requests for up to 1 s signal=SIGINT`. Then,
+   within about 1 second, `INFO  vein.web.serve: stopped drain_ms=…` (about 1000 when the browser
+   holds a spare socket) and the prompt. The 1 s is `web.drain_ms = 1000` in `[development]` of
+   `config/app.toml`; remove that line and the same check says `up to 5 s` and waits about 5000
+   (the default). The wait is upstream's drain (it counts a browser's spare sockets as open
+   requests); pressing Ctrl-C again changes nothing: no new line, the same wait
+   (`plans/upstream.md`). A production check, if wanted: `VEIN_ENV=production ./blog serve --addr
+   127.0.0.1 --port 3000` (it needs `vein assets build` first) says `up to 5 s`.
 2. With no browser tab open (close it, or stop before opening one) both lines appear together,
    the second with `drain_ms=0`.
 3. In `examples/blog`, `./blog jobs schedule`, then Ctrl-C: one record,
