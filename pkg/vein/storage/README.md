@@ -44,7 +44,11 @@ serves a file by signed path. The contract is section 19 of
   frame at one second, a PDF's first page. The still is stored once; `purge(blob)` removes it
   and every preview. A still that failed `Integrity`, `TooLarge` or `Timeout` is recorded as
   failed (a variant record of the blob naming itself), and later previews fail the same way
-  without running the tool again; `purge(blob)` clears it. An `Unavailable` tool is not
+  without running the tool again; `purge(blob)` clears it. A recorded `Timeout` is honoured for
+  one hour: after that the next `preview` runs the tool again and the outcome replaces the
+  record (a still removes it), so a timeout under temporary load does not disable the preview
+  for good and a file that truly hangs costs one 30-second run an hour. `Integrity` and
+  `TooLarge` stay until `purge`: the same bytes fail the same way. An `Unavailable` tool is not
   recorded.
 - `analyze(blob)` answers `Metadata { width, height, duration_ms }` (zero is unknown). An image
   is read from its first 1 MiB with no tool; a video or PDF goes to `Previewer`; any other type

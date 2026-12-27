@@ -18,7 +18,26 @@ Base: trunk `wave-3` at 7129930. Branch `w3/fw-storage`. Files: `pkg/vein/storag
   `Blobs.Memory.get_range` reads only the range; `vein_upload.js` refuses a file over 100 MiB
   before hashing (`vein:upload:error`); doc: tool children have no memory limit. (lead)
 
+- Ruling: S3-expiry — a recorded `Timeout` failure is honoured for one hour from its `created_at`;
+  after that `preview` runs the tool again and replaces the record with the new outcome (a success
+  removes the failure record). `Integrity` and `TooLarge` records stay until `purge` (the same
+  bytes fail the same way) — a timeout under temporary load must not disable a blob's preview
+  forever — cost if wrong: a truly hanging video costs one 30 s tool run per hour. (lead)
+  This replaces the implementer ruling below that nothing but `purge` clears a failure record,
+  for `Timeout` only.
+
 ## Implementer rulings
+
+- Ruling (S3-expiry follow-up): the hour is `now - created_at < 3,600 s` on `std.sys.Clock.wall()`;
+  exactly one hour old has lapsed, and a record dated after now (a clock set back) stands — the
+  safe side is not running the tool — cost if wrong: a record from a clock far ahead sticks until
+  that time plus an hour, or `purge`.
+- Ruling (S3-expiry follow-up): after a lapsed `Timeout`, a new recorded failure deletes the old
+  row and inserts the new one (two statements, best effort, no transaction); an outcome that is
+  not recorded (`Unavailable`, a source-read failure) leaves the lapsed row, which no longer
+  stands, so the next request tries again; a success deletes the row after the still is recorded
+  — cost if wrong: two requests racing past a lapsed record both run the tool once (as two first
+  requests already do), and a failed delete leaves a row that is never honoured again.
 
 - Ruling: a failed still is a row of `vein_variant_records` whose `variant_id` is its own
   `blob_id`, digest text `preview:still:failed:<integrity|too_large|timeout>` (plain text, not a

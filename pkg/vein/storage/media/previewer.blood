@@ -62,8 +62,11 @@ pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error 
 ///
 /// A still `Previewer` refused (`Integrity`), found too large (`TooLarge`) or gave up on
 /// (`Timeout`) is recorded as failed, and every later `preview` of `blob` fails the same way
-/// without asking `Previewer` again; `purge(blob)` clears the record with the blob. An
-/// `Unavailable` tool is not recorded, so installing it lets the next request try.
+/// without asking `Previewer` again; `purge(blob)` clears the record with the blob. A recorded
+/// `Timeout` is honoured for one hour: after that the next `preview` asks `Previewer` again and
+/// the outcome replaces the record (a truly hanging file costs one 30-second tool run an hour).
+/// `Integrity` and `TooLarge` stay until `purge`. An `Unavailable` tool is not recorded, so
+/// installing it lets the next request try.
 ///
 /// Cost: making a still runs a tool for up to 30 seconds (`Previewer.Tools`), and reading a blob
 /// from S3 may retry; both block the calling thread, which on the serving reactor is every other
@@ -81,24 +84,39 @@ pub fn preview(blob: Blob, spec: Variant) -> Blob
     keep_variant(blob.id, digest, shaped)?
 }
 
-/// The digest text of the failure recorded for `blob_id`'s still, if one is: a variant record
-/// whose variant is the blob itself.
-priv fn failed_still(blob_id: i64) -> Option<str> needs { sql.Db } fails { Error } {
-    let found = select_failed_still_sql(blob_id).query_opt<FailedStill>() catch { e => fail .Database(e) }
-    match found {
-        .Some(row) => .Some(row.digest),
-        .None => .None,
-    }
+/// The failure recorded for `blob_id`'s still, if one is: a variant record whose variant is the
+/// blob itself.
+priv fn failed_still(blob_id: i64) -> Option<FailedStill> needs { sql.Db } fails { Error } {
+    select_failed_still_sql(blob_id).query_opt<FailedStill>() catch { e => fail .Database(e) }
 }
 
-/// The digest `select_failed_still_sql` answers.
+/// A recorded failure: its digest text (`preview:still:failed:<class>`) and when it was recorded,
+/// in nanoseconds since the Unix epoch.
 @derive(sql.Row)
 priv struct FailedStill {
     priv digest: str
+    priv created_at: i64
 }
 
 priv fn select_failed_still_sql(blob_id: i64) -> sql.Query {
-    sql"SELECT digest FROM vein_variant_records WHERE blob_id = $blob_id AND variant_id = $blob_id ORDER BY id LIMIT 1"
+    sql"SELECT digest, created_at FROM vein_variant_records WHERE blob_id = $blob_id AND variant_id = $blob_id ORDER BY id LIMIT 1"
+}
+
+/// Every failure record of `blob_id`'s still.
+priv fn delete_failed_still_sql(blob_id: i64) -> sql.Query {
+    sql"DELETE FROM vein_variant_records WHERE blob_id = $blob_id AND variant_id = $blob_id"
+}
+
+/// How long a recorded `Timeout` is honoured, from its `created_at`: one hour, in nanoseconds.
+priv const TIMEOUT_HONOURED_NS: i64 = 3_600_000_000_000
+
+/// Whether `failure` still stands at `now_ns`: a `Timeout` for one hour from when it was
+/// recorded (a record from the future stands), every other class always.
+priv fn failure_stands(failure: FailedStill, now_ns: i64) -> bool {
+    if failure.digest != "${FAILED_STILL}timeout" {
+        return true
+    }
+    now_ns < failure.created_at || now_ns - failure.created_at < TIMEOUT_HONOURED_NS
 }
 
 /// The digest a preview of `spec` is recorded under.
@@ -113,14 +131,27 @@ priv fn preview_digest(spec: Variant) -> str {
 /// later requests fail the same way without asking `Previewer` (final review S3). `Unavailable`
 /// (a tool missing or killed) and a failure to read the bytes are not recorded: installing the
 /// tool, or the backend coming back, lets the next request try again. `purge(blob)` removes the
-/// record; nothing else does.
+/// record.
+///
+/// A recorded `Timeout` stands for one hour from its `created_at` (ruling S3-expiry: a timeout
+/// under temporary load must not disable the preview for good). After that the tool runs again
+/// and its outcome replaces the record: a still removes it, a recorded failure takes its place
+/// with a new `created_at`, and an outcome that is not recorded leaves the old record, which no
+/// longer stands. `Integrity` and `TooLarge` stand until `purge` (the same bytes fail the same
+/// way).
 priv fn preview_still(blob: Blob) -> Blob needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
     let digest = digest_of("preview:still")
     if recorded_variant(blob.id, digest)? is .Some(found) {
         return found
     }
-    if failed_still(blob.id)? is .Some(failure) {
-        fail recorded_failure(failure)
+    let lapsed = match failed_still(blob.id)? {
+        .Some(failure) => {
+            if failure_stands(failure, std.sys.Clock.wall().ns) {
+                fail recorded_failure(failure.digest)
+            }
+            true
+        },
+        .None => false,
     }
     let source = Blobs.get(blob.key)?
     let png = match try Previewer.still(source, blob.content_type) {
@@ -129,13 +160,26 @@ priv fn preview_still(blob: Blob) -> Blob needs { Blobs, Previewer, sql.Db, std.
             if failure_class(e) is .Some(class) {
                 // Best effort: when the record cannot be written, the next request runs the tool
                 // again; the tool's own failure is still the one reported.
+                if lapsed {
+                    let _ = failure_forgotten(blob.id)
+                }
                 let _ = failure_recorded(blob.id, class)
             }
             fail e
         },
     }
     let made = store(variant_filename(blob.filename, .Png), "image/png", png)?
-    keep_variant(blob.id, digest, made)?
+    let kept = keep_variant(blob.id, digest, made)?
+    if lapsed {
+        // Best effort: a lapsed record left behind is never read again, the still is found first.
+        let _ = failure_forgotten(blob.id)
+    }
+    kept
+}
+
+/// Deletes the failure record of `blob_id`'s still; answers whether the statement worked.
+priv fn failure_forgotten(blob_id: i64) -> bool needs { sql.Db } {
+    (try delete_failed_still_sql(blob_id).exec()).is_ok()
 }
 
 /// The prefix of a failed still's digest text.
