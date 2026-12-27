@@ -141,3 +141,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - The owner: the manual checks are done, and MinIO may be used. The S3 run went against MinIO built from source (`github.com/minio/minio` at `7aac2a2c5b7c`, `CGO_ENABLED=0`, loopback, ruling minio-5): checks 1 to 8 pass, no defect, no code change; the runner and the steps to repeat it are in `plans/wp/WP-33.md`. STATE §6 item 12 is DONE. AWS S3 itself is unverified (release notes, known limits).
 - Release candidate: `wave-3` at a1e3c18 is verified green with the head pinned (5459/5459, the example's 210/210, lint 0, pending 0, probes, fuzz for gen and apps, scrubbed release 2680 passed with 60 fuzz tests refused, gate 8 26/26). The commits after it change documents only; the lead re-runs check, lint, `vein_check` and the S3 package's tests on the final head.
 - Next, by the lead on the owner's go-ahead (STATE §6 item 14): merge `wave-3` into `release` (`--no-ff`), tag `v0.4.0` on that merge commit, push the branch and the tag, run the published acceptance, build `vein` from the README recipe. Then the Blood 0.0.24 upgrade wave.
+
+## 2026-12-27 — v0.4.0 released
+
+- `wave-3` merged into `release` at 266890e, `v0.4.0` tagged on it, both pushed; published acceptance 26/26 from GitHub; the README recipe (with `tag: "v0.4.0"`) built `vein 0.4.0`. STATE §6 item 14 is DONE.
+- A miss found by the last step: the README at the tag still names `v0.3.0`. It is corrected on `release` in a commit after the tag; the tag is not moved. Open for the owner (STATE §6 item 15): leave it, or cut `v0.4.1`. The site's recipe (another session's branch) still pins `v0.3.0`.
+- Left to do: remove the `wave-3` worktree and branch once the owner's untracked `examples/vlog` there is moved; delete the SDD workspace. Next wave: the Blood 0.0.24 upgrade.
