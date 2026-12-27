@@ -228,8 +228,10 @@ Window C: a private window, not signed in.
 The generated `config/ci.toml` runs `["vein", "check"]` and `["vein", "test"]`; an older
 `run = "vein check"` string is refused by `vein ci`.
 
-1. In an empty folder: `/tmp/vein-0.4.0/vein new ciapp` (use a `BLOOD_DB` of its own outside the
-   checkout; the repository's pin is used), `cd ciapp`.
+1. In an empty folder: `/tmp/vein-0.4.0/vein new ciapp --vein-path <absolute path of this
+   repository>` (as in section 0 step 2: before the tag is published a plain `vein new` would ask
+   GitHub for `v0.4.0` and fail to lock; use a `BLOOD_DB` of its own outside the checkout),
+   `cd ciapp`. After the tag is pushed, a plain `vein new ciapp` must work too.
 2. `PATH=/tmp/vein-0.4.0:$PATH /tmp/vein-0.4.0/vein ci`. Expected: `check … ok` and `test … ok`
    lines, exit 0. Delete the folder afterwards.
 3. In `examples/blog`: the same command passes (the blog's own `ci.toml` is the array form).
@@ -240,7 +242,9 @@ Optional, needs a host you can throw away. It is the one check that would have c
 `builder.context` (Kamal built from a Git clone that lacked the git-ignored `gen/` and
 `public/assets/`).
 
-1. In a fresh app from `vein new` (step 11): `vein build`, set `servers`, `registry` and
+1. Run this one after `v0.4.0` is pushed (the image fetches Vein from GitHub at the app's tag, so
+   an app made with `--vein-path` cannot build in Docker). In a fresh app from a plain
+   `vein new` : `vein build`, set `servers`, `registry` and
    `proxy.host` in `config/deploy.yml`, put the master key into `.kamal/secrets`'s source, commit
    the app in a local repository.
 2. `kamal setup`. Expected: the image builds from the app folder (no "gen/ not found" or missing

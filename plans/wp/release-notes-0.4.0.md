@@ -145,7 +145,9 @@ has only some of them.
 
 - Work as they are: `controller`, `migration`, and `model` and `scaffold` — their one edit at
   `// vein:models` (the model's `check_times` line in `db check`) is optional now and is skipped
-  with a note naming the line to add by hand.
+  with a note naming the line to add by hand. The `// vein:jobs` and `// vein:job-arms` anchors in
+  `app/jobs.blood` are already in apps made by 0.1.0 to 0.3.0; `vein generate job` still needs the
+  new `run_job` signature of step 3 to compile.
 - Need an anchor, each on its own line, indented as the list around it:
   - `// vein:services` in `main.blood`'s `AppServices` bundle (the services a generator adds:
     `vein.mail.Delivery`, `PasswordResets`);
@@ -154,8 +156,7 @@ has only some of them.
   - `// vein:previews` in `app/mailers/previews.blood`, after the previews list (a mailer adds its
     previews there);
   - `// vein:channels` and `// vein:channel-arms` in `app/channels.blood` (the channel names, and
-    the `match` arms that route a message to a channel);
-  - `// vein:jobs` and `// vein:job-arms` in `app/jobs.blood` (a job's variant and its arm).
+    the `match` arms that route a message to a channel).
 - Live updates, files, channels and authentication also change `main.blood` and `app/site.blood`
   (the `Site.Web`, `Site.Root` and `Site.Tick` layers, the `Files` mount, the cable, the
   `Previewer` and `Blobs` providers): take both files from a freshly generated app and move your
@@ -202,7 +203,7 @@ you edited.) Then:
   plain HTTP for the container's address (exact path only).
 - `config/ci.toml`: `vein ci` reads `run = ["vein", "check"]` arrays. An app generated before
   0.4.0 has `run = "vein check"` strings, which `vein ci` refuses; change them to arrays.
-- PostgreSQL full apps made before 0.4.0 provide `vein.cable.PubSub.Db`, which skips events when
+- A PostgreSQL app that uses the cable with `vein.cable.PubSub.Db` can skip events when
   they arrive out of order; switch to `vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool)`
   over a pool of its own, as a freshly generated PostgreSQL app does.
 - `db seed` of an older app keeps its old `seed()` (no key ring) until you change it: the new
@@ -322,10 +323,24 @@ failed`.
   port of the container (Kamal publishes none for a proxied role); CIDR matching is planned.
 - Unattached blobs and stale `.tmp` files are not cleaned (WP-43); an upload target can be
   requested 60 times an hour per client, each up to 100 MiB (6 GB an hour per client) until then.
-- Replies answered by the process root (`Site.Root`: the cable's stream and socket routes, upload
-  targets) write no access log; only a guard refusal is logged (through `finish_early`, masked).
+- Replies the process root answers itself (`Site.Root`: the cable's stream and socket replies, and
+  the disk-upload route's refusals before the body: 404, 422, 503) write no access log; only a
+  guard refusal is logged (through `finish_early`, masked). Requests for an upload target go
+  through `Site.Web` and are logged.
+- One holder of a valid upload token can occupy all 4 upload slots with slow or aborted uploads for
+  up to two minutes at a time (a target stays valid for an hour); require sign-in for upload
+  targets, as the example app does.
+- The cable: past 64 listened topics the SSE pump reads each topic only every few ticks, so live
+  latency grows; SSE topics and socket streams share one `PubSub` namespace; a close frame after a
+  partial write can arrive as 1006; `vein.cable.pg` publishing inside your own transaction holds
+  its per-topic lock until you commit; a retried 100th publish can store a message twice.
+- A generated PostgreSQL app opens the cable's pool with default size and timeouts; while
+  PostgreSQL is down, one listen attempt per back-off window (5 s doubling to 60 s) can wait inside
+  the server tick for the connect timeout (WP-3A sets a pool of one with a short timeout).
+- `db seed` and `db reset` now open the key ring, so they need `config/master.key` (or
+  `VEIN_MASTER_KEY`) and the credentials file, also in CI.
 - The PostgreSQL job claim can exceed a concurrency limit in a narrow race (a key appearing between
-  the lock statement and the claim) and locks every open key (WP-3A, owner ruling D45).
+  the lock statement and the claim) and locks every open key (WP-3A, lead ruling D45).
 - A recurring job is pushed at most once per fire time, except after a push with an unknown outcome
   (it failed after committing), which is retried and may run twice.
 - Signed stream names and 12-hour cable tokens cannot be revoked short of rotating the key; a
