@@ -399,7 +399,12 @@ to match.
 - Rate limits count per worker process.
 - PostgreSQL behaviour (the claim, `vein.cable.pg`, locks) is recorded SQL, not yet run against a
   server (WP-3A).
-- No run against a real S3 server was done: MinIO's images are no longer public on Docker Hub or
-  quay.io (`quay.io/minio/minio` answers 401 to an anonymous pull, 2026-12-27). A runner for the
-  eight checks, to be run by hand, is recorded in `plans/wp/WP-33.md`; only the retry rule was
-  exercised against a real socket (a closed port).
+- `vein.storage.s3` has been run against one real S3 server, not against AWS S3 itself: MinIO
+  built from source (commit `7aac2a2c5b7c`, 2026-02-12; its images are no longer public), on
+  loopback, path style over HTTP. Stores, reads, ranged reads, `exists`, `remove`, the error
+  mapping (missing key, missing bucket, wrong credentials), presigned downloads (signed type and
+  disposition, refused when changed or expired), presigned direct uploads (length, type and
+  checksum pinned) and the retry on refused connections behaved as documented; no defect was
+  found. Not yet checked: virtual-hosted addressing with TLS, a region other than `us-east-1`,
+  policies other than the root user's, bucket CORS with a real browser's direct upload, and the
+  retry on 5xx replies and timeouts. The run is repeatable by hand (`plans/wp/WP-33.md`).
