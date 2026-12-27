@@ -106,7 +106,13 @@ Run every command from the repository root (or any folder under it), with
    text, in `AGENTS.md` (Invariants),
    `plans/wp/briefs/COMMON.md:17` (and its line 19) and work-packages section 9 (its first
    line, and line 30 of that document); change them in the same commit. The tool's tests read
-   the pin from `workspace.blood`. The spikes under `tools/vein-upstream/spikes/` pin the
+   the pin from `workspace.blood`. The pin is `0.0.25` since wave 3b (2026-12-27); from that
+   release a `blood` refuses a checkout pinned below 0.0.24, so the pin moves in the first commit
+   of the port's branch, before `blood pkg update`, and the commands before and after it run from
+   the old and the new toolchain's own folder (`~/.blood/toolchains/v<version>` first on `PATH`).
+   The acceptance tool's host and adapters packages pin it too (`HOST_TOOLCHAIN` in
+   `tools/vein-accept/steps.blood`), as do the generated and the example's `Dockerfile`. The
+   spikes under `tools/vein-upstream/spikes/` pin the
    toolchain they were measured on and are left as they are.
 
    Re-check, at every upgrade, two things no table covers: `vein check`'s `ok: 0 lint findings`
@@ -120,7 +126,7 @@ Run every command from the repository root (or any folder under it), with
    Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
 
    - **Who mints `html` types.** For `html` itself and for each approved first-party package
-     that depends on `html` (at 0.0.23: `md`, `http`), run, in a project pinned to `<new>`,
+     that depends on `html` (at 0.0.25: `md`, `http`), run, in a project pinned to `<new>`,
      `blood map '<pkg>.*' --sig | grep 'html\.'` and review every hit, not only return types
      (`-> html.` misses a sealed value reached through a parameter, a field or a trait). A new
      item that mints or carries markup is a new row of the minting table in contracts 5
@@ -140,8 +146,8 @@ Run every command from the repository root (or any folder under it), with
    passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
    (for example `<tmp>/stores/<name>` beside `<tmp>/apps/<name>`), so removing the temporary
    folder frees it. Never a folder inside the checkout or inside the workspace it builds (0.0.23
-   refuses `BLOOD_DB` there, though `--db` is accepted), and never the default store: on 0.0.23
-   default stores under `<cache>/v1/ws/` are never freed. Check `ls ~/.cache/blood/v1/ws | wc -l`
+   and 0.0.25 refuse `BLOOD_DB` there, though `--db` is accepted), and never the default store:
+   default stores under `<cache>/v1/ws/` are never freed (measured on 0.0.23). Check `ls ~/.cache/blood/v1/ws | wc -l`
    before and after a gate run; it must not grow.
 7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
    `plans/upstream/baseline-<new>.json` (the command runs under the workspace pin unless

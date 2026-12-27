@@ -14,9 +14,11 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
   for you.
 - Your WP note `plans/wp/<WP>.md` is your own spec: what you read, every decision you took, and
   anything you deliberately left out and why.
-- Toolchain: Blood 0.0.23 (pinned in `workspace.blood`).
+- Toolchain: Blood 0.0.25 (pinned in `workspace.blood`). Run it from its own folder, first on
+  `PATH`: see "Wave 3b conventions" at the end of this file, which replaces the wave 3 line
+  "0.0.23 first on PATH".
 - **The release is the reference.** Check an upstream API with `blood show` or `blood map` in a
-  project pinned to 0.0.23. The Blood checkout is on another commit and may show APIs that do
+  project pinned to 0.0.25. The Blood checkout is on another commit and may show APIs that do
   not exist in the release.
 
 ## Isolation (your own of everything)
@@ -34,9 +36,10 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Temporary workspaces (rulings U3, U11): a tool or test that starts `blood` in a temporary folder
   passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
   (`<tmp>/stores/<name>` beside `<tmp>/apps/<name>`). Never a folder inside the checkout or the
-  workspace it builds (0.0.23 refuses `BLOOD_DB` there), never the default store: on 0.0.23
-  default stores under `~/.cache/blood/v1/ws/` are never freed. A scratch app you make by hand
-  gets its own store the same way and is deleted after. `ls ~/.cache/blood/v1/ws | wc -l` must
+  workspace it builds (0.0.23 and 0.0.25 refuse `BLOOD_DB` there; re-tried on 0.0.25 in wave
+  3b), never the default store: default stores under `~/.cache/blood/v1/ws/` are never freed
+  (measured on 0.0.23; nothing in 0.0.24's or 0.0.25's notes changes it). A scratch app you make
+  by hand gets its own store the same way and is deleted after. `ls ~/.cache/blood/v1/ws | wc -l` must
   not grow over a gate run.
 - Package tests use loopback HTTP (`http.call`), in-memory SQLite and in-memory file systems. No
   package test opens a port, a shared database or the network.
@@ -162,7 +165,7 @@ concerns`.
 ## Wave 3 conventions
 
 - `<trunk>` is `wave-3` (in `../vein.worktrees/wave-3`) and `<prefix>` is `w3`: `git worktree add ../vein.worktrees/<slug> -b w3/<slug> wave-3`, where `<slug>` is the task's WP id and part (`wp-34a`, `wp-31b`, `wp-03c`). The lead merges `--no-ff` and removes the worktree and branch at merge. The plan is `docs/superpowers/plans/2026-12-26-vein-wave-3.md`; the lead gives you your task's text.
-- **0.0.23 first on PATH (U15).** Begin every shell command with `export PATH=$HOME/.blood/toolchains/v0.0.23:$PATH;` and confirm `blood --version` prints 0.0.23 once. Never change the machine's default toolchain; another session flips it.
+- **0.0.23 first on PATH (U15).** Wave 3 began every shell command with `export PATH=$HOME/.blood/toolchains/v0.0.23:$PATH;` and confirmed `blood --version` printed 0.0.23 once. From wave 3b the folder is `v0.0.25` ("Wave 3b conventions" below). Never change the machine's default toolchain; another session flips it.
 - **Stores.** Every `blood` command except `blood pkg fetch` takes `--db <worktree>/.blood/store` right after the verb. A scratch package or temporary workspace sets `BLOOD_DB` inside its own temporary folder, never inside the checkout (U3, U11). Record `ls ~/.cache/blood/v1/ws | wc -l` before and after your gate run; it must not grow.
 - **Rulings.** The seam changes of this wave are W3-1 to W3-32 (W3-17 and W3-28 applied by Task 13, since spike S12 passed; W3-31 not applied), and the pre-flight rulings PF-0 to PF-28 override the plan's task text (ledger, `## Wave 3 (lead)`). Your own rulings go in your note `plans/wp/<WP>.md` (parts: `plans/wp/WP-30a.md` and so on) as `Ruling: what — why — cost if wrong`. Do not edit `plans/wp/ledger.md`, `plans/STATUS.md` or `plans/wp/STATE.md`.
 - **Pending markers** use the map's WP id: `// pending: WP-31` for WP-31b's code, `// pending: WP-34` for WP-34a's (the 63 markers Task 1b left are listed in the ledger).
@@ -177,3 +180,15 @@ concerns`.
 - **Upstream symbols** (P48): name any symbol `tools/vein-upstream/symbols.blood` does not list under "Upstream symbols" in your report. Reviewers also run `blood map '<pkg>.*' --sig | grep -- '-> html\.'` for every first-party package a task adds (H18).
 - **Gates.** Gates 1 to 7 for your package, then `blood check`, `blood lint pkg apps tools examples` (0 findings), `blood run vein_check.main` (exit 0; report the `pending:` count) and `blood run vein_upstream.main -- probes`. Gate 8 is the trunk verifier's.
 - **Models** (D10): implementers and fix rounds that change product code on `claude-agent/opus`; reviewers on `claude-agent/sonnet`; small re-reviews, verifiers and bookkeeping on `claude-agent/haiku`; the final whole-branch review on `claude-agent/fable`. At most three strong sessions at once, fix rounds included. A second, security-focused reviewer for Tasks 2, 3, 5, 7, 9, 12, 13, 15, 16 and 19.
+
+## Wave 3b conventions
+
+Wave 3b moved the pin from Blood 0.0.23 to 0.0.25 (0.0.24 is skipped). Everything in "Wave 3
+conventions" still holds, except its toolchain line, which this section replaces.
+
+- `<trunk>` is `wave-3b` (in `../vein.worktrees/wave-3b`) and `<prefix>` is `w3b`. The plan is `docs/superpowers/plans/2026-12-27-vein-wave-3b-blood-0.0.25.md`; the rulings are B1 to B18 (ledger, `## Wave 3b (Blood 0.0.25 upgrade, lead)`), and the port's brief is `plans/wp/briefs/UPGRADE-0.0.25-port.md`.
+- **0.0.25 first on PATH.** Begin every shell command with `export PATH=$HOME/.blood/toolchains/v0.0.25:$PATH;` and confirm `blood --version` prints `blood 0.0.25 (store vintage #e480e909)` once. Never change the machine's default toolchain (`blood toolchain use` is forbidden); another session flips it.
+- **A 0.0.25 `blood` refuses a folder pinned below 0.0.24 (ruling B11).** Every verb answers `blood: ./workspace.blood pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24; raise the pin, or set BLOOD_TOOLCHAIN=0.0.23 (or BLOOD_TOOLCHAIN=local) if you trust this checkout` and exits 2 (a standalone package says `./package.blood`). So a checkout or worktree still on the old pin (an older branch, the spikes under `tools/vein-upstream/spikes/`, an app made by v0.4.0) needs `BLOOD_TOOLCHAIN=0.0.23` exported, or `~/.blood/toolchains/v0.0.23` first on `PATH`. A 0.0.23 `blood` cannot build a checkout pinned 0.0.25 either: use the folder that matches the pin.
+- **A program that starts `blood`** (`vein`, `vein_accept`, `vein_upstream`) gets the binary found on `PATH`, whatever `BLOOD_TOOLCHAIN` says (U8, still true on 0.0.25): one more reason for the matching folder to be first.
+- **Stores.** As wave 3. The store format is new in 0.0.25 (the first command in a worktree rebuilds its store; that first build is cold).
+- **Generated apps** pin `toolchain: "0.0.25"` and Vein's packages at `tag: "v0.5.0"` (`vein.gen.VEIN_TOOLCHAIN`, `VEIN_VERSION`; ruling B1). Nothing is kept for apps still pinned 0.0.23 (B6).

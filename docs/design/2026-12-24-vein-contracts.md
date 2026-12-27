@@ -109,7 +109,7 @@ the first-party dependency `toml` (approved list, no capabilities) for `recurrin
 `config/recurring.toml` is read by a pure parser in `vein.job`. `tools/vein-check/table.blood` and
 `pkg/vein/gen/graph.blood` hold the same rows.
 
-`html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.23 manifest is
+`html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.25 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
 first-party dependency of every row that names `html.Html` or another `html` symbol:
 
@@ -127,7 +127,7 @@ These rows keep a `vein.html` edge but get no `html` dependency:
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
 capabilities and the Vein then first-party dependencies, followed by the first-party packages'
-own 0.0.23 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+own 0.0.25 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
 
@@ -431,7 +431,7 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 pub fn is_safe_url(text: str) -> bool
 ```
 
-**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23.
+**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b).
 
 - "Flagged": `vein check` reports a use in app code or in a `.vein` template's code tags
   (P61; `gen/` and `vein.*` packages are exempt).
@@ -2516,8 +2516,8 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.4.0"         // wave 3 (W3-1); 0.3.0 in wave 2d (H3)
-pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
+pub const VEIN_VERSION: str = "0.5.0"         // wave 3b (B1); 0.4.0 in wave 3 (W3-1); 0.3.0 in wave 2d (H3)
+pub const VEIN_TOOLCHAIN: str = "0.0.25"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
 pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v${VEIN_VERSION}" } }
