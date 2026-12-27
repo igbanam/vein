@@ -57,7 +57,44 @@ test "serve ticks every 100 ms" {
 }
 
 test "the server's root is the site's root and tick" {
-    assert lines_equal(live_main(), "provide { Site.Web(web), Site.Root, Site.Tick } {") == 1
+    assert lines_equal(live_main(), "provide { Site.Web(web), Site.Root(web), Site.Tick } {") == 1
+}
+
+test "the root takes the web settings" {
+    assert lines_equal(live_site(), "pub layer Site.Root(config: vein.web.Config): http.Exchange") == 1
+}
+
+test "the root guards every request before a socket upgrade" {
+    let text = live_site()
+    assert offset_of(text, "if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }") < offset_of(text, "if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }")
+}
+
+test "the app's tests refuse a cable stream from an unlisted host" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a cable stream from a host that is not listed is refused\"")
+}
+
+test "the app's tests refuse a socket upgrade from an unlisted host" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a socket upgrade from a host that is not listed is refused\"")
+}
+
+test "the app's tests redirect a cable stream over plain http when tls is forced" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a cable stream over plain http is redirected when tls is forced\"")
+}
+
+test "the root takes in at most four upload bodies at once" {
+    assert lines_equal(live_site(), "priv const MOST_UPLOADS_AT_ONCE: u64 = 4") == 1
+}
+
+test "a fifth upload at once is answered 503 with retry-after before its body" {
+    assert lines_equal(live_site(), "return .Reply(http.Response.status(503).with_header(\"Retry-After\", \"1\"))") == 1
+}
+
+test "the root gives an upload slot back when its reply is sent" {
+    assert lines_equal(live_site(), "uploading.with_mutex { mut held => gave_back_upload_slot(mut held, meta) }") == 2
+}
+
+test "the app's tests answer a fifth upload at once with 503" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a fifth upload at once is answered 503 before its body\"")
 }
 
 test "a full app no longer serves through the plain app adapter" {
@@ -81,6 +118,41 @@ test "main provides each live-update and file layer once" {
     assert wrong.is_empty()
 }
 
+// A PostgreSQL full app publishes through `vein.cable.pg.PubSub` (lead ruling L7): per topic its
+// ids commit in order, where `PubSub.Db` can skip a message committed after a higher id.
+
+test "a postgresql full app provides the cable's postgresql pub-sub" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool),") == 1
+}
+
+test "a postgresql full app does not provide the table pub-sub" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "vein.cable.PubSub.Db,") == 0
+}
+
+test "a postgresql full app opens a pool of its own for the cable's listening connection" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "let cable_pool = sql.pg.Pool.open_url(settings.database)?") == 1
+}
+
+test "a postgresql full app closes the cable's pool" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "defer sql.pg.Pool.close(move cable_pool)") == 1
+}
+
+test "a postgresql full app depends on vein.cable.pg" {
+    assert text_of(blog_pg_plan(), "package.blood").contains("Dep { name: \"vein.cable.pg\"")
+}
+
+test "a sqlite full app opens no cable pool" {
+    assert !live_main().contains("cable_pool")
+}
+
+test "a sqlite full app does not depend on vein.cable.pg" {
+    assert !text_of(blog_plan(.Workspace), "package.blood").contains("vein.cable.pg")
+}
+
+test "an api app opens no cable pool" {
+    assert !text_of(api_pg_plan(), "main.blood").contains("cable_pool")
+}
+
 test "the file layers are provided around the server, after the app-lifetime layers anchor" {
     let text = live_main()
     assert offset_of(text, "// vein:layers") < offset_of(text, "vein.storage.Files.Live,")
@@ -88,11 +160,11 @@ test "the file layers are provided around the server, after the app-lifetime lay
 
 test "the file layers are provided outside the site's request provide" {
     let text = live_main()
-    assert offset_of(text, "vein.storage.Files.Live,") < offset_of(text, "provide { Site.Web(web), Site.Root, Site.Tick } {")
+    assert offset_of(text, "vein.storage.Files.Live,") < offset_of(text, "provide { Site.Web(web), Site.Root(web), Site.Tick } {")
 }
 
-test "the root needs the site, the hub, the keys, the listeners, the sockets and the clock" {
-    assert lines_equal(live_site(), "needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock }") == 1
+test "the root needs the site, the hub, the keys, the listeners, the sockets, the clock, randomness and the log" {
+    assert lines_equal(live_site(), "needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock, std.sys.Random, std.Log }") == 1
 }
 
 test "the root registers the socket route as an upgrade" {
@@ -154,14 +226,14 @@ test "an api app has no channels" {
     assert !text_of(api_plan(tag_source()), "app/channels.blood").contains("Channels")
 }
 
-test "the root writes no log line" {
+test "the root writes no log line of its own, only finish_early's masked record" {
     let text = live_site()
     let root = text[offset_of(text, "pub layer Site.Root")..offset_of(text, "pub layer Site.Tick")].clone()
-    assert !root.contains("std.Log")
+    assert !root.contains("std.Log.log")
 }
 
 test "the root adds the security headers to the heads it sends" {
-    assert lines_equal(live_site(), "fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }") == 1
+    assert lines_equal(live_site(), "with_root_headers(mut head)") == 1
 }
 
 test "the tick needs the pub-sub, the hub, the listeners, the sockets, the network, the clock and the log" {
@@ -182,7 +254,7 @@ test "the root hands every other request to the site" {
 }
 
 test "the root forgets a closed stream" {
-    assert lines_equal(live_site(), "fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }") == 1
+    assert lines_equal(live_site(), "vein.cable.forget(meta)") == 1
 }
 
 test "the tick pumps the cable" {
@@ -316,7 +388,7 @@ test "the site gives its controllers the stored files' backend and previewer" {
 }
 
 test "the app's tests provide a previewer to the site" {
-    assert lines_equal(text_of(blog_plan(.Workspace), "app/app_tests.blood"), "vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,") == 34
+    assert lines_equal(text_of(blog_plan(.Workspace), "app/app_tests.blood"), "vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,") == 46
 }
 
 test "the test layers name the previewer" {

@@ -110,13 +110,14 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
     for e in move site_edits("passwords", "Passwords", "/passwords") { edits.push(move e) }
     let notes: Vec<str> = [
         "run `vein db migrate` to create the users table",
-        "add users with User.register(email, password), from db/seeds.blood or an action of your own; there is no sign-up page",
+        "add users with User.register(email, password), from seed() in db/seeds.blood (db seed and db reset give it the database, the clock and the key ring) or an action of your own; there is no sign-up page",
         "a controller whose pages are for signed-in users names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
         "set SITE_URL in app/controllers/passwords.blood to your site's https address: reset links start with it",
         "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
         NO_ACCOUNT_LIMIT_NOTE,
         "signing out renews the session; with the default cookie session store a copied cookie stays valid until it expires (provide vein.web.SessionStore.Cache to end it everywhere)",
         "reset mails go through `jobs work`: the worker looks the address up and, for a user, mints the link when it sends the mail (valid 15 minutes from then)",
+        "reset requests are queued in the app's database (enqueue_in in queue_reset, app/controllers/passwords.blood); if you set queue.database, change it to enqueue_outboxed_in and run `jobs relay`",
     ]
     for n in mail.notes { notes.push(n.clone()) }
     Plan { files, edits, notes }
@@ -146,7 +147,7 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
         edits,
         notes: [
             "run `vein db migrate` to create the users and sessions tables",
-            "add users with User.register(email, password), from db/seeds.blood or an action of your own; there is no sign-up route",
+            "add users with User.register(email, password), from seed() in db/seeds.blood (db seed and db reset give it the database, the clock and the key ring) or an action of your own; there is no sign-up route",
             "POST /session with {\"email\", \"password\"} answers {\"token\": ...}; send it as Authorization: Bearer <token>; a token works for 30 days",
             "a controller whose routes are for signed-in clients names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
             "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
@@ -657,7 +658,8 @@ pub layer Passwords.Live: Passwords
         vein.web.redirect(SIGN_IN_PATH)
     }
 
-    // The page's address holds the token: `no-referrer` keeps it out of every `Referer`.
+    // The page's address and form hold the token: `no-referrer` keeps it out of every `Referer`,
+    // and `no-store` out of every cache (the browser's back button included).
     fn edit(_req: http.Request) -> http.Response fails { http.Answered } {
         let _link = vein.web.params<ResetLink>(_req)?
         let reply = match try user_for_reset(_link.token) {
@@ -672,7 +674,7 @@ pub layer Passwords.Live: Passwords
             },
             .Err(e) => vein.web.record.reply(.Err(e.clone())),
         }
-        reply.with_header("Referrer-Policy", "no-referrer")
+        reply.with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-store")
     }
 
     fn update(_req: http.Request) -> http.Response fails { http.Answered } {
@@ -708,7 +710,9 @@ priv const MOST_EMAIL_BYTES: u64 = 254
 
 /// Enqueues `Jobs.PasswordReset` for `email`, whoever has it, in a transaction on the app's
 /// database: the job holds the address alone, never a token or a link. An address longer than
-/// any user's is not queued.
+/// any user's is not queued. It uses the queue in the app's database (`enqueue_in`); when the
+/// queue has a database of its own (`queue.database`), write `enqueue_outboxed_in` here instead
+/// and run `__APP__ jobs relay`, or reset mails wait where no worker looks.
 priv fn queue_reset(email: str) needs { sql.Db, std.Log } fails { vein.job.Error, sql.Error } {
     let address = normalized_email(email)
     if address.len() > MOST_EMAIL_BYTES {
@@ -1618,6 +1622,24 @@ test "the reset page asks browsers to send no referrer" {
         let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
         let token = mailed_reset_token()?
         assert b.get("/passwords/edit?token=$token").header("Referrer-Policy") == .Some("no-referrer")
+    }
+}
+
+test "the reset page is kept in no cache" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live, vein.mail.Delivery.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = mailed_reset_token()?
+        assert b.get("/passwords/edit?token=$token").header("Cache-Control") == .Some("no-store")
     }
 }
 
