@@ -9,6 +9,8 @@
  */
 
 const FIELDS = "input[type=file][data-direct-upload-url]"
+// The most bytes the server stores (100 MiB, contracts 19); a larger file is never read.
+const MAX_BYTES = 104857600
 const watched = new WeakSet()
 const busy = new WeakSet()
 
@@ -78,6 +80,7 @@ async function uploadAll(inputs) {
 async function upload(input, file) {
   dispatch(input, "vein:upload:start", { file })
   try {
+    if (file.size > MAX_BYTES) throw failure(413, "file too large")
     if (!window.isSecureContext || !window.crypto || !window.crypto.subtle) {
       throw failure(0, "insecure context")
     }

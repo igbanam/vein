@@ -25,8 +25,9 @@ namespace vein.storage
 ///
 /// - `inline` needs both: the stored type is in the inline list, and the sniffer names that type
 ///   from the file's first bytes (a declared but unrecognised `application/pdf` is an
-///   attachment). Every type outside the inline list also carries
-///   `Content-Security-Policy: default-src 'none'; sandbox` (PDF is in the list, so it never does).
+///   attachment). Every file not served `inline` (an attachment, a declared but unrecognised PDF
+///   or PNG included) also carries `Content-Security-Policy: default-src 'none'; sandbox`; a file
+///   served inline never does.
 ///
 /// `redirect(token, filename)` checks the token and name as `show` does. A blob served `inline`
 /// answers 302 to `Blobs.url(key, 300 s)` when the backend has one; every other blob, and every
@@ -36,10 +37,16 @@ namespace vein.storage
 /// This layer counts the bytes of whole-file replies being built; one that would take the count
 /// over 256 MiB answers 503 with `Retry-After: 1`. A file's size is counted from before it is read
 /// until its reply is built (`whole_reply` returns it); the server then owns the bytes, which are
-/// not counted while they are written to the client. A single-`Range` reply is held only to its
-/// 64 MiB part. A `disk_upload` counts its declared size from before it reads the body until it
-/// answers, against the same 256 MiB (503 and `Retry-After: 1` past it; ruling 31b-inflight).
-/// The count lives in this layer: it covers the process only when the app provides
+/// not counted while they are written to the client. A single-`Range` reply is not counted at
+/// all; it holds at most its part, under 64 MiB.
+///
+/// A `disk_upload` counts its token's size against the same 256 MiB while it checks and stores
+/// the bytes (503 and `Retry-After: 1` past it; ruling 31b-inflight). That count does not bound
+/// the request body: at toolchain 0.0.23 the server reads the whole body into memory before
+/// `disk_upload` runs (`BodyPlan.Spool` is not built), so it bounds only the copies made while
+/// handling. The bound on bodies in memory at once is the app's process root, which caps
+/// concurrent disk-upload bodies per process before the body is read (`Site.Root`; final review
+/// S1). The count lives in this layer: it covers the process only when the app provides
 /// `Files.Live` once, around its whole serve, not once per request.
 pub layer Files.Live: Files needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log } {
     let in_flight: Shared<Mutex<u64>> = Shared.new_mutex(0)
@@ -245,7 +252,9 @@ priv fn file_headers(move r: http.Response, blob: Blob, inline: bool, max_age: u
         .with_content_type(kind)
         .with_header("Content-Disposition", disposition)
         .with_header("Accept-Ranges", "bytes")
-    if is_inline(blob.content_type) {
+    // The policy follows the disposition, not the row's type: a declared but unrecognised PDF is
+    // an attachment and carries the policy too.
+    if inline {
         return out
     }
     out.with_header("Content-Security-Policy", SANDBOX_POLICY)
