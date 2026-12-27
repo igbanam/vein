@@ -148,3 +148,10 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - A miss found by the last step: the README at the tag still names `v0.3.0`. It is corrected on `release` in a commit after the tag; the tag is not moved. Open for the owner (STATE §6 item 15): leave it, or cut `v0.4.1`. The site's recipe (another session's branch) still pins `v0.3.0`.
 - Left to do: remove the `wave-3` worktree and branch once the owner's untracked `examples/vlog` there is moved; delete the SDD workspace. Next wave: the Blood 0.0.24 upgrade.
 - Later the same day, on the owner's answers: the README commit 7888967 is pushed and tagged `v0.4.1` (documentation only: the code is `v0.4.0`'s, `vein about` prints `vein 0.4.0`, the recipe installs `v0.4.0`; `v0.4.0` not moved). The `wave-3` worktree and branch are removed and `examples/vlog` deleted, as the owner said. STATE §6 item 15 is DONE. No wave is in flight; the next is the Blood 0.0.24 upgrade. Open for the owner (STATE §6 item 16): the site in `site/` still shows the `v0.3.0` recipe and ends at wave 2d (an earlier line here called it "another session's branch"; it is the `site/` folder on `release`).
+
+## 2026-12-27 — the site for v0.4.0, published
+
+- The owner asked for the site to be updated and set a standing rule (now in `AGENTS.md`): the site and the README say truthfully what is in Vein today AND sell what Vein is being built to be; a branch that changes what a user sees updates both; a wave's exit runs "Recording progress when a wave lands" in `docs/website.md`.
+- Done on trunk `site-0.4.0` and merged into `release` on the owner's "publish": 24 docs pages (17 corrected, 7 new), the landing page's promise pass, the README, the guide. STATE §6 item 16 is DONE; ledger "The site for v0.4.0"; note `plans/wp/WP-SITE.md`.
+- Lesson for the next wave's plan: the site, the README and the install recipe are deliverables of every wave, with their own task and review; wave 3 had none and shipped a tag whose README and site named `v0.3.0`.
+- Next: the Blood 0.0.24 upgrade wave (plan to be drafted for the owner's approval).
