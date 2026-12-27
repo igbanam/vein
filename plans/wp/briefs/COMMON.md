@@ -62,8 +62,8 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
 - Upstream symbols: contracts 25, `vein_upstream.symbols()`, `tools/vein-inventory` and the
   baseline are not yours. If your code names an upstream symbol that
   `tools/vein-upstream/symbols.blood` does not list, name it under **Upstream symbols** in your
-  report: its path, its signature from `blood show --sig <path>` at 0.0.23, and the Vein package
-  that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
+  report: its path, its signature from `blood show --sig <path>` at the pinned toolchain, and the
+  Vein package that uses it. The lead adds it to contracts 25, `symbols()` and the inventory and re-records the
   baseline at merge (ruling P48).
 - Report only symbols of the first-party packages and of the std areas contracts 25 names (services, crypto, time, compress, json, sync, cli, bind, path, os). Everyday `std.text`, `std.bytes`, numeric helpers, `std.Tape` and `verify` test utilities are not tracked (ruling W1-4).
 - Never push. Never print secrets.

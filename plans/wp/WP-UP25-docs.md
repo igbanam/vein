@@ -178,3 +178,39 @@ wave-list `h3`s have none, as before), no duplicate id, every relative link and 
 (the new anchors `#one-blood-command`, `#csp-turbo`, `#progress-bar`, `#limit-png`, `#limit-csp`,
 `#limit-image-layer` among them). `blood run vein_check.main` exit 0. Not done: any look at a
 page in a browser.
+
+## Final review fix wave
+
+Branch `w3b/fix` (2026-12-27), after the final review's part 1 (the port): documents, records
+and comment text only; no behaviour changes. The list is in the ledger, "Final review
+(2026-12-27)".
+
+- `docs/upgrading-blood.md`: step 2 reads `share/migrations/` and `blood guide upgrading`
+  (both confirmed on 0.0.25: the folder holds `UPGRADE.md`, `api-diff.txt` and
+  `to-0.0.24.blood`; the guide topic prints); step 3 runs `blood rewrite` dry on a scratch copy
+  and quotes B9; the re-check list gains the reserved words; the lint sentence for 0.0.25 is
+  exact (`lint_clean` and `rewrite_line` are in `apps/vein/diagnostics.blood`, which has no
+  difference from `v0.4.0`; `check_cmd.blood` calls `lint_clean`).
+- The reserved-word check on 0.0.23 and 0.0.25: a scratch package outside the repository with
+  its own `BLOOD_DB`, deleted afterwards; 152 words, eight files a word; `blood check` run in a
+  loop, each file refused with `syntax_error` recorded and moved aside until none was left.
+  The same refused sets under both toolchains in the positions the two lists name. One
+  difference beside them (reading a variable named `provide` or `try`), written out in the
+  ledger.
+- The generated test comment about `http.Router` loses its version, in the generator and in the
+  example; `COMMON.md:65` says "at the pinned toolchain".
+- Records: STATUS (three rows done, two WP-43 items), STATE (item 17), HANDOVER, the ledger.
+
+Ruling: the comment in `pkg/vein/gen/reserved.blood` is not re-dated and no list is changed — the dispatch says a difference stops the item, and the comment's reason for keeping `is`, `provide` and `try` ("reading such a name is still refused") is no longer true for two of them on 0.0.25 — cost if wrong: one comment that still ends at 0.0.23 until the lead rules.
+
+Ruling: the comment in `pkg/vein/template/source.blood` is re-dated — its three positions (function name, namespace segment, call) gave the same sets under both toolchains, and the function-name set is exactly `is_keyword`'s 26 words — cost if wrong: none; it is what was measured.
+
+Ruling: the two `let` forms were measured apart — `let <word> = 1` (the comment's form) fails later with `untyped_literal` for every word, which is not a syntax refusal, so a second file binds `let <word>: i64 = 1` and reads it — cost if wrong: none; both are recorded.
+
+Ruling: owner item 17 tags `v0.5.0` on the head of `release` after the changelog commit, not on the merge commit as earlier releases did — the dispatch's order puts the merge id into the changelog before the tag, and the push must publish a site that names it — cost if wrong: the tag is one commit past the merge.
+
+Gates on Blood 0.0.25: `blood check` ok; `blood lint pkg apps tools examples` 0 findings;
+`blood test pkg/vein/gen` 816 of 816 (the first run, on a new store, timed out one 30-second
+performance test, "a manifest of a hundred thousand dependency lines reads in one pass", 815
+of 816; the second run executed that one test and it passed); `blood test examples/blog` 214 of 214; `blood test pkg/vein/template`
+102 of 102; `blood run vein_check.main` exit 0, pending 0. Cache entries 4 before and 4 after.
