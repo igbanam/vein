@@ -34,8 +34,11 @@ pub fn perform_next<J: std.Json>(queues: [str], lease: std.time.Duration, run: (
 
 /// Claim and run jobs one at a time until signalled (`SIGTERM` or `SIGINT`). `run` is the app's
 /// `Jobs.run`. With nothing to claim the worker sleeps `config.poll`. On a signal it stops
-/// claiming and returns after the job in hand. A failure of the queue itself (the database) ends
-/// the loop with that error.
+/// claiming and returns after the job in hand. It reads signals between jobs only, so it logs
+/// `Info` `stopping` on `vein.job.work` (field `signal`: `SIGINT` or `SIGTERM`) when it reads
+/// one: at most `config.poll` after the signal when idle, and after the job in hand has finished
+/// (its `job performed` record comes first) when one is running. A failure of the queue itself
+/// (the database) ends the loop with that error.
 ///
 /// A failing job is retried (as `perform_next` does) and its failure then ends the loop: on Blood
 /// 0.0.22 and 0.0.23 a generic function cannot catch its callback's `fails E`, only forward it. The caller,
@@ -54,7 +57,11 @@ pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () fr
     }
     loop {
         let stop = match try std.sys.Signals.try_recv(watcher) {
-            .Ok(got) => got is .Some(_),
+            .Ok(.Some(signal)) => {
+                log_stopping("vein.job.work", signal)
+                true
+            },
+            .Ok(.None) => false,
             .Err(_) => true,
         }
         if stop {
@@ -66,6 +73,23 @@ pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () fr
             .Broken(e) => fail e,
         }
     }
+}
+
+/// The name of a signal a long-running command stops at: `SIGINT`, `SIGTERM`, `SIGHUP`;
+/// `signal <n>` otherwise.
+priv fn signal_name(signal: std.sys.Signal) -> str {
+    match signal {
+        .Int => "SIGINT",
+        .Term => "SIGTERM",
+        .Hup => "SIGHUP",
+        other => "signal ${other.number()}",
+    }
+}
+
+/// The `Info` record of a worker or scheduler that read a stop signal (ruling stop-5): `stopping`
+/// on `target`, with the signal's name and nothing else.
+priv fn log_stopping(target: str, signal: std.sys.Signal) needs { std.Log } {
+    std.Log.log(.Info, target, "stopping", [.Str("signal", signal_name(signal))])
 }
 
 /// What one turn of the worker did. A failure of the queue comes back as `Broken`, so that the
