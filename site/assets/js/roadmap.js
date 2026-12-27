@@ -6,7 +6,7 @@
 import { STATUSES, STATUS_LABELS, WAVES, PARITY } from '../data/progress.js';
 import { filterRows, countBy, groupByArea } from './parity.js';
 
-const BUILT_HINT = 'Merged into release; not yet released';
+const BUILT_HINT = 'Merged into release and in a tagged version';
 let uid = 0;
 
 function el(tag, attrs = {}, ...children) {
@@ -115,7 +115,7 @@ export function renderParity(host) {
 
   const legend = el('p', { class: 'parity-legend' },
     el('strong', { text: 'Built' }), ' means merged into ', el('code', { text: 'release' }),
-    ', not yet released. ', el('strong', { text: 'Later' }), ' marks an extension point left for a later decision; ',
+    ' and in a tagged version. ', el('strong', { text: 'Later' }), ' marks an extension point left for a later decision; ',
     el('strong', { text: 'Not planned' }), ' is a deliberate non-goal.');
 
   host.replaceChildren(tools, legend, live, body);
