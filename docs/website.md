@@ -92,8 +92,8 @@ all of them in one commit:
 3. The prose of `site/docs/status/index.html`: the heading and paragraph under
    `id="building-now"`, "What works today" (add a list for the wave that landed) and "Not yet
    exercised". The heading reads "Building now: wave …" while a wave is in flight. When none is,
-   it reads "Next: …" and says what is planned next and on whose word (after wave 3: "Next:
-   Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`, agreed by the owner). Keep the id.
+   it reads "Next: …" and says what is planned next and on whose word (after wave 3 it first read "Next:
+   Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25). Keep the id.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
    being built has the chip `<span class="chip chip--live">Building</span>`; when it lands, its
    chip becomes `<span class="chip">Built</span>`, it drops the `report--live` class, and the text
