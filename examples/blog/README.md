@@ -90,7 +90,9 @@ What the deployed app does:
   and only that exact path, passes the host check and the HTTPS redirect (it still gets the
   security headers), so it must never answer anything secret.
 - On `SIGTERM` the app stops taking connections and finishes the requests in flight for 5
-  seconds; `drain_timeout` in `config/deploy.yml` matches.
+  seconds (`web.drain_ms`, 5000 unless it is set); `drain_timeout` in `config/deploy.yml`
+  matches. An app that sets `web.drain_ms` in `[production]` of `config/app.toml` changes
+  `drain_timeout` to the same time.
 - The `jobs` role runs `blog jobs work`. For recurring jobs (`config/recurring.toml`; this
   example's clean-up job is one) uncomment the `schedule` role in `config/deploy.yml`, which runs
   `blog jobs schedule`, on one host only.
