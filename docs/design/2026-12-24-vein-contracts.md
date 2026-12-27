@@ -261,7 +261,7 @@ still ignores `--prepare`, release notes step 5). The generated arms:
   `Error.Database` with back-off.
 - `jobs relay` moves the outbox of the app's database to the queue (`Queue.Db` over the
   `queue.database` setting) in a nested `provide`, 100 rows at a time with a 1 s sleep, and stops on
-  `SIGTERM` or `SIGINT`. It keeps a job's own `Options.key`, else writes `vein.outbox:<id>` (35-relay-key).
+  `SIGTERM` or `SIGINT`, logging `Info` `stopping` with `signal` when its loop reads it. It keeps a job's own `Options.key`, else writes `vein.outbox:<id>` (35-relay-key).
 - `jobs failed` prints a table (the reason cut to 80 bytes at a character boundary, control bytes
   written `?`). `jobs retry` and `jobs discard` take `all` or one id (`Id.parse`; an unknown id prints
   "no failed job <id>" and exits 1, a bad id exits 2) (PF-7).
@@ -1245,6 +1245,20 @@ open (ruling S4). `main` provides `http.Exchange.FromApp`, `http.Ticker.None` an
 `http.SseHub.Memory(...)` in an app with them (design 7). Each process has its own hub; the
 cable's `PubSub` carries messages between processes.
 
+A stopping server says so (WP-STOP). `serve` provides a private `std.sys.Signals` layer
+(`StopNotice.Signals`) around `run_on_signals`; it delegates every operation and passes every
+answer on unchanged. The first signal it reads that is not `SIGHUP` is logged at `Info` on
+`vein.web.serve`: `stopping: finishing open requests for up to 5 s` (the drain: whole seconds, or
+milliseconds when it is not a whole number of seconds; just `stopping` with a drain of 0), field
+`signal` (`SIGINT` or `SIGTERM`). When the server has returned, `Info` `stopped` with `drain_ms`,
+the time since that signal on the monotonic clock (0 when it returned without one). The worker
+parent logs `Info` `stopping the workers` with `signal` before it passes the signal on; each
+worker then logs its own two records. A second signal does not shorten the drain: upstream reads
+no signal while draining, and counts a connection that has sent no complete request as in flight
+(a browser's spare sockets), so with a browser open a stop waits the whole drain (`plans/upstream.md`).
+`stopped` is logged only when the server returns cleanly: a run that fails (a failed bind, a
+failed signal read, a route conflict) passes its error on without it.
+
 `Visit` is a companion family: `Visit` the state handle and `Visit.State` its data. Its layers
 are one per request-scoped service (`Session.Live` ... `Current.Live`, and `.Memory` doubles),
 because one layer cannot answer `Session`, `Flash` and `Cookies` together (they share `get`,
@@ -1604,7 +1618,9 @@ pub struct WorkerConfig {
 /// Claim and run jobs one at a time until signalled. `run` is the app's `Jobs.run`. A failing job
 /// is retried first (ruling W2-15), and then its failure `E` ends `work`; `work` also returns on a
 /// queue error (`Error`). The caller restarts it: the generated `jobs work` does, with back-off
-/// for `Error.Database`.
+/// for `Error.Database`. It reads signals between jobs only: when it reads one it logs `Info`
+/// `stopping` on `vein.job.work` with `signal`, at most `config.poll` after the signal when idle,
+/// and after the job in hand (whose `job performed` record comes first) when one is running.
 pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
     needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
@@ -1639,7 +1655,8 @@ pub struct ScheduleConfig {
 /// is retried and may run twice (final review D6). The loop survives a failed pass (ruling 35-loop): it logs `Warn`
 /// on `vein.job`, keeps its plan and retries on the next poll; a failed push is retried by the
 /// same scheduler's next pass while that fire time is the latest due, and is not back-filled once
-/// a later one is due. Only a signal ends it. Each pass also trims failed jobs and run
+/// a later one is due. Only a signal ends it: the loop ends, after the pass in hand, with one
+/// `Info` record `stopping` (field `signal`) on `vein.job.schedule`. Each pass also trims failed jobs and run
 /// records older than `config`'s retentions.
 pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
     needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
@@ -2826,14 +2843,15 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.record.query` | Debug | `sql`, `duration_ms`, `rows` |
 | `vein.job.enqueue` | Info | `job`, `queue`, `id`, `run_at` |
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
-| `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`) |
+| `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`); `stopping` with `signal` (`SIGINT`, `SIGTERM`; WP-STOP) |
+| `vein.job.work` | Info | `stopping` with `signal` (`SIGINT`, `SIGTERM`), when the worker's loop reads the signal (WP-STOP) |
 | `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `vein.storage.s3.Blobs` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
 | `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
-| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); worker start, exit and wait failures (WP-23b). Task 16: `worker started` (`worker`, `pid`) at Info; `a worker stopped` (`pid`, `exit`) at Info for each child stopped; `a worker exited by itself; the others were stopped` (`pid`, `exit`) at Error, after which `serve` fails `IoError` `Other { code: ESRCH }`; `exit` reads `code N`, `signal N (SIGNAME)` (the eleven signals numbered alike on Linux and macOS), `signal N` or `unknown`; the real pid, never 0; a worker that cannot be signalled is logged with its pid. New Warn (`addr`): `trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address`, when `trusted_proxies` is not empty and the address is not loopback (once per worker process) |
+| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); WP-STOP: `stopping: finishing open requests for up to <n> s` (`stopping` with no drain; `signal`) at the first stop signal, `stopped` (`drain_ms`) when the server returns, `stopping the workers` (`signal`) in the worker parent; worker start, exit and wait failures (WP-23b). Task 16: `worker started` (`worker`, `pid`) at Info; `a worker stopped` (`pid`, `exit`) at Info for each child stopped; `a worker exited by itself; the others were stopped` (`pid`, `exit`) at Error, after which `serve` fails `IoError` `Other { code: ESRCH }`; `exit` reads `code N`, `signal N (SIGNAME)` (the eleven signals numbered alike on Linux and macOS), `signal N` or `unknown`; the real pid, never 0; a worker that cannot be signalled is logged with its pid. New Warn (`addr`): `trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address`, when `trusted_proxies` is not empty and the address is not loopback (once per worker process) |
 
 Request-log masks (Task 16, rulings 31b-logmask and 39-cable-token): `vein.web.logged_path`
 (`pub`) writes `[FILTERED]` for the token segment of a `/vein/files` path: the first segment after
@@ -2896,6 +2914,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `http`, `std`, `std.json`, `std.os`, `std.sys`, `std.enc`, `std.num`, `std.text`, `std.crypto` (wave 3 exit, the P48 tail for Tasks 13, 15, 16, 19, 20, 21) | `vein.cable` (sockets and the protocol): `http.DetachedConn` (`into_fd`, `id`), `websocket_accept_key`, `WS_OPCODE_TEXT`, `_CONTINUATION`, `_BINARY`, `_PING`, `_PONG`, `_CLOSE`, `WsFrame`, `ResponseHead` (`new`, `with_header`), `InvalidHeader`; `std.os.from_raw`, `into_raw`; `std.json.Doc` (`parse_with`, `parse_bytes_with`, `root`), `DocNode` (`get`, `as_str`, `is_object`, `raw_bytes`), `ParseOptions`, `push_str_with`, `PutStrOptions` (`vein.job` calls `push_str_with` too). `vein.storage` (direct-upload JSON, checksums): `std.json.Doc` (`parse`, `parse_bytes`, `new`), `DocNode` (`as_u64`, `is_number`, `fields`), `DocFields` (`next`), `DocField` (`key_str`), `std.enc.hex_decode_vec` (also `vein.storage.s3`), and `std.crypto.sha256` as an added user (`vein.storage`, `vein.storage.s3`, `vein.gen`). `vein.web`: `std.os.ESRCH` (`serve` fails when a worker exits by itself). Generated apps and their tests (`vein.gen`): `http.FlightId`, `Response.no_content`, `ClientHeaders` (`contains`, `set`), `TestReq` (`put`, `header`, `body_text`), `TestServer.call`, `TestRes`, `std.sys.Clock.TestControl`; `std.num.parse_u64` (also `vein.mail.smtp`, `vein.template`), `std.text.join` (also `vein.cable`, `vein-accept`) and `std.Redacted.new` (also `vein`, `vein.mail.smtp`, `vein.mailbox`). `http.ClientStubCtrl` is named by `vein.storage.s3`'s tests. |
 | `std`, `std.text`, `std.hash`, `std.sys`, `sql.pg` (wave 3 final review fix wave, the P48 tail) | The types `std.Map`, `std.Vec` and `std.bytes.of_str` (inventory) are named too. `vein.storage`: `std.Map.get_view` (`Blobs.Memory.get_range` copies only the range); in its tests `std.hash.crc32`, `std.Vec.set`, `std.sys.Clock.Test` (layer) and `std.sys.Clock.Test.advance`. `vein.gen` (generated apps and their tests): `std.Vec.retain` (the upload-slot list in `Site.Root`), `sql.pg.Pool.open_url` and `close` (a PostgreSQL app's own cable pool), `std.text.find_from` and `std.text.from_utf8_lossy` (tests; `vein-upstream` probes use the latter too). `vein-accept`: `std.text.get_view`. `veincli` tests: `std.sys.Stdio.Capture`. Not tracked (everyday std named by the cable part: `std.Map.retain`, `keys_view`, `std.num.min`); `http.Exchange.on_send`, `on_close` and `check_head` and the `http.RequestMeta` fields `request_id` and `start_ns` belong to the listed `http.Exchange` and `RequestMeta` |
 | service operations (wave 3 exit) | Named by the inventory because the baseline cannot record them (printed without `pub`): `std.sys.Net.send_from` and `close` (user `vein.cable`; `recv_upto` and `set_nonblocking` are named above), `http.Exchange.on_send` and `on_upgrade` (the generated apps' `Site.Root`), `http.ClientStubCtrl.request_count` (`vein.storage.s3` tests), `std.sys.Clock.TestControl.advance` (generated tests; `TestControl` itself is a `pub` service and is in the baseline) |
+| `std.sys`, `std.os` (wave 3 checkpoint fix, WP-STOP, the P48 tail) | New users of listed symbols: `vein.web` (`serve`'s stop notice and its tests): `std.os.BorrowedFd` (the stop notice layer's `poll_fd`), `std.sys.Clock.Test` (layer), `std.sys.Clock.Test.advance` and the new `std.sys.Clock.Test.set_step` (`pub fn std.sys.Clock.Test.set_step(d: std.time.Duration) needs { std.sys.Clock.TestControl }`); `vein.job` (the worker's stopping record): `std.sys.Signal.number` |
 | `schedule`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 

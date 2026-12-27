@@ -36,6 +36,12 @@ the steps below by hand.
   credentials edit` opens your editor on the decrypted file, and `vein new` can run offline when
   the packages are cached.
 
+- **Stopping.** A server, the worker parent, `jobs work`, `jobs schedule` and `jobs relay` each log
+  `stopping` with the signal (`signal=SIGINT` or `SIGTERM`) when Ctrl-C or `SIGTERM` stops them: the
+  server says `stopping: finishing open requests for up to 5 s`, the worker parent `stopping the
+  workers`. When `serve` returns cleanly it logs `stopped` with `drain_ms`, how long the stop took (a
+  run that fails passes its error on without it).
+
 ## Upgrading an app made by 0.1.0–0.3.0
 
 Do the steps in order; after step 1 the old app compiles and passes its tests, and each later step
@@ -127,7 +133,8 @@ does not have in this shape. Copy these from a freshly generated app's `main.blo
 - the `jobs` arms of the command `match`: `.Jobs(.Work(args))`, `.Jobs(.Schedule)` (with
   `recurring_tasks()` and `schedule_jobs`), `.Jobs(.Relay)` (`relay_jobs`, `relay_once`,
   `relay_batch`), `.Jobs(.Failed)`, `.Jobs(.Retry(job))`, `.Jobs(.Discard(job))` and the functions
-  they call; `config/recurring.toml` (a sample, `nightly_ping`, is generated);
+  they call (the relay's `stopping` record comes with the fresh `relay_jobs` and its `stop_signal`
+  helper); `config/recurring.toml` (a sample, `nightly_ping`, is generated);
 - in `app/jobs.blood`: `run_job` is now
   `pub fn run_job(move job: Jobs, mut steps: vein.job.Steps) needs { vein.job.Queue, AppServices } fails { vein.job.Error }`,
   and the `Jobs` enum is `@derive(std.Json)` only, without `Copy` (a job may hold text);
@@ -316,6 +323,12 @@ failed`.
 
 ## Known limits in 0.4.0
 
+- Stopping can take the whole drain. With a browser open, a stop waits the whole 5 s: upstream
+  counts a browser's spare sockets as open requests. A second Ctrl-C does not shorten it
+  (upstream reads no signal while draining; `plans/upstream.md`). `jobs work` says `stopping` only
+  when the job in hand ends (it reads signals between jobs). `vein dev` exits at once on Ctrl-C
+  while its server drains for up to 5 s in the background, still holding the port, and its
+  `stopping` and `stopped` records are not shown.
 - Upload bodies are held in memory before the handler runs (0.0.23 has no body spooling); the bound
   is the per-process cap of 4 concurrent disk-upload bodies in `Site.Root`, up to 100 MiB each.
 - `web.trusted_proxies` is not matched against the peer (upstream gives the app no address): with
