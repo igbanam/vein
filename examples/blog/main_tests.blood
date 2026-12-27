@@ -1,0 +1,115 @@
+namespace blog
+
+// The drain setting (`web.drain_ms`, WP-DRAIN): what `Settings` reads, what `web_config` makes of
+// it, and what the app's own `config/app.toml` sets in each environment.
+
+/// The web settings of an app whose only setting is `web.drain_ms = value`.
+priv fn config_with_drain(value: str) -> vein.web.Config fails { config.Error } {
+    let snapshot = config.Snapshot.from_pairs([("web.drain_ms", value.clone())], "a test")
+    web_config(snapshot.decode<Settings>()?, snapshot)
+}
+
+/// The text of the app's own `config/app.toml`: read from the app's folder (where `vein test`
+/// runs `blood test`) or from `examples/blog` under the workspace root; empty when neither has it.
+priv fn app_toml() -> str needs { std.sys.Fs } {
+    for root in [".", "examples/blog"] {
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read("$root/config/app.toml")
+        if bytes is .Some(b) { return std.bytes.Bytes.from_vec(b).into_str_lossy() }
+    }
+    ""
+}
+
+/// The drain a `config/app.toml` holding `text` gives in `env`: the file is written into the
+/// file system provided (an in-memory one, so no `.env` and no credentials) and read with
+/// `vein.settings`.
+priv fn drain_in(text: str, env: vein.Env) -> std.time.Duration
+    needs { std.sys.Fs, std.sys.Env }
+    fails { vein.Error, config.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("config")?
+    std.sys.Fs.write("config/app.toml", std.bytes.of_str(text))?
+    let snapshot = vein.settings(env, ".", "BLOG_")?
+    web_config(snapshot.decode<Settings>()?, snapshot).drain
+}
+
+test "the settings read the drain time from web.drain_ms" {
+    let snapshot = config.Snapshot.from_pairs([("web.drain_ms", "1000")], "a test")
+    let settings = snapshot.decode<Settings>()?
+    assert settings.drain_ms == 1000
+}
+
+test "the drain time is five seconds unless it is set" {
+    assert Settings {}.drain_ms == 5000
+    assert web_config(Settings {}, config.Snapshot.new()).drain == std.time.seconds(5)
+}
+
+test "a drain setting of 1000 is a drain of one second" {
+    assert config_with_drain("1000")?.drain == std.time.seconds(1)
+}
+
+test "a drain setting of 0 is no drain" {
+    assert config_with_drain("0")?.drain == std.time.millis(0)
+}
+
+test "a drain setting of ten minutes is kept" {
+    assert config_with_drain("600000")?.drain == std.time.seconds(600)
+}
+
+test "a drain setting above ten minutes is read as ten minutes" {
+    assert config_with_drain("600001")?.drain == std.time.seconds(600)
+}
+
+test "the largest number a setting can hold is read as ten minutes, without a trap" {
+    assert config_with_drain("18446744073709551615")?.drain == std.time.seconds(600)
+}
+
+test "a drain setting that is no whole number of milliseconds is refused" {
+    let refused: Vec<str> = []
+    for value in ["-1", "1.5", "soon", "18446744073709551616"] {
+        let read: Option<vein.web.Config> = try config_with_drain(value)
+        if read is .None { refused.push(value.clone()) }
+    }
+    assert refused.len() == 4
+}
+
+test "the app's own settings file is found" {
+    let text = provide { std.sys.SystemFs } { app_toml() }
+    assert text.contains("[development]")
+}
+
+test "in development the app drains for one second" {
+    let text = provide { std.sys.SystemFs } { app_toml() }
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert drain_in(text, .Development)? == std.time.seconds(1)
+    }
+}
+
+test "in production the app drains for the default five seconds" {
+    let text = provide { std.sys.SystemFs } { app_toml() }
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert drain_in(text, .Production)? == std.time.seconds(5)
+    }
+}
+
+test "in test the app drains for the default five seconds" {
+    let text = provide { std.sys.SystemFs } { app_toml() }
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert drain_in(text, .Test)? == std.time.seconds(5)
+    }
+}
+
+test "only the development section of the app's settings file sets the drain time" {
+    let text = provide { std.sys.SystemFs } { app_toml() }
+    let setting: u64 = 0
+    let section = ""
+    let places: Vec<str> = []
+    for l in text.split("\n") {
+        if l.starts_with("[") { section = l.trim().clone() }
+        if l.trim().starts_with("web.drain_ms") {
+            setting += 1
+            places.push(section.clone())
+        }
+    }
+    assert setting == 1
+    assert places == ["[development]"]
+}
