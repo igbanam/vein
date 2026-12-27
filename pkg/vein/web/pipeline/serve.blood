@@ -33,7 +33,12 @@ pub struct ServeOptions {
 /// address cannot be bound on this toolchain and fails `IoError` `Invalid`), logs the address on
 /// `vein.web.serve` at `Info` (`Warn` when `config.diagnostics` is on and the address is not
 /// loopback, ruling P70), and runs until `SIGTERM` or `SIGINT`, then stops accepting and drains
-/// for `config.drain`. With `config.force_tls` and no `config.trusted_proxies` it first logs a
+/// for `config.drain`. At that signal it logs `Info` `stopping: finishing open requests for up to
+/// 5 s` (the drain; just `stopping` with none) with `signal=SIGINT` or `SIGTERM`, and when the
+/// server has returned `Info` `stopped` with `drain_ms`, how long the stop took. The drain is
+/// upstream's: a connection that has sent no complete request counts as open, so with such a
+/// connection (browsers keep them) the stop takes the whole drain, and a second signal does not
+/// shorten it (no signal is read while draining). With `config.force_tls` and no `config.trusted_proxies` it first logs a
 /// `Warn` on `vein.web.serve`: no request can be seen as secure, so every one is redirected
 /// (ruling W2-31). With `config.trusted_proxies` not empty and an address that is not loopback it
 /// first logs a `Warn` too: forwarded headers are trusted from every peer (P78; the list is not
@@ -42,7 +47,8 @@ pub struct ServeOptions {
 /// With `workers` above 1 and no `worker` (ruling P81) the process binds nothing: it starts
 /// `workers` children, each this program with `options.worker_args` and `--worker <n>`, sharing
 /// its environment and output streams; each start is logged at `Info` with the worker's number
-/// and process id. `SIGTERM` or `SIGINT` is passed on to each child, and each is waited for and
+/// and process id. `SIGTERM` or `SIGINT` is logged at `Info` (`stopping the workers`, with the
+/// signal) and passed on to each child, and each is waited for and
 /// logged at `Info` with its process id and exit status (`code 0`, `signal 15 (SIGTERM)`). A
 /// failed wait for signals is treated as a stop request: it is logged once at `Error`, the
 /// children are stopped and `serve` fails with that error. A child that exits by itself is
@@ -179,6 +185,7 @@ priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
         fail std.sys.IoError { kind: .Invalid, path: options.addr.clone() }
     }
     let server_config = server_config_of(options, config, addr, reuseport)
+    let server_drain_ms = server_config.drain_ms
     let watcher = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move watcher) ?? () }
     let (server, handle) = http.BoundServer.bind(move server_config)?
@@ -189,9 +196,110 @@ priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
         .Uint("port", port.to_u64()),
         .Uint("worker", options.worker ?? 0),
     ])
-    provide { http.WorkerLane.None, http.PipeLane.None } {
-        http.BoundServer.run_on_signals(move server, watcher)?
+    provide { StopNotice.Signals(server_drain_ms) } {
+        provide { http.WorkerLane.None, http.PipeLane.None } {
+            http.BoundServer.run_on_signals(move server, watcher)?
+        }
+        log_stopped(StopNotice.since())
     }
+}
+
+/// What `StopNotice.Signals` has seen.
+priv service StopNotice {
+    /// The monotonic time (`std.sys.Clock.now`) of the first stop signal; `None` before it.
+    fn since() -> Option<u64>
+}
+
+/// The signals a stopping server says so through (ruling stop-1): every operation goes to the
+/// provided `std.sys.Signals` and every answer is passed on unchanged. `try_recv` also notes what
+/// it read: the first signal that is not `SIGHUP` is logged at `Info` on `vein.web.serve`
+/// (`stopping_message(drain_ms)`, field `signal`). Nothing later is logged or acted on: the
+/// server reads no signal while it drains (upstream `http` 0.0.23), so a second `SIGINT` cannot
+/// cut the drain short.
+priv layer StopNotice.Signals(drain_ms: u64): std.sys.Signals, StopNotice
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+{
+    let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let since = first.with_mutex { f => f }
+        let got = read_noting(mut since, w, drain_ms)?
+        first.with_mutex { f => f = since }
+        got
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+
+    fn since() -> Option<u64> {
+        first.with_mutex { f => f }
+    }
+}
+
+/// `StopNotice.Signals.try_recv`: read one signal from the provided `std.sys.Signals` and answer
+/// exactly what it answered, having noted it. `since` is the monotonic time of the first stop
+/// signal, set (and the record logged) when this read is that signal. A layer is private to its
+/// file, so the tests drive this function.
+priv fn read_noting(mut since: Option<u64>, w: std.sys.SignalWatcher, drain_ms: u64) -> Option<std.sys.Signal>
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+    fails { std.sys.IoError }
+{
+    let got = std.sys.Signals.try_recv(w)?
+    if got is .Some(signal) {
+        if is_first_stop(since is .Some(_), signal) {
+            since = .Some(std.sys.Clock.now())
+            std.Log.log(.Info, SERVE_TARGET, stopping_message(drain_ms), [.Str("signal", stop_signal_name(signal))])
+        }
+    }
+    got
+}
+
+/// Whether `signal`, read when the server is (`stopping`) or is not yet stopping, is the first
+/// stop signal. `SIGHUP` reloads the routes and is never one.
+priv fn is_first_stop(stopping: bool, signal: std.sys.Signal) -> bool {
+    !stopping && signal != .Hup
+}
+
+/// What a server says at its first stop signal: how long it may take (whole seconds, or
+/// milliseconds when the drain is not a whole number of seconds). With no drain it only says it
+/// is stopping.
+priv fn stopping_message(drain_ms: u64) -> str {
+    if drain_ms == 0 {
+        return "stopping"
+    }
+    let span = if drain_ms % 1_000 == 0 { "${drain_ms / 1_000} s" } else { "${drain_ms} ms" }
+    "stopping: finishing open requests for up to ${span}"
+}
+
+/// The name of a signal a server watches: `SIGINT`, `SIGTERM`, `SIGHUP`; `signal <n>` otherwise.
+priv fn stop_signal_name(signal: std.sys.Signal) -> str {
+    match signal {
+        .Int => "SIGINT"
+        .Term => "SIGTERM"
+        .Hup => "SIGHUP"
+        other => "signal ${other.number()}"
+    }
+}
+
+/// The `Info` record of a server that returned (ruling stop-3): `stopped`, with how long the stop
+/// took since its first stop signal (`since`, on the monotonic clock), in milliseconds; 0 when it
+/// returned without one.
+priv fn log_stopped(since: Option<u64>) needs { std.sys.Clock, std.Log } {
+    let now = std.sys.Clock.now()
+    std.Log.log(.Info, SERVE_TARGET, "stopped", [.Uint("drain_ms", now.saturating_sub(since ?? now) / 1_000_000)])
 }
 
 /// The server settings `serve` binds with: `addr` (from `bind_addr`), the port, port sharing,
@@ -250,6 +358,7 @@ priv fn supervise_workers(options: ServeOptions)
             .Stop { failed } => {
                 if waited is .Ok(.Some(s)) {
                     signal = s
+                    log_stopping_workers(s)
                 }
                 if failed {
                     if waited is .Err(e) {
@@ -279,6 +388,12 @@ priv fn supervise_workers(options: ServeOptions)
         log_worker_exit(reaped ?? 0, exit)
         fail worker_gone(program)
     }
+}
+
+/// The `Info` record of a parent that was asked to stop (ruling stop-4), logged before it passes
+/// `signal` on to its workers; each worker then logs its own `stopping` record.
+priv fn log_stopping_workers(signal: std.sys.Signal) needs { std.Log } {
+    std.Log.log(.Info, SERVE_TARGET, "stopping the workers", [.Str("signal", stop_signal_name(signal))])
 }
 
 /// The error `serve` fails with when a worker exited by itself: `No such process` (`ESRCH`), with
