@@ -84,6 +84,15 @@ protect anything that matters yet.
 - Blood 0.0.23 (the toolchain pin is exact)
 - Clang
 
+**If your Blood is newer than 0.0.23.** Vein 0.4 is pinned to Blood 0.0.23, and Blood 0.0.25
+refuses that pin: `blood pkg lock` stops with "pins Blood 0.0.23, which is older than the minimum
+allowed checkout pin 0.0.24". Until Vein 0.5.0, which moves to Blood 0.0.25, run
+`export BLOOD_TOOLCHAIN=0.0.23` before the first `blood` command below and keep it set for every
+`blood` and `vein` command in your app. With it set, the recipe below was run with Blood 0.0.25
+installed as the default, and a new app was scaffolded, migrated, tested and built, on a machine
+that already had the 0.0.23 toolchain (the download of 0.0.23 by a newer `blood`, `vein dev` and
+`vein ci` were not tried).
+
 ## Install `vein`
 
 Install [Blood](https://github.com/anomalyco/blood) first; `blood` downloads the pinned toolchain
@@ -146,8 +155,8 @@ Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`). The planned step before
-it, agreed by the owner, is moving the toolchain to Blood 0.0.24:
+None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`). The work under way
+before it is moving the toolchain to Blood 0.0.25, to be released as Vein 0.5.0:
 
 - inbound mail (`vein.mailbox`) and rich text (`vein.richtext`);
 - a written guide for building real applications, with every code sample compiled by a test;
