@@ -156,7 +156,7 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Lesson for the next wave's plan: the site, the README and the install recipe are deliverables of every wave, with their own task and review; wave 3 had none and shipped a tag whose README and site named `v0.3.0`.
 - Next: the Blood 0.0.24 upgrade wave (plan to be drafted for the owner's approval).
 
-## 2026-12-27 — wave 3b (Blood 0.0.25, `vein` 0.5.0) built and reviewed; waiting for the owner checkpoint
+## 2026-12-27 — wave 3b (Blood 0.0.25, `vein` 0.5.0) built, reviewed and released as `v0.5.0`
 
 - Owner: "blood is at 0.0.25; upgrade to that instead" (0.0.24 is skipped). Wave 3b on trunk `wave-3b` (cut from `release` at 1add669) followed `docs/upgrading-blood.md`. The survey gave 16 findings, 7 Break and 9 Convention, 0 blocked, no flipped fact, no overtaken stand-in. One of them needed code: `markup_step` in `apps/vein/check_cmd.blood` took an owned part from a borrowed value, and now lends its findings to `print_findings`. Two were tests of the pin, two only a re-recorded baseline; the Convention findings changed no code. The pin is `0.0.25` and `vein` is 0.5.0 (B1). `blood rewrite` had nothing to apply (B9).
 - Ruling B13: settings lists still merge item by item on 0.0.25 (Vein flattens TOML itself; upstream's `config` change does not reach it); the plan had expected "replaces". The difference from upstream is on the WP-43 row as a decision to take (D6).
@@ -170,4 +170,5 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
   - An upgraded app is refused while `BLOOD_TOOLCHAIN=0.0.23` (the stop-gap for 0.4.x) is still exported; unset it first.
   - The site's stylesheets are cached for hours (four in a visitor's browser, about ten minutes at the cache); a new element must look right under the old stylesheet, and a deploy is checked with a query string (`docs/website.md`).
   - Look at screenshots, not only measurements: a note laid out in two columns passed every measured check.
-- Next: the owner's checkpoint (STATE §6 item 17: merge `--no-ff`, the merge id into the changelog, tag `v0.5.0`, ONE atomic push of branch and tag, the published acceptance run, the README recipe, the Pages check, remove the worktrees). Then wave 4.
+- The owner's checkpoint (STATE §6 item 17) is DONE (2026-12-27): `release` 7dfeb7b (the merge), ed8787e (the changelog's merge id) with the tag `v0.5.0` on it, one atomic push; the release candidate c2a2c35 green on 0.0.25 (5,470 of 5,470, gate 8 26 of 26, the scrubbed run 3,994 passed and 77 tape tests refused); a scoped re-review of the fix wave clean after two wording corrections (05a1a8f); published acceptance 26/26 at the tag; the README recipe builds `vein 0.5.0` from GitHub; the site is live for v0.5.0; the worktrees `wave-3b` and `verify` are removed (the next wave makes its own verify worktree; its store is rebuilt on first use).
+- Next: wave 4 (WP-40 to WP-44, with WP-3A); its plan is to be drafted for the owner's approval. WP-43 carries what wave 3b found (STATUS).
