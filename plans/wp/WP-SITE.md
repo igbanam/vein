@@ -130,6 +130,42 @@ SQLite), `pgshop` (`--database postgresql`), `apishop` (`--api`), `desk` (full, 
 - These pages link to existing pages by slug only (`../jobs/`, `../security/`, `../views/`,
   `../the-app/`, `../mail/`, `../testing/`, `../installation/`), never to an anchor inside them,
   so Part A may rename headings freely.
-- The preview callout ("this describes the design; names may change") is kept on every new page
-  as `docs/website.md` requires, though these pages describe shipped code. If Part A rewords the
-  callout or the guide, the seven pages need the same edit.
+- The callout on the seven pages and on `site/docs/index.html` is the one of lead ruling
+  site-callout ("Experimental: Vein is early. This page describes the current release unless a
+  part is marked Planned; names may change between versions."); Part A does the same on the
+  existing pages and updates the guide.
+
+## Fix round after the two accuracy reviews
+
+Each item was checked in the code before it was written.
+
+- **files**: nosniff, `ETag` and ranges are said of replies that carry a file; a refusal is a
+  fixed text with `nosniff` and `no-store` (`serve.blood` `refused`: the reviewer's "bare 404" is
+  not bare, it carries `nosniff`). The 302 to a presigned URL (300 s) is the second route,
+  `/vein/files/redirect/{token}/{filename}`, not the path `signed_path` gives, which the app
+  always answers itself (`files.blood`, `serve.blood` `redirect_reply`). The 422 check is the disk
+  route's; with S3 the bucket enforces the pinned length, type and checksum. `Unavailable` is not
+  recorded; a recorded timeout lapses after an hour.
+- **channels**: the test figure is marked an excerpt and the other two tests are named; the
+  queue row says 1008 for the socket's own replies and `close` "slow", `reconnect: true`, 1013
+  for broadcasts.
+- **live-updates**: the `vein.cable.pg.PubSub` row says it has not been run against a server.
+- **cache**: the `Dep` capabilities (`[.Clock]` for `vein.cache.db`, `[.Clock, .Fs, .Net,
+  .Random]` for `vein.cache.redis`, from their `package.blood`), the Redis grant as
+  `tools/vein-accept/steps.blood` records it, the next free migration number, and that
+  `web.trusted_proxies` is not matched against the peer.
+- **authentication**: the compile claim is restated as Blood's `needs` check and was proven in a
+  scratch app (`vein new desk`, `vein generate authentication`, one line `let _who = try
+  Authentication.user()` in `Home.Live.index` without the service in `needs`): `vein check`
+  failed with `[check] rejected service_wiring: index (desk.Home.Live) at
+  app/controllers/home.blood:13:24` and the hint "add `needs { desk.Authentication }`"; with
+  `Authentication` added to the layer's `needs`, `check: ok`.
+- **deployment**: what was run is from `plans/wp/WP-39.md` "Real runs" (a full SQLite app, the
+  generated Dockerfile with Vein from a local source, `kamal config`); never run: the Git fetch
+  in the image, a PostgreSQL image, an `--api` image, `kamal setup`/`deploy`. The master key is
+  read from the variable in every environment. Trusted-proxy entries are exact text
+  (`origin.blood` `has_text`).
+- **upgrading**: the `html` mapping follows ledger rulings H7 and H8. The `BLOOD_TOOLCHAIN=0.0.22`
+  sentence is kept, because the repository records it (ledger, wave 2c owner items;
+  `plans/upstream.md`: a v0.1.0 app ran end to end with the variable exported), and now says
+  "Blood 0.0.23" and what the record shows. The Channels item has the release notes' full text.
