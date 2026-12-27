@@ -487,7 +487,11 @@ pub layer Site.Tick: http.Ticker needs { vein.cable.PubSub, http.SseHub, vein.ca
 
 The sketch omits the files route: the generated `Site.Root` also registers `PUT
 /vein/files/disk/{token}` with a 100 MiB `Spool` plan, which its `check_head` answers 404 before
-the body unless the token verifies, and 422 unless `Content-Length` is the token's size (contracts 19).
+the body unless the token verifies, and 422 unless `Content-Length` is the token's size (contracts 19);
+it also answers 503 with `Retry-After: 1` before the body when 4 upload bodies are already being
+taken in by the process (final review S1: the `Spool` plan arrives `Buffered` at 0.0.23, so the body
+is in memory before the handler). `Site.Root` takes the site's `vein.web.Config` and starts every
+request with `vein.web.guard`, so the cable's routes obey `web.hosts` and `force_tls` (final review W1).
 `Site.Web` and the controllers do not change. The exchange path measured within the run-to-run
 spread of the plain `http.App` path (spike S4, rows a and f).
 
@@ -1047,8 +1051,12 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   W3-25), scheduled with `schedule` cron expressions by `<app> jobs schedule`, and de-duplicated
   across processes by a row per task and fire time in `vein_recurring_runs`, recorded before the
   push (W3-10): a de-duplication `key` frees when the job completes, so it cannot remember a fire
-  time. A fire time is pushed at most once; fire times missed while no scheduler ran are not
-  back-filled.
+  time. A fire time is pushed at most once, except that a push that fails after committing (an
+  unknown outcome) is retried and may run twice; fire times missed while no scheduler ran are not
+  back-filled. The outbox relay keeps the job's own key, else `vein.outbox:<id>`; run one relay
+  per outbox. On PostgreSQL the claim's advisory locks cover only the keys present when the lock
+  statement runs and lock every open key per claim: a concurrency limit can be exceeded in a narrow
+  race (documented, untested on a server; restructured in WP-3A, ruling D45).
 - Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
   progress; an interrupted job resumes at the saved step.
 - Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
@@ -1132,6 +1140,13 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
   one shared counter without `web.trusted_proxies`, per process with the memory cache);
   `blob_from_signed` cannot check that the bytes exist, and an S3 direct upload is never sniffed.
+  The 256 MiB count does not bound the body: at 0.0.23 the body (up to 100 MiB) is in memory
+  before `disk_upload`, and the bound is `Site.Root.check_head`'s cap of 4 concurrent disk-upload
+  bodies per process (final review S1); the script refuses a file over 100 MiB before hashing it.
+  Preview failures (`Integrity`, `TooLarge`, `Timeout`) are recorded so a page view does not rerun
+  the tool (a timeout lapses after an hour), the PDF analysis is cropped to 4,097 × 4,097 points,
+  and tool runs and S3 retries block the reactor: apps make previews in a job (final review
+  S2/S3).
   Up to 100 MiB (WP-FIX17, Task 21): the generated `Site.Web` opens the visit with
   `Visit.open_within(req, config, body_limit(req, config))`, so the visit's own 413 is 100 MiB for
   `PUT /vein/files/disk/{token}` and `params.max_bytes` (8 MiB) for every other request; the CSRF
@@ -1157,7 +1172,13 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   listen to from `answer` (in the root) to `pump` (in the tick) (W3-4). Stream names are signed
   with `Keys.mac` under `vein.cable.stream`, with no expiry; a bad token answers 404 and
   subscribes nothing (W3-5). `PubSub.Db` is best-effort: on PostgreSQL concurrent publishers may
-  commit ids out of order, so a reader may miss a message; use `vein.cable.pg.PubSub` there (W3-6).
+  commit ids out of order, so a reader may miss a message; use `vein.cable.pg.PubSub` there (W3-6;
+  a generated PostgreSQL full app does, final review L7). `PubSub.poll` answers each message with
+  its own cursor and every SSE frame carries it, so a client resumes exactly (L1); `pump` reads at
+  most 64 topics and asks at most 16 heads per tick, round-robin (L2, L6); a message and an
+  unsubscribe reach a channel with the stream the server confirmed (L5); the script reopens the
+  socket when the page's token changes (L4). Signed stream names and 12-hour tokens cannot be
+  revoked short of key rotation, and the event streams and sockets share one topic namespace.
   `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
