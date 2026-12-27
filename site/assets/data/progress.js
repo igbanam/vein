@@ -29,6 +29,7 @@ export const WAVES = [
   { id: '2c', title: 'Blood 0.0.23', status: 'built', date: '2026-12-25', summary: 'the toolchain upgrade (v0.2.0)' },
   { id: '2d', title: 'Upstream html', status: 'built', date: '2026-12-26', summary: "Blood's html behind the vein.html gate (v0.3.0)" },
   { id: '3', title: 'Live and deployed', status: 'built', date: '2026-12-27', summary: 'Hotwire, storage, cable, dev loop, deploy (v0.4.0)' },
+  { id: '3b', title: 'Blood 0.0.25', status: 'built', date: '2026-12-27', summary: 'the toolchain upgrade (v0.5.0)' },
   { id: '4', title: 'Breadth and release', status: 'planned', summary: 'mailbox, rich text, guide, PostgreSQL and hardening sweeps, release tooling' },
 ];
 

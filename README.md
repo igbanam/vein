@@ -11,7 +11,7 @@ The website has the tour, the demos and the documentation: <https://igbanam.gith
 
 ## What you get
 
-One `vein new` writes an app that builds, passes its tests and serves a page. In v0.4.0 it has:
+One `vein new` writes an app that builds, passes its tests and serves a page. In v0.5.0 it has:
 
 - **Records and pages.** Models, migrations, validations, typed routes, templates that escape
   every value by where it sits, and a scaffold generator that writes all of it with tests.
@@ -45,7 +45,7 @@ vein dev
 That is a blog with posts, a sign-in page and a passing test suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
-fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.4.0`); to use an
+fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.5.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
 
@@ -69,29 +69,28 @@ the transaction itself: the
 
 ## Status
 
-Early. v0.4.0 (wave 3) is the rest of the default stack: live updates over server-sent
-events and WebSocket channels, file storage with direct uploads and previews, recurring jobs and
-an outbox, cache adapters, an authentication generator, `vein dev`, `vein ci` and deploy files (a
-Dockerfile and Kamal config). What is new, how to upgrade an app made by v0.1.0 to v0.3.0, and the
-known limits of this version are in the
-[release notes](plans/wp/release-notes-0.4.0.md); what is still to come is in `plans/STATUS.md`.
-PostgreSQL support is written but has not been run against a server yet, and S3 has been run
+Early. v0.5.0 (wave 3b) is v0.4.0 moved to Blood 0.0.25, the Blood you get when you install it
+today; it adds no feature. v0.4.0 (wave 3) was the rest of the default stack: live updates over
+server-sent events and WebSocket channels, file storage with direct uploads and previews,
+recurring jobs and an outbox, cache adapters, an authentication generator, `vein dev`, `vein ci`
+and deploy files (a Dockerfile and Kamal config). What changed, how to upgrade an app made by
+v0.4.0 (seven short steps, each of them run on real apps) and the known limits of this version
+are in the [release notes](plans/wp/release-notes-0.5.0.md); the
+[notes for 0.4.0](plans/wp/release-notes-0.4.0.md) have the steps for older apps. What is still
+to come is in `plans/STATUS.md`. PostgreSQL support is written but has not been run against a server yet, and S3 has been run
 against MinIO only. The cryptography (`vein.crypto`) is unaudited (decision D2): do not use it to
 protect anything that matters yet.
 
 ## Requirements
 
-- Blood 0.0.23 (the toolchain pin is exact)
+- Blood 0.0.25 (the toolchain pin is exact)
 - Clang
 
-**If your Blood is newer than 0.0.23.** Vein 0.4 is pinned to Blood 0.0.23, and Blood 0.0.25
-refuses that pin: `blood pkg lock` stops with "pins Blood 0.0.23, which is older than the minimum
-allowed checkout pin 0.0.24". Until Vein 0.5.0, which moves to Blood 0.0.25, run
-`export BLOOD_TOOLCHAIN=0.0.23` before the first `blood` command below and keep it set for every
-`blood` and `vein` command in your app. With it set, the recipe below was run with Blood 0.0.25
-installed as the default, and a new app was scaffolded, migrated, tested and built, on a machine
-that already had the 0.0.23 toolchain (the download of 0.0.23 by a newer `blood`, `vein dev` and
-`vein ci` were not tried).
+**If you have an app made by Vein 0.4.** It is pinned to Blood 0.0.23, which Blood 0.0.25 refuses
+("pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24"). Raise its pins
+as the [upgrade steps](https://igbanam.github.io/vein/docs/upgrading/#from-0-4-0) say. If you had
+exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0 needs no such variable,
+and an upgraded app is refused while it is set.
 
 ## Install `vein`
 
@@ -112,10 +111,10 @@ Package {
     name: "veinhost"
     entry: "veinhost.main"
     src: "."
-    toolchain: "0.0.23"
+    toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.4.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.5.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -145,18 +144,18 @@ blood pkg lock
 blood build veinhost.main -o vein
 ```
 
-Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.4.0`. To build an unreleased
-commit instead, replace `tag: "v0.4.0"` with `rev: "<commit>"`.
+Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.5.0`. To build an unreleased
+commit instead, replace `tag: "v0.5.0"` with `rev: "<commit>"`.
 
 `blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
-script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.23 without asking.
+script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.25 without asking.
 
 Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`). The work under way
-before it is moving the toolchain to Blood 0.0.25, to be released as Vein 0.5.0:
+None of this is in v0.5.0. It is planned for wave 4 (`plans/STATUS.md`), which is next now that
+the move to Blood 0.0.25 is done:
 
 - inbound mail (`vein.mailbox`) and rich text (`vein.richtext`);
 - a written guide for building real applications, with every code sample compiled by a test;
