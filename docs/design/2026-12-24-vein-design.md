@@ -1407,7 +1407,7 @@ return JSON (W2B-5).
 `vein new` writes a multi-stage Dockerfile (build and run on `debian:trixie-slim`, because Blood
 needs Clang 16 or newer; run as the non-root user `app` with the binary, `public/`, and `tzdata`),
 a `.dockerignore` that keeps `config/master.key` out of the build context, a Kamal `deploy.yml`,
-`.kamal/secrets` (references only, no values) and a `README.md`, and a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time.
+`.kamal/secrets` (references only, no values) and a `README.md`, and a health route at `/up`. The app handles `SIGTERM` by draining requests for the configured time. At `SIGTERM` or `SIGINT` each long-running command (`serve`, `jobs work`, `jobs schedule`, `jobs relay`) logs that it is stopping; `serve` also logs how long the stop took. A second Ctrl-C does not shorten the drain (upstream reads no signal while draining; `plans/upstream.md`).
 The generated config assumes a proxy terminates TLS (D2) and sets `force_tls` and trusted proxy
 addresses accordingly. The server compresses and caches static assets itself, so no accelerator
 proxy is required.
