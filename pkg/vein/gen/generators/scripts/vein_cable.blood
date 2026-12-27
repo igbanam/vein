@@ -2,17 +2,19 @@
 // `blood run vein_embed.main -- <source> <namespace.CONST> ... <out>` again.
 namespace vein.gen
 
-/// The bytes of `pkg/vein/cable/js/vein_cable.js`: 5883 bytes, SHA-256 0dcb0c188efae753910181eff39eeccb4e4212d6f16c579f0d425e55e34f36a0.
+/// The bytes of `pkg/vein/cable/js/vein_cable.js`: 6469 bytes, SHA-256 e5c45cdab003511510fc99b92051a11f9b754a9e8771ee3998a4c4eda3de2751.
 priv const VEIN_CABLE_JS: [u8] = b"/*
  * vein_cable.js: WebSocket channels for Vein apps. Protocol: contracts 20, \x22Cable wire protocol
  * v1\x22 (subprotocol vein-cable-v1).
  *
  * createConsumer(url) opens one socket to the app (default /vein/cable/socket), sending the token
  * of <meta name=\x22vein-cable-token\x22> as the token parameter, read again at each (re)connect so a
- * page Turbo has replaced sends its own token. consumer.subscribe(channel, params,
+ * page Turbo has replaced sends its own token. It remembers the token it connected with: on
+ * subscribe and on turbo:load, a different token in the page (another user, or none after
+ * sign-out) closes the socket and opens a new one at once. consumer.subscribe(channel, params,
  * callbacks) answers { send(data), unsubscribe() }; the callbacks are connected, received,
  * rejected and disconnected. After a close or an error the socket reconnects (0.5 s doubling to
- * 30 s, 20 % jitter, reset by a confirm or 10 s connected); 10 s without a ping means it is dead;
+ * 30 s, 20 % jitter, reset only after 10 s connected); 10 s without a ping means it is dead;
  * every live subscription is sent again after each welcome; reconnect: false stops it. One
  * ES2017 module, no dependencies, no build step. It never writes to the page.
  */
@@ -27,12 +29,16 @@ export function createConsumer(url = \x22/vein/cable/socket\x22) {
   return new Consumer(url)
 }
 
+function pageToken() {
+  const meta = document.querySelector(\x22meta[name=vein-cable-token]\x22)
+  return (meta && meta.getAttribute(\x22content\x22)) || \x22\x22
+}
+
 function socketUrl(path) {
   const target = new URL(path, location.href)
   if (target.protocol === \x22https:\x22) target.protocol = \x22wss:\x22
   if (target.protocol === \x22http:\x22) target.protocol = \x22ws:\x22
-  const meta = document.querySelector(\x22meta[name=vein-cable-token]\x22)
-  const token = meta ? meta.getAttribute(\x22content\x22) : \x22\x22
+  const token = pageToken()
   if (token) target.searchParams.set(\x22token\x22, token)
   return target.toString()
 }
@@ -53,6 +59,8 @@ class Consumer {
     this.retry = 0
     this.watch = 0
     this.stable = 0
+    this.token = \x22\x22
+    document.addEventListener(\x22turbo:load\x22, () => this.refresh())
     this.open()
   }
 
@@ -60,6 +68,7 @@ class Consumer {
     if (!isObject(params)) throw new TypeError(\x22params must be an object\x22)
     const id = \x22s\x22 + (this.count + 1)
     frameText({ op: \x22subscribe\x22, id, channel, params })
+    this.refresh()
     this.count += 1
     const sub = { id, channel, params, callbacks, confirmed: false }
     this.subs.set(sub.id, sub)
@@ -70,8 +79,18 @@ class Consumer {
     }
   }
 
+  refresh() {
+    if (this.stopped || pageToken() === this.token) return
+    const socket = this.socket
+    this.detach()
+    clearTimeout(this.retry)
+    if (socket) socket.close()
+    this.open()
+  }
+
   open() {
     if (this.stopped) return
+    this.token = pageToken()
     const socket = new WebSocket(socketUrl(this.path), PROTOCOL)
     this.socket = socket
     this.welcomed = false
@@ -127,6 +146,14 @@ class Consumer {
 
   onClose(socket) {
     if (socket !== this.socket) return
+    this.detach()
+    if (this.stopped) return
+    const jitter = 0.8 + Math.random() * 0.4
+    this.retry = setTimeout(() => this.open(), this.delay * jitter)
+    this.delay = Math.min(this.delay * 2, LAST_DELAY)
+  }
+
+  detach() {
     this.socket = null
     this.welcomed = false
     clearTimeout(this.watch)
@@ -137,10 +164,6 @@ class Consumer {
         this.notify(sub, \x22disconnected\x22)
       }
     }
-    if (this.stopped) return
-    const jitter = 0.8 + Math.random() * 0.4
-    this.retry = setTimeout(() => this.open(), this.delay * jitter)
-    this.delay = Math.min(this.delay * 2, LAST_DELAY)
   }
 
   watchPings() {
@@ -171,7 +194,6 @@ class Consumer {
     const sub = this.subs.get(id)
     if (!sub) return
     sub.confirmed = true
-    this.delay = FIRST_DELAY
     this.notify(sub, \x22connected\x22)
   }
 
