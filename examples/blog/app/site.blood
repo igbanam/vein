@@ -35,6 +35,8 @@ pub layer Site.Live: Site
         Home,
         MailPreviews,
         vein.storage.Files, vein.web.Current, vein.cache.Store,
+        // By hand (lead ruling W2): who is signed in, for the uploads; the log, for a failed lookup.
+        Authentication, std.Log,
         Posts,
         Sessions,
         Passwords,
@@ -46,15 +48,26 @@ pub layer Site.Live: Site
 
     // The files answer reads and the two steps of a direct upload (`POST /vein/files/direct_uploads`,
     // `PUT /vein/files/disk/{token}`; their routes take no other path). Every other method answers
-    // 404. Both writes pass through the visit, so they need the session's CSRF token. Each request
-    // for an upload target records a blob row, so a client may ask for `UPLOAD_TARGETS_PER_HOUR` an
-    // hour (429 with `Retry-After` past it; counted in the cache by client address).
+    // 404. Both writes pass through the visit, so they need the session's CSRF token, and (by hand;
+    // lead ruling W2) both are for a signed-in reader only: anyone else is answered 403
+    // (`upload_refusal`) before the files see the request, so an anonymous visitor can record no
+    // blob row and store no bytes. Reads stay open to everyone: a signed path is its own
+    // permission. Each request for an upload target records a blob row, so a client may ask for
+    // `UPLOAD_TARGETS_PER_HOUR` an hour (429 with `Retry-After` past it; counted in the cache by
+    // client address).
     fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response {
         match r.method() {
-            .Get | .Head | .Put => vein.storage.Files.Http.handle(mut r),
-            .Post => match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
-                .Ok(_) => vein.storage.Files.Http.handle(mut r),
-                .Err(http.Answered { answer }) => answer,
+            .Get | .Head => vein.storage.Files.Http.handle(mut r),
+            .Put => {
+                if upload_refusal() is .Some(refusal) { return refusal }
+                vein.storage.Files.Http.handle(mut r)
+            },
+            .Post => {
+                if upload_refusal() is .Some(refusal) { return refusal }
+                match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
+                    .Ok(_) => vein.storage.Files.Http.handle(mut r),
+                    .Err(http.Answered { answer }) => answer,
+                }
             },
             _ => http.Response.status(404),
         }
@@ -68,6 +81,18 @@ pub layer Site.Live: Site
     fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response { Passwords.Http.handle(mut r) }
 
     // vein:mount-impls
+}
+
+/// What an upload (a request for an upload target, or the upload itself) is answered with instead
+/// of reaching the files: nothing for a signed-in reader; 403 for anyone else (a redirect to the
+/// sign-in page would only hand the upload script a page it cannot use); the error page when who
+/// is signed in cannot be read (by hand; lead ruling W2).
+priv fn upload_refusal() -> Option<http.Response> needs { Authentication, std.Log, vein.web.Current } {
+    match try Authentication.user() {
+        .Ok(.Some(_)) => .None,
+        .Ok(.None) => .Some(http.Response.status(403)),
+        .Err(e) => .Some(vein.web.record.reply(.Err(e.clone()))),
+    }
 }
 
 /// The compiled router of `Site`.

@@ -141,6 +141,102 @@ test "a request for an upload target without the csrf token is refused" {
     }
 }
 
+// Only a signed-in reader uploads (lead ruling W2): an anonymous visitor's request for an upload
+// target, and an anonymous upload, are answered 403 by the mount; reading a stored file stays
+// open to everyone.
+
+/// How many blob rows are stored.
+priv fn blobs_stored() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_blobs", [])?
+}
+
+test "an anonymous visitor's request for an upload target is refused with 403" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let asked = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${visit_headers()}Content-Type: application/json\r\n", request)
+        assert asked.status == 403
+    }
+}
+
+test "an anonymous visitor's request for an upload target records no blob" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let _ = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${visit_headers()}Content-Type: application/json\r\n", request)
+        assert blobs_stored()? == 0
+    }
+}
+
+test "a signed-in reader's request for an upload target is answered with one" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let asked = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${signed_in_headers()?}Content-Type: application/json\r\n", request)
+        assert asked.status == 200
+        assert blobs_stored()? == 1
+    }
+}
+
+test "an anonymous visitor's upload with a valid token is refused with 403" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert http.call(.Put, upload_url_for("hello"), visit_headers(), "hello").status == 403
+    }
+}
+
+test "a signed-in reader's upload with a valid token is stored" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert http.call(.Put, upload_url_for("hello"), signed_in_headers()?, "hello").status == 204
+    }
+}
+
+test "an anonymous visitor reads a stored file" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let blob = vein.storage.store("note.txt", "text/plain", std.bytes.of_str("hello"))?
+        let path = vein.storage.signed_path(blob, std.time.seconds(60))
+        assert http.call(.Get, path).status == 200
+    }
+}
+
 test "a request for an upload target with the csrf token reaches the files" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -150,7 +246,7 @@ test "a request for an upload target with the csrf token reaches the files" {
         Site.Web(test_config()),
     } {
         ready()?
-        let b = vein.testing.Browser.new()?
+        let b = signed_in_browser()?
         let home = b.get("/")
         let token = vein.testing.select(home, "meta[name=csrf-token]").attr("content") ?? ""
         // A form body is not the JSON the files read: they answer 400, so the request got past
@@ -168,7 +264,7 @@ test "a client asking for more than 60 upload targets an hour is refused with 42
         Site.Web(test_config()),
     } {
         ready()?
-        let b = vein.testing.Browser.new()?
+        let b = signed_in_browser()?
         let home = b.get("/")
         let token = vein.testing.select(home, "meta[name=csrf-token]").attr("content") ?? ""
         let answered: Vec<u16> = []
@@ -196,6 +292,57 @@ priv fn visit_headers() -> str needs { http.App } {
         .None => "",
     }
     "Cookie: ${pair}\r\nX-CSRF-Token: ${token}\r\n"
+}
+
+/// `name=value` of the session cookie `r` sets; `""` when it sets none.
+priv fn set_cookie_pair(r: http.Response) -> str {
+    let cookie = r.header("Set-Cookie") ?? ""
+    cookie.split(";").get_cloned(0) ?? ""
+}
+
+/// The CSRF token in the `csrf-token` meta tag of the page `r`; `""` when it has none.
+priv fn meta_token(r: http.Response) -> str {
+    match (try std.text.split_once(text_of(r), "name=\"csrf-token\" content=\"")).ok() {
+        .Some(p) => match (try std.text.split_once(p.after, "\"")).ok() {
+            .Some(q) => q.before.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// `visit_headers` for a signed-in reader, as the upload script's requests carry them from a
+/// signed-in reader's page: the tests' reader (`ADA_EMAIL`, stored first when it is not yet)
+/// signs in through the sign-in form, and the lines hold the session's cookie after signing in
+/// and the CSRF token of a page opened with it.
+priv fn signed_in_headers() -> str needs { http.App, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    if User.with_email(ADA_EMAIL)? is .None {
+        let _ = seed_ada()?
+    }
+    let form = http.call(.Get, SIGN_IN_PATH)
+    let before = set_cookie_pair(form)
+    let sent = "session%5Bemail%5D=ada%40example.com&session%5Bpassword%5D=correct+horse+battery+staple"
+    let signed = http.call(.Post, "/session", "Cookie: ${before}\r\nX-CSRF-Token: ${meta_token(form)}\r\nContent-Type: application/x-www-form-urlencoded\r\n", sent)
+    let after = set_cookie_pair(signed)
+    let home = http.call(.Get, "/", "Cookie: ${after}\r\n")
+    let kept = set_cookie_pair(home)
+    let pair = if kept.is_empty() { after } else { kept }
+    "Cookie: ${pair}\r\nX-CSRF-Token: ${meta_token(home)}\r\n"
+}
+
+test "the signed-in headers are a signed-in reader's" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        // The new post form answers 200 only to a signed-in reader (anyone else is redirected).
+        let headers = signed_in_headers()?
+        assert http.call(.Get, "/posts/new", headers).status == 200
+    }
 }
 
 /// The `Cookie` header line of a visit to the home page, without the CSRF token.
@@ -236,7 +383,7 @@ test "a put to a stored file's path is refused" {
         Site.Web(test_config()),
     } {
         ready()?
-        assert http.call(.Put, "/vein/files/abc/a.png", visit_headers(), "x").status == 405
+        assert http.call(.Put, "/vein/files/abc/a.png", signed_in_headers()?, "x").status == 405
     }
 }
 
@@ -249,7 +396,7 @@ test "a put to the upload route with a forged token is not found" {
         Site.Web(test_config()),
     } {
         ready()?
-        assert http.call(.Put, "/vein/files/disk/abc", visit_headers(), "x").status == 404
+        assert http.call(.Put, "/vein/files/disk/abc", signed_in_headers()?, "x").status == 404
     }
 }
 
@@ -297,7 +444,7 @@ test "an upload of 8,388,609 bytes to the upload route is stored" {
     } {
         ready()?
         let body = "a".repeat(8_388_609)
-        assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        assert http.call(.Put, upload_url_for(body), signed_in_headers()?, body).status == 204
     }
 }
 
@@ -312,7 +459,7 @@ test "an upload of 100 MiB to the upload route is stored" {
     } {
         ready()?
         let body = "a".repeat(104_857_600)
-        assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        assert http.call(.Put, upload_url_for(body), signed_in_headers()?, body).status == 204
     }
 }
 
