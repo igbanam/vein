@@ -5,8 +5,8 @@
 /** @typedef {{kind: 'cmd'|'out', text: string}} Entry */
 
 /** A first run of v0.5.0: a new app, a scaffold, sign-in, the database, the tests and the dev
- *  loop. Every line is what `vein` 0.4.0 printed in a scratch app on 2026-12-27, and `vein` 0.5.0
- *  printed the same lines that day (only the migration's timestamp differs); the output is
+ *  loop. Every line is what `vein` 0.5.0 printed in a scratch app on 2026-12-27 (as 0.4.0 had; the
+ *  migration's timestamp is the earlier run's); the output is
  *  shortened, and a line that starts with `…` says what was left out of a list (the counts are
  *  real). Keep it in step with the static transcript in index.html, and run the commands again
  *  when a version changes. */

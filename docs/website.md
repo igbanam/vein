@@ -87,7 +87,7 @@ all of them in one commit:
 
 1. `site/assets/data/progress.js`:
    - in `WAVES`, set the finished wave's `status` to `'built'` and give it a `date`
-     (`'YYYY-MM-DD'`) and, in its summary, the version tagged on it (`(v0.4.0)`); then set the
+     (`'YYYY-MM-DD'`) and, in its summary, the version tagged on it (`(v0.5.0)`); then set the
      next wave's `status` to `'building'` if work on it has started (leave it `'planned'` when
      no wave is in flight, and say what comes next in the status page's prose);
    - in `PARITY`, change the `status` of each row that landed (for example `'building'` →

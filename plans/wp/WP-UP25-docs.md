@@ -75,8 +75,29 @@ Found on the way:
   a broadcast delivered.
 - First Pulse: `vein new blog`, the scaffold's list, "4 migrations applied", 73 of 73 after the
   scaffold, and `picked=112 executed=102 … cached=10` after authentication: each as the page
-  quotes. The hand-written half of the tutorial (seeds, the guard, the live list) was not typed in
-  again; the generators write the same code as 0.4.0.
+  quotes.
+- First Pulse, end to end (review round): the whole page as written, on `vein` 0.5.0 built from
+  the branch's head and Blood 0.0.25, each hand-written block taken from the page's own HTML.
+  `vein new blog` (46 creates), the scaffold's 13 lines, `db migrate` ("4 migrations applied"),
+  73 of 73, `generate authentication` (14 creates, 6 edits, 11 notes), "1 migration applied",
+  the seeds ("the seeds are loaded", twice), the guard on five actions: `vein test` → `picked=112
+  … passed=106 failed=6` (the six tests that write a post; four print `303 != 200`, one fails on
+  a token it never got, one on a 303 that led elsewhere); with `signed_in_browser` in the eleven
+  places, 112 of 112; the partial, the index, `Post.create` and `seed_post`: `vein check` →
+  "check: ok", `vein test` → `picked=112 executed=102 passed=112 … cached=10`. `vein dev`: the
+  five lines the page shows ("compiled 15 templates … (0 files written, 15 unchanged)", "assets: 9
+  files (307373 bytes)"). With curl: anonymous `GET /posts/new` → 303 to `/session/new`; a wrong
+  password and an unknown address → "Try another email address or password."; sign-in → 303; a
+  signed-in `POST /posts` → 303 to `/posts/1`, and the stream opened from the index's
+  `turbo-stream-source` printed the three lines the page shows (`id: 1`, the `prepend` of
+  `post_1`); asked again with `Last-Event-ID: 0` it sent the same event. No figure on the page
+  differed. One sentence changed: the six failures do not all say `303 != 200` (four do).
+- "One binary", the rest (review round), on that app: `serve`'s `POST /posts … status=303` and
+  `DEBUG vein.cable: deliver op=deliver topic=posts count=1`; with the sample task set to every
+  minute, `jobs schedule` → `scheduling env=development tasks=1`, `recurring task fired
+  task=nightly_ping … outcome=pushed`; `jobs work` → `job performed job=Ping queue=default id=1
+  attempt=1 … outcome=ok`, `stopping signal=SIGTERM`. As the tabs show (they leave out
+  timestamps and durations, and the tab's fire time is the earlier run's).
 
 ## Rulings
 
