@@ -174,7 +174,8 @@ Run every command from the repository root (or any folder under it), with
    parameter-name set (26 words) and `Self`, `is`, `provide` and `try`, as it was on 0.0.23.
    One thing differs beside them: 0.0.25 accepts reading a variable named `provide` or `try`,
    which 0.0.23 refused, and that refusal was the reason given for keeping those two words.
-   Neither list was changed.
+   Neither list was changed: the two words stay refused in 0.5.0, which changes nothing a
+   generator accepts (ruling fr-reserved), and whether to drop them is WP-43's.
 
    Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
 

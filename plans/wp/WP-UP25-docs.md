@@ -203,6 +203,8 @@ and comment text only; no behaviour changes. The list is in the ledger, "Final r
 
 Ruling: the comment in `pkg/vein/gen/reserved.blood` is not re-dated and no list is changed — the dispatch says a difference stops the item, and the comment's reason for keeping `is`, `provide` and `try` ("reading such a name is still refused") is no longer true for two of them on 0.0.25 — cost if wrong: one comment that still ends at 0.0.23 until the lead rules.
 
+The lead ruled (fr-reserved, ledger): the two words stay for 0.5.0, the comment now says what 0.0.25 does (re-dated, comment text only), and dropping them is WP-43's.
+
 Ruling: the comment in `pkg/vein/template/source.blood` is re-dated — its three positions (function name, namespace segment, call) gave the same sets under both toolchains, and the function-name set is exactly `is_keyword`'s 26 words — cost if wrong: none; it is what was measured.
 
 Ruling: the two `let` forms were measured apart — `let <word> = 1` (the comment's form) fails later with `untyped_literal` for every word, which is not a syntax refusal, so a second file binds `let <word>: i64 = 1` and reads it — cost if wrong: none; both are recorded.
