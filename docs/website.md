@@ -38,7 +38,9 @@ all of them in one commit:
 
 1. `site/assets/data/progress.js`:
    - in `WAVES`, set the finished wave's `status` to `'built'` and give it a `date`
-     (`'YYYY-MM-DD'`), then set the next wave's `status` to `'building'`;
+     (`'YYYY-MM-DD'`) and, in its summary, the version tagged on it (`(v0.4.0)`); then set the
+     next wave's `status` to `'building'` if work on it has started (leave it `'planned'` when
+     no wave is in flight, and say what comes next in the status page's prose);
    - in `PARITY`, change the `status` of each row that landed (for example `'building'` →
      `'built'`), and its `wave` where it names the wave that delivered it.
 2. The static wave lists shown without JavaScript, which must match `WAVES`:
@@ -68,6 +70,20 @@ all of them in one commit:
    Look at each hit: future tense ("will", "arrives"), "Building (wave …)" lists at the end of
    pages, and status badges in tables (`site/docs/cli/index.html`, `site/docs/first-pulse/index.html`)
    all need moving on.
+7. The version. A wave that lands is tagged, and the tag moves in four places that must agree:
+   the install recipe in `README.md`, the same recipe in `site/docs/installation/index.html`
+   (`tag: "vX.Y.Z"`, and what `vein about` prints), the list of versions at the top of
+   `site/docs/status/index.html` and of `site/changelog/index.html`, and the newest version
+   named on the landing page (`site/index.html`, the `strip` line and the `experimental`
+   section). Search for the old tag:
+
+   ```sh
+   grep -rn "v0.4.0" README.md site/
+   ```
+
+   The new pages for a wave (a feature page, the steps in `site/docs/upgrading/index.html`) are
+   part of the same change: the site is Vein's documentation, so a wave is not recorded until
+   the site says what is in it.
 
 ## Adding a docs page
 
@@ -78,9 +94,21 @@ all of them in one commit:
      descriptions;
    - the canonical link and `og:url`: `https://igbanam.github.io/vein/docs/<slug>/`;
    - the group name in the `.docs-crumbs` line, keeping its "All docs" link;
-   - everything inside `<article class="docs-content">`: exactly one `h1`, then the preview
-     callout (`<aside class="note preview" role="note">`) as it is, then the content. Give every
-     `h2` and `h3` an `id`.
+   - everything inside `<article class="docs-content">`: exactly one `h1`, then the callout
+     (`<aside class="note preview" role="note">`; the class name is historical) with exactly
+     this paragraph, then the content:
+
+     ```html
+     <p><strong>Experimental:</strong> Vein is early. This page describes the current release unless a part is marked Planned; names may change between versions.</p>
+     ```
+
+     The callout is a promise about the page: everything on it is in the version the
+     installation page names, except a part marked Planned in the page's own way (a
+     `Planned (wave …)` item in its "Built and planned" list, a `Planned` status badge, or the
+     word beside the thing itself). So a page may not describe a design that has not shipped
+     without marking it, and what is built but not yet run for real (PostgreSQL, a real
+     `kamal setup`) is said in plain words where a reader would rely on it. Give every `h2` and
+     `h3` an `id`.
 3. Keep the inline view-transition `<style>` exactly as it is in every head, right after the
    viewport meta:
 
@@ -109,7 +137,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release`. Not released: there is no tagged version yet. |
+| Built | Merged into `release` and in the version named on the installation page (`v0.4.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
