@@ -285,7 +285,7 @@ test "a delivered message carries its cursor as the event id" {
     }
 }
 
-test "earlier frames of a batch carry the cursor before the batch" {
+test "every frame of a batch carries its own message's cursor" {
     provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
         publish_text("posts", "old")?
         let _ = open(1, "posts")
@@ -294,7 +294,7 @@ test "earlier frames of a batch carry the cursor before the batch" {
         publish_text("posts", "a")?
         publish_text("posts", "b")?
         pump(mut cursors)
-        assert drained() == [(1u32, "1", "a"), (1u32, "3", "b")]
+        assert drained() == [(1u32, "2", "a"), (1u32, "3", "b")]
     }
 }
 
@@ -351,7 +351,7 @@ test "a reconnecting stream receives its backlog" {
         let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 3\r\n")
         let cursors = Cursors.new()
         pump(mut cursors)
-        assert drained() == [(1u32, "3", "m4"), (1u32, "5", "m5")]
+        assert drained() == [(1u32, "4", "m4"), (1u32, "5", "m5")]
     }
 }
 
@@ -408,7 +408,7 @@ test "a long backlog goes on at the next tick in order" {
     }
 }
 
-test "a stream whose queue refuses a backlog message stays in the backlog at its cursor" {
+test "a stream whose queue refuses a backlog message stays in the backlog after the last message it took" {
     provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
         for i in 1u64..=5 {
             publish_text("posts", "m$i")?
@@ -416,7 +416,23 @@ test "a stream whose queue refuses a backlog message stays in the backlog at its
         let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
         let cursors = Cursors.new()
         pump(mut cursors)
-        assert Listeners.backlog("posts") == [(conn(1), 0)]
+        assert Listeners.backlog("posts") == [(conn(1), 2)]
+    }
+}
+
+test "a stream whose queue refused a message goes on after the last message it took" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=5 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let first = drained()
+        pump(mut cursors)
+        pump(mut cursors)
+        first.append_move(drained())
+        assert first == [(1u32, "1", "m1"), (1u32, "2", "m2"), (1u32, "3", "m3"), (1u32, "4", "m4")]
     }
 }
 
@@ -546,7 +562,7 @@ priv layer Broken.PubSub: PubSub {
     fn publish(topic: str, payload: [u8]) fails { Error } {
         fail .Backend
     }
-    fn poll(topic: str, cursor: u64, mut out: Vec<Vec<u8>>) -> u64 fails { Error } {
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
         if topic == "broken" { fail .Backend }
         cursor
     }
@@ -652,6 +668,276 @@ test "a tick with nothing to deliver logs nothing" {
         pump(mut cursors)
         pump(mut cursors)
         assert record_lines().is_empty()
+    }
+}
+
+// Fairness and budgets (lead rulings L2, L3, L6).
+
+/// Opens 16 streams on `stuck` that resume from 0 and one on `other` (slot 17): with one frame
+/// allowed per stream and nothing drained, the 16 take one message each and are then refused at
+/// every turn.
+priv fn sixteen_stuck(stuck: str, other: str) needs { vein.crypto.Keys, http.SseHub, Listeners, PubSub } fails { Error } {
+    for i in 1u64..=3 {
+        publish_text(stuck, "$stuck$i")?
+    }
+    publish_text(other, "${other}1")?
+    for slot in 1u32..=16 {
+        let _ = status_of(slot, stream_path(stuck), "Last-Event-ID: 0\r\n")
+    }
+    let _ = status_of(17, stream_path(other), "Last-Event-ID: 0\r\n")
+}
+
+/// The data of every frame the hub queued for slot 17.
+priv fn to_slot_17() -> Vec<str> needs { http.SseHub } {
+    let out: Vec<str> = []
+    for (slot, _, data) in drained() {
+        if slot == 17 { out.push(data.clone()) }
+    }
+    out
+}
+
+test "sixteen streams stuck on topic a do not keep a stream of topic b from catching up" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        sixteen_stuck("a", "b")?
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert to_slot_17() == ["b1"]
+    }
+}
+
+test "sixteen streams stuck on topic b do not keep a stream of topic a from catching up" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        sixteen_stuck("b", "a")?
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert to_slot_17() == ["a1"]
+    }
+}
+
+/// Opens 16 streams on `busy` that resume from 0 behind 250 messages (each takes three ticks of
+/// catch-up turns) and one on `other` (slot 17) behind one message.
+priv fn sixteen_busy(busy: str, other: str) needs { vein.crypto.Keys, http.SseHub, Listeners, PubSub } fails { Error } {
+    for i in 1u64..=250 {
+        publish_text(busy, "$busy$i")?
+    }
+    publish_text(other, "${other}1")?
+    for slot in 1u32..=16 {
+        let _ = status_of(slot, stream_path(busy), "Last-Event-ID: 0\r\n")
+    }
+    let _ = status_of(17, stream_path(other), "Last-Event-ID: 0\r\n")
+}
+
+test "the catch-up turns start at another topic every tick, so topic a's long backlogs do not hold back topic b" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 10_000 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        sixteen_busy("a", "b")?
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert to_slot_17() == ["b1"]
+    }
+}
+
+test "the catch-up turns start at another topic every tick, so topic b's long backlogs do not hold back topic a" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 10_000 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        sixteen_busy("b", "a")?
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert to_slot_17() == ["a1"]
+    }
+}
+
+test "a stream whose push was refused skips its next turn" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=3 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        pump(mut cursors)
+        assert drained().is_empty()
+    }
+}
+
+test "a stream that skipped its turn is served at the turn after" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        for i in 1u64..=3 {
+            publish_text("posts", "m$i")?
+        }
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 0\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        let _ = drained()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert drained_data() == ["m2"]
+    }
+}
+
+/// Pub/sub inside a Redis back-off window after its first head: `head("posts")` answers 5 once,
+/// then fails `Backend`; every `poll` answers its cursor and nothing.
+priv layer Backoff.PubSub: PubSub {
+    let heads: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        fail .Backend
+    }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        let n = heads.with_mutex { h =>
+            h += 1
+            h
+        }
+        if n > 1 { fail .Backend }
+        5
+    }
+}
+
+test "a stream behind the topic stays in the backlog when nothing came back and the head fails" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Backoff.PubSub, std.Log.Null } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 2\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert Listeners.backlog("posts") == [(conn(1), 2)]
+    }
+}
+
+test "a stream behind the topic does not rejoin the hub when nothing came back and the head fails" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Backoff.PubSub, std.Log.Null } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 2\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert http.SseHub.subscriber_count("posts") == 0
+    }
+}
+
+/// Pub/sub whose messages are gone (trimmed, say): `head` answers 5, `poll` answers its cursor
+/// and nothing.
+priv layer Trimmed.PubSub: PubSub {
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        fail .Backend
+    }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        5
+    }
+}
+
+test "a stream behind the topic rejoins the hub when nothing came back and the head answers" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Trimmed.PubSub, std.Log.Null } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 2\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert http.SseHub.subscriber_count("posts") == 1
+    }
+}
+
+/// What `Counted.PubSub` was asked.
+priv service Counted {
+    fn polls() -> Vec<str>
+    fn heads() -> Vec<str>
+}
+
+/// Pub/sub that records every `poll` and `head` by topic and holds no message; `head` of a topic
+/// starting with `broken` fails `Backend`.
+priv layer Counted.PubSub: PubSub, Counted {
+    let polled: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    let headed: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        fail .Backend
+    }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        polled.with_mutex { a => a.push(topic.clone()) }
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        headed.with_mutex { a => a.push(topic.clone()) }
+        if topic.starts_with("broken") { fail .Backend }
+        0
+    }
+    fn polls() -> Vec<str> {
+        polled.with_mutex { a => a.clone() }
+    }
+    fn heads() -> Vec<str> {
+        headed.with_mutex { a => a.clone() }
+    }
+}
+
+/// The distinct names in `names`.
+priv fn distinct(names: Vec<str>) -> u64 {
+    let seen: Map<str, bool> = Map.new()
+    for n in names {
+        seen.insert(n.clone(), true)
+    }
+    seen.len()
+}
+
+/// Opens one stream on each of `n` topics `t0`, `t1`, ….
+priv fn open_topics(n: u32) needs { vein.crypto.Keys, http.SseHub, Listeners } {
+    for i in 0u32..n {
+        let _ = open(i + 1, "t$i")
+    }
+}
+
+test "the pump asks the head of at most 16 new topics per tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Counted.PubSub, std.Log.Null } {
+        open_topics(40)
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert Counted.heads().len() == 16
+    }
+}
+
+test "the pump polls at most 64 topics per tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Counted.PubSub, std.Log.Null } {
+        open_topics(100)
+        let cursors = Cursors.new()
+        for _ in 0u64..8 {
+            pump(mut cursors)
+        }
+        let before = Counted.polls().len()
+        pump(mut cursors)
+        assert Counted.polls().len() - before == 64
+    }
+}
+
+test "the pump polls every topic in turn" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Counted.PubSub, std.Log.Null } {
+        open_topics(100)
+        let cursors = Cursors.new()
+        for _ in 0u64..8 {
+            pump(mut cursors)
+        }
+        let before = Counted.polls().len()
+        pump(mut cursors)
+        pump(mut cursors)
+        let recent: Vec<str> = []
+        let i: u64 = 0
+        for t in Counted.polls() {
+            if i >= before { recent.push(t.clone()) }
+            i += 1
+        }
+        assert distinct(recent) == 100
+    }
+}
+
+test "a topic whose head fails is asked again after a back-off that doubles" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Counted.PubSub, std.Log.Null } {
+        let _ = open(1, "broken")
+        let cursors = Cursors.new()
+        for _ in 0u64..7 {
+            pump(mut cursors)
+        }
+        assert Counted.heads().len() == 3
     }
 }
 

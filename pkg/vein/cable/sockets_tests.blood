@@ -71,7 +71,7 @@ priv fn chat(incoming: Incoming) -> Vec<Outgoing> {
             if incoming.channel == "Mute" { return [] }
             [.Reject { reason: "unknown channel" }]
         },
-        .Message { data } => {
+        .Message { data, .. } => {
             if incoming.channel == "Chat" { return [.Broadcast { stream: "chat", data: data.clone() }] }
             if incoming.channel == "Echo" { return [.Reply { data: data.clone() }] }
             if incoming.channel == "Who" {
@@ -81,7 +81,199 @@ priv fn chat(incoming: Incoming) -> Vec<Outgoing> {
             if incoming.channel == "Shut" { return [.Close { reason: "bye", reconnect: false }] }
             []
         },
-        .Unsubscribe => [],
+        .Unsubscribe { .. } => [],
+    }
+}
+
+/// A channel that tells where a subscription goes (lead ruling L5): it confirms on `room:7`
+/// (`room:none` for the id `bare`, confirmed with no stream), answers a message with the stream
+/// the socket says it came on, and on an unsubscribe broadcasts that stream on `audit`.
+priv fn where_channel(incoming: Incoming) -> Vec<Outgoing> {
+    match incoming.received {
+        .Subscribe { .. } => {
+            if incoming.id == "bare" { return [.Confirm { stream: .None }] }
+            [.Confirm { stream: .Some("room:7") }]
+        },
+        .Message { stream, .. } => {
+            let s = stream ?? "none"
+            [.Reply { data: "{\"stream\":\"$s\"}" }]
+        },
+        .Unsubscribe { stream } => {
+            let s = stream ?? "none"
+            [.Broadcast { stream: "audit", data: "{\"left\":\"$s\"}" }]
+        },
+    }
+}
+
+/// The payloads published on `topic`, as text.
+priv fn published_on(topic: str) -> Vec<str> needs { PubSub } fails { Error } {
+    let out: Vec<Polled> = []
+    let _ = PubSub.poll(topic, 0, mut out)?
+    let texts: Vec<str> = []
+    for m in out {
+        texts.push(std.text.from_utf8_lossy(m.payload))
+    }
+    texts
+}
+
+test "a message reaches the channel with the stream its subscription was confirmed with" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"post\":2}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"stream\":\"room:7\"}}"]
+    }
+}
+
+test "a message right behind its subscribe reaches the channel with the confirmed stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"stream\":\"room:7\"}}")
+    }
+}
+
+test "a message on a subscription confirmed without a stream carries none" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "bare", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"bare\",\"data\":{}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"bare\",\"data\":{\"stream\":\"none\"}}"]
+    }
+}
+
+test "an unsubscribe reaches the channel with the stream its subscription was confirmed with" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        send_text(5, "{\"op\":\"unsubscribe\",\"id\":\"a\"}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert published_on("audit")? == ["{\"left\":\"room:7\"}"]
+    }
+}
+
+test "an unsubscribe right behind its subscribe reaches the channel with the confirmed stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        send_text(5, "{\"op\":\"unsubscribe\",\"id\":\"a\"}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert published_on("audit")? == ["{\"left\":\"room:7\"}"]
+    }
+}
+
+/// Pub/sub that counts `head` calls and holds no message; `head` of `broken` fails `Backend`.
+priv layer Heads.PubSub: PubSub, HeadCount {
+    let asked: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {}
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        asked.with_mutex { n => n += 1 }
+        if topic == "broken" { fail .Backend }
+        0
+    }
+    fn heads() -> u64 {
+        asked.with_mutex { n => n }
+    }
+}
+
+priv service HeadCount {
+    fn heads() -> u64
+}
+
+test "the sockets ask the head of at most 16 new streams per tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        for i in 1..=20 {
+            subscribe(5, "s$i", "Rooms")
+        }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        assert HeadCount.heads() == 16
+    }
+}
+
+test "the sockets follow the streams past the tick's heads at the next tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        for i in 1..=20 {
+            subscribe(5, "s$i", "Rooms")
+        }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        assert HeadCount.heads() == 20
+    }
+}
+
+test "a stream whose head fails is asked again after a back-off that doubles" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Broken")
+        for _ in 0..7 {
+            pump_wire(mut c) { _ => [Outgoing.Confirm { stream: .Some("broken") }] }
+        }
+        assert HeadCount.heads() == 3
+    }
+}
+
+/// Feeds `raw` `n` messages on subscription `a`.
+priv fn feed_messages(raw: i32, n: u64) needs { Script } {
+    let bytes: Vec<u8> = []
+    for i in 0..n { bytes.push_bytes(client_text("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"i\":$i}}")) }
+    Script.feed(raw, bytes)
+}
+
+test "one socket hands the channel at most 64 messages a second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        feed_messages(5, 100)
+        tick(mut c)
+        tick(mut c)
+        tick(mut c)
+        assert server_frames(5).len() == 64
+    }
+}
+
+test "a socket past its message rate is read again a second later" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        feed_messages(5, 100)
+        tick(mut c)
+        tick(mut c)
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        tick(mut c)
+        assert server_frames(5).len() == 32
     }
 }
 

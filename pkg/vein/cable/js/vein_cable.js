@@ -4,10 +4,12 @@
  *
  * createConsumer(url) opens one socket to the app (default /vein/cable/socket), sending the token
  * of <meta name="vein-cable-token"> as the token parameter, read again at each (re)connect so a
- * page Turbo has replaced sends its own token. consumer.subscribe(channel, params,
+ * page Turbo has replaced sends its own token. It remembers the token it connected with: on
+ * subscribe and on turbo:load, a different token in the page (another user, or none after
+ * sign-out) closes the socket and opens a new one at once. consumer.subscribe(channel, params,
  * callbacks) answers { send(data), unsubscribe() }; the callbacks are connected, received,
  * rejected and disconnected. After a close or an error the socket reconnects (0.5 s doubling to
- * 30 s, 20 % jitter, reset by a confirm or 10 s connected); 10 s without a ping means it is dead;
+ * 30 s, 20 % jitter, reset only after 10 s connected); 10 s without a ping means it is dead;
  * every live subscription is sent again after each welcome; reconnect: false stops it. One
  * ES2017 module, no dependencies, no build step. It never writes to the page.
  */
@@ -22,12 +24,16 @@ export function createConsumer(url = "/vein/cable/socket") {
   return new Consumer(url)
 }
 
+function pageToken() {
+  const meta = document.querySelector("meta[name=vein-cable-token]")
+  return (meta && meta.getAttribute("content")) || ""
+}
+
 function socketUrl(path) {
   const target = new URL(path, location.href)
   if (target.protocol === "https:") target.protocol = "wss:"
   if (target.protocol === "http:") target.protocol = "ws:"
-  const meta = document.querySelector("meta[name=vein-cable-token]")
-  const token = meta ? meta.getAttribute("content") : ""
+  const token = pageToken()
   if (token) target.searchParams.set("token", token)
   return target.toString()
 }
@@ -48,6 +54,8 @@ class Consumer {
     this.retry = 0
     this.watch = 0
     this.stable = 0
+    this.token = ""
+    document.addEventListener("turbo:load", () => this.refresh())
     this.open()
   }
 
@@ -55,6 +63,7 @@ class Consumer {
     if (!isObject(params)) throw new TypeError("params must be an object")
     const id = "s" + (this.count + 1)
     frameText({ op: "subscribe", id, channel, params })
+    this.refresh()
     this.count += 1
     const sub = { id, channel, params, callbacks, confirmed: false }
     this.subs.set(sub.id, sub)
@@ -65,8 +74,18 @@ class Consumer {
     }
   }
 
+  refresh() {
+    if (this.stopped || pageToken() === this.token) return
+    const socket = this.socket
+    this.detach()
+    clearTimeout(this.retry)
+    if (socket) socket.close()
+    this.open()
+  }
+
   open() {
     if (this.stopped) return
+    this.token = pageToken()
     const socket = new WebSocket(socketUrl(this.path), PROTOCOL)
     this.socket = socket
     this.welcomed = false
@@ -122,6 +141,14 @@ class Consumer {
 
   onClose(socket) {
     if (socket !== this.socket) return
+    this.detach()
+    if (this.stopped) return
+    const jitter = 0.8 + Math.random() * 0.4
+    this.retry = setTimeout(() => this.open(), this.delay * jitter)
+    this.delay = Math.min(this.delay * 2, LAST_DELAY)
+  }
+
+  detach() {
     this.socket = null
     this.welcomed = false
     clearTimeout(this.watch)
@@ -132,10 +159,6 @@ class Consumer {
         this.notify(sub, "disconnected")
       }
     }
-    if (this.stopped) return
-    const jitter = 0.8 + Math.random() * 0.4
-    this.retry = setTimeout(() => this.open(), this.delay * jitter)
-    this.delay = Math.min(this.delay * 2, LAST_DELAY)
   }
 
   watchPings() {
@@ -166,7 +189,6 @@ class Consumer {
     const sub = this.subs.get(id)
     if (!sub) return
     sub.confirmed = true
-    this.delay = FIRST_DELAY
     this.notify(sub, "connected")
   }
 

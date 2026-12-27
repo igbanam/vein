@@ -59,10 +59,14 @@ pub enum Received {
     /// To subscribe, with its `params` (the raw JSON object, `{}` when it sent none). The answer
     /// must hold `Outgoing.Confirm` (else the subscription is rejected).
     Subscribe { params: str }
-    /// A message on a confirmed subscription: `data` is the raw JSON object.
-    Message { data: str }
-    /// It dropped the subscription (already gone when `receive` hears of it).
-    Unsubscribe
+    /// A message on a confirmed subscription: `data` is the raw JSON object, `stream` the stream
+    /// the app confirmed the subscription with (`None` when it confirmed none). The stream comes
+    /// from the server's record of the subscription, never from the client: a channel routes by
+    /// it, not by anything in `data` (lead ruling L5).
+    Message { data: str, stream: Option<str> }
+    /// It dropped the subscription (already gone when `receive` hears of it); `stream` as for
+    /// `Message`.
+    Unsubscribe { stream: Option<str> }
 }
 
 /// What the app's channels answer an `Incoming` with; every item applies to the incoming's
@@ -71,10 +75,13 @@ pub enum Received {
 pub enum Outgoing {
     /// Confirms a subscription; with a `stream`, every broadcast on that stream (a `PubSub` topic,
     /// 1 to 512 bytes) reaches the subscription as a `message`. Only an answer to `Subscribe`.
-    /// The stream name must be chosen by the program, never built from client `params` or data:
-    /// each stream the sockets follow is polled and may keep a deferred backlog, bounded per
+    /// The stream name must be chosen by the program, never copied from client `params` or data:
+    /// build it only from params the channel has checked (a record id the identity may see, say).
+    /// Each stream the sockets follow is polled and may keep a deferred backlog, bounded per
     /// stream (one poll batch, at most 100 payloads of 64 KiB), so names the client can mint
-    /// would let it multiply that memory.
+    /// would let it multiply that memory. Later `Message`s and the `Unsubscribe` of the
+    /// subscription carry this stream back (lead ruling L5). The streams share `PubSub`'s topics
+    /// with the event streams (`pump`).
     Confirm { stream: Option<str> }
     /// Rejects a subscription with `reason` (cut to 256 bytes). Only an answer to `Subscribe`;
     /// it wins over a `Confirm` in the same answer.
@@ -109,6 +116,10 @@ pub struct Socket {
     priv prepared: bool
     priv last_seen_ms: u64
     priv last_ping_ms: u64
+    /// When the socket's current one-second message window began, and the messages it handed the
+    /// app in it (lead ruling L6).
+    priv window_ms: u64
+    priv window_texts: u64
     priv closing_since: Option<u64>
     /// Its own replies took the queue past the limit (closed 1008).
     priv overflowed: bool
@@ -234,6 +245,8 @@ pub layer Sockets.Memory(limits: SocketLimits): Sockets {
                 prepared: false,
                 last_seen_ms: 0,
                 last_ping_ms: 0,
+                window_ms: 0,
+                window_texts: 0,
                 closing_since: .None,
                 overflowed: false,
                 slow: false,
@@ -321,6 +334,11 @@ priv const TEXTS_PER_TICK: u64 = 1_024
 /// last; lead ruling 34b-fanout), beside the 32 messages.
 priv const TEXT_BYTES_PER_SOCKET: u64 = 32_768
 
+/// The most messages one socket hands the app per second (a window that starts at its first
+/// message), beside the per-tick limits; past it the socket is not read until the window ends,
+/// so the rest wait in its reader and the kernel's buffer (lead ruling L6).
+priv const TEXTS_PER_SOCKET_SECOND: u64 = 64
+
 /// The most broadcast bytes queued per tick across all sockets: a payload counts its frame once
 /// per subscription it reaches. Payloads past it wait, in order, for the next tick; at least one
 /// payload goes out per tick (lead ruling 34b-fanout).
@@ -356,11 +374,18 @@ priv fn pump_wire(mut cursors: Cursors, receive: (Incoming) -> Vec<Outgoing> fro
         let _ = Wire.send(raw, close_frame(CLOSE_TRY_LATER, "too many sockets"), 0)
         Wire.close(raw)
     }
+    begin_tick(mut cursors)
     let pending = read_sockets(now, limits)
-    for p in pending {
+    for p in move pending {
         if p.after_subscribe {
-            let live = if p.incoming.received is .Unsubscribe { drop_subscription(p.socket, p.incoming.id) } else { is_subscribed(p.socket, p.incoming.id) }
-            if !live { continue }
+            // Asked once its subscribe is answered: only if confirmed, with the confirmed stream.
+            let confirmed = if p.incoming.received is .Unsubscribe { .. } { drop_subscription(p.socket, p.incoming.id) } else { subscribed_stream(p.socket, p.incoming.id) }
+            let .Some(stream) = confirmed else { continue }
+            p.incoming.received = match p.incoming.received {
+                .Message { data, .. } => .Message { data: data.clone(), stream },
+                .Unsubscribe { .. } => .Unsubscribe { stream },
+                .Subscribe { params } => .Subscribe { params: params.clone() },
+            }
         }
         let answers = receive(p.incoming)?
         answer_pending(mut cursors, p, answers, now, limits)
@@ -414,6 +439,14 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
         s.last_ping_ms = now
         queue_text(mut s, welcome_text(), limits)
     }
+    if now.saturating_sub(s.window_ms) >= 1_000 {
+        s.window_ms = now
+        s.window_texts = 0
+    }
+    let allowed = std.num.min(std.num.min(TEXTS_PER_SOCKET, texts), TEXTS_PER_SOCKET_SECOND.saturating_sub(s.window_texts))
+    if allowed == 0 {
+        return
+    }
     if s.reader.rx.len() < READ_CHUNK {
         match Wire.recv(s.raw, std.num.min(READ_CHUNK, budget)) {
             .Data(bytes) => {
@@ -427,13 +460,14 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
             },
         }
     }
-    let events = read_frames(mut s.reader, limits.max_message_bytes, std.num.min(TEXTS_PER_SOCKET, texts), TEXT_BYTES_PER_SOCKET)
+    let events = read_frames(mut s.reader, limits.max_message_bytes, allowed, TEXT_BYTES_PER_SOCKET)
     for e in events {
         if s.closing_since is .Some(_) { break }
         s.last_seen_ms = now
         match e {
             .Text(bytes) => {
                 texts = texts.saturating_sub(1)
+                s.window_texts = s.window_texts.saturating_add(1)
                 read_message(mut s, bytes, now, limits, mut pending)
             },
             .Ping(payload) => queue_frame(mut s, pong_frame(payload), limits),
@@ -463,20 +497,21 @@ priv fn read_message(mut s: Socket, bytes: [u8], now: u64, limits: SocketLimits,
         },
         .Message { id, data } => {
             if subscription_of(s, id) is .Some(sub) {
-                pending.push(Pending { socket: s.id, after_subscribe: false, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Message { data } } })
+                pending.push(Pending { socket: s.id, after_subscribe: false, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Message { data, stream: sub.stream.clone() } } })
             } else if asked_of(s, id) is .Some(sub) {
-                // Sent right behind its own subscribe: it reaches the app only if that is confirmed.
-                pending.push(Pending { socket: s.id, after_subscribe: true, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Message { data } } })
+                // Sent right behind its own subscribe: it reaches the app only if that is confirmed,
+                // with the stream it was confirmed with.
+                pending.push(Pending { socket: s.id, after_subscribe: true, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Message { data, stream: .None } } })
             }
         },
         .Unsubscribe { id } => {
             if subscription_of(s, id) is .Some(sub) {
                 let channel = sub.channel.clone()
                 s.subs.retain { x => x.id != id }
-                pending.push(Pending { socket: s.id, after_subscribe: false, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel, received: .Unsubscribe } })
+                pending.push(Pending { socket: s.id, after_subscribe: false, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel, received: .Unsubscribe { stream: sub.stream.clone() } } })
             } else if asked_of(s, id) is .Some(sub) {
                 // Sent right behind its own subscribe: dropped once that is answered, in order.
-                pending.push(Pending { socket: s.id, after_subscribe: true, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Unsubscribe } })
+                pending.push(Pending { socket: s.id, after_subscribe: true, incoming: Incoming { socket: s.id, identity: s.identity.clone(), id, channel: sub.channel.clone(), received: .Unsubscribe { stream: .None } } })
             }
         },
     }
@@ -490,24 +525,26 @@ priv fn asked_of(s: Socket, id: str) -> Option<Subscription> {
     .None
 }
 
-/// Whether the socket `socket` (still open) has the subscription `id` now.
-priv fn is_subscribed(socket: u64, id: str) -> bool needs { Sockets } {
-    let found = false
+/// The stream the subscription `id` of the socket `socket` (still open) was confirmed with, when
+/// it has that subscription now (`.Some(.None)` for one confirmed with no stream).
+priv fn subscribed_stream(socket: u64, id: str) -> Option<Option<str>> needs { Sockets } {
+    let found: Option<Option<str>> = .None
     let sockets = Sockets.take()
     for s in sockets {
-        if s.id == socket && !s.dead && s.closing_since is .None && subscription_of(s, id) is .Some(_) { found = true }
+        if s.id == socket && !s.dead && s.closing_since is .None && subscription_of(s, id) is .Some(sub) { found = .Some(sub.stream.clone()) }
     }
     Sockets.put(move sockets)
     found
 }
 
-/// Drops the subscription `id` of the socket `socket`; whether it had one.
-priv fn drop_subscription(socket: u64, id: str) -> bool needs { Sockets } {
-    let found = false
+/// Drops the subscription `id` of the socket `socket`; the stream it was confirmed with, when it
+/// had one (as `subscribed_stream`).
+priv fn drop_subscription(socket: u64, id: str) -> Option<Option<str>> needs { Sockets } {
+    let found: Option<Option<str>> = .None
     let sockets = Sockets.take()
     for s in mut sockets {
-        if s.id == socket && subscription_of(s, id) is .Some(_) {
-            found = true
+        if s.id == socket && subscription_of(s, id) is .Some(sub) {
+            found = .Some(sub.stream.clone())
             s.subs.retain { x => x.id != id }
         }
     }
@@ -629,15 +666,15 @@ priv fn is_stream(name: str) -> bool {
     !name.is_empty() && name.len() <= MAX_STREAM_BYTES
 }
 
-/// Starts reading `stream` from now (`PubSub.head`) unless it is read already; a failed head
-/// logs `Warn` and the stream is tried again by `deliver`.
+/// Starts reading `stream` from now (`PubSub.head`) unless it is read already, within the tick's
+/// 16 head calls and outside the stream's back-off (`first_cursor`, lead ruling L6); a stream
+/// not started now is tried again by `deliver` on a later tick, from the head it reads then.
 priv fn follow_stream(mut cursors: Cursors, stream: str) needs { PubSub, std.Log } {
     for (t, _) in cursors.positions {
         if t == stream { return }
     }
-    match try PubSub.head(stream) {
-        .Ok(h) => cursors.positions.push((stream.clone(), h)),
-        .Err(_) => warn_failure("head", stream),
+    if first_cursor(mut cursors, stream) is .Some(h) {
+        cursors.positions.push((stream.clone(), h))
     }
 }
 
@@ -662,30 +699,37 @@ priv fn deliver(mut cursors: Cursors, now: u64, limits: SocketLimits) needs { So
 /// Streams no socket follows any more are forgotten, with what was kept for them; a new one
 /// starts from now.
 priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: SocketLimits) needs { Sockets, PubSub, std.Log } {
-    let wanted: Vec<str> = []
+    let wanted: Map<str, bool> = Map.new()
     for s in sockets {
         if s.dead { continue }
         for sub in s.subs {
-            if sub.stream is .Some(name) && !wanted.contains(name.clone()) { wanted.push(name.clone()) }
+            if sub.stream is .Some(name) && !wanted.contains(name.clone()) { wanted.insert(name.clone(), true) }
         }
     }
     let known: Vec<(str, u64)> = []
+    let read: Map<str, bool> = Map.new()
     for (t, c) in cursors.positions {
-        if wanted.contains(t.clone()) { known.push((t.clone(), c)) }
+        if wanted.contains(t.clone()) {
+            known.push((t.clone(), c))
+            read.insert(t.clone(), true)
+        }
     }
     cursors.positions = known
-    for name in wanted {
+    cursors.retry.retain { t, _ => wanted.contains(t.clone()) }
+    for name in wanted.keys_view() {
+        if cursors.heads_left == 0 { break }
+        if read.contains(name.clone()) { continue }
         follow_stream(mut cursors, name)
     }
     let budget = FANOUT_BYTES_PER_TICK
     let spent: u64 = 0
     let kept: Vec<(str, Vec<Vec<u8>>)> = []
-    let waiting: Vec<str> = []
+    let waiting: Map<str, bool> = Map.new()
     for (stream, payloads) in move Sockets.held() {
         if !wanted.contains(stream.clone()) { continue }
         let left = fan_out_batch(mut sockets, stream, move payloads, mut budget, mut spent, limits)
         if !left.is_empty() {
-            waiting.push(stream.clone())
+            waiting.insert(stream.clone(), true)
             kept.push((stream, left))
         }
     }
@@ -696,7 +740,7 @@ priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: Soc
             unpolled.push((stream, cursor))
             continue
         }
-        let out: Vec<Vec<u8>> = []
+        let out: Vec<Polled> = []
         let next = match try PubSub.poll(stream, cursor, mut out) {
             .Ok(n) => n,
             .Err(_) => {
@@ -704,7 +748,11 @@ priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: Soc
                 cursor
             },
         }
-        let left = fan_out_batch(mut sockets, stream, move out, mut budget, mut spent, limits)
+        let payloads: Vec<Vec<u8>> = []
+        for m in move out {
+            payloads.push(m.payload)
+        }
+        let left = fan_out_batch(mut sockets, stream, move payloads, mut budget, mut spent, limits)
         if !left.is_empty() { kept.push((stream.clone(), left)) }
         polled.push((stream, next))
     }

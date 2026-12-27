@@ -11,9 +11,14 @@ the page's own scheme) with the subprotocol `vein-cable-v1`. When the page carri
 there), the token goes along as the `token` query parameter (so the app's log filter masks it), and
 the app's channels see that identity verified; without it the socket is anonymous. The tag is read
 again at every connect and reconnect, so after a Turbo visit (which replaces the head's tags) the
-next socket carries the token of the page now shown, not the first page's. A token is good for 12
-hours: a socket that reconnects with an older one is refused (403) until a page with a fresh token
-is shown. An open socket keeps the identity it connected with.
+next socket carries the token of the page now shown, not the first page's. The consumer remembers
+the token it connected with; on every `subscribe` and every `turbo:load` it compares it with the
+page's tag, and when they differ (another user signed in, or the tag is gone after sign-out) it
+closes the socket and opens a new one at once, so an open socket never keeps the previous user's
+identity across a Turbo visit (lead ruling L4). A token is good for 12 hours: a socket that
+reconnects with an older one is refused (403) until a page with a fresh token is shown. The server
+cannot end a socket when its user signs out elsewhere (another tab, another device): that socket
+keeps its identity until it closes.
 
 `consumer.subscribe(channel, params, { connected, received, rejected, disconnected })` answers
 `{ send(data), unsubscribe() }`. Subscriptions get the ids `s1`, `s2`, ... in order. `params` and
@@ -24,8 +29,8 @@ answers `false` until the subscription is confirmed. `connected` runs on each `c
 gone), `disconnected` when a confirmed subscription's socket closes.
 
 After a close or an error the consumer reconnects after 0.5 s, doubling to 30 s, each wait varied
-by up to 20 % either way; a `confirm`, or 10 s connected, resets the wait (a `welcome` alone does
-not, so a server that welcomes and drops cannot be hammered); a `welcome` re-sends every live
+by up to 20 % either way; only 10 s connected resets the wait (a `welcome` or a `confirm` does
+not, so a server that confirms and drops cannot be hammered); a `welcome` re-sends every live
 subscription. A
 socket that sees no `ping` (the server sends one every 3 s) for 10 s is treated as dead and
 replaced. A server `close` with `reconnect: false` stops it. Frames that are not JSON objects, and
