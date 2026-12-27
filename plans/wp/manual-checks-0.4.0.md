@@ -21,12 +21,20 @@ Use `~/.blood/toolchains/v0.0.23` first on `PATH` in every terminal:
 1. From the repository root, build the `vein` tool:
    `mkdir -p /tmp/vein-0.4.0 && blood build veincli.main -o /tmp/vein-0.4.0/vein`.
 2. If `examples/blog/config/master.key` is missing (a fresh clone; the key and
-   `config/credentials.enc` are never committed, W2B-8): from `examples/`, run
-   `/tmp/vein-0.4.0/vein new blog --vein-path .. --force` (it writes the two key files), then
-   `git checkout -- blog` to put every committed file back.
+   `config/credentials.enc` are never committed, W2B-8), make the two key files in a scratch app
+   and copy them in. Never run `vein new blog --force` inside `examples/`: it replaces the
+   example's own files with a bare generated app (no posts, 3 migrations), which an earlier form
+   of this step did.
+   1. `mkdir -p /tmp/vein-0.4.0/keys && cd /tmp/vein-0.4.0/keys`
+   2. `BLOOD_DB=/tmp/vein-0.4.0/keys-store /tmp/vein-0.4.0/vein new keysrc --vein-path <absolute path of this repository>`
+   3. `cp keysrc/config/master.key keysrc/config/credentials.enc <repository>/examples/blog/config/`
+   4. Back in the repository: `git status --short examples/blog` prints nothing (both files are
+      git-ignored). If it lists files, run `git checkout -- examples/blog`.
 3. `cd examples/blog`, then `/tmp/vein-0.4.0/vein build` (writes `./blog`; do not set `BLOOD_DB`
    to a folder inside the checkout, `blood` refuses it).
-4. `rm -f db/blog.db && ./blog db migrate && ./blog db seed` (expect `5 migrations applied`, then
+4. `./blog routes` lists the `/posts` routes (if it lists only `/`, `/up` and the `/vein/...`
+   routes, the example's files were replaced: see step 2.4, then build again).
+   `rm -f db/blog.db && ./blog db migrate && ./blog db seed` (expect `5 migrations applied`, then
    `the seeds are loaded`: two development readers, `ada@example.com` / `ada-reads-the-blog` (user
    1) and `grace@example.com` / `grace-reads-the-blog` (user 2); `db/seeds.blood`). Do not use
    `db reset` (finding F4 in `plans/wp/WP-03c.md`).
