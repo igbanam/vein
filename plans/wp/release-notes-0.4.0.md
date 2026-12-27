@@ -61,7 +61,8 @@ or `vein_job_outbox` loops on `database error Error.NotFound`. Vein ships no com
 for this (owner decision Q6). The text below is what `schema_sql` creates
 (`pkg/vein/job/db.blood`).
 
-SQLite:
+SQLite (run on Blood 0.0.23's `sql.sqlite` against the v0.3.0 `vein_jobs` shape with a row in it,
+and accepted):
 
 ```sql
 ALTER TABLE vein_jobs ADD COLUMN concurrency_key TEXT;
@@ -231,7 +232,12 @@ TEXT column is not reported by it and fails on read; check those columns yoursel
 
 Convert each reported column to integer nanoseconds before you take the upgrade. Adapt names, and
 check first that the text holds decimal digits only. SQLite cannot change a column's type in
-place; add a column, copy, drop and rename (needs SQLite 3.35 for `DROP COLUMN`):
+place; add a column, copy, drop and rename. Checked on Blood 0.0.23's `sql.sqlite` (the engine
+Vein's SQLite apps run on): a scratch test created a table with a decimal-text `created_at`, ran
+these four statements in this order with `sql.exec`, and read back `typeof(created_at) =
+'integer'` and the same value; the `typeof` check above and the jobs statements of step 2 (on
+the v0.3.0 `vein_jobs` shape, with a row in it) were run the same way, and none was refused. Run
+them against a copy of your database first:
 
 ```sql
 ALTER TABLE articles ADD COLUMN created_at_ns INTEGER;
@@ -240,7 +246,9 @@ ALTER TABLE articles DROP COLUMN created_at;
 ALTER TABLE articles RENAME COLUMN created_at_ns TO created_at;
 ```
 
-(A `NOT NULL` constraint is lost this way; rebuild the table if you need it back.) PostgreSQL:
+(A `NOT NULL` constraint is lost this way; rebuild the table if you need it back.) PostgreSQL
+(this statement and the PostgreSQL jobs statements of step 2 are recorded, not run: no
+PostgreSQL server was available, WP-3A):
 
 ```sql
 ALTER TABLE articles ALTER COLUMN created_at TYPE BIGINT USING created_at::BIGINT;
