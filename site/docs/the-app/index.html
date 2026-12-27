@@ -100,72 +100,115 @@
 <p>A Vein app is one Blood package that compiles to one binary. That binary is your web server, your migration runner, your job worker and your admin tool. All of its wiring is ordinary source in two files you can read and edit: <code>main.blood</code> for the process and <code>app/site.blood</code> for each request. Nothing is discovered or registered while the app runs.</p>
 
 <h2 id="layout">The folder layout</h2>
-<p>This is the layout <code>vein new blog</code> is designed to write. Everything the compiler sees is listed in <code>package.blood</code>, including every dependency and the capabilities it may use.</p>
+<p>This is what <code>vein new blog</code> of v0.4.0 writes, with the folders the generators add later marked. Everything the compiler sees is listed in <code>package.blood</code>, including every dependency and the capabilities it may use.</p>
 <pre><code>blog/
   package.blood          name, entry point, every dependency and grant
   main.blood             the process: parse the command, load settings, provide layers
   app/
-    site.blood           the root service Site and the composition root Site.Web
-    jobs.blood           enum Jobs and Jobs.run
+    site.blood           the routes (Site) and the layers Site.Web, Site.Root and Site.Tick
+    jobs.blood           enum Jobs, run_job and the enqueue functions
+    channels.blood       the list of WebSocket channels
     test_layers.blood    the provide list tests copy
-    controllers/posts.blood
-    models/post.blood
+    controllers/home.blood
+    mailers/previews.blood   the mail previews at /vein/mail
     views/layouts/application.html.vein
-    views/posts/index.html.vein  show.html.vein  form.html.vein
+    views/home/  views/mail_previews/
+    models/              added by vein generate model and scaffold
+    jobs/                added by vein generate job
+    channels/            added by vein generate channel
   config/
     app.toml             settings: [default], [development], [test], [production]
     credentials.enc      encrypted secrets
+    master.key           the key that opens them; never committed
+    importmap.toml       the browser's import map
+    recurring.toml       jobs to push on a schedule
+    ci.toml              the steps vein ci runs
+    deploy.yml           Kamal's configuration
     locales/en.yaml
   db/
-    migrate/             one file per migration
     migrations.blood     the list of migrations compiled into the binary
-    structure.sql        a sorted schema snapshot
-  assets/                stylesheets, scripts, images
-  public/                404.html, 409.html, 422.html, 500.html, built assets
-  gen/                   generated Blood source (views, asset table); not committed</code></pre>
+    seeds.blood          what db seed loads
+    migrate/             one file per migration; added by the generators
+  assets/
+    application.css  application.js
+    vendor/              Turbo and Stimulus, with their licences
+    vein/                Vein's own scripts: cable.js and upload.js
+    channels/            consumer.js, and one page module per channel
+  public/                404.html, 409.html, 422.html, 500.html, robots.txt, built assets
+  Dockerfile  .dockerignore  .kamal/secrets   the deploy files
+  README.md  AGENTS.md  .gitignore  blood-lint.json
+  gen/                   generated Blood source (views, asset table); not committed
+  storage/               uploaded files, made when the first is stored; not committed
+  tmp/                   where previews run and development mail is written; not committed</code></pre>
 <p>Models, controllers and jobs live in the namespace <code>blog</code>. Views live in <code>blog.views.&lt;resource&gt;</code>, so a view called <code>show</code> never collides with an action called <code>show</code>. Tests sit beside their source as <code>*_tests.blood</code> files.</p>
+<p>An API-only app (<code>vein new blog --api</code>) has no <code>views</code>, <code>assets</code>, <code>mailers</code> or <code>channels</code>, no <code>Site.Root</code> or <code>Site.Tick</code>, and no stored files.</p>
+<p>Do not edit the files under <code>assets/vein/</code> and <code>assets/vendor/</code>: <code>vein new</code> writes them. The pages that use them are <a href="../live-updates/">Live updates</a>, <a href="../channels/">Channels</a> and <a href="../files/">Files</a>.</p>
 
 <h2 id="one-binary">One binary</h2>
-<p>The kernel package parses one set of admin commands (built in wave 1), so an app does not write its own parser. Generated apps answer them (wave 2b); <code>jobs failed</code>, <code>retry</code> and <code>discard</code> say they are not available yet.</p>
+<p>The kernel package parses one set of admin commands, so an app does not write its own parser, and a generated app's <code>main.blood</code> answers every one of them.</p>
 <figure class="code-block"><figcaption>pkg/vein · vein.Command</figcaption><pre data-copy><code data-lang="blood">@derive(cli.Command)
 pub enum Command {
     Serve(ServeArgs)
     Db(DbCommand)
     Jobs(JobsCommand)
-    Routes
+    Routes(RoutesArgs)
     Credentials(CredentialsCommand)
     Version
 }
 
 @derive(Copy, cli.Command)
-pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }</code></pre></figure>
-<p>So one build of a generated app is designed to give you all of these:</p>
+pub enum DbCommand { Create, Migrate, Rollback, Seed, Reset, Check, Console }
+
+@derive(cli.Command)
+pub enum JobsCommand {
+    Work(WorkArgs)
+    Schedule
+    Relay
+    Failed
+    Retry(JobRef)
+    Discard(JobRef)
+}</code></pre></figure>
+<p>So one build of a generated app gives you all of these:</p>
 <pre data-copy>blog serve --port 3000
+blog serve --prepare
 blog db migrate
 blog jobs work
+blog jobs schedule
 blog routes
-blog credentials fetch smtp_password</pre>
-<p><code>main.blood</code> matches on the parsed command and provides the layers the command needs. For <code>serve</code>, that is the keys, the log, the database, the session store, the asset manifest, the cache, the locale catalogue and the root of the site. This is the provide block of the example app, shortened:</p>
-<figure class="code-block"><figcaption>blog/main.blood</figcaption><pre data-copy><code data-lang="blood">provide {
+blog credentials fetch mail.smtp.password</pre>
+<p><a href="../cli/#app-binary">The vein command</a> lists what each one does.</p>
+<p><code>main.blood</code> matches on the parsed command and provides the layers the command needs, in two steps. Around every command it provides the log, the settings' secrets and whatever a generator has added at <code>// vein:layers</code> (a mailer adds the mail delivery there). For <code>serve</code> it then provides everything a request can use. This is that block in a new SQLite app:</p>
+<figure class="code-block"><figcaption>main.blood (serve_site, comments shortened)</figcaption><pre data-copy><code data-lang="blood">provide {
     vein.crypto.Keys.Live(move ring),
-    Lines.Log,
-    sql.sqlite.Open(DATABASE, .{}),
+    sql.sqlite.Open(settings.database, .{}),
     vein.web.SessionStore.Cookie,
-    vein.assets.Manifest.Embedded([]),
     vein.cache.Store.Memory(vein.cache.Config {}),
-    vein.i18n.Catalog.Memory([]),
-    // vein:layers
-    Site.Web(config),
-    http.Exchange.FromApp,
-    http.Ticker.None,
-    http.SseHub.None,
+    vein.i18n.Catalog.Live(move tables),
+    // Live updates and stored files, once for the process.
+    http.SseHub.Memory(http.SseHubConfig {}),
+    vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+    vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+    vein.cable.PubSub.Db,
+    vein.storage.Blobs.Disk("storage"),
+    vein.storage.Previewer.Tools("tmp"),
+    vein.storage.Files.Live,
 } {
-    vein.web.serve(options, config)?
+    try {
+        provide { Site.Web(web), Site.Root(web), Site.Tick } {
+            vein.web.serve(options, web) catch {
+                std.sys.IoError { kind, path } =&gt; return failed("cannot serve on ${options.addr}:${options.port}", describe_io(std.sys.IoError { kind, path })),
+                _ =&gt; ?,
+            }
+        }
+    } catch {
+        e =&gt; return failed("the routes conflict", describe_routes(e)),
+    }
 }</code></pre></figure>
-<p>To swap SQLite for PostgreSQL (designed in, not yet exercised against a real server), the memory cache for another store, or file mail delivery for SMTP, you change a line in this block. Generators (wave 2b) add their lines at the <code>// vein:layers</code> anchor; the anchors are plain comments, and you can edit around them.</p>
+<p>To change the cache store, where files are kept or how live updates travel, you change a line in this block: <a href="../cache/">Cache</a>, <a href="../files/">Files</a> and <a href="../live-updates/">Live updates</a> name the layers to choose from. The database is chosen when the app is made (<code>vein new --database</code>); PostgreSQL support is written but has not been run against a server yet. The anchors generators edit at (<code>// vein:layers</code>, <code>// vein:services</code>, <code>// vein:models</code> and the others) are plain comments, and you can edit around them.</p>
+<p>The three layers of the inner block are the site: <code>Site.Web</code> answers a page, <code>Site.Root</code> takes every request first and answers the live-update streams and WebSockets itself, and <code>Site.Tick</code> runs every 100 ms to move broadcasts to the pages that listen. <a href="../pipeline/">The request pipeline</a> walks through them.</p>
 
 <h2 id="configuration">Configuration</h2>
-<p>The environment comes from <code>VEIN_ENV</code>: <code>development</code>, <code>test</code> or <code>production</code>. If it is unset, the app runs in development. Production is never guessed; the deploy files Vein will generate (wave 3) set it.</p>
+<p>The environment comes from <code>VEIN_ENV</code>: <code>development</code>, <code>test</code> or <code>production</code>. If it is unset, the app runs in development. Production is never guessed; the generated <code>config/deploy.yml</code> sets it.</p>
 <p>Settings load in a fixed order, and later sources win:</p>
 <ol>
   <li>built-in defaults;</li>
@@ -175,15 +218,41 @@ blog credentials fetch smtp_password</pre>
   <li>process environment variables with the app's prefix;</li>
   <li>the decrypted credentials.</li>
 </ol>
-<p>A generated app owns one <code>Settings</code> struct that derives <code>config.Config</code>, plus one small function per Vein package that builds that package's plain <code>Config</code> value from it (wave 2b). Vein packages never read files or the environment themselves. The settings loader (wave 1) reports missing or invalid keys together, with secrets redacted, so the generated <code>main</code> can stop before the server binds a port.</p>
+<p>An environment variable is the app's name in capitals, then the key with <code>__</code> for each dot: <code>BLOG_SERVER__PORT=4000</code> sets <code>server.port</code>.</p>
+<p>A generated app owns one <code>Settings</code> struct that derives <code>config.Config</code>, and builds each Vein package's plain <code>Config</code> value from it. Vein packages never read files or the environment themselves. The settings loader reports missing or invalid keys together, with secrets redacted, so <code>main</code> stops before the server binds a port.</p>
+<p>The settings a new SQLite app reads, with their defaults:</p>
+<div class="docs-table" role="region" aria-label="Settings of a new app" tabindex="0">
+<table>
+  <thead>
+    <tr><th scope="col">Key</th><th scope="col">Default</th><th scope="col">What it sets</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>server.addr</code></td><td data-label="Default"><code>127.0.0.1</code></td><td>The address <code>serve</code> binds. <code>[production]</code> sets <code>0.0.0.0</code>.</td></tr>
+    <tr><td><code>server.port</code></td><td data-label="Default"><code>3000</code></td><td>The port.</td></tr>
+    <tr><td><code>server.workers</code></td><td data-label="Default"><code>1</code></td><td>How many server processes share the port; see <a href="../pipeline/#processes">Processes</a>.</td></tr>
+    <tr><td><code>database.path</code></td><td data-label="Default"><code>db/blog.db</code></td><td>The SQLite file. <code>[test]</code> sets <code>db/blog_test.db</code>.</td></tr>
+    <tr><td><code>queue.database.path</code></td><td data-label="Default">empty</td><td>A database of its own for the job queue. Empty: the app's database holds the queue. See <a href="../jobs/#outbox">Jobs</a>.</td></tr>
+    <tr><td><code>web.hosts</code></td><td data-label="Default">none</td><td>A list: the <code>Host</code> values the app answers. A new app lists <code>localhost</code> and <code>127.0.0.1</code> in development and <code>example.com</code> in production, which you replace.</td></tr>
+    <tr><td><code>web.trusted_proxies</code></td><td data-label="Default">none</td><td>A list: the proxies whose forwarded headers are believed. Read <a href="../pipeline/#proxies">Proxies and client addresses</a> before you set it.</td></tr>
+    <tr><td><code>web.force_tls</code></td><td data-label="Default"><code>false</code></td><td>Redirect plain HTTP to HTTPS. <code>[production]</code> sets <code>true</code>.</td></tr>
+    <tr><td><code>web.diagnostics</code></td><td data-label="Default"><code>false</code></td><td>Detailed error pages and the mail previews. <code>[development]</code> sets <code>true</code>.</td></tr>
+    <tr><td><code>web.query_budget</code></td><td data-label="Default"><code>1000000</code></td><td>The most queries one request may run. <code>[test]</code> sets <code>100</code>.</td></tr>
+    <tr><td><code>web.drain_ms</code></td><td data-label="Default"><code>5000</code></td><td>How long a stopping server finishes open requests, in milliseconds. <code>[development]</code> sets <code>1000</code>. See <a href="../pipeline/#stopping">Stopping</a>.</td></tr>
+  </tbody>
+</table>
+</div>
+<p>A list is written as a TOML array, or in an environment variable as one text with commas between the names. Lists merge item by item across sections, so set each list in one section only. A PostgreSQL app has <code>database.url</code> and <code>queue.database.url</code> in place of the two paths. A mailer adds the <code>mail.smtp.*</code> settings; see <a href="../mail/#delivery">Mail</a>.</p>
 
 <h2 id="credentials">Credentials</h2>
 <p>Secrets live in one TOML document, sealed with AES-256-GCM and stored as <code>config/credentials.enc</code>. The key comes from <code>VEIN_MASTER_KEY</code> or from <code>config/master.key</code>.</p>
 <ul>
   <li>The kernel opens the file with the master key directly, because the app's key service is not running yet at that point.</li>
   <li><code>secret_key_base</code> in the credentials becomes the first key of the app's key ring; <code>secret_key_base_previous</code> entries follow. The first key signs and seals; every key verifies and opens. That is key rotation.</li>
-  <li><code>vein credentials edit</code> (wave 3) will open the plain text in <code>$EDITOR</code> from a private temporary file.</li>
-  <li><code>blog credentials fetch KEY</code> prints one value, for deploy scripts (wave 2b).</li>
+  <li><code>vein credentials edit</code> opens the plain text in <code>$EDITOR</code> (<code>vi</code> when it is unset) from a private temporary folder, and seals what you saved. A text the app could not start with, such as one with no <code>secret_key_base</code>, is not saved: the problem is printed and the editor opens again. Leaving it unchanged then aborts, and <code>config/credentials.enc</code> stays as it was.</li>
+  <li>Afterwards the plain file is overwritten with zeros and its folder removed. A swap or backup file your editor left there is removed but not zeroed; <code>EDITOR="vim -n"</code> writes no swap file.</li>
+  <li><code>vein credentials show</code> prints the whole document. <code>blog credentials fetch KEY</code> prints one value, for deploy scripts, and <code>blog credentials show</code> prints them all.</li>
+  <li><code>vein new</code> writes <code>config/master.key</code> with mode 0600 and lists it in <code>.gitignore</code>. In production the key comes from <code>VEIN_MASTER_KEY</code>, which Kamal reads from <code>.kamal/secrets</code>; the key is never copied into the image. See <a href="../deployment/">Deployment</a>.</li>
+  <li><code>db seed</code> and <code>db reset</code> open the key ring too, so they need the master key and the credentials file, also in CI.</li>
 </ul>
 <p>A secret is a <code>std.Redacted&lt;str&gt;</code> from the moment it loads, so it does not print in logs or error pages.</p>
 
@@ -197,12 +266,13 @@ blog credentials fetch smtp_password</pre>
 </ul>
 
 <h2 id="status">Built and planned</h2>
-<p>Built means merged into the <code>release</code> branch; nothing is released yet.</p>
+<p>Built means merged into the <code>release</code> branch and in a tagged version; v0.4.0 is the newest.</p>
 <ul>
   <li><strong>Built (wave 1):</strong> environments, the layered settings loader, encrypted credentials, the key ring, and the admin command parser.</li>
   <li><strong>Built (wave 2a):</strong> the example app's binary, written by hand: <code>serve</code>, <code>db migrate</code>, <code>db rollback</code> and <code>version</code>.</li>
   <li><strong>Built (wave 2b):</strong> <code>vein new</code>, which writes the layout above with the generated <code>Settings</code> struct, <code>main.blood</code> and every admin command; template files; a generated <code>Dockerfile</code> and <code>config/deploy.yml</code>.</li>
-  <li><strong>Planned (wave 3):</strong> <code>vein credentials edit</code>, <code>vein ci</code>, <code>vein dev</code>, and deploying with the generated files.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>Site.Root</code> and <code>Site.Tick</code>; the folders and files for channels, mailers, Vein's scripts, recurring jobs, CI and deploy; <code>web.drain_ms</code>, <code>queue.database</code> and list settings; <code>vein credentials edit</code>, <code>vein ci</code> and <code>vein dev</code>.</li>
+  <li><strong>Not yet exercised:</strong> the deploy files have been built and run with Docker, but no real <code>kamal setup</code> has been run.</li>
   <li><strong>Not planned:</strong> a console.</li>
 </ul>
 </article>
