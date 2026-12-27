@@ -1,29 +1,26 @@
-// First Pulse: a terminal that types the planned first run of `vein`.
+// First Pulse: a terminal that types a first run of `vein` 0.4.0.
 // The script and its helpers are pure (FIRST_PULSE, commandsOf, stepsOf, lineHtml,
 // transcriptHtml); initTerminal wires them to the page (ruling R3).
 
 /** @typedef {{kind: 'cmd'|'out', text: string}} Entry */
 
-/** The planned first run: `vein new` prints the banner, then a scaffold, a migration, the tests
- *  and the dev loop. Output illustrates the design; file names and wording may change. */
+/** A first run of v0.4.0: a new app, a scaffold, sign-in, the database, the tests and the dev
+ *  loop. Every line is what `vein` 0.4.0 printed in a scratch app on 2026-12-27; the output is
+ *  shortened, and a line that starts with `…` says what was left out of a list (the counts are
+ *  real). Keep it in step with the static transcript in index.html, and run the commands again
+ *  when a version changes. */
 export const FIRST_PULSE = [
   { kind: 'cmd', text: 'vein new hello' },
   {
     kind: 'out',
     text: [
-      '       ╲ ╲   ╱ ╱',
-      '        ╲ ╲ ╱ ╱',
-      '         ╲ ╳ ╱',
-      '          ╲ ╱',
-      '           V',
-      '',
-      '  vein — Blood on Rails',
-      '',
-      '  ✓ Application created',
-      '  ✓ Routes configured',
-      '  ✓ Database initialised',
-      '',
-      '  Your application has a pulse.',
+      '  create  package.blood',
+      '  create  main.blood',
+      '  create  app/site.blood',
+      '  … 41 more files, the deploy files among them',
+      '  create  config/master.key (keep it secret; it is never printed)',
+      '  create  config/credentials.enc',
+      'locked: blood pkg lock',
     ].join('\n'),
   },
   { kind: 'cmd', text: 'cd hello' },
@@ -32,41 +29,45 @@ export const FIRST_PULSE = [
     kind: 'out',
     text: [
       '  create  app/models/post.blood',
+      '  create  db/migrate/20261227115937_create_posts.blood',
       '  create  app/controllers/posts.blood',
-      '  create  app/views/posts/index.html.vein',
-      '  create  app/views/posts/show.html.vein',
-      '  create  app/views/posts/form.html.vein',
-      '  create  db/migrate/20261225120000_create_posts.blood',
-      '  update  app/site.blood',
-      '  update  db/migrations.blood',
+      '  … 6 more files: five views and the tests',
+      '  edit    db/migrations.blood',
+      '  edit    main.blood',
+      '  edit    app/site.blood',
+    ].join('\n'),
+  },
+  { kind: 'cmd', text: 'vein generate authentication' },
+  {
+    kind: 'out',
+    text: [
+      '  create  app/models/user.blood',
+      '  create  app/controllers/sessions.blood',
+      '  create  app/controllers/passwords.blood',
+      '  … 11 more files and 6 edits',
     ].join('\n'),
   },
   { kind: 'cmd', text: 'vein db migrate' },
   {
     kind: 'out',
     text: [
-      '  build    hello',
-      '  run      hello db migrate',
-      '  migrate  20261225120000_create_posts',
+      'build: hello is missing or older than its sources, building it first',
+      'ok: built hello.main -> hello',
+      '5 migrations applied',
     ].join('\n'),
   },
   { kind: 'cmd', text: 'vein test' },
   {
     kind: 'out',
-    text: [
-      '  views  app/views → gen/views',
-      '  ✓ the posts page lists every post',
-      '  ✓ a post without a title is not saved',
-      '  ✓ creating a post redirects to it',
-    ].join('\n'),
+    text: 'ok listed=0 picked=112 executed=112 passed=112 failed=0 skipped=0 refused=0',
   },
   { kind: 'cmd', text: 'vein dev' },
   {
     kind: 'out',
     text: [
-      '  watch  app/ config/ assets/',
-      '  serve  http://localhost:3000',
-      '  Save a file: Vein rebuilds and restarts the app.',
+      'dev: watching app/, db/, config/, assets/ and main.blood every 500 ms; Ctrl-C stops',
+      'dev: building hello (build 1)…',
+      'dev: build 1 serves on port 3000',
     ].join('\n'),
   },
 ];
@@ -80,9 +81,15 @@ const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
 const escape = (s) => s.replace(/[&<>"]/g, (c) => ESCAPES[c]);
 const V_LINE = /^[ ╲╱╳V]*[╲╱╳V][ ╲╱╳V]*$/;
 
-/** One output line as HTML: escaped, with the banner's V and every ✓ marked for colour. */
+const NOTE_LINE = /^\s*…/;
+const OK_LINE = /^(ok\b.*|\d+ migrations? applied)$/;
+
+/** One output line as HTML: escaped. A line that starts with `…` stands for lines left out and
+ *  is muted; a line that reports success is marked; a V banner and every ✓ keep their colour. */
 export function lineHtml(text) {
   if (V_LINE.test(text)) return `<span class="t-v">${text}</span>`;
+  if (NOTE_LINE.test(text)) return `<span class="t-note">${escape(text)}</span>`;
+  if (OK_LINE.test(text)) return `<span class="t-pass">${escape(text)}</span>`;
   return escape(text).replaceAll('✓', '<span class="t-ok">✓</span>');
 }
 
