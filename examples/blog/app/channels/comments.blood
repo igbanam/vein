@@ -10,7 +10,7 @@ pub struct CommentsChannel {}
 /// The stream a `Comments` subscription to post `post` follows: what one subscriber of a post
 /// sends, every subscriber of that post receives (by hand, Task 17).
 pub fn CommentsChannel.stream(post: i64) -> str {
-    "comments:$post"
+    "$COMMENTS_STREAM_PREFIX$post"
 }
 
 /// The longest comment, in bytes, and the longest message or subscription read at all: anything
@@ -24,12 +24,15 @@ priv struct CommentsParams {
     post: i64
 }
 
-/// What a page sends: `{"post": <id>, "text": "..."}`.
+/// What a page sends: `{"text": "..."}`. The page also names its post (`"post"`), which is
+/// ignored: a comment goes to the post its subscription was confirmed for.
 @derive(std.Json)
 priv struct CommentSent {
-    post: i64
     text: str
 }
+
+/// The prefix of every post's comments stream (`CommentsChannel.stream`).
+priv const COMMENTS_STREAM_PREFIX: str = "comments:"
 
 /// What every subscriber of the post receives: who sent it (`user <id>`, never an address) and the
 /// text, as JSON text the page writes with `textContent`.
@@ -53,8 +56,8 @@ priv fn named_post(text: str) -> Option<i64> {
 pub fn CommentsChannel.receive(incoming: vein.cable.Incoming) -> Vec<vein.cable.Outgoing> {
     match incoming.received {
         .Subscribe { params } => CommentsChannel.subscribed(incoming.identity, params),
-        .Message { data } => CommentsChannel.received(incoming.identity, data),
-        .Unsubscribe => [],
+        .Message { data, stream } => CommentsChannel.received(incoming.identity, stream, data),
+        .Unsubscribe { .. } => [],
     }
 }
 
@@ -62,22 +65,28 @@ pub fn CommentsChannel.receive(incoming: vein.cable.Incoming) -> Vec<vein.cable.
 /// `vein.cable.signed_identity` token says, verified (`None` without one), and `params` the JSON
 /// object it sent. A page with an identity (a signed-in user) that names a post (`{"post": <id>}`)
 /// follows `CommentsChannel.stream(id)`; a page without one is rejected (deny by default), and so
-/// is one that names no post.
+/// is one that names no post. The stream's name is built only from the checked id (`named_post`:
+/// at most 2 KiB of JSON, a positive integer), never from the client's text.
 pub fn CommentsChannel.subscribed(identity: Option<str>, params: str) -> Vec<vein.cable.Outgoing> {
     if identity is .None { return [vein.cable.Outgoing.Reject { reason: "sign in first" }] }
     let .Some(post) = named_post(params) else { return [vein.cable.Outgoing.Reject { reason: "no post" }] }
     [vein.cable.Outgoing.Confirm { stream: .Some(CommentsChannel.stream(post)) }]
 }
 
-/// What a subscriber's message does: a comment `{"post": <id>, "text": "..."}` from a signed-in
-/// user, its text 1 to `MOST_COMMENT_BYTES` bytes, is echoed to every subscriber of that post as
-/// `{"by": "user <identity>", "text": "..."}`. Anything else does nothing. Comments are not stored.
-pub fn CommentsChannel.received(identity: Option<str>, data: str) -> Vec<vein.cable.Outgoing> {
+/// What a subscriber's message does: a comment `{"text": "..."}` from a signed-in user, its text 1
+/// to `MOST_COMMENT_BYTES` bytes, is echoed as `{"by": "user <identity>", "text": "..."}` to every
+/// subscriber of the post its subscription follows: `stream`, the stream the socket confirmed it
+/// with (lead ruling L5), never a post the message names, so a subscriber of post 1 cannot write
+/// to post 2. Anything else, or a stream that is not a post's comments, does nothing. Comments are
+/// not stored.
+pub fn CommentsChannel.received(identity: Option<str>, stream: Option<str>, data: str) -> Vec<vein.cable.Outgoing> {
     let .Some(who) = identity else { return [] }
+    let .Some(to) = stream else { return [] }
+    if !to.starts_with(COMMENTS_STREAM_PREFIX) { return [] }
     if data.len() > MOST_COMMENT_MESSAGE_BYTES { return [] }
     let parsed: Option<CommentSent> = try std.json.decode<CommentSent>(data)
     let .Some(sent) = parsed else { return [] }
-    if sent.post <= 0 || sent.text.is_empty() || sent.text.len() > MOST_COMMENT_BYTES { return [] }
+    if sent.text.is_empty() || sent.text.len() > MOST_COMMENT_BYTES { return [] }
     let echo = std.json.encode(CommentEcho { by: "user $who", text: sent.text.clone() })
-    [vein.cable.Outgoing.Broadcast { stream: CommentsChannel.stream(sent.post), data: echo }]
+    [vein.cable.Outgoing.Broadcast { stream: to.clone(), data: echo }]
 }
