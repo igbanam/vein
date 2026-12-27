@@ -169,3 +169,80 @@ Each item was checked in the code before it was written.
   sentence is kept, because the repository records it (ledger, wave 2c owner items;
   `plans/upstream.md`: a v0.1.0 app ran end to end with the variable exported), and now says
   "Blood 0.0.23" and what the record shows. The Channels item has the release notes' full text.
+
+## Second fix round (items 18 to 20, from Part A)
+
+- `vein generate authentication` takes no `--api` flag (`apps/vein/generate_cmd.blood`: `api_only`
+  comes from the app's manifest). No page showed the flag as a command; the authentication page's
+  API section now says the same command writes tokens in an app made with `vein new --api`.
+- The channels page shows the generator's refusal in an API app as the tool words it
+  (`generate_cmd.blood:123`).
+- The upgrading page names the mailer generator with an action (`vein generate mailer NAME
+  ACTION…`; `pkg/vein/gen/generators/mailer.blood` refuses no actions).
+
+## The promise round (owner, 2026-12-27)
+
+The owner: "this is a marketing site as well. inasmuch as we want to share what's currently
+obtainable in vein, we also want to let people know what's possible, and how they could use vein.
+… correct incorrect stuff, but also ensure that the market site sells the promise of what Vein
+would be built to be". Each of the six feature pages gained two things; the upgrading page
+neither. `site/docs/index.html` and `docs-nav.js` were not touched in this round.
+
+**An opening, "What you can build with it"**, one paragraph before the first how-to section,
+true of v0.4.0: what the feature is for in a reader's own app.
+
+**A closing section, `What is coming`** (`h2 id="what-is-coming"`), after "Before you rely on
+it", in the future tense, each item marked Planned or Later as the jobs page marks its lists.
+Sources, and nothing else: `plans/STATUS.md` rows WP-40 to WP-44 and WP-3A; the work-package
+table of `docs/design/2026-12-24-vein-work-packages.md`; design 9.3, 9.12, 9.17, D2, R3 and the
+parity matrix (section 12).
+
+| Page | Item | Source |
+|---|---|---|
+| live-updates | `vein.cable.pg` run against a real server | STATUS WP-3A ("From WP-34c", "From the wave 3 final review") |
+| | revoke signed stream names before key rotation | STATUS WP-43 (wave 3 final review) |
+| | raise the 64-streams-per-tick limit if delivery slows | STATUS WP-43 (`TOPICS_PER_TICK`) |
+| | access log for the root's own replies | STATUS WP-43 |
+| | Redis `:seq` counters, `PubSub.Memory` topics never dropped | STATUS WP-43 (named as open; no fix stated, and the page says so) |
+| | Later: bundlers and Tailwind | design 12, Assets row, status X |
+| channels | import-map anchors so `generate channel` wires itself | STATUS WP-43 (Task 13) |
+| | revoke cable tokens | STATUS WP-43 |
+| | a distinct close for an expired token ("optionally") | STATUS WP-43 (Task 13) |
+| | access log for the root's replies | STATUS WP-43 |
+| | `vein.cable.pg` against a real server | STATUS WP-3A |
+| files | clean-up of unattached blobs and stale `.tmp` files | STATUS WP-43 (Task 19) |
+| | body spooling when upstream builds `BodyPlan.Spool` | STATUS WP-43 |
+| | per-user upload-target quota | STATUS WP-43 |
+| | 411 for a chunked `PUT`; `UPLOAD_SLOT_NS` tied to `idle_ms` | STATUS WP-43 |
+| | `vein.richtext` (embeds by signed id) | STATUS WP-41; work-packages WP-41; design 12 |
+| | `vein.mailbox` (raw storage) | STATUS WP-40; work-packages WP-40; design 12 |
+| | storage migration on PostgreSQL | STATUS WP-3A ("From Task 14") |
+| | Later: mirroring to a second backend | design 9.12 ("not in version 1"); design 12, status X |
+| cache | `trusted_proxies` as CIDR against the peer | STATUS WP-43 (Task 16); design 9.17 |
+| | the PostgreSQL pass | work-packages WP-3A (the cache store is not named; the page says so) |
+| authentication | security review against design 10.1 | work-packages WP-43 |
+| | `trusted_proxies` as CIDR | STATUS WP-43 |
+| | revoke cable tokens | STATUS WP-43 |
+| | the reset job's PostgreSQL path | STATUS WP-3A ("From Task 15") |
+| | the guide's security chapter; `vein.crypto`'s README | work-packages WP-42; design 9.3 |
+| | Later: an audited crypto backend through the one seam | design D2, 9.3, R3 (no date or backend chosen; the page says so) |
+| deployment | `trusted_proxies` as CIDR, the start-up `Warn` dropped | STATUS WP-43 (Task 16); design 9.17 |
+| | the Blood installer pinned by checksum | STATUS WP-43 (Task 16) |
+| | a generated PostgreSQL app against a real server | STATUS WP-3A |
+| | the guide's deployment chapter | work-packages WP-42 |
+| | a packaged `vein` binary for macOS arm64 and Linux | work-packages WP-44 |
+
+Where the sources were silent, nothing was written:
+
+- **cache**: no new cache feature is planned anywhere; the section says so and lists only the two
+  planned changes that affect what is built on it.
+- **authentication**: no new feature (sign-up, second factor, outside sign-in) is planned; the
+  section says so.
+- **A real S3 run against AWS**: recorded as unverified (STATUS WP-33, STATE item 12, the release
+  notes), but routed to no work package, so the files page does not promise it.
+- **A real `kamal setup`**: a manual check for the owner (`plans/wp/manual-checks-0.4.0.md` 12),
+  not a work package; not promised.
+- **A step-boundary stop for job workers**: ledger ruling 35-stop says "no step-boundary stop in
+  version 1" and routes it nowhere; it belongs to the jobs page (Part A) in any case.
+- **MySQL** (design 12, Later adapter): none of the six pages is its place.
+- `vein dev` waiting for the drain (WP-43, from WP-STOP): the cli page's, not deployment's.
