@@ -1,7 +1,8 @@
 # Upstream friction (ready-to-file reports for the owner)
 
 Every entry is "Ready to file". Entry format: title, Blood version, minimal reproduction, what
-Vein did instead, and the ruling it caused.
+Vein did instead, and the ruling it caused. Each entry names the release it was first seen on;
+the last section, "Re-tried on Blood 0.0.25", says what each one does on 0.0.25.
 
 ## The tape (VM) engine refuses host effects
 
@@ -679,3 +680,78 @@ Ready to file.
   relay`. Nothing else: no message promises that a second Ctrl-C stops at once.
 - Ruling: WP-STOP (`plans/wp/WP-STOP.md`, "The run that decided stop-2"; ledger, "Owner
   checkpoint fixes").
+
+## Re-tried on Blood 0.0.25 (wave 3b, 2026-12-27)
+
+Every entry above was re-tried on 0.0.25 (ruling B5; ledger "Wave 3b", B15), each with its
+recorded reproduction, in scratch workspaces outside the repository with their own `BLOOD_DB`
+(a copy of the Vein workspace pinned to 0.0.25 with small packages added to it, and standalone
+packages), deleted afterwards. Where an answer differed from the entry, the same reproduction was
+run on 0.0.23 too, so that a change is not credited to the wrong release. Result: **0.0.25 fixes
+none of them.** Two entries, written on 0.0.22, were already out of date on 0.0.23. Nothing in
+Vein changes; each entry stays ready to file with "0.0.25" added to its version.
+
+| Entry | On 0.0.25 | Evidence |
+|---|---|---|
+| The tape (VM) engine refuses host effects | Open, narrower (the same on 0.0.23) | One package, nine `test "fuzz: ..." (seed: u64, mut t: std.Tape)` tests, `blood test` and `blood test --fuzz 5s -k fuzz`. Run on the VM (`pass cases=8`; under `--fuzz`, 17,180 to 248,493 cases each): `std.enc.push_hex`; `provide { std.sys.MemFs } { std.sys.Fs.make_dir_all("/l")? }`; `http.Form.parse("a=b")`; `std.url.encode_component`; `http.serve_file` under `MemFs`; `std.sys.Clock.Test` provided; a private layer whose `let` step holds `std.sync.Shared.new_mutex(n)`; `std.crypto.sha256`. Refused: `html"<p>${s}</p>"` ("host effects require native execution"). The identical package on 0.0.23 gave the identical nine answers, so these rows changed between 0.0.22 and 0.0.23. Gate 5 (`BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release`) still refuses every tape test: "allocator checks require native execution". |
+| A closure parameter cannot carry `needs` | Open | `priv fn with<R>(act: () -> R needs { Session } from { act }) -> R`: `[load] rejected syntax_error: expected comma, newline or )` at the `needs`. With `act: () -> R from { act }` and `with` providing `Session.Fixed` around `act()`, the call `with { => Session.id() }` in a test: `[check] rejected service_wiring: this call needs zz02b.Session, which the enclosing definition does not hold`. |
+| A `priv` function on a type is visible only in its own file | Open | Reproduction 2 (plain functions): `priv fn R.make()` in `a.blood`, `R.make()` in `b.blood`: `[check] rejected trait_impl: no trait impl providing make for zz03.R`. Reproduction 1 (a layer's `let r: R = R.make()` in `b.blood`): the same message, naming the layer. So `COMMON.md`'s rule about layers and cross-file methods holds for `priv` methods on 0.0.25. |
+| An attribute that names a function is refused on a field of generic type | Open | A struct deriving `vein.model.Validate` with `@vein.model.Validate(validate: zz04.no_shout_opt)` on `note: Option<str>`: `[expand] rejected derive_attr: generic attribute named type (Validate_for_Reviewer)`. |
+| An app cannot learn its peer address | Open | `blood show http.Request` is byte-identical on 0.0.23 and 0.0.25 (20 lines), with no address; `http.RequestMeta` changed only `trace` (`Option<TraceContext>` to `Option<std.log.SpanContext>`). `blood map --sig 'http.*'` has no `peer` or `remote_addr` item. |
+| `sql.sqlite` refuses `pragma_index_list` | Open | Under `sql.sqlite.Memory`, after `CREATE TABLE articles(...)` and `CREATE UNIQUE INDEX articles_slug ON articles(slug)`: `sql"SELECT name FROM pragma_index_list('articles')".query_as<Named>()` fails with `sql.Error` (tag 1); the `sqlite_master` query beside it passes. `blood show sql.Error` is identical on both toolchains: `UniqueViolation` names no index. |
+| A failing callback cannot be passed to `sql.load_many_*` | Not reproduced (the same on 0.0.23) | `sql.load_many_chunked_with_key<Comment, i64>("comments", "article_id", ids, 100, key, \|k\| key_of(k)?) catch { _ => return 0 }`, with `priv fn key_of(c: Comment) -> i64 fails { sql.Error }`, in a concrete function: `ok: check` on 0.0.25 and on 0.0.23. The 0.0.22 refusal (`block_expand`) is gone for a callback that captures nothing. `vein.record.preload` keeps its key that cannot fail (its callback also must not capture, U10b); re-examining it is WP-43's. |
+| `http.ServerConfig.addr` is an IPv4 `u32`; no IPv6 bind | Open | `blood show http.ServerConfig` is identical on both toolchains: `pub addr: u32 = LOOPBACK`, "IPv4 host byte order". |
+| A `priv` layer can be provided only in the file that declares it | Open | `priv layer Wire.Tcp(k: u64): Wire` in `wire.blood`, `provide { Wire.Tcp(3) } { Wire.n() }` in `layer.blood`: `[load] rejected privacy_violation: zz09.Wire.Tcp is a file-private companion: provide it in the file that declares it or mark it pub`. |
+| A generic function cannot catch its callback's open `fails E` | Open | `pub fn work<E>(run: () -> u64 from { run } fails E) -> u64 { run() catch { _ => 0 } }`: `[check] rejected unhandled_failure: an open callback failure row (fails E) cannot be caught here`. |
+| A slice cannot be a `shareable` layer's state | Open; the message now says what to write | `pub layer Manifest.Embedded(table: [u64]): Manifest` on a `shareable service`: `[check] rejected layer_service_mismatch: ... its state param 0 is not Shareable and Portable: use an owned Vec<T> instead of a borrowed slice, or drop shareable from the service`. The entry's second wish (a message that says what to write) is met; the first (accept a read-only slice) is not. |
+| Code cannot read the build mode | Open | `blood map --sig std.sys` filtered for `debug`, `release`, `build_mode`, `profile`: only the three `release` functions of locks and wakers. |
+| `std.sys.Fs.write` takes no mode and creates `0600` | Open | `blood show --sig std.sys.Fs.write`: `fn std.sys.Fs.write(path: str, bytes: std.Vec<u8>) fails { IoError }`. A built program wrote a new file with it under umask 022: `-rw------- 600`. |
+| A text literal refuses `\xNN` at 0x80 and above | Open | `pub fn s() -> str { "caf\xC3\xA9" }`: `[load] rejected syntax_error: hex escape must be ASCII`. |
+| A deriver cannot see another deriver's field attribute | Open | `blood show std.meta.Field` is identical on both toolchains: `attrs` are "the arguments of its attribute for the trait being derived". |
+| `std.Log` has only `Null` | Open | `blood map std.Log`: `std.Log (10 defs, std/log.blood): Null, debug, error, info, log, ...`; no other layer. (Superseded for Vein by the `log` package, P89.) |
+| Facts: an app outside any workspace fetching Vein (F-P85) | Hold | A generated app with Vein as a Git source and the grants `vein new` and its generators write (at `vein new`: `http→schedule`, `http→tls`, `http→tls.io`, `sql.sqlite→bsqlite`, `vein.testing→vein.mail`, `vein.zone→time`), unchanged when the pin moved: `blood pkg update`, `blood check`, lint 0 and 118 of 118 tests on 0.0.25 (ledger B10). `blood guide packages` on 0.0.25 now states the rule: one `Grant` per target, `via` rooted in `deps` outside tests. |
+| A dependency's `main` cannot be built from a host package (F-P93) | Open | A host package with a Git dependency (`file://`, `BLOOD_PKG_ALLOW_LOCAL=1`) on a package `tool` whose `main` does `provide { std.sys.Host }`: `blood check` in the host and `blood build tool.main` both answer `[check] rejected service_wiring: a fetched package uses the service its caller installed: only the project itself may wire std.sys.Host (tool.main)`. |
+| `sql` encodes no decimal or date type | Open | `blood map --sig sql` lists `ToVal` for `sql.Val`, `Vec<u8>`, `bool`, the float and integer types and `str`, and the same set for `FromVal`; none for `decimal.Decimal` or a date. `blood show sql.ToVal` is identical on both toolchains. |
+| `http.ApiContract` drops a mounted service's name | Open | `blood show http.EndpointContract` is identical on both toolchains: `operation: str` and no owner or mount field. |
+| `http.openapi` takes no title or version | Open | `blood show http.openapi` is identical on both toolchains (38 lines): `pub fn openapi(routes: Vec<Endpoint>) -> str`, with `info.push("title", ... "API")` and `info.push("version", ... "1.0.0")` in its body. |
+| A program started by `blood run` cannot run `blood` under another toolchain | Open | A package pinned `toolchain: "0.0.23"` whose `main` runs `blood --version`, with the 0.0.25 binary first on `PATH`: `BLOOD_TOOLCHAIN=0.0.23 blood run zzrun.main -- blood` printed `ran: blood 0.0.25 (store vintage #e480e909)`, while `BLOOD_TOOLCHAIN=0.0.23 blood --version` typed in the same folder printed `blood 0.0.23`. Ruling U8 holds: when the default is ahead of the pin, put the pinned toolchain first on `PATH`. |
+| `BLOOD_DB` inside the workspace is refused, `--db` with the same path is accepted | Open | In a one-package workspace: `BLOOD_DB=<ws>/.store blood check`: `error: cache directory "<ws>/.store" is inside checkout "<ws>"; choose a directory outside the checkout`; `blood check --db <ws>/.store`: `ok: check`. |
+| `html"..."` writes an https hole into code-loading and document-base attributes | Open | `pkg/vein/html/upstream_tests.blood` (the gate's record of bare upstream, H16), run in the workspace copy on 0.0.25 with `html` at `refs/tags/v0.0.25`: 4 of 4 pass, among them "bare upstream html writes an https script source, which the gate refuses". |
+| `html"..."` writes `javascript:` into URL attributes outside its URL list | Open | The same file: "bare upstream html writes a script url into longdesc, which the gate refuses" passes. |
+| Note: where `html` and `vein.html` differ in policy | Unchanged where recorded | The same file: `html.is_safe_url("tel:+15551234")` is still true, and a `tel:` link is still written. `blood map 'html.*' --sig \| grep 'html\.'` gives the same 86 lines on 0.0.23 and 0.0.25 (`http.*`: the same 4; `md.*`: 0), so the minting table of contracts 5 is unchanged. |
+| Tape entry, new row (the `html` interpolator) | Open | The `html"<p>${s}</p>"` test of the first row: "host effects require native execution", on 0.0.23 and 0.0.25. |
+| A custom column type cannot declare its SQL type | Open | A struct with `at: vein.record.Time` and no field attribute, `@derive(sql.Table)`: `create_table_sql(.Sqlite)` is `CREATE TABLE IF NOT EXISTS "stamps" ("id" INTEGER PRIMARY KEY NOT NULL, "at" TEXT NOT NULL)`. |
+| `std.sys.Command` finds `program` on the caller's `PATH`, not on `env`'s | Open | A built program ran `std.sys.Command { program: "zzprobe", env: .Some(["PATH=<dir>:/usr/bin:/bin"]), ... }`, with `zzprobe` an executable script in `<dir>`: started with `<dir>` absent from its own `PATH`, "could not run"; started with `<dir>` on its own `PATH` and `env`'s `PATH` naming a folder that does not exist, it ran. `blood show std.sys.Command` is identical on both toolchains ("which `SystemProcess` looks up on `PATH` when it's a bare name"). |
+| A non-entry function cannot `provide` another package's layer without `needs` of its service | Open | The three packages of the entry (`a`: `pub service S`; `c`: `pub layer S: a.S needs { std.sys.Clock }`; `b`: `priv fn helper() -> u64 { provide { c.S, std.sys.Clock.Live } { a.S.f() } }`): `[check] rejected service_wiring: cannot provide layer zz30c.S in a non-entry function without holding its service`. |
+| Spike S12: a WebSocket read and written from the server tick | Not re-run (a spike keeps the toolchain it was measured on); its friction is open | `blood map --sig 'http.*'` on 0.0.25 has the client `WsClient` and `WsConn` and no server-side WebSocket connection. The cable's own loop is exercised by the generated app's tests (118 of 118 on 0.0.25, a channel among them) and by gate 8 in Task 2. |
+| Probe S13: two `sql.sqlite.Memory` layers in nested `provide` | Holds | `blood run vein_upstream.main -- probes --toolchain 0.0.25`: `S13 nested_db: Outcome.Passes`. |
+| `http`'s graceful drain waits for connections that sent no request, and reads no signal while draining | Open | A generated app built on 0.0.25 (`web.drain_ms = 1000` in development), `./zapp serve --addr 127.0.0.1 --port 3917`, `/up` answered 200, then `kill -INT`: nothing open, exit 0 after 0.23 s; a connection that sent no bytes (`sleep 30 \| nc`), 1.14 s; half a request head, 1.12 s; no bytes and a second `kill -INT` 0.3 s after the first, 1.11 s. The log: `stopping: finishing open requests for up to 1 s signal=SIGINT`, then `stopped drain_ms=1002`. `http`'s source at `v0.0.25` still has `if !r.is_draining() {` around the signal read (`server/server.blood:574`). |
+
+Also carried by entries' workarounds and re-checked: `BodyPlan.Spool` (the release notes' "upload
+bodies are held in memory"): `blood show http.BodyPlan` is identical on both toolchains and still
+says `Spool`, `Pipe` and `Worker` honour caps "until their dedicated runtime lanes land".
+
+### New on 0.0.25
+
+Recorded for the owner; none needs Vein code.
+
+- **A pin below 0.0.24 is refused.** In a folder pinned `toolchain: "0.0.23"`, the 0.0.25 `blood`
+  answers, for `check`, `lint`, `test`, `build`, `run` and `pkg lock`: `blood: ./package.blood pins
+  Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24; raise the pin, or set
+  BLOOD_TOOLCHAIN=0.0.23 (or BLOOD_TOOLCHAIN=local) if you trust this checkout` (exit 2) for a
+  standalone package, and the same sentence starting `blood: ./workspace.blood pins` in a
+  workspace. Not friction: the same rule as 0.0.23's minimum of 0.0.23. It stops the published
+  v0.4.x install recipe at its first command on a fresh Blood, and every `blood` command in an app
+  made by `vein` v0.4.0; `BLOOD_TOOLCHAIN=0.0.23` exported gets both working again, through `vein`
+  too (ledger B11).
+- **`blood rewrite` notes by method name (ready to file).** `blood rewrite --to 0.0.24 --from
+  0.0.23` on the Vein workspace printed 114 notes, all of the form "receiver dot call
+  `.close(...)` may target `http.Pool.close`: removed" (also `.clear(`, `.send(`, and `.format(`
+  for `http.TraceContext.format`), on receivers that are files, sockets, vectors and builders. No
+  file in the workspace names `http.Pool` or `http.TraceContext`. Wanted: a note only where the
+  receiver's type resolves to the removed item (the tool type-checks `.Replace` rules already), or
+  one summary line for unresolved guesses. Vein: the notes are read and set aside (ledger B9).
+- **`blood lint` finding lines start with the place.** 0.0.23: `zzf.idle: advice
+  lint[unused_needs] (zzf.idle): ...`; 0.0.25: `zzf/a.blood:3:1: advice lint[unused_needs]
+  (zzf.idle): ...`. Not friction: `vein check` can now point a lint finding in a compiled view at
+  its template (ledger B12).
