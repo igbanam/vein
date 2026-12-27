@@ -643,3 +643,37 @@ Not a bug report. Kept probe: `tools/vein-upstream/probes/nested_db/` (fact S13,
   for its block only.
 - Ruling: S13 (ledger, wave 3). The outbox relay of W3-10 stays: the generated `jobs relay` arm
   reads the app's database and pushes into the queue's through a nested `provide` (Task 14).
+
+## `http`'s graceful drain waits for connections that sent no request, and reads no signal while draining (wave 3, WP-STOP)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `http` (`BoundServer.run_on_signals`, `LiveServerSignals.drain`,
+  `bound_server_turn`).
+- Reproduction (2026-12-27, `examples/blog`, `./blog serve --addr 127.0.0.1 --port 3917`, then
+  `kill -INT <pid>`; the drain is Vein's `web.drain`, 5 s):
+
+  | Open at the signal | Exit after |
+  |---|---|
+  | nothing | 0.01 s |
+  | a keep-alive connection that already got a reply | 0.02 s |
+  | an open event stream (200) | 0.02 s |
+  | a TCP connection that sent no bytes (`sleep 30 \| nc 127.0.0.1 3917`) | 5.02 s |
+  | a connection that sent half a request head | 5.02 s |
+
+- (a) The drain counts a connection that has sent no complete request (accepted with no bytes,
+  or half a head) as in flight, so it waits the whole `drain_ms`. A browser holds such spare
+  sockets, so with a browser open every stop waits the whole drain.
+- (b) The server stops reading its signal watcher once the drain begins: `bound_server_turn` has
+  `if !r.is_draining() { ServerSignalOps.drain(handle)? }`, and `LiveServerSignals.drain` is the
+  only caller of `Signals.try_recv`. A second `SIGINT` or `SIGTERM` during the drain is never
+  read (two `kill -INT` one second apart, a no-bytes connection open: exit 0 after 5.02 s), and
+  an application cannot act on it through a `std.sys.Signals` layer.
+- Wanted: (a) close connections with no request in flight when the drain starts; (b) keep
+  reading signals while draining, or give a hook called at a second stop signal.
+- Vein: logs a `stopping` record at the first signal and `stopped` with `drain_ms` when the
+  server returns (`vein.web.serve`, through a delegating `std.sys.Signals` layer around
+  `run_on_signals`), and the same `stopping` record in `jobs work`, `jobs schedule` and `jobs
+  relay`. Nothing else: no message promises that a second Ctrl-C stops at once.
+- Ruling: WP-STOP (`plans/wp/WP-STOP.md`, "The run that decided stop-2"; ledger, "Owner
+  checkpoint fixes").

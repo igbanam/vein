@@ -260,7 +260,28 @@ Optional, needs a host you can throw away. It is the one check that would have c
    loads over the proxy.
 3. Record the host kind and Kamal's version; or record "not run: no host".
 
-## 13. Clean up
+## 13. A stopping command says so (WP-STOP)
+
+A stop must not look like a hang. Messages below are exact; the time stamps differ.
+
+1. With the server of section 0 step 6 running (`./blog serve --addr 127.0.0.1 --port 3000`) and a
+   browser tab open on `http://localhost:3000/posts`, press Ctrl-C once. Expected at once:
+   `INFO  vein.web.serve: stopping: finishing open requests for up to 5 s signal=SIGINT`. Then,
+   within about 5 seconds, `INFO  vein.web.serve: stopped drain_ms=…` (about 5000 when the browser
+   holds a spare socket) and the prompt. The wait is upstream's drain (it counts a browser's spare
+   sockets as open requests); pressing Ctrl-C again changes nothing: no new line, the same wait
+   (`plans/upstream.md`).
+2. With no browser tab open (close it, or stop before opening one) both lines appear together,
+   the second with `drain_ms=0`.
+3. In `examples/blog`, `./blog jobs schedule`, then Ctrl-C: one record,
+   `INFO  vein.job.schedule: stopping signal=SIGINT`, within about a second, then the prompt.
+4. `./blog jobs relay` needs `queue.database.path` set (the example leaves it empty, and the
+   command then refuses with "jobs relay has nowhere to move jobs"): set it to a file path in
+   `config/app.toml` for this check (undo it afterwards; `git diff config/app.toml` shows nothing),
+   then Ctrl-C:
+   one record, `INFO  blog: stopping signal=SIGINT`, within about a second.
+
+## 14. Clean up
 
 Stop the server (Ctrl-C), `rm -rf /tmp/vein-0.4.0`, and in `examples/blog` remove `db/blog.db*`,
 `storage/`, `tmp/` and `./blog` (none is committed).
