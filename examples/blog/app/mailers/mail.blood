@@ -1,0 +1,66 @@
+// Mail for every mailer of the app (design 9.11), written by `vein generate mailer`: the
+// sender, the previews, the worker's delivery and how mail leaves the app (`MailDelivery`).
+namespace blog
+
+/// The address every mail comes from. Change it to one your mail server may send as.
+pub const MAIL_FROM: str = "blog@example.com"
+
+/// The address the previews at `/vein/mail` build their mail for; nothing is sent to it.
+priv fn preview_address() -> vein.mail.Address {
+    vein.mail.Address { email: "someone@example.com" }
+}
+
+/// The preview of `message` under `name` (`<mailer>/<action>`), as `/vein/mail` shows it.
+pub fn preview_of(name: str, move message: vein.mail.Message) -> MailPreview {
+    MailPreview { name: name.clone(), subject: message.subject.clone(), text: message.text.clone() ?? "", html: message.html.clone() ?? "" }
+}
+
+/// Sends `message`; the worker runs it for `Jobs.Mail`. A delivery that fails is the job's
+/// failure, so the worker retries it; the reason names no address and no server text.
+pub fn deliver_mail(move message: vein.mail.Message) needs { vein.mail.Delivery, std.Log } fails { vein.job.Error } {
+    vein.mail.deliver(move message) catch {
+        vein.mail.Error.BadAddress { .. } => fail .Failed { message: "the mail was not delivered: an address is not valid" },
+        vein.mail.Error.Rejected { code } => fail .Failed { message: "the mail was not delivered: the server answered $code" },
+        vein.mail.Error.Transport => fail .Failed { message: "the mail was not delivered: nothing could send it" },
+        vein.mail.Error.Timeout => fail .Failed { message: "the mail was not delivered: the server timed out" },
+        vein.mail.Error.TooLarge => fail .Failed { message: "the mail was not delivered: it is too large" },
+    }
+}
+
+/// The SMTP server production mail goes through, from the settings, read through `vein.Secrets`
+/// so the password stays redacted: `mail.smtp.host`, `mail.smtp.port` (587 when unset; 465 turns
+/// on implicit TLS unless `mail.smtp.implicit_tls` says otherwise), `mail.smtp.username` and
+/// `mail.smtp.password` (no username: no `AUTH`). Keep the password in the credentials, never in
+/// config/app.toml. `.None` with no host, or a port that is not a number from 1 to 65535.
+pub fn smtp_config() -> Option<vein.mail.smtp.Config> needs { vein.Secrets } {
+    let .Some(host) = vein.Secrets.get("mail.smtp.host") else { return .None }
+    let config = vein.mail.smtp.Config { host: host.expose().to_owned() }
+    if vein.Secrets.get("mail.smtp.port") is .Some(text) {
+        let .Some(port) = (try std.num.parse_u64(text.expose())).ok() else { return .None }
+        if port < 1 || port > 65535 { return .None }
+        config.port = port.to_u16()
+    }
+    config.implicit_tls = if vein.Secrets.get("mail.smtp.implicit_tls") is .Some(flag) { flag.expose() == "true" } else { config.port == 465 }
+    if vein.Secrets.get("mail.smtp.username") is .Some(name) { config.username = name.expose().to_owned() }
+    if vein.Secrets.get("mail.smtp.password") is .Some(password) { config.password = password }
+    .Some(config)
+}
+
+/// How mail leaves the app: as `.eml` files under `tmp/mail` outside production (open them with
+/// a mail client, or see `/vein/mail`), and through the SMTP server of `smtp_config` in
+/// production (`vein.mail.smtp.Delivery`). With no SMTP server set, a production delivery is
+/// logged at `Error` and fails; the worker keeps the job (`blog jobs failed`, then `jobs retry`
+/// once the settings are right).
+pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, vein.Secrets } {
+    fn deliver(message: vein.mail.Message) fails { vein.mail.Error } {
+        if production {
+            let .Some(config) = smtp_config() else {
+                std.Log.log(.Error, "blog.mail", "mail is not sent: set mail.smtp.host, and mail.smtp.port as a number from 1 to 65535, in the settings", [])
+                fail .Transport
+            }
+            provide { vein.mail.smtp.Delivery(config) } { vein.mail.Delivery.deliver(message)? }
+        } else {
+            provide { vein.mail.Delivery.File("tmp/mail") } { vein.mail.Delivery.deliver(message)? }
+        }
+    }
+}

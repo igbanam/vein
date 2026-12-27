@@ -1,0 +1,315 @@
+namespace vein.job
+
+priv fn outbox_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+priv fn mail_job() -> Envelope {
+    Envelope {
+        payload: "{\"Welcome\":{\"user\":7}}",
+        options: Options {
+            queue: "mail",
+            priority: -3,
+            run_at: .Some(std.time.Timestamp { ns: 1767225600000000000 }),
+            key: .Some("welcome-7"),
+            max_attempts: 9,
+            concurrency: .Some(Concurrency { key: "smtp", limit: 2 }),
+        },
+    }
+}
+
+priv fn outboxed() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_job_outbox", [])?
+}
+
+test "the outbox stores a pushed job and answers its row id" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        let first = Queue.push(mail_job())?
+        let second = Queue.push(mail_job())?
+        assert first == .Some(Id { raw: 1 })
+        assert second == .Some(Id { raw: 2 })
+        assert outboxed()? == 2
+    }
+}
+
+test "outbox_take answers the oldest rows first, up to the limit" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(mail_job())?
+        Queue.push(Envelope { payload: "{\"Ping\":{}}", options: Options {} })?
+        Queue.push(mail_job())?
+        let rows = outbox_take(2)?
+        assert rows.len() == 2
+        assert rows[0].id == 1
+        assert rows[1].id == 2
+        assert rows[1].envelope.payload == "{\"Ping\":{}}"
+    }
+}
+
+test "an outboxed job keeps its payload and every option" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(mail_job())?
+        let back = outbox_take(10)?[0].envelope
+        let want = mail_job()
+        assert back.payload == want.payload
+        assert back.options.queue == "mail"
+        assert back.options.priority == -3
+        assert back.options.run_at == want.options.run_at
+        assert back.options.key == .Some("welcome-7")
+        assert back.options.max_attempts == 9
+        assert back.options.concurrency is .Some(Concurrency { key: "smtp", limit: 2 })
+    }
+}
+
+test "an outboxed job with default options reads back with default options" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(Envelope { payload: "{}", options: Options {} })?
+        let back = outbox_take(10)?[0].envelope.options
+        assert back.queue == "default"
+        assert back.run_at is .None
+        assert back.key is .None
+        assert back.concurrency is .None
+    }
+}
+
+test "a stored options text that does not read gives default options" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        outbox_schema()?
+        let _ = sql.exec("INSERT INTO vein_job_outbox (payload, options, created_at) VALUES ('{}', 'not json', 0)", [])?
+        let rows = outbox_take(10)?
+        assert rows.len() == 1
+        assert rows[0].envelope.options.queue == "default"
+    }
+}
+
+test "outbox_take with a limit of zero answers nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(mail_job())?
+        assert outbox_take(0)?.is_empty()
+    }
+}
+
+test "outbox_done deletes the rows it is given" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(mail_job())?
+        Queue.push(mail_job())?
+        Queue.push(mail_job())?
+        outbox_done([1, 3])?
+        let left = outbox_take(10)?
+        assert left.len() == 1
+        assert left[0].id == 2
+    }
+}
+
+test "outbox_done with no ids does nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        Queue.push(mail_job())?
+        outbox_done([])?
+        assert outboxed()? == 1
+    }
+}
+
+test "outbox_done deletes more rows than one statement binds" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        outbox_schema()?
+        let ids: Vec<i64> = []
+        for _ in 0..1200 {
+            let id = Queue.push(Envelope { payload: "{}", options: Options {} })? ?? Id { raw: 0 }
+            ids.push(id.to_i64())
+        }
+        outbox_done(ids)?
+        assert outboxed()? == 0
+    }
+}
+
+test "every operation of the outbox but push fails" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Outbox } {
+        let claim = Claim { id: Id { raw: 1 }, token: 1 }
+        assert (try Queue.claim(["default"], std.time.seconds(60))).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.complete(claim)).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.retry(claim, std.time.seconds(1), "later")).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.discard(claim, "gone")).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.extend(claim, std.time.seconds(60))).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.checkpoint(claim, [])).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.failed(10, .None)).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.revive(claim.id)).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.remove(claim.id)).err() is .Some(.Failed { message: "the outbox only pushes" })
+        assert (try Queue.trim_failed(std.time.seconds(60))).err() is .Some(.Failed { message: "the outbox only pushes" })
+    }
+}
+
+// The outbox inside the app's own transaction: `Queue.Outbox` provided inside
+// `provide { sql.InTx(t.id()) }` writes through that transaction.
+
+// Enqueues one job through the outbox in a write transaction; `commit` false rolls it back by
+// failing with `Constraint`.
+priv fn outbox_tx(commit: bool) needs { sql.Db, std.Log } fails { sql.Error } {
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()), Queue.Outbox } {
+            let _ = enqueue(OutboxPing { n: 1 }) catch { _ => fail sql.Error.Internal }
+        }
+        if !commit {
+            fail sql.Error.Constraint
+        }
+    }?
+}
+
+priv fn enqueue_in_tx(commit: bool) needs { sql.Db, std.Log } fails { Error } {
+    match try outbox_tx(commit) {
+        .Ok(_) => {},
+        .Err(sql.Error.Constraint) => {},
+        .Err(e) => fail .Database(e),
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct OutboxPing {
+    priv n: u64
+}
+
+test "a job enqueued to the outbox in a transaction that commits is outboxed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.Log.Null } {
+        outbox_schema()?
+        enqueue_in_tx(true)?
+        assert outboxed()? == 1
+    }
+}
+
+test "a job enqueued to the outbox in a transaction that rolls back is not" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.Log.Null } {
+        outbox_schema()?
+        enqueue_in_tx(false)?
+        assert outboxed()? == 0
+    }
+}
+
+// The relay as the generated `jobs relay` arm runs it (Task 14): read the app's database, push
+// into the queue's with `Options.key = "vein.outbox:<id>"`, then `outbox_done`. Here the queue's
+// database is the outer one (its `Queue.Db` binds it) and the app's database is the inner one.
+
+/// Pushes every outboxed job into the queue; `done` says whether the rows are then deleted (a
+/// relay that stops before `outbox_done` leaves them).
+priv fn relay(done: bool) -> u64 needs { Queue, sql.Db } fails { Error } {
+    let rows = outbox_take(100)?
+    let pushed: u64 = 0
+    let ids: Vec<i64> = []
+    for row in rows {
+        let options = row.envelope.options.clone()
+        options.key = .Some("vein.outbox:${row.id}")
+        if Queue.push(Envelope { payload: row.envelope.payload.clone(), options })? is .Some(_) {
+            pushed += 1
+        }
+        ids.push(row.id)
+    }
+    if done {
+        outbox_done(ids)?
+    }
+    pushed
+}
+
+test "the relay moves outboxed jobs into the queue's database" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        outbox_schema()?
+        provide { sql.sqlite.Memory } {
+            outbox_schema()?
+            provide { Queue.Outbox } {
+                Queue.push(mail_job())?
+            }
+            assert relay(true)? == 1
+            assert outboxed()? == 0
+        }
+        assert sql.scalar<str>("SELECT payload FROM vein_jobs", [])? == "{\"Welcome\":{\"user\":7}}"
+    }
+}
+
+test "a relay that stops between push and outbox_done pushes no copy while the first is queued" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        outbox_schema()?
+        provide { sql.sqlite.Memory } {
+            outbox_schema()?
+            provide { Queue.Outbox } {
+                Queue.push(mail_job())?
+            }
+            assert relay(false)? == 1
+            assert relay(true)? == 0
+            assert outboxed()? == 0
+        }
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM vein_jobs", [])? == 1
+    }
+}
+
+test "a relay that stops between push and outbox_done after the job ran pushes it once more" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        outbox_schema()?
+        provide { sql.sqlite.Memory } {
+            outbox_schema()?
+            provide { Queue.Outbox } {
+                Queue.push(Envelope { payload: "{\"Ping\":{}}", options: Options { queue: "mail" } })?
+            }
+            relay(false)?
+            let first = Queue.claim(["mail"], std.time.seconds(60))? ?? Claimed { claim: Claim { id: Id { raw: 0 }, token: 0 }, payload: "", attempt: 0, cursor: .None }
+            Queue.complete(first.claim)?
+            assert relay(true)? == 1
+            assert Queue.claim(["mail"], std.time.seconds(60))? is .Some(_)
+            assert Queue.claim(["mail"], std.time.seconds(60))? is .None
+        }
+    }
+}
+
+// The statements the outbox sends, per dialect.
+
+priv fn outbox_statements(dialect: sql.Dialect) -> Vec<str> {
+    provide { std.sys.Clock.Fixed, sql.Recorder(dialect), Queue.Outbox } {
+        let _ = try Queue.push(mail_job())
+        let _ = try outbox_take(5000)
+        let _ = try outbox_done([4, 5])
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params: _ } => out.push(text.clone()),
+                .Exec { sql: text, params: _ } => out.push(text.clone()),
+                .Query { sql: text, params: _ } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the outbox's SQLite statements are the recorded ones" {
+    assert outbox_statements(.Sqlite) == [
+        "INSERT INTO vein_job_outbox (payload, options, created_at) VALUES (?, ?, CAST(strftime('%s','now') AS INTEGER) * 1000000000) RETURNING id",
+        "SELECT id, payload, options FROM vein_job_outbox ORDER BY id LIMIT ?",
+        "DELETE FROM vein_job_outbox WHERE id IN (?, ?)",
+    ]
+}
+
+test "the outbox's PostgreSQL statements are the recorded ones" {
+    assert outbox_statements(.Postgres) == [
+        "INSERT INTO vein_job_outbox (payload, options, created_at) VALUES ($1, $2, (extract(epoch from now()) * 1000000000)::bigint) RETURNING id",
+        "SELECT id, payload, options FROM vein_job_outbox ORDER BY id LIMIT $1",
+        "DELETE FROM vein_job_outbox WHERE id IN ($1, $2)",
+    ]
+}
+
+test "outbox_take binds a limit of at most a thousand" {
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite) } {
+        let _ = try outbox_take(5000)
+        let calls = sql.RecorderCtrl.calls()
+        let bound: Vec<sql.Val> = []
+        for call in calls {
+            if call is .Query { sql: _, params } {
+                for p in params {
+                    bound.push(p.clone())
+                }
+            }
+        }
+        assert bound == [sql.Val.Int(1000)]
+    }
+}

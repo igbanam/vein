@@ -1,0 +1,206 @@
+namespace vein.cable
+
+// The cable wire protocol v1 (ruling W3-28; contracts 20, "Cable wire protocol v1"): every frame
+// is one UTF-8 JSON object of at most 64 KiB with an `op`. Client to server: `subscribe` (`id`,
+// `channel`, `params`), `unsubscribe` (`id`), `message` (`id`, `data`), `pong`. Server to client:
+// `welcome`, `confirm` (`id`), `reject` (`id`, `reason`), `message` (`id`, `data`), `ping`,
+// `close` (`reason`, `reconnect`). The reader is a parser of untrusted input: its limits are
+// `MAX_FRAME_BYTES`, `MAX_JSON_DEPTH`, and the id and channel alphabets.
+
+/// The WebSocket subprotocol a client must offer (W3-28).
+priv const SUBPROTOCOL: str = "vein-cable-v1"
+
+/// The largest frame either side sends: 64 KiB.
+priv const MAX_FRAME_BYTES: u64 = 65_536
+
+/// The deepest nesting of `params` or `data` read (objects and arrays).
+priv const MAX_JSON_DEPTH: u64 = 32
+
+/// The longest subscription id and channel name: 64 bytes.
+priv const MAX_NAME_BYTES: u64 = 64
+
+/// The longest `reason` the server writes; a longer one is cut to a whole character.
+priv const MAX_REASON_BYTES: u64 = 256
+
+/// A frame a client sent, as the server reads it.
+priv enum ClientFrame {
+    /// Subscribe `id` to `channel`; `params` is the raw JSON object (`{}` when absent).
+    Subscribe { id: str, channel: str, params: str }
+    /// Drop the subscription `id`.
+    Unsubscribe { id: str }
+    /// A message for the subscription `id`; `data` is the raw JSON object.
+    Message { id: str, data: str }
+    /// The answer to a `ping`.
+    Pong
+    /// A JSON object whose `op` is a string the client may not send (the server closes 1003).
+    Unknown
+    /// Anything else: not JSON, not an object, nested too deep, over 64 KiB, no string `op`, or a
+    /// field missing or of the wrong shape (the server closes 1007).
+    Invalid
+}
+
+/// Reads one client frame (a whole text message's bytes). Never traps: every refusal is
+/// `Invalid` or `Unknown`.
+priv fn read_client_frame(text: [u8]) -> ClientFrame {
+    if text.len() > MAX_FRAME_BYTES {
+        return .Invalid
+    }
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(text, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }) else {
+        return .Invalid
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Invalid
+    }
+    let .Some(op_node) = root.get("op") else {
+        return .Invalid
+    }
+    let .Some(op) = op_node.as_str() else {
+        return .Invalid
+    }
+    match op {
+        "subscribe" => {
+            let .Some(id) = subscription_id_of(root) else { return .Invalid }
+            let .Some(channel_node) = root.get("channel") else { return .Invalid }
+            let .Some(channel) = channel_node.as_str() else { return .Invalid }
+            if !is_channel_name(channel) { return .Invalid }
+            let params: str = match root.get("params") {
+                .None => "{}",
+                .Some(p) => {
+                    let .Some(raw) = object_text(p) else { return .Invalid }
+                    raw
+                },
+            }
+            .Subscribe { id, channel, params }
+        },
+        "unsubscribe" => {
+            let .Some(id) = subscription_id_of(root) else { return .Invalid }
+            .Unsubscribe { id }
+        },
+        "message" => {
+            let .Some(id) = subscription_id_of(root) else { return .Invalid }
+            let .Some(d) = root.get("data") else { return .Invalid }
+            let .Some(data) = object_text(d) else { return .Invalid }
+            .Message { id, data }
+        },
+        "pong" => .Pong,
+        _ => .Unknown,
+    }
+}
+
+/// The frame's `id` when it is a string of 1 to 64 bytes of `[A-Za-z0-9_-]`.
+priv fn subscription_id_of(root: std.json.DocNode) -> Option<str> {
+    let .Some(node) = root.get("id") else { return .None }
+    let .Some(id) = node.as_str() else { return .None }
+    if !is_subscription_id(id) { return .None }
+    .Some(id)
+}
+
+/// The raw text of `node` when it is a JSON object.
+priv fn object_text(node: std.json.DocNode) -> Option<str> {
+    if !node.is_object() { return .None }
+    (try std.text.from_utf8_slice(node.raw_bytes())).ok()
+}
+
+/// A subscription id: 1 to 64 bytes of `[A-Za-z0-9_-]`.
+priv fn is_subscription_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_NAME_BYTES { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A channel name: `[A-Za-z][A-Za-z0-9_]{0,63}`.
+priv fn is_channel_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alpha(b) || (i > 0 && (std.text.is_ascii_digit(b) || b == '_'))
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `text` is one JSON object of at most 64 KiB nested at most 32 deep: what the server
+/// accepts as `data` from the app before sending or broadcasting it.
+priv fn is_json_object(text: str) -> bool {
+    if text.len() > MAX_FRAME_BYTES { return false }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }) else {
+        return false
+    }
+    doc.root().is_object()
+}
+
+/// `{"op":"welcome"}`.
+priv fn welcome_text() -> str {
+    "{\"op\":\"welcome\"}"
+}
+
+/// `{"op":"ping"}`.
+priv fn ping_text() -> str {
+    "{\"op\":\"ping\"}"
+}
+
+/// `{"op":"confirm","id":S}`.
+priv fn confirm_text(id: str) -> str {
+    let out = frame_start("confirm")
+    push_field(mut out, "id", id)
+    finish_frame(move out)
+}
+
+/// `{"op":"reject","id":S,"reason":R}`, the reason cut to 256 bytes.
+priv fn reject_text(id: str, reason: str) -> str {
+    let out = frame_start("reject")
+    push_field(mut out, "id", id)
+    push_field(mut out, "reason", cut_reason(reason))
+    finish_frame(move out)
+}
+
+/// `{"op":"message","id":S,"data":D}`; `data` is a JSON object the caller checked.
+priv fn message_text(id: str, data: str) -> str {
+    let out = frame_start("message")
+    push_field(mut out, "id", id)
+    out.push_str(",\"data\":")
+    out.push_str(data)
+    finish_frame(move out)
+}
+
+/// `{"op":"close","reason":R,"reconnect":B}`, the reason cut to 256 bytes.
+priv fn close_text(reason: str, reconnect: bool) -> str {
+    let out = frame_start("close")
+    push_field(mut out, "reason", cut_reason(reason))
+    out.push_str(if reconnect { ",\"reconnect\":true" } else { ",\"reconnect\":false" })
+    finish_frame(move out)
+}
+
+/// `{"op":"<op>"` with the closing brace still to come.
+priv fn frame_start(op: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"")
+    out.push_str(op)
+    out.push_str("\"")
+    out
+}
+
+/// `,"<key>":<value as a JSON string>`.
+priv fn push_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    std.json.push_str_with(mut out, value, std.json.PutStrOptions {})
+}
+
+/// The frame's text, closed.
+priv fn finish_frame(move out: std.bytes.Bytes) -> str {
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// `reason` cut to at most 256 bytes, at a character boundary.
+priv fn cut_reason(reason: str) -> str {
+    if reason.len() <= MAX_REASON_BYTES { return reason.clone() }
+    let end = reason.floor_char_boundary(MAX_REASON_BYTES)
+    reason[0..end].clone()
+}

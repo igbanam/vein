@@ -5,7 +5,7 @@ namespace blog
 // are in `app/app_tests.blood`.
 
 /// Stores a post whose title is `label`.
-priv fn seed_post(label: str) -> Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+priv fn seed_post(label: str) -> Post needs { sql.Db, std.sys.Clock, std.Log } fails { vein.record.Error } {
     Post.create(PostDraft { title: label.clone(), body: "Body text" })?
 }
 
@@ -14,11 +14,179 @@ priv fn posts_stored() -> i64 needs { sql.Db } fails { vein.record.Error } {
     Post.all().count()?
 }
 
+/// A browser signed in as the tests' reader (`ADA_EMAIL` in
+/// `app/controllers/authentication_tests.blood`), stored first when it is not yet: only a
+/// signed-in reader may write posts (lead ruling W2).
+priv fn signed_in_browser() -> vein.testing.Browser
+    needs { http.App, sql.Db, std.sys.Clock, std.sys.Random, vein.crypto.Keys }
+    fails { vein.record.Error, std.sys.IoError }
+{
+    if User.with_email(ADA_EMAIL)? is .None {
+        let _ = seed_ada()?
+    }
+    let b = vein.testing.Browser.new()?
+    let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+    b
+}
+
+/// The CSRF token of the posts index as `b` sees it: what a visitor's own page would send.
+priv fn index_token(mut b: vein.testing.Browser) -> str needs { http.App, std.sys.Clock } {
+    page_token(b.get("/posts"))
+}
+
+// Only a signed-in reader writes posts (lead ruling W2): an anonymous visitor's request, with a
+// CSRF token of its own, is answered with the redirect to the sign-in page, and nothing changes.
+
+test "an anonymous visitor asking for the new post form is sent to sign in" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/new").redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "an anonymous visitor asking for a post's edit form is sent to sign in" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Kept")?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/${post.id}/edit").redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "an anonymous visitor creating a post is sent to sign in" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        let _token = index_token(mut _b)
+        let _sent = _b.post("/posts", [(vein.web.CSRF_FIELD, _token), ("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert _sent.redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "an anonymous visitor creating a post stores none" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = vein.testing.Browser.new()?
+        let _token = index_token(mut _b)
+        let _ = _b.post("/posts", [(vein.web.CSRF_FIELD, _token), ("post[title]", "Hello"), ("post[body]", "Body text")])
+        assert posts_stored()? == 0
+    }
+}
+
+test "an anonymous visitor updating a post is sent to sign in" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Before")?
+        let _b = vein.testing.Browser.new()?
+        let _token = index_token(mut _b)
+        let _sent = _b.post("/posts/${post.id}", [(vein.web.CSRF_FIELD, _token), ("_method", "patch"), ("post[title]", "After"), ("post[body]", "Body text")])
+        assert _sent.redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "an anonymous visitor updating a post changes nothing" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Before")?
+        let _b = vein.testing.Browser.new()?
+        let _token = index_token(mut _b)
+        let _ = _b.post("/posts/${post.id}", [(vein.web.CSRF_FIELD, _token), ("_method", "patch"), ("post[title]", "After"), ("post[body]", "Body text")])
+        assert Post.require(post.id)?.title == "Before"
+    }
+}
+
+test "an anonymous visitor deleting a post is sent to sign in" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Kept")?
+        let _b = vein.testing.Browser.new()?
+        // The page's own delete button, with the page's own token.
+        assert _b.get("/posts/${post.id}").status == 200
+        let _sent = _b.submit("form", [])
+        assert _sent.redirect() == .Some(SIGN_IN_PATH)
+    }
+}
+
+test "an anonymous visitor deleting a post removes nothing" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = seed_post("Kept")?
+        let _b = vein.testing.Browser.new()?
+        assert _b.get("/posts/${post.id}").status == 200
+        let _ = _b.submit("form", [])
+        assert posts_stored()? == 1
+    }
+}
+
+test "a signed-in reader gets the new post form" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _b = signed_in_browser()?
+        assert _b.get("/posts/new").status == 200
+    }
+}
+
 test "the posts index lists a stored post" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
@@ -35,6 +203,7 @@ test "the posts index lists the newest post first" {
         std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
@@ -57,6 +226,7 @@ test "a post page shows its title escaped" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
@@ -74,10 +244,11 @@ test "creating a post through the form redirects to it and flashes once" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
-        let _b = vein.testing.Browser.new()?
+        let _b = signed_in_browser()?
         assert _b.get("/posts/new").status == 200
         let _sent = _b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text")])
         assert _sent.status == 303
@@ -96,11 +267,12 @@ test "a post form sent without the token is refused and nothing is written" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
-        let _b = vein.testing.Browser.new()?
-        // A session exists first, so the refusal is for the missing token.
+        let _b = signed_in_browser()?
+        // A signed-in session exists first, so the refusal is for the missing token.
         assert _b.get("/posts/new").status == 200
         let _refused = _b.post("/posts", [("post[title]", "Hello"), ("post[body]", "Body text")])
         assert _refused.status == 422
@@ -113,16 +285,18 @@ test "a post form sent with another visitor's token is refused and nothing is wr
         std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
         // Live randomness: under `Random.Fixed` both visitors would hold the same secret.
-        let _theirs = vein.testing.Browser.new()?
+        let _theirs = signed_in_browser()?
         let _their_form = _theirs.get("/posts/new")
         let _their_token = vein.testing.select(_their_form, "input[name=authenticity_token]").attr("value") ?? ""
         assert _their_token != ""
-        let _mine = vein.testing.Browser.new()?
-        // A session of its own exists first, so the refusal is for the token, not a missing session.
+        let _mine = signed_in_browser()?
+        // A signed-in session of its own exists first, so the refusal is for the token, not a
+        // missing session or a visitor who must sign in.
         assert _mine.get("/posts/new").status == 200
         let _refused = _mine.submit("form", [("authenticity_token", _their_token), ("post[title]", "Hello"), ("post[body]", "Body text")])
         assert _refused.status == 422
@@ -135,10 +309,11 @@ test "an invalid post shows the form again with its error" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
-        let _b = vein.testing.Browser.new()?
+        let _b = signed_in_browser()?
         assert _b.get("/posts/new").status == 200
         let _sent = _b.submit("form", [("post[title]", ""), ("post[body]", "Body text")])
         assert _sent.status == 422
@@ -152,11 +327,12 @@ test "updating a post through the form redirects to it" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
         let post = seed_post("Before")?
-        let _b = vein.testing.Browser.new()?
+        let _b = signed_in_browser()?
         assert _b.get("/posts/${post.id}/edit").status == 200
         let _sent = _b.submit("form", [("post[title]", "After"), ("post[body]", "Body text")])
         assert _sent.status == 303
@@ -172,13 +348,15 @@ test "deleting a post redirects to the index and removes it" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?
         let post = seed_post("Doomed")?
-        let _b = vein.testing.Browser.new()?
+        let _b = signed_in_browser()?
         assert _b.get("/posts/${post.id}").status == 200
-        let _sent = _b.submit("form", [])
+        // The delete button's form: a signed-in reader's page has the comments form before it.
+        let _sent = _b.submit("form[action=\"/posts/${post.id}\"]", [])
         assert _sent.status == 303
         assert _sent.redirect() == .Some("/posts")
         assert posts_stored()? == 0
@@ -190,6 +368,7 @@ test "a missing post answers the app's not-found page" {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
         vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
         vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         Site.Web(test_config()),
     } {
         ready()?

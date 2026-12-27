@@ -1,0 +1,141 @@
+// Who is signed in, written by `vein generate authentication` (design 9.16): signing in and
+// out, the signed-in user of a request, and password-reset links.
+namespace blog
+
+/// The purpose every password-reset link is signed for. A program constant: a purpose is never
+/// built from request data (ruling PF-22).
+priv const RESET_PURPOSE: str = "blog.password_reset"
+
+/// How long a password-reset link works: 15 minutes.
+priv const RESET_LINK_SECONDS: i64 = 900
+
+/// The longest reset token read; anything longer is not one this app wrote.
+priv const MOST_TOKEN_BYTES: u64 = 1024
+
+/// The session's keys: the signed-in user's id, and the mark of their password when they signed
+/// in (`password_mark`), so a password change signs every other session out.
+priv const USER_ID_KEY: str = "user_id"
+priv const PASSWORD_MARK_KEY: str = "password_mark"
+
+/// Where a visitor who must sign in is sent.
+pub const SIGN_IN_PATH: str = "/session/new"
+
+/// The user that `email` and `password` name; `.None` for an address no user has and for a wrong
+/// password alike. Both do one lookup and then one Argon2id run at the app's own cost: a known
+/// address verifies the password against the user's digest; an unknown one hashes the password
+/// with the same hasher (`Keys.password_hash`) and drops the result, so the time does not tell
+/// which addresses have accounts.
+pub fn authenticate(email: str, password: str) -> Option<User> needs { sql.Db, vein.crypto.Keys } fails { vein.record.Error } {
+    let .Some(user) = User.with_email(email)? else {
+        let _ = vein.crypto.Keys.password_hash(std.bytes.of_str(password))
+        return .None
+    }
+    if !vein.crypto.Keys.password_verify(std.bytes.of_str(password), user.password_digest) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// Signs `user` in on this visit. The session is renewed first: it gets a new id and a new CSRF
+/// secret and drops its data, so a session id or a token planted before sign-in is worth nothing
+/// after it. Then it holds the user's id and the mark of their password.
+pub fn start_session(user: User) needs { vein.web.Session } {
+    vein.web.Session.reset()
+    vein.web.Session.set(USER_ID_KEY, "${user.id}")
+    vein.web.Session.set(PASSWORD_MARK_KEY, password_mark(user))
+}
+
+/// Signs out: the session is renewed and holds nothing. With `vein.web.SessionStore.Cookie` (the
+/// default) a copy of the old cookie stays valid until it expires; provide
+/// `vein.web.SessionStore.Cache` in `main.blood` when signing out must end it everywhere.
+pub fn end_session() needs { vein.web.Session } {
+    vein.web.Session.reset()
+}
+
+/// The first 16 hex digits of the SHA-256 of `user`'s password digest: it changes whenever the
+/// password does, and tells nothing about the password.
+priv fn password_mark(user: User) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(user.password_digest)))
+    (std.text.get_view(hex, 0, 16) ?? "").to_owned()
+}
+
+/// Who is signed in on this request (design 9.16): the current user. `Site.Web` provides
+/// `Authentication.Live` for every request. A controller whose pages are for signed-in users
+/// only names `Authentication` in its `needs` and starts each such action with
+/// `let user = Authentication.require()?`.
+pub service Authentication {
+    /// The signed-in user, or `.None`: nobody signed in, the user is gone, or their password
+    /// changed since this session signed in.
+    fn user() -> Option<User> fails { vein.record.Error }
+    /// The signed-in user; when there is none, the action stops and answers a redirect to
+    /// `SIGN_IN_PATH`.
+    fn require() -> User fails { http.Answered }
+}
+
+pub layer Authentication.Live: Authentication needs { vein.web.Session, vein.web.Current, sql.Db, std.Log } {
+    fn user() -> Option<User> fails { vein.record.Error } {
+        session_user()?
+    }
+
+    fn require() -> User fails { http.Answered } {
+        match try session_user() {
+            .Ok(.Some(user)) => user,
+            .Ok(.None) => fail vein.web.halt(vein.web.redirect(SIGN_IN_PATH)),
+            .Err(e) => fail vein.web.halt(vein.web.record.reply(.Err(e))),
+        }
+    }
+}
+
+/// The user this session signed in, while their password is the one it signed in with.
+priv fn session_user() -> Option<User> needs { vein.web.Session, sql.Db } fails { vein.record.Error } {
+    let .Some(id_text) = vein.web.Session.get(USER_ID_KEY) else { return .None }
+    let .Some(mark) = vein.web.Session.get(PASSWORD_MARK_KEY) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(id_text)
+    let .Some(id) = parsed else { return .None }
+    let .Some(user) = user_with_id(id)? else { return .None }
+    if !vein.crypto.secure_eq(std.bytes.of_str(mark), std.bytes.of_str(password_mark(user))) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// A password-reset token for `user`: signed for `RESET_PURPOSE`, naming the user and the mark
+/// of their password, expiring `RESET_LINK_SECONDS` from now. Once the password changes the mark
+/// no longer matches, so a link works once.
+pub fn reset_token(user: User) -> str needs { vein.crypto.Keys, std.sys.Clock } fails { vein.crypto.Error } {
+    let now = std.sys.Clock.wall()
+    let expires = std.time.add(now, std.time.seconds(RESET_LINK_SECONDS)) ?? now
+    vein.crypto.sign(RESET_PURPOSE, std.bytes.of_str("${user.id}:${password_mark(user)}"), vein.crypto.SignOptions { expires_at: .Some(expires) })?
+}
+
+/// The user a reset token names: `.None` unless the token is one `reset_token` made, has not
+/// expired, and the user's password is still the one it was made for.
+pub fn user_for_reset(token: str) -> Option<User> needs { vein.crypto.Keys, std.sys.Clock, sql.Db } fails { vein.record.Error } {
+    if token.is_empty() || token.len() > MOST_TOKEN_BYTES {
+        return .None
+    }
+    let .Ok(payload) = try vein.crypto.verify(RESET_PURPOSE, token) else { return .None }
+    let .Some((id, mark)) = reset_claim(payload) else { return .None }
+    let .Some(user) = user_with_id(id)? else { return .None }
+    if !vein.crypto.secure_eq(std.bytes.of_str(mark), std.bytes.of_str(password_mark(user))) {
+        return .None
+    }
+    .Some(user)
+}
+
+/// The user id and password mark a reset token's payload (`<id>:<mark>`) holds; `.None` for any
+/// other bytes.
+priv fn reset_claim(payload: [u8]) -> Option<(i64, str)> {
+    let .Ok(text) = try std.text.from_utf8_slice(payload) else { return .None }
+    let .Ok(cut) = try text.find(":") else { return .None }
+    let .Some(id_text) = std.text.get_view(text, 0, cut) else { return .None }
+    let .Some(mark) = std.text.get_view(text, cut.saturating_add(1), text.len()) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(id_text.to_owned())
+    let .Some(id) = parsed else { return .None }
+    .Some((id, mark.to_owned()))
+}
+
+/// The user whose id is `id`, if there is one.
+priv fn user_with_id(id: i64) -> Option<User> needs { sql.Db } fails { vein.record.Error } {
+    vein.record.all<User>().filter(sql.eq(User.c().id, id)).first()?
+}

@@ -1,0 +1,672 @@
+namespace vein.cable.redis
+
+// `vein.cable.redis.PubSub`'s operations against `Wire.Script`: a scripted server that keeps every command
+// it receives (encoded to RESP and decoded back, as a server reads it) and answers scripted RESP
+// replies, decoded with `reply_limits` as `Wire.Live` decodes them (rulings P71, PF-21). No port
+// is opened. What the server does with the commands (the script's atomicity, trimming, expiry)
+// is checked in the recorded run against a real server (`plans/wp/WP-34c.md`).
+
+/// One scripted reply.
+priv enum Reply {
+    /// The server answers these RESP bytes.
+    Resp(str)
+    /// The server answers these RESP bytes, which need not be text.
+    Raw(Vec<u8>)
+    /// The connection drops before the reply.
+    Drop
+}
+
+/// The scripted server's state.
+priv struct ScriptState {
+    priv replies: Vec<Reply>
+    priv next: u64
+    priv open: bool
+    priv connects: u64
+    /// Every command received, each as its RESP-decoded arguments.
+    priv sent: Vec<Vec<Vec<u8>>>
+    /// Commands that arrived after the script ran out.
+    priv unexpected: u64
+}
+
+/// The control surface of `Wire.Script`.
+priv service Wire.ScriptControl {
+    fn sent() -> Vec<Vec<Vec<u8>>>
+    fn connects() -> u64
+}
+
+/// A scripted server answering `replies` in order.
+priv layer Wire.Script(move replies: Vec<Reply>): Wire, Wire.ScriptControl {
+    let state: Shared<Mutex<ScriptState>> = script_state(replies)
+
+    fn call(args: [redis.Arg]) -> redis.Value fails { redis.Error } {
+        let answered: Result<redis.Value, redis.Error> = state.with_mutex { s => script_call(mut s, args) }
+        match answered {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn sent() -> Vec<Vec<Vec<u8>>> {
+        state.with_mutex { s => s.sent.clone() }
+    }
+
+    fn connects() -> u64 {
+        state.with_mutex { s => s.connects }
+    }
+}
+
+/// A fresh scripted server: no connection yet, nothing received.
+priv fn script_state(move replies: Vec<Reply>) -> Shared<Mutex<ScriptState>> {
+    Shared.new_mutex(ScriptState { replies, next: 0, open: false, connects: 0, sent: [], unexpected: 0 })
+}
+
+/// `args` as a server reads them: encoded to RESP, decoded back, each argument's bytes.
+priv fn received(args: [redis.Arg]) -> Vec<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    redis.encode_cmd_args(mut out, args)
+    let decoded = try redis.decode_one(out.view_of())
+    let .Ok(.Some((value, _))) = decoded else { return [std.bytes.of_str("<undecodable>")] }
+    let .Array(items) = value else { return [std.bytes.of_str("<not an array>")] }
+    let words: Vec<Vec<u8>> = []
+    for item in items {
+        match item {
+            .Bulk(b) => words.push(b.clone()),
+            _ => words.push(std.bytes.of_str("<not a bulk string>")),
+        }
+    }
+    words
+}
+
+/// One call to the scripted server.
+priv fn script_call(mut s: ScriptState, args: [redis.Arg]) -> Result<redis.Value, redis.Error> {
+    if !s.open {
+        s.connects += 1
+        s.open = true
+    }
+    s.sent.push(received(args))
+    let .Some(reply) = s.replies.get_cloned(s.next) else {
+        s.unexpected += 1
+        return .Err(.Timeout("no scripted reply"))
+    }
+    s.next += 1
+    match reply {
+        .Drop => {
+            s.open = false
+            .Err(.Io("dropped"))
+        },
+        .Resp(text) => script_decode(mut s, std.bytes.of_str(text)),
+        .Raw(bytes) => script_decode(mut s, bytes),
+    }
+}
+
+/// A scripted reply decoded as `Wire.Live` decodes one; bytes it refuses drop the connection.
+priv fn script_decode(mut s: ScriptState, bytes: [u8]) -> Result<redis.Value, redis.Error> {
+    match try redis.decode_one_with(bytes, reply_limits()) {
+        .Ok(.Some((v, _))) => .Ok(v),
+        .Ok(.None) => {
+            s.open = false
+            .Err(.Timeout("incomplete reply"))
+        },
+        .Err(e) => {
+            s.open = false
+            .Err(e)
+        },
+    }
+}
+
+/// `PubSub` over whatever `Wire` is provided, under `prefix`.
+priv layer Scripted.PubSub(prefix: str): vein.cable.PubSub needs { Wire, std.sys.Clock, std.Log } {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(open_gate())
+
+    fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } { wire_publish(gate, prefix, topic, payload)? }
+    fn poll(topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 fails { vein.cable.Error } { wire_poll(gate, prefix, topic, cursor, mut out)? }
+    fn head(topic: str) -> u64 fails { vein.cable.Error } { wire_head(gate, prefix, topic)? }
+}
+
+/// A clock the test moves; the wall time is fixed.
+priv service ClockControl {
+    fn advance(ns: u64)
+}
+
+priv layer Moved.Clock: std.sys.Clock, ClockControl {
+    let at: Shared<Mutex<u64>> = Shared.new_mutex(1_000)
+
+    fn now() -> u64 { at.with_mutex { n => n } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_800_000_000_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+    fn advance(ns: u64) { at.with_mutex { n => n = n + ns } }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// The sent commands as text, for comparison.
+priv fn sent_text() -> Vec<Vec<str>> needs { Wire.ScriptControl } {
+    let out: Vec<Vec<str>> = []
+    for command in Wire.ScriptControl.sent() {
+        let words: Vec<str> = []
+        for w in command { words.push(std.text.from_utf8_lossy(w)) }
+        out.push(words)
+    }
+    out
+}
+
+/// A RESP bulk string.
+priv fn bulk(text: str) -> str {
+    "$$${text.len()}\r\n$text\r\n"
+}
+
+/// A RESP3 range reply of `(sequence, payload)` pairs.
+priv fn pairs(items: [(u64, str)]) -> Reply {
+    let text = "*${items.len()}\r\n"
+    for (seq, payload) in items {
+        text.push("*2\r\n${bulk("$seq:$payload")},$seq\r\n")
+    }
+    .Resp(text)
+}
+
+/// A RESP2 range reply of `(sequence, payload)` pairs: member and score alternate.
+priv fn flat(items: [(u64, str)]) -> Reply {
+    let text = "*${items.len() * 2}\r\n"
+    for (seq, payload) in items {
+        text.push(bulk("$seq:$payload"))
+        text.push(bulk("$seq"))
+    }
+    .Resp(text)
+}
+
+priv fn long_text(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("t") }
+    s
+}
+
+// Publishing.
+
+test "publish sends one eval of the fixed script with the set, the counter and the payload" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp(":1\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        sent_text()
+    }
+    assert sent == [["EVAL", PUBLISH_SCRIPT, "2", "{app:posts}", "{app:posts}:seq", "hi"]]
+}
+
+test "the publish script takes the sequence and adds the message with it as the score" {
+    let script = PUBLISH_SCRIPT
+    assert script.contains("redis.call('INCR', KEYS[2])")
+    assert script.contains("redis.call('ZADD', KEYS[1], s, s .. ':' .. ARGV[1])")
+}
+
+test "the publish script keeps the newest 1,000 messages" {
+    assert PUBLISH_SCRIPT.contains("redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -1001)")
+}
+
+test "the publish script expires the set 24 hours after the last publish" {
+    assert PUBLISH_SCRIPT.contains("redis.call('PEXPIRE', KEYS[1], 86400000)")
+}
+
+test "the publish script never expires the counter" {
+    assert !PUBLISH_SCRIPT.contains("KEYS[2], 86400000")
+    assert !PUBLISH_SCRIPT.contains("EXPIRE', KEYS[2]")
+}
+
+test "the publish script sends no command that deletes keys" {
+    assert !PUBLISH_SCRIPT.contains("FLUSH")
+    assert !PUBLISH_SCRIPT.contains("'DEL'")
+}
+
+test "a publish keeps every byte of the payload" {
+    let payload: Vec<u8> = [0u8, 255, 13, 10, ':', '1']
+    let sent = provide { Moved.Clock, Wire.Script([.Resp(":1\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.publish("posts", payload)
+        Wire.ScriptControl.sent()
+    }
+    assert sent[0].get_cloned(5) == .Some(payload)
+}
+
+test "a topic past 512 bytes is too large and nothing is sent" {
+    let (got, sent) = provide { Moved.Clock, Wire.Script([]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.publish(long_text(513), std.bytes.of_str("hi")), Wire.ScriptControl.sent())
+    }
+    assert got is .Err(.TooLarge)
+    assert sent.len() == 0
+}
+
+test "a topic over 7,000 bytes is too large and nothing is sent" {
+    let (got, sent) = provide { Moved.Clock, Wire.Script([]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.publish(long_text(7_001), std.bytes.of_str("hi")), Wire.ScriptControl.sent())
+    }
+    assert got is .Err(.TooLarge)
+    assert sent.len() == 0
+}
+
+test "a payload past 64 KiB is too large and nothing is sent" {
+    let payload: Vec<u8> = []
+    for _ in 0..65_537 { payload.push('x') }
+    let (got, sent) = provide { Moved.Clock, Wire.Script([]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.publish("posts", payload), Wire.ScriptControl.sent())
+    }
+    assert got is .Err(.TooLarge)
+    assert sent.len() == 0
+}
+
+test "a payload of 64 KiB is sent" {
+    let payload: Vec<u8> = []
+    for _ in 0..65_536 { payload.push('x') }
+    let got = provide { Moved.Clock, Wire.Script([.Resp(":1\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.publish("posts", payload)
+    }
+    assert got is .Ok(_)
+}
+
+test "a publish whose reply is lost fails backend and is sent once" {
+    let (got, sent) = provide { Moved.Clock, Wire.Script([.Drop, .Resp(":2\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi")), Wire.ScriptControl.sent())
+    }
+    assert got is .Err(.Backend)
+    assert sent.len() == 1
+}
+
+test "a publish the server refuses fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("-NOSCRIPT no\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a publish answered with something other than a sequence fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("+OK\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a publish answered with sequence zero fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(":0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+    }
+    assert got is .Err(.Backend)
+}
+
+// Reading.
+
+test "poll asks for at most 100 messages scored above the cursor, with their scores" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 41, mut out)
+        sent_text()
+    }
+    assert sent == [["ZRANGEBYSCORE", "{app:posts}", "(41", "+inf", "LIMIT", "0", "100", "WITHSCORES"]]
+}
+
+test "poll answers the messages oldest first and the last sequence as the cursor" {
+    let (next, out) = provide { Moved.Clock, Wire.Script([pairs([(5, "a"), (6, "b"), (9, "c")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 4, mut out)).ok() ?? 0
+        (next, out)
+    }
+    assert next == 9
+    assert out == [vein.cable.Polled { id: 5, payload: std.bytes.of_str("a") }, vein.cable.Polled { id: 6, payload: std.bytes.of_str("b") }, vein.cable.Polled { id: 9, payload: std.bytes.of_str("c") }]
+}
+
+test "poll reads a resp2 reply of members and scores" {
+    let (next, out) = provide { Moved.Clock, Wire.Script([flat([(5, "a"), (6, "b")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 4, mut out)).ok() ?? 0
+        (next, out)
+    }
+    assert next == 6
+    assert out == [vein.cable.Polled { id: 5, payload: std.bytes.of_str("a") }, vein.cable.Polled { id: 6, payload: std.bytes.of_str("b") }]
+}
+
+test "poll of an empty range answers the cursor and nothing" {
+    let (next, count) = provide { Moved.Clock, Wire.Script([.Resp("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 41, mut out)).ok() ?? 0
+        (next, out.len())
+    }
+    assert next == 41
+    assert count == 0
+}
+
+test "poll keeps a payload holding a colon and line ends" {
+    let out = provide { Moved.Clock, Wire.Script([pairs([(5, "a:b\r\nc")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        out
+    }
+    assert out == [vein.cable.Polled { id: 5, payload: std.bytes.of_str("a:b\r\nc") }]
+}
+
+test "poll keeps an empty payload" {
+    let out = provide { Moved.Clock, Wire.Script([pairs([(5, "")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 4, mut out)
+        out
+    }
+    assert out == [vein.cable.Polled { id: 5, payload: [] }]
+}
+
+test "a member with no sequence fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n*2\r\n${bulk("abc")},5\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a member at or below the cursor fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([pairs([(4, "a")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "members out of order fail backend and append nothing" {
+    let (got, count) = provide { Moved.Clock, Wire.Script([pairs([(6, "a"), (5, "b")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        (try vein.cable.PubSub.poll("posts", 4, mut out), out.len())
+    }
+    assert got is .Err(.Backend)
+    assert count == 0
+}
+
+test "a range of 101 messages fails backend" {
+    let items: Vec<(u64, str)> = []
+    for i in 1u64..102 { items.push((i, "m")) }
+    let got = provide { Moved.Clock, Wire.Script([pairs(items)]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 0, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a score that is not a number fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a resp2 score that is not a number fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a resp2 range with a member and no score fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n${bulk("5:a")}")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a range reply that is not a list fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(":3\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 4, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "head reads the topic's counter" {
+    let (got, sent) = provide { Moved.Clock, Wire.Script([.Resp(bulk("41"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        ((try vein.cable.PubSub.head("posts")).ok(), sent_text())
+    }
+    assert got == .Some(41)
+    assert sent == [["GET", "{app:posts}:seq"]]
+}
+
+test "head of a topic never published is 0" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("_\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.head("posts")).ok()
+    }
+    assert got == .Some(0)
+}
+
+test "head of a counter that is not decimal fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(bulk("4x"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.head("posts")
+    }
+    assert got is .Err(.Backend)
+}
+
+test "head of a counter past the largest u64 fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(bulk("18446744073709551616"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        try vein.cable.PubSub.head("posts")
+    }
+    assert got is .Err(.Backend)
+}
+
+test "head of the largest u64 is read" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(bulk("18446744073709551615"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        (try vein.cable.PubSub.head("posts")).ok()
+    }
+    assert got == .Some(std.u64.MAX)
+}
+
+// The connection.
+
+test "a dropped connection is reconnected once, by the first operation after the window" {
+    let (first, second, connects) = provide { Moved.Clock, Wire.Script([.Drop, .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let first = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(SECOND)
+        let second = (try vein.cable.PubSub.head("posts")).ok()
+        (first, second, Wire.ScriptControl.connects())
+    }
+    assert first is .Err(.Backend)
+    assert second == .Some(3)
+    assert connects == 2
+}
+
+test "a server error reply keeps the connection" {
+    let connects = provide { Moved.Clock, Wire.Script([.Resp("-ERR boom\r\n"), .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(SECOND)
+        let _ = try vein.cable.PubSub.head("posts")
+        Wire.ScriptControl.connects()
+    }
+    assert connects == 1
+}
+
+// The back-off window after a failed call (lead ruling 34c-redis-backoff).
+
+test "for one second after a failed call nothing is sent and calls fail backend" {
+    let (got, sent) = provide { Moved.Clock, Wire.Script([.Drop, .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(SECOND - 1)
+        let got = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        (got, Wire.ScriptControl.sent().len())
+    }
+    assert got is .Err(.Backend)
+    assert sent == 1
+}
+
+test "a poll inside the window answers the cursor and nothing without sending" {
+    let (next, count, sent) = provide { Moved.Clock, Wire.Script([.Drop]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 41, mut out)).ok()
+        (next, out.len(), Wire.ScriptControl.sent().len())
+    }
+    assert next == .Some(41)
+    assert count == 0
+    assert sent == 1
+}
+
+test "the window doubles from one second to a thirty-second cap" {
+    let seen = provide { Moved.Clock, Wire.Script([.Drop, .Drop, .Drop, .Drop, .Drop, .Drop, .Drop, .Drop]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        let seen: Vec<(u64, u64)> = []
+        for wait in [1u64, 2, 4, 8, 16, 30, 30] {
+            ClockControl.advance(wait * SECOND - 1)
+            let _ = try vein.cable.PubSub.head("posts")
+            let before = Wire.ScriptControl.sent().len()
+            ClockControl.advance(1)
+            let _ = try vein.cable.PubSub.head("posts")
+            seen.push((before, Wire.ScriptControl.sent().len()))
+        }
+        seen
+    }
+    assert seen == [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8)]
+}
+
+test "a successful call resets the window to one second" {
+    let sent = provide { Moved.Clock, Wire.Script([.Drop, .Drop, .Resp(bulk("3")), .Drop, .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(SECOND)
+        let _ = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(2 * SECOND)
+        let _ = try vein.cable.PubSub.head("posts")
+        let _ = try vein.cable.PubSub.head("posts")
+        ClockControl.advance(SECOND)
+        let _ = try vein.cable.PubSub.head("posts")
+        Wire.ScriptControl.sent().len()
+    }
+    assert sent == 5
+}
+
+test "a failure logs one warning for its whole window" {
+    let lines = provide { Moved.Clock, Wire.Script([.Drop]), Kept.Log, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        let _ = try vein.cable.PubSub.head("posts")
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cable op=head store=redis error=io"]
+}
+
+test "a server error reply opens a window" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp("-ERR boom\r\n"), .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        let _ = try vein.cable.PubSub.head("posts")
+        Wire.ScriptControl.sent().len()
+    }
+    assert sent == 1
+}
+
+test "a reply of the wrong shape opens no window" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp("+OK\r\n"), .Resp(bulk("3"))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.head("posts")
+        let _ = try vein.cable.PubSub.head("posts")
+        Wire.ScriptControl.sent().len()
+    }
+    assert sent == 2
+}
+
+// Keys share one Redis Cluster slot.
+
+test "a topic's set and counter share one hash tag" {
+    assert set_key("app:", "posts") == std.bytes.of_str("{app:posts}")
+    assert seq_key("app:", "posts") == std.bytes.of_str("{app:posts}:seq")
+}
+
+test "a failure logs a warning on vein.cable naming the operation and the kind" {
+    let lines = provide { Moved.Clock, Wire.Script([.Drop]), Kept.Log, Scripted.PubSub("app:") } {
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cable op=publish store=redis error=io"]
+}
+
+test "a failure log never names the key, the payload or the server's words" {
+    let lines = provide { Moved.Clock, Wire.Script([.Resp("-ERR secret-words\r\n")]), Kept.Log, Scripted.PubSub("secret-prefix:") } {
+        let _ = try vein.cable.PubSub.publish("secret-topic", std.bytes.of_str("secret-payload"))
+        record_lines()
+    }
+    assert lines.len() == 1
+    for line in lines {
+        assert !line.contains("secret")
+    }
+}
+
+// `vein.cable.redis.PubSub` itself, with a URL `redis.Config.from_url` refuses: nothing is connected, so no
+// port is opened.
+
+test "pubsub.redis with an unusable url fails backend and logs, naming no part of the url" {
+    let (got, lines) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, Kept.Log, vein.cable.redis.PubSub(Config { url: std.Redacted.new("redis://:hunter2@host:notaport") }) } {
+        (try vein.cable.PubSub.head("posts"), record_lines())
+    }
+    assert got is .Err(.Backend)
+    assert lines == ["Level.Warn vein.cable op=head store=redis error=config"]
+}
+
+test "a usable url becomes a config with one-second limits" {
+    let c = target_of(Config {}) ?? redis.Config {}
+    assert c.connect_timeout_ms == 1_000
+    assert c.read_timeout_ms == 1_000
+    assert c.write_timeout_ms == 1_000
+    assert c.limits == reply_limits()
+}
+
+test "a url's password reaches the config" {
+    let c = target_of(Config { url: std.Redacted.new("redis://:hunter2@127.0.0.1:6380/2") }) ?? redis.Config {}
+    assert c.password == "hunter2"
+    assert c.port == 6380
+    assert c.db == 2
+}
+
+/// What `Kept.Log` kept: level, target and fields.
+priv struct CableRecord {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service Kept {
+    fn records() -> Vec<CableRecord>
+}
+
+/// A log that keeps every record.
+priv layer Kept.Log: std.Log, Kept {
+    let kept: Shared<Mutex<Vec<CableRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = CableRecord { level, target: target.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<CableRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The records `Kept.Log` holds as `"<level> <target> k=v k=v"` lines.
+priv fn record_lines() -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for r in Kept.records() {
+        let line = "${std.text.show(r.level)} ${r.target}"
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}

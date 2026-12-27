@@ -1,19 +1,52 @@
 // The app's background jobs (design 9.10). `vein generate job` adds a variant and its arm.
 namespace blog
 
-/// Every job of the app, stored as JSON on the queue. (`Copy` while every job is plain data; a job
-/// that holds text drops it.)
-@derive(Copy, std.Json)
+/// Every job of the app, stored as JSON on the queue (a job may hold text, so it is not `Copy`).
+@derive(std.Json)
 pub enum Jobs {
-    /// Does nothing: enqueue it to see that `blog jobs work` runs jobs.
+    /// Runs one empty step: enqueue it to see that `blog jobs work` runs jobs.
     Ping
+    /// The job in `app/jobs/cleanup.blood`.
+    Cleanup(Cleanup)
+    /// A mail to send from the worker (`deliver_mail`, `app/mailers/mail.blood`).
+    Mail(vein.mail.Message)
+    /// A password-reset mail to send for `email`, if a user has it (`PasswordResets`).
+    PasswordReset { email: str }
     // vein:jobs
 }
 
-/// Performs one job; `vein.job.work` calls it for each job it claims.
-pub fn run_job(move job: Jobs, mut steps: vein.job.Steps) {
+/// Performs one job; `vein.job.work` calls it for each job it claims. A job may use the queue
+/// (for its steps) and the app-lifetime services (`AppServices` in `main.blood`); a failure is
+/// retried by the worker.
+pub fn run_job(move job: Jobs, mut steps: vein.job.Steps)
+    needs { vein.job.Queue, AppServices }
+    fails { vein.job.Error }
+{
     match job {
-        .Ping => {},
+        .Ping => steps.run("ping") { mut _cursor => {} }?,
+        .Cleanup(cleanup) => cleanup.perform(mut steps)?,
+        .Mail(message) => deliver_mail(move message)?,
+        .PasswordReset { email } => PasswordResets.send(email)?,
         // vein:job-arms
     }
+}
+
+/// Enqueues `job` inside the transaction `t` on the app's own database: the job is kept if and
+/// only if `t` commits. The queue is provided inside the transaction because a layer binds the
+/// database of the place it is provided: `sql.tx_write { mut t => ... enqueue_in(t, job)? }`.
+pub fn enqueue_in(t: sql.Tx, job: Jobs, options: vein.job.Options = vein.job.Options {}) -> Option<vein.job.Id>
+    needs { sql.Db, std.Log }
+    fails { vein.job.Error }
+{
+    provide { sql.InTx(t.id()), vein.job.Queue.Db } { vein.job.enqueue(job, options)? }
+}
+
+/// Enqueues `job` inside the transaction `t` when the queue has a database of its own
+/// (`queue.database`): it waits in the outbox of the app's database, kept if and only if `t`
+/// commits, until `blog jobs relay` moves it to the queue.
+pub fn enqueue_outboxed_in(t: sql.Tx, job: Jobs, options: vein.job.Options = vein.job.Options {}) -> Option<vein.job.Id>
+    needs { sql.Db, std.Log }
+    fails { vein.job.Error }
+{
+    provide { sql.InTx(t.id()), vein.job.Queue.Outbox } { vein.job.enqueue(job, options)? }
 }

@@ -4,12 +4,16 @@ namespace vein.gen
 /// `public/` keeps `robots.txt` only).
 priv fn api_app_paths() -> Vec<str> {
     [
+        ".dockerignore",
         ".gitignore",
+        ".kamal/secrets",
         "AGENTS.md",
         "Dockerfile",
+        "README.md",
         "app/app_tests.blood",
         "app/controllers/home.blood",
         "app/jobs.blood",
+        "app/jobs_tests.blood",
         "app/site.blood",
         "app/test_layers.blood",
         "config/app.toml",
@@ -80,7 +84,7 @@ priv fn placeholders() -> Vec<str> {
     [
         "__APP__", "__PREFIX__", "__DB_", "__LOCAL__", "__FETCH__", "__SETTINGS_API__", "__WEB_API__",
         "__SERVE_DOC__", "__SERVE_SITE__", "__SITE_", "__DESCRIBE_ASSETS__", "__API_DEFAULT__",
-        "__COPY_", "__WHERE_",
+        "__COPY_", "__WHERE_", "__QUEUE_", "__PREPARE_",
     ]
 }
 
@@ -280,6 +284,14 @@ test "an api app's own tests show the openapi document is absent outside develop
     assert text_of(api_plan(.Workspace), "app/app_tests.blood").contains("test \"the openapi document is not served outside development\"")
 }
 
+test "an api app's migration 1 drops each job table by a down statement of its own" {
+    assert lines_equal(text_of(api_plan(.Workspace), "db/migrations.blood"), "vein.record.Migration.new(1, \"create_vein_jobs\").execute(vein.job.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_jobs\").execute(\"\", \"DROP TABLE vein_job_outbox\").execute(\"\", \"DROP TABLE vein_recurring_runs\"),") == 1
+}
+
+test "an api app's own tests roll every migration back and migrate again" {
+    assert text_of(api_plan(.Workspace), "app/app_tests.blood").contains("assert vein.record.migrate(migrations())? == migrations().len()")
+}
+
 test "an api app's own tests show no cookie is set" {
     assert text_of(api_plan(.Workspace), "app/app_tests.blood").contains("test \"the health route and the home set no cookie\"")
 }
@@ -364,4 +376,89 @@ test "an api app's agents guide names no views" {
 
 test "a full app's dockerfile still copies the compiled views" {
     assert lines_equal(text_of(blog_plan(tag_source()), "Dockerfile"), "COPY gen gen") == 1
+}
+
+/// The SHA-256 of every file of `plan` (path, a NUL, contents, a NUL), in plan order.
+priv fn plan_digest(plan: Plan) -> str {
+    let all = std.bytes.Bytes.new()
+    for f in plan.files {
+        all.push_str(f.path)
+        all.push_byte(0)
+        all.push_str(f.contents)
+        all.push_byte(0)
+    }
+    std.enc.hex_32(std.crypto.sha256(all.view_of()))
+}
+
+// Wave 3 gives full apps live updates and files (W3-16) and leaves an API app without them. Task
+// 12 recorded these digests from v0.3.0's text; Task 14 re-recorded them for what it changes in
+// every app (the app-lifetime `provide` and the jobs commands in `main.blood`, W3-18 and W3-11;
+// `Jobs` without `Copy`, `app/jobs_tests.blood`, `/.vein/` in `.gitignore`, `blood-lint.json`).
+// Task 16 re-recorded them for the deploy files every app gets (`Dockerfile`, `.dockerignore`,
+// `config/deploy.yml`, `.kamal/secrets`, `README.md`; design 9.17,
+// `generators/deploy/files_tests.blood` pins each) and
+// for `[production]` of `config/app.toml` (the trusted proxy, the commented SMTP settings),
+// and again for the README's kamal-proxy forwarded-header notes (ruling 39-trusted-doc, amended).
+// Task 21 re-recorded them for migration 1's `down` (one `DROP TABLE` per job table, so `db reset`
+// works) and the app test that rolls every migration back and migrates again.
+// Task 18a re-recorded them for the README alone: a reverse proxy other than kamal-proxy must
+// pass `Host` through, and the credentials editor's swap or backup files are not zeroed.
+// The final-review fix wave re-recorded them for: `config/ci.toml`'s `run` arrays (G1),
+// `config/deploy.yml`'s `builder.context` and commented `schedule` role and the README's rate-limit
+// line (G2, minors), the relay that marks its pushed rows done before it reports a failure (D7),
+// `seed()` with the key ring and `blood-lint.json` allowing its unused services (G5), `AGENTS.md`
+// for wave 3 (W3) and the recurring sample's name.
+// The stop fix (WP-STOP, ruling stop-5) re-recorded them for `main.blood` alone: `jobs relay` logs
+// `stopping` with the signal when it reads one (`stop_signal`).
+// The drain setting (WP-DRAIN, rulings drain-1 to drain-3) re-recorded them for four files:
+// `main.blood` (`web.drain_ms` in `Settings`, `MOST_DRAIN_MS`, `drain_time`, `drain` in
+// `web_config`), `config/app.toml` (`web.drain_ms = 1000` and its comment in `[development]`),
+// `config/deploy.yml` (the comment above `drain_timeout` names the setting) and `README.md` (an
+// app that sets `web.drain_ms` in production changes `drain_timeout` to match).
+// A change to an API app's files changes them; re-record them only for a change meant for API apps.
+
+test "an api sqlite app's files are the ones the drain setting recorded" {
+    assert plan_digest(api_plan(tag_source())) == "c5b714a68df3860606c0425393bd3f439970c7295e672296b1d1b2883bd7cece"
+}
+
+test "an api postgresql app's files are the ones the drain setting recorded" {
+    assert plan_digest(api_pg_plan()) == "c6cb12ae4ccbae3500f8ed2b22a4c3688edb1315b7e81f3780ca6f2d322d4fda"
+}
+
+test "an api app's files at a local source are the ones the drain setting recorded" {
+    assert plan_digest(api_plan(.Local { dir: "/v", rev: APP_COMMIT })) == "90569559b00fb2f020bdd0d9852a94542ffd15d2eee4cd0597b8e10b6474a58e"
+}
+
+test "an api app's settings read the drain time, five seconds unless it is set" {
+    let text = text_of(api_plan(.Workspace), "main.blood")
+    assert text.contains("    @config.Config(key: \"web.drain_ms\")\n    pub drain_ms: u64 = 5000\n")
+}
+
+test "an api app's web settings take the drain from the setting" {
+    assert lines_equal(text_of(api_plan(.Workspace), "main.blood"), "drain: drain_time(settings.drain_ms),") == 1
+}
+
+test "an api app reads a drain above ten minutes as ten minutes" {
+    let text = text_of(api_plan(.Workspace), "main.blood")
+    assert lines_equal(text, "priv const MOST_DRAIN_MS: u64 = 600_000") == 1
+    assert lines_equal(text, "std.time.nanos(std.num.min(ms, MOST_DRAIN_MS) * 1_000_000)") == 1
+}
+
+test "an api app's development stops after one second and no other section sets it" {
+    let text = text_of(api_plan(.Workspace), "config/app.toml")
+    assert lines_equal(toml_section(text, "development"), "web.drain_ms = 1000") == 1
+    assert drain_settings(text) == 1
+}
+
+test "an api postgresql app has the drain setting and the development value" {
+    assert lines_equal(text_of(api_pg_plan(), "main.blood"), "drain: drain_time(settings.drain_ms),") == 1
+    assert lines_equal(toml_section(text_of(api_pg_plan(), "config/app.toml"), "development"), "web.drain_ms = 1000") == 1
+}
+
+test "an api app gets no mail previews" {
+    assert !api_plan(.Workspace).files.any { f => f.path.starts_with("app/mailers/") }
+}
+
+test "an api app gets no live layers in its app-lifetime provide" {
+    assert !text_of(api_plan(.Workspace), "main.blood").contains("vein.cable")
 }

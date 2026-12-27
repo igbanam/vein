@@ -1,0 +1,317 @@
+namespace vein.gen
+
+// The mailer generator: the golden files for `vein generate mailer Notifications welcome
+// password_reset` in the app `blog`, its edits, the names it refuses, and `package_text`.
+
+/// The plan for the mailer `Notifications` with `welcome` and `password_reset`; empty if refused.
+priv fn notifications_plan() -> Plan {
+    mailer("blog", "Notifications", ["welcome", "password_reset"]) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn mail_text_of(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// Whether `mailer` refuses `name` with `actions` in the app `blog` as `BadName { name: refused }`.
+priv fn mailer_refuses(name: str, actions: [str], refused: str) -> bool {
+    match try mailer("blog", name, actions) {
+        .Err(.BadName { name: n }) => n == refused,
+        _ => false,
+    }
+}
+
+/// The new full app `blog` with Vein at `source`.
+priv fn mail_app(move source: Source) -> Plan {
+    app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: source }) ?? plan_empty()
+}
+
+/// `text` with every edit of `plan` at `path` applied, in order.
+priv fn edited_by(text: str, plan: Plan, path: str) -> str fails { Error } {
+    let out = text.clone()
+    for e in plan.edits {
+        if e.path == path { out = apply_edit(out, e)? }
+    }
+    out
+}
+
+priv const NOTIFICATIONS_MAILER: str = r#"// The notifications mailer, written by `vein generate mailer`.
+namespace blog
+
+/// The notifications mailer: one function per mail, each answering the message. Send it now with
+/// `vein.mail.deliver`, or enqueue `Jobs.Mail(message)` inside the transaction that decided it
+/// (`enqueue_in`) and the worker sends it once that commits.
+@derive(Copy)
+pub struct NotificationsMailer {}
+
+/// The `welcome` mail to `to`: its HTML part from `app/views/notifications_mailer/welcome.html.vein`, its
+/// text part from `welcome.text.vein`.
+pub fn NotificationsMailer.welcome(move to: vein.mail.Address) -> vein.mail.Message {
+    let message = vein.mail.Message {
+        from: vein.mail.Address { email: MAIL_FROM }
+        to: [to]
+        subject: "Welcome"
+        text: .Some(views.notifications_mailer.welcome_text())
+    }
+    message.with_html(views.notifications_mailer.welcome())
+}
+
+/// The `password_reset` mail to `to`: its HTML part from `app/views/notifications_mailer/password_reset.html.vein`, its
+/// text part from `password_reset.text.vein`.
+pub fn NotificationsMailer.password_reset(move to: vein.mail.Address) -> vein.mail.Message {
+    let message = vein.mail.Message {
+        from: vein.mail.Address { email: MAIL_FROM }
+        to: [to]
+        subject: "Password reset"
+        text: .Some(views.notifications_mailer.password_reset_text())
+    }
+    message.with_html(views.notifications_mailer.password_reset())
+}
+"#
+
+test "a mailer writes its file, its tests, the shared mail file and two templates per action" {
+    let paths: Vec<str> = [f.path.clone() for f in notifications_plan().files]
+    assert paths == [
+        "app/mailers/notifications.blood",
+        "app/mailers/notifications_tests.blood",
+        "app/mailers/mail.blood",
+        "app/views/notifications_mailer/welcome.html.vein",
+        "app/views/notifications_mailer/welcome.text.vein",
+        "app/views/notifications_mailer/password_reset.html.vein",
+        "app/views/notifications_mailer/password_reset.text.vein",
+    ]
+}
+
+test "the mailer file is the golden text" {
+    assert mail_text_of(notifications_plan(), "app/mailers/notifications.blood") == NOTIFICATIONS_MAILER
+}
+
+test "an action's html template names its file" {
+    assert mail_text_of(notifications_plan(), "app/views/notifications_mailer/welcome.html.vein") == "<%@ params() %>\n<h1>Welcome</h1>\n<p>Find me in app/views/notifications_mailer/welcome.html.vein.</p>\n"
+}
+
+test "an action's text template names its file" {
+    assert mail_text_of(notifications_plan(), "app/views/notifications_mailer/password_reset.text.vein") == "<%@ params() %>\nPassword reset\n\nFind me in app/views/notifications_mailer/password_reset.text.vein.\n"
+}
+
+test "the mailer's tests check each mail's address" {
+    assert mail_text_of(notifications_plan(), "app/mailers/notifications_tests.blood").contains("test \"the password reset mail goes to the address it is given\" {")
+}
+
+test "the mailer's tests check each mail's html part" {
+    assert mail_text_of(notifications_plan(), "app/mailers/notifications_tests.blood").contains("test \"the welcome mail has an html part\" {\n    let message = NotificationsMailer.welcome(vein.mail.Address { email: \"ada@example.com\" })\n    assert message.html is .Some(_)\n}\n")
+}
+
+test "the shared mail file is the same for two mailers" {
+    let other = mailer("blog", "Billing", ["receipt"])?
+    assert mail_text_of(other, "app/mailers/mail.blood") == mail_text_of(notifications_plan(), "app/mailers/mail.blood")
+}
+
+test "the shared mail file sends from the app's address" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("pub const MAIL_FROM: str = \"blog@example.com\"")
+}
+
+test "the shared mail file writes mail to files outside production" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("provide { vein.mail.Delivery.File(\"tmp/mail\") } { vein.mail.Delivery.deliver(message)? }")
+}
+
+test "the shared mail file sends production mail through the smtp adapter" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("provide { vein.mail.smtp.Delivery(config) } { vein.mail.Delivery.deliver(message)? }")
+}
+
+test "the shared mail file fails a production delivery with no smtp server set and logs why" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("            let .Some(config) = smtp_config() else {\n                std.Log.log(.Error, \"blog.mail\", \"mail is not sent: set mail.smtp.host, and mail.smtp.port as a number from 1 to 65535, in the settings\", [])\n                fail .Transport\n            }\n")
+}
+
+test "the shared mail file reads the smtp server from the settings through the secrets" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("let .Some(host) = vein.Secrets.get(\"mail.smtp.host\") else { return .None }")
+}
+
+test "the shared mail file keeps the smtp password redacted" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("if vein.Secrets.get(\"mail.smtp.password\") is .Some(password) { config.password = password }")
+}
+
+test "the shared mail file refuses an smtp port outside 1 to 65535" {
+    assert mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("if port < 1 || port > 65535 { return .None }")
+}
+
+test "the shared mail file names the smtp layer in its adapter's own namespace" {
+    assert !mail_text_of(notifications_plan(), "app/mailers/mail.blood").contains("Delivery.Smtp")
+}
+
+test "a failed delivery fails the job with no address in the reason" {
+    let text = mail_text_of(notifications_plan(), "app/mailers/mail.blood")
+    assert text.contains("vein.mail.Error.BadAddress { .. } => fail .Failed { message: \"the mail was not delivered: an address is not valid\" },")
+}
+
+test "a mailer's edits are its previews, the mail job, its arm, the delivery service and its layer" {
+    let got: Vec<str> = []
+    for e in notifications_plan().edits { got.push("${e.path} | ${e.anchor} | ${e.insert}") }
+    assert got == [
+        "app/mailers/previews.blood | // vein:previews | preview_of(\"notifications/welcome\", NotificationsMailer.welcome(preview_address())),\n",
+        "app/mailers/previews.blood | // vein:previews | preview_of(\"notifications/password_reset\", NotificationsMailer.password_reset(preview_address())),\n",
+        "app/jobs.blood | // vein:jobs | /// A mail to send from the worker (`deliver_mail`, `app/mailers/mail.blood`).\nMail(vein.mail.Message)\n",
+        "app/jobs.blood | // vein:job-arms | .Mail(message) => deliver_mail(move message)?,\n",
+        "main.blood | // vein:services | vein.mail.Delivery,\n",
+        "main.blood | // vein:layers | // Mail: .eml files under tmp/mail, SMTP in production (app/mailers/mail.blood).\nMailDelivery(env == .Production),\n",
+    ]
+}
+
+test "a second mailer adds the mail job once" {
+    let jobs = mail_text_of(mail_app(.Workspace), "app/jobs.blood")
+    let once = edited_by(jobs, notifications_plan(), "app/jobs.blood")?
+    let twice = edited_by(once, mailer("blog", "Billing", ["receipt"])?, "app/jobs.blood")?
+    assert twice == once
+}
+
+test "a second mailer adds the delivery layer once" {
+    let main = mail_text_of(mail_app(.Workspace), "main.blood")
+    let once = edited_by(main, notifications_plan(), "main.blood")?
+    let twice = edited_by(once, mailer("blog", "Billing", ["receipt"])?, "main.blood")?
+    assert twice == once
+}
+
+test "a second mailer adds its own previews after the first's" {
+    let previews = mail_text_of(mail_app(.Workspace), "app/mailers/previews.blood")
+    let once = edited_by(previews, notifications_plan(), "app/mailers/previews.blood")?
+    let twice = edited_by(once, mailer("blog", "Billing", ["receipt"])?, "app/mailers/previews.blood")?
+    assert twice.contains("NotificationsMailer.password_reset(preview_address())),\n        preview_of(\"billing/receipt\", BillingMailer.receipt(preview_address())),\n        // vein:previews\n")
+}
+
+test "the delivery layer lands in the app-lifetime provide" {
+    let main = edited_by(mail_text_of(mail_app(.Workspace), "main.blood"), notifications_plan(), "main.blood")?
+    assert main.contains("        vein.Secrets.Live(move snapshot),\n        // Mail: .eml files under tmp/mail, SMTP in production (app/mailers/mail.blood).\n        MailDelivery(env == .Production),\n        // vein:layers\n")
+}
+
+test "the mailer's notes say where development mail goes" {
+    assert notifications_plan().notes.contains("development mail is written to tmp/mail; /vein/mail previews each mail while web.diagnostics is on")
+}
+
+test "a mailer with no actions is refused" {
+    assert mailer_refuses("Notifications", [], "")
+}
+
+test "a mailer action that is not a snake word is refused" {
+    assert mailer_refuses("Notifications", ["Welcome"], "Welcome")
+}
+
+test "a mailer action that is a reserved word is refused" {
+    assert mailer_refuses("Notifications", ["match"], "match")
+}
+
+test "a mailer action named twice is refused" {
+    assert mailer_refuses("Notifications", ["welcome", "welcome"], "welcome")
+}
+
+test "a mailer named after a type the app declares is refused" {
+    assert mailer_refuses("Site", ["welcome"], "Site")
+}
+
+test "a mailer whose mailer type the app declares is refused" {
+    assert mailer_refuses("MailDelivery", ["welcome"], "MailDelivery")
+}
+
+test "a mailer named with a path is refused" {
+    assert mailer_refuses("admin/notifications", ["welcome"], "admin/notifications")
+}
+
+test "the mailer packages are vein.mail and its smtp adapter" {
+    assert mailer_packages() == ["vein.mail", "vein.mail.smtp"]
+}
+
+test "a git manifest gains a git line for the smtp adapter" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    assert package_text(text, mailer_packages(), tag_source())?.contains(git_dep_line("vein.mail.smtp", ".Clock, .Fs, .Net, .Random", VEIN_REPOSITORY, "tag: \"v0.2.0\""))
+}
+
+test "the mailer's notes say how production mail is configured" {
+    assert notifications_plan().notes.contains("production mail goes through SMTP: set mail.smtp.host (and mail.smtp.port, mail.smtp.username) in config/app.toml and mail.smtp.password in the credentials; until mail.smtp.host is set each delivery fails, is logged, and stays in jobs failed")
+}
+
+test "a workspace manifest gains a name-only line for each package" {
+    let text = mail_text_of(mail_app(.Workspace), "package.blood")
+    let got = package_text(text, ["vein.mail", "vein.mail.smtp"], .Workspace)?
+    assert got.contains("        Dep { name: \"vein.mail\", caps: [.Fs, .Clock, .Random] }\n        Dep { name: \"vein.mail.smtp\", caps: [.Clock, .Fs, .Net, .Random] }\n        // vein:deps\n")
+}
+
+test "a git manifest gains a git line for the mailer package" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    let got = package_text(text, mailer_packages(), tag_source())?
+    assert got.contains(git_dep_line("vein.mail", ".Fs, .Clock, .Random", VEIN_REPOSITORY, "tag: \"v0.2.0\""))
+}
+
+test "a git manifest gains the grants a new package's own dependencies need" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    let got = package_text(text, ["vein.cache.redis"], tag_source())?
+    assert got.contains("Grant { via: [\"vein.cache.redis\", \"redis\"]")
+}
+
+test "a git manifest drops the grant that reached vein.mail through vein.testing" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    let got = package_text(text, mailer_packages(), tag_source())?
+    assert text.contains("Grant { via: [\"vein.testing\", \"vein.mail\"]") && !got.contains("Grant { via: [\"vein.testing\", \"vein.mail\"]")
+}
+
+test "a git manifest's grants are grants_for of its dependencies after the mailer packages" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    let got = package_text(text, mailer_packages(), tag_source())?
+    let missing: Vec<str> = []
+    for g in grants_for(dep_names(got)) {
+        if !has_line(got, grant_line(g.0, g.1)) { missing.push(grant_line(g.0, g.1)) }
+    }
+    assert missing.is_empty()
+}
+
+test "a git manifest keeps a grant the developer wrote" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood").replace("        // vein:grants\n", "        Grant { via: [\"x\", \"y\"], caps: [.Fs] }\n        // vein:grants\n")
+    let got = package_text(text, mailer_packages(), tag_source())?
+    assert got.contains("Grant { via: [\"x\", \"y\"], caps: [.Fs] }")
+}
+
+test "a manifest that has the mailer packages is left as it is" {
+    let text = mail_text_of(mail_app(tag_source()), "package.blood")
+    let once = package_text(text, mailer_packages(), tag_source())?
+    assert package_text(once, mailer_packages(), tag_source())? == once
+}
+
+test "a manifest without the deps anchor is refused" {
+    let text = mail_text_of(mail_app(.Workspace), "package.blood").replace("// vein:deps", "")
+    assert match try package_text(text, mailer_packages(), .Workspace) {
+        .Err(.AnchorMissing { anchor, .. }) => anchor == "// vein:deps",
+        _ => false,
+    }
+}
+
+test "a commented-out dependency line does not count as a dependency" {
+    assert dep_names("        // Dep { name: \"vein.mail\" }\n        Dep { name: \"http\", source: .Blood }\n") == ["http"]
+}
+
+test "fuzz: adding packages to any manifest text never traps" (seed: u64, mut t: std.Tape) {
+    let noise = if t.bool() { t.utf8(200) } else { std.text.from_utf8(t.bytes(200)) ?? "" }
+    let text = if t.bool() { "Dep { name: \"$noise\n// vein:deps\n$noise\n// vein:grants\n" } else { noise.clone() }
+    let source: Source = if t.bool() { .Workspace } else { tag_source() }
+    let workspace = source is .Workspace
+    match try package_text(text, mailer_packages(), source) {
+        .Ok(out) => assert out.len() >= text.len() || !workspace,
+        .Err(e) => assert e is .AnchorMissing { .. } || e is .Conflict { .. },
+    }
+}
+
+test "a manifest of a hundred thousand dependency lines reads in one pass" {
+    let big = std.bytes.Bytes.new()
+    for i in 0..100_000u64 {
+        big.push_str("        Dep { name: \"p")
+        big.push_u64(i)
+        big.push_str("\" }\n")
+    }
+    big.push_str("        // vein:deps\n")
+    let got = package_text(big.into_str_lossy(), mailer_packages(), .Workspace)?
+    assert got.contains("        Dep { name: \"vein.mail\", caps: [.Fs, .Clock, .Random] }\n        Dep { name: \"vein.mail.smtp\", caps: [.Clock, .Fs, .Net, .Random] }\n        // vein:deps\n")
+}
+
+test "a dependency line with no closing quote names nothing" {
+    assert dep_names("        Dep { name: \"vein.mail") == []
+}

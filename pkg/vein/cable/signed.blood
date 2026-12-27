@@ -1,0 +1,122 @@
+namespace vein.cable
+
+// Signed stream names (ruling W3-5): `<base64url(name)>--<hex mac>`, the MAC made with
+// `Keys.mac` under `STREAM_PURPOSE` over the name's bytes, with no expiry. A token is checked
+// with `Keys.mac_matches` (constant time, every key of the rotation list). The reader is the only
+// parser here of request data; its limits are `MAX_TOKEN` and `MAX_TOPIC`.
+
+/// The purpose a stream name is signed under.
+priv const STREAM_PURPOSE: str = "vein.cable.stream"
+
+/// The longest `s` parameter read: 4 KiB (PF-26). A token for a 512-byte name is 749 bytes.
+priv const MAX_TOKEN: u64 = 4_096
+
+/// The longest base64url text of a name of `MAX_TOPIC` bytes (no padding).
+priv const MAX_ENCODED_NAME: u64 = 683
+
+/// The length of the hex MAC after the last `--`.
+priv const TAG_HEX: u64 = 64
+
+/// The signed stream name a client subscribes with: `<base64url(name)>--<hex mac>`, made with
+/// `Keys.mac` under the purpose `vein.cable.stream`, with no expiry (ruling W3-5). `answer`
+/// refuses the token of an empty name or of a name past 512 bytes.
+///
+/// A token cannot be revoked: whoever once saw it (a page shown to a user who has since lost
+/// access, a log, a shared link) can listen to the stream for as long as the app's keys sign it.
+/// Rotating the key that signs `vein.cable.stream` (`vein.crypto.Keys`; the old key dropped from
+/// the rotation list) is the only way to end every old token. Put nothing on a stream that its
+/// page's past viewers must not see, or name streams per viewer.
+pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys } {
+    let bytes = std.bytes.of_str(name)
+    let tag = vein.crypto.Keys.mac(STREAM_PURPOSE, bytes)
+    "${std.enc.base64_str(bytes, .UrlNoPad)}--${std.enc.hex_32(tag)}"
+}
+
+/// The path a page subscribes to stream `name` with: `STREAM_PATH?s=<signed_stream(name)>`
+/// (ruling W3-4). The token is base64url and hex, so it needs no escaping in a URL.
+pub fn stream_path(name: str) -> str needs { vein.crypto.Keys } {
+    "$STREAM_PATH?s=${signed_stream(name)}"
+}
+
+/// The value of the first `s` parameter of `query` (the text after `?`), or `None` when there is
+/// none, it is empty, or it is longer than 4 KiB. Not percent-decoded: a token never needs it.
+priv fn token_in_query(query: [u8]) -> Option<str> {
+    let at: u64 = 0
+    let n = query.len()
+    while at < n {
+        let end = at
+        while end < n && query[end] != '&' {
+            end += 1
+        }
+        // The pair is query[at..end]; `s=` opens the token.
+        if end - at >= 2 && query[at] == 's' && query[at + 1] == '=' {
+            let len = end - at - 2
+            if len == 0 || len > MAX_TOKEN {
+                return .None
+            }
+            return (try std.text.from_utf8_slice(query[at + 2..end])).ok()
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// The stream name a token carries, when the token is well formed and its MAC matches under
+/// `vein.cable.stream`; `None` otherwise (forged, truncated, another purpose or name, over
+/// 4 KiB, a name that is empty, past 512 bytes or not UTF-8). Says nothing about why.
+priv fn stream_name_of(token: str) -> Option<str> needs { vein.crypto.Keys } {
+    let .Some((name, tag)) = token_parts(token) else {
+        return .None
+    }
+    if !vein.crypto.Keys.mac_matches(STREAM_PURPOSE, std.bytes.of_str(name), tag) {
+        return .None
+    }
+    .Some(name)
+}
+
+/// The name and the MAC bytes of a well-formed token, before any key is used; `None` when the
+/// token is longer than 4 KiB, has a byte outside base64url, has no `--`, its tag is not 64
+/// lowercase hex digits, or its name does not decode to 1 to 512 bytes of UTF-8.
+priv fn token_parts(token: str) -> Option<(str, Vec<u8>)> {
+    let n = token.len()
+    if n > MAX_TOKEN || n < TAG_HEX + 3 {
+        return .None
+    }
+    for i in 0..n {
+        if !is_token_byte(token.byte(i)) {
+            return .None
+        }
+    }
+    // The tag is the last 64 bytes and has no `-`, so the last `--` sits right before it.
+    let split = n - TAG_HEX - 2
+    if token.byte(split) != '-' || token.byte(split + 1) != '-' {
+        return .None
+    }
+    let tag_text: view str = token[split + 2..n]
+    if !std.enc.is_lower_hex(tag_text) {
+        return .None
+    }
+    let encoded: view str = token[0..split]
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_NAME {
+        return .None
+    }
+    // A refusal says nothing about why (W3-5), so each failure below reads as `None`.
+    let .Some(tag) = (try std.enc.hex_decode_vec(tag_text)).ok() else {
+        return .None
+    }
+    let .Some(raw) = (try std.enc.base64_decode_vec_with(std.bytes.of_str(encoded), .UrlNoPad, .Strict)).ok() else {
+        return .None
+    }
+    if raw.is_empty() || raw.len() > MAX_TOPIC {
+        return .None
+    }
+    let .Some(name) = (try std.text.from_utf8(raw)).ok() else {
+        return .None
+    }
+    .Some((name, tag))
+}
+
+/// A byte of the token alphabet: base64url (`A-Z a-z 0-9 - _`); hex digits are a subset.
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}

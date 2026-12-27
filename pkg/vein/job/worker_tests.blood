@@ -21,6 +21,7 @@ priv struct Rec {
     priv level: std.log.Level
     priv target: str
     priv fields: Vec<(str, str)>
+    priv msg: str = ""
 }
 
 priv service RecLogRead {
@@ -42,7 +43,7 @@ priv layer RecLog: std.Log, RecLogRead {
                 .Bool(k, v) => kept.push((k.to_owned(), "$v")),
             }
         }
-        let rec = Rec { level, target: target.clone(), fields: kept }
+        let rec = Rec { level, target: target.clone(), fields: kept, msg: msg.clone() }
         state.with(|mut recs: Vec<Rec>| -> () { recs.push(rec.clone()) })
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
@@ -118,6 +119,66 @@ test "the worker stops claiming at a signal and finishes the job in hand" {
         assert logged("vein.job.perform").len() == 1
         assert Queue.MemoryControl.pending().len() == 1
     }
+}
+
+// A stopping worker says so (ruling stop-5).
+
+test "the worker logs that it is stopping, once, with the signal that stopped it" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Int)
+        }?
+        let rec = only(logged("vein.job.work"))?
+        assert rec.level == .Info
+        assert rec.msg == "stopping"
+        assert rec.fields == [("signal", "SIGINT")]
+    }
+}
+
+test "a termination signal is named in the worker's stopping record" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Term)
+        }?
+        assert field(only(logged("vein.job.work"))?, "signal") == "SIGTERM"
+    }
+}
+
+test "the worker's stopping record comes after the record of the job in hand" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("ada"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Int)
+        }?
+        let targets: Vec<str> = []
+        for r in RecLogRead.records() {
+            if r.target == "vein.job.perform" || r.target == "vein.job.work" {
+                targets.push(r.target.clone())
+            }
+        }
+        assert targets == ["vein.job.perform", "vein.job.work"]
+    }
+}
+
+test "the worker's stopping record carries no payload and no path" {
+    provide { Queue.Memory, std.sys.Clock.Fixed, std.sys.Signals.Test, RecLog } {
+        enqueue(greet("a/secret/path"))?
+        work(WorkerConfig {}) { move _job: Greet, mut _steps: Steps =>
+            std.sys.Signals.Test.inject(.Term)
+        }?
+        let rec = only(logged("vein.job.work"))?
+        assert rec.fields.len() == 1
+        assert !rec.msg.contains("/")
+    }
+}
+
+test "the signals a stopping command names are SIGINT and SIGTERM" {
+    assert signal_name(.Int) == "SIGINT"
+    assert signal_name(.Term) == "SIGTERM"
+    assert signal_name(.Hup) == "SIGHUP"
+    assert signal_name(.Quit) == "signal 3"
 }
 
 test "perform_next answers false when nothing is queued" {
@@ -321,6 +382,10 @@ priv layer StuckQueue: Queue {
     fn discard(claim: Claim, reason: str) fails { Error } {}
     fn extend(claim: Claim, lease: std.time.Duration) fails { Error } {}
     fn checkpoint(claim: Claim, cursor: [u8]) fails { Error } {}
+    fn failed(limit: u64, after: Option<Id>) -> Vec<Failed> fails { Error } { [] }
+    fn revive(id: Id) -> bool fails { Error } { false }
+    fn remove(id: Id) -> bool fails { Error } { false }
+    fn trim_failed(older_than: std.time.Duration) -> u64 fails { Error } { 0 }
 }
 
 test "a retry that cannot be written is logged once at Warn, and the job's failure still passes" {
@@ -367,4 +432,22 @@ test "enqueue takes a key of 255 bytes" {
     provide { Queue.Memory, RecLog } {
         assert enqueue(greet("x"), Options { key: .Some("k".repeat(255)) })? is .Some(_)
     }
+}
+
+test "a job's name is its payload's job field when it has one" {
+    assert job_name("{\"job\":\"greet\",\"name\":\"ada\"}") == "greet"
+}
+
+test "a job's name is the variant an app's job enum writes as an object" {
+    assert job_name("{\"Cleanup\":{\"days\":3}}") == "Cleanup"
+}
+
+test "a job's name is the variant an app's job enum writes as text" {
+    assert job_name("\"Ping\"") == "Ping"
+}
+
+test "a payload with no name gives an empty job name" {
+    assert job_name("{}") == ""
+    assert job_name("[1]") == ""
+    assert job_name("not json") == ""
 }

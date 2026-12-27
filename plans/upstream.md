@@ -528,3 +528,154 @@ The tape (VM) engine refuses upstream `html`'s interpolator: a `fuzz:` test whos
 with "host effects require native execution". Seen in a scratch copy of `vein.html` on the gate
 (H6). Vein: the `fuzz:` test drives the pure scanner and `audit`, and a native
 `verify.property` drives the builder.
+
+## A custom column type cannot declare its SQL type (wave 3, W3-21)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `sql`.
+- Reproduction: a value type outside `sql` that implements `sql.ToVal` and `sql.FromVal` as a
+  64-bit integer (`vein.record.Time`: `to_val` answers `sql.Val.Int(ns)`), used as a field of a
+  `@derive(sql.Table)` struct without a field attribute. `create_table_sql` (and the field's
+  `sql.ColumnDef.sql_type`) makes it a `TEXT` column (as `vein.record.Time`'s documentation records),
+  and nothing on the type can change that; only `@sql.Table(sql_type: "BIGINT")` on every such field gets an integer column. In a
+  `TEXT` column SQLite stores and compares the bound integer as text, so `ORDER BY created_at`
+  and `WHERE created_at < $t` sort lexically, not by time.
+- Wanted: a way for the type itself to declare its column type once (for example an associated
+  constant or a `fn sql_type() -> str` on `sql.ToVal`, or a `sql.ColumnType` trait the deriver
+  consults), so every field of that type gets it without an attribute.
+- Vein: wave 3 (WP-37, Task 5) makes `Time.from_val` read integer values only again and adds
+  `vein.record.check_times<T>()`, which fails `SchemaMismatch` for every `Time` column that is not
+  integer-class; `<app> db check` calls it per model (Task 14). Generated models keep writing the
+  `sql_type: "BIGINT"` attribute.
+- Ruling: W3-21 (ledger, wave 3); the owner TODO of W2-34 (STATE 7).
+
+## `std.sys.Command` finds `program` on the caller's `PATH`, not on `env`'s (wave 3)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (2026-12-26, wave 3 Task 1 Step 5, `tools/vein-upstream/spikes/wave3_probes`,
+  `media`): `std.sys.Process.run_status(std.sys.Command { program: "ffmpeg", args: [...], cwd,
+  env: .Some(["PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"]), stdout: .File { path },
+  stderr: .Capture, timeout_ns })`, with `ffmpeg` in `/opt/homebrew/bin`:
+  - the probe binary started from a shell whose `PATH` holds `/opt/homebrew/bin`: `run_status`
+    returned an `Output` with `status` `code(0)`, `timed_out` false, empty `stderr`, and the
+    output file was byte-identical to the same command typed in the shell (likewise `ffprobe`
+    and `pdftoppm`);
+  - the same binary started as `/usr/bin/env PATH=/usr/bin:/bin <binary> ...`: `run_status`
+    failed with a `std.sys.IoError` for each of the three tools (the probe printed "could not
+    run"; the error's kind was not printed); the `.File` stdout targets (`pipe.png`,
+    `probe.json`) existed afterwards with 0 bytes.
+- `std.sys.Command.env` documents the child's environment; neither it nor `program` says which
+  `PATH` resolves a bare name. Inference, not read from the source: the lookup is consistent with
+  `posix_spawnp`-style resolution on the caller's environment.
+- Wanted: say so in `Command.program`'s documentation, or resolve a bare name on `env`'s `PATH`
+  when `env` is given (as `execvpe` does); and do not create a `Stream.File` target when the
+  program never starts.
+- Vein: `Previewer.Tools` (WP-32, Task 9) resolves `ffmpeg`, `ffprobe` and `pdftoppm` against
+  W3-19's fixed folders itself and passes the absolute path, so the fixed `PATH` decides; a
+  failed run's folder is removed (W3-19).
+- Ruling: Task 9's note (from the Task 1a report).
+
+## A non-entry function cannot `provide` another package's layer without `needs` of its service (WP-36, wave 3)
+
+Ready to file.
+
+- Blood 0.0.23.
+- Reproduction (run at the wave 3 exit, 2026-12-26, with `blood check` and `blood test` in a scratch
+  workspace of three packages with its own `BLOOD_DB`, deleted afterwards). The schematic form
+  written earlier (a layer and its service in one package, nothing needed) **compiles**, so it is
+  not the trigger. What is refused: package `a` has `pub service S { fn f() -> u64 }`; package `c`
+  (depends on `a`, capability `.Clock`) has `pub layer S: a.S needs { std.sys.Clock } { fn f() -> u64 { 7 } }`;
+  package `b` (depends on `a` and `c`, capability `.Clock`) has
+  `priv fn helper() -> u64 { provide { c.S, std.sys.Clock.Live } { a.S.f() } }`. `blood check` and
+  `blood test` both answer `[check] rejected service_wiring: cannot provide layer `c.S` in a
+  non-entry function without holding its service: declare `needs { a.S }` on this function (naming
+  the service, not the layer `c.S`), or wire `provide { c.S }` at `main` / `test` (b.helper)`, with the
+  hint "layers go in `provide { ... }` at `main` or `test`; in a function signature's `needs { ... }`
+  clause, name the service". The same shape compiled in these variants, each run on its own: a layer
+  with no `needs`; a layer that `needs { a.T }` (a first-party service of `a`) with the helper
+  providing `a.T.Fixed` and `c.S`; the helper declaring `needs { std.sys.Clock }` and providing only `c.S`;
+  a layer declared under the service's namespace; and the helper in the layer's own package. So the
+  trigger is a non-entry function whose `provide` block lists a layer together with the std layer
+  that layer's `needs` asks for; the message's advice (`needs { a.S }`) was not tried with this
+  shape.
+- Wanted: allow a function to provide a layer it builds itself, or a message that says to add
+  `needs` of the service.
+- Vein: the SQL-pin helpers of `vein.cache.db`'s tests declare `needs { vein.cache.Store,
+  sql.RecorderCtrl }` and the tests provide the layers; the two-scope tests provide the inner
+  `Store.Db` in the test body (`plans/wp/WP-36.md`, test-harness notes).
+- Ruling: none; recorded in `plans/wp/WP-36.md`.
+
+## Spike S12: a WebSocket read and written from the server tick (wave 3)
+
+Not a bug report. Recorded so that an upstream change to the pieces it rests on is noticed.
+
+- Blood 0.0.23, first-party `http`. Spike: `tools/vein-upstream/spikes/websocket/` (README has
+  the runs).
+- Result: **PASS**, 22 of 22 recorded runs (the last 10 also require the server to answer the
+  client's close frame; the last 5 count a close only when its send succeeded). An `http.Exchange` root upgrades `GET /ws`, takes the
+  `DetachedConn` in `on_upgrade` (`into_fd`), and a layer both the root and the `http.Ticker`
+  need keeps the descriptors in a `Shared<Mutex<Vec<…>>>`. The tick (50 ms) switches each one
+  non-blocking, reads with `std.sys.Net.recv_upto` (a `WouldBlock` failure matched as
+  `std.sys.IoError { kind: .WouldBlock, .. }`), decodes with `http.ws_decode_frame`, writes with
+  `http.ws_encode_frame` and `std.sys.Net.send`. Three echoes arrived in order after one tick
+  (49 to 51 ms); `GET /up` was answered throughout (up to 11,034 requests per run, all 200); the
+  worst tick gap was 57 ms, the worst tick body 69 µs. With the descriptor left blocking (negative
+  control) one tick blocked the reactor for 30 s.
+- Friction: upstream has no server-side WebSocket connection (only the client `WsClient` and
+  `WsConn`), so `vein.cable` writes the loop itself; `std.sys.Net.send` on a non-blocking socket
+  can fail `WouldBlock` after a partial write without saying how much went out, so the cable
+  writes with `send_from` and keeps an outgoing queue.
+- Ruling: S12 (ledger, wave 3). W3-31 does not apply; Task 13 runs.
+
+## Probe S13: two `sql.sqlite.Memory` layers in nested `provide` (wave 3)
+
+Not a bug report. Kept probe: `tools/vein-upstream/probes/nested_db/` (fact S13, expected
+`Passes`; `blood run vein_upstream.main -- probes`).
+
+- Blood 0.0.23, first-party `sql`, `sql.sqlite`.
+- Result: **PASS** (4 of 4 tests). Under `provide { sql.sqlite.Memory }` table `a` is created;
+  an inner `provide { sql.sqlite.Memory }` creates `b` and inserts a row; inside the inner block
+  `sql.Db` is the inner database (it holds `b` and its row, and not `a`); after the inner block
+  the outer database has `a` and not `b`. An inner `provide` of `sql.Db` shadows the outer one
+  for its block only.
+- Ruling: S13 (ledger, wave 3). The outbox relay of W3-10 stays: the generated `jobs relay` arm
+  reads the app's database and pushes into the queue's through a nested `provide` (Task 14).
+
+## `http`'s graceful drain waits for connections that sent no request, and reads no signal while draining (wave 3, WP-STOP)
+
+Ready to file.
+
+- Blood 0.0.23, first-party `http` (`BoundServer.run_on_signals`, `LiveServerSignals.drain`,
+  `bound_server_turn`).
+- Reproduction (2026-12-27, `examples/blog`, `./blog serve --addr 127.0.0.1 --port 3917`, then
+  `kill -INT <pid>`; the drain was `vein.web.Config.drain`, 5 s; since WP-DRAIN a generated app
+  reads it from `web.drain_ms`, default 5000 and 1000 in development, so the waits below are the
+  drain set in the app):
+
+  | Open at the signal | Exit after |
+  |---|---|
+  | nothing | 0.01 s |
+  | a keep-alive connection that already got a reply | 0.02 s |
+  | an open event stream (200) | 0.02 s |
+  | a TCP connection that sent no bytes (`sleep 30 \| nc 127.0.0.1 3917`) | 5.02 s |
+  | a connection that sent half a request head | 5.02 s |
+
+- (a) The drain counts a connection that has sent no complete request (accepted with no bytes,
+  or half a head) as in flight, so it waits the whole `drain_ms`. A browser holds such spare
+  sockets, so with a browser open every stop waits the whole drain.
+- (b) The server stops reading its signal watcher once the drain begins: `bound_server_turn` has
+  `if !r.is_draining() { ServerSignalOps.drain(handle)? }`, and `LiveServerSignals.drain` is the
+  only caller of `Signals.try_recv`. A second `SIGINT` or `SIGTERM` during the drain is never
+  read (two `kill -INT` one second apart, a no-bytes connection open: exit 0 after 5.02 s), and
+  an application cannot act on it through a `std.sys.Signals` layer.
+- Wanted: (a) close connections with no request in flight when the drain starts; (b) keep
+  reading signals while draining, or give a hook called at a second stop signal.
+- Vein: logs a `stopping` record at the first signal and `stopped` with `drain_ms` when the
+  server returns (`vein.web.serve`, through a delegating `std.sys.Signals` layer around
+  `run_on_signals`), and the same `stopping` record in `jobs work`, `jobs schedule` and `jobs
+  relay`. Nothing else: no message promises that a second Ctrl-C stops at once.
+- Ruling: WP-STOP (`plans/wp/WP-STOP.md`, "The run that decided stop-2"; ledger, "Owner
+  checkpoint fixes").

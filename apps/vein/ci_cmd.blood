@@ -1,0 +1,213 @@
+namespace veincli
+
+/// Where `vein ci` reads its steps, relative to the app.
+priv const CI_PATH: str = "config/ci.toml"
+
+/// The largest `config/ci.toml` `vein ci` reads: 16 KiB.
+priv const CI_MAX_BYTES: u64 = 16384
+
+/// The most steps `config/ci.toml` may list.
+priv const CI_MAX_STEPS: u64 = 50
+
+/// The most bytes of a name or a word.
+priv const CI_MAX_WORD: u64 = 4096
+
+/// The most words of one `run`.
+priv const CI_MAX_WORDS: u64 = 64
+
+/// The most bytes of a parse error's message a refusal shows.
+priv const CI_MAX_MESSAGE: u64 = 200
+
+/// How long one step may run before it is stopped: 60 minutes.
+priv const CI_STEP_BUDGET_MINUTES: u64 = 60
+
+/// One step of `config/ci.toml`: its name, and the program and arguments it runs.
+priv struct CiStep {
+    name: str
+    run: Vec<str>
+}
+
+/// Why `config/ci.toml` was refused: the line of a syntax error (0 for a document that parses but
+/// does not hold the steps `vein ci` reads), and what is wrong.
+priv struct CiRefusal {
+    line: u64
+    message: str
+}
+
+/// Reads `config/ci.toml`'s text with the first-party `toml` package (`toml.parse`, TOML 1.1,
+/// which caps nesting; lead ruling 38a-toml). The document holds only `[[step]]` tables (the key
+/// `step`, an array of tables), each with exactly `name = "<text>"` and
+/// `run = ["<program>", "<argument>", ...]`. Limits, checked before or while walking the parsed
+/// value: at most `CI_MAX_BYTES` bytes (before parsing) and `CI_MAX_STEPS` steps; a name and
+/// every word are 1 to 4096 bytes with no control byte, and `run` holds 1 to 64 words. A syntax
+/// error is refused with its line and the parser's message (through `printable`, at most 200
+/// bytes); anything else with `step N: <what>` (line 0): a structural refusal names the step,
+/// not a line, because `toml.Value` carries no positions. Never traps.
+priv fn read_ci(text: str) -> Vec<CiStep> fails { CiRefusal } {
+    if text.len() > CI_MAX_BYTES {
+        fail CiRefusal { line: 0, message: "is larger than $CI_MAX_BYTES bytes" }
+    }
+    let doc = toml.parse(text) catch {
+        failure => fail CiRefusal { line: failure.line, message: "is not TOML: ${cut_text(failure.msg, CI_MAX_MESSAGE)}" }
+    }
+    let .Table { entries } = doc else {
+        fail CiRefusal { line: 0, message: "is not a TOML table" }
+    }
+    let steps: Vec<CiStep> = []
+    for entry in entries {
+        if entry.key != "step" {
+            fail CiRefusal { line: 0, message: "an unknown key '${cut_text(entry.key, 64)}' (the file holds only [[step]] tables)" }
+        }
+        let .Array { items } = entry.value else {
+            fail CiRefusal { line: 0, message: "step must be [[step]] tables" }
+        }
+        for item in items {
+            if steps.len() >= CI_MAX_STEPS {
+                fail CiRefusal { line: 0, message: "lists more than $CI_MAX_STEPS steps" }
+            }
+            steps.push(ci_step_of(item, steps.len() + 1)?)
+        }
+    }
+    steps
+}
+
+/// One `[[step]]` table, the `n`-th, as a step.
+priv fn ci_step_of(item: toml.Value, n: u64) -> CiStep fails { CiRefusal } {
+    let .Table { entries } = item else {
+        fail CiRefusal { line: 0, message: "step $n: is not a table" }
+    }
+    let name: Option<str> = .None
+    let run: Option<Vec<str>> = .None
+    for entry in entries {
+        if entry.key == "name" {
+            let .Str { v } = entry.value else {
+                fail CiRefusal { line: 0, message: "step $n: name is not a string" }
+            }
+            name = .Some(ci_word(v, n, "name")?)
+        } else if entry.key == "run" {
+            let .Array { items } = entry.value else {
+                fail CiRefusal { line: 0, message: "step $n: run is not an array of strings" }
+            }
+            if items.is_empty() {
+                fail CiRefusal { line: 0, message: "step $n: run is empty; it names the program first" }
+            }
+            if items.len() > CI_MAX_WORDS {
+                fail CiRefusal { line: 0, message: "step $n: run holds more than $CI_MAX_WORDS words" }
+            }
+            let words: Vec<str> = []
+            for w in items {
+                let .Str { v } = w else {
+                    fail CiRefusal { line: 0, message: "step $n: run is not an array of strings" }
+                }
+                words.push(ci_word(v, n, "a word of run")?)
+            }
+            run = .Some(words)
+        } else {
+            fail CiRefusal { line: 0, message: "step $n: an unknown key '${cut_text(entry.key, 64)}' (a step has only name and run)" }
+        }
+    }
+    let .Some(nm) = name else { fail CiRefusal { line: 0, message: "step $n: a step without a name" } }
+    let .Some(words) = run else { fail CiRefusal { line: 0, message: "step $n: a step without run" } }
+    CiStep { name: nm.clone(), run: words.clone() }
+}
+
+/// `v` as a name or word of step `n`: 1 to `CI_MAX_WORD` bytes, no control byte.
+priv fn ci_word(v: str, n: u64, what: str) -> str fails { CiRefusal } {
+    if v.is_empty() {
+        fail CiRefusal { line: 0, message: "step $n: $what is empty" }
+    }
+    if v.len() > CI_MAX_WORD {
+        fail CiRefusal { line: 0, message: "step $n: $what is longer than $CI_MAX_WORD bytes" }
+    }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b < 0x20 || b == 0x7f {
+            fail CiRefusal { line: 0, message: "step $n: $what holds a control byte" }
+        }
+    }
+    v.clone()
+}
+
+/// `text` through `printable`, cut at `max` bytes.
+priv fn cut_text(text: str, max: u64) -> str {
+    printable(bytes_between(text, 0, std.num.min(text.len(), max)))
+}
+
+/// `vein ci` in the app at `root`: reads `config/ci.toml` (`read_ci`), then runs each step in
+/// order in the app, as an argument array (no shell), with this process's environment less every
+/// `*_MASTER_KEY` (ruling PF-18; `BLOOD_PKG_ALLOW_LOCAL=1` for an app with a `file://` source,
+/// P86), its output passed through and a 60-minute budget. After each step one line:
+/// `<name> … ok (12.3 s)` or `<name> … failed (exit N)`. It stops at the first failure and
+/// answers 1; 0 when every step passed. A missing or refused file is 1.
+priv fn ci_command(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children } {
+    let app = try { open_app(root)? } catch {
+        e => return report_error(e)
+    }
+    let path = std.path.join(app.root, CI_PATH)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return report_error(.Failed { message: "$CI_PATH is missing; vein ci runs the [[step]]s listed there" }),
+        std.sys.IoError { kind, path } => return report_error(io_error(CI_PATH, std.sys.IoError { kind, path })),
+        std.Malformed { .. } => return report_error(.Failed { message: "$CI_PATH is not UTF-8 text" }),
+    }
+    let steps = read_ci(text) catch {
+        CiRefusal { line, message } => {
+            let at = if line == 0 { CI_PATH } else { "$CI_PATH:$line" }
+            return report_error(.Failed { message: "$at: $message" })
+        }
+    }
+    if steps.is_empty() {
+        return report_error(.Failed { message: "$CI_PATH lists no [[step]]" })
+    }
+    for step in steps {
+        if !ci_step(app, step) {
+            std.sys.Stdio.eprintln("vein: ci failed at ${printable(step.name)}")
+            return 1
+        }
+    }
+    say("ci: ok (${steps.len()} steps)")
+    0
+}
+
+/// Runs one step (see `ci_command`) and prints its line; true when it exited 0.
+priv fn ci_step(app: App, step: CiStep) -> bool needs { std.sys.Stdio, std.sys.Clock, Children } {
+    let program = step.run.get_cloned(0) ?? ""
+    let args: Vec<str> = []
+    for i in 1..step.run.len() {
+        args.push(step.run.get_cloned(i) ?? "")
+    }
+    let child = Child { program: program, args: args, cwd: app.root.clone(), allow_local: app.manifest.has_file_source, streams: .Through, budget_minutes: CI_STEP_BUDGET_MINUTES, master_keys: .Withheld }
+    let started = std.sys.Clock.now()
+    let ran = try Children.run(child)
+    let took = std.sys.Clock.now().saturating_sub(started)
+    let name = printable(step.name)
+    match ran {
+        .Err(e) => {
+            say("$name … failed (${error_message(e)})")
+            false
+        },
+        .Ok(f) => {
+            if succeeded(f) {
+                say("$name … ok (${tenths_text(took)} s)")
+                true
+            } else {
+                say("$name … failed (${failure_text(f.status)})")
+                false
+            }
+        },
+    }
+}
+
+/// `exit N`, `signal N` or `an unknown status`.
+priv fn failure_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// `ns` nanoseconds as seconds with one decimal, rounded down (`12.3`).
+priv fn tenths_text(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    "${tenths / 10}.${tenths % 10}"
+}

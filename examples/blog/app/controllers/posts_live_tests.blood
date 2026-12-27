@@ -1,0 +1,402 @@
+namespace blog
+
+// The live index and the cover of the posts pages, written by hand (Task 17, rulings W3-23,
+// W3-32, PF-27). Each runs under the provide list `app/test_layers.blood` documents; `test_config`
+// and `ready` are in `app/app_tests.blood`, `tiny_png` in `app/models/post_tests.blood`.
+
+/// The error the form shows for a cover whose signed id does not verify.
+priv const COVER_REFUSED: str = "Cover is invalid"
+
+/// `vein.crypto.Keys.Fixed` with new bytes on every `random` call, so a cover and its variants get
+/// keys of their own (as `Drawn.Keys` in `app/models/post_tests.blood`).
+priv layer Turned.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        turned_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// A post with a 1×1 PNG cover.
+priv fn post_with_cover() -> Post needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { vein.storage.Error, vein.record.Error } {
+    let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
+    Post.create(PostDraft { title: "Covered", body: "Body text" }, .Some(blob))?
+}
+
+/// The signed id `vein.storage.Files` answers for an upload target, asked for straight from the
+/// files (no visit), as the upload script's first request would get it.
+priv fn signed_upload_id() -> str needs { vein.storage.Files } {
+    let request = "{\"filename\":\"cover.png\",\"content_type\":\"image/png\",\"byte_size\":70,\"checksum\":\"${"0".repeat(64)}\"}"
+    let reply = provide { vein.storage.Files.Http.App } {
+        http.call(.Post, "/direct_uploads", "Content-Type: application/json\r\n", request)
+    }
+    let doc = (try std.json.Doc.parse(text_of(reply))).ok() ?? std.json.Doc.new()
+    let .Some(id) = doc.root().get("signed_id") else { return "" }
+    id.as_str() ?? ""
+}
+
+/// How many covers are linked to the post with id 1.
+priv fn covers_of_first_post() -> u64 needs { sql.Db } fails { vein.storage.Error } {
+    vein.storage.attached(COVER_RECORD, 1, COVER_NAME)?.len()
+}
+
+test "the posts index carries a turbo-stream-source" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts"), "turbo-stream-source").count() == 1
+    }
+}
+
+test "the index's stream source is the signed posts stream" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts"), "turbo-stream-source").attr("src") == .Some(vein.cable.stream_path("posts"))
+    }
+}
+
+test "the posts list carries the id the broadcast targets" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts"), "ul#posts").count() == 1
+    }
+}
+
+test "the post form's file field points the upload script at the direct uploads" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert vein.testing.select(b.get("/posts/new"), "input[name=\"post[cover]\"]").attr("data-direct-upload-url") == .Some(vein.storage.DIRECT_UPLOADS_PATH)
+    }
+}
+
+test "a form posted with a forged signed id is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text"), ("post[cover]", "forged--signature")])
+        assert sent.status == 422
+    }
+}
+
+test "a form posted with a forged signed id stores no post" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let _ = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text"), ("post[cover]", "forged--signature")])
+        assert Post.all().count()? == 0
+    }
+}
+
+test "a form posted with a forged signed id attaches nothing" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let _ = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text"), ("post[cover]", "forged--signature")])
+        assert covers_of_first_post()? == 0
+    }
+}
+
+test "a form posted with a forged signed id says the cover is not an upload" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text"), ("post[cover]", "forged--signature")])
+        assert vein.testing.select(sent, ".errors li").text() == COVER_REFUSED
+    }
+}
+
+test "a post form with a title too long to broadcast answers 422 and stores nothing" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "x".repeat(10_001)), ("post[body]", "Body text")])
+        assert sent.status == 422
+        assert Post.all().count()? == 0
+    }
+}
+
+test "a form posted with a signed upload id attaches that cover" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let signed = signed_upload_id()
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        let sent = b.submit("form", [("post[title]", "Hello"), ("post[body]", "Body text"), ("post[cover]", signed)])
+        assert sent.status == 303
+        assert covers_of_first_post()? == 1
+    }
+}
+
+test "a post with a cover shows a lazy cover frame" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "turbo-frame#cover").attr("src") == .Some("/posts/${post.id}/cover?frame=cover&v=1")
+    }
+}
+
+test "a post without a cover shows no cover frame" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Bare", body: "Body text" })?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "turbo-frame#cover").count() == 0
+    }
+}
+
+test "the cover frame shows a stored file" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let b = vein.testing.Browser.new()?
+        let frame = b.get("/posts/${post.id}/cover")
+        assert (vein.testing.select(frame, "turbo-frame#cover img").attr("src") ?? "").starts_with("${vein.storage.FILES_PATH}/")
+    }
+}
+
+test "the cover's srcset lists the 400- and 800-wide variants' signed paths" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let .Some(cover) = Post.cover(post)? else { return }
+        let small = vein.storage.signed_path(vein.storage.variant(cover, SMALL_COVER)?, COVER_LINK_LIFETIME)
+        let large = vein.storage.signed_path(vein.storage.variant(cover, LARGE_COVER)?, COVER_LINK_LIFETIME)
+        let b = vein.testing.Browser.new()?
+        let frame = b.get("/posts/${post.id}/cover")
+        assert vein.testing.select(frame, "turbo-frame#cover img").attr("srcset") == .Some("$small 400w, $large 800w")
+    }
+}
+
+test "the cover variant is served inline" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let b = vein.testing.Browser.new()?
+        let src = vein.testing.select(b.get("/posts/${post.id}/cover"), "turbo-frame#cover img").attr("src") ?? ""
+        assert (b.get(src).header("Content-Disposition") ?? "").starts_with("inline")
+    }
+}
+
+test "the cover variant is served with nosniff" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let b = vein.testing.Browser.new()?
+        let src = vein.testing.select(b.get("/posts/${post.id}/cover"), "turbo-frame#cover img").attr("src") ?? ""
+        assert b.get(src).header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "a cover that cannot be previewed says so in its frame" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let pdf = vein.storage.store("paper.pdf", "application/pdf", std.bytes.of_str("%PDF-1.4\n%%EOF\n"))?
+        let post = Post.create(PostDraft { title: "Paper", body: "Body text" }, .Some(pdf))?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}/cover"), "turbo-frame#cover p").text() == COVER_UNAVAILABLE
+    }
+}
+
+// The comments on a post page (the `Comments` channel; W3-17, W3-28)
+
+test "a signed-in reader's post page carries the cable's identity token" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let ada = seed_ada()?
+        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+        let token = vein.testing.select(b.get("/posts/${post.id}"), "meta[name=vein-cable-token]").attr("content") ?? ""
+        assert token == vein.cable.signed_identity("${ada.id}")
+    }
+}
+
+test "a signed-in reader's post page names the post its comments follow" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let b = vein.testing.Browser.new()?
+        let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
+        assert vein.testing.select(b.get("/posts/${post.id}"), "section#comments").attr("data-comments-post") == .Some("${post.id}")
+    }
+}
+
+test "an anonymous reader's post page carries no identity token" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "meta[name=vein-cable-token]").count() == 0
+    }
+}
+
+test "an anonymous reader is asked to sign in to comment" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "section#comments a").attr("href") == .Some(SIGN_IN_PATH)
+    }
+}
+
+// The gate on the cover's markup (rulings W3-32, PF-27; Review Focus 10).
+
+test "a srcset of two signed paths passes the gate" {
+    let small = "/vein/files/abc_-1/cover.png"
+    let large = "/vein/files/def-2_/cover.png"
+    assert views.posts.cover(small, "$small 400w, $large 800w").as_str().contains("srcset=\"$small 400w, $large 800w\"")
+}
+
+test "a srcset with a javascript: second token is refused" {
+    assert !views.posts.cover("/a.png", "x.png 1x, javascript:alert(1) 2x").as_str().contains("javascript")
+}
+
+test "a frame src joined at a literal & renders both parts" {
+    assert views.posts.cover_frame("/posts/1/cover?frame=cover", "v=2").as_str().contains("src=\"/posts/1/cover?frame=cover&v=2\"")
+}
+
+test "a hole after a literal & that decodes to javascript: is refused" {
+    assert !views.posts.cover_frame("", "#106;avascript:alert(1)").as_str().contains("avascript")
+}

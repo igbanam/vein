@@ -1,0 +1,430 @@
+namespace vein.storage
+
+// `Blobs.Disk` over `std.sys.MemFs` (PF-21). `Watched.Fs` records every file-system call it
+// passes on, so a test can show that a bad key never reaches the file system.
+
+/// A key of the right shape: 28 characters of `[a-z0-9]`.
+priv const GOOD_KEY: str = "abcdefghijklmnopqrstuvwxyz01"
+
+/// Where `Blobs.Disk("storage")` keeps `GOOD_KEY`.
+priv const GOOD_PATH: str = "storage/ab/cd/abcdefghijklmnopqrstuvwxyz01"
+
+/// Records the file-system calls `Watched.Fs` sees.
+priv shareable service Seen {
+    fn note(call: str)
+    fn calls() -> Vec<str>
+}
+
+priv layer Seen.Memory: Seen {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn note(call: str) {
+        kept.with_mutex { all => all.push(call.clone()) }
+    }
+
+    fn calls() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// Passes every call on to the file system below and records the ones a storage layer makes.
+priv layer Watched.Fs: std.sys.Fs needs { std.sys.Fs, Seen } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        Seen.note("read $path")
+        std.sys.Fs.read(path)?
+    }
+
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        Seen.note("write $path")
+        std.sys.Fs.write(path, bytes)?
+    }
+
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        Seen.note("stat $path")
+        std.sys.Fs.stat(path)?
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        Seen.note("remove $path")
+        std.sys.Fs.remove(path)?
+    }
+
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        Seen.note("rename $from $to")
+        std.sys.Fs.rename(from, to)?
+    }
+
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        Seen.note("exists $path")
+        std.sys.Fs.exists(path)?
+    }
+
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        Seen.note("make_dir_all $path")
+        std.sys.Fs.make_dir_all(path)?
+    }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        Seen.note("open $path")
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        Seen.note("open_mode_os:$mode")
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        Seen.note("create_dir_mode $path:$mode")
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        Seen.note("read_at")
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        Seen.note("write_all")
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    ..
+}
+
+/// A file system whose writes to an open file fail, as a full disk does.
+priv layer Full.Fs: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 28 }, "")
+    }
+
+    ..
+}
+
+/// Every path under `dir`, depth first.
+priv fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let path = "$dir/${e.name}"
+        out.push(path.clone())
+        for inner in tree(path) {
+            out.push(inner.clone())
+        }
+    }
+    out
+}
+
+// `Files.Live` over `Blobs.Disk` (Review Focus 2): a hostile filename segment reads no file, and
+// a good signed path reads only its own. One blob each, so `Keys.Fixed` draws the one key.
+
+/// Filename segments a client may send instead of the blob's own: none reaches a file.
+priv fn hostile_names() -> Vec<str> {
+    ["..", "..%2f..", "..%2F..%2Fetc%2Fpasswd", "a%2fb", "a%00b", "a%5cb", "%2e%2e", ".", "a.png%00.html"]
+}
+
+test "a filename segment holding .., a slash, an encoded slash or a NUL answers 404 and reads no file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let before = Seen.calls().len()
+        let answered: Vec<str> = []
+        for name in hostile_names() {
+            if http.call(.Get, "/$token/$name").status != 404 {
+                answered.push(name.clone())
+            }
+        }
+        assert answered.is_empty()
+        assert Seen.calls().len() == before
+    }
+}
+
+test "a filename segment the router lets through is never used to find a file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let token = token_in(under_mount(blob, 60))
+        let before = Seen.calls().len()
+        assert Files.show(token, "../../etc/passwd", http_get("/x")).status == 404
+        assert Files.show(token, "a.png/../../x", http_get("/x")).status == 404
+        assert Seen.calls().len() == before
+    }
+}
+
+test "a stored file read through a signed path touches only its own file" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, std.sys.Clock.Test, vein.crypto.Keys.Fixed, sql.sqlite.Memory, Blobs.Disk("storage"), std.Log.Null, Files.Live, Files.Http.App } {
+        let blob = stored("a.png", "image/png", png_file())?
+        let path = under_mount(blob, 60)
+        let before = Seen.calls().len()
+        assert http.call(.Get, path).status == 200
+        let own = key_path("storage", blob.key)
+        let calls = Seen.calls()
+        let elsewhere: Vec<str> = []
+        for i in before..calls.len() {
+            let call = calls.get_cloned(i) ?? ""
+            if call != "read $own" {
+                elsewhere.push(call)
+            }
+        }
+        assert calls.len() > before
+        assert elsewhere.is_empty()
+    }
+}
+
+// Modes (ruling 31-modes): 0600 is 384, 0700 is 448. `MemFs` ignores modes, so the recording
+// file system pins what `Blobs.Disk` asks for.
+
+test "a blob file is created readable and writable by its owner only" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "text/plain")?
+        assert Seen.calls().contains("open_mode_os:384")
+    }
+}
+
+test "a blob's first folder is created for its owner only" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "text/plain")?
+        assert Seen.calls().contains("create_dir_mode storage/ab:448")
+    }
+}
+
+test "a blob's second folder is created for its owner only" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "text/plain")?
+        assert Seen.calls().contains("create_dir_mode storage/ab/cd:448")
+    }
+}
+
+test "a second blob in the same folders is stored" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "text/plain")?
+        Blobs.put("abcdzzzzzzzzzzzzzzzzzzzzzzzz", [2], "text/plain")?
+        assert Blobs.get("abcdzzzzzzzzzzzzzzzzzzzzzzzz")? == [2]
+    }
+}
+
+test "a stored file reads back from disk" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?
+        assert Blobs.get(GOOD_KEY)? == [1, 2, 3]
+    }
+}
+
+test "a file is kept under two folders named by the first four characters of its key" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?
+        assert std.sys.Fs.read(GOOD_PATH)? == [1, 2, 3]
+    }
+}
+
+test "a root with a trailing slash keeps files in the same place" {
+    provide { std.sys.MemFs, Blobs.Disk("storage/") } {
+        Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?
+        assert std.sys.Fs.read(GOOD_PATH)? == [1, 2, 3]
+    }
+}
+
+test "a stored file leaves no temporary file behind" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?
+        assert tree("storage") == ["storage/ab", "storage/ab/cd", GOOD_PATH]
+    }
+}
+
+test "a stored file replaces the bytes of the same key" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")?
+        Blobs.put(GOOD_KEY, [4], "image/png")?
+        assert Blobs.get(GOOD_KEY)? == [4]
+    }
+}
+
+test "a failed write removes its temporary file and answers Io" {
+    provide { std.sys.MemFs, Full.Fs, Blobs.Disk("storage") } {
+        assert (try Blobs.put(GOOD_KEY, [1, 2, 3], "image/png")) is .Err(.Io)
+        assert tree("storage") == ["storage/ab", "storage/ab/cd"]
+    }
+}
+
+test "a missing key is not found" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        assert (try Blobs.get(GOOD_KEY)) is .Err(.NotFound)
+    }
+}
+
+test "exists tells a stored key from a missing one" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        assert !Blobs.exists(GOOD_KEY)?
+        Blobs.put(GOOD_KEY, [1], "image/png")?
+        assert Blobs.exists(GOOD_KEY)?
+    }
+}
+
+test "remove deletes the bytes" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "image/png")?
+        Blobs.remove(GOOD_KEY)?
+        assert !std.sys.Fs.exists(GOOD_PATH)?
+    }
+}
+
+test "removing a missing key is not an error" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        assert (try Blobs.remove(GOOD_KEY)) is .Ok(_)
+    }
+}
+
+test "a disk has no direct url" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        assert Blobs.url(GOOD_KEY, std.time.seconds(60))? is .None
+    }
+}
+
+test "a range reads from and to inclusive" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [10, 11, 12, 13, 14, 15], "application/octet-stream")?
+        assert Blobs.get_range(GOOD_KEY, 1, 3)? == [11, 12, 13]
+    }
+}
+
+test "a range past the end reads what there is" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [10, 11, 12], "application/octet-stream")?
+        assert Blobs.get_range(GOOD_KEY, 1, 9)? == [11, 12]
+        assert Blobs.get_range(GOOD_KEY, 5, 9)? == []
+    }
+}
+
+test "a range that ends before it starts is refused" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [10, 11, 12], "application/octet-stream")?
+        assert (try Blobs.get_range(GOOD_KEY, 2, 1)) is .Err(.TooLarge)
+    }
+}
+
+test "a range of 64 MiB or more is refused" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [10], "application/octet-stream")?
+        assert (try Blobs.get_range(GOOD_KEY, 0, 67_108_864)) is .Err(.TooLarge)
+        assert (try Blobs.get_range(GOOD_KEY, 0, std.u64.MAX)) is .Err(.TooLarge)
+        assert (try Blobs.get_range(GOOD_KEY, 0, 67_108_863)) is .Ok(_)
+    }
+}
+
+test "a range of a missing key is not found" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        assert (try Blobs.get_range(GOOD_KEY, 0, 3)) is .Err(.NotFound)
+    }
+}
+
+/// Keys `Blobs.Disk` must refuse before it touches the file system: wrong length, wrong
+/// alphabet, and every way out of the root.
+priv fn bad_keys() -> Vec<str> {
+    [
+        "",
+        "../x",
+        "../../../../../../etc/passwd",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "abcdefghijklmnopqrstuvwxyz0",
+        "abcdefghijklmnopqrstuvwxyz012",
+        "abcdefghijklmnopqrstuvwxyz/1",
+        "ab/../../../../../../../../x",
+        "abcdefghijklmnopqrstuvwxyz.1",
+        "abcdefghijklmnopqrstuvwxyz\u{0}1",
+        "abcdefghijklmnopqrstuvwxyz\\1",
+        "abcdefghijklmnopqrstuvwxyz-1",
+        "abcdefghijklmnopqrstuvwxyz_1",
+        "abcdefghijklmnopqrstuvwxyzé",
+    ]
+}
+
+test "a key outside 28 characters of a to z and 0 to 9 is not found by every operation" {
+    provide { std.sys.MemFs, Blobs.Disk("storage") } {
+        let answered: Vec<str> = []
+        for key in bad_keys() {
+            let put = try Blobs.put(key, [1], "text/plain")
+            let got = try Blobs.get(key)
+            let ranged = try Blobs.get_range(key, 0, 1)
+            let removed = try Blobs.remove(key)
+            let there = try Blobs.exists(key)
+            if !(put is .Err(.NotFound)) { answered.push("put $key") }
+            if !(got is .Err(.NotFound)) { answered.push("get $key") }
+            if !(ranged is .Err(.NotFound)) { answered.push("get_range $key") }
+            if !(removed is .Err(.NotFound)) { answered.push("remove $key") }
+            if !(there is .Err(.NotFound)) { answered.push("exists $key") }
+        }
+        assert answered.is_empty()
+    }
+}
+
+test "a bad key never reaches the file system" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, Blobs.Disk("storage") } {
+        for key in bad_keys() {
+            let _ = try Blobs.put(key, [1], "text/plain")
+            let _ = try Blobs.get(key)
+            let _ = try Blobs.get_range(key, 0, 1)
+            let _ = try Blobs.remove(key)
+            let _ = try Blobs.exists(key)
+        }
+        assert Seen.calls().is_empty()
+    }
+}
+
+/// Passes every call on, except that the first `write_all` first runs a whole second write of
+/// `GOOD_KEY` (as a concurrent `PUT` of the same disk token would, ruling 31b-tmp), then finishes
+/// its own.
+priv layer Interleaving.Fs: std.sys.Fs needs { std.sys.Fs } {
+    let fired: Shared<Mutex<bool>> = Shared.new_mutex(false)
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let go: bool = fired.with_mutex { f =>
+            let first = !f
+            f = true
+            first
+        }
+        if go {
+            assert (try disk_put("storage", GOOD_KEY, [9, 9, 9], 1)).is_ok()
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    ..
+}
+
+test "two writes of one key interleaved both succeed" {
+    provide { std.sys.MemFs, Interleaving.Fs } {
+        assert (try disk_put("storage", GOOD_KEY, [1, 2, 3], 1)).is_ok()
+    }
+}
+
+test "two writes of one key interleaved leave the last renamed file whole" {
+    provide { std.sys.MemFs, Interleaving.Fs } {
+        let _ = try disk_put("storage", GOOD_KEY, [1, 2, 3], 1)
+        assert std.sys.Fs.read(GOOD_PATH)? == [1, 2, 3]
+    }
+}
+
+test "two writes of one key interleaved leave no temporary file" {
+    provide { std.sys.MemFs, Interleaving.Fs } {
+        let _ = try disk_put("storage", GOOD_KEY, [1, 2, 3], 1)
+        assert std.sys.Fs.list("storage/ab/cd")?.len() == 1
+    }
+}
+
+test "a good key reaches the file system only under the root" {
+    provide { std.sys.MemFs, Seen.Memory, Watched.Fs, Blobs.Disk("storage") } {
+        Blobs.put(GOOD_KEY, [1], "text/plain")?
+        let _ = Blobs.get(GOOD_KEY)?
+        let _ = Blobs.get_range(GOOD_KEY, 0, 1)?
+        let _ = Blobs.exists(GOOD_KEY)?
+        Blobs.remove(GOOD_KEY)?
+        assert Seen.calls().contains("read $GOOD_PATH")
+        let outside: Vec<str> = []
+        for call in Seen.calls() {
+            let named_path = call.contains(" ")
+            if named_path && !call.contains(" storage/") && !call.ends_with(" storage") {
+                outside.push(call.clone())
+            }
+        }
+        assert outside.is_empty()
+    }
+}

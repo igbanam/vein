@@ -1,0 +1,469 @@
+namespace vein.storage
+
+// `store`, `attach`, `attached`, `detach`, `purge`, `signed_path` and `schema_sql` against a
+// real SQLite engine (`sql.sqlite.Memory`, W3-25) and `Blobs.Memory`. `Keys.Fixed` draws the
+// same keys in every `provide`, so a test can know a key before `store` makes it.
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (SHA-256 of a turn count),
+/// so two `store`s draw two keys. `Keys.Fixed` answers the same bytes every time.
+priv layer Drawn.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// `n` bytes for draw number `turn`: SHA-256 of the turn and a block number, block after block.
+priv fn drawn_bytes(turn: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block: u64 = 0
+    while out.len() < n {
+        let seed = std.bytes.Bytes.new()
+        seed.push_u64_be(turn)
+        seed.push_u64_be(block)
+        for b in std.crypto.sha256(seed.view_of()) {
+            if out.len() < n {
+                out.push(b)
+            }
+        }
+        block += 1
+    }
+    out
+}
+
+/// Makes the storage tables.
+priv fn tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM $table", [])?
+}
+
+/// The first key `store` makes under `Keys.Fixed`.
+priv fn first_key() -> str {
+    provide { vein.crypto.Keys.Fixed, Drawn.Keys } { new_key() }
+}
+
+/// SHA-256 of "abc", lowercase hex (FIPS 180-2, appendix B.1).
+priv const ABC_SHA256: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+/// The eight-byte PNG signature and a little more.
+priv fn png() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]
+}
+
+test "a new key is 28 characters of a to z and 0 to 9" {
+    provide { vein.crypto.Keys.Fixed } {
+        let key = new_key()
+        assert key.len() == 28
+        assert is_key(key)
+    }
+}
+
+test "two new keys differ" {
+    provide { vein.crypto.Keys.Fixed, Drawn.Keys } {
+        assert new_key() != new_key()
+    }
+}
+
+/// The blob `store` answers for "abc" stored as `notes.txt`, declared `text/plain`.
+priv fn notes() -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
+    let _ = try tables()
+    store("notes.txt", "text/plain", std.bytes.of_str("abc"))?
+}
+
+test "store gives the row an id" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.id > 0
+    }
+}
+
+test "store records the filename" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.filename == "notes.txt"
+    }
+}
+
+test "store records the stored type" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.content_type == "text/plain"
+    }
+}
+
+test "store records the size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.byte_size == 3
+    }
+}
+
+test "store records the lowercase hex SHA-256 as the checksum" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.checksum == ABC_SHA256
+    }
+}
+
+test "store records the wall clock as the creation time" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        assert notes()?.created_at == std.sys.Clock.wall().ns
+    }
+}
+
+test "store makes a key of 28 characters of a to z and 0 to 9" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("notes.txt", "text/plain", std.bytes.of_str("abc"))?
+        assert is_key(blob.key)
+    }
+}
+
+test "store puts the bytes under the blob's key" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("notes.txt", "text/plain", std.bytes.of_str("abc"))?
+        assert Blobs.get(blob.key)? == std.bytes.of_str("abc")
+    }
+}
+
+test "store writes the row it answers" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("notes.txt", "text/plain", std.bytes.of_str("abc"))?
+        assert load_blob(blob.id)? == blob
+    }
+}
+
+test "the stored type of an upload declared text/html that the sniffer does not know is octet-stream" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("page.html", "text/html", std.bytes.of_str("hello"))?
+        assert blob.content_type == "application/octet-stream"
+    }
+}
+
+test "the stored type of PNG bytes declared text/plain is image/png" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("x.txt", "text/plain", png())?
+        assert blob.content_type == "image/png"
+    }
+}
+
+test "two stores make two blobs with two keys" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        let b = store("b.txt", "text/plain", std.bytes.of_str("b"))?
+        assert a.id != b.id
+        assert a.key != b.key
+    }
+}
+
+test "store keeps at most 255 bytes of a filename, cut on a character boundary" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let long = ""
+        for _ in 0..200 {
+            long.push("é")
+        }
+        let blob = store(long, "text/plain", std.bytes.of_str("a"))?
+        assert blob.filename.len() == 254
+        assert blob.filename.ends_with("é")
+    }
+}
+
+test "store refuses more than 100 MiB and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let big: Vec<u8> = Vec.filled<u8>(104_857_601, 0)
+        assert (try store("big.bin", "application/octet-stream", big)) is .Err(.TooLarge)
+        assert count("vein_blobs")? == 0
+        assert !Blobs.exists(first_key())?
+    }
+}
+
+test "store takes exactly 100 MiB" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let big: Vec<u8> = Vec.filled<u8>(104_857_600, 0)
+        assert store("big.bin", "application/octet-stream", big)?.byte_size == 104_857_600
+    }
+}
+
+test "when the row cannot be written the bytes are removed and the failure is a database error" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.Recorder(.Sqlite), Blobs.Memory } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        assert (try store("a.txt", "text/plain", std.bytes.of_str("a"))) is .Err(.Database(.Busy))
+        assert !Blobs.exists(first_key())?
+    }
+}
+
+test "attaching the same blob twice keeps one link" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let blob = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        attach("posts", 7, "cover", blob)?
+        attach("posts", 7, "cover", blob)?
+        assert count("vein_attachments")? == 1
+    }
+}
+
+test "attached answers the linked blobs in the order they were attached" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let b = store("b.txt", "text/plain", std.bytes.of_str("b"))?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        attach("posts", 7, "files", a)?
+        attach("posts", 7, "files", b)?
+        assert attached("posts", 7, "files")? == [a, b]
+    }
+}
+
+test "attached answers only the blobs of that record and name" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        attach("posts", 7, "cover", a)?
+        assert attached("posts", 8, "cover")?.is_empty()
+        assert attached("posts", 7, "avatar")?.is_empty()
+        assert attached("users", 7, "cover")?.is_empty()
+    }
+}
+
+test "detach removes the links and keeps the blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        attach("posts", 7, "cover", a)?
+        detach("posts", 7, "cover")?
+        assert attached("posts", 7, "cover")?.is_empty()
+        assert count("vein_blobs")? == 1
+        assert Blobs.exists(a.key)?
+    }
+}
+
+test "purge removes the bytes, the row and its links" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        attach("posts", 7, "cover", a)?
+        purge(a)?
+        assert !Blobs.exists(a.key)?
+        assert count("vein_blobs")? == 0
+        assert count("vein_attachments")? == 0
+    }
+}
+
+test "purge removes the blob's variants, their rows and their bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.png", "image/png", png())?
+        let small = store("a.png", "image/png", png())?
+        let _ = sql.exec("INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES (?, 'w100', ?, 0)", [sql.int(a.id), sql.int(small.id)])?
+        purge(a)?
+        assert !Blobs.exists(small.key)?
+        assert count("vein_blobs")? == 0
+        assert count("vein_variant_records")? == 0
+    }
+}
+
+test "purge leaves other blobs alone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        let b = store("b.txt", "text/plain", std.bytes.of_str("b"))?
+        attach("posts", 7, "files", a)?
+        attach("posts", 7, "files", b)?
+        purge(a)?
+        assert attached("posts", 7, "files")? == [b.clone()]
+        assert Blobs.exists(b.key)?
+    }
+}
+
+test "purge of a blob whose bytes are already gone succeeds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        Blobs.remove(a.key)?
+        assert (try purge(a)) is .Ok(_)
+        assert count("vein_blobs")? == 0
+    }
+}
+
+test "purge removes the bytes of the stored row, not the key the caller names" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = store("a.txt", "text/plain", std.bytes.of_str("a"))?
+        let b = store("b.txt", "text/plain", std.bytes.of_str("b"))?
+        let forged = Blob { id: a.id, key: b.key.clone(), filename: a.filename.clone(), content_type: a.content_type.clone(), byte_size: a.byte_size, checksum: a.checksum.clone(), created_at: a.created_at }
+        purge(forged)?
+        assert !Blobs.exists(a.key)?
+        assert Blobs.exists(b.key)?
+    }
+}
+
+test "the schema makes three tables in both dialects" {
+    for dialect in [sql.Dialect.Sqlite, sql.Dialect.Postgres] {
+        let text = schema_sql(dialect)
+        assert text.contains("CREATE TABLE vein_blobs")
+        assert text.contains("CREATE TABLE vein_attachments")
+        assert text.contains("CREATE TABLE vein_variant_records")
+    }
+}
+
+test "the postgres schema uses identity keys" {
+    assert schema_sql(.Postgres).contains("GENERATED ALWAYS AS IDENTITY")
+}
+
+test "a blob key is unique in the table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        let _ = sql.exec("INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ('k', 'a', 'text/plain', 1, 'c', 0)", [])?
+        assert (try sql.exec("INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ('k', 'b', 'text/plain', 1, 'c', 0)", [])).is_err()
+    }
+}
+
+test "a signed path is FILES_PATH, a token and the filename" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let blob = Blob { id: 7, key: "k", filename: "cover.png", content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+        let path = signed_path(blob, std.time.seconds(60))
+        assert path.starts_with("/vein/files/v1.")
+        assert path.ends_with("/cover.png")
+    }
+}
+
+test "a signed path names its blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let blob = Blob { id: 7, key: "k", filename: "cover.png", content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+        let parts = signed_path(blob, std.time.seconds(60)).split("/")
+        assert parts.len() == 5
+        assert blob_id_of(parts.get_cloned(3) ?? "")? == 7
+    }
+}
+
+test "a signed path's filename has every byte outside letters, digits, dot, underscore and dash percent-encoded" {
+    assert filename_segment("my photo (1).png") == "my%20photo%20%281%29.png"
+    assert filename_segment("é.txt") == "%C3%A9.txt"
+    assert filename_segment("a_b-c.d") == "a_b-c.d"
+    assert filename_segment("100%.txt") == "100%25.txt"
+}
+
+test "a signed path's filename writes slashes, backslashes and control bytes as underscores" {
+    assert filename_segment("a/b\\c") == "a_b_c"
+    assert filename_segment("a\u{0}b\r\nc\u{7f}") == "a_b__c_"
+    assert filename_segment("../../etc/passwd") == ".._.._etc_passwd"
+}
+
+test "a signed path's filename is never a dot segment" {
+    assert filename_segment(".") == "file"
+    assert filename_segment("..") == "file"
+    assert filename_segment("...") == "file"
+    assert filename_segment("a..b") == "a..b"
+    assert filename_segment(".env") == ".env"
+}
+
+test "a signed path's filename is never empty" {
+    assert filename_segment("") == "file"
+}
+
+/// Whether every byte of `text` is one of `[A-Za-z0-9._%/?=-]` (W3-32).
+priv fn url_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '%' || b == '/' || b == '?' || b == '=' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+test "a signed path holds only letters, digits and . _ % / ? = -" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let names = ["cover.png", "my photo, (1) & more.png", "<script>.svg", "a\"b'c.txt", "日本.pdf", "..", "a\r\nb", "", "x y,z 2x"]
+        for name in names {
+            let blob = Blob { id: 9, key: "k", filename: name.clone(), content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+            let path = signed_path(blob, std.time.seconds(60))
+            assert url_safe(path)
+            assert !path.contains("&")
+            assert !path.contains(",")
+        }
+    }
+}
+
+test "a signed path lasts at most seven days" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed } {
+        let blob = Blob { id: 7, key: "k", filename: "a.png", content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+        let token = (signed_path(blob, std.time.seconds(2_592_000)).split("/")).get_cloned(3) ?? ""
+        std.sys.Clock.Test.advance(std.time.nanos(604_799_999_999_999))
+        assert blob_id_of(token)? == 7
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try blob_id_of(token)) is .Err(.Signature(.Expired))
+    }
+}
+
+test "a signed path expires after the time it was given" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed } {
+        let blob = Blob { id: 7, key: "k", filename: "a.png", content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+        let token = (signed_path(blob, std.time.seconds(60)).split("/")).get_cloned(3) ?? ""
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert (try blob_id_of(token)) is .Err(.Signature(.Expired))
+    }
+}
+
+test "a token signed for another purpose names no blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let token = vein.crypto.sign("vein.storage.direct", [0, 0, 0, 0, 0, 0, 0, 7])?
+        assert (try blob_id_of(token)) is .Err(.Signature(.WrongPurpose))
+    }
+}
+
+test "a token whose payload is not eight bytes names no blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let token = vein.crypto.sign("vein.storage.blob", [7])?
+        assert (try blob_id_of(token)) is .Err(.NotFound)
+    }
+}
+
+test "a token naming an id past the largest i64 names no blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let token = vein.crypto.sign("vein.storage.blob", [255, 255, 255, 255, 255, 255, 255, 255])?
+        assert (try blob_id_of(token)) is .Err(.NotFound)
+    }
+}
+
+test "a token longer than 512 bytes is refused before it is read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let long = "v1."
+        for _ in 0..1_048_576 {
+            long.push("A")
+        }
+        long.push(".A")
+        assert (try blob_id_of(long)) is .Err(.NotFound)
+    }
+}
+
+test "a signed path carries the seconds it has left" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed } {
+        let blob = Blob { id: 7, key: "k", filename: "a.png", content_type: "image/png", byte_size: 1, checksum: "c", created_at: 0 }
+        let token = (signed_path(blob, std.time.seconds(90)).split("/")).get_cloned(3) ?? ""
+        assert seconds_left(token) == 90
+        std.sys.Clock.Test.advance(std.time.seconds(30))
+        assert seconds_left(token) == 60
+    }
+}
+
+test "seconds left of text that is no token is zero" {
+    provide { std.sys.Clock.Fixed } {
+        assert seconds_left("") == 0
+        assert seconds_left("v1.!!.x") == 0
+        assert seconds_left("v1.AAAA.x") == 0
+    }
+}

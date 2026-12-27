@@ -1,0 +1,145 @@
+namespace vein.record
+
+// The SQL `insert_all` and `upsert_all` send, on SQLite and PostgreSQL (ruling W3-12). Every
+// text below was recorded from a run under `sql.Recorder` with the clock at 100 s.
+
+@derive(Copy, Eq, Show)
+priv enum BulkCase {
+    InsertTwo
+    UpsertTwo
+}
+
+priv struct BulkSqlRow {
+    priv case: BulkCase
+    priv sqlite: str
+    priv postgres: str
+    priv params: Vec<sql.Val>
+}
+
+priv fn bulk_two_params() -> Vec<sql.Val> {
+    [
+        sql.Val.Text("A"), sql.Val.Text("a"), sql.Val.Int(1), sql.Val.Int(100_000_000_000), sql.Val.Int(100_000_000_000), sql.Val.Int(0),
+        sql.Val.Text("B"), sql.Val.Text("b"), sql.Val.Int(2), sql.Val.Int(100_000_000_000), sql.Val.Int(100_000_000_000), sql.Val.Int(0),
+    ]
+}
+
+priv fn bulk_sql_rows() -> Vec<BulkSqlRow> {
+    [
+        BulkSqlRow {
+            case: .InsertTwo
+            sqlite: "INSERT INTO \"articles\" (\"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\") VALUES (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)"
+            postgres: "INSERT INTO \"articles\" (\"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6), ($$7, $$8, $$9, $$10, $$11, $$12)"
+            params: bulk_two_params()
+        },
+        BulkSqlRow {
+            case: .UpsertTwo
+            sqlite: "INSERT INTO \"articles\" (\"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\") VALUES (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?) ON CONFLICT (\"slug\") DO UPDATE SET \"title\" = excluded.\"title\", \"views\" = excluded.\"views\", \"updated_at\" = excluded.\"updated_at\", \"lock_version\" = \"articles\".\"lock_version\" + 1"
+            postgres: "INSERT INTO \"articles\" (\"title\", \"slug\", \"views\", \"created_at\", \"updated_at\", \"lock_version\") VALUES ($$1, $$2, $$3, $$4, $$5, $$6), ($$7, $$8, $$9, $$10, $$11, $$12) ON CONFLICT (\"slug\") DO UPDATE SET \"title\" = excluded.\"title\", \"views\" = excluded.\"views\", \"updated_at\" = excluded.\"updated_at\", \"lock_version\" = \"articles\".\"lock_version\" + 1"
+            params: bulk_two_params()
+        },
+    ]
+}
+
+priv fn bulk_two() -> Vec<ArticleDraft> {
+    [ArticleDraft { title: "A", slug: "a", views: 1 }, ArticleDraft { title: "B", slug: "b", views: 2 }]
+}
+
+priv fn run_bulk_case(case: BulkCase) needs { sql.Db, std.sys.Clock } fails { Error } {
+    match case {
+        .InsertTwo => { let _ = insert_all<Article, ArticleDraft>(bulk_two())? },
+        .UpsertTwo => { let _ = upsert_all<Article, ArticleDraft>(bulk_two(), ["slug"])? },
+    }
+}
+
+// Every statement the recorder saw, as text and parameters.
+priv fn bulk_statements() -> Vec<(str, Vec<sql.Val>)> needs { sql.RecorderCtrl } {
+    let found: Vec<(str, Vec<sql.Val>)> = []
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Query { sql, params } => { found.push((sql.clone(), params.clone())) },
+            .Exec { sql, params } => { found.push((sql.clone(), params.clone())) },
+            .TxExec { sql, params, .. } => { found.push((sql.clone(), params.clone())) },
+            _ => {},
+        }
+    }
+    found
+}
+
+// The one statement a case sends on a dialect (empty when it sends another number).
+priv fn bulk_statement_of(case: BulkCase, dialect: sql.Dialect) -> (str, Vec<sql.Val>) {
+    provide { std.sys.Clock.Test, sql.Recorder(dialect) } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _: Option<()> = try run_bulk_case(case)
+        let seen = bulk_statements()
+        if seen.len() != 1 {
+            return ("", [])
+        }
+        seen.get_cloned(0) ?? ("", [])
+    }
+}
+
+test "each bulk write sends the recorded sql on sqlite" {
+    for row in bulk_sql_rows() {
+        let (text, _params) = bulk_statement_of(row.case, .Sqlite)
+        assert text == row.sqlite
+    }
+}
+
+test "each bulk write sends the recorded sql on postgres" {
+    for row in bulk_sql_rows() {
+        let (text, _params) = bulk_statement_of(row.case, .Postgres)
+        assert text == row.postgres
+    }
+}
+
+test "each bulk write binds the recorded parameters on sqlite" {
+    for row in bulk_sql_rows() {
+        let (_text, params) = bulk_statement_of(row.case, .Sqlite)
+        assert params == row.params
+    }
+}
+
+test "each bulk write binds the recorded parameters on postgres" {
+    for row in bulk_sql_rows() {
+        let (_text, params) = bulk_statement_of(row.case, .Postgres)
+        assert params == row.params
+    }
+}
+
+priv fn bulk_drafts(n: u64) -> Vec<ArticleDraft> {
+    let out: Vec<ArticleDraft> = []
+    for i in 0..n {
+        out.push(ArticleDraft { title: "T", slug: "s${i}", views: 0 })
+    }
+    out
+}
+
+// The bound-value count of every statement `write` sends for 400 drafts on a dialect.
+priv fn bulk_bind_counts(upsert: bool, dialect: sql.Dialect) -> Vec<u64> {
+    provide { std.sys.Clock.Test, sql.Recorder(dialect) } {
+        let _: Option<u64> = if upsert {
+            try upsert_all<Article, ArticleDraft>(bulk_drafts(400), ["slug"])
+        } else {
+            try insert_all<Article, ArticleDraft>(bulk_drafts(400))
+        }
+        let counts: Vec<u64> = []
+        for (_text, params) in bulk_statements() {
+            if params.len() > 0 {
+                counts.push(params.len())
+            }
+        }
+        counts
+    }
+}
+
+test "insert_all binds at most 999 values per statement" {
+    for dialect in [sql.Dialect.Sqlite, sql.Dialect.Postgres] {
+        assert bulk_bind_counts(false, dialect) == [996, 996, 408]
+    }
+}
+
+test "upsert_all binds at most 999 values per statement" {
+    for dialect in [sql.Dialect.Sqlite, sql.Dialect.Postgres] {
+        assert bulk_bind_counts(true, dialect) == [996, 996, 408]
+    }
+}

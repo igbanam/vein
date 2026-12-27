@@ -1,0 +1,335 @@
+namespace vein.storage
+
+// `variant` against a real SQLite engine (`sql.sqlite.Memory`) and `Blobs.Memory`, with the
+// statements it adds pinned for both dialects. `tables`, `count` and `drawn_bytes` are
+// `blob_tests.blood`'s; `ramp` and `pixel` are `raster_tests.blood`'s.
+
+/// As `blob_tests.blood`'s `Drawn.Keys` (a layer is usable only in its own file): new random bytes
+/// on every call, so two `store`s draw two keys.
+priv layer Turned.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// A 3×2 opaque PNG.
+priv fn three_by_two_png() -> Vec<u8> {
+    image.png_encode(ramp(3, 2)) ?? []
+}
+
+/// A 3×2 JPEG.
+priv fn three_by_two_jpeg() -> Vec<u8> {
+    image.jpeg_encode(ramp(3, 2), 90) ?? []
+}
+
+/// Stores `data` as `photo.png` after making the tables.
+priv fn source(data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
+    let _ = try tables()
+    store("photo.png", "image/png", data)?
+}
+
+/// The decoded bytes of `blob`.
+priv fn decoded(blob: Blob) -> image.Image needs { Blobs } fails { Error } {
+    image.decode(Blobs.get(blob.key)?, image.Caps {}) catch { _ => fail .Integrity }
+}
+
+/// The size of the decoded bytes of `blob`.
+priv fn pixel_size_of(blob: Blob) -> (u32, u32) needs { Blobs } fails { Error } {
+    let img = decoded(blob)?
+    (img.w, img.h)
+}
+
+test "a 3 by 2 PNG limited to 2 by 2 is 2 by 1" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2, height: 2 })?
+        assert pixel_size_of(made)? == (2, 1)
+    }
+}
+
+test "a 3 by 2 PNG filled to 2 by 2 is 2 by 2" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2, height: 2, fit: .Fill })?
+        assert pixel_size_of(made)? == (2, 2)
+    }
+}
+
+test "a 3 by 2 PNG padded to 2 by 2 is 2 by 2" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2, height: 2, fit: .Pad })?
+        assert pixel_size_of(made)? == (2, 2)
+    }
+}
+
+test "padding keeps the aspect: the image fills the top row of a padded PNG" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2, height: 2, fit: .Pad })?
+        assert pixel(decoded(made)?, 0, 0).get_cloned(3) == .Some(255)
+    }
+}
+
+test "padding keeps the aspect: the bottom row of a padded PNG is transparent" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2, height: 2, fit: .Pad })?
+        assert pixel(decoded(made)?, 0, 1) == [0, 0, 0, 0]
+    }
+}
+
+test "a padded JPEG is padded with white" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 8, height: 8, fit: .Pad, format: "jpeg" })?
+        let corner = pixel(decoded(made)?, 0, 7)
+        assert (corner.get_cloned(0) ?? 0) >= 250 && (corner.get_cloned(1) ?? 0) >= 250 && (corner.get_cloned(2) ?? 0) >= 250
+    }
+}
+
+test "a second call answers the same blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let first = variant(original, Variant { width: 2, height: 2 })?
+        assert variant(original, Variant { width: 2, height: 2 })? == first
+    }
+}
+
+test "a second call stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let _ = variant(original, Variant { width: 2, height: 2 })?
+        let before = count("vein_blobs")?
+        let _ = variant(original, Variant { width: 2, height: 2 })?
+        assert count("vein_blobs")? == before
+    }
+}
+
+test "a variant is recorded under the SHA-256 of its width, height, fit and format" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let made = variant(original, Variant { width: 2, height: 2, format: "webp" })?
+        let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("2x2:limit:webp")))
+        assert recorded_variant(original.id, digest)? == .Some(made)
+    }
+}
+
+test "the digest names the fit in lower case" {
+    assert variant_digest(Variant { width: 1, height: 0, fit: .Fill }) == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("1x0:fill:")))
+}
+
+test "two specs that differ only in fit have different digests" {
+    assert variant_digest(Variant { fit: .Pad }) != variant_digest(Variant { fit: .Fill })
+}
+
+test "a limited variant never grows" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 30, height: 30 })?
+        assert pixel_size_of(made)? == (3, 2)
+    }
+}
+
+test "a zero height leaves the height free" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { width: 2 })?
+        assert pixel_size_of(made)? == (2, 1)
+    }
+}
+
+test "a variant asked as png is stored as image/png" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_jpeg())?, Variant { format: "png" })?
+        assert made.content_type == "image/png"
+    }
+}
+
+test "a variant asked as jpeg is stored as image/jpeg" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { format: "jpeg" })?
+        assert made.content_type == "image/jpeg"
+    }
+}
+
+test "a variant asked as webp is stored as image/webp" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { format: "webp" })?
+        assert made.content_type == "image/webp"
+    }
+}
+
+test "a variant with no format keeps a JPEG source's format" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_jpeg())?, Variant { width: 2, height: 2 })?
+        assert made.content_type == "image/jpeg"
+    }
+}
+
+test "a variant's filename takes the extension of its format" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let made = variant(source(three_by_two_png())?, Variant { format: "jpeg" })?
+        assert made.filename == "photo.jpg"
+    }
+}
+
+test "a format with no encoder is written as PNG" {
+    assert encoded_format("tiff", .Some(image.Format.Jpeg)) == image.Format.Png
+}
+
+test "no format keeps a GIF source as PNG" {
+    assert encoded_format("", .Some(image.Format.Gif)) == image.Format.Png
+}
+
+test "jpg is read as jpeg" {
+    assert encoded_format("jpg", .None) == image.Format.Jpeg
+}
+
+test "a file name without a point gets the extension" {
+    assert variant_filename("cover", image.Format.Webp) == "cover.webp"
+}
+
+test "a file name's last extension is replaced" {
+    assert variant_filename("a.tar.gz", image.Format.Png) == "a.tar.png"
+}
+
+test "a file name that is only an extension keeps its point" {
+    assert variant_filename(".png", image.Format.Jpeg) == ".png.jpg"
+}
+
+test "a file that is not an image is an integrity failure" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(std.bytes.of_str("hello"))?
+        assert (try variant(blob, Variant { width: 2, height: 2 })).err() is .Some(.Integrity)
+    }
+}
+
+test "a source over 16,777,216 pixels is too large" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        // A PPM header for 4,097 × 4,097 = 16,785,409 pixels and a few bytes of raster.
+        let bytes = std.bytes.of_str("P6\n4097 4097\n255\n")
+        for _ in 0..64 {
+            bytes.push(0)
+        }
+        let blob = source(bytes)?
+        assert (try variant(blob, Variant { width: 2, height: 2 })).err() is .Some(.TooLarge)
+    }
+}
+
+test "a source recorded as over 50 MiB is too large before it is read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(three_by_two_png())?
+        let big = Blob { id: blob.id, key: blob.key.clone(), filename: blob.filename.clone(), content_type: blob.content_type.clone(), byte_size: 52_428_801, checksum: blob.checksum.clone(), created_at: blob.created_at }
+        assert (try variant(big, Variant { width: 2, height: 2 })).err() is .Some(.TooLarge)
+    }
+}
+
+test "a source whose bytes are over 50 MiB is too large" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(three_by_two_png())?
+        let bytes = three_by_two_png()
+        while bytes.len() <= 52_428_800 {
+            bytes.push(0)
+        }
+        Blobs.put(blob.key, bytes, "image/png")?
+        assert (try variant(blob, Variant { width: 2, height: 2 })).err() is .Some(.TooLarge)
+    }
+}
+
+test "a variant of a source that failed stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(std.bytes.of_str("hello"))?
+        let _ = try variant(blob, Variant { width: 2, height: 2 })
+        assert count("vein_blobs")? == 1
+    }
+}
+
+// The plan: sizes and the 4,096-pixel side limit.
+
+test "a limited plan inside the box keeps the size" {
+    assert variant_plan(3, 2, Variant { width: 4, height: 4 }) == .Some(Plan { resize_w: 3, resize_h: 2, x: 0, y: 0, out_w: 3, out_h: 2, padded: false })
+}
+
+test "a filled plan covers then crops from the centre" {
+    assert variant_plan(4, 2, Variant { width: 2, height: 2, fit: .Fill }) == .Some(Plan { resize_w: 4, resize_h: 2, x: 1, y: 0, out_w: 2, out_h: 2, padded: false })
+}
+
+test "a padded plan fits then pads to the box" {
+    assert variant_plan(4, 2, Variant { width: 4, height: 4, fit: .Pad }) == .Some(Plan { resize_w: 4, resize_h: 2, x: 0, y: 0, out_w: 4, out_h: 4, padded: true })
+}
+
+test "a side asked over 4,096 is held at 4,096" {
+    assert variant_plan(1, 1, Variant { width: 5000, height: 5000, fit: .Pad }) == .Some(Plan { resize_w: 4096, resize_h: 4096, x: 0, y: 0, out_w: 4096, out_h: 4096, padded: true })
+}
+
+test "a source wider than 4,096 with no size asked is limited to 4,096" {
+    assert variant_plan(8192, 2, Variant {}) == .Some(Plan { resize_w: 4096, resize_h: 1, x: 0, y: 0, out_w: 4096, out_h: 1, padded: false })
+}
+
+// A unique-key race: another request recorded the same variant first.
+
+test "a variant recorded meanwhile is answered instead of the one just made" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let first = store("first.png", "image/png", three_by_two_png())?
+        let _ = keep_variant(original.id, "d", first)?
+        let second = store("second.png", "image/png", three_by_two_png())?
+        assert keep_variant(original.id, "d", second)? == first
+    }
+}
+
+test "a duplicate made in a race is purged" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let first = store("first.png", "image/png", three_by_two_png())?
+        let _ = keep_variant(original.id, "d", first)?
+        let second = store("second.png", "image/png", three_by_two_png())?
+        let _ = keep_variant(original.id, "d", second)?
+        assert count("vein_blobs")? == 2
+        assert !Blobs.exists(second.key)?
+    }
+}
+
+test "keeping the variant already recorded purges nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let original = source(three_by_two_png())?
+        let first = store("first.png", "image/png", three_by_two_png())?
+        let _ = keep_variant(original.id, "d", first)?
+        let _ = keep_variant(original.id, "d", first)?
+        assert Blobs.exists(first.key)?
+    }
+}
+
+// The statements `variant` adds, per dialect.
+
+priv fn variant_texts(dialect: sql.Dialect) -> Vec<str> {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Blobs.Memory, sql.Recorder(dialect) } {
+        let _ = try recorded_variant(7, "d")
+        let _ = try insert_variant_record(7, "d", 9)
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, .. } => out.push(text.clone()),
+                .Exec { sql: text, .. } => out.push(text.clone()),
+                .Query { sql: text, .. } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the variant statements are pinned for sqlite" {
+    assert variant_texts(.Sqlite) == [
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = ? AND v.digest = ?",
+        "INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (blob_id, digest) DO NOTHING RETURNING id",
+    ]
+}
+
+test "the variant statements are pinned for postgres" {
+    assert variant_texts(.Postgres) == [
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = $1 AND v.digest = $2",
+        "INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (blob_id, digest) DO NOTHING RETURNING id",
+    ]
+}

@@ -3,48 +3,343 @@ namespace vein.cable
 // The cable's part of the app's root `http.Exchange` (design 7, ruling S4). An `http.App` cannot
 // hold a stream open, so the streams are not a mounted `@derive(http.Api)` service: the app's
 // `Site.Root` registers `routes`, asks `answer` first in `handle`, calls `forget` from `on_close`,
-// and its `http.Ticker` layer calls `pump` on every tick.
+// and its `http.Ticker` layer calls `pump` on every tick. `Listeners` carries what the streams
+// listen to from the root to the tick (ruling W3-4). The tick runs on the root's reactor, so
+// `answer`, `forget` and `pump` never run at the same time for one hub.
 
-/// Registers the stream routes on the root exchange's router.
-// pending: WP-34
+/// The path the stream routes answer under; a page subscribes with
+/// `STREAM_PATH?s=<signed_stream(name)>` (`stream_path`, ruling W3-4).
+pub const STREAM_PATH: str = "/vein/cable/stream"
+
+/// The route id of the stream route on the root exchange's router.
+priv const STREAM_ROUTE: u32 = 0xCAB1
+
+/// The idle keep-alive interval of a stream, in milliseconds.
+priv const HEARTBEAT_MS: u64 = 15_000
+
+/// Registers the stream route (`GET STREAM_PATH`) on the root exchange's router.
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    assert false
+    b.add_stream(.Get, STREAM_PATH, STREAM_ROUTE)?
 }
 
 /// The outcome for a stream route: an SSE stream subscribed in `http.SseHub` under the topic the
-/// signed stream name carries. `None` for any other route.
-// pending: WP-34
+/// signed stream name carries, and recorded in `Listeners`. A bad token answers 404 and
+/// subscribes nothing (ruling W3-5). `None` for any other route.
+///
+/// The token is the query's first `s` (at most 4 KiB). A `Last-Event-ID` that is a `u64` asks to
+/// resume after that cursor; any other value is ignored. A registry or hub at its limit answers
+/// 503 and leaves nothing behind. The stream sends a keep-alive comment every 15 s when idle.
 pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
-    needs { http.SseHub, vein.crypto.Keys }
+    needs { http.SseHub, vein.crypto.Keys, Listeners }
 {
-    assert false
-    .None
+    if meta.route_id != STREAM_ROUTE {
+        return .None
+    }
+    let .Some(token) = token_in_query(req.query()) else {
+        return .Some(refused(404))
+    }
+    let .Some(name) = stream_name_of(token) else {
+        return .Some(refused(404))
+    }
+    let after = resume_cursor(req)
+    if !Listeners.watch(meta.conn_id, name, after) {
+        return .Some(refused(503))
+    }
+    if !http.SseHub.subscribe(meta.conn_id, name) {
+        Listeners.unwatch_all(meta.conn_id)
+        return .Some(refused(503))
+    }
+    .Some(http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } })
 }
 
-/// Forgets the subscriptions of a stream that closed.
-// pending: WP-34
-pub fn forget(meta: http.RequestMeta) needs { http.SseHub } {
-    assert false
+/// Forgets the subscriptions of a stream that closed, in `http.SseHub` and in `Listeners`.
+pub fn forget(meta: http.RequestMeta) needs { http.SseHub, Listeners } {
+    http.SseHub.unsubscribe_all(meta.conn_id)
+    Listeners.unwatch_all(meta.conn_id)
 }
 
-/// The read position of each listened topic, kept by the app's tick layer between pumps.
-pub struct Cursors { priv positions: Vec<(str, u64)> }
+/// The read position of each listened topic, kept by the app's tick layer between pumps, with
+/// what the tick budgets carry from one tick to the next (lead rulings L2, L6).
+pub struct Cursors {
+    /// Each read topic and its cursor, in the order of its next turn.
+    priv positions: Vec<(str, u64)>
+    /// The ticks so far.
+    priv tick: u64
+    /// The `PubSub.head` calls left this tick.
+    priv heads_left: u64
+    /// Topics whose `PubSub.head` failed: the tick from which it may be asked again, and the
+    /// back-off in ticks.
+    priv retry: Map<str, (u64, u64)>
+    /// Event streams whose push the hub refused last tick, with their topic: they skip a turn.
+    priv resting: Vec<(http.ConnId, str)>
+}
 
 /// No topic read yet.
 pub fn Cursors.new() -> Cursors {
-    Cursors { positions: [] }
+    Cursors { positions: [], tick: 0, heads_left: 0, retry: Map.new(), resting: [] }
 }
 
-/// The signed stream name a client subscribes with.
-// pending: WP-34
-pub fn signed_stream(name: str) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
+/// The most `PubSub.head` calls one tick makes for topics or streams read for the first time
+/// (lead ruling L6).
+priv const HEADS_PER_TICK: u64 = 16
+
+/// The longest back-off after a failed `PubSub.head`, in ticks; the first is 2 (the next tick
+/// is skipped), doubling after each failure (lead ruling L6).
+priv const HEAD_BACKOFF_MAX: u64 = 64
+
+/// Starts a tick of `cursors`: one more tick, and the tick's `PubSub.head` calls.
+priv fn begin_tick(mut c: Cursors) {
+    c.tick = std.u64.saturating_add(c.tick, 1)
+    c.heads_left = HEADS_PER_TICK
 }
 
-/// Called from the server tick: moves new messages for the topics that have listeners to the
-/// connected clients through `http.SseHub`. Never waits.
-// pending: WP-34
-pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, std.Log } {
-    assert false
+/// The cursor a topic read for the first time starts from (`PubSub.head`), within the tick's
+/// `PubSub.head` calls and outside a back-off: `None` when it is not asked this tick or fails. A
+/// failure logs `Warn` and backs the topic off 2 ticks, doubling up to 64; a success clears it.
+priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, std.Log } {
+    if c.heads_left == 0 { return .None }
+    let backoff: u64 = match c.retry.get_view(topic) {
+        .Some(r) => {
+            if r.0 > c.tick { return .None }
+            r.1
+        },
+        .None => 0,
+    }
+    c.heads_left -= 1
+    match try PubSub.head(topic) {
+        .Ok(h) => {
+            let _ = c.retry.remove(topic)
+            .Some(h)
+        },
+        .Err(_) => {
+            warn_failure("head", topic)
+            let wait = if backoff == 0 { 2 } else { std.num.min<u64>(std.u64.saturating_mul(backoff, 2), HEAD_BACKOFF_MAX) }
+            let _ = c.retry.remove(topic)
+            c.retry.insert(topic.clone(), (std.u64.saturating_add(c.tick, wait), wait))
+            .None
+        },
+    }
+}
+
+/// Called from the server tick: moves new messages for the topics `Listeners` holds to the
+/// connected clients through `http.SseHub`, serving each `Listeners.backlog` first. Never waits.
+///
+/// Per topic: a topic seen for the first time starts at `PubSub.head` (a new stream starts from
+/// now); otherwise the messages after its cursor are published to the topic's streams. A stream in
+/// the topic's backlog (it sent `Last-Event-ID`) is taken out of the hub, gets at most 100
+/// messages after its own cursor with `push_to`, and rejoins the hub once it has caught up; until
+/// then it stays in the backlog, so its messages keep their order. At most 16 streams catch up per
+/// tick, across all topics; the others wait in the backlog, out of the hub (lead ruling
+/// 34a-catchup). When the hub refuses a `push_to` (the stream's queue is full), that stream's batch
+/// stops and it stays in the backlog after the last message the hub took: the rest is sent later,
+/// never lost (lead rulings 34a-refused, L1). A stream whose push was refused skips its next turn.
+/// When a catch-up read answers nothing from behind the topic's cursor, `PubSub.head` must answer
+/// before the stream rejoins the hub; if it fails (a store backing off) the stream stays in the
+/// backlog (lead ruling L3). A topic `Listeners` no longer lists is dropped from `cursors`.
+///
+/// Budgets per tick (lead rulings L2, L6): at most 64 topics are read, round-robin: topics read
+/// for the first time first, while the tick's 16 `PubSub.head` calls last, then the read topics
+/// in turn; the topics read go to the back, and when every topic was read the order still moves
+/// on by one, so the catch-up turns start at another topic every tick. A topic whose head fails is
+/// not asked again for 2 ticks, doubling after each failure up to 64. A topic past the tick's
+/// budget waits, its streams in the hub, for its turn.
+///
+/// Live messages go out with `SseHub.publish`; a stream whose queue is full misses them, as the
+/// hub's own overflow handling decides (best-effort; the reactor closes a stream that overflows
+/// its `SseConfig.max_queue_bytes`, and the client resumes with `Last-Event-ID`).
+///
+/// Cost: at most 64 `PubSub.poll`s per tick (with `PubSub.Db`, one indexed query each) and 16
+/// `PubSub.head`s for new topics, plus one poll (and at most one head) per catching-up stream. With
+/// more than 64 listened topics a topic is read every `ceil(topics / 64)` ticks (100 ms each in a
+/// generated app). Topics are bounded by the signed names the app hands out and by
+/// `ListenerLimits`; `vein.cable.pg.PubSub` and `vein.cable.redis.PubSub` are the path to many
+/// topics (lead ruling 34a-cost).
+///
+/// Event ids: every frame carries its own message's cursor, so a client that drops anywhere in a
+/// batch resumes right after the last message it received.
+///
+/// Topics: the event streams and the WebSocket channels share `PubSub`'s one topic namespace; a
+/// channel's stream and a page's event stream with the same name see each other's messages
+/// (sockets skip what is not a JSON object). Name them apart on purpose (contracts 20).
+///
+/// A `PubSub` failure logs `Warn` on `vein.cable` (`op`, `topic`) and the pump goes on with the
+/// next topic. One `Debug` record per topic that got messages (`op: "deliver"`, `topic`, `count`).
+pub fn pump(mut cursors: Cursors) needs { PubSub, http.SseHub, Listeners, std.Log } {
+    begin_tick(mut cursors)
+    let listed: Map<str, bool> = Map.new()
+    for t in Listeners.topics() {
+        listed.insert(t.clone(), true)
+    }
+    cursors.retry.retain { t, _ => listed.contains(t.clone()) }
+    let resting = std.mem.replace(mut cursors.resting, [])
+    let turns: u64 = CATCH_UPS_PER_TICK
+    let topics_left: u64 = TOPICS_PER_TICK
+    // New topics first, while the tick's heads last; one not asked this tick waits, unread.
+    let known: Map<str, bool> = Map.new()
+    for (t, _) in cursors.positions {
+        known.insert(t.clone(), true)
+    }
+    let visited: Vec<(str, u64)> = []
+    for t in listed.keys_view() {
+        if known.contains(t.clone()) { continue }
+        if topics_left == 0 || cursors.heads_left == 0 { break }
+        let .Some(start) = first_cursor(mut cursors, t) else { continue }
+        topics_left -= 1
+        let live = pump_topic(mut cursors, t, start, false, mut turns, resting)
+        visited.push((t.clone(), live))
+    }
+    // Then the read topics in turn, while the tick's topics last.
+    let waiting: Vec<(str, u64)> = []
+    let polled: Vec<(str, u64)> = []
+    for (t, c) in move std.mem.replace(mut cursors.positions, []) {
+        if !listed.contains(t.clone()) { continue }
+        if topics_left == 0 {
+            waiting.push((t, c))
+            continue
+        }
+        topics_left -= 1
+        let live = pump_topic(mut cursors, t, c, true, mut turns, resting)
+        polled.push((t, live))
+    }
+    // The next tick starts after the topics read now, and one topic further when all were, so
+    // the catch-up turns start at another topic every tick (lead ruling L2).
+    polled.append_move(move visited)
+    if waiting.is_empty() && polled.len() > 1 {
+        let first = polled.remove(0) ?? ("", 0)
+        polled.push(first)
+    }
+    waiting.append_move(move polled)
+    cursors.positions = waiting
+}
+
+/// The most streams that catch up on their backlog in one tick (lead ruling 34a-catchup).
+priv const CATCH_UPS_PER_TICK: u64 = 16
+
+/// The most topics `pump` reads in one tick, round-robin across ticks (lead ruling L6, as
+/// `pump_sockets`' 64 streams).
+priv const TOPICS_PER_TICK: u64 = 64
+
+/// One topic's turn of `pump` from the cursor `start`; answers the topic's new cursor. `poll` is
+/// `false` for a topic read for the first time (its streams start from `start`). `turns` is what
+/// is left of the tick's catch-ups; `resting` the streams that skip this turn.
+priv fn pump_topic(mut cursors: Cursors, topic: str, start: u64, poll: bool, mut turns: u64, resting: Vec<(http.ConnId, str)>) -> u64 needs { PubSub, http.SseHub, Listeners, std.Log } {
+    let waiting = Listeners.backlog(topic)
+    // Every waiting stream leaves the hub, so no live message overtakes its backlog; those past
+    // this tick's catch-ups, and those resting, go back to the backlog.
+    let served: Vec<(http.ConnId, u64)> = []
+    for (conn, after) in waiting {
+        http.SseHub.unsubscribe(conn, topic)
+        if turns > 0 && !is_resting(resting, conn, topic) {
+            turns -= 1
+            served.push((conn, after))
+        } else {
+            let _ = Listeners.watch(conn, topic, .Some(after))
+        }
+    }
+    let live = start
+    let count: u64 = 0
+    if poll {
+        let out: Vec<Polled> = []
+        match try PubSub.poll(topic, start, mut out) {
+            .Ok(n) => {
+                live = n
+                count += publish_batch(topic, out)
+            },
+            .Err(_) => warn_failure("poll", topic),
+        }
+    }
+    for (conn, after) in served {
+        let (taken, refused) = catch_up(topic, conn, after, live)
+        count += taken
+        if refused { cursors.resting.push((conn, topic.clone())) }
+    }
+    if count > 0 {
+        std.Log.log(.Debug, "vein.cable", "deliver", [.Str("op", "deliver"), .Str("topic", topic), .Uint("count", count)])
+    }
+    live
+}
+
+/// Whether `conn`'s stream of `topic` is among `resting` (at most 16 a tick).
+priv fn is_resting(resting: Vec<(http.ConnId, str)>, conn: http.ConnId, topic: str) -> bool {
+    for (c, t) in resting {
+        if c == conn && t == topic { return true }
+    }
+    false
+}
+
+/// Publishes `batch` to the topic's streams, each frame with its own message's cursor; answers
+/// how many messages it published.
+priv fn publish_batch(topic: str, batch: Vec<Polled>) -> u64 needs { http.SseHub } {
+    let n = batch.len()
+    for m in batch {
+        let _ = http.SseHub.publish(topic, frame_of(m.payload, m.id))
+    }
+    n
+}
+
+/// Sends `conn` up to 100 messages of `topic` after its cursor `after`; it rejoins the hub when
+/// it reached `live` (or nothing more could be read), else it stays in the backlog at its new
+/// cursor. A refused `push_to` stops the batch and leaves `conn` in the backlog, out of the hub,
+/// after the last message the hub took (lead rulings 34a-refused, L1). When nothing came back
+/// from behind `live`, `PubSub.head` confirms the store answers before the stream rejoins the
+/// hub; a failed head (a Redis back-off window, say) leaves it in the backlog at `after`, not
+/// logged, since the store logs its own failures (lead ruling L3). Answers how many messages the
+/// hub took and whether it refused one.
+priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
+    let out: Vec<Polled> = []
+    let end = match try PubSub.poll(topic, after, mut out) {
+        .Ok(n) => n,
+        .Err(_) => {
+            warn_failure("poll", topic)
+            let _ = Listeners.watch(conn, topic, .Some(after))
+            return (0, false)
+        },
+    }
+    let n = out.len()
+    let i: u64 = 0
+    let taken = after
+    for m in out {
+        if !http.SseHub.push_to(conn, frame_of(m.payload, m.id)) {
+            let _ = Listeners.watch(conn, topic, .Some(taken))
+            return (i, true)
+        }
+        taken = m.id
+        i += 1
+    }
+    if n > 0 && end < live {
+        let _ = Listeners.watch(conn, topic, .Some(end))
+    } else if n == 0 && after < live && (try PubSub.head(topic)).is_err() {
+        let _ = Listeners.watch(conn, topic, .Some(after))
+    } else {
+        let _ = http.SseHub.subscribe(conn, topic)
+    }
+    (n, false)
+}
+
+/// An SSE frame for `payload` with event id `cursor`; bytes that are not UTF-8 become U+FFFD.
+priv fn frame_of(payload: [u8], cursor: u64) -> http.SseFrame {
+    http.SseFrame { id: "$cursor", data: text_of(payload) }
+}
+
+/// `payload` as text, invalid UTF-8 replaced by U+FFFD.
+priv fn text_of(payload: [u8]) -> str {
+    std.text.from_utf8_lossy(payload)
+}
+
+/// Logs a `PubSub` failure; the topic is a stream name, never a token.
+priv fn warn_failure(op: str, topic: str) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic)])
+}
+
+/// The cursor a stream asks to resume after: its `Last-Event-ID` when that is a `u64`.
+priv fn resume_cursor(req: http.Request) -> Option<u64> {
+    let .Some(text) = req.header("Last-Event-ID") else {
+        return .None
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// A bodiless reply with `status`; it says nothing about why.
+priv fn refused(status: u16) -> http.Outcome {
+    http.Outcome.Reply(http.Response.empty(status))
 }

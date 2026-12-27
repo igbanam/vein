@@ -12,8 +12,42 @@ pub fn main() -> u8 {
 /// 0 success, 1 a failure, 2 a usage error (ruling P93). A host package's `main` provides
 /// `std.sys.Host` and calls it with `std.os.args()`, as this package's `main` does.
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    provide { Planner.Gen, Children.Live } {
+    provide { Planner.Gen, Children.Live, Servers.Live } {
         dispatch(args)
+    }
+}
+
+/// Starts app servers with `std.sys.spawn_io` and detaches them (see `Servers`).
+priv layer Servers.Live: Servers needs { std.sys.Process, std.sys.Env } {
+    fn start(child: Child, log: str) -> u64 fails { Error } {
+        start_server(child, log)?
+    }
+
+    fn stop(pid: u64) {
+        std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+    }
+}
+
+/// See `Servers.start`: `child`'s program and arguments in its folder, with `child_environment`,
+/// no input, its standard output inherited and its standard error appended to `log`, in this
+/// process's process group, then detached (its process id kept; nothing waits for it, so a
+/// server that exits stays a zombie until `vein dev` ends).
+priv fn start_server(child: Child, log: str) -> u64 needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(child.program)
+    cmd.args = child.args.clone()
+    cmd.cwd = child.cwd.clone()
+    cmd.env = .Some(child_environment(child.allow_local, child.master_keys))
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .File { path: log.clone(), append: true }, own_group: false, reset_sigpipe: true }
+    let io = std.sys.spawn_io(cmd, options) catch {
+        failure => fail spawn_error(child, failure)
+    }
+    match std.sys.IoChild.detach(move io) {
+        .Ok(pid) => pid.to_u64(),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, error } = move refused
+            std.sys.IoChild.abort(move kept)
+            fail spawn_error(child, error)
+        },
     }
 }
 
@@ -36,26 +70,22 @@ priv layer Children.Live: Children needs { std.sys.Process, std.sys.Env } {
 }
 
 /// Parses `args` and runs the command they name.
-priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Planner, Children } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, Planner, Children, Servers } {
     let command = cli.parse<Command>(args) catch {
         u => return cli.report(u)
     }
     match command {
         .New(a) => new_here(a),
-        .Generate(a) => generate(GenerateRequest { kind: a.kind.clone(), name: a.name.clone(), rest: a.words.clone(), force: a.force }, ".", std.sys.Clock.wall()),
+        .Generate(a) => generate_locked(GenerateRequest { kind: a.kind.clone(), name: a.name.clone(), rest: a.words.clone(), force: a.force }, ".", std.sys.Clock.wall()),
         .About => about("."),
-        .Dev => arrives_later("dev"),
-        .Assets(_) => arrives_later("assets"),
-        .Credentials(_) => arrives_later("credentials"),
-        .Ci => arrives_later("ci"),
         _ => in_app(command),
     }
 }
 
-/// `views build`, `build`, `check`, `test`, `db` and `routes` in the app in this process's
-/// folder, resolved with `Fs.resolve(".")` so the app binary's path is absolute; a folder that
-/// cannot be resolved fails the command (exit 1).
-priv fn in_app(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, Children } {
+/// `views build`, `build`, `check`, `test`, `db`, `routes`, `assets`, `credentials`, `ci` and
+/// `dev` in the app in this process's folder, resolved with `Fs.resolve(".")` so the app binary's
+/// path is absolute; a folder that cannot be resolved fails the command (exit 1).
+priv fn in_app(command: Command) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, Children, Servers } {
     let root = std.sys.Fs.resolve(".") catch {
         e => return report_error(io_error(".", e))
     }
@@ -66,6 +96,10 @@ priv fn in_app(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, Childr
         .Test(a) => test_command(root, a.words),
         .Db(sub) => db_command(root, sub),
         .Routes(a) => routes_command(root, a.openapi),
+        .Assets(sub) => assets_command(root, sub),
+        .Credentials(sub) => credentials_command(root, sub),
+        .Ci => ci_command(root),
+        .Dev(a) => dev_command(root, a.port),
         _ => report_error(.Failed { message: "not an app command" }),
     }
 }
@@ -80,11 +114,6 @@ priv fn new_here(a: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Ra
         .Postgresql => vein.gen.Database.Postgresql,
     }
     let flags = SourceFlags { tag: a.vein_tag.clone(), rev: a.vein_rev.clone(), path: a.vein_path.clone() }
-    new_app(NewRequest { name: a.name.clone(), database: database, api: a.api, flags: flags, force: a.force }, cwd)
+    new_app(NewRequest { name: a.name.clone(), database: database, api: a.api, flags: flags, force: a.force, offline: a.offline }, cwd)
 }
 
-/// A command this build does not run yet (they arrive with WP-38): says it arrives in a later
-/// version, naming no work package; exit status 1.
-priv fn arrives_later(command: str) -> u8 needs { std.sys.Stdio } {
-    report_error(.Failed { message: "$command arrives in a later version of Vein" })
-}

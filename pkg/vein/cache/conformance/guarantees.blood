@@ -1,0 +1,211 @@
+namespace vein.cache
+
+// Conformance data for store layers (ruling W3-13, PF-9): the seam-level guarantees every
+// `Store` layer holds, as rows any layer's tests run with `check_guarantee`. `Store.Memory`,
+// `vein.cache.db.Store` and `vein.cache.redis.Store` run the same rows, so the three answer alike.
+
+/// One step of a store guarantee: an operation and what it must answer. Values are text.
+@derive(Eq, Show)
+pub enum GuaranteeStep {
+    /// `Store.write(key, value, ttl)`.
+    Write { key: str, value: str, ttl: Option<std.time.Duration> }
+    /// `Store.read(key)` must answer `expect`.
+    Read { key: str, expect: Option<str> }
+    /// `Store.increment(key, by, ttl)` must answer `expect`.
+    Increment { key: str, by: i64, ttl: Option<std.time.Duration>, expect: i64 }
+    /// `Store.remove(key)` must answer `expect`.
+    Remove { key: str, expect: bool }
+    /// `Store.clear()`.
+    Clear
+}
+
+/// One seam-level guarantee of `vein.cache.Store` (W3-13): steps run in order against a fresh,
+/// empty store.
+@derive(Eq, Show)
+pub struct Guarantee {
+    /// The guarantee as a sentence; failures start with it.
+    pub name: str
+    /// True for a row about keys being stored under the layer's prefix: it runs only on a layer
+    /// that has one (`Store.Memory`'s `key_prefix`, `vein.cache.redis.Store`'s `prefix`), whose
+    /// own tests also check the stored key. `vein.cache.db.Store` stores keys as given and skips
+    /// it (PF-8).
+    pub prefixed: bool = false
+    pub steps: Vec<GuaranteeStep>
+}
+
+/// The W3-13 table: conformance data for store layers. Every `Store` layer's tests run each row
+/// against a fresh store with `check_guarantee` and expect no failure. Expiry over time and
+/// backend failures are layer-specific (each needs its own clock or fault) and are not rows.
+pub fn store_guarantees() -> Vec<Guarantee> {
+    let minute = std.time.seconds(60)
+    [
+        Guarantee {
+            name: "a count is stored as ascii decimal bytes"
+            steps: [
+                .Increment { key: "n", by: 5, ttl: .None, expect: 5 },
+                .Read { key: "n", expect: .Some("5") },
+                .Increment { key: "n", by: -7, ttl: .None, expect: -2 },
+                .Read { key: "n", expect: .Some("-2") },
+            ]
+        },
+        Guarantee {
+            name: "increment on a missing key creates it at by"
+            steps: [
+                .Increment { key: "c", by: 3, ttl: .Some(minute), expect: 3 },
+                .Read { key: "c", expect: .Some("3") },
+            ]
+        },
+        Guarantee {
+            name: "increment on a non-numeric value counts it as 0 and overwrites it"
+            steps: [
+                .Write { key: "x", value: "abc", ttl: .None },
+                .Increment { key: "x", by: 2, ttl: .None, expect: 2 },
+                .Read { key: "x", expect: .Some("2") },
+            ]
+        },
+        Guarantee {
+            name: "a count with a sign or leading zeros is read as its number"
+            steps: [
+                .Write { key: "p", value: "+007", ttl: .None },
+                .Increment { key: "p", by: 1, ttl: .None, expect: 8 },
+                .Read { key: "p", expect: .Some("8") },
+            ]
+        },
+        Guarantee {
+            name: "a value past the i64 range counts as 0"
+            steps: [
+                .Write { key: "big", value: "9223372036854775808", ttl: .None },
+                .Increment { key: "big", by: 4, ttl: .None, expect: 4 },
+                .Read { key: "big", expect: .Some("4") },
+            ]
+        },
+        Guarantee {
+            name: "increment saturates at the i64 maximum"
+            steps: [
+                .Write { key: "m", value: "9223372036854775807", ttl: .None },
+                .Increment { key: "m", by: 1, ttl: .None, expect: std.i64.MAX },
+                .Read { key: "m", expect: .Some("9223372036854775807") },
+            ]
+        },
+        Guarantee {
+            name: "increment saturates at the i64 minimum"
+            steps: [
+                .Write { key: "m", value: "-9223372036854775808", ttl: .None },
+                .Increment { key: "m", by: -1, ttl: .None, expect: std.i64.MIN },
+                .Read { key: "m", expect: .Some("-9223372036854775808") },
+            ]
+        },
+        Guarantee {
+            name: "a write with a ttl of zero stores nothing and removes the key"
+            steps: [
+                .Write { key: "k", value: "v", ttl: .None },
+                .Write { key: "k", value: "w", ttl: .Some(std.time.seconds(0)) },
+                .Read { key: "k", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "a write with a negative ttl stores nothing and removes the key"
+            steps: [
+                .Write { key: "k", value: "v", ttl: .None },
+                .Write { key: "k", value: "w", ttl: .Some(std.time.seconds(-1)) },
+                .Read { key: "k", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "an increment that creates a key with a ttl of zero answers by and stores nothing"
+            steps: [
+                .Increment { key: "z", by: 4, ttl: .Some(std.time.seconds(0)), expect: 4 },
+                .Read { key: "z", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "an increment that creates a key with a negative ttl answers by and stores nothing"
+            steps: [
+                .Increment { key: "z", by: 4, ttl: .Some(std.time.seconds(-1)), expect: 4 },
+                .Read { key: "z", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "an increment of an existing count ignores its ttl"
+            steps: [
+                .Write { key: "e", value: "1", ttl: .None },
+                .Increment { key: "e", by: 1, ttl: .Some(std.time.seconds(0)), expect: 2 },
+                .Read { key: "e", expect: .Some("2") },
+            ]
+        },
+        Guarantee {
+            name: "a value reads back as written until it is replaced"
+            steps: [
+                .Write { key: "v", value: "first", ttl: .None },
+                .Read { key: "v", expect: .Some("first") },
+                .Write { key: "v", value: "second", ttl: .Some(minute) },
+                .Read { key: "v", expect: .Some("second") },
+            ]
+        },
+        Guarantee {
+            name: "remove answers whether a value was removed"
+            steps: [
+                .Write { key: "r", value: "v", ttl: .None },
+                .Remove { key: "r", expect: true },
+                .Remove { key: "r", expect: false },
+                .Read { key: "r", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "clear removes every key"
+            steps: [
+                .Write { key: "a", value: "1", ttl: .None },
+                .Write { key: "b", value: "2", ttl: .None },
+                .Clear,
+                .Read { key: "a", expect: .None },
+                .Read { key: "b", expect: .None },
+            ]
+        },
+        Guarantee {
+            name: "every key is stored under the layer's prefix"
+            prefixed: true
+            steps: [
+                .Write { key: "user:1", value: "a", ttl: .None },
+                .Read { key: "user:1", expect: .Some("a") },
+                .Remove { key: "user:1", expect: true },
+            ]
+        },
+    ]
+}
+
+/// Runs the steps of `g` in order against the provided store and answers one line per step whose
+/// answer differs from the row's, each starting with `g.name`; no line means the layer holds the
+/// guarantee. The store must be fresh and empty.
+pub fn check_guarantee(g: Guarantee) -> Vec<str> needs { Store } {
+    let failures: Vec<str> = []
+    let at: u64 = 0
+    for step in g.steps {
+        at += 1
+        match step {
+            .Write { key, value, ttl } => Store.write(key, std.bytes.of_str(value), ttl),
+            .Read { key, expect } => {
+                let got: Option<str> = match Store.read(key) {
+                    .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes)),
+                    .None => .None,
+                }
+                if got != expect {
+                    failures.push("${g.name}: step $at: read $key answered ${std.text.show(got)}, expected ${std.text.show(expect)}")
+                }
+            },
+            .Increment { key, by, ttl, expect } => {
+                let got = Store.increment(key, by, ttl)
+                if got != expect {
+                    failures.push("${g.name}: step $at: increment $key answered $got, expected $expect")
+                }
+            },
+            .Remove { key, expect } => {
+                let got = Store.remove(key)
+                if got != expect {
+                    failures.push("${g.name}: step $at: remove $key answered $got, expected $expect")
+                }
+            },
+            .Clear => Store.clear(),
+        }
+    }
+    failures
+}

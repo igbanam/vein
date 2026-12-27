@@ -1,0 +1,488 @@
+namespace vein.gen
+
+// A full app's live updates, files and scripts (rulings W3-3, W3-4, W3-15, W3-16, PF-4, PF-6):
+// each new line is pinned in its file, and an API-only app has none of them.
+
+/// The `main.blood` of the full SQLite app `blog` in the workspace.
+priv fn live_main() -> str {
+    text_of(blog_plan(.Workspace), "main.blood")
+}
+
+/// The `app/site.blood` of the full SQLite app `blog` in the workspace.
+priv fn live_site() -> str {
+    text_of(blog_plan(.Workspace), "app/site.blood")
+}
+
+/// The byte offset of `line` in `text`, or the length of `text` when absent.
+priv fn offset_of(text: str, line: str) -> u64 {
+    text.find(line) ?? text.len()
+}
+
+test "a full app depends on vein.cable" {
+    assert lines_equal(text_of(blog_plan(tag_source()), "package.blood"), git_dep_line("vein.cable", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler", VEIN_REPOSITORY, "tag: \"v0.2.0\"")) == 1
+}
+
+test "a full app depends on vein.turbo" {
+    assert lines_equal(text_of(blog_plan(tag_source()), "package.blood"), git_dep_line("vein.turbo", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler", VEIN_REPOSITORY, "tag: \"v0.2.0\"")) == 1
+}
+
+test "a full app depends on vein.storage" {
+    assert lines_equal(text_of(blog_plan(tag_source()), "package.blood"), git_dep_line("vein.storage", ".Clock, .Fs, .Net, .Process, .Random, .Scheduler", VEIN_REPOSITORY, "tag: \"v0.2.0\"")) == 1
+}
+
+test "a full app's turbo is the embedded turbo" {
+    let embedded = script_files(["turbo"])?
+    assert text_of(blog_plan(.Workspace), "assets/vendor/turbo.js") == (embedded.get_cloned(0) ?? File { path: "", contents: "" }).contents
+}
+
+test "a full app's stimulus is the embedded stimulus" {
+    let embedded = script_files(["stimulus"])?
+    assert text_of(blog_plan(.Workspace), "assets/vendor/stimulus.js") == (embedded.get_cloned(0) ?? File { path: "", contents: "" }).contents
+}
+
+test "the application module imports turbo" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/application.js"), "import \"@hotwired/turbo\"") == 1
+}
+
+test "the application module imports stimulus's application" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/application.js"), "import { Application } from \"@hotwired/stimulus\"") == 1
+}
+
+test "the application module starts stimulus" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/application.js"), "window.Stimulus = Application.start()") == 1
+}
+
+test "serve ticks every 100 ms" {
+    assert lines_equal(live_main(), "options.tick_ms = .Some(100)") == 1
+}
+
+test "the server's root is the site's root and tick" {
+    assert lines_equal(live_main(), "provide { Site.Web(web), Site.Root(web), Site.Tick } {") == 1
+}
+
+test "the root takes the web settings" {
+    assert lines_equal(live_site(), "pub layer Site.Root(config: vein.web.Config): http.Exchange") == 1
+}
+
+test "the root guards every request before a socket upgrade" {
+    let text = live_site()
+    assert offset_of(text, "if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }") < offset_of(text, "if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }")
+}
+
+test "the app's tests refuse a cable stream from an unlisted host" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a cable stream from a host that is not listed is refused\"")
+}
+
+test "the app's tests refuse a socket upgrade from an unlisted host" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a socket upgrade from a host that is not listed is refused\"")
+}
+
+test "the app's tests redirect a cable stream over plain http when tls is forced" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a cable stream over plain http is redirected when tls is forced\"")
+}
+
+test "the root takes in at most four upload bodies at once" {
+    assert lines_equal(live_site(), "priv const MOST_UPLOADS_AT_ONCE: u64 = 4") == 1
+}
+
+test "a fifth upload at once is answered 503 with retry-after before its body" {
+    assert lines_equal(live_site(), "return .Reply(http.Response.status(503).with_header(\"Retry-After\", \"1\"))") == 1
+}
+
+test "the root gives an upload slot back when its reply is sent" {
+    assert lines_equal(live_site(), "uploading.with_mutex { mut held => gave_back_upload_slot(mut held, meta) }") == 2
+}
+
+test "the app's tests answer a fifth upload at once with 503" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("test \"a fifth upload at once is answered 503 before its body\"")
+}
+
+test "a full app no longer serves through the plain app adapter" {
+    assert !live_main().contains("http.Exchange.FromApp")
+}
+
+test "main provides each live-update and file layer once" {
+    let text = live_main()
+    let layers = [
+        "http.SseHub.Memory(http.SseHubConfig {}),",
+        "vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),",
+        "vein.cable.PubSub.Db,",
+        "vein.storage.Blobs.Disk(\"storage\"),",
+        "vein.storage.Previewer.Tools(\"tmp\"),",
+        "vein.storage.Files.Live,",
+    ]
+    let wrong: Vec<str> = []
+    for l in layers {
+        if lines_equal(text, l) != 1 { wrong.push(l.clone()) }
+    }
+    assert wrong.is_empty()
+}
+
+// A PostgreSQL full app publishes through `vein.cable.pg.PubSub` (lead ruling L7): per topic its
+// ids commit in order, where `PubSub.Db` can skip a message committed after a higher id.
+
+test "a postgresql full app provides the cable's postgresql pub-sub" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool),") == 1
+}
+
+test "a postgresql full app does not provide the table pub-sub" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "vein.cable.PubSub.Db,") == 0
+}
+
+test "a postgresql full app opens a pool of its own for the cable's listening connection" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "let cable_pool = sql.pg.Pool.open_url(settings.database)?") == 1
+}
+
+test "a postgresql full app closes the cable's pool" {
+    assert lines_equal(text_of(blog_pg_plan(), "main.blood"), "defer sql.pg.Pool.close(move cable_pool)") == 1
+}
+
+test "a postgresql full app depends on vein.cable.pg" {
+    assert text_of(blog_pg_plan(), "package.blood").contains("Dep { name: \"vein.cable.pg\"")
+}
+
+test "a sqlite full app opens no cable pool" {
+    assert !live_main().contains("cable_pool")
+}
+
+test "a sqlite full app does not depend on vein.cable.pg" {
+    assert !text_of(blog_plan(.Workspace), "package.blood").contains("vein.cable.pg")
+}
+
+test "an api app opens no cable pool" {
+    assert !text_of(api_pg_plan(), "main.blood").contains("cable_pool")
+}
+
+test "the file layers are provided around the server, after the app-lifetime layers anchor" {
+    let text = live_main()
+    assert offset_of(text, "// vein:layers") < offset_of(text, "vein.storage.Files.Live,")
+}
+
+test "the file layers are provided outside the site's request provide" {
+    let text = live_main()
+    assert offset_of(text, "vein.storage.Files.Live,") < offset_of(text, "provide { Site.Web(web), Site.Root(web), Site.Tick } {")
+}
+
+test "the root needs the site, the hub, the keys, the listeners, the sockets, the clock, randomness and the log" {
+    assert lines_equal(live_site(), "needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock, std.sys.Random, std.Log }") == 1
+}
+
+test "the root registers the socket route as an upgrade" {
+    assert lines_equal(live_site(), "b.add(.Get, vein.cable.SOCKET_PATH, SOCKET_ROUTE, http.RoutePolicy { route_kind: .Upgrade })?") == 1
+}
+
+test "the root answers socket upgrades first" {
+    let text = live_site()
+    assert offset_of(text, "if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }") < offset_of(text, "if vein.cable.answer(meta, req) is .Some(stream) { return stream }")
+}
+
+test "the root hands an upgraded socket to the cable" {
+    assert lines_equal(live_site(), "vein.cable.adopt(move detached)") == 1
+}
+
+test "the root allows no other origin by default" {
+    assert lines_equal(live_site(), "priv const SOCKET_ORIGINS: [str; 0] = []") == 1
+}
+
+test "the tick serves the sockets through the app's channels" {
+    assert lines_equal(live_site(), "socket_cursors.with_mutex { mut c => vein.cable.pump_sockets(mut c) { incoming => Channels.receive(incoming) } }") == 1
+}
+
+test "main provides the sockets once" {
+    assert lines_equal(live_main(), "vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),") == 1
+}
+
+test "a full app's cable script is the embedded script" {
+    let embedded = script_files(["vein_cable"])?
+    assert text_of(blog_plan(.Workspace), "assets/vein/cable.js") == (embedded.get_cloned(0) ?? File { path: "", contents: "" }).contents
+}
+
+test "the import map pins the cable script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "config/importmap.toml"), "\"vein/cable\" = \"vein/cable.js\"") == 1
+}
+
+test "the page's one consumer imports the cable script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/channels/consumer.js"), "import { createConsumer } from \"vein/cable\"") == 1
+}
+
+test "the application module does not open a socket" {
+    assert !text_of(blog_plan(.Workspace), "assets/application.js").contains("cable")
+}
+
+test "a new app's channels hold both anchors" {
+    let text = text_of(blog_plan(.Workspace), "app/channels.blood")
+    assert lines_equal(text, "// vein:channels") == 1 && lines_equal(text, "// vein:channel-arms") == 1
+}
+
+test "a new app's channels reject every subscription" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "app/channels.blood"), "_ => [vein.cable.Outgoing.Reject { reason: \"unknown channel\" }],") == 1
+}
+
+test "the app's tests refuse a socket upgrade from another site" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert refused is .Reply(r) && r.status == 403")
+}
+
+test "an api app has no channels" {
+    assert !text_of(api_plan(tag_source()), "app/channels.blood").contains("Channels")
+}
+
+test "the root writes no log line of its own, only finish_early's masked record" {
+    let text = live_site()
+    let root = text[offset_of(text, "pub layer Site.Root")..offset_of(text, "pub layer Site.Tick")].clone()
+    assert !root.contains("std.Log.log")
+}
+
+test "the root adds the security headers to the heads it sends" {
+    assert lines_equal(live_site(), "with_root_headers(mut head)") == 1
+}
+
+test "the tick needs the pub-sub, the hub, the listeners, the sockets, the network, the clock and the log" {
+    assert lines_equal(live_site(), "needs { vein.cable.PubSub, http.SseHub, vein.cable.Listeners, vein.cable.Sockets, std.sys.Net, std.sys.Clock, std.Log }") == 1
+}
+
+test "the root registers the site's and the cable's routes" {
+    let text = live_site()
+    assert lines_equal(text, "http.App.routes(mut b)?") == 1 && lines_equal(text, "vein.cable.routes(mut b)?") == 1
+}
+
+test "the root answers cable streams before the site" {
+    assert lines_equal(live_site(), "if vein.cable.answer(meta, req) is .Some(stream) { return stream }") == 1
+}
+
+test "the root hands every other request to the site" {
+    assert lines_equal(live_site(), "http.Outcome.Reply(http.App.handle(mut req))") == 1
+}
+
+test "the root forgets a closed stream" {
+    assert lines_equal(live_site(), "vein.cable.forget(meta)") == 1
+}
+
+test "the tick pumps the cable" {
+    assert lines_equal(live_site(), "cursors.with_mutex { mut c => vein.cable.pump(mut c) }") == 1
+}
+
+test "the upload route takes up to 100 MiB" {
+    assert lines_equal(live_site(), "priv const MOST_UPLOAD_BYTES: u64 = 104_857_600") == 1
+}
+
+test "the upload route has its own body plan" {
+    assert lines_equal(live_site(), "let upload = http.RoutePolicy { max_body: .Some(MOST_UPLOAD_BYTES), body_plan: .Spool { max_bytes: MOST_UPLOAD_BYTES } }") == 1
+}
+
+test "the upload route without a valid token is refused before its body is read" {
+    assert lines_equal(live_site(), "let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }") == 1
+}
+
+test "the upload route announcing another length is refused before its body is read" {
+    assert lines_equal(live_site(), "if length.trim() != \"$$allowed\" { return .Reply(http.Response.status(422)) }") == 1
+}
+
+test "the files are mounted at the storage package's path" {
+    assert lines_equal(live_site(), "@http.mount(path: \"/vein/files\")") == 1
+}
+
+test "the site layer needs the files" {
+    assert lines_equal(live_site(), "vein.storage.Files, vein.web.Current, vein.cache.Store,") == 1
+}
+
+test "reads and the disk upload are forwarded to the files" {
+    assert lines_equal(live_site(), ".Get | .Head | .Put => vein.storage.Files.Http.handle(mut r),") == 1
+}
+
+test "a request for an upload target is forwarded under the per-client limit" {
+    assert lines_equal(live_site(), ".Post => match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {") == 1
+}
+
+test "a client may ask for 60 upload targets an hour" {
+    assert lines_equal(live_site(), "priv const UPLOAD_TARGETS_PER_HOUR: u64 = 60") == 1
+}
+
+test "the plan's notes give the upload target limit" {
+    assert std.text.join(blog_plan(.Workspace).notes, "\n").contains("60 upload targets an hour")
+}
+
+test "the app's tests refuse the 61st upload target of the hour" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert answered.get_cloned(60) == .Some(429)")
+}
+
+test "every other method under the files answers 404" {
+    assert lines_equal(live_site(), "_ => http.Response.status(404),") == 1
+}
+
+test "the application module imports the upload script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "assets/application.js"), "import \"vein/upload\"") == 1
+}
+
+test "a full app's upload script is the embedded script" {
+    let embedded = script_files(["vein_upload"])?
+    assert text_of(blog_plan(.Workspace), "assets/vein/upload.js") == (embedded.get_cloned(0) ?? File { path: "", contents: "" }).contents
+}
+
+test "the import map pins the upload script" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "config/importmap.toml"), "\"vein/upload\" = \"vein/upload.js\"") == 1
+}
+
+test "the site's request layer reaches the files through the visit" {
+    let text = live_site()
+    assert offset_of(text, "sql.Db, vein.i18n.Catalog, vein.storage.Files,") < offset_of(text, "let visit = vein.web.Visit.open(req, config)")
+}
+
+test "the site opens the visit with the request's own body limit" {
+    assert lines_equal(live_site(), "let visit = vein.web.Visit.open_within(req, config, body_limit(req, config))") == 1
+}
+
+test "only a put on the upload route may carry the upload route's body" {
+    assert lines_equal(live_site(), "if req.method() is .Put && !upload_token(req).is_empty() { return MOST_UPLOAD_BYTES }") == 1
+}
+
+test "every other request keeps the parameter limit as its body limit" {
+    assert lines_equal(live_site(), "config.params.max_bytes") == 1
+}
+
+test "the app's tests store an upload of 8,388,609 bytes" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let body = \"a\".repeat(8_388_609)")
+}
+
+test "the app's tests store an upload of 100 MiB" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let body = \"a\".repeat(104_857_600)")
+}
+
+test "the app's tests refuse an upload of 100 MiB and one byte" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let body = \"a\".repeat(104_857_601)")
+}
+
+test "the app's tests refuse a body of 8,388,609 bytes elsewhere" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Post, \"/\", visit_headers(), \"a\".repeat(8_388_609)).status == 413")
+}
+
+test "the app's tests refuse a post of 8,388,609 bytes to the upload route's path" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Post, disk_upload_url(5), visit_headers(), \"a\".repeat(8_388_609)).status == 413")
+}
+
+test "the app's tests say the 100 MiB upload needs about 500 MB of memory" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("// It holds about five copies of the 100 MiB body at once: it needs about 500 MB of memory.")
+}
+
+test "the app's tests refuse a disk upload without the csrf header" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Put, upload_url_for(body), cookie_header(), body).status == 422")
+}
+
+test "the app's tests keep a percent-encoded upload path at the parameter limit" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Put, \"/vein/files/%64isk/$${token}\", visit_headers(), body).status == 413")
+}
+
+test "the app's tests keep a doubled-slash upload path at the parameter limit" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Put, \"//vein/files/disk/$${token}\", visit_headers(), body).status == 413")
+}
+
+test "the app's tests keep an upload path with a trailing slash at the parameter limit" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Put, \"/vein/files/disk/$${token}/\", visit_headers(), body).status == 413")
+}
+
+test "the app's tests keep a two-segment upload path at the parameter limit" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.call(.Put, \"/vein/files/disk/a/b\", visit_headers(), \"a\".repeat(8_388_609)).status == 413")
+}
+
+test "the site gives its controllers the stored files' backend and previewer" {
+    assert lines_equal(live_site(), "vein.storage.Blobs, vein.storage.Previewer,") == 1
+}
+
+test "the app's tests provide a previewer to the site" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "app/app_tests.blood"), "vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,") == 46
+}
+
+test "the test layers name the previewer" {
+    assert text_of(blog_plan(.Workspace), "app/test_layers.blood").contains("vein.storage.Previewer.None,")
+}
+
+test "the migrations create the cable's table" {
+    assert text_of(blog_plan(.Workspace), "db/migrations.blood").contains("vein.record.Migration.new(2, \"create_vein_cable_messages\").execute(vein.cable.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_cable_messages\"),")
+}
+
+test "the migrations create the stored files' tables" {
+    assert text_of(blog_plan(.Workspace), "db/migrations.blood").contains("vein.record.Migration.new(3, \"create_vein_storage_tables\").execute(vein.storage.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_blobs\").execute(\"\", \"DROP TABLE vein_attachments\").execute(\"\", \"DROP TABLE vein_variant_records\"),")
+}
+
+test "each storage table is dropped by a down statement of its own" {
+    assert !text_of(blog_plan(.Workspace), "db/migrations.blood").contains("; DROP TABLE")
+}
+
+test "the job queue's migration stays the first" {
+    let text = text_of(blog_plan(.Workspace), "db/migrations.blood")
+    assert offset_of(text, "create_vein_jobs") < offset_of(text, "create_vein_cable_messages")
+}
+
+test "each vein table is created by one migration" {
+    let text = text_of(blog_plan(.Workspace), "db/migrations.blood")
+    assert lines_equal(text, "vein.record.Migration.new(1, \"create_vein_jobs\").execute(vein.job.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_jobs\").execute(\"\", \"DROP TABLE vein_job_outbox\").execute(\"\", \"DROP TABLE vein_recurring_runs\"),") == 1
+}
+
+test "the app's tests roll the job queue's tables back and create them again" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert vein.record.migrate(migrations())? == migrations().len()")
+}
+
+test "the app's tests refuse a request for an upload target without the csrf token" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert b.post(vein.storage.DIRECT_UPLOADS_PATH, []).status == 422")
+}
+
+test "the app's tests reach the files with the csrf token" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert b.post(vein.storage.DIRECT_UPLOADS_PATH, [(vein.web.CSRF_FIELD, token)]).status == 400")
+}
+
+test "the app's tests let a valid upload token past the head" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Proceed")
+}
+
+test "the app's tests answer a large forged upload from its head" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("let req = http.TestReq.put(\"/vein/files/disk/abc\").header(\"Content-Length\", \"104857600\").body_text(\"short\")")
+}
+
+test "the app's tests refuse the upload route before its body" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Reply(_)")
+}
+
+test "the app's tests read the upload route's body cap" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert root_route(.Put, \"/vein/files/disk/abc\")?.1 == .Some(104_857_600)")
+}
+
+test "the main's server catch names the hub's failure" {
+    assert lines_equal(live_main(), "std.sys.IoError { kind, path } => return failed(\"cannot start the event-stream hub\", describe_io(std.sys.IoError { kind, path })),") == 1
+}
+
+test "the app's tests ask for a stream without a token" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert server.get(vein.cable.STREAM_PATH).status == 404")
+}
+
+test "the app's tests open a signed stream through the root" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert opened is .Sse { .. }")
+}
+
+test "an api app has no root or tick" {
+    let text = text_of(api_plan(tag_source()), "app/site.blood")
+    assert !text.contains("Site.Root") && !text.contains("Site.Tick")
+}
+
+test "an api app has no files mount" {
+    assert !text_of(api_plan(tag_source()), "app/site.blood").contains("vein.storage")
+}
+
+test "an api app does not tick" {
+    assert !text_of(api_plan(tag_source()), "main.blood").contains("tick_ms")
+}
+
+test "an api app does not depend on the live-update and file packages" {
+    let text = text_of(api_plan(tag_source()), "package.blood")
+    assert !text.contains("vein.cable") && !text.contains("vein.turbo") && !text.contains("vein.storage")
+}
+
+test "an api app does not ignore a storage folder" {
+    assert !text_of(api_plan(tag_source()), ".gitignore").contains("storage/")
+}
+
+test "an api app has no vendored scripts" {
+    let found: Vec<str> = []
+    for f in api_plan(tag_source()).files {
+        if f.path.starts_with("assets/") { found.push(f.path.clone()) }
+    }
+    assert found.is_empty()
+}

@@ -1,0 +1,295 @@
+namespace veincli
+
+/// How often `vein dev` polls the watched files: every 500 milliseconds (design 9.16, P81).
+priv const DEV_POLL_NS: u64 = 500_000_000
+
+/// How long a new build may take to write its `listening` record: 30 seconds.
+priv const DEV_LISTEN_BUDGET_NS: u64 = 30_000_000_000
+
+/// How often the wait for the `listening` record reads the log: every 20 milliseconds.
+priv const DEV_LISTEN_POLL_NS: u64 = 20_000_000
+
+/// The most log bytes one read passes on.
+priv const DEV_LOG_CHUNK: u64 = 1_048_576
+
+/// Where `vein dev` keeps its builds and the server log, under the app (names starting with `.`
+/// are skipped by every scan of the app, so nothing here is watched or linted).
+priv const DEV_DIR: str = ".vein/dev"
+
+/// The log every server `vein dev` starts appends its standard error to.
+priv const DEV_LOG: str = "server.log"
+
+/// The app processes `vein dev` starts and stops. `Servers.Live` (in `main.blood`) runs them;
+/// tests provide a recording layer.
+priv service Servers {
+    /// Starts `child` in the background, its standard output passed through and its standard error
+    /// appended to the file `log`, and answers its process id. It shares this process's process
+    /// group, so `Ctrl-C` in the terminal stops it with `vein dev`.
+    fn start(child: Child, log: str) -> u64 fails { Error }
+    /// Sends `SIGTERM` to `pid` (the server drains and exits); a process already gone is not an
+    /// error.
+    fn stop(pid: u64)
+}
+
+/// A server `vein dev` started: its process id and the binary it runs.
+priv struct Running {
+    pid: u64
+    binary: str
+}
+
+/// Where `vein dev` is.
+priv struct DevState {
+    app: App
+    port: u16
+    /// `<root>/.vein/dev`.
+    dir: str
+    /// `<dir>/server.log`.
+    log: str
+    /// How many log bytes have been passed on to standard error.
+    log_at: u64
+    /// The number of the last build.
+    generation: u64
+    server: Option<Running>
+    files: Vec<Watched>
+    /// The most files a snapshot records (`MAX_WATCHED`).
+    watch_cap: u64
+    /// Whether reaching `watch_cap` has been said.
+    cap_said: bool
+}
+
+/// `vein dev [--port N]` in the app at `root` (design 9.16; rulings P81, P39, PF-18): builds and
+/// starts the app (`dev_open`, `dev_rebuild`), then every 500 ms passes the server log on and
+/// polls the watched files (`dev_pass`), rebuilding and restarting on a change. It runs until
+/// `Ctrl-C`, which stops it and the server (one process group). Answers 1 when the app cannot be
+/// opened.
+///
+/// Known limits: a new server that exits before it listens costs the whole 30 s wait before the
+/// rebuild is given up; a server that crashes after it listened is not detected (the next change
+/// starts a new one); a second `vein dev` in the same app is not locked out (both use
+/// `.vein/dev/`); a `vein dev` killed with `SIGKILL` (not `Ctrl-C`) leaves its server running,
+/// orphaned, until it is stopped by hand.
+priv fn dev_command(root: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } {
+    let state = try { dev_open(root, port)? } catch {
+        e => return report_error(e)
+    }
+    note_allow_local(state.app)
+    say("dev: watching app/, db/, config/, assets/ and main.blood every 500 ms; Ctrl-C stops")
+    let _ = dev_rebuild(mut state, true)
+    loop {
+        std.sys.Clock.sleep(std.time.Duration { ns: DEV_POLL_NS.to_i64() })
+        if !app_still_there(state) {
+            if state.server is .Some(s) {
+                Servers.stop(s.pid)
+            }
+            return report_error(.Failed { message: "package.blood is gone from the app folder; vein dev stopped the app and stops" })
+        }
+        let _ = dev_pass(mut state)
+    }
+}
+
+/// Whether the app's `package.blood` is still there (a check that fails counts as there).
+priv fn app_still_there(state: DevState) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(state.app.root, "package.blood")) ?? true
+}
+
+/// Opens the app at `root` for `vein dev`: creates `.vein/dev`, removes what an earlier session
+/// left there (its builds and log), and takes the first snapshot of the watched files.
+priv fn dev_open(root: str, port: u16) -> DevState needs { std.sys.Fs } fails { Error } {
+    let app = open_app(root)?
+    let dir = std.path.join(app.root, DEV_DIR)
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_error(DEV_DIR, e) }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_error(DEV_DIR, e) }
+    for entry in entries {
+        if entry.kind == .File && (entry.name == DEV_LOG || entry.name.starts_with("${app.name}-dev-")) {
+            std.sys.Fs.remove(std.path.join(dir, entry.name)) catch { e => fail io_error("$DEV_DIR/${entry.name}", e) }
+        }
+    }
+    let files = snapshot(app.root)?
+    DevState { app: app, port: port, dir: dir.clone(), log: std.path.join(dir, DEV_LOG), log_at: 0, generation: 0, server: .None, files: files, watch_cap: MAX_WATCHED, cap_said: false }
+}
+
+/// One poll: passes the server log on, then takes a snapshot; on a change, one rebuild
+/// (`dev_rebuild`, with the assets when a file under `assets/` changed). Answers whether a change
+/// was seen.
+priv fn dev_pass(mut state: DevState) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } {
+    forward_log(mut state)
+    // One file past the cap is read only to learn whether any file was left out.
+    let seen = snapshot_capped(state.app.root, state.watch_cap.saturating_add(1)) catch {
+        e => {
+            let _ = report_error(e)
+            return false
+        }
+    }
+    let files: Vec<Watched> = []
+    for w in seen {
+        if files.len() < state.watch_cap { files.push(w.clone()) }
+    }
+    if seen.len() > state.watch_cap && !state.cap_said {
+        say("dev: watching only the first ${state.watch_cap} files; a change to the others is not seen")
+        state.cap_said = true
+    }
+    let change = changes(state.files, files)
+    state.files = files
+    if !change.any {
+        return false
+    }
+    let started = std.sys.Clock.now()
+    if dev_rebuild(mut state, change.assets) {
+        say("dev: rebuilt and restarted in ${tenths_text(std.sys.Clock.now().saturating_sub(started))} s")
+    }
+    true
+}
+
+/// Builds and restarts the app, in order: `views build`; `vein.assets.build` when `assets` and
+/// the app has `vein.assets`; `blood build <app>.main --dev -o .vein/dev/<app>-dev-<n>` (no master
+/// key, PF-18), its diagnostics in compiled views mapped to template lines; then `dev_restart`.
+/// On a failure the step's reason is printed, the running server keeps serving, and the answer
+/// is false.
+priv fn dev_rebuild(mut state: DevState, assets: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Children, Servers } {
+    let app = state.app
+    if !build_views(app) {
+        say(keeps_serving(state, "a template was refused"))
+        return false
+    }
+    if assets && app.manifest.has_assets {
+        let built = try build_assets(app)
+        if built is .Err(e) {
+            let _ = report_error(e)
+            say(keeps_serving(state, "the assets did not build"))
+            return false
+        }
+    }
+    state.generation += 1
+    let binary = std.path.join(state.dir, "${app.name}-dev-${state.generation}")
+    let child = blood_child(["build", "${app.name}.main", "--dev", "-o", binary.clone()], app.root, app.manifest.has_file_source, .KeepBoth)
+    say("dev: building ${app.name} (build ${state.generation})…")
+    let ran = try Children.run(child)
+    let .Ok(finished) = ran else {
+        if ran is .Err(e) {
+            let _ = report_error(e)
+        }
+        say(keeps_serving(state, "the build could not run"))
+        return false
+    }
+    let both = finished.stdout.clone()
+    both.push(finished.stderr)
+    let maps = load_maps(app.root, units_named(both))
+    write_stream(true, rewrite_text(finished.stdout, maps))
+    write_stream(false, rewrite_text(finished.stderr, maps))
+    if !succeeded(finished) {
+        say(keeps_serving(state, "the build failed"))
+        return false
+    }
+    dev_restart(mut state, binary)
+}
+
+/// The line said when a rebuild stops for `why`.
+priv fn keeps_serving(state: DevState, why: str) -> str {
+    if state.server.is_some() {
+        "dev: $why; the running app keeps serving"
+    } else {
+        "dev: $why; nothing is serving yet"
+    }
+}
+
+/// Starts `binary` with `serve --port <port> --worker 1` (a worker binds with `SO_REUSEPORT`,
+/// ruling P81, so it shares the port with the running server), in the app, with the master key
+/// only as `app_child` allows (PF-18), its standard error appended to the log; waits for its
+/// `listening` record (30 s, `await_listening`); only then sends `SIGTERM` to the old server
+/// (which drains) and removes the old build. A new server that does not listen in time is
+/// stopped and removed instead, and the old one keeps serving. True when the new one serves.
+priv fn dev_restart(mut state: DevState, binary: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Servers } {
+    let from = log_size(state.log)
+    let child = app_binary_child(state.app, binary, ["serve", "--port", "${state.port}", "--worker", "1"], .Through, 0)
+    let started = try Servers.start(child, state.log)
+    let .Ok(pid) = started else {
+        if started is .Err(e) {
+            let _ = report_error(e)
+        }
+        std.sys.Fs.remove(binary) ?? ()
+        say(keeps_serving(state, "the new build could not start"))
+        return false
+    }
+    if !await_listening(state.log, from) {
+        Servers.stop(pid)
+        std.sys.Fs.remove(binary) ?? ()
+        forward_log(mut state)
+        say(keeps_serving(state, "the new build did not start listening within 30 s"))
+        return false
+    }
+    if state.server is .Some(old) {
+        Servers.stop(old.pid)
+        std.sys.Fs.remove(old.binary) ?? ()
+    }
+    state.server = .Some(Running { pid: pid, binary: binary.clone() })
+    forward_log(mut state)
+    say("dev: build ${state.generation} serves on port ${state.port}")
+    true
+}
+
+/// The log's size, or 0 when it cannot be read.
+priv fn log_size(log: str) -> u64 needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(log)
+    match st {
+        .Ok(s) => s.len,
+        .Err(_) => 0,
+    }
+}
+
+/// Whether the log, from byte `from`, gets a whole `vein.web.serve` `listening` line within
+/// `DEV_LISTEN_BUDGET_NS`, read every `DEV_LISTEN_POLL_NS`.
+priv fn await_listening(log: str, from: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(DEV_LISTEN_BUDGET_NS)
+    loop {
+        if holds_listening(read_log(log, from, DEV_LOG_CHUNK)) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: DEV_LISTEN_POLL_NS.to_i64() })
+    }
+}
+
+/// Whether `text` holds a whole line (ended by a line feed) with `vein.web.serve` and
+/// `listening` (contracts 24, text or JSON format).
+priv fn holds_listening(text: str) -> bool {
+    let lines = text.split("\n")
+    let whole = lines.len().saturating_sub(1)
+    for i in 0..whole {
+        let line = lines.get_cloned(i) ?? ""
+        if line.contains("vein.web.serve") && line.contains("listening") {
+            return true
+        }
+    }
+    false
+}
+
+/// At most `max` bytes of the log from byte `at`, as text (bytes that are not UTF-8 replaced);
+/// "" when it cannot be read.
+priv fn read_log(log: str, at: u64, max: u64) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(log, .Read) catch { std.sys.IoError { .. } => return "" }
+    let into = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, at, max, mut into)
+    std.sys.Fs.close(fd) ?? ()
+    if read.is_err() {
+        return ""
+    }
+    into.into_str_lossy()
+}
+
+/// Passes the log bytes not yet passed on to standard error (at most `DEV_LOG_CHUNK` a call).
+priv fn forward_log(mut state: DevState) needs { std.sys.Fs, std.sys.Stdio } {
+    let size = log_size(state.log)
+    if size <= state.log_at {
+        return
+    }
+    let fd = std.sys.Fs.open(state.log, .Read) catch { std.sys.IoError { .. } => return }
+    let into = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(fd, state.log_at, std.num.min(size - state.log_at, DEV_LOG_CHUNK), mut into)
+    std.sys.Fs.close(fd) ?? ()
+    let .Ok(n) = read else { return }
+    state.log_at = state.log_at.saturating_add(n)
+    let written = try std.sys.Stdio.write_err_bytes(into.view_of())
+    let _ = written
+}

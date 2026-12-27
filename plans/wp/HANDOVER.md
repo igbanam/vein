@@ -104,3 +104,40 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
 - Final review in two parts on the most capable model (A security, B the rest): both "With fixes", 0 Critical, no gate bypass found. Exit fix wave: code part (W2D-5: `vein.template` exposes its tags and the scan uses them; minors) and docs part (these records, design/contracts/site/README).
 - Wave 3 plan approved by the owner (2026-12-26); it starts after wave 2 is done.
 - Waiting for the owner (STATE item 11): merge `wave-2d`, tag `v0.3.0` on the merge, push, published acceptance with 0.0.23 first on PATH, build `vein` from the README recipe.
+
+## 2026-12-26 — v0.3.0 released; wave 3 opens
+
+- Owner: "Yes, release and start wave 3". `wave-2d` merged into `release` at e0cd314 (tree identical to the verified 57650e7); `v0.3.0` tagged on it and pushed. Published acceptance from GitHub 17/17 on 0.0.23; the README recipe built `vein 0.3.0`. STATE item 11 DONE.
+- Trunk `wave-3` cut from `release` at e0cd314 in `../vein.worktrees/wave-3`. Plan: `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (approved 2026-12-26). Next: pre-flight scan rulings, then Task 1 (spikes S12/S13, seams, documents, briefs).
+
+## 2026-12-26 — wave 3 Task 1 (open the wave)
+
+- Pre-flight scan done; lead rulings PF-0..PF-28 written into the plan header (they override task text). Task 1 cut into 1a, 1b, 1c (T1-split).
+- 1a (merged 866fb5a): spike S12 PASS (22/22 recorded runs; the server tick reads and writes an adopted WebSocket without stalling the reactor) — WebSocket channels stay in v1, W3-31 not applied, Task 13 runs and applies W3-17/W3-28. Probe S13 PASS (nested `sql.Db` provide) — the outbox relay stays. Step 5 probes recorded; finding: `std.sys.Command` looks a bare name up on the parent's `PATH` (ruling W3-19a: `Previewer.Tools` resolves absolute paths itself).
+- 1b (merged 91af453): seams of W3-1..32 (less W3-17/W3-28) as pending stubs; `tick_ms`, `health_path`, kernel arms, `VEIN_VERSION` 0.4.0, `vein-check` rules (raw strings, `.js` allow-list, `JsStyle`, `JsProtocol`, `ScriptOwner`) real. check ok, lint 0, 3003/3003, pending 63, gate 8 17/17.
+- 1c (documents): ledger `## Wave 3 (lead)`; design, contracts and work-packages for wave 3 as built; STATE, STATUS (wave 3 rows with the parts of W3-2), `wp_map.yml` (per-file script owners, hand-over notes), COMMON "Wave 3 conventions"; `http.ConnId` added to `symbols()`, the inventory and the 0.0.23 baseline; the seventeen briefs (1c-briefs).
+- Next: fan-out per the plan's schedule — Task 2 (WP-34a), Task 3 (WP-31), Task 6 (WP-35) first; at most three strong sessions.
+
+## 2026-12-26 — wave 3 Task 20 (adapter layers in their own namespaces)
+
+- Finding (spike S14): Blood 0.0.23 refuses, in a fetched package, any declaration outside `<pkg>`/`<pkg>.*`; workspace builds and gate 8 never saw it, so the six adapter layers were unusable from fetching apps. Owner decision F4: each layer is named after its service inside the adapter's own namespace (`vein.cache.db.Store`, `vein.cache.redis.Store`, `vein.mail.smtp.Delivery`, `vein.storage.s3.Blobs`, `vein.cable.pg.PubSub`, `vein.cable.redis.PubSub`); AGENTS.md amended.
+- Task 20 merged into `wave-3` at 7abc38a (review Approved, no fix round; all 4,519, gate 8 21/21). New `vein check` rule `ForeignNamespace`; gate 8 fetch smoke (steps 4–6); the mailer stopgap is gone. Ledger "Task 20" has the detail and the hand-offs (Task 16: `mail.smtp.*` config keys; Task 18: P48 symbols and doc sweep; lead: `blobs.blood:15` doc text after Task 19).
+
+## 2026-12-27 — wave 3 built and reviewed; waiting for the owner checkpoint
+
+- The final whole-branch review (five parts on fable, base e0cd314, head 7129930) found 25 Important, 0 Critical, all "With fixes". The fix wave ran on disjoint file sets: FW-cable (per-message cursors, fair and bounded pump, confirmed stream on `Incoming`, the script reopens on a token change), FW-storage (PDF analysis bounded, failed stills recorded with a one-hour timeout expiry, upload-memory docs), FW-web (`vein.web.guard`, the upload cap, PostgreSQL cable, `vein ci` arrays, `builder.context`, `Edit.optional`, seeding with the key ring), FW-data (docs for the job, record and cache packages), FW-examples (`examples/blog` brought onto all of it; sign-in required for writes) and FW-notes (this part: release notes rewritten as ordered upgrade steps with Known limits, contracts and design, manual checks, ledger "Final review and fix wave — 2026-12-27", STATUS WP-FINAL, STATE item 14, P48 tail). Trunk `wave-3` was red by design at e143514 (the example's script checksums) until FW-examples merged; a scoped re-review of the whole fix wave comes next.
+- Waiting for the owner (STATE item 14): run `plans/wp/manual-checks-0.4.0.md`; merge `wave-3` into `release` (`--no-ff`); tag `v0.4.0` on the merge; push; published acceptance with 0.0.23 first on PATH; build `vein` from the README recipe. Blood 0.0.24 is out: release on 0.0.23, then an upgrade wave. Known limits (release notes): upload bodies in memory, `trusted_proxies` unmatched, no clean-up of unattached blobs, PostgreSQL and MinIO unrun, unrevocable stream names.
+
+## 2026-12-27 — owner checkpoint fixes (WP-STOP)
+
+- The owner's manual checks found two things: step 0.2 of the checklist overwrote `examples/blog` with `vein new --force` (fixed in the checklist at 08f86c0; not a product defect), and Ctrl-C looked like a hang (the drain waits up to 5 s for a browser's spare sockets, in silence). WP-STOP (`w3/stop`): `serve`, the worker parent, `jobs work`, `jobs schedule` and `jobs relay` log `stopping` with the signal, and `serve` logs `stopped` with `drain_ms`. Stop-2 (a second Ctrl-C stops at once) did not ship: upstream reads no signal while draining (`plans/upstream.md`). Docs updated: contracts 12/18/log table, design 9.17, release notes, manual check 13. Parked: `vein dev` exits while its server drains unseen (WP-43). Ledger "Owner checkpoint fixes".
+
+## 2026-12-27 — owner checkpoint fixes (WP-DRAIN, MinIO attempt)
+
+- The owner answered "yes to all" to the five open items. WP-DRAIN (`w3/drain`, note `plans/wp/WP-DRAIN.md`): the drain is a setting, `web.drain_ms` (default 5000, at most ten minutes), in generated apps (full and `--api`) and the example; they set 1000 in `[development]`, so a stop with a browser open takes about a second; production and `drain_timeout: 5` are unchanged. Real runs: development 1.01 s, production 5.01 s. Docs: contracts 12/22, design 9.17, release notes (what's new, upgrade step 8, known limits), manual check 13 (now `up to 1 s`). The MinIO run was allowed and blocked (`quay.io/minio/minio` answers 401; nothing substituted; the runner is in `plans/wp/WP-33.md`); owner decision open (STATE §6 item 12). The release waits for the owner to say the manual checks are done. Ledger "Owner checkpoint fixes".
+
+## 2026-12-27 — the real S3 run; release candidate; the owner's go-ahead
+
+- The owner: the manual checks are done, and MinIO may be used. The S3 run went against MinIO built from source (`github.com/minio/minio` at `7aac2a2c5b7c`, `CGO_ENABLED=0`, loopback, ruling minio-5): checks 1 to 8 pass, no defect, no code change; the runner and the steps to repeat it are in `plans/wp/WP-33.md`. STATE §6 item 12 is DONE. AWS S3 itself is unverified (release notes, known limits).
+- Release candidate: `wave-3` at a1e3c18 is verified green with the head pinned (5459/5459, the example's 210/210, lint 0, pending 0, probes, fuzz for gen and apps, scrubbed release 2680 passed with 60 fuzz tests refused, gate 8 26/26). The commits after it change documents only; the lead re-runs check, lint, `vein_check` and the S3 package's tests on the final head.
+- Next, by the lead on the owner's go-ahead (STATE §6 item 14): merge `wave-3` into `release` (`--no-ff`), tag `v0.4.0` on that merge commit, push the branch and the tag, run the published acceptance, build `vein` from the README recipe. Then the Blood 0.0.24 upgrade wave.

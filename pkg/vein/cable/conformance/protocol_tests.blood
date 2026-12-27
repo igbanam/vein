@@ -1,0 +1,146 @@
+namespace vein.cable
+
+// The cable wire protocol v1 as data (W3-28, W3-30 (1)): what a client sends in one tick, and
+// every frame the server answers in that tick, run through the real pump (`pump_wire` over
+// `Wire.Script`, `Sockets.Memory`, `PubSub.Memory`) with the test channels of
+// `sockets_tests.blood` (`Chat` broadcasts on `chat`, `Echo` replies, `Shut` closes, any other
+// channel is rejected). A close frame reads `<close CODE>`. The welcome and the ping, which the
+// server sends unasked, are the two tests after the table.
+
+/// One row: the client's frames, and the server's answer.
+priv struct ProtocolRow {
+    sent: Vec<str>
+    answered: Vec<str>
+}
+
+priv fn protocol_rows() -> Vec<ProtocolRow> {
+    [
+        // subscribe: confirmed, rejected by the channel, rejected for a reused id.
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\",\"params\":{}}"],
+            answered: ["{\"op\":\"confirm\",\"id\":\"s1\"}"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Nope\",\"params\":{\"room\":1}}"],
+            answered: ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"unknown channel\"}"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Echo\"}", "{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}"],
+            answered: ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"duplicate id\"}", "{\"op\":\"confirm\",\"id\":\"s1\"}"],
+        },
+        // message: a reply, a broadcast back to the sender's subscription.
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Echo\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"n\":1}}"],
+            answered: ["{\"op\":\"confirm\",\"id\":\"s1\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"n\":1}}"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"hi\"}}"],
+            answered: ["{\"op\":\"confirm\",\"id\":\"s1\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{\"text\":\"hi\"}}"],
+        },
+        // a message on a subscription the channel rejected, or never made, goes nowhere.
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Nope\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{}}"],
+            answered: ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"unknown channel\"}"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"message\",\"id\":\"zz\",\"data\":{}}"],
+            answered: [],
+        },
+        // unsubscribe: later messages on the id go nowhere; an unknown id is ignored.
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Echo\"}", "{\"op\":\"unsubscribe\",\"id\":\"s1\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{}}"],
+            answered: ["{\"op\":\"confirm\",\"id\":\"s1\"}"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"unsubscribe\",\"id\":\"zz\"}"],
+            answered: [],
+        },
+        // pong: nothing back.
+        ProtocolRow {
+            sent: ["{\"op\":\"pong\"}"],
+            answered: [],
+        },
+        // a channel's close: close with reconnect false, then the close frame.
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Shut\"}", "{\"op\":\"message\",\"id\":\"s1\",\"data\":{}}"],
+            answered: ["{\"op\":\"confirm\",\"id\":\"s1\"}", "{\"op\":\"close\",\"reason\":\"bye\",\"reconnect\":false}", "<close 1000>"],
+        },
+        // an unknown op, a server op from the client: close 1003.
+        ProtocolRow {
+            sent: ["{\"op\":\"shout\"}"],
+            answered: ["<close 1003>"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"ping\"}"],
+            answered: ["<close 1003>"],
+        },
+        // invalid frames: close 1007.
+        ProtocolRow {
+            sent: ["not json"],
+            answered: ["<close 1007>"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"bad id\",\"channel\":\"Chat\"}"],
+            answered: ["<close 1007>"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"9Chat\"}"],
+            answered: ["<close 1007>"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"message\",\"id\":\"s1\"}"],
+            answered: ["<close 1007>"],
+        },
+        ProtocolRow {
+            sent: ["{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\",\"params\":\"x\"}"],
+            answered: ["<close 1007>"],
+        },
+        // nothing after a close is read.
+        ProtocolRow {
+            sent: ["{\"op\":\"shout\"}", "{\"op\":\"subscribe\",\"id\":\"s1\",\"channel\":\"Chat\"}"],
+            answered: ["<close 1003>"],
+        },
+    ]
+}
+
+/// The frames the server answers `sent` with, on a fresh socket whose welcome was read.
+priv fn answered_to(sent: Vec<str>) -> Vec<str> needs { Sockets, PubSub, Wire, Script, std.sys.Clock, std.Log } {
+    let c = Cursors.new()
+    let _ = Sockets.adopt(http.ConnId { slot: 5, gen: 1 }, 5, [])
+    tick(mut c)
+    let _ = server_frames(5)
+    for text in sent { send_text(5, text) }
+    tick(mut c)
+    server_frames(5)
+}
+
+test "every client frame of the wire protocol gets the server's answer in the table" {
+    let wrong: Vec<str> = []
+    for row in protocol_rows() {
+        provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+            let got = answered_to(row.sent)
+            if got != row.answered { wrong.push("${row.sent.get_cloned(0) ?? ""} -> ${std.text.join(got, " | ")}") }
+        }
+    }
+    assert wrong.is_empty()
+}
+
+test "the server's first frame on a socket is the welcome" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let _ = Sockets.adopt(http.ConnId { slot: 5, gen: 1 }, 5, [])
+        tick(mut Cursors.new())
+        assert server_frames(5) == ["{\"op\":\"welcome\"}"]
+    }
+}
+
+test "the server pings a socket every 3 seconds" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = Sockets.adopt(http.ConnId { slot: 5, gen: 1 }, 5, [])
+        tick(mut c)
+        let _ = server_frames(5)
+        later(3_000)
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"ping\"}"]
+    }
+}

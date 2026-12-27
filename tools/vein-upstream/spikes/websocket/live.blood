@@ -1,0 +1,189 @@
+// S12: the root exchange upgrades `/ws` (as spike S4's `Live.Root`) and hands the detached
+// descriptor to `Sockets`, a layer that both the root and the server tick need. The tick, every
+// 50 ms, switches each adopted descriptor to non-blocking, reads what is there with
+// `std.sys.Net.recv_upto` without waiting, decodes masked frames with `http.ws_decode_frame`,
+// echoes text frames unmasked with `http.ws_encode_frame`, and answers a close with a close.
+// Every tick records its timestamp and how long its body ran, so a stall shows as a gap.
+namespace websocket_spike
+
+priv const UP_ROUTE: u32 = 1
+priv const WS_ROUTE: u32 = 2
+priv const MAX_PAYLOAD: u64 = 65_536
+priv const READ_CHUNK: u64 = 4096
+
+/// One adopted socket. `raw` is the descriptor the tick rebuilds an `std.os.Fd` around for each
+/// call and gives back afterwards; `rx` holds bytes read but not yet decoded.
+priv struct Conn { raw: i32, rx: Vec<u8>, nonblocking: bool }
+
+/// What the tick saw over a run. Times in milliseconds come from the tick's `now_ms`; the tick
+/// body's own duration is measured with `std.perf.now_ns`.
+@derive(Copy)
+pub struct Stats {
+    pub ticks: u64 = 0,
+    pub max_gap_ms: u64 = 0,
+    pub max_body_us: u64 = 0,
+    pub adopted: u64 = 0,
+    pub echoes: u64 = 0,
+    pub closes: u64 = 0,
+    pub would_block: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+/// The sockets the root adopted and the tick services.
+pub service Sockets {
+    fn adopt(raw: i32, buffered: Vec<u8>)
+    fn service(now_ms: u64)
+    fn stats() -> Stats
+}
+
+pub layer Sockets.Live: Sockets needs { std.sys.Net } {
+    let conns: std.sync.Shared<std.sync.Mutex<Vec<Conn>>> = std.sync.Shared.new_mutex([])
+    let totals: std.sync.Shared<std.sync.Mutex<Stats>> = std.sync.Shared.new_mutex(Stats {})
+    let last_ms: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn adopt(raw: i32, buffered: Vec<u8>) {
+        std.sync.Shared.with_mutex(conns, { list => list.push(Conn { raw, rx: buffered.clone(), nonblocking: false }) })
+        std.sync.Shared.with_mutex(totals, { s => s.adopted = s.adopted + 1 })
+    }
+
+    fn service(now_ms: u64) {
+        let started = std.perf.now_ns()
+        let previous = last_ms.swap(now_ms, std.sync.Ordering.AcqRel)
+        let counts = Stats {}
+        std.sync.Shared.with_mutex(conns, { list =>
+            let taken: Vec<Conn> = std.mem.replace(mut list, [])
+            for c in taken {
+                if step(c.clone(), mut counts) is .Some(kept) { list.push(kept) }
+            }
+        })
+        let body_us = (std.perf.now_ns() - started) / 1000
+        std.sync.Shared.with_mutex(totals, { s =>
+            s.ticks = s.ticks + 1
+            if previous > 0 && now_ms > previous && now_ms - previous > s.max_gap_ms { s.max_gap_ms = now_ms - previous }
+            if body_us > s.max_body_us { s.max_body_us = body_us }
+            s.echoes = s.echoes + counts.echoes
+            s.closes = s.closes + counts.closes
+            s.would_block = s.would_block + counts.would_block
+            s.errors = s.errors + counts.errors
+        })
+    }
+
+    fn stats() -> Stats {
+        std.sync.Shared.with_mutex(totals, { s => s })
+    }
+}
+
+/// Services one socket for one tick: one read without waiting, then every whole frame. Answers
+/// the socket to keep, or `None` once it is closed.
+priv fn step(move c: Conn, mut counts: Stats) -> Option<Conn> needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw)
+    if !c.nonblocking {
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { counts.errors = counts.errors + 1 }
+        c.nonblocking = true
+    }
+    let buf = std.bytes.Bytes.new()
+    let got = try { std.sys.Net.recv_upto(fd, mut buf, READ_CHUNK)? }
+    let read: i64 = match got {
+        .Ok(n) => n.to_i64(),
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => -1,
+        .Err(_) => -2,
+    }
+    if read == -1 { counts.would_block = counts.would_block + 1 }
+    if read == -2 || read == 0 {
+        if read == -2 { counts.errors = counts.errors + 1 }
+        std.sys.Net.close(move fd) ?? ()
+        return .None
+    }
+    for b in buf.view_of() { c.rx.push(b) }
+    loop {
+        match http.ws_decode_frame(c.rx, MAX_PAYLOAD) {
+            .Incomplete => break,
+            .Frame { frame, consumed } => {
+                c.rx = [c.rx[i] for i in consumed..c.rx.len()]
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, frame.payload, .None)
+                    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { counts.errors = counts.errors + 1 }
+                    counts.echoes = counts.echoes + 1
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    let out = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None)
+                    std.sys.Net.send(fd, out.view_of()) ?? ()
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let out = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload, .None)
+                    if (try std.sys.Net.send(fd, out.view_of())) is .Ok(_) {
+                        counts.closes = counts.closes + 1
+                    } else {
+                        counts.errors = counts.errors + 1
+                    }
+                    std.sys.Net.close(move fd) ?? ()
+                    return .None
+                }
+            },
+            .TooLarge { .. } | .Malformed => {
+                counts.errors = counts.errors + 1
+                std.sys.Net.close(move fd) ?? ()
+                return .None
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    .Some(c)
+}
+
+/// The root: `GET /up` answered inline, `GET /ws` upgraded and handed to `Sockets`.
+pub layer Spike.Root: http.Exchange needs { Sockets } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/up", UP_ROUTE)?
+        b.add(.Get, "/ws", WS_ROUTE, http.RoutePolicy { route_kind: .Upgrade })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == WS_ROUTE {
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            let head: Option<http.ResponseHead> = try {
+                http.ResponseHead.new(101)
+                    .with_header("Upgrade", "websocket")?
+                    .with_header("Connection", "Upgrade")?
+                    .with_header("Sec-WebSocket-Accept", http.websocket_accept_key(key))?
+            }
+            return match head {
+                .Some(h) => http.Outcome.Upgrade { head: h },
+                .None => http.Outcome.Reply(http.Response.status(400)),
+            }
+        }
+        if meta.route_id == UP_ROUTE { return http.Outcome.Reply(http.Response.text(200, "up")) }
+        http.Outcome.Reply(http.Response.status(404))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, buffered) = detached.into_fd()
+        let early: Vec<u8> = [b for b in buffered.view_of()]
+        Sockets.adopt(std.os.into_raw(move fd), early)
+        .None
+    }
+}
+
+/// The server tick: services the sockets, and stops the server `limit_ms` after its first tick.
+pub layer Spike.Tick(limit_ms: u64): http.Ticker needs { Sockets } {
+    let first: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Sockets.service(now_ms)
+        let at = first.load(std.sync.Ordering.Acquire)
+        if at == 0 {
+            first.store(now_ms + 1, std.sync.Ordering.Release)
+            return .Continue
+        }
+        if now_ms + 1 >= at + limit_ms { .Stop } else { .Continue }
+    }
+}
+
+/// Serves the root on `listener` with the tick every 50 ms until `Spike.Tick` stops it.
+pub fn serve(listener: std.os.Fd) -> Option<()>
+    needs { http.Exchange, http.Ticker, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        provide { http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(50) })?
+        }
+    }
+}

@@ -1,0 +1,112 @@
+namespace vein.record
+
+// One stored article, id 1.
+priv fn signed_article() -> Article needs { sql.Db, std.sys.Clock } fails { Error } {
+    sql.exec_script(Article.create_table_sql(.Sqlite)) catch { e => fail Error.Database(e) }
+    create<Article, ArticleDraft>(ArticleDraft { title: "Hello", slug: "hello", views: 0 })?
+}
+
+// A stamp with id `id`, never stored: only its model name and id matter to `signed_id`.
+priv fn signed_stamp(id: i64) -> Stamp {
+    Stamp { id, label: "a", created_at: Time { ns: 0 }, updated_at: Time { ns: 0 }, lock_version: 0 }
+}
+
+test "a signed id names its row" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let token = signed_id(a, "share")
+        let found: Article = require_signed(token, "share")?
+        assert found == a
+    }
+}
+
+test "a signed id for another purpose is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let token = signed_id(a, "share")
+        assert (try require_signed<Article>(token, "unsubscribe")).err() is .Some(.NotFound)
+    }
+}
+
+test "a signed id for another model is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = signed_article()?
+        let token = signed_id(signed_stamp(1), "share")
+        assert (try require_signed<Article>(token, "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "a tampered signed id is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let token = signed_id(a, "share")
+        token.push("A")
+        assert (try require_signed<Article>(token, "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "text that is not a signed id is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = signed_article()?
+        assert (try require_signed<Article>("1", "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "an expired signed id is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 1_000_000_000 }
+        let token = signed_id(a, "share", vein.crypto.SignOptions { expires_at: .Some(until) })
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert (try require_signed<Article>(token, "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "a signed id before its expiry names its row" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 10_000_000_000 }
+        let token = signed_id(a, "share", vein.crypto.SignOptions { expires_at: .Some(until) })
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert require_signed<Article>(token, "share")?.id == a.id
+    }
+}
+
+test "a signed id of a deleted row is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let token = signed_id(a, "share")
+        destroy(a)?
+        assert (try require_signed<Article>(token, "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "a signed id carries the id as eight big-endian bytes under the model's purpose" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test } {
+        let token = signed_id(signed_stamp(258), "share")
+        assert vein.crypto.verify("vein.record.signed_id:stamp:share", token)? == [0, 0, 0, 0, 0, 0, 1, 2]
+    }
+}
+
+test "a negative id round-trips through its eight bytes" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test } {
+        let token = signed_id(signed_stamp(-2), "share")
+        assert vein.crypto.verify("vein.record.signed_id:stamp:share", token)? == [255, 255, 255, 255, 255, 255, 255, 254]
+    }
+}
+
+test "a signed payload that is not eight bytes is not found" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = signed_article()?
+        let token = vein.crypto.sign("vein.record.signed_id:article:share", [0, 0, 0, 0, 0, 0, 0, 0, 1])?
+        assert (try require_signed<Article>(token, "share")).err() is .Some(.NotFound)
+    }
+}
+
+test "a signed payload of eight bytes names the row with that id" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        let a = signed_article()?
+        let token = vein.crypto.sign("vein.record.signed_id:article:share", [0, 0, 0, 0, 0, 0, 0, 1])?
+        assert require_signed<Article>(token, "share")?.id == a.id
+    }
+}

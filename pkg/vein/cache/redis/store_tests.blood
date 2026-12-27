@@ -1,0 +1,546 @@
+namespace vein.cache.redis
+
+// `vein.cache.redis.Store`'s operations against `Wire.Script`: a scripted server that keeps every command
+// it receives (encoded to RESP and decoded back, as a server reads it) and answers scripted RESP
+// replies, decoded with `reply_limits` as `Wire.Live` decodes them (ruling P71, PF-21).
+
+/// One scripted reply.
+priv enum Reply {
+    /// The server answers these RESP bytes.
+    Resp(str)
+    /// The server answers these RESP bytes, which need not be text.
+    Raw(Vec<u8>)
+    /// The connection drops before the reply.
+    Drop
+}
+
+/// The scripted server's state.
+priv struct ScriptState {
+    priv replies: Vec<Reply>
+    priv next: u64
+    /// Connection attempts still to refuse.
+    priv refusals: u64
+    priv open: bool
+    priv connects: u64
+    /// Every command received, each as its RESP-decoded arguments.
+    priv sent: Vec<Vec<str>>
+    /// Commands that arrived after the script ran out.
+    priv unexpected: u64
+}
+
+/// The control surface of `Wire.Script`.
+priv service Wire.ScriptControl {
+    fn sent() -> Vec<Vec<str>>
+    fn connects() -> u64
+    fn unexpected() -> u64
+}
+
+/// A scripted server answering `replies` in order; its first `refusals` connection attempts
+/// fail. Each `provide` starts with no connection.
+priv layer Wire.Script(move replies: Vec<Reply>, refusals: u64): Wire, Wire.ScriptControl {
+    let state: Shared<Mutex<ScriptState>> = script_state(replies, refusals)
+
+    fn call(args: [redis.Arg]) -> redis.Value fails { redis.Error } {
+        let answered: Result<redis.Value, redis.Error> = state.with_mutex { s => script_call(mut s, args) }
+        match answered {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn sent() -> Vec<Vec<str>> {
+        state.with_mutex { s => s.sent.clone() }
+    }
+
+    fn connects() -> u64 {
+        state.with_mutex { s => s.connects }
+    }
+
+    fn unexpected() -> u64 {
+        state.with_mutex { s => s.unexpected }
+    }
+}
+
+/// A fresh scripted server: no connection yet, nothing received.
+priv fn script_state(move replies: Vec<Reply>, refusals: u64) -> Shared<Mutex<ScriptState>> {
+    Shared.new_mutex(ScriptState { replies, next: 0, refusals, open: false, connects: 0, sent: [], unexpected: 0 })
+}
+
+/// `args` as a server reads them: encoded to RESP, decoded back, each argument as text.
+priv fn received(args: [redis.Arg]) -> Vec<str> {
+    let out = std.bytes.Bytes.new()
+    redis.encode_cmd_args(mut out, args)
+    let decoded = try redis.decode_one(out.view_of())
+    let .Ok(.Some((value, _))) = decoded else { return ["<undecodable>"] }
+    let .Array(items) = value else { return ["<not an array>"] }
+    let words: Vec<str> = []
+    for item in items {
+        match item {
+            .Bulk(b) => words.push(std.text.from_utf8_lossy(b)),
+            _ => words.push("<not a bulk string>"),
+        }
+    }
+    words
+}
+
+/// One call to the scripted server.
+priv fn script_call(mut s: ScriptState, args: [redis.Arg]) -> Result<redis.Value, redis.Error> {
+    if !s.open {
+        s.connects += 1
+        if s.refusals > 0 {
+            s.refusals -= 1
+            return .Err(.Io("refused"))
+        }
+        s.open = true
+    }
+    s.sent.push(received(args))
+    let .Some(reply) = s.replies.get_cloned(s.next) else {
+        s.unexpected += 1
+        return .Err(.Timeout("no scripted reply"))
+    }
+    s.next += 1
+    match reply {
+        .Drop => {
+            s.open = false
+            .Err(.Io("dropped"))
+        },
+        .Resp(text) => script_decode(mut s, std.bytes.of_str(text)),
+        .Raw(bytes) => script_decode(mut s, bytes),
+    }
+}
+
+/// A scripted reply decoded as `Wire.Live` decodes one; bytes it refuses drop the connection.
+priv fn script_decode(mut s: ScriptState, bytes: [u8]) -> Result<redis.Value, redis.Error> {
+    match try redis.decode_one_with(bytes, reply_limits()) {
+        .Ok(.Some((v, _))) => .Ok(v),
+        .Ok(.None) => {
+            s.open = false
+            .Err(.Timeout("incomplete reply"))
+        },
+        .Err(e) => {
+            s.open = false
+            .Err(e)
+        },
+    }
+}
+
+/// `Store` over whatever `Wire` is provided, under `prefix`: the operations
+/// `vein.cache.redis.Store` runs over `Wire.Live`, here over `Wire.Script`.
+priv layer Scripted.Store(prefix: str): vein.cache.Store needs { Wire, std.Log } {
+    fn read(key: str) -> Option<Vec<u8>> { wire_read(prefix, key) }
+    fn write(key: str, value: [u8], ttl: Option<std.time.Duration>) { wire_write(prefix, key, value, ttl) }
+    fn remove(key: str) -> bool { wire_remove(prefix, key) }
+    fn increment(key: str, by: i64, ttl: Option<std.time.Duration>) -> i64 { wire_increment(prefix, key, by, ttl) }
+    fn clear() { wire_clear(prefix) }
+}
+
+/// A RESP bulk string.
+priv fn bulk(text: str) -> Reply {
+    .Resp("$$${text.len()}\r\n$text\r\n")
+}
+
+/// The RESP3 null.
+priv fn null() -> Reply {
+    .Resp("_\r\n")
+}
+
+/// A RESP integer.
+priv fn int(n: i64) -> Reply {
+    .Resp(":$n\r\n")
+}
+
+/// The `+OK` simple string.
+priv fn ok() -> Reply {
+    .Resp("+OK\r\n")
+}
+
+/// A `SCAN` reply of `cursor` and `keys`.
+priv fn scan(cursor: str, keys: [str]) -> Reply {
+    let text = "*2\r\n$$${cursor.len()}\r\n$cursor\r\n*${keys.len()}\r\n"
+    for k in keys { text.push("$$${k.len()}\r\n$k\r\n") }
+    .Resp(text)
+}
+
+/// The `EVAL` command `increment` sends for `key` (already prefixed).
+priv fn eval_of(key: str, by: str, ttl: str) -> Vec<str> {
+    ["EVAL", INCREMENT_SCRIPT, "1", key.clone(), by.clone(), ttl.clone()]
+}
+
+/// The commands a step of a guarantee sends under `prefix`, and the replies a server holding the
+/// guarantee answers them with.
+priv fn script_of(step: vein.cache.GuaranteeStep, prefix: str, mut replies: Vec<Reply>, mut commands: Vec<Vec<str>>) {
+    match step {
+        .Write { key, value, ttl } => {
+            let k = "$prefix$key"
+            match ttl {
+                .None => commands.push(["SET", k.clone(), value.clone()]),
+                .Some(d) => if d.ns <= 0 {
+                    commands.push(["DEL", k.clone()])
+                } else {
+                    commands.push(["SET", k.clone(), value.clone(), "PX", "${millis_of(d.ns)}"])
+                },
+            }
+            replies.push(if ttl is .Some(d) && d.ns <= 0 { int(1) } else { ok() })
+        },
+        .Read { key, expect } => {
+            commands.push(["GET", "$prefix$key"])
+            replies.push(match expect {
+                .Some(text) => bulk(text),
+                .None => null(),
+            })
+        },
+        .Increment { key, by, ttl, expect } => {
+            commands.push(eval_of("$prefix$key", "$by", ttl_arg(ttl)))
+            replies.push(bulk("$expect"))
+        },
+        .Remove { key, expect } => {
+            commands.push(["DEL", "$prefix$key"])
+            replies.push(int(if expect { 1 } else { 0 }))
+        },
+        .Clear => {
+            commands.push(["SCAN", "0", "MATCH", "${prefix}*", "COUNT", "500"])
+            replies.push(scan("0", []))
+        },
+    }
+}
+
+test "store.redis sends the pinned command for every step of every guarantee" {
+    for g in vein.cache.store_guarantees() {
+        let replies: Vec<Reply> = []
+        let expected: Vec<Vec<str>> = []
+        for step in g.steps { script_of(step, "app:", mut replies, mut expected) }
+        let (failures, sent) = provide { Wire.Script(replies, 0), std.Log.Null, Scripted.Store("app:") } {
+            (vein.cache.check_guarantee(g), Wire.ScriptControl.sent())
+        }
+        assert failures == []
+        assert sent == expected
+    }
+}
+
+test "the guarantee rows run on store.redis include the prefix row" {
+    let prefixed: u64 = 0
+    for g in vein.cache.store_guarantees() {
+        if g.prefixed { prefixed += 1 }
+    }
+    assert prefixed == 1
+}
+
+test "a write with a ttl sends set with px in milliseconds" {
+    let sent = provide { Wire.Script([ok()], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .Some(std.time.Duration { ns: 1_500_000_000 }))
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [["SET", "app:k", "v", "PX", "1500"]]
+}
+
+test "a ttl below one millisecond is rounded up to one" {
+    let sent = provide { Wire.Script([ok()], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .Some(std.time.Duration { ns: 1 }))
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [["SET", "app:k", "v", "PX", "1"]]
+}
+
+test "a write with no ttl sends a plain set" {
+    let sent = provide { Wire.Script([ok()], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .None)
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [["SET", "app:k", "v"]]
+}
+
+test "a write with a ttl of zero sends del" {
+    let sent = provide { Wire.Script([int(1)], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .Some(std.time.seconds(0)))
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [["DEL", "app:k"]]
+}
+
+test "a read of a resp2 null misses" {
+    let got = provide { Wire.Script([.Resp("$-1\r\n")], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.read("k")
+    }
+    assert got == .None
+}
+
+test "a read keeps every byte of the value" {
+    let got = provide { Wire.Script([.Raw([0x24, 0x34, 13, 10, 0, 255, 13, 10, 13, 10])], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.read("k")
+    }
+    assert got == .Some([0u8, 255, 13, 10])
+}
+
+test "an increment sends one eval of the fixed script" {
+    let sent = provide { Wire.Script([bulk("7")], 0), std.Log.Null, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.increment("hits", 5, .Some(std.time.seconds(60)))
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [eval_of("app:hits", "5", "60000")]
+}
+
+test "an increment with no ttl passes an empty ttl" {
+    let sent = provide { Wire.Script([bulk("5")], 0), std.Log.Null, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.increment("hits", 5, .None)
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [eval_of("app:hits", "5", "")]
+}
+
+test "an increment with a negative ttl passes a ttl of zero" {
+    let sent = provide { Wire.Script([bulk("5")], 0), std.Log.Null, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.increment("hits", 5, .Some(std.time.seconds(-3)))
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [eval_of("app:hits", "5", "0")]
+}
+
+test "an increment answers the count the script returns" {
+    let got = provide { Wire.Script([bulk("9223372036854775807")], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.increment("hits", 1, .None)
+    }
+    assert got == std.i64.MAX
+}
+
+test "an increment whose reply is not a count answers by" {
+    let got = provide { Wire.Script([bulk("abc")], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.increment("hits", 3, .None)
+    }
+    assert got == 3
+}
+
+test "an increment whose reply is a count past twenty bytes answers by" {
+    let got = provide { Wire.Script([bulk("000000000000000000001")], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.increment("hits", 3, .None)
+    }
+    assert got == 3
+}
+
+test "the increment script uses no command but get, set and incrby" {
+    let script = INCREMENT_SCRIPT
+    assert !script.contains("FLUSH")
+    assert !script.contains("KEYS ")
+}
+
+test "clear scans the prefix and deletes what it finds, round by round" {
+    let sent = provide { Wire.Script([scan("17", ["app:a", "app:b"]), int(2), scan("0", ["app:c"]), int(1)], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.clear()
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [
+        ["SCAN", "0", "MATCH", "app:*", "COUNT", "500"],
+        ["DEL", "app:a", "app:b"],
+        ["SCAN", "17", "MATCH", "app:*", "COUNT", "500"],
+        ["DEL", "app:c"],
+    ]
+}
+
+test "clear never sends flushdb or flushall" {
+    let sent = provide { Wire.Script([scan("0", ["app:a"]), int(1)], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.clear()
+        Wire.ScriptControl.sent()
+    }
+    for command in sent {
+        assert command[0] != "FLUSHDB" && command[0] != "FLUSHALL"
+    }
+}
+
+test "clear escapes the glob characters of the prefix" {
+    let sent = provide { Wire.Script([scan("0", [])], 0), std.Log.Null, Scripted.Store("a*b?[c]\\:") } {
+        vein.cache.Store.clear()
+        Wire.ScriptControl.sent()
+    }
+    assert sent == [["SCAN", "0", "MATCH", "a\\*b\\?\\[c\\]\\\\:*", "COUNT", "500"]]
+}
+
+test "clear deletes at most 500 keys per del" {
+    let keys: Vec<str> = []
+    for i in 0u64..501 { keys.push("app:$i") }
+    let sent = provide { Wire.Script([scan("0", keys), int(500), int(1)], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.clear()
+        Wire.ScriptControl.sent()
+    }
+    assert sent.len() == 3
+    assert sent[1].len() == 501
+    assert sent[2] == ["DEL", "app:500"]
+}
+
+test "clear stops at a scan reply of the wrong shape" {
+    let sent = provide { Wire.Script([int(3)], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.clear()
+        Wire.ScriptControl.sent()
+    }
+    assert sent.len() == 1
+}
+
+test "a dropped connection is reconnected once, by the next operation" {
+    let (first, second, connects) = provide { Wire.Script([ok(), .Drop, bulk("v")], 0), std.Log.Null, Scripted.Store("app:") } {
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .None)
+        let first = vein.cache.Store.read("k")
+        let second = vein.cache.Store.read("k")
+        (first, second, Wire.ScriptControl.connects())
+    }
+    assert first == .None
+    assert second == .Some(std.bytes.of_str("v"))
+    assert connects == 2
+}
+
+test "an operation is never retried after its connection drops" {
+    let sent = provide { Wire.Script([.Drop], 0), std.Log.Null, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.increment("hits", 1, .None)
+        Wire.ScriptControl.sent()
+    }
+    assert sent.len() == 1
+}
+
+test "a refused connection is tried once per operation" {
+    let (got, connects) = provide { Wire.Script([bulk("v")], 1), std.Log.Null, Scripted.Store("app:") } {
+        let first = vein.cache.Store.read("k")
+        let after_first = Wire.ScriptControl.connects()
+        let _ = vein.cache.Store.read("k")
+        (first, after_first)
+    }
+    assert got == .None
+    assert connects == 1
+}
+
+test "a server error reply keeps the connection" {
+    let connects = provide { Wire.Script([.Resp("-ERR boom\r\n"), bulk("v")], 0), std.Log.Null, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.read("k")
+        let _ = vein.cache.Store.read("k")
+        Wire.ScriptControl.connects()
+    }
+    assert connects == 1
+}
+
+test "with a failing server every read misses" {
+    let got = provide { Wire.Script([], 1), std.Log.Null, Scripted.Store("app:") } { vein.cache.Store.read("k") }
+    assert got == .None
+}
+
+test "with a failing server an increment answers by" {
+    let got = provide { Wire.Script([], 1), std.Log.Null, Scripted.Store("app:") } { vein.cache.Store.increment("k", 7, .None) }
+    assert got == 7
+}
+
+test "with a failing server remove answers false" {
+    let got = provide { Wire.Script([], 1), std.Log.Null, Scripted.Store("app:") } { vein.cache.Store.remove("k") }
+    assert !got
+}
+
+test "a backend failure logs a warning on vein.cache naming the operation and the kind" {
+    let lines = provide { Wire.Script([.Drop], 0), Kept.Log, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.increment("k", 1, .None)
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cache op=increment store=redis error=io"]
+}
+
+test "a server error is logged as a server error" {
+    let lines = provide { Wire.Script([.Resp("-WRONGTYPE nope\r\n")], 0), Kept.Log, Scripted.Store("app:") } {
+        let _ = vein.cache.Store.read("k")
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cache op=read store=redis error=server"]
+}
+
+test "a failure log never names the key, the value or the server's words" {
+    let lines = provide { Wire.Script([.Resp("-ERR secret-words\r\n")], 0), Kept.Log, Scripted.Store("app:") } {
+        vein.cache.Store.write("secret-key", std.bytes.of_str("secret-value"), .None)
+        record_lines()
+    }
+    for line in lines {
+        assert !line.contains("secret")
+    }
+}
+
+// `vein.cache.redis.Store` itself, with a URL `redis.Config.from_url` refuses: nothing is connected, so no
+// port is opened.
+
+test "store.redis with an unusable url misses and logs, naming no part of the url" {
+    let (got, lines) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, Kept.Log, vein.cache.redis.Store(Config { url: std.Redacted.new("redis://:hunter2@host:notaport") }) } {
+        (vein.cache.Store.read("k"), record_lines())
+    }
+    assert got == .None
+    assert lines == ["Level.Warn vein.cache op=read store=redis error=config"]
+}
+
+test "store.redis with an unusable url answers by from increment" {
+    let got = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Log.Null, vein.cache.redis.Store(Config { url: std.Redacted.new("not a url") }) } {
+        vein.cache.Store.increment("k", 4, .None)
+    }
+    assert got == 4
+}
+
+test "a usable url becomes a config with one-second limits" {
+    let c = target_of(Config {}) ?? redis.Config {}
+    assert c.connect_timeout_ms == 1_000
+    assert c.read_timeout_ms == 1_000
+    assert c.write_timeout_ms == 1_000
+    assert c.limits == reply_limits()
+}
+
+test "a url's password reaches the config" {
+    let c = target_of(Config { url: std.Redacted.new("redis://:hunter2@127.0.0.1:6380/2") }) ?? redis.Config {}
+    assert c.password == "hunter2"
+    assert c.port == 6380
+    assert c.db == 2
+}
+
+/// What `Kept.Log` kept: level, target and fields.
+priv struct CacheRecord {
+    priv level: std.log.Level
+    priv target: str
+    priv fields: Vec<(str, str)>
+}
+
+priv service Kept {
+    fn records() -> Vec<CacheRecord>
+}
+
+/// A log that keeps every record.
+priv layer Kept.Log: std.Log, Kept {
+    let kept: Shared<Mutex<Vec<CacheRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = CacheRecord { level, target: target.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<CacheRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// The records `Kept.Log` holds as `"<level> <target> k=v k=v"` lines.
+priv fn record_lines() -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for r in Kept.records() {
+        let line = "${std.text.show(r.level)} ${r.target}"
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}

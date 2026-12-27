@@ -1,0 +1,226 @@
+namespace vein.storage
+
+/// Keeps bytes in files under `root`: the key `abcd…` lives at `<root>/ab/cd/abcd…`.
+///
+/// Guarantees:
+/// - A key that is not 28 characters of `[a-z0-9]` answers `NotFound` before any file-system
+///   call, so no key reaches outside `root`.
+/// - `put` makes `<root>` (as the process's umask allows) and the two key folders with mode
+///   `0700`, writes a temporary file `<path>.<n>.tmp` it creates exclusively (mode `0600`) and
+///   renames it over `<path>`, so a reader sees the old bytes or the new ones, never a part, and
+///   two writes of one key at once (two `PUT`s of one disk-upload token) each write their own
+///   file: the last rename wins and the stored file is whole (ruling 31b-tmp). A failed write
+///   removes its temporary file and answers `Io`. The write is not flushed to stable storage (no
+///   `fsync`).
+/// - `get_range(key, from, to)` reads `from` to `to` inclusive, less at the end of the file;
+///   `to` before `from`, or 64 MiB or more, is `TooLarge`.
+/// - `remove` of a missing file succeeds; `url` answers `None`.
+/// - File-system failures answer `Io` (a missing file `NotFound`) and never carry a path.
+pub layer Blobs.Disk(root: str): Blobs needs { std.sys.Fs } {
+    /// The writes this layer has begun: each `put` numbers its temporary file from here.
+    let writes: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn put(key: str, data: [u8], content_type: str) fails { Error } {
+        let turn: u64 = writes.with_mutex { n =>
+            n += 1
+            n
+        }
+        disk_put(root, key, data, turn)?
+    }
+
+    fn get(key: str) -> Vec<u8> fails { Error } {
+        disk_get(root, key)?
+    }
+
+    fn get_range(key: str, from: u64, to: u64) -> Vec<u8> fails { Error } {
+        disk_get_range(root, key, from, to)?
+    }
+
+    fn remove(key: str) fails { Error } {
+        disk_remove(root, key)?
+    }
+
+    fn exists(key: str) -> bool fails { Error } {
+        disk_exists(root, key)?
+    }
+
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { Error } {
+        .None
+    }
+
+    /// No target of its own: `Files.disk_upload` receives the bytes (W3-29).
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<UploadTarget> fails { Error }
+    {
+        .None
+    }
+}
+
+/// `root` without its trailing `/`: empty for an empty root (the working directory).
+priv fn trimmed_root(root: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let end = root.len()
+    while end > 0 && root.byte(end - 1) == '/' {
+        end -= 1
+    }
+    for i in 0..end {
+        out.push_byte(root.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// The first folder `key` lives in: `<root>/<key[0..2]>`, for a key `is_key` accepts. A
+/// trailing `/` on `root` is dropped; an empty `root` is the working directory; `/` stays `/`.
+priv fn first_dir(root: str, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let base = trimmed_root(root)
+    out.push_str(base)
+    if !base.is_empty() || root.starts_with("/") {
+        out.push_str("/")
+    }
+    // `is_key` checked that the key is 28 ASCII bytes.
+    out.push_byte(key.byte(0))
+    out.push_byte(key.byte(1))
+    out.to_str() ?? ""
+}
+
+/// The folder `key` lives in: `<root>/<key[0..2]>/<key[2..4]>`, for a key `is_key` accepts.
+priv fn key_dir(root: str, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(first_dir(root, key))
+    out.push_str("/")
+    out.push_byte(key.byte(2))
+    out.push_byte(key.byte(3))
+    out.to_str() ?? ""
+}
+
+/// The mode of a blob file: read and write for its owner only.
+priv const FILE_MODE: u32 = 0o600
+
+/// The mode of a blob folder: its owner only.
+priv const DIR_MODE: u32 = 0o700
+
+/// Makes the folder `path` with `DIR_MODE`; one already there is fine.
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.create_dir_mode(path, DIR_MODE) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+        .Err(_) => fail .Io,
+    }
+}
+
+/// The file `key` lives in, for a key `is_key` accepts.
+priv fn key_path(root: str, key: str) -> str {
+    "${key_dir(root, key)}/$key"
+}
+
+/// The most temporary names one write tries before it answers `Io`.
+priv const TEMP_TRIES: u64 = 16
+
+/// Writes `data` as the file of `key` through a temporary file of its own (see `Blobs.Disk`).
+/// The temporary name is `<path>.<n>.tmp` for the first `n` from `turn` whose file does not
+/// exist yet, created exclusively, so two writers of one key (a direct upload's token sent
+/// twice at once, possibly from two processes) never share one temporary file; at most
+/// `TEMP_TRIES` names are tried. The `Blobs.Disk` seam has no random source, so `turn` is the
+/// layer's count of writes; the exclusive create is what keeps writers apart (ruling 31b-tmp).
+priv fn disk_put(root: str, key: str, data: [u8], turn: u64) needs { std.sys.Fs } fails { Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    let path = key_path(root, key)
+    let base = trimmed_root(root)
+    if !base.is_empty() {
+        std.sys.Fs.make_dir_all(base) catch { std.sys.IoError { .. } => fail .Io }
+    }
+    private_dir(first_dir(root, key))?
+    private_dir(key_dir(root, key))?
+    let tmp = ""
+    for i in 0..TEMP_TRIES {
+        let name = "$path.${turn.wrapping_add(i)}.tmp"
+        match try write_new_file(name, data) {
+            .Ok(_) => {
+                tmp = name
+                break
+            },
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(_) => {
+                // Best effort: a temporary file that cannot be removed stays beside the key's
+                // file (a later write never reuses its name); the write still answers `Io`.
+                let _ = file_removed(name)
+                fail .Io
+            },
+        }
+    }
+    if tmp.is_empty() {
+        fail .Io
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        let _ = file_removed(tmp)
+        fail .Io
+    }
+}
+
+/// Removes the file at `path`; answers whether that worked.
+priv fn file_removed(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+/// Writes `data` to a new file at `path` with `FILE_MODE`; a file already there is `Exists` and
+/// is left alone.
+priv fn write_new_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, FILE_MODE)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    written?
+    closed?
+}
+
+priv fn disk_get(root: str, key: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    std.sys.Fs.read(key_path(root, key)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { .. } => fail .Io,
+    }
+}
+
+priv fn disk_get_range(root: str, key: str, from: u64, to: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    if !is_readable_range(from, to) {
+        fail .TooLarge
+    }
+    let fd = std.sys.Fs.open(key_path(root, key), .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { .. } => fail .Io,
+    }
+    let into = std.bytes.Bytes.new()
+    // `is_readable_range` holds `to - from` under 64 MiB, so one more cannot overflow.
+    let read = try std.sys.Fs.read_at(fd, from, to - from + 1, mut into)
+    let closed = try std.sys.Fs.close(move fd)
+    if read.is_err() || closed.is_err() {
+        fail .Io
+    }
+    std.bytes.Bytes.into_vec(move into)
+}
+
+priv fn disk_remove(root: str, key: str) needs { std.sys.Fs } fails { Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    // A file already gone is removed.
+    match try std.sys.Fs.remove(key_path(root, key)) {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {},
+        .Err(_) => fail .Io,
+    }
+}
+
+priv fn disk_exists(root: str, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !is_key(key) {
+        fail .NotFound
+    }
+    std.sys.Fs.exists(key_path(root, key)) catch { std.sys.IoError { .. } => fail .Io }
+}

@@ -8,8 +8,77 @@ pub struct Recurring {
     pub options: Options
 }
 
-/// Push each task's job when its cron time comes, until signalled.
-// pending: WP-35
-pub fn schedule(tasks: [Recurring]) needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error } {
-    assert false
+/// How often the scheduler looks for due tasks, and how long it keeps failed jobs and its own
+/// run records before trimming them (ruling W3-10).
+@derive(Copy)
+pub struct ScheduleConfig {
+    pub poll: std.time.Duration = std.time.seconds(1)
+    /// 30 days.
+    pub failed_retention: std.time.Duration = std.time.seconds(2_592_000)
+    /// 7 days.
+    pub runs_retention: std.time.Duration = std.time.seconds(604_800)
 }
+
+/// Push each task's job when its cron time comes, until signalled. A fire time is pushed once
+/// across every scheduler sharing the database: the run is recorded in `vein_recurring_runs`
+/// (`task`, `fire_at`) before the push (ruling W3-10). Each pass also trims failed jobs and run
+/// records older than `config`'s retentions.
+///
+/// Exactly: times are UTC, from the scheduler's clock; fire times at or before the scheduler
+/// started are never pushed; fire times missed while no scheduler ran are not back-filled (one
+/// push, for the latest due time); a fire time is pushed at most once (its run row is committed
+/// before the push; a scheduler that stops between the two loses that fire time). The one
+/// exception: a push that fails after it committed (an unknown outcome, such as a lost answer)
+/// is treated as failed, its run row is removed and the fire time is pushed again, so that
+/// fire time can run twice. The first pass
+/// trims, then every hour. A pass runs every `config.poll` (at least 100 ms).
+///
+/// A failed pass does not end the loop (ruling 35-loop): a task whose run row or push failed is
+/// logged at `Warn` on `vein.job` (task and fire time, never the payload), its run row removed
+/// again, and the same scheduler retries it on its next poll while that fire time is still the
+/// latest due (a later due time replaces it: no back-fill); a failed trim is logged at `Warn` and
+/// retried on the next poll. Only `SIGTERM` or `SIGINT` ends the loop, after the pass in hand,
+/// with one `Info` record `stopping` (field `signal`) on `vein.job.schedule` when it is read. A
+/// cron that does not parse, or a signal watcher that cannot open, fails before the loop starts.
+/// Logs `vein.job.schedule` (`task`, `fire_at`, `outcome`).
+pub fn schedule(tasks: [Recurring], config: ScheduleConfig = ScheduleConfig {})
+    needs { Queue, sql.Db, std.sys.Clock, std.sys.Signals, std.Log } fails { Error }
+{
+    let plan = plan_of(tasks, std.sys.Clock.wall().ns)?
+    let watcher = match try std.sys.Signals.open([.Term, .Int]) {
+        .Ok(w) => w,
+        .Err(_) => fail .Failed { message: "cannot watch for signals" },
+    }
+    defer {
+        let _ = try std.sys.SignalWatcher.close(move watcher)
+    }
+    let poll = if config.poll.ns < MIN_POLL_NS { std.time.nanos(MIN_POLL_NS.to_u64()) } else { config.poll }
+    loop {
+        schedule_turn(mut plan, std.sys.Clock.wall().ns, config)
+        let stop = match try std.sys.Signals.try_recv(watcher) {
+            .Ok(.Some(signal)) => {
+                log_stopping("vein.job.schedule", signal)
+                true
+            },
+            .Ok(.None) => false,
+            .Err(_) => true,
+        }
+        if stop {
+            break
+        }
+        std.sys.Clock.sleep(poll)
+    }
+}
+
+/// One turn of the loop (ruling 35-loop): a pass whose task or trim failed has already logged it
+/// at `Warn` on `vein.job` and kept the plan where that task stood, so the turn goes on and the
+/// next poll retries it. Only a signal ends `schedule`.
+priv fn schedule_turn(mut plan: Plan, now_ns: i64, config: ScheduleConfig) needs { Queue, sql.Db, std.Log } {
+    match try schedule_pass(mut plan, now_ns, config) {
+        .Ok(_) => {},
+        .Err(_) => std.Log.log(.Debug, "vein.job.schedule", "pass failed; retried next poll", []),
+    }
+}
+
+/// The shortest wait between scheduler passes: 100 ms.
+priv const MIN_POLL_NS: i64 = 100000000

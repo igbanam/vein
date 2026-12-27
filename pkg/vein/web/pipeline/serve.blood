@@ -9,14 +9,18 @@ pub struct ServeOptions {
     /// Workers run in their own process groups: if the parent is killed with `SIGKILL` the
     /// workers keep running, so the supervisor (systemd with `KillMode=control-group`, a
     /// container) must own their cleanup.
-    /// macOS sends every new connection to one of them (ruling S4); whether Linux spreads them
-    /// is unmeasured on Linux (ruling P41, still open).
+    /// macOS sends every new connection to one of them (ruling S4); Linux spreads them (P41,
+    /// measured in a container: 200 new connections over 4 workers gave 38 to 59 each).
     pub workers: u64 = 1
     /// Set by a parent on each child it starts: this process is worker number `n`, binds with
     /// `SO_REUSEPORT` and starts nothing (ruling P81).
     pub worker: Option<u64> = .None
     /// The arguments a parent passes to each child, followed by `--worker <n>` (ruling P81).
     pub worker_args: Vec<str> = []
+    /// How often, in milliseconds, the server calls `http.Ticker.on_tick`; `.None` never calls it.
+    /// An app with live updates passes `.Some(100)`, so its `Site.Tick` pumps the cable into
+    /// `http.SseHub` (ruling W3-3).
+    pub tick_ms: Option<u64> = .None
 }
 
 /// Run the server for the provided root `http.Exchange`, honouring signals. An app without live
@@ -29,17 +33,30 @@ pub struct ServeOptions {
 /// address cannot be bound on this toolchain and fails `IoError` `Invalid`), logs the address on
 /// `vein.web.serve` at `Info` (`Warn` when `config.diagnostics` is on and the address is not
 /// loopback, ruling P70), and runs until `SIGTERM` or `SIGINT`, then stops accepting and drains
-/// for `config.drain`. With `config.force_tls` and no `config.trusted_proxies` it first logs a
+/// for `config.drain`. At that signal it logs `Info` `stopping: finishing open requests for up to
+/// 5 s` (the drain; just `stopping` with none) with `signal=SIGINT` or `SIGTERM`, and when the
+/// server has returned `Info` `stopped` with `drain_ms`, how long the stop took. `stopped` is
+/// logged only when the server returns cleanly: a run that fails passes its error on without it.
+/// The drain is
+/// upstream's: a connection that has sent no complete request counts as open, so with such a
+/// connection (browsers keep them) the stop takes the whole drain, and a second signal does not
+/// shorten it (no signal is read while draining). With `config.force_tls` and no `config.trusted_proxies` it first logs a
 /// `Warn` on `vein.web.serve`: no request can be seen as secure, so every one is redirected
-/// (ruling W2-31).
+/// (ruling W2-31). With `config.trusted_proxies` not empty and an address that is not loopback it
+/// first logs a `Warn` too: forwarded headers are trusted from every peer (P78; the list is not
+/// matched against the peer).
 ///
 /// With `workers` above 1 and no `worker` (ruling P81) the process binds nothing: it starts
 /// `workers` children, each this program with `options.worker_args` and `--worker <n>`, sharing
-/// its environment and output streams. `SIGTERM` or `SIGINT` is passed on to each child, and
-/// each is waited for. A failed wait for signals is treated as a stop request: it is logged
-/// once at `Error`, the children are stopped and `serve` fails with that error. A child that exits by itself is logged at `Error`; the others are then
-/// stopped and `serve` fails `IoError`: restarting is the supervisor's job. An empty
-/// `worker_args` is logged at `Warn` and served by this one process.
+/// its environment and output streams; each start is logged at `Info` with the worker's number
+/// and process id. `SIGTERM` or `SIGINT` is logged at `Info` (`stopping the workers`, with the
+/// signal) and passed on to each child, and each is waited for and
+/// logged at `Info` with its process id and exit status (`code 0`, `signal 15 (SIGTERM)`). A
+/// failed wait for signals is treated as a stop request: it is logged once at `Error`, the
+/// children are stopped and `serve` fails with that error. A child that exits by itself is
+/// logged at `Error` with its process id and exit status; the others are then stopped and
+/// `serve` fails `IoError` `Other { code: ESRCH }` ("No such process"): restarting is the
+/// supervisor's job. An empty `worker_args` is logged at `Warn` and served by this one process.
 pub fn serve(options: ServeOptions, config: Config)
     needs {
         http.Exchange, http.Ticker, http.SseHub,
@@ -47,9 +64,7 @@ pub fn serve(options: ServeOptions, config: Config)
     }
     fails { std.sys.IoError, http.RouteConflict }
 {
-    if tls_redirects_everything(config) {
-        std.Log.log(.Warn, SERVE_TARGET, "force_tls without trusted_proxies: every request is redirected; health probes must come through the proxy", [])
-    }
+    log_start_warnings(options, config)
     match serve_role(options) {
         .Server { reuseport } => run_server(options, config, reuseport)?
         .Alone => {
@@ -59,6 +74,22 @@ pub fn serve(options: ServeOptions, config: Config)
             run_server(options, config, false)?
         }
         .Parent => supervise(options)?
+    }
+}
+
+/// The warnings `serve` logs at start on `vein.web.serve`: forced TLS with no trusted proxy
+/// (ruling W2-31), and a non-empty `config.trusted_proxies` on an address that is not loopback
+/// (ruling 39-trusted-doc): the list is not matched against the peer (P78: upstream gives the app
+/// no peer address; CIDR matching is WP-43's), so forwarded headers are believed from every peer
+/// and only the proxy may reach the address.
+priv fn log_start_warnings(options: ServeOptions, config: Config) needs { std.Log } {
+    if tls_redirects_everything(config) {
+        std.Log.log(.Warn, SERVE_TARGET, "force_tls without trusted_proxies: every request but the health path is redirected", [])
+    }
+    if !config.trusted_proxies.is_empty() && !is_loopback(options.addr) {
+        std.Log.log(.Warn, SERVE_TARGET, "trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address", [
+            .Str("addr", options.addr),
+        ])
     }
 }
 
@@ -143,7 +174,9 @@ priv fn drain_ms(drain: std.time.Duration) -> u64 {
     drain.ns.to_u64() / 1_000_000
 }
 
-/// Bind and serve until `SIGTERM` or `SIGINT`, then drain.
+/// Bind and serve until `SIGTERM` or `SIGINT`, then drain. `stopped` is logged only when the run
+/// returns cleanly: a run that fails (a failed bind, a failed signal read, a route conflict)
+/// passes its error on without it.
 priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
     needs {
         http.Exchange, http.Ticker, http.SseHub,
@@ -155,12 +188,8 @@ priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
         std.Log.log(.Error, SERVE_TARGET, "the address is not an IPv4 address or localhost", [.Str("addr", options.addr)])
         fail std.sys.IoError { kind: .Invalid, path: options.addr.clone() }
     }
-    let server_config = http.ServerConfig {
-        addr: addr
-        port: options.port
-        reuseport: reuseport
-        drain_ms: drain_ms(config.drain)
-    }
+    let server_config = server_config_of(options, config, addr, reuseport)
+    let server_drain_ms = server_config.drain_ms
     let watcher = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move watcher) ?? () }
     let (server, handle) = http.BoundServer.bind(move server_config)?
@@ -171,25 +200,170 @@ priv fn run_server(options: ServeOptions, config: Config, reuseport: bool)
         .Uint("port", port.to_u64()),
         .Uint("worker", options.worker ?? 0),
     ])
-    provide { http.WorkerLane.None, http.PipeLane.None } {
-        http.BoundServer.run_on_signals(move server, watcher)?
+    provide { StopNotice.Signals(server_drain_ms) } {
+        provide { http.WorkerLane.None, http.PipeLane.None } {
+            http.BoundServer.run_on_signals(move server, watcher)?
+        }
+        log_stopped(StopNotice.since())
+    }
+}
+
+/// What `StopNotice.Signals` has seen.
+priv service StopNotice {
+    /// The monotonic time (`std.sys.Clock.now`) of the first stop signal; `None` before it.
+    fn since() -> Option<u64>
+}
+
+/// The signals a stopping server says so through (ruling stop-1): every operation goes to the
+/// provided `std.sys.Signals` and every answer is passed on unchanged. `try_recv` also notes what
+/// it read: the first signal that is not `SIGHUP` is logged at `Info` on `vein.web.serve`
+/// (`stopping_message(drain_ms)`, field `signal`). Nothing later is logged or acted on: the
+/// server reads no signal while it drains (upstream `http` 0.0.23), so a second `SIGINT` cannot
+/// cut the drain short.
+priv layer StopNotice.Signals(drain_ms: u64): std.sys.Signals, StopNotice
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+{
+    let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        read_keeping(first, w, drain_ms)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+
+    fn since() -> Option<u64> {
+        kept_since(first)
+    }
+}
+
+/// `StopNotice.Signals.try_recv` over the layer's shared state: read the kept time of the first
+/// stop signal, read one signal with `read_noting`, write the time back (so `kept_since`, and
+/// with it `stopped`'s `drain_ms`, sees the first stop signal) and answer what was read. A failed
+/// read writes nothing back.
+priv fn read_keeping(first: Shared<Mutex<Option<u64>>>, w: std.sys.SignalWatcher, drain_ms: u64) -> Option<std.sys.Signal>
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+    fails { std.sys.IoError }
+{
+    let since = kept_since(first)
+    let got = read_noting(mut since, w, drain_ms)?
+    first.with_mutex { f => f = since }
+    got
+}
+
+/// The time of the first stop signal that `read_keeping` kept in `first`; `None` before one.
+priv fn kept_since(first: Shared<Mutex<Option<u64>>>) -> Option<u64> {
+    first.with_mutex { f => f }
+}
+
+/// `StopNotice.Signals.try_recv`: read one signal from the provided `std.sys.Signals` and answer
+/// exactly what it answered, having noted it. `since` is the monotonic time of the first stop
+/// signal, set (and the record logged) when this read is that signal. A layer is private to its
+/// file, so the tests drive this function.
+priv fn read_noting(mut since: Option<u64>, w: std.sys.SignalWatcher, drain_ms: u64) -> Option<std.sys.Signal>
+    needs { std.sys.Signals, std.sys.Clock, std.Log }
+    fails { std.sys.IoError }
+{
+    let got = std.sys.Signals.try_recv(w)?
+    if got is .Some(signal) {
+        if is_first_stop(since is .Some(_), signal) {
+            since = .Some(std.sys.Clock.now())
+            std.Log.log(.Info, SERVE_TARGET, stopping_message(drain_ms), [.Str("signal", stop_signal_name(signal))])
+        }
+    }
+    got
+}
+
+/// Whether `signal`, read when the server is (`stopping`) or is not yet stopping, is the first
+/// stop signal. `SIGHUP` reloads the routes and is never one.
+priv fn is_first_stop(stopping: bool, signal: std.sys.Signal) -> bool {
+    !stopping && signal != .Hup
+}
+
+/// What a server says at its first stop signal: how long it may take (whole seconds, or
+/// milliseconds when the drain is not a whole number of seconds). With no drain it only says it
+/// is stopping.
+priv fn stopping_message(drain_ms: u64) -> str {
+    if drain_ms == 0 {
+        return "stopping"
+    }
+    let span = if drain_ms % 1_000 == 0 { "${drain_ms / 1_000} s" } else { "${drain_ms} ms" }
+    "stopping: finishing open requests for up to ${span}"
+}
+
+/// The name of a signal a server watches: `SIGINT`, `SIGTERM`, `SIGHUP`; `signal <n>` otherwise.
+priv fn stop_signal_name(signal: std.sys.Signal) -> str {
+    match signal {
+        .Int => "SIGINT"
+        .Term => "SIGTERM"
+        .Hup => "SIGHUP"
+        other => "signal ${other.number()}"
+    }
+}
+
+/// The `Info` record of a server that returned (ruling stop-3): `stopped`, with how long the stop
+/// took since its first stop signal (`since`, on the monotonic clock), in milliseconds; 0 when it
+/// returned without one.
+priv fn log_stopped(since: Option<u64>) needs { std.sys.Clock, std.Log } {
+    let now = std.sys.Clock.now()
+    std.Log.log(.Info, SERVE_TARGET, "stopped", [.Uint("drain_ms", now.saturating_sub(since ?? now) / 1_000_000)])
+}
+
+/// The server settings `serve` binds with: `addr` (from `bind_addr`), the port, port sharing,
+/// the drain time and the server tick of `options` (ruling W3-3).
+priv fn server_config_of(options: ServeOptions, config: Config, addr: u32, reuseport: bool) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: addr
+        port: options.port
+        reuseport: reuseport
+        drain_ms: drain_ms(config.drain)
+        tick_ms: options.tick_ms
     }
 }
 
 /// The parent of `options.workers` workers: start them, pass `SIGTERM` or `SIGINT` on, and stop
 /// them all when one exits by itself (then fail).
 priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Process, std.Log } fails { std.sys.IoError } {
+    provide { WorkerSignals.Live } {
+        supervise_workers(options)?
+    }
+}
+
+/// `supervise`, with the workers' signals sent through `WorkerSignals`. Each worker's process id
+/// is kept from the moment it starts: once its exit is read, `IoChild.pid` answers 0.
+priv fn supervise_workers(options: ServeOptions)
+    needs { WorkerSignals, std.sys.Signals, std.sys.Process, std.Log }
+    fails { std.sys.IoError }
+{
     let program = std.sys.Process.self_path()?
     let watcher = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move watcher) ?? () }
     let children = Vec.new_linear<std.sys.IoChild>()
+    let pids: Vec<u64> = []
     let started = try {
         for n in 1..options.workers + 1 {
-            children.push_linear(std.sys.spawn_io(worker_command(program, options.worker_args, n), inherited())?)
+            let child = std.sys.spawn_io(worker_command(program, options.worker_args, n), inherited())?
+            let pid = child.pid().to_u64()
+            pids.push(pid)
+            children.push_linear(move child)
+            std.Log.log(.Info, SERVE_TARGET, "worker started", [.Uint("worker", n), .Uint("pid", pid)])
         }
     }
     if started is .Err(e) {
-        stop_children(move children, std.sys.Signal.Term.number(), .None)
+        stop_children(move children, pids, std.sys.Signal.Term.number(), .None)
         std.Log.log(.Error, SERVE_TARGET, "a worker could not be started", [.Str("program", program)])
         fail e
     }
@@ -204,6 +378,7 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
             .Stop { failed } => {
                 if waited is .Ok(.Some(s)) {
                     signal = s
+                    log_stopping_workers(s)
                 }
                 if failed {
                     if waited is .Err(e) {
@@ -222,7 +397,7 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
             break
         }
     }
-    stop_children(move children, signal.number(), reaped)
+    stop_children(move children, pids, signal.number(), reaped)
     if wait_error is .Some(e) {
         std.Log.log(.Error, SERVE_TARGET, "waiting for signals failed; the workers were stopped", [
             .Str("program", program),
@@ -230,10 +405,46 @@ priv fn supervise(options: ServeOptions) needs { std.sys.Signals, std.sys.Proces
         fail e
     }
     if exited is .Some(exit) {
-        std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
-            .Str("exit", exit_text(exit)),
-        ])
-        fail std.sys.IoError { kind: .Other { code: 0 }, path: program.clone() }
+        log_worker_exit(reaped ?? 0, exit)
+        fail worker_gone(program)
+    }
+}
+
+/// The `Info` record of a parent that was asked to stop (ruling stop-4), logged before it passes
+/// `signal` on to its workers; each worker then logs its own `stopping` record.
+priv fn log_stopping_workers(signal: std.sys.Signal) needs { std.Log } {
+    std.Log.log(.Info, SERVE_TARGET, "stopping the workers", [.Str("signal", stop_signal_name(signal))])
+}
+
+/// The error `serve` fails with when a worker exited by itself: `No such process` (`ESRCH`), with
+/// the program as its path; the record before it names the worker's pid and exit status.
+priv fn worker_gone(program: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: std.os.ESRCH }, path: program.clone() }
+}
+
+/// The `Error` record of a worker that exited by itself: its pid and how it ended.
+priv fn log_worker_exit(pid: u64, exit: std.sys.Exit) needs { std.Log } {
+    std.Log.log(.Error, SERVE_TARGET, "a worker exited by itself; the others were stopped", [
+        .Uint("pid", pid),
+        .Str("exit", exit_text(exit)),
+    ])
+}
+
+/// The `Info` record of a worker the parent stopped: its pid and how it ended.
+priv fn log_worker_stopped(pid: u64, exit: std.sys.Exit) needs { std.Log } {
+    std.Log.log(.Info, SERVE_TARGET, "a worker stopped", [.Uint("pid", pid), .Str("exit", exit_text(exit))])
+}
+
+/// How the worker parent signals a worker (a test layer records instead).
+priv service WorkerSignals {
+    /// Sends `signal` to process `pid`.
+    fn send(pid: u64, signal: i32) fails { std.os.Errno }
+}
+
+/// The OS: `std.sys.Process.kill`.
+priv layer WorkerSignals.Live: WorkerSignals needs { std.sys.Process } {
+    fn send(pid: u64, signal: i32) fails { std.os.Errno } {
+        std.sys.Process.kill(pid, signal)?
     }
 }
 
@@ -315,35 +526,68 @@ priv fn reaped_pid(polled: Result<Option<std.sys.Exit>, std.sys.IoError>, pid: u
 }
 
 /// Send `signal` to every child except `reaped` (a child whose exit was already observed: its
-/// process id may belong to another process by now), then wait for each to exit. A signal that
-/// fails is logged at `Debug`; a wait that fails is logged.
-priv fn stop_children(move children: Vec<std.sys.IoChild>, signal: i32, reaped: Option<u64>) needs { std.sys.Process, std.Log } {
-    let signalled = Vec.new_linear<std.sys.IoChild>()
+/// process id may belong to another process by now), then wait for each to exit and log how it
+/// ended. `pids` are the children's process ids, in order, kept from when each started.
+priv fn stop_children(move children: Vec<std.sys.IoChild>, pids: Vec<u64>, signal: i32, reaped: Option<u64>)
+    needs { WorkerSignals, std.sys.Process, std.Log }
+{
+    signal_workers(pids, signal, reaped)
+    let i: u64 = 0
     for child in move children {
-        let pid = child.pid()
-        if reaped != .Some(pid.to_u64()) {
-            std.sys.Process.kill(pid.to_u64(), signal) catch {
-                std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid.to_u64())])
+        let pid = pids.get_cloned(i) ?? 0
+        i += 1
+        let exit = child.close_exit() catch {
+            std.sys.IoError { .. } => {
+                std.Log.log(.Warn, SERVE_TARGET, "a worker could not be waited for", [.Uint("pid", pid)])
+                continue
             }
         }
-        signalled.push_linear(move child)
-    }
-    for child in move signalled {
-        let pid = child.pid()
-        let _ = child.close_exit() catch {
-            std.sys.IoError { .. } => {
-                std.Log.log(.Warn, SERVE_TARGET, "a worker could not be waited for", [.Uint("pid", pid.to_u64())])
-                std.sys.Exit.Unknown
-            }
+        if reaped != .Some(pid) {
+            log_worker_stopped(pid, exit)
         }
     }
 }
 
-/// An exit status as text for the log: `code 1`, `signal 9` or `unknown`.
+/// Send `signal` to each of `pids` except `reaped` and 0 (never a process id: `kill(0)` signals
+/// the whole process group). A signal that fails is logged at `Debug` with the worker's pid.
+priv fn signal_workers(pids: [u64], signal: i32, reaped: Option<u64>) needs { WorkerSignals, std.Log } {
+    for pid in pids {
+        if pid == 0 || reaped == .Some(pid) {
+            continue
+        }
+        WorkerSignals.send(pid, signal) catch {
+            std.os.Errno { .. } => std.Log.log(.Debug, SERVE_TARGET, "a worker could not be signalled", [.Uint("pid", pid)])
+        }
+    }
+}
+
+/// An exit status as text for the log: `code 1`, `signal 15 (SIGTERM)` (the common signals are
+/// named), `signal 64` or `unknown`.
 priv fn exit_text(exit: std.sys.Exit) -> str {
     match exit {
         .Code { code } => "code ${code}"
-        .Signal { number } => "signal ${number}"
+        .Signal { number } => {
+            let name = signal_name(number)
+            if name.is_empty() { "signal ${number}" } else { "signal ${number} (${name})" }
+        }
         .Unknown => "unknown"
+    }
+}
+
+/// The name of signal `number` where it is the same on Linux and macOS; `""` otherwise.
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        4 => "SIGILL"
+        6 => "SIGABRT"
+        8 => "SIGFPE"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        14 => "SIGALRM"
+        15 => "SIGTERM"
+        _ => ""
     }
 }

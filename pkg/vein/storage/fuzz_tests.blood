@@ -1,0 +1,135 @@
+namespace vein.storage
+
+// The readers of untrusted input in `vein.storage`: the blob token, the filename segment, the
+// `Range` header, and the declared type of an upload. Each has a fuzz test and one large-input
+// test (PF-26); the token and filename large-input tests are in `blob_tests.blood` and
+// `files_tests.blood`.
+
+/// Text built from pieces that matter to paths and names: separators, dots, escapes, control
+/// bytes, quotes, and plain or arbitrary text.
+priv fn drawn_name(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 24)
+    for _ in 0..pieces {
+        let p = match t.uint_span(0, 14) {
+            0 => "/",
+            1 => ".",
+            2 => "..",
+            3 => "%2f",
+            4 => "%",
+            5 => "\\",
+            6 => "\u{0}",
+            7 => "\r\n",
+            8 => "\"",
+            9 => "é",
+            10 => " ",
+            11 => t.ascii(6),
+            12 => t.utf8(6),
+            _ => "a",
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Whether `name` holds no `/`, `\`, control byte or DEL, and is not empty or only dots.
+priv fn is_safe_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let only_dots = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b < 0x20 || b == 0x7F {
+            return false
+        }
+        if b != '.' {
+            only_dots = false
+        }
+    }
+    !only_dots
+}
+
+/// Whether every byte of `segment` is one of `[A-Za-z0-9._%-]`.
+priv fn is_segment_text(segment: str) -> bool {
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if !(is_segment_byte(b) || b == '%') {
+            return false
+        }
+    }
+    true
+}
+
+test "fuzz: a filename always gives a safe name and a segment of letters, digits and . _ % -" (seed: u64, mut t: std.Tape) {
+    let name = drawn_name(mut t)
+    assert is_safe_name(served_name(name))
+    assert is_segment_text(filename_segment(name))
+    assert !filename_segment(name).is_empty()
+}
+
+/// A `Range` header built from pieces that matter to the reader.
+priv fn drawn_range(mut t: std.Tape) -> str {
+    let out = ""
+    let pieces = t.uint_span(0, 12)
+    for _ in 0..pieces {
+        let p = match t.uint_span(0, 11) {
+            0 => "bytes=",
+            1 => "BYTES=",
+            2 => "-",
+            3 => ",",
+            4 => " ",
+            5 => "${t.uint_span(0, 40)}",
+            6 => "18446744073709551615",
+            7 => "99999999999999999999",
+            8 => t.ascii(4),
+            9 => t.utf8(4),
+            _ => "0",
+        }
+        out.push(p)
+    }
+    out
+}
+
+test "fuzz: a Range header never traps and a part lies inside the file" (seed: u64, mut t: std.Tape) {
+    let header = drawn_range(mut t)
+    let size = t.uint_span(0, 64)
+    let inside = match wanted_range(.Some(header), .None, "\"e\"", size) {
+        .Part { from, to } => from <= to && to < size,
+        _ => true,
+    }
+    assert inside
+}
+
+test "a Range header of a megabyte answers the whole file" {
+    let header = "bytes=0-1"
+    for _ in 0..1_048_576 {
+        header.push(" ")
+    }
+    assert wanted_range(.Some(header), .None, "\"e\"", 100) is .Whole
+}
+
+test "fuzz: blob tokens never trap" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(600) } else { "v1.${t.ascii(60)}.${t.ascii(60)}" }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Fixed } {
+        // Arbitrary text names no blob: forging a token needs the key.
+        assert (try blob_id_of(text)).is_err()
+        let _ = seconds_left(text)
+    }
+}
+
+test "fuzz: the stored type of any upload is a plain media type" (seed: u64, mut t: std.Tape) {
+    let declared = if t.bool() { t.ascii(40) } else { t.utf8(40) }
+    let data = t.bytes(64)
+    let stored = stored_type(declared, data)
+    assert is_plain_media_type(stored)
+    assert served_type(stored) == stored
+}
+
+test "a declared type of a megabyte is stored as octet-stream" {
+    let declared = "text/plain"
+    for _ in 0..1_048_576 {
+        declared.push(" ")
+    }
+    assert stored_type(declared, std.bytes.of_str("hello")) == "application/octet-stream"
+}

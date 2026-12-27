@@ -1,0 +1,269 @@
+namespace vein.storage.s3
+
+// AWS Signature Version 4 for S3 (ruling W3-14): the canonical request, the string to sign, the
+// signing key chain and presigned query strings. Every HMAC goes through
+// `vein.crypto.Keys.mac_with` (the keyed-crypto rule); payload hashes use `std.crypto.sha256`.
+// Known answers: `conformance/sigv4_tests.blood` (AWS's published examples, with their URLs).
+
+/// The algorithm of every signature.
+priv const ALGORITHM: str = "AWS4-HMAC-SHA256"
+
+/// The service of every scope.
+priv const SERVICE: str = "s3"
+
+/// The last part of every scope.
+priv const TERMINATOR: str = "aws4_request"
+
+/// SHA-256 of the empty payload, in lowercase hex.
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// The payload hash of a presigned URL: the body is not known when the URL is made.
+priv const UNSIGNED_PAYLOAD: str = "UNSIGNED-PAYLOAD"
+
+/// A request as Signature V4 reads it.
+priv struct Signable {
+    priv method: str
+    /// The canonical URI: the path with every segment already URI-encoded (`object_path`).
+    priv path: str
+    /// Query parameters, not yet encoded.
+    priv query: Vec<(str, str)>
+    /// The headers to sign, names in any case, values as sent.
+    priv headers: Vec<(str, str)>
+    /// The payload's SHA-256 in lowercase hex, or `UNSIGNED-PAYLOAD`.
+    priv payload_hash: str
+}
+
+/// Who signs, where and when: the access key id and the parts of the scope.
+priv struct Credential {
+    priv access_key_id: str
+    priv signing_region: str
+    /// `yyyyMMddTHHmmssZ`, UTC.
+    priv amz_date: str
+    /// `yyyyMMdd`, UTC: the scope's date.
+    priv date: str
+}
+
+/// A request with nothing in it.
+priv fn empty_signable() -> Signable {
+    Signable { method: "", path: "", query: [], headers: [], payload_hash: "" }
+}
+
+/// The credential of `access_key_id` in `signing_region` at the instant `at`.
+priv fn credential_at(access_key_id: str, signing_region: str, at: std.time.Timestamp) -> Credential {
+    let utc = std.time.utc(at)
+    Credential {
+        access_key_id: access_key_id.clone()
+        signing_region: signing_region.clone()
+        amz_date: std.time.format_civil(utc, "%Y%m%dT%H%M%SZ")
+        date: std.time.format_civil(utc, "%Y%m%d")
+    }
+}
+
+/// The scope of a signature: `<date>/<region>/s3/aws4_request`.
+priv fn scope_of(c: Credential) -> str {
+    "${c.date}/${c.signing_region}/$SERVICE/$TERMINATOR"
+}
+
+/// `text` URI-encoded as Signature V4 asks: every byte outside RFC 3986's unreserved set
+/// (`A-Z a-z 0-9 - . _ ~`) written `%XX` in upper-case hex; `/` kept when `keep_slash`.
+priv fn uri_encode(text: str, keep_slash: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_unreserved(b) || (keep_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// RFC 3986 `unreserved`.
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// The canonical URI of an object key: `/` then the key with each segment URI-encoded and the
+/// `/` between segments kept. S3 does not normalise paths, so nothing else changes.
+priv fn object_path(key: str) -> str {
+    "/${uri_encode(key, true)}"
+}
+
+/// The SHA-256 of `data` in lowercase hex.
+priv fn payload_sha256(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// The canonical query string: every name and value URI-encoded (`/` too), sorted by encoded
+/// name then encoded value, joined `name=value` with `&`.
+priv fn canonical_query(query: [(str, str)]) -> str {
+    let pairs: Vec<(str, str)> = []
+    for (name, value) in query {
+        pairs.push((uri_encode(name, false), uri_encode(value, false)))
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0).then(std.text.cmp(a.1, b.1)) }
+    let out = std.bytes.Bytes.new()
+    for (name, value) in pairs {
+        if out.len() > 0 {
+            out.push_byte('&')
+        }
+        out.push_str(name)
+        out.push_byte('=')
+        out.push_str(value)
+    }
+    out.to_str() ?? ""
+}
+
+/// The headers to sign: names in lower case, values trimmed with inner runs of spaces made one,
+/// sorted by name.
+priv fn canonical_header_list(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in headers {
+        out.push((std.text.ascii_lower_str(name), collapsed(value)))
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}
+
+/// `value` trimmed, with every run of spaces inside it written as one space.
+priv fn collapsed(value: str) -> str {
+    let trimmed = value.trim()
+    let out = std.bytes.Bytes.new()
+    let after_space = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' {
+            if !after_space {
+                out.push_byte(b)
+            }
+            after_space = true
+        } else {
+            out.push_byte(b)
+            after_space = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The signed header names: lower case, sorted, joined with `;`.
+priv fn signed_headers(r: Signable) -> str {
+    let out = std.bytes.Bytes.new()
+    for (name, _) in canonical_header_list(r.headers) {
+        if out.len() > 0 {
+            out.push_byte(';')
+        }
+        out.push_str(name)
+    }
+    out.to_str() ?? ""
+}
+
+/// The canonical request: method, URI, query, headers (each `name:value` and a line end), the
+/// signed header names and the payload hash, joined with line ends.
+priv fn canonical_request(r: Signable) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r.method)
+    out.push_byte('\n')
+    out.push_str(r.path)
+    out.push_byte('\n')
+    out.push_str(canonical_query(r.query))
+    out.push_byte('\n')
+    for (name, value) in canonical_header_list(r.headers) {
+        out.push_str(name)
+        out.push_byte(':')
+        out.push_str(value)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    out.push_str(signed_headers(r))
+    out.push_byte('\n')
+    out.push_str(r.payload_hash)
+    out.to_str() ?? ""
+}
+
+/// The string to sign: the algorithm, the time, the scope and the canonical request's SHA-256.
+priv fn string_to_sign(c: Credential, canonical: str) -> str {
+    "$ALGORITHM\n${c.amz_date}\n${scope_of(c)}\n${payload_sha256(std.bytes.of_str(canonical))}"
+}
+
+/// The signature of `sts`: HMAC-SHA-256 under the signing key, in lowercase hex. The signing key
+/// is the chain `HMAC("AWS4" + secret, date)`, then the region, `s3` and `aws4_request`, each
+/// step through `Keys.mac_with`. The intermediate keys are not wiped: `std.crypto` is reserved to
+/// `vein.crypto` (`tools/vein-check`, KeyedCrypto) and `vein.crypto` offers no wipe (ruling
+/// 33-wipe in `plans/wp/WP-33.md`).
+priv fn signature(secret: std.Redacted<str>, c: Credential, sts: str) -> str needs { vein.crypto.Keys } {
+    let first: Vec<u8> = std.bytes.of_str("AWS4")
+    first.push_bytes(std.bytes.of_str(secret.expose()).view_of())
+    let k_date = vein.crypto.Keys.mac_with(first.view_of(), std.bytes.of_str(c.date).view_of())
+    let k_region = vein.crypto.Keys.mac_with(k_date, std.bytes.of_str(c.signing_region).view_of())
+    let k_service = vein.crypto.Keys.mac_with(k_region, std.bytes.of_str(SERVICE).view_of())
+    let k_signing = vein.crypto.Keys.mac_with(k_service, std.bytes.of_str(TERMINATOR).view_of())
+    std.enc.hex_32(vein.crypto.Keys.mac_with(k_signing, std.bytes.of_str(sts).view_of()))
+}
+
+/// The `Authorization` header of `r`, in the form AWS's examples print:
+/// `AWS4-HMAC-SHA256 Credential=<id>/<scope>,SignedHeaders=<names>,Signature=<hex>`.
+priv fn authorization(secret: std.Redacted<str>, c: Credential, r: Signable) -> str needs { vein.crypto.Keys } {
+    let sts = string_to_sign(c, canonical_request(r))
+    let sig = signature(secret, c, sts)
+    "$ALGORITHM Credential=${c.access_key_id}/${scope_of(c)},SignedHeaders=${signed_headers(r)},Signature=$sig"
+}
+
+/// The request a presigned `GET` of `path` on `host` signs: the `X-Amz-*` parameters (all but the
+/// signature) and `extra`, the `host` header alone, and `UNSIGNED-PAYLOAD`.
+priv fn presign_signable(c: Credential, path: str, host: str, expires: u64, extra: [(str, str)]) -> Signable {
+    presign_signable_for("GET", c, path, host, expires, extra, [])
+}
+
+/// The request a presigned `method` of `path` on `host` signs: the `X-Amz-*` parameters (all but
+/// the signature) and `extra`, the `host` header and `headers` (so the client must send each of
+/// them with exactly that value), and `UNSIGNED-PAYLOAD`.
+priv fn presign_signable_for(method: str, c: Credential, path: str, host: str, expires: u64, extra: [(str, str)], headers: [(str, str)]) -> Signable {
+    let signed: Vec<(str, str)> = [("host", host.clone())]
+    for (name, value) in headers {
+        signed.push((name.clone(), value.clone()))
+    }
+    let names = signed_headers(Signable { method: "", path: "", query: [], headers: signed.clone(), payload_hash: "" })
+    let query: Vec<(str, str)> = [
+        ("X-Amz-Algorithm", ALGORITHM),
+        ("X-Amz-Credential", "${c.access_key_id}/${scope_of(c)}"),
+        ("X-Amz-Date", c.amz_date.clone()),
+        ("X-Amz-Expires", "$expires"),
+        ("X-Amz-SignedHeaders", names),
+    ]
+    for (name, value) in extra {
+        query.push((name.clone(), value.clone()))
+    }
+    Signable {
+        method: method.clone()
+        path: path.clone()
+        query
+        headers: signed
+        payload_hash: UNSIGNED_PAYLOAD
+    }
+}
+
+/// The query string of a presigned `GET` of `path` on `host`, valid for `expires` seconds: the
+/// canonical query of `presign_signable` then `&X-Amz-Signature=<hex>`.
+priv fn presigned_query(secret: std.Redacted<str>, c: Credential, path: str, host: str, expires: u64, extra: [(str, str)]) -> str
+    needs { vein.crypto.Keys }
+{
+    signed_query_of(secret, c, presign_signable(c, path, host, expires, extra))
+}
+
+/// The query string of a presigned `PUT` of `path` on `host` that signs `headers` (ruling W3-29):
+/// the client must send each of them with exactly that value.
+priv fn presigned_put_query(secret: std.Redacted<str>, c: Credential, path: str, host: str, expires: u64, headers: [(str, str)]) -> str
+    needs { vein.crypto.Keys }
+{
+    signed_query_of(secret, c, presign_signable_for("PUT", c, path, host, expires, [], headers))
+}
+
+/// The canonical query of `r` then `&X-Amz-Signature=<hex>`.
+priv fn signed_query_of(secret: std.Redacted<str>, c: Credential, r: Signable) -> str needs { vein.crypto.Keys } {
+    let sts = string_to_sign(c, canonical_request(r))
+    "${canonical_query(r.query)}&X-Amz-Signature=${signature(secret, c, sts)}"
+}

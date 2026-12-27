@@ -1,0 +1,411 @@
+namespace vein.storage
+
+// `Previewer.Tools`: stills and analysis through `ffmpeg`, `ffprobe` and `pdftoppm` (rulings W3-19,
+// W3-19a, PF-17, PF-18). The tools run on uploaded files, so every run:
+//
+// - looks the tool up itself in `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/bin`, `/bin` (in that
+//   order) and runs it by absolute path; a tool in none of them is `Unavailable { tool }`;
+// - passes an argument array (no shell) and an environment of exactly
+//   `PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin`, so no `*_MASTER_KEY` or other variable
+//   of this process reaches the child;
+// - works in a fresh folder (mode `0700`) under the layer's work root (ruling W3-19b: a generated
+//   app's `tmp/`, resolved through `std.sys.Fs.resolve`; never `std.sys.temp_dir()`, which needs
+//   `std.sys.Env` and so the whole environment), with the input written as
+//   `input` (mode `0600`, created new), stdout and stderr sent to files in that folder, and the
+//   folder removed afterwards whatever happened;
+// - has a 30-second budget: a child still running is killed and the run is `Timeout`;
+// - is `Unavailable { tool }` when it cannot start or dies by a signal, and `Integrity` when it
+//   exits with a code other than 0 (it ran and refused the input: a pinned demuxer that does not
+//   match fails closed, ruling 32-flags); the error carries nothing from stderr, whose first 200
+//   bytes (printable ASCII only) go to one Debug record on `vein.storage`; the output of a failed
+//   run is never read;
+// - reads its output file (or captured stdout) only up to 20 MiB: more is `TooLarge`; a missing
+//   output after a clean exit is `Integrity` (`ffmpeg` writes no frame for a clip shorter than
+//   the one-second seek).
+//
+// Only a video whose bytes `vein.mime.sniff` names `video/mp4` or `video/webm` goes to `ffmpeg` or
+// `ffprobe`, and only a PDF it names `application/pdf` goes to `pdftoppm`. That sniff is weak
+// (`ftyp` at offset 4), so `ffmpeg` and `ffprobe` are also pinned to the container's demuxer and
+// to the `file` protocol (`job_args`): a playlist, concat list or other container that would make
+// `ffmpeg` read elsewhere is refused by the demuxer instead of being probed.
+
+/// The folders a tool is looked up in, in order (W3-19a).
+priv fn tool_dirs() -> Vec<str> {
+    ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]
+}
+
+/// The whole environment of a tool child (W3-19).
+priv const TOOL_ENV: str = "PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+
+/// A tool's run budget: 30 seconds.
+priv const TOOL_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// The most bytes of a tool's output file or stdout that are read: 20 MiB.
+priv const MAX_TOOL_OUTPUT: u64 = 20_971_520
+
+/// The most bytes handed to a tool: 100 MiB, as `store` keeps.
+priv const MAX_TOOL_INPUT: u64 = 104_857_600
+
+/// The side, in points at 72 dpi, the PDF size run is cropped to: a page side that reaches it is
+/// `TooLarge` (without the crop, a 333-byte PDF with a 20,000-point page rendered 1.6 GB).
+priv const PAGE_CROP: u32 = 4097
+
+/// The pixels of a whole `PAGE_CROP` crop, the cap its header is read with.
+priv const PAGE_CROP_PIXELS: u64 = 16_785_409
+
+/// The most bytes of a failed tool's stderr kept in its Debug record.
+priv const MAX_STDERR_KEPT: u64 = 200
+
+/// How many fresh folder names a run tries before it gives up.
+priv const FRESH_DIR_TRIES: u64 = 16
+
+/// The mode of a run's folder and of its input file.
+priv const TOOL_DIR_MODE: u32 = 0o700
+priv const TOOL_FILE_MODE: u32 = 0o600
+
+/// Runs a tool child. `Tool.Live` runs it on this machine; tests script it (`Tool.Script`, P71).
+priv service Tool {
+    /// Whether an executable file is at `path` (a symbolic link is followed).
+    fn is_program(path: str) -> bool
+    /// Runs `command` to its end, or until its budget is spent.
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError }
+}
+
+priv layer Tool.Live: Tool needs { std.sys.Process, std.sys.Fs } {
+    fn is_program(path: str) -> bool {
+        live_is_program(path)
+    }
+
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Process.run_status(command)?
+    }
+}
+
+/// Whether `path` names a regular file (following links) with an execute bit.
+priv fn live_is_program(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == .File && (st.mode & 0o111) != 0,
+        .Err(_) => false,
+    }
+}
+
+/// Stills of videos and PDFs, and their analysis, through `ffmpeg`, `ffprobe` and `pdftoppm` (see
+/// the guarantees above). `still` answers a PNG: a video's frame at one second, a PDF's first page
+/// with its longer side at 4,096 pixels. `analyze` answers a video's first video stream's size and
+/// the format's duration, a PDF's first page's size at 72 dpi (a side of 4,097 points or more is
+/// `TooLarge`), and nothing for any other type. Any other type is `Integrity` for `still`.
+///
+/// Each run blocks the thread that calls it for up to 30 seconds, and the child has no memory
+/// limit of its own (only its 30-second budget and the 20 MiB output cap bound it): call
+/// `preview` and `analyze` from a job, not from a request handler on the serving reactor.
+///
+/// Runs work under `work_root` (ruling W3-19b): a folder relative to the working directory (a
+/// generated app passes `"tmp"`, its own `tmp/`; a layer argument cannot have a default at 0.0.23)
+/// or absolute, made if missing. It is refused (`Io`, no tool runs) when
+/// it is empty, starts with `-`, or, as given or once resolved to an absolute path, holds anything
+/// outside `[A-Za-z0-9/._-]`.
+pub layer Previewer.Tools(work_root: str): Previewer needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.Log } {
+    fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error } {
+        provide { Tool.Live } { tool_still(work_root, data, content_type)? }
+    }
+
+    fn analyze(data: [u8], content_type: str) -> Metadata fails { Error } {
+        provide { Tool.Live } { tool_analyze(work_root, data, content_type)? }
+    }
+}
+
+/// What a file is to the tools. The container decides the demuxer `ffmpeg` and `ffprobe` are
+/// pinned to (ruling 32-flags), so they never probe for one.
+@derive(Eq, Copy)
+priv enum Media { Mp4, Webm, Pdf, Other }
+
+/// What `data` declared as `content_type` is: MP4 or WebM only when the type is `video/*` and the
+/// bytes are MP4 (`ftyp` at offset 4) or WebM (the EBML magic) — the bytes pick which — and a PDF
+/// only when the type and the bytes are both PDF.
+priv fn media_of(data: [u8], content_type: str) -> Media {
+    let sniffed = vein.mime.sniff(data) ?? ""
+    if content_type.starts_with("video/") && sniffed == "video/mp4" {
+        return .Mp4
+    }
+    if content_type.starts_with("video/") && sniffed == "video/webm" {
+        return .Webm
+    }
+    if content_type == "application/pdf" && sniffed == "application/pdf" {
+        return .Pdf
+    }
+    .Other
+}
+
+/// A still PNG of `data`: a video's frame at one second through `ffmpeg`, a PDF's first page
+/// through `pdftoppm`, its longer side scaled to 4,096 pixels.
+priv fn tool_still(root: str, data: [u8], content_type: str) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    match media_of(data, content_type) {
+        .Mp4 => run_job(root, .FrameMp4, data)?,
+        .Webm => run_job(root, .FrameWebm, data)?,
+        .Pdf => run_job(root, .Page, data)?,
+        .Other => fail .Integrity,
+    }
+}
+
+/// The metadata of `data`: a video through `ffprobe`, a PDF's first page's size in points (an
+/// unscaled render at 72 dpi, cropped to 4,097 a side; reaching it is `TooLarge`), nothing else.
+priv fn tool_analyze(root: str, data: [u8], content_type: str) -> Metadata needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    match media_of(data, content_type) {
+        .Mp4 => metadata_of_probe(run_job(root, .ProbeMp4, data)?)?,
+        .Webm => metadata_of_probe(run_job(root, .ProbeWebm, data)?)?,
+        .Pdf => {
+            let page = run_job(root, .PageSize, data)?
+            let .Some(header) = image.probe(page, image.Caps { max_pixels: PAGE_CROP_PIXELS }) else { fail .Integrity }
+            // The run is cropped at 4,097 points a side, so a side that reaches it is a page
+            // larger than the 4,096 a still is scaled to: too large, not its size.
+            if header.w >= PAGE_CROP || header.h >= PAGE_CROP {
+                fail .TooLarge
+            }
+            Metadata { width: header.w, height: header.h }
+        },
+        .Other => Metadata {},
+    }
+}
+
+/// One kind of tool run: a video frame or probe per container, a PDF page scaled for a still or
+/// unscaled for its size.
+@derive(Eq, Copy)
+priv enum Job { FrameMp4, FrameWebm, ProbeMp4, ProbeWebm, Page, PageSize }
+
+priv fn job_tool(job: Job) -> str {
+    match job {
+        .FrameMp4 => "ffmpeg",
+        .FrameWebm => "ffmpeg",
+        .ProbeMp4 => "ffprobe",
+        .ProbeWebm => "ffprobe",
+        .Page => "pdftoppm",
+        .PageSize => "pdftoppm",
+    }
+}
+
+/// The `ffmpeg` demuxer pinned for `job`'s container (ruling 32-flags): `mov` for MP4,
+/// `matroska,webm` for WebM.
+priv fn job_demuxer(job: Job) -> str {
+    match job {
+        .FrameWebm => "matroska,webm",
+        .ProbeWebm => "matroska,webm",
+        _ => "mov",
+    }
+}
+
+/// The arguments of `job` working in `dir` (Task 1a probe, with the fix-round flags; each writes
+/// what the same command typed in a shell writes). Before `-i`, `ffmpeg` and `ffprobe` get
+/// `-protocol_whitelist file` (no network, no other protocol a container could name) and the
+/// pinned demuxer (`-f`), so a file the demuxer refuses fails the run instead of being probed as
+/// something else. `ffmpeg`'s output takes `-fs 20971520`, which `ffmpeg` checks between packets,
+/// so a single frame is written whole; the 20 MiB read cap is the real bound. The PDF still is
+/// scaled so its longer side is 4,096 pixels (`-scale-to 4096`); the size run is unscaled at
+/// 72 dpi, so its pixels are the page's points, and cropped to the top-left 4,097 × 4,097
+/// (`-x 0 -y 0 -W 4097 -H 4097`), so a huge page costs at most that crop (a 20,000-point page:
+/// 78 MB and 0.26 s instead of 1.6 GB and 5.6 s); a side of 4,097 reads as too large.
+priv fn job_args(job: Job, dir: str) -> Vec<str> {
+    let input = "$dir/input"
+    let demuxer = job_demuxer(job)
+    match job {
+        .FrameMp4 | .FrameWebm => ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-ss", "1", "-i", input, "-frames:v", "1", "-f", "image2", "-c:v", "png", "-fs", "20971520", "$dir/still.png"],
+        .ProbeMp4 | .ProbeWebm => ["-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-print_format", "json", "-show_streams", "-show_format", input],
+        .Page => ["-png", "-singlefile", "-r", "72", "-scale-to", "4096", "-f", "1", "-l", "1", input, "$dir/page"],
+        .PageSize => ["-png", "-singlefile", "-r", "72", "-x", "0", "-y", "0", "-W", "4097", "-H", "4097", "-f", "1", "-l", "1", input, "$dir/page"],
+    }
+}
+
+/// The file `job` leaves its result in.
+priv fn job_output(job: Job, dir: str) -> str {
+    match job {
+        .FrameMp4 | .FrameWebm => "$dir/still.png",
+        .ProbeMp4 | .ProbeWebm => "$dir/probe.json",
+        .Page | .PageSize => "$dir/page.png",
+    }
+}
+
+/// Where `job`'s stdout goes: `ffprobe`'s to its result file, the others' to a file of its own.
+priv fn job_stdout(job: Job, dir: str) -> std.sys.Stream {
+    match job {
+        .ProbeMp4 | .ProbeWebm => .File { path: "$dir/probe.json" },
+        _ => .File { path: "$dir/stdout" },
+    }
+}
+
+/// Runs `job` on `data` in a fresh folder under the work root `root` (`work_dir`) and answers its
+/// result file, at most 20 MiB. The folder is removed whatever happened.
+priv fn run_job(root: str, job: Job, data: [u8]) -> Vec<u8> needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let tool = job_tool(job)
+    let program = found_tool(tool)?
+    if data.len() > MAX_TOOL_INPUT {
+        fail .TooLarge
+    }
+    let dir = fresh_dir(work_dir(root)?)?
+    let result = try run_in(job, program, dir, data)
+    // Best effort: a folder that cannot be removed stays behind in the temporary folder; the run's
+    // own result is still the one reported.
+    let _ = tree_removed(dir)
+    result?
+}
+
+/// Removes the folder `dir` and everything in it; answers whether that worked.
+priv fn tree_removed(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove_tree(dir)).is_ok()
+}
+
+/// The absolute path of `tool` in the first of `tool_dirs` that has it.
+priv fn found_tool(tool: str) -> str needs { Tool } fails { Error } {
+    for dir in tool_dirs() {
+        let path = "$dir/$tool"
+        if Tool.is_program(path) {
+            return path
+        }
+    }
+    fail .Unavailable { tool: tool.clone() }
+}
+
+/// The absolute folder runs are made under, for the work root `root` (ruling W3-19b): `root` as
+/// given must be non-empty, must not start with `-` and must hold only `[A-Za-z0-9/._-]`; it is
+/// resolved against the working directory through `std.sys.Fs.resolve` (links expanded, `.` and
+/// `..` folded; the system file system answers an absolute path), a result that is still relative
+/// (an in-memory file system) is prefixed `./`, so no path a tool sees can start with `-`; the
+/// result must pass `is_plain_dir`, and it is made if missing. Anything else is `Io`, before any
+/// tool runs.
+priv fn work_dir(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    if root.is_empty() || root.starts_with("-") || !is_plain_text(root) {
+        fail .Io
+    }
+    let resolved = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => fail .Io }
+    let absolute = if resolved.starts_with("/") { resolved } else { "./$resolved" }
+    if !is_plain_dir(absolute) {
+        fail .Io
+    }
+    std.sys.Fs.make_dir_all(absolute) catch { std.sys.IoError { .. } => fail .Io }
+    absolute
+}
+
+/// A new folder under `root`, mode `0700`, named `vein-media-<wall clock ns>-<try>`. `root` must be
+/// an absolute (or `./`) path of `[A-Za-z0-9/._-]` (so no path the tools see can read as an option
+/// or an `image2` pattern), else `Io`; a name already taken is skipped, 16 times at most.
+priv fn fresh_dir(root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !is_plain_dir(root) {
+        fail .Io
+    }
+    let base = trimmed_root(root)
+    let stamp = std.sys.Clock.wall().ns
+    for attempt in 0..FRESH_DIR_TRIES {
+        let dir = "$base/vein-media-$stamp-$attempt"
+        match try std.sys.Fs.create_dir_mode(dir, TOOL_DIR_MODE) {
+            .Ok(_) => return dir,
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+            .Err(_) => fail .Io,
+        }
+    }
+    fail .Io
+}
+
+/// Whether `root` starts with `/` (or `./`, W3-19b) and holds only `[A-Za-z0-9/._-]`.
+priv fn is_plain_dir(root: str) -> bool {
+    (root.starts_with("/") || root.starts_with("./")) && is_plain_text(root)
+}
+
+/// Whether `root` holds only `[A-Za-z0-9/._-]`.
+priv fn is_plain_text(root: str) -> bool {
+    for i in 0..root.len() {
+        let b = root.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-'
+        if !plain {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes the input, runs `program` for `job` in `dir`, and reads its result.
+priv fn run_in(job: Job, program: str, dir: str, data: [u8]) -> Vec<u8> needs { Tool, std.sys.Fs, std.Log } fails { Error } {
+    let tool = job_tool(job)
+    write_new_private("$dir/input", data) catch { std.sys.IoError { .. } => fail .Io }
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: job_args(job, dir),
+        cwd: dir.clone(),
+        env: .Some([TOOL_ENV]),
+        stdout: job_stdout(job, dir),
+        stderr: .File { path: "$dir/stderr" },
+        timeout_ns: TOOL_TIMEOUT_NS,
+    }
+    let output = Tool.run(command) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        std.sys.IoError { .. } => fail .Unavailable { tool },
+    }
+    if output.timed_out {
+        fail .Timeout
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        note_stderr(tool, dir)
+        // A tool that ran and refused the input (a pinned demuxer that does not match, a broken
+        // file) fails closed as `Integrity`; one that died by a signal is `Unavailable`.
+        if output.status is .Code { .. } {
+            fail .Integrity
+        }
+        fail .Unavailable { tool }
+    }
+    read_capped(job_output(job, dir))?
+}
+
+/// Creates `path` (it must not exist) with mode `0600` and writes `data` to it.
+priv fn write_new_private(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, TOOL_FILE_MODE)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    let closed = try std.sys.Fs.close(move fd)
+    written?
+    closed?
+}
+
+/// The bytes of the file at `path`, at most 20 MiB (`TooLarge` past it), opened without
+/// following a symbolic link. A missing file is `Integrity`.
+priv fn read_capped(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Integrity,
+        std.sys.IoError { .. } => fail .Io,
+    }
+    let size = try std.sys.Fs.stat_fd(fd)
+    let into = std.bytes.Bytes.new()
+    let fits = match size {
+        .Ok(st) => st.len <= MAX_TOOL_OUTPUT,
+        .Err(_) => false,
+    }
+    let read_failed = if fits { (try std.sys.Fs.read_at(fd, 0, MAX_TOOL_OUTPUT + 1, mut into)).is_err() } else { false }
+    let closed = try std.sys.Fs.close(move fd)
+    if size.is_err() || read_failed || closed.is_err() {
+        fail .Io
+    }
+    if !fits || into.len() > MAX_TOOL_OUTPUT {
+        fail .TooLarge
+    }
+    std.bytes.Bytes.into_vec(move into)
+}
+
+/// Writes the first 200 bytes of a failed run's stderr (printable ASCII only) to one Debug record
+/// on `vein.storage`. Nothing is written when the file cannot be read.
+priv fn note_stderr(tool: str, dir: str) needs { std.sys.Fs, std.Log } {
+    let text = first_stderr_bytes("$dir/stderr")
+    std.Log.log(.Debug, LOG_TARGET, "preview tool failed", [.Str("op", "tool"), .Str("tool", tool), .Str("stderr", text)])
+}
+
+/// The first 200 bytes of the file at `path` with every byte outside printable ASCII written `?`;
+/// empty when it cannot be read.
+priv fn first_stderr_bytes(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return "" }
+    let into = std.bytes.Bytes.new()
+    let read = (try std.sys.Fs.read_at(fd, 0, MAX_STDERR_KEPT, mut into)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !read || !closed {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..into.len() {
+        let b = into.byte(i)
+        out.push_byte(if b >= 0x20 && b < 0x7F { b } else { '?' })
+    }
+    out.to_str() ?? ""
+}

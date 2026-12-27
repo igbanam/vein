@@ -1,0 +1,113 @@
+namespace blog
+
+// The comments channel under test, through the app's channels: what it answers a subscription and a
+// message. By hand (Task 17): a subscription follows one post's stream, and a message is echoed to
+// every subscriber of that post.
+
+/// A `Comments` message from `identity` on subscription `s1`.
+priv fn comments_incoming(identity: Option<str>, received: vein.cable.Received) -> vein.cable.Incoming {
+    vein.cable.Incoming { socket: 1, identity: identity.clone(), id: "s1", channel: "Comments", received: received.clone() }
+}
+
+/// What the channel answers a message `data` from user 7 on a subscription confirmed for post 3.
+priv fn answer_to(data: str) -> Vec<vein.cable.Outgoing> {
+    Channels.receive(comments_incoming(.Some("7"), .Message { data: data.clone(), stream: .Some("comments:3") }))
+}
+
+/// What the channel answers a message `data` from user 7 on a subscription confirmed with
+/// `stream`.
+priv fn answer_on(stream: Option<str>, data: str) -> Vec<vein.cable.Outgoing> {
+    Channels.receive(comments_incoming(.Some("7"), .Message { data: data.clone(), stream: stream.clone() }))
+}
+
+test "a subscriber of post 1 cannot write to post 2" {
+    assert answer_on(.Some("comments:1"), "{\"post\":2,\"text\":\"hi\"}") == [vein.cable.Outgoing.Broadcast { stream: "comments:1", data: "{\"by\":\"user 7\",\"text\":\"hi\"}" }]
+}
+
+test "a comment goes to the stream its subscription was confirmed with" {
+    assert answer_on(.Some("comments:5"), "{\"text\":\"hi\"}") == [vein.cable.Outgoing.Broadcast { stream: "comments:5", data: "{\"by\":\"user 7\",\"text\":\"hi\"}" }]
+}
+
+test "a comment on a subscription confirmed without a stream does nothing" {
+    assert answer_on(.None, "{\"post\":3,\"text\":\"hi\"}").is_empty()
+}
+
+test "a comment on a stream that is not a post's comments does nothing" {
+    assert answer_on(.Some("posts"), "{\"post\":3,\"text\":\"hi\"}").is_empty()
+}
+
+test "a comments subscription naming a post that is not a number is rejected" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{\"post\":\"3x\"}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "no post" }]
+}
+
+test "a comments subscription past 2 KiB is rejected" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{\"post\":3,\"pad\":\"${"x".repeat(2_100)}\"}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "no post" }]
+}
+
+test "a comments subscription for a post follows that post's stream" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{\"post\":3}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Confirm { stream: .Some("comments:3") }]
+}
+
+test "a comments subscription without an identity is rejected" {
+    let incoming = comments_incoming(.None, .Subscribe { params: "{\"post\":3}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "sign in first" }]
+}
+
+test "a comments subscription without a post is rejected" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "no post" }]
+}
+
+test "a comments subscription for post 0 is rejected" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{\"post\":0}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "no post" }]
+}
+
+test "a comment is echoed to every subscriber of its post" {
+    assert answer_to("{\"post\":3,\"text\":\"hi\"}") == [vein.cable.Outgoing.Broadcast { stream: "comments:3", data: "{\"by\":\"user 7\",\"text\":\"hi\"}" }]
+}
+
+test "a comment's text is sent as JSON text, never as markup" {
+    assert answer_to("{\"post\":3,\"text\":\"<b>\\\"x\\\"</b>\"}") == [vein.cable.Outgoing.Broadcast { stream: "comments:3", data: "{\"by\":\"user 7\",\"text\":\"<b>\\\"x\\\"</b>\"}" }]
+}
+
+test "a comment from a page without an identity does nothing" {
+    assert Channels.receive(comments_incoming(.None, .Message { data: "{\"post\":3,\"text\":\"hi\"}", stream: .Some("comments:3") })).is_empty()
+}
+
+test "an empty comment does nothing" {
+    assert answer_to("{\"post\":3,\"text\":\"\"}").is_empty()
+}
+
+test "a comment longer than 500 bytes does nothing" {
+    assert answer_to("{\"post\":3,\"text\":\"${"x".repeat(501)}\"}").is_empty()
+}
+
+test "a comment of exactly 500 bytes is echoed" {
+    assert answer_to("{\"post\":3,\"text\":\"${"x".repeat(500)}\"}").len() == 1
+}
+
+test "a message that is not JSON does nothing" {
+    assert answer_to("hi").is_empty()
+}
+
+test "a 60 KiB message does nothing, even a valid comment padded with white space" {
+    assert answer_to("{\"post\":3,\"text\":\"hi\"${" ".repeat(61_440)}}").is_empty()
+}
+
+test "a 60 KiB subscription is rejected, even a valid one padded with white space" {
+    let incoming = comments_incoming(.Some("user-1"), .Subscribe { params: "{\"post\":3${" ".repeat(61_440)}}" })
+    assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "no post" }]
+}
+
+test "fuzz: reading a comment or a subscription never traps" (seed: u64, mut t: std.Tape) {
+    let s = if t.bool() { t.utf8(300) } else { std.text.from_utf8(t.bytes(300)) ?? "" }
+    let text = if t.bool() { "{\"post\":$s" } else { s }
+    let replied = answer_to(text)
+    let confirmed = Channels.receive(comments_incoming(.Some("7"), .Subscribe { params: text }))
+    assert replied.len() <= 1
+    assert confirmed.len() == 1
+}

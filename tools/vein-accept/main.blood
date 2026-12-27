@@ -246,6 +246,27 @@ priv fn child_environment(allow_local: bool, store: Option<str>) -> Vec<str> nee
     out
 }
 
+/// `env` (`KEY=value` lines) with `dir` first on `PATH`: `PATH=<dir>:<what it was>`, or
+/// `PATH=<dir>` when `env` has no `PATH` (lead ruling G1: `vein ci`'s steps find the `vein` this
+/// run built).
+priv fn path_first(env: Vec<str>, dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for line in env {
+        if !found && line.starts_with("PATH=") {
+            found = true
+            let rest = std.text.get_view(line, 5, line.len()) ?? ""
+            out.push(if rest.is_empty() { "PATH=$dir" } else { "PATH=$dir:$rest" })
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !found {
+        out.push("PATH=$dir")
+    }
+    out
+}
+
 /// `key` starts with one of `APP_ENV_PREFIXES`.
 priv fn has_app_prefix(key: str) -> bool {
     for p in APP_ENV_PREFIXES {
@@ -335,10 +356,31 @@ priv layer Perform.Live: Perform needs { std.sys.Fs, std.sys.Env, std.sys.Proces
 priv fn perform_live(step: Step) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     match step.action {
         .WriteHost { dir, url, pin } => write_host(dir, url, pin),
+        .WriteAdapters { dir, url, pin } => write_adapters(dir, url, pin),
         .Blood { cwd, args, allow_local, store } => run_child("blood", args, cwd, allow_local, store),
         .Vein { vein, cwd, args, store } => run_child(vein, args, cwd, false, store),
+        .VeinCi { vein, cwd, store } => run_child_env(vein, ["ci"], cwd, path_first(child_environment(false, .Some(store.clone())), std.path.parent(vein) ?? ".")),
         .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes, child_environment(false, .None)),
+        .Edit { path, find, replace } => edit_file(path, find, replace),
     }
+}
+
+/// Replaces the one occurrence of `find` in the file `path` with `replace` (`edited`); fails,
+/// writing nothing, when the file cannot be read or `find` is not there exactly once (the
+/// generator's output changed: the step's title names the edit).
+priv fn edit_file(path: str, find: str, replace: str) -> Outcome needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not read $path: ${kind.message()}" },
+        std.Malformed { .. } => return Outcome { passed: false, output: "could not read $path: it is not UTF-8 text" },
+    }
+    let .Some(changed) = edited(text, find, replace) else {
+        return Outcome { passed: false, output: "$path does not hold the text to replace exactly once:\n$find" }
+    }
+    let written = try { std.sys.write_text(path, changed)? }
+    if written is .Err(std.sys.IoError { kind, .. }) {
+        return Outcome { passed: false, output: "could not write $path: ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "edited $path" }
 }
 
 /// Writes `dir/package.blood` (`host_manifest`) and `dir/main.blood` (`HOST_MAIN`), making `dir`.
@@ -354,15 +396,34 @@ priv fn write_host(dir: str, url: str, pin: Pin) -> Outcome needs { std.sys.Fs }
     Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood" }
 }
 
+/// Writes `dir/package.blood` (`adapters_manifest`) and `dir/main.blood` (`ADAPTERS_MAIN`),
+/// making `dir`.
+priv fn write_adapters(dir: str, url: str, pin: Pin) -> Outcome needs { std.sys.Fs } {
+    let written = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "package.blood"), adapters_manifest(url, pin))?
+        std.sys.write_text(std.path.join(dir, "main.blood"), ADAPTERS_MAIN)?
+    }
+    if written is .Err(std.sys.IoError { kind, path }) {
+        return Outcome { passed: false, output: "could not write the adapter app ($path): ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood" }
+}
+
 /// Runs `program args...` in `cwd` with `child_environment(allow_local, store)`, both streams
 /// kept, stopped after `STEP_BUDGET_NS`; passes on exit status 0. The output is its standard
 /// output then its standard error.
 priv fn run_child(program: str, args: Vec<str>, cwd: str, allow_local: bool, store: str) -> Outcome needs { std.sys.Env, std.sys.Process } {
+    run_child_env(program, args, cwd, child_environment(allow_local, .Some(store.clone())))
+}
+
+/// `run_child` with the environment `env` (`KEY=value` lines) given whole.
+priv fn run_child_env(program: str, args: Vec<str>, cwd: str, env: Vec<str>) -> Outcome needs { std.sys.Process } {
     let budget_ns = STEP_BUDGET_NS
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
-    cmd.env = .Some(child_environment(allow_local, .Some(store.clone())))
+    cmd.env = .Some(env.clone())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = budget_ns

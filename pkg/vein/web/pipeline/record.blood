@@ -6,8 +6,9 @@ namespace vein.web
 priv const FILTERED: str = "[FILTERED]"
 
 /// One `Info` record on `vein.web.request` for the finished request (contracts 24). `route` is
-/// empty in this wave. `params` is the query string with each value whose key holds a word of
-/// `filter` replaced (`filtered_query`); body parameters are never logged.
+/// empty in this wave. `path` is `logged_path`'s; `params` is the query string with each value
+/// whose key holds a word of `filter` replaced, and the cable stream token too
+/// (`logged_params`); body parameters are never logged.
 priv fn log_request(closed: Closed, status: u16, filter: [str]) needs { std.Log, std.sys.Clock } {
     log_request_fields(closed.method, closed.path, closed.query, closed.request_id, closed.opened_ns, status, filter)
 }
@@ -19,10 +20,10 @@ priv fn log_request_fields(method: http.Method, path: str, query: str, request_i
     let now = std.sys.Clock.now()
     let elapsed = if now > opened_ns { now - opened_ns } else { 0 }
     let duration_ms = elapsed / 1_000_000
-    let params = filtered_query(query, filter)
+    let params = logged_params(path, query, filter)
     std.Log.log(.Info, "vein.web.request", "request", [
         .Str("method", method.name()),
-        .Str("path", path),
+        .Str("path", logged_path(path)),
         .Str("route", ""),
         .Uint("status", status.to_u64()),
         .Uint("duration_ms", duration_ms),
@@ -36,16 +37,33 @@ priv fn log_request_fields(method: http.Method, path: str, query: str, request_i
 priv fn log_overflow(closed: Closed) needs { std.Log } {
     std.Log.log(.Error, "vein.error", "session too large for its cookie", [
         .Str("request_id", closed.request_id),
-        .Str("route", closed.path),
+        .Str("route", logged_path(closed.path)),
         .Str("error", "CookieOverflow"),
         .Uint("size", closed.overflow_bytes),
     ])
 }
 
+/// The query string `query` of a request for `path` as the logs write it: `filtered_query`, and
+/// on the cable stream path every `s` field masked as well (ruling 39-cable-token): `s` holds
+/// the signed stream name, a bearer token for the stream. The path is `vein.cable.STREAM_PATH`
+/// (`/vein/cable/stream`); `vein.web` does not depend on `vein.cable`, so it is repeated here.
+/// The path's segments are compared percent-decoded with empty ones skipped, and the key
+/// percent-decoded in any letter case, as `logged_path` and `filtered_query` compare theirs.
+priv fn logged_params(path: str, query: str, filter: [str]) -> str {
+    masked_query(query, filter, if is_stream_path(path) { "s" } else { "" })
+}
+
 /// `query` with the value of each field whose key, percent-decoded, holds a word of `filter` in
-/// any letter case replaced by `[FILTERED]`. A field with no `=` whose key holds a word is replaced whole; any other key and value is kept as written. Linear in
-/// `query`: one buffer grows.
+/// any letter case replaced by `[FILTERED]`. A field with no `=` whose key holds a word is
+/// replaced whole; any other key and value is kept as written. Linear in `query`: one buffer
+/// grows.
 priv fn filtered_query(query: str, filter: [str]) -> str {
+    masked_query(query, filter, "")
+}
+
+/// `filtered_query`, also masking each field whose key, percent-decoded and lower-cased, is
+/// `exact` (lower-case; `""` masks none by that rule).
+priv fn masked_query(query: str, filter: [str], exact: str) -> str {
     let words: Vec<str> = []
     for w in filter {
         words.push(lower(w))
@@ -65,7 +83,8 @@ priv fn filtered_query(query: str, filter: [str]) -> str {
         while eq < end && query.byte(eq) != '=' {
             eq += 1
         }
-        let filtered = is_filtered_key(lower(form_decode(query, at, eq)), words)
+        let key = lower(form_decode(query, at, eq))
+        let filtered = is_filtered_key(key, words) || (!exact.is_empty() && key == exact)
         if eq >= end && filtered {
             // A bare field has no value to hide: a filter word in its key hides the whole field.
             out.push_str(FILTERED)
@@ -93,6 +112,67 @@ priv fn filtered_query(query: str, filter: [str]) -> str {
     out.into_str_lossy()
 }
 
+/// `path` as the logs write it (ruling 31b-logmask; contracts 24): under the stored-file mount
+/// (`vein.storage.FILES_PATH`, `/vein/files`; `vein.web` does not depend on `vein.storage`, so the
+/// names are repeated here) the segment holding a file token becomes `[FILTERED]`: the first one
+/// (`/vein/files/<token>/<name>`), or the one after `redirect` or `disk`
+/// (`/vein/files/redirect/<token>/<name>`, `/vein/files/disk/<token>`); `direct_uploads` holds
+/// none. Segments are compared percent-decoded, and empty ones and `.` segments (`.`, `%2e`) are
+/// skipped, so `/vein/%66iles/<token>`, `//vein//files//<token>` and `/vein/./files/<token>` are
+/// masked too; letter case is kept. Every other path is written
+/// as it came. Linear in `path`: one buffer grows. Public so that `vein.web.record`'s
+/// `vein.error` record writes its `route` the same way.
+pub fn logged_path(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    // How many non-empty segments were read; whether they are `vein`, `files` so far; which
+    // segment holds the token (0: none).
+    let seen: u64 = 0
+    let under = true
+    let token_at: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        if end > at && is_dot_segment(path, at, end) {
+            for i in at..end {
+                out.push_byte(path.byte(i))
+            }
+        } else if end > at {
+            seen += 1
+            if under && seen <= 3 {
+                let name = if end - at <= MOST_MOUNT_NAME { form_decode(path, at, end) } else { "" }
+                if seen == 1 {
+                    under = name == "vein"
+                } else if seen == 2 {
+                    under = name == "files"
+                } else {
+                    token_at = if name == "redirect" || name == "disk" { 4 } else if name == "direct_uploads" { 0 } else { 3 }
+                }
+            }
+            if under && seen == token_at {
+                out.push_str(FILTERED)
+            } else {
+                for i in at..end {
+                    out.push_byte(path.byte(i))
+                }
+            }
+        }
+        if end >= n {
+            break
+        }
+        out.push_byte('/')
+        at = end + 1
+    }
+    out.into_str_lossy()
+}
+
+/// The longest segment `logged_path` decodes to compare with a mount name: `direct_uploads`
+/// with every byte percent-encoded.
+priv const MOST_MOUNT_NAME: u64 = 42
+
 /// Whether `key` (lower-cased) holds one of `words` (lower-cased).
 priv fn is_filtered_key(key: str, words: [str]) -> bool {
     for w in words {
@@ -101,4 +181,35 @@ priv fn is_filtered_key(key: str, words: [str]) -> bool {
         }
     }
     false
+}
+
+
+/// Whether the segment `path[at..end]` is `.`, written plainly or percent-encoded (`%2e`, `%2E`).
+priv fn is_dot_segment(path: str, at: u64, end: u64) -> bool {
+    end - at <= 3 && form_decode(path, at, end) == "."
+}
+
+/// Whether `path` is the cable stream path: its non-empty segments other than `.` segments,
+/// percent-decoded, are exactly `vein`, `cable`, `stream`. A segment over `MOST_MOUNT_NAME` bytes
+/// is none of them. Linear in `path`; it stops at the fourth segment.
+priv fn is_stream_path(path: str) -> bool {
+    let n = path.len()
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let end = at
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        if end > at && !is_dot_segment(path, at, end) {
+            // The cable stream path's segments (`vein.cable.STREAM_PATH`, `/vein/cable/stream`).
+            let want = if seen == 0 { "vein" } else if seen == 1 { "cable" } else if seen == 2 { "stream" } else { "" }
+            if want.is_empty() || end - at > MOST_MOUNT_NAME || form_decode(path, at, end) != want {
+                return false
+            }
+            seen += 1
+        }
+        at = end + 1
+    }
+    seen == 3
 }

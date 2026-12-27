@@ -1,0 +1,80 @@
+namespace vein.storage.s3
+
+// Fuzz tests: the S3 error-body reader fed arbitrary bytes and hostile XML, and the guards on
+// keys, endpoints and stored types fed arbitrary text. None may trap; what they keep is plain.
+
+/// An XML piece: the tags the reader looks for, near misses, line ends, or raw bytes.
+priv fn draw_xml_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(14)
+    if k == 0 { out.push_str("<Error>") }
+    else if k == 1 { out.push_str("<Code>") }
+    else if k == 2 { out.push_str("</Code>") }
+    else if k == 3 { out.push_str("<RequestId>") }
+    else if k == 4 { out.push_str("</RequestId>") }
+    else if k == 5 { out.push_str("NoSuchKey") }
+    else if k == 6 { out.push_str("<Code") }
+    else if k == 7 { out.push_str("</Error>") }
+    else if k == 8 { out.push_str("\n") }
+    else if k == 9 { out.push_str("<![CDATA[") }
+    else if k == 10 { out.push_byte(t.uint_span(0, 255).to_u8()) }
+    else { out.push_bytes(t.bytes(16)) }
+}
+
+/// Whether `text` is empty or 1 to 64 bytes of `[A-Za-z0-9._-]`.
+priv fn is_plain_or_empty(text: str) -> bool {
+    if text.len() > 64 {
+        return false
+    }
+    for i in 0..text.len() {
+        if !is_plain(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+test "fuzz: an error body of arbitrary bytes never traps and keeps only plain names" (seed: u64, mut t: std.Tape) {
+    let body = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 200)
+    for _ in 0..n { draw_xml_piece(mut t, mut body) }
+    let said = error_of(body.view_of())
+    assert is_plain_or_empty(said.code)
+    assert is_plain_or_empty(said.request_id)
+}
+
+test "fuzz: a key of arbitrary bytes is refused or makes a path with no dot segment" (seed: u64, mut t: std.Tape) {
+    let key = std.text.from_utf8_lossy(t.bytes(t.uint_span(0, 40)))
+    assert !is_key(key) || is_plain_path(object_path(key))
+}
+
+/// Whether a path has no empty, `.` or `..` segment and no raw space or line end.
+priv fn is_plain_path(path: str) -> bool {
+    !path.contains("/../") && !path.contains("/./") && !path.contains("//") && !path.ends_with("/..")
+        && !path.ends_with("/.") && !path.contains("\n") && !path.contains(" ")
+}
+
+/// Whether an endpoint reading is a refusal or an http(s) scheme with a plain host.
+priv fn is_plain_endpoint(read: Option<(str, str)>) -> bool {
+    match read {
+        .None => true,
+        .Some((scheme, host)) => (scheme == "https" || scheme == "http") && !host.is_empty()
+            && !host.contains("/") && !host.contains("@") && !host.contains("?") && !host.contains(" "),
+    }
+}
+
+test "fuzz: an endpoint of arbitrary text is refused or names a plain authority" (seed: u64, mut t: std.Tape) {
+    let pieces: Vec<str> = ["https://", "http://", "h", ":", "443", "/", "@", "?", "#", "[::1]", " ", "."]
+    let text = ""
+    let n = t.uint_span(0, 8)
+    for _ in 0..n {
+        text.push(pieces.get_cloned(t.pick(pieces.len())) ?? "")
+    }
+    assert is_plain_endpoint(endpoint_of(text))
+}
+
+test "fuzz: a stored type of arbitrary bytes is served plain or as application/octet-stream" (seed: u64, mut t: std.Tape) {
+    let kind = std.text.from_utf8_lossy(t.bytes(t.uint_span(0, 40)))
+    let served = served_type(kind)
+    assert !served.contains(";") && !served.contains(" ") && !served.contains("\n")
+    assert served.contains("/")
+}

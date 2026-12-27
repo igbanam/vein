@@ -1,0 +1,200 @@
+namespace vein.cache.db
+
+// The statements `vein.cache.db.Store` sends, per dialect (contracts 14; Global: every new statement pinned
+// for both dialects). A change to a statement fails these tests.
+
+/// Every statement the recorder saw, in order, inside a transaction or not.
+priv fn recorded_texts() -> Vec<str> needs { sql.RecorderCtrl } {
+    let out: Vec<str> = []
+    for call in sql.RecorderCtrl.calls() {
+        match call {
+            .Returning { sql: text, params: _ } => out.push(text.clone()),
+            .Exec { sql: text, params: _ } => out.push(text.clone()),
+            .Query { sql: text, params: _ } => out.push(text.clone()),
+            .TxReturning { tx_id: _, sql: text, params: _ } => out.push(text.clone()),
+            .TxExec { tx_id: _, sql: text, params: _ } => out.push(text.clone()),
+            .TxQuery { tx_id: _, sql: text, params: _ } => out.push(text.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+/// One row of `vein_cache_entries` as the recorder answers it.
+priv fn entry(value: str, expires_at: Option<i64>) -> sql.Rows {
+    let expiry: sql.Val = match expires_at {
+        .Some(at) => .Int(at),
+        .None => .Null,
+    }
+    sql.Rows { columns: ["value", "expires_at"], items: [sql.Record { vals: [.Bytes(std.bytes.of_str(value)), expiry] }] }
+}
+
+/// No row.
+priv fn no_entry() -> sql.Rows {
+    sql.Rows { columns: ["value", "expires_at"], items: [] }
+}
+
+/// Every statement of read (a miss, then an expired row), write (with a ttl, then a ttl of
+/// zero), remove, clear and increment (a new key, a live count, an expired count), in that
+/// order, against the provided `vein.cache.db.Store` over a recorder. An expiry of -1 has passed.
+priv fn sent_by_each_operation() -> Vec<str> needs { vein.cache.Store, sql.RecorderCtrl } {
+    sql.RecorderCtrl.push_rows(no_entry())
+    let _ = vein.cache.Store.read("k")
+    sql.RecorderCtrl.push_rows(entry("v", .Some(-1)))
+    sql.RecorderCtrl.push_exec(1)
+    let _ = vein.cache.Store.read("k")
+    sql.RecorderCtrl.push_exec(1)
+    vein.cache.Store.write("k", std.bytes.of_str("v"), .Some(std.time.seconds(60)))
+    sql.RecorderCtrl.push_exec(1)
+    vein.cache.Store.write("k", std.bytes.of_str("v"), .Some(std.time.seconds(0)))
+    sql.RecorderCtrl.push_exec(1)
+    let _ = vein.cache.Store.remove("k")
+    sql.RecorderCtrl.push_exec(1)
+    vein.cache.Store.clear()
+    sql.RecorderCtrl.push_begin(1)
+    sql.RecorderCtrl.push_rows(no_entry())
+    sql.RecorderCtrl.push_exec(1)
+    sql.RecorderCtrl.push_commit_ok()
+    let _ = vein.cache.Store.increment("k", 1, .Some(std.time.seconds(60)))
+    sql.RecorderCtrl.push_begin(2)
+    sql.RecorderCtrl.push_rows(entry("4", .None))
+    sql.RecorderCtrl.push_exec(1)
+    sql.RecorderCtrl.push_commit_ok()
+    let _ = vein.cache.Store.increment("k", 1, .None)
+    sql.RecorderCtrl.push_begin(3)
+    sql.RecorderCtrl.push_rows(entry("4", .Some(-1)))
+    sql.RecorderCtrl.push_exec(1)
+    sql.RecorderCtrl.push_commit_ok()
+    let _ = vein.cache.Store.increment("k", 1, .Some(std.time.seconds(60)))
+    recorded_texts()
+}
+
+/// The statements of the 256th write: the clean-up, then the write.
+priv fn sent_by_the_256th_write() -> Vec<str> needs { vein.cache.Store, sql.RecorderCtrl } {
+    for _ in 0u64..255 {
+        sql.RecorderCtrl.push_exec(1)
+        vein.cache.Store.write("k", std.bytes.of_str("v"), .None)
+    }
+    sql.RecorderCtrl.clear_calls()
+    sql.RecorderCtrl.push_exec(0)
+    sql.RecorderCtrl.push_exec(1)
+    vein.cache.Store.write("k", std.bytes.of_str("v"), .None)
+    recorded_texts()
+}
+
+priv fn sqlite_statements() -> Vec<str> {
+    [
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = ?",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = ?",
+        "DELETE FROM vein_cache_entries WHERE key = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, byte_size = excluded.byte_size",
+        "DELETE FROM vein_cache_entries WHERE key = ?",
+        "DELETE FROM vein_cache_entries WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
+        "DELETE FROM vein_cache_entries",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = ?",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = ?",
+        "UPDATE vein_cache_entries SET value = ?, byte_size = ? WHERE key = ?",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = ?",
+        "UPDATE vein_cache_entries SET value = ?, expires_at = ?, byte_size = ? WHERE key = ?",
+    ]
+}
+
+priv fn postgres_statements() -> Vec<str> {
+    [
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = $1",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = $1",
+        "DELETE FROM vein_cache_entries WHERE key = $1 AND expires_at IS NOT NULL AND expires_at <= $2",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, byte_size = excluded.byte_size",
+        "DELETE FROM vein_cache_entries WHERE key = $1",
+        "DELETE FROM vein_cache_entries WHERE key = $1 AND (expires_at IS NULL OR expires_at > $2)",
+        "DELETE FROM vein_cache_entries",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = $1 FOR UPDATE",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO NOTHING",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = $1 FOR UPDATE",
+        "UPDATE vein_cache_entries SET value = $1, byte_size = $2 WHERE key = $3",
+        "SELECT value, expires_at FROM vein_cache_entries WHERE key = $1 FOR UPDATE",
+        "UPDATE vein_cache_entries SET value = $1, expires_at = $2, byte_size = $3 WHERE key = $4",
+    ]
+}
+
+test "store.db sends the pinned sqlite statements" {
+    let sent = provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), vein.cache.db.Store, std.Log.Null } { sent_by_each_operation() }
+    assert sent == sqlite_statements()
+}
+
+test "store.db sends the pinned postgres statements" {
+    let sent = provide { std.sys.Clock.Fixed, sql.Recorder(.Postgres), vein.cache.db.Store, std.Log.Null } { sent_by_each_operation() }
+    assert sent == postgres_statements()
+}
+
+test "the 256th write sends the pinned sqlite clean-up first" {
+    let sent = provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), vein.cache.db.Store, std.Log.Null } { sent_by_the_256th_write() }
+    assert sent == [
+        "DELETE FROM vein_cache_entries WHERE key IN (SELECT key FROM vein_cache_entries WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?)",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, byte_size = excluded.byte_size",
+    ]
+}
+
+test "the 256th write sends the pinned postgres clean-up first" {
+    let sent = provide { std.sys.Clock.Fixed, sql.Recorder(.Postgres), vein.cache.db.Store, std.Log.Null } { sent_by_the_256th_write() }
+    assert sent == [
+        "DELETE FROM vein_cache_entries WHERE key IN (SELECT key FROM vein_cache_entries WHERE expires_at IS NOT NULL AND expires_at <= $1 LIMIT $2)",
+        "INSERT INTO vein_cache_entries (key, value, expires_at, byte_size) VALUES ($1, $2, $3, $4) ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at, byte_size = excluded.byte_size",
+    ]
+}
+
+test "an increment runs inside one write transaction" {
+    let calls = provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), vein.cache.db.Store, std.Log.Null } {
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_rows(entry("4", .None))
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_commit_ok()
+        let _ = vein.cache.Store.increment("k", 1, .None)
+        let kinds: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Begin { .. } => kinds.push("begin"),
+                .TxQuery { .. } => kinds.push("read in tx"),
+                .TxExec { .. } => kinds.push("write in tx"),
+                .Commit { .. } => kinds.push("commit"),
+                .Dialect => {},
+                _ => kinds.push("outside tx"),
+            }
+        }
+        kinds
+    }
+    assert calls == ["begin", "read in tx", "write in tx", "commit"]
+}
+
+test "the value of a key is a bound parameter, never statement text" {
+    let texts = provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), vein.cache.db.Store, std.Log.Null } {
+        sql.RecorderCtrl.push_exec(1)
+        vein.cache.Store.write("x'); DROP TABLE t; --", std.bytes.of_str("v"), .None)
+        recorded_texts()
+    }
+    for t in texts {
+        assert !t.contains("DROP")
+    }
+}
+
+test "the sqlite schema creates the cache table" {
+    assert schema_sql(.Sqlite).contains("CREATE TABLE vein_cache_entries (")
+}
+
+test "the sqlite schema stores the value as a blob" {
+    assert schema_sql(.Sqlite).contains("value BLOB NOT NULL")
+}
+
+test "the postgres schema stores the value as bytea" {
+    assert schema_sql(.Postgres).contains("value BYTEA NOT NULL")
+}
+
+test "the postgres schema keeps the expiry as a nullable bigint" {
+    assert schema_sql(.Postgres).contains("expires_at BIGINT NULL")
+}
+
+test "both schemas index the expiry for the clean-up" {
+    assert schema_sql(.Sqlite).contains("CREATE INDEX vein_cache_entries_expires_at ON vein_cache_entries (expires_at)")
+    assert schema_sql(.Postgres).contains("CREATE INDEX vein_cache_entries_expires_at ON vein_cache_entries (expires_at)")
+}

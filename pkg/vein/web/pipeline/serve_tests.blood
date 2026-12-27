@@ -70,8 +70,394 @@ test "only a child whose exit was read is recorded as reaped" {
     assert reaped_pid(.Err(std.sys.IoError { kind: .Invalid, path: "" }), 42) is .None
 }
 
+// The worker parent's signals go through `WorkerSignals`; a recording layer keeps them.
+
+/// What `WorkerSignals.Recorded` was asked to send, as `(pid, signal)`.
+priv service SentSignals {
+    fn sent() -> Vec<(u64, i32)>
+}
+
+/// A signaller that signals nothing: it records each request, and answers `ESRCH` (the process is
+/// gone) for every pid in `gone`.
+priv layer WorkerSignals.Recorded(move gone: Vec<u64>): WorkerSignals, SentSignals {
+    let kept: Shared<Mutex<Vec<(u64, i32)>>> = Shared.new_mutex([])
+
+    fn send(pid: u64, signal: i32) fails { std.os.Errno } {
+        kept.with_mutex { all => all.push((pid, signal)) }
+        if gone.contains(pid) {
+            fail std.os.Errno { code: std.os.ESRCH }
+        }
+    }
+
+    fn sent() -> Vec<(u64, i32)> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// One kept log record: level, message and fields as text.
+priv struct ServeRecord {
+    priv level: std.log.Level
+    priv msg: str
+    priv fields: Vec<(str, str)>
+}
+
+/// What `ServeLog.Kept` kept.
+priv service ServeLog {
+    fn records() -> Vec<ServeRecord>
+}
+
+/// A log that keeps every record.
+priv layer ServeLog.Kept: std.Log, ServeLog {
+    let kept: Shared<Mutex<Vec<ServeRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        kept.with_mutex { all => all.push(ServeRecord { level, msg: msg.clone(), fields: kept_fields }) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<ServeRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// Each kept record as `<message> <key>=<value>...`.
+priv fn kept_lines() -> Vec<str> needs { ServeLog } {
+    let out: Vec<str> = []
+    for r in ServeLog.records() {
+        let line = r.msg.clone()
+        for (k, v) in r.fields {
+            line.push(" $k=$v")
+        }
+        out.push(line)
+    }
+    out
+}
+
+test "the parent signals each running worker by the pid it was started with" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([4101, 4102, 4103], 15, .None)
+        assert SentSignals.sent() == [(4101, 15), (4102, 15), (4103, 15)]
+    }
+}
+
+test "the parent does not signal the worker whose exit it already read" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([4101, 4102, 4103], 15, .Some(4102))
+        assert SentSignals.sent() == [(4101, 15), (4103, 15)]
+    }
+}
+
+test "the parent never signals process zero" {
+    provide { WorkerSignals.Recorded([]), ServeLog.Kept } {
+        signal_workers([0, 4102], 2, .None)
+        assert SentSignals.sent() == [(4102, 2)]
+    }
+}
+
+test "a worker that cannot be signalled is logged with its real pid" {
+    provide { WorkerSignals.Recorded([4102]), ServeLog.Kept } {
+        signal_workers([4101, 4102], 15, .None)
+        assert kept_lines() == ["a worker could not be signalled pid=4102"]
+    }
+}
+
+test "a worker that exited by itself is logged with its pid and how it ended" {
+    provide { ServeLog.Kept } {
+        log_worker_exit(4102, std.sys.Exit.Code { code: 0 })
+        assert kept_lines() == ["a worker exited by itself; the others were stopped pid=4102 exit=code 0"]
+    }
+}
+
+test "a stopped worker is logged with its pid and how it ended" {
+    provide { ServeLog.Kept } {
+        log_worker_stopped(4101, std.sys.Exit.Signal { number: 15 })
+        assert kept_lines() == ["a worker stopped pid=4101 exit=signal 15 (SIGTERM)"]
+    }
+}
+
+test "an exit status is decoded as a code, a named signal or unknown" {
+    assert exit_text(std.sys.Exit.Code { code: 3 }) == "code 3"
+    assert exit_text(std.sys.Exit.Signal { number: 9 }) == "signal 9 (SIGKILL)"
+    assert exit_text(std.sys.Exit.Signal { number: 2 }) == "signal 2 (SIGINT)"
+    assert exit_text(std.sys.Exit.Signal { number: 11 }) == "signal 11 (SIGSEGV)"
+    assert exit_text(std.sys.Exit.Signal { number: 64 }) == "signal 64"
+    assert exit_text(std.sys.Exit.Unknown) == "unknown"
+}
+
+test "a worker's own exit fails serve with a message that is not an unknown error" {
+    let std.sys.IoError { kind, path } = worker_gone("/app/blog")
+    assert kind == .Other { code: std.os.ESRCH }
+    assert !kind.message().starts_with("Unknown error")
+    assert path == "/app/blog"
+}
+
+test "serve options have no server tick by default" {
+    assert ServeOptions {}.tick_ms is .None
+}
+
+test "the server tick serve asks for is the one in its options" {
+    assert server_config_of(ServeOptions { tick_ms: .Some(100) }, Config {}, 0, false).tick_ms == .Some(100)
+}
+
+test "no tick in the options asks the server for no tick" {
+    assert server_config_of(ServeOptions {}, Config {}, 0, false).tick_ms is .None
+}
+
+test "the server config keeps the address, port, port sharing and drain time" {
+    let c = server_config_of(ServeOptions { port: 4000 }, Config { drain: std.time.seconds(2) }, 2130706433, true)
+    assert c.addr == 2130706433
+    assert c.port == 4000
+    assert c.reuseport
+    assert c.drain_ms == 2_000
+}
+
 test "forced tls without a trusted proxy is warned about at start" {
     assert tls_redirects_everything(Config { force_tls: true })
     assert !tls_redirects_everything(Config { force_tls: true, trusted_proxies: ["10.0.0.1"] })
     assert !tls_redirects_everything(Config {})
+}
+
+test "trusted proxies on an address beyond this machine are warned about at start" {
+    provide { ServeLog.Kept } {
+        log_start_warnings(ServeOptions { addr: "0.0.0.0" }, Config { trusted_proxies: ["172.16.0.0/12"] })
+        let records = ServeLog.records()
+        assert records.len() == 1
+        let r = records.get_cloned(0) ?? ServeRecord { level: .Trace, msg: "", fields: [] }
+        assert r.level == .Warn
+        assert r.msg == "trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address"
+        assert kept_lines() == ["${r.msg} addr=0.0.0.0"]
+    }
+}
+
+test "trusted proxies on a loopback address, or none listed, are not warned about" {
+    provide { ServeLog.Kept } {
+        log_start_warnings(ServeOptions { addr: "127.0.0.1" }, Config { trusted_proxies: ["10.0.0.1"] })
+        log_start_warnings(ServeOptions { addr: "localhost" }, Config { trusted_proxies: ["10.0.0.1"] })
+        log_start_warnings(ServeOptions { addr: "0.0.0.0" }, Config {})
+        assert ServeLog.records().is_empty()
+    }
+}
+
+test "forced tls without a trusted proxy is logged at start" {
+    provide { ServeLog.Kept } {
+        log_start_warnings(ServeOptions { addr: "127.0.0.1" }, Config { force_tls: true })
+        assert kept_lines() == ["force_tls without trusted_proxies: every request but the health path is redirected"]
+    }
+}
+
+// A stopping server says so (rulings stop-1, stop-3, stop-4). The server reads its signals
+// through `StopNotice.Signals`, whose `try_recv` is `read_noting`; a layer is private to its
+// file, so the tests call `read_noting` over `std.sys.Signals.Test`.
+
+/// What a run of reads answered, and the time of the first stop signal it noted.
+priv struct Reads {
+    priv answers: Vec<Option<std.sys.Signal>>
+    priv since: Option<u64>
+}
+
+/// Raise each of `signals` and read it with `read_noting` (drain `drain_ms`), one at a time (a
+/// test watcher keeps one pending delivery per signal), then read once more with none pending.
+priv fn read_each(drain_ms: u64, signals: [std.sys.Signal]) -> Reads
+    needs { std.sys.Signals, std.sys.Signals.TestControl, std.sys.Clock, std.Log } fails { std.sys.IoError }
+{
+    let since: Option<u64> = .None
+    let watcher = std.sys.Signals.open([.Term, .Int, .Hup])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let answers: Vec<Option<std.sys.Signal>> = []
+    for s in signals {
+        std.sys.Signals.Test.inject(s)
+        answers.push(read_noting(mut since, watcher, drain_ms)?)
+    }
+    answers.push(read_noting(mut since, watcher, drain_ms)?)
+    Reads { answers, since }
+}
+
+/// The level of each kept record.
+priv fn kept_levels() -> Vec<std.log.Level> needs { ServeLog } {
+    let out: Vec<std.log.Level> = []
+    for r in ServeLog.records() {
+        out.push(r.level)
+    }
+    out
+}
+
+test "the first interrupt logs that the server is stopping, with the signal and the drain time" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let _ = read_each(5_000, [.Int])?
+        assert kept_lines() == ["stopping: finishing open requests for up to 5 s signal=SIGINT"]
+        assert kept_levels() == [.Info]
+    }
+}
+
+test "a termination signal logs that the server is stopping, with its name" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let _ = read_each(5_000, [.Term])?
+        assert kept_lines() == ["stopping: finishing open requests for up to 5 s signal=SIGTERM"]
+    }
+}
+
+test "a hangup logs nothing and is not a stop signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let reads = read_each(5_000, [.Hup])?
+        assert kept_lines().is_empty()
+        assert reads.since is .None
+    }
+}
+
+test "every answer of the signal read is passed on unchanged" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        assert read_each(5_000, [.Hup, .Term, .Int, .Hup])?.answers == [.Some(.Hup), .Some(.Term), .Some(.Int), .Some(.Hup), .None]
+    }
+}
+
+test "the stopping record is logged once, whatever signals follow the first" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let _ = read_each(5_000, [.Int, .Int, .Term, .Hup])?
+        assert kept_lines() == ["stopping: finishing open requests for up to 5 s signal=SIGINT"]
+    }
+}
+
+test "an interrupt after a hangup is the first stop signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let _ = read_each(5_000, [.Hup, .Int])?
+        assert kept_lines() == ["stopping: finishing open requests for up to 5 s signal=SIGINT"]
+    }
+}
+
+test "the stopping message gives the drain in seconds, in milliseconds, or not at all" {
+    assert stopping_message(5_000) == "stopping: finishing open requests for up to 5 s"
+    assert stopping_message(1_000) == "stopping: finishing open requests for up to 1 s"
+    assert stopping_message(500) == "stopping: finishing open requests for up to 500 ms"
+    assert stopping_message(1_500) == "stopping: finishing open requests for up to 1500 ms"
+    assert stopping_message(0) == "stopping"
+}
+
+test "a server with no drain logs only that it is stopping" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let _ = read_each(0, [.Term])?
+        assert kept_lines() == ["stopping signal=SIGTERM"]
+    }
+}
+
+test "the time of the first stop signal is kept, not a later one's" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let reads = read_each(5_000, [.Hup, .Int, .Term])?
+        assert reads.since == .Some(0)
+    }
+}
+
+test "a server that returns logs that it stopped and how long the stop took" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        let reads = read_each(5_000, [.Int])?
+        assert reads.since == .Some(40_000_000_000)
+        std.sys.Clock.Test.advance(std.time.nanos(1_250_000_000))
+        log_stopped(reads.since)
+        assert kept_lines().get_cloned(1) == .Some("stopped drain_ms=1250")
+        assert kept_levels() == [.Info, .Info]
+    }
+}
+
+// The layer's own `try_recv` is `read_keeping` over its shared state: these pin that the time of
+// the first stop signal is written back to that state, which `stopped` is then measured from.
+
+test "the shared state keeps the time of the first stop signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Int)
+        assert read_keeping(first, watcher, 5_000)? == .Some(.Int)
+        assert kept_since(first) == .Some(40_000_000_000)
+    }
+}
+
+test "the shared state keeps no time before a stop signal, and the first one's after a later signal" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        assert read_keeping(first, watcher, 5_000)? is .None
+        assert kept_since(first) is .None
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Term)
+        let _ = read_keeping(first, watcher, 5_000)?
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        std.sys.Signals.Test.inject(.Int)
+        let _ = read_keeping(first, watcher, 5_000)?
+        assert kept_since(first) == .Some(40_000_000_000)
+    }
+}
+
+test "a server that stopped reports the time since the signal its shared state kept" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Test, ServeLog.Kept } {
+        let first: Shared<Mutex<Option<u64>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex(move first)
+        let watcher = std.sys.Signals.open([.Term, .Int])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        std.sys.Signals.Test.inject(.Int)
+        let _ = read_keeping(first, watcher, 5_000)?
+        std.sys.Clock.Test.advance(std.time.nanos(5_002_000_000))
+        log_stopped(kept_since(first))
+        assert kept_lines() == [
+            "stopping: finishing open requests for up to 5 s signal=SIGINT",
+            "stopped drain_ms=5002",
+        ]
+    }
+}
+
+test "a server that returns without a stop signal logs that it stopped in no time" {
+    provide { std.sys.Clock.Test, ServeLog.Kept } {
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        log_stopped(.None)
+        assert kept_lines() == ["stopped drain_ms=0"]
+    }
+}
+
+test "the worker parent logs that it is stopping the workers, with the signal" {
+    provide { ServeLog.Kept } {
+        log_stopping_workers(.Int)
+        log_stopping_workers(.Term)
+        assert kept_lines() == ["stopping the workers signal=SIGINT", "stopping the workers signal=SIGTERM"]
+        assert kept_levels() == [.Info, .Info]
+    }
+}
+
+test "no stop record carries a path, an address or a secret" {
+    provide { std.sys.Signals.Test, std.sys.Clock.Fixed, ServeLog.Kept } {
+        let reads = read_each(5_000, [.Term])?
+        log_stopped(reads.since)
+        log_stopping_workers(.Int)
+        for r in ServeLog.records() {
+            for (k, _v) in r.fields {
+                assert k == "signal" || k == "drain_ms"
+            }
+            assert !r.msg.contains("/")
+        }
+        assert ServeLog.records().len() == 3
+    }
 }

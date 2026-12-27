@@ -9,54 +9,152 @@ pub struct Blob {
     pub filename: str
     pub content_type: str
     pub byte_size: i64
+    /// The lowercase hex SHA-256 of the bytes (ruling W3-7).
     pub checksum: str
     /// Nanoseconds since the Unix epoch, as in `std.time.Timestamp.ns` (`sql` has no `Timestamp`
     /// column type).
     pub created_at: i64
 }
 
-/// Store `data` under a new key and record it.
-// pending: WP-31
+/// The most bytes `store` takes: 100 MiB.
+priv const MAX_STORED_BYTES: u64 = 104_857_600
+
+/// The most bytes of a filename `store` keeps.
+priv const MAX_FILENAME_BYTES: u64 = 255
+
+/// Store `data` under a new key and record it. The stored type is `vein.mime.sniff(data)` when it
+/// answers; otherwise `content_type` only if it is `text/plain`, `text/csv`,
+/// `application/octet-stream`, `application/pdf` or `application/zip`, else
+/// `application/octet-stream` (ruling W3-8).
+///
+/// More than 100 MiB is `TooLarge` and stores nothing. The key is 28 random characters of
+/// `[a-z0-9]`; the filename keeps its first 255 bytes (cut on a character boundary); `checksum`
+/// is the lowercase hex SHA-256 of `data`; `created_at` is the wall clock. The bytes go to
+/// `Blobs` first, then the row is inserted; when the insert fails the bytes are removed (best
+/// effort) and the failure is `Database`. Nothing is logged: `store` has no `std.Log`.
 pub fn store(filename: str, content_type: str, data: [u8]) -> Blob needs { Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
-    assert false
-    fail .Io
+    if data.len() > MAX_STORED_BYTES {
+        fail .TooLarge
+    }
+    let key = new_key()
+    let kind = stored_type(content_type, data)
+    let checksum = std.enc.hex_str(std.crypto.sha256(data))
+    Blobs.put(key, data, kind)?
+    let name = kept_filename(filename)
+    let now = std.sys.Clock.wall().ns
+    // `data.len()` is at most 100 MiB, well inside `i64`.
+    let size = data.len().to_i64()
+    match try insert_blob_sql(key, name, kind, size, checksum, now).returning_one<Blob>() {
+        .Ok(blob) => blob,
+        .Err(e) => {
+            // Best effort: when the bytes cannot be removed either, the row failure is still the
+            // one reported, and the bytes stay as an orphan no row names.
+            let _ = bytes_removed(key)
+            fail .Database(e)
+        },
+    }
 }
 
-/// Link `blob` to a record under `name`.
-// pending: WP-31
+/// Removes the bytes under `key`; answers whether that worked.
+priv fn bytes_removed(key: str) -> bool needs { Blobs } {
+    (try Blobs.remove(key)).is_ok()
+}
+
+/// Link `blob` to a record under `name`. Linking the same blob again under the same name keeps
+/// one link.
 pub fn attach(record: str, record_id: i64, name: str, blob: Blob) needs { sql.Db, std.sys.Clock } fails { Error } {
-    assert false
+    let now = std.sys.Clock.wall().ns
+    let _ = attach_sql(record, record_id, name, blob.id, now).exec() catch { e => fail .Database(e) }
 }
 
-/// The blobs linked to a record under `name`.
-// pending: WP-31
+/// The blobs linked to a record under `name`, in the order they were linked.
 pub fn attached(record: str, record_id: i64, name: str) -> Vec<Blob> needs { sql.Db } fails { Error } {
-    assert false
-    []
+    attached_sql(record, record_id, name).query_as<Blob>() catch { e => fail .Database(e) }
 }
 
-/// Unlink every blob linked to a record under `name`.
-// pending: WP-31
+/// Unlink every blob linked to a record under `name`. The blobs and their bytes stay; `purge`
+/// removes them.
 pub fn detach(record: str, record_id: i64, name: str) needs { sql.Db } fails { Error } {
-    assert false
+    let _ = detach_sql(record, record_id, name).exec() catch { e => fail .Database(e) }
 }
 
-/// Remove the bytes and the record of `blob`.
-// pending: WP-31
+/// Remove the bytes and the record of `blob`: in one write transaction, its variants' records,
+/// rows and links, then its own links and row; after the commit, the bytes of every row deleted
+/// (the stored key, not `blob.key`). Bytes already gone are not an error. A failure to remove
+/// bytes after the commit leaves those bytes behind and is passed on.
 pub fn purge(blob: Blob) needs { Blobs, sql.Db } fails { Error } {
-    assert false
+    let id = blob.id
+    let deleted: Vec<Blob> = sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { purge_rows(id)? }
+    } catch {
+        e => fail .Database(e)
+    }
+    let failed: Option<Error> = .None
+    for gone in deleted {
+        match try Blobs.remove(gone.key) {
+            .Ok(_) => {},
+            .Err(.NotFound) => {},
+            .Err(e) => failed = .Some(e),
+        }
+    }
+    if failed is .Some(e) {
+        fail e
+    }
 }
 
-/// A signed, expiring path that `Files` serves.
-// pending: WP-31
-pub fn signed_path(blob: Blob, expires_in: std.time.Duration) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
+/// A signed path under `FILES_PATH` that `Files.show` serves until `expires_in` from now (the
+/// clock turns it into `SignOptions.expires_at`, ruling W3-7). `expires_in` is held between 0 and
+/// 7 days. The path holds only `[A-Za-z0-9._%/-]` (W3-32). Its filename segment is the blob's
+/// filename (with `/`, `\` and control bytes written `_`), percent-encoded; it never locates
+/// anything, and `Files.show` answers 404 when it is not the blob's own.
+pub fn signed_path(blob: Blob, expires_in: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    path_for(blob, expires_in)
 }
 
-/// The tables for blobs, attachments and variants, for the app's generated migration.
-// pending: WP-31
+/// The tables for blobs, attachments and variants, for the app's generated migration. SQLite and
+/// PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
 pub fn schema_sql(dialect: sql.Dialect) -> str {
-    assert false
-    ""
+    match dialect {
+        .Postgres => schema_postgres(),
+        _ => schema_sqlite(),
+    }
+}
+
+/// The blob with id `id`.
+priv fn load_blob(id: i64) -> Blob needs { sql.Db } fails { Error } {
+    let found = select_blob_sql(id).query_opt<Blob>() catch { e => fail .Database(e) }
+    let .Some(blob) = found else { fail .NotFound }
+    blob
+}
+
+/// Deletes the rows of blob `id` and of its variants; answers every blob row deleted.
+priv fn purge_rows(id: i64) -> Vec<Blob> needs { sql.Db } fails { sql.Error } {
+    let variants = variants_of_sql(id).query_as<Blob>()?
+    let _ = delete_variant_records_sql(id).exec()?
+    let deleted: Vec<Blob> = []
+    for v in variants {
+        let _ = delete_variant_records_sql(v.id).exec()?
+        let _ = delete_attachments_sql(v.id).exec()?
+        if delete_blob_sql(v.id).returning_opt<Blob>()? is .Some(row) {
+            deleted.push(row)
+        }
+    }
+    let _ = delete_attachments_sql(id).exec()?
+    if delete_blob_sql(id).returning_opt<Blob>()? is .Some(row) {
+        deleted.push(row)
+    }
+    deleted
+}
+
+/// The first 255 bytes of `filename`, cut on a character boundary.
+priv fn kept_filename(filename: str) -> str {
+    if filename.len() <= MAX_FILENAME_BYTES {
+        return filename.clone()
+    }
+    let end = filename.floor_char_boundary(MAX_FILENAME_BYTES)
+    let out = std.bytes.Bytes.new()
+    for i in 0..end {
+        out.push_byte(filename.byte(i))
+    }
+    out.to_str() ?? ""
 }

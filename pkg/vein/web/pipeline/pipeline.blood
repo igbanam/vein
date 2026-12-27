@@ -28,6 +28,11 @@ priv const PUBLIC_CACHE_CONTROL: str = "no-cache"
 /// 2. `config.force_tls` and the request is not secure (only a trusted proxy can say it is, ruling
 ///    P78): a redirect to `https://<host><target>`, 301 for `GET` and `HEAD` and 307 otherwise;
 ///    400 with no usable host.
+///
+///    Steps 1 and 2 are skipped for a request whose path is exactly `config.health_path` (ruling
+///    W3-26): Kamal's probe comes over plain HTTP with the container's address as `Host`. The
+///    probe's reply still gets the security headers from `finish`, and it travels over plain HTTP
+///    to any host name, so the route at that path must answer nothing secret.
 /// 3. `config.cors` is set and the request is a preflight: upstream's `cors_preflight` answer.
 /// 4. A `GET` or `HEAD` whose path passes the static path rule (`static_path`): the asset the
 ///    `Manifest` holds for it (200), else a regular file under `config.public_dir` through
@@ -56,14 +61,29 @@ pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Resp
     .None
 }
 
-/// Steps 1 to 3 of `before_routing`: the host guard, the TLS redirect and the preflight.
-priv fn guard_reply(req: http.Request, config: Config) -> Option<http.Response> {
+/// Steps 1 and 2 of `before_routing`, alone: the host guard (403) and the TLS redirect, with the
+/// health path exempt from both, exactly as `before_routing` applies them (lead ruling W1). For a
+/// request the app's root answers itself and never hands to `Site.Web` (the cable's event stream
+/// and WebSocket upgrade): `if guard(req, config) is .Some(refusal) { ... finish_early(req,
+/// refusal, config) ... }` before answering it, so `web.hosts` and `web.force_tls` hold there too.
+/// A preflight and static files are not its business. Reads only the head.
+pub fn guard(req: http.Request, config: Config) -> Option<http.Response> {
     let origin = origin_of(req, config)
-    if !config.hosts.is_empty() && !host_listed(origin.host, config.hosts) {
+    let probe = is_health_probe(req.path(), config.health_path)
+    if !probe && !config.hosts.is_empty() && !host_listed(origin.host, config.hosts) {
         return .Some(http.Response.status(403))
     }
-    if config.force_tls && !origin.is_secure {
+    if !probe && config.force_tls && !origin.is_secure {
         return .Some(tls_redirect(req, origin.host))
+    }
+    .None
+}
+
+/// Steps 1 to 3 of `before_routing`: `guard` (the host guard and the TLS redirect; the health
+/// path skips both), then the preflight.
+priv fn guard_reply(req: http.Request, config: Config) -> Option<http.Response> {
+    if guard(req, config) is .Some(refusal) {
+        return .Some(refusal)
     }
     if config.cors is .Some(cors) {
         if req.cors_preflight(cors) is .Some(reply) {
@@ -71,6 +91,17 @@ priv fn guard_reply(req: http.Request, config: Config) -> Option<http.Response> 
         }
     }
     .None
+}
+
+/// Whether `path` (the request target's path, as sent, without its query) is exactly
+/// `health_path` (ruling W3-26): byte for byte, so `/up/`, `/UP`, `/%75p` and `/up/x` are not it.
+/// An empty `health_path` matches nothing.
+priv fn is_health_probe(path: [u8], health_path: str) -> bool {
+    if health_path.is_empty() || path.len() != health_path.len() {
+        return false
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(path) else { return false }
+    text == health_path
 }
 
 /// Step 5 of `before_routing`: a `POST` naming another method in its body becomes that method.

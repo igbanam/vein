@@ -1,0 +1,198 @@
+namespace vein.cable
+
+/// A token for `name` whose MAC was made under `purpose`.
+priv fn token_under(purpose: str, name: str) -> str needs { vein.crypto.Keys } {
+    let tag = vein.crypto.Keys.mac(purpose, std.bytes.of_str(name))
+    "${std.enc.base64_str(std.bytes.of_str(name), .UrlNoPad)}--${std.enc.hex_32(tag)}"
+}
+
+/// `text` repeated `n` times.
+priv fn repeated(text: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n {
+        b.push_str(text)
+    }
+    b.to_str() ?? ""
+}
+
+test "a signed stream is the base64url name, two dashes and the hex mac" {
+    provide { vein.crypto.Keys.Fixed } {
+        let tag = vein.crypto.Keys.mac("vein.cable.stream", std.bytes.of_str("posts"))
+        assert signed_stream("posts") == "cG9zdHM--${std.enc.hex_32(tag)}"
+    }
+}
+
+test "the stream path carries the signed name in s" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_path("posts") == "/vein/cable/stream?s=${signed_stream("posts")}"
+    }
+}
+
+/// True when every byte of `path` is in `[A-Za-z0-9._%/?=_-]` (W3-32, W3-32a).
+priv fn is_url_safe_path(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '%' || b == '/' || b == '?' || b == '=' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+test "a name whose token holds an underscore is signed with one" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert signed_stream("\u{ffff}").starts_with("77-_--")
+    }
+}
+
+test "a stream path stays within the URL-safe bytes" {
+    provide { vein.crypto.Keys.Fixed } {
+        let names: Vec<str> = ["posts", "\u{ffff}", "~~~", "posts:42/comments é", "a b&c\"<>"]
+        let all_safe = true
+        for n in names {
+            all_safe = all_safe && is_url_safe_path(stream_path(n))
+        }
+        assert all_safe
+    }
+}
+
+test "a signed stream reads back as its name" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(signed_stream("posts")) == .Some("posts")
+    }
+}
+
+test "a name whose base64url ends in a dash is signed with three dashes in a row" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert signed_stream("~~~").starts_with("fn5---")
+    }
+}
+
+test "a name whose base64url ends in a dash reads back" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(signed_stream("~~~")) == .Some("~~~")
+    }
+}
+
+test "a name of any UTF-8 text reads back" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(signed_stream("posts:42/comments é")) == .Some("posts:42/comments é")
+    }
+}
+
+test "a tampered tag is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        let good = signed_stream("posts")
+        let last = good.len() - 1
+        let flipped = if good.byte(last) == '0' { "1" } else { "0" }
+        assert stream_name_of("${good[0..last]}$flipped") is .None
+    }
+}
+
+test "a token for another name is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        let good = signed_stream("posts")
+        let tag: view str = good[9..good.len()]
+        assert stream_name_of("${std.enc.base64_str(std.bytes.of_str("admin"), .UrlNoPad)}--$tag") is .None
+    }
+}
+
+test "a token signed under another purpose is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(token_under("vein.storage.blob", "posts")) is .None
+    }
+}
+
+test "a token without its last digit is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        let good = signed_stream("posts")
+        assert stream_name_of(good[0..good.len() - 1]) is .None
+    }
+}
+
+test "a token without its tag is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of("cG9zdHM--") is .None
+    }
+}
+
+test "a bare name is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of("cG9zdHM") is .None
+    }
+}
+
+test "an uppercase tag is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        let good = signed_stream("posts")
+        assert stream_name_of("cG9zdHM--${good[9..good.len()].upper()}") is .None
+    }
+}
+
+test "a padded name is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        let good = signed_stream("posts")
+        assert stream_name_of("cG9zdHM=--${good[9..good.len()]}") is .None
+    }
+}
+
+test "an empty name is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(signed_stream("")) is .None
+    }
+}
+
+test "a name of 512 bytes reads back" {
+    provide { vein.crypto.Keys.Fixed } {
+        let name = repeated("n", 512)
+        assert stream_name_of(signed_stream(name)) == .Some(name)
+    }
+}
+
+test "a name past 512 bytes is refused even when signed" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(signed_stream(repeated("n", 513))) is .None
+    }
+}
+
+test "a name that is not UTF-8 is refused even when signed" {
+    provide { vein.crypto.Keys.Fixed } {
+        let raw: Vec<u8> = [0xff, 0xfe]
+        let tag = vein.crypto.Keys.mac("vein.cable.stream", raw)
+        assert stream_name_of("${std.enc.base64_str(raw, .UrlNoPad)}--${std.enc.hex_32(tag)}") is .None
+    }
+}
+
+test "the token is read from s" {
+    assert token_in_query(std.bytes.of_str("x=1&s=abc--00&y=2")) == .Some("abc--00")
+}
+
+test "the first s is the token" {
+    assert token_in_query(std.bytes.of_str("s=one&s=two")) == .Some("one")
+}
+
+test "a query without s has no token" {
+    assert token_in_query(std.bytes.of_str("ss=abc&t=1")) is .None
+}
+
+test "an empty s is no token" {
+    assert token_in_query(std.bytes.of_str("s=")) is .None
+}
+
+test "an s of 4 KiB is read" {
+    assert token_in_query(std.bytes.of_str("s=${repeated("a", 4_096)}")) is .Some(_)
+}
+
+test "an s past 4 KiB is not read" {
+    assert token_in_query(std.bytes.of_str("s=${repeated("a", 4_097)}")) is .None
+}
+
+test "a 64 KiB query of junk has no token" {
+    assert token_in_query(std.bytes.of_str(repeated("&s", 32_768))) is .None
+}
+
+test "a 1 MiB token is refused" {
+    provide { vein.crypto.Keys.Fixed } {
+        assert stream_name_of(repeated("a-", 524_288)) is .None
+    }
+}

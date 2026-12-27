@@ -287,7 +287,7 @@ function effects(stage, article) {
     for (const f of figures) f.hidden = f.dataset.mode !== mode;
     say(status, mode === 'test'
       ? 'In a test: sql.sqlite.MemoryWith, std.sys.Clock.Test, Keys.Fixed, Queue.Memory and Delivery.Memory.'
-      : 'In the app: sql.sqlite.Open, std.sys.Host, Keys.Live, Queue.Db and Delivery.Smtp.');
+      : 'In the app: sql.sqlite.Open, std.sys.Host, Keys.Live, Queue.Db and vein.mail.smtp.Delivery.');
   };
   list.addEventListener('tabchange', (e) => { stage.classList.add('has-switched'); show(e.detail.id); });
   const selected = list.querySelector('[aria-selected="true"]');

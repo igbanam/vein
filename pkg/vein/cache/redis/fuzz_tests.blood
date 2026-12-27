@@ -1,0 +1,122 @@
+namespace vein.cache.redis
+
+// The reply readers fed arbitrary bytes, decoded under `reply_limits` as `Wire.Live` decodes them
+// (PF-26: no trap reachable from a Redis reply), and the large-input cases.
+
+/// A RESP piece: type prefixes, lengths, line ends, the cursor of a scan, or raw bytes.
+priv fn draw_resp_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(16)
+    if k == 0 { out.push_str("*2\r\n") }
+    else if k == 1 { out.push_str("$1\r\n0\r\n") }
+    else if k == 2 { out.push_str("$") }
+    else if k == 3 { out.push_str("*") }
+    else if k == 4 { out.push_str(":") }
+    else if k == 5 { out.push_str("\r\n") }
+    else if k == 6 { out.push_str("-ERR x\r\n") }
+    else if k == 7 { out.push_str("_\r\n") }
+    else if k == 8 { out.push_str("$-1\r\n") }
+    else if k == 9 { out.push_str("99999999999999999999") }
+    else if k == 10 { out.push_str("-9223372036854775808") }
+    else if k == 11 { out.push_str("~1\r\n") }
+    else if k == 12 { out.push_str("|1\r\n+a\r\n+b\r\n") }
+    else if k == 13 { out.push_byte(t.uint_span(0, 255).to_u8()) }
+    else { out.push_bytes(t.bytes(12)) }
+}
+
+test "fuzz: a reply of arbitrary bytes is read or refused by every reader, never a trap" (seed: u64, mut t: std.Tape) {
+    let bytes = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 40)
+    for _ in 0..n { draw_resp_piece(mut t, mut bytes) }
+    let decoded = try redis.decode_one_with(bytes.view_of(), reply_limits())
+    let held: bool = match decoded {
+        .Ok(.Some((v, used))) => used <= bytes.len() && readers_hold(v),
+        _ => true,
+    }
+    assert held
+}
+
+/// Runs every reader on `v`; true when what they answer keeps their limits.
+priv fn readers_hold(v: redis.Value) -> bool {
+    let _ = read_reply(v.clone())
+    let _ = removed_reply(v.clone())
+    let _ = stored_reply(v.clone())
+    let _ = count_reply(v.clone())
+    match scan_reply(v.clone()) {
+        .Some(round) => {
+            let bounded = round.cursor.len() >= 1 && round.cursor.len() <= 20
+            let _ = scan_done(round.cursor)
+            bounded
+        },
+        .None => true,
+    }
+}
+
+/// A `SCAN` reply listing `n` keys of `key_len` bytes.
+priv fn large_scan(n: u64, key_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*2\r\n$1\r\n0\r\n*$n\r\n")
+    let key = ""
+    for _ in 0..key_len { key.push("k") }
+    for _ in 0..n { out.push_str("$$$key_len\r\n$key\r\n") }
+    out
+}
+
+test "a scan reply of 65,536 keys is read in full" {
+    let bytes = large_scan(65_536, 16)
+    let decoded = try redis.decode_one_with(bytes.view_of(), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    let keys = match scan_reply(v) {
+        .Some(round) => round.keys.len(),
+        .None => 0,
+    }
+    assert keys == 65_536
+}
+
+test "a scan reply past 65,536 keys is refused before it is read" {
+    let bytes = large_scan(65_537, 1)
+    let decoded = try redis.decode_one_with(bytes.view_of(), reply_limits())
+    assert decoded is .Err(_)
+}
+
+test "a value of eight mebibytes is read whole" {
+    let size: u64 = 8_388_608
+    let out = std.bytes.Bytes.new()
+    out.push_str("$$$size\r\n")
+    for _ in 0..size { out.push_byte('v') }
+    out.push_str("\r\n")
+    let decoded = try redis.decode_one_with(out.view_of(), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    let got: u64 = match read_reply(v) {
+        .Some(.Some(b)) => b.len(),
+        _ => 0,
+    }
+    assert got == size
+}
+
+test "a reply nested past depth 8 is refused" {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..9 { out.push_str("*1\r\n") }
+    out.push_str(":1\r\n")
+    assert (try redis.decode_one_with(out.view_of(), reply_limits())) is .Err(_)
+}
+
+test "a scan cursor past twenty digits is refused" {
+    let text = "*2\r\n$$21\r\n123456789012345678901\r\n*0\r\n"
+    let decoded = try redis.decode_one_with(std.bytes.of_str(text), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    assert scan_reply(v) is .None
+}
+
+test "a scan cursor that is not decimal is refused" {
+    let text = "*2\r\n$$2\r\n1a\r\n*0\r\n"
+    let decoded = try redis.decode_one_with(std.bytes.of_str(text), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    assert scan_reply(v) is .None
+}
+
+test "a scan key that is not a bulk string is refused" {
+    let text = "*2\r\n$$1\r\n0\r\n*1\r\n:5\r\n"
+    let decoded = try redis.decode_one_with(std.bytes.of_str(text), reply_limits())
+    let .Ok(.Some((v, _))) = decoded else { assert false; return }
+    assert scan_reply(v) is .None
+}

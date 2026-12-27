@@ -524,6 +524,282 @@ test "a host guard refusal is logged once as a request" {
     }
 }
 
+test "an early reply keeps a client's request id of 64 characters and replaces one of 65" {
+    let sixty_four = "a".repeat(64)
+    let sixty_five = "a".repeat(65)
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let kept = finished_early(get("/x", "X-Request-Id: ${sixty_four}\r\n"), http.Response.status(403), Config {})
+        assert kept.header("X-Request-Id") == .Some(sixty_four)
+        let replaced = finished_early(get("/x", "X-Request-Id: ${sixty_five}\r\n"), http.Response.status(403), Config {})
+        assert replaced.header("X-Request-Id") != .Some(sixty_five)
+    }
+}
+
+// The request log masks the token of a stored file's path (ruling 31b-logmask; contracts 24).
+
+/// A file token as `vein.storage` writes them: long, URL-safe, secret.
+priv const FILE_TOKEN: str = "eyJibG9iIjo0Mn0--0123456789abcdef0123456789abcdef"
+
+/// The `path` field of the one request record kept, after `reply` to `req` is finished.
+priv fn logged_path_of(move req: http.Request) -> str
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log, SessionStore, Recording }
+{
+    let _ = finished(move req, http.Response.status(200), Config {})
+    let requests = records_on("vein.web.request")
+    let rec = requests.get_cloned(requests.len() - 1) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+    log_field(rec, "path")
+}
+
+test "the request log hides the token of a stored file's signed path" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(get("/vein/files/${FILE_TOKEN}/photo.png", "")) == "/vein/files/[FILTERED]/photo.png"
+    }
+}
+
+test "the request log hides the token of a stored file's redirect path" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(get("/vein/files/redirect/${FILE_TOKEN}/a.pdf", "")) == "/vein/files/redirect/[FILTERED]/a.pdf"
+    }
+}
+
+test "the request log hides the token of a disk upload path" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(request_of("PUT", "/vein/files/disk/${FILE_TOKEN}", "", "x")) == "/vein/files/disk/[FILTERED]"
+    }
+}
+
+test "the request log keeps the direct upload path, which holds no token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(request_of("POST", "/vein/files/direct_uploads", "", "")) == "/vein/files/direct_uploads"
+    }
+}
+
+test "the request log hides a token behind a percent-encoded files prefix" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(get("/vein/%66iles/${FILE_TOKEN}/x.png", "")) == "/vein/%66iles/[FILTERED]/x.png"
+    }
+}
+
+test "the request log hides a token behind doubled slashes" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_path_of(get("//vein//files//${FILE_TOKEN}/x.png", "")) == "//vein//files//[FILTERED]/x.png"
+    }
+}
+
+test "the request log writes no record holding a file token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let _ = logged_path_of(get("/vein/files/${FILE_TOKEN}/photo.png", "Host: blog.example\r\n"))
+        let _ = logged_path_of(request_of("PUT", "/vein/files/disk/${FILE_TOKEN}", "", "x"))
+        let holding: Vec<LogRecord> = []
+        for r in Recording.records() {
+            if log_holds(r, FILE_TOKEN) { holding.push(r.clone()) }
+        }
+        assert holding.is_empty()
+    }
+}
+
+test "an early reply's request log hides a file token too" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, vein.assets.Manifest.Embedded([]), Recording.Log } {
+        let req = request_of("GET", "/vein/files/${FILE_TOKEN}/photo.png", "Host: evil.example\r\n", "")
+        let early = before_routing(mut req, config) ?? http.Response.status(0)
+        let _ = finish_early(req, move early, config)
+        let rec = records_on("vein.web.request").get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert log_field(rec, "path") == "/vein/files/[FILTERED]/photo.png"
+    }
+}
+
+test "the request log hides a token behind a dot segment" {
+    assert logged_path("/vein/./files/${FILE_TOKEN}/x.png") == "/vein/./files/[FILTERED]/x.png"
+}
+
+test "the request log hides a token behind a percent-encoded dot segment" {
+    assert logged_path("/vein/files/%2e/disk/${FILE_TOKEN}") == "/vein/files/%2e/disk/[FILTERED]"
+}
+
+test "the request log hides a token after a dot segment in the token's place" {
+    assert logged_path("/vein/files/./${FILE_TOKEN}/x.png") == "/vein/files/./[FILTERED]/x.png"
+}
+
+test "the request log hides a cable stream token behind a dot segment" {
+    assert logged_params("/vein/./cable/stream", "s=${STREAM_TOKEN}", []) == "s=[FILTERED]"
+}
+
+test "the request log keeps paths outside the files mount as they came" {
+    assert logged_path("/posts/12") == "/posts/12"
+    assert logged_path("/vein/filesx/${FILE_TOKEN}") == "/vein/filesx/${FILE_TOKEN}"
+    assert logged_path("/posts/vein/files/abc") == "/posts/vein/files/abc"
+    assert logged_path("/vein/cable/stream") == "/vein/cable/stream"
+    assert logged_path("/VEIN/files/abc") == "/VEIN/files/abc"
+    assert logged_path("/vein/files") == "/vein/files"
+    assert logged_path("/vein/files/") == "/vein/files/"
+    assert logged_path("") == ""
+    assert logged_path("*") == "*"
+}
+
+test "the request log hides only the token segment of a files path" {
+    assert logged_path("/vein/files/abc") == "/vein/files/[FILTERED]"
+    assert logged_path("/vein/files/abc/a/b") == "/vein/files/[FILTERED]/a/b"
+    assert logged_path("/vein/files/redirect/abc/x") == "/vein/files/redirect/[FILTERED]/x"
+    assert logged_path("/vein/files/redirect") == "/vein/files/redirect"
+    assert logged_path("/vein/files/disk/abc") == "/vein/files/disk/[FILTERED]"
+    assert logged_path("/vein/files/disk/abc/") == "/vein/files/disk/[FILTERED]/"
+    assert logged_path("/vein/files/direct_uploads/abc") == "/vein/files/direct_uploads/abc"
+    assert logged_path("/vein/%46iles/abc") == "/vein/%46iles/abc"
+    assert logged_path("/v%65in/files/abc") == "/v%65in/files/[FILTERED]"
+    assert logged_path("/vein/files/%64isk/abc") == "/vein/files/%64isk/[FILTERED]"
+}
+
+test "the request log masks a long files path in one pass" {
+    let token = "t".repeat(1_048_576)
+    let masked = logged_path("/vein/files/${token}/x.png")
+    assert masked == "/vein/files/[FILTERED]/x.png"
+    let plain = "/a".repeat(524_288)
+    assert logged_path(plain) == plain
+}
+
+test "fuzz: the request log never writes a files token and never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefix = match t.uint_span(0, 6) {
+        0 => "/vein/files/"
+        1 => "/vein/files/redirect/"
+        2 => "/vein/files/disk/"
+        3 => "//vein//files//"
+        4 => "/vein/%66iles/"
+        _ => "/v%65in/files/"
+    }
+    let rest = t.ascii(24)
+    let masked = logged_path("${prefix}SECRETTOKEN${rest}")
+    assert !masked.contains("SECRETTOKEN")
+    let any = t.utf8(64)
+    let _ = logged_path(any)
+}
+
+// The request log masks the cable stream token, the `s` query parameter on `/vein/cable/stream`
+// (ruling 39-cable-token).
+
+/// A signed stream name as `vein.cable` writes them.
+priv const STREAM_TOKEN: str = "InBvc3RzIg--fedcba9876543210fedcba9876543210"
+
+/// The `params` field of the one request record kept, after `req` is finished.
+priv fn logged_params_of(move req: http.Request) -> str
+    needs { vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log, SessionStore, Recording }
+{
+    let _ = finished(move req, http.Response.status(200), Config {})
+    let requests = records_on("vein.web.request")
+    let rec = requests.get_cloned(requests.len() - 1) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+    log_field(rec, "params")
+}
+
+test "the request log hides the cable stream token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_params_of(get("/vein/cable/stream?s=${STREAM_TOKEN}", "")) == "s=[FILTERED]"
+    }
+}
+
+test "the request log hides every cable stream token among other fields" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let params = logged_params_of(get("/vein/cable/stream?a=1&s=${STREAM_TOKEN}&s=${STREAM_TOKEN}", ""))
+        assert params == "a=1&s=[FILTERED]&s=[FILTERED]"
+    }
+}
+
+test "the request log hides a cable stream token under an encoded key or path" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        assert logged_params_of(get("/vein/cable/stream?%73=${STREAM_TOKEN}", "")) == "%73=[FILTERED]"
+        assert logged_params_of(get("/vein/cable/stream?S=${STREAM_TOKEN}", "")) == "S=[FILTERED]"
+        assert logged_params_of(get("/vein/cable/%73tream?s=${STREAM_TOKEN}", "")) == "s=[FILTERED]"
+        assert logged_params_of(get("//vein//cable//stream/?s=${STREAM_TOKEN}", "")) == "s=[FILTERED]"
+        assert logged_params_of(get("/vein/cable/stream?s", "")) == "[FILTERED]"
+    }
+}
+
+test "the request log keeps an s field outside the cable stream path" {
+    assert logged_params("/posts", "s=abc", []) == "s=abc"
+    assert logged_params("/vein/cable", "s=abc", []) == "s=abc"
+    assert logged_params("/vein/cable/stream/x", "s=abc", []) == "s=abc"
+    assert logged_params("/vein/cable/streams", "s=abc", []) == "s=abc"
+    assert logged_params("/vein/cable/stream", "sx=abc&xs=abc", []) == "sx=abc&xs=abc"
+    assert logged_params("/vein/cable/stream", "password=p&s=t", ["password"]) == "password=[FILTERED]&s=[FILTERED]"
+}
+
+test "an early reply's request log hides the cable stream token" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, vein.assets.Manifest.Embedded([]), Recording.Log } {
+        let req = request_of("GET", "/vein/cable/stream?s=${STREAM_TOKEN}", "Host: evil.example\r\n", "")
+        let early = before_routing(mut req, config) ?? http.Response.status(0)
+        let _ = finish_early(req, move early, config)
+        let holding: Vec<LogRecord> = []
+        for r in Recording.records() {
+            if log_holds(r, STREAM_TOKEN) { holding.push(r.clone()) }
+        }
+        assert records_on("vein.web.request").len() == 1
+        assert holding.is_empty()
+    }
+}
+
+test "a guard refusal of a cable stream, finished early, is logged once without its token" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let req = request_of("GET", "/vein/cable/stream?s=${STREAM_TOKEN}", "Host: evil.example\r\n", "")
+        let refusal = guard(req, config) ?? http.Response.status(0)
+        let r = finish_early(req, move refusal, config)
+        let holding: Vec<LogRecord> = []
+        for rec in Recording.records() {
+            if log_holds(rec, STREAM_TOKEN) { holding.push(rec.clone()) }
+        }
+        assert r.status == 403
+        assert records_on("vein.web.request").len() == 1
+        assert holding.is_empty()
+    }
+}
+
+test "a guard refusal of a socket upgrade, finished early, is logged without its identity token" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let req = request_of("GET", "/vein/cable/socket?token=${STREAM_TOKEN}", "Host: evil.example\r\n", "")
+        let refusal = guard(req, config) ?? http.Response.status(0)
+        let _ = finish_early(req, move refusal, config)
+        let holding: Vec<LogRecord> = []
+        for rec in Recording.records() {
+            if log_holds(rec, STREAM_TOKEN) { holding.push(rec.clone()) }
+        }
+        assert records_on("vein.web.request").len() == 1
+        assert holding.is_empty()
+    }
+}
+
+test "an overflowing session's record on the cable stream path holds no stream token" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let big = "q".repeat(5_000)
+        let f = Visit.open(get("/vein/cable/stream?s=${STREAM_TOKEN}", ""), Config {})
+        let _ = provide { Session.Live(f.share()) } { Session.set("k", move big) }
+        let _ = finish(move f, page(200, "<p>x</p>"), Config {})
+        assert records_on("vein.error").len() == 1
+        let holding: Vec<LogRecord> = []
+        for r in Recording.records() {
+            if log_holds(r, STREAM_TOKEN) { holding.push(r.clone()) }
+        }
+        assert holding.is_empty()
+    }
+}
+
+test "fuzz: the request log never writes a cable stream token and never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let path = match t.uint_span(0, 4) {
+        0 => "/vein/cable/stream"
+        1 => "//vein/cable//stream/"
+        2 => "/vein/%63able/stream"
+        _ => "/v%65in/cable/%73tream"
+    }
+    let key = if t.bool() { "s" } else { "%73" }
+    let before = t.ascii(16)
+    let query = "${before}&${key}=SECRETTOKEN${t.ascii(16)}"
+    let masked = logged_params(path, query, [])
+    assert !masked.contains("SECRETTOKEN") || before.contains("SECRETTOKEN")
+    let _ = logged_params(t.utf8(64), t.utf8(64), ["s"])
+}
+
 test "an early reply keeps its own headers" {
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
         let own = page(200, "<p>x</p>")

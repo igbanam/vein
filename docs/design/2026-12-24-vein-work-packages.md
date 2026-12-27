@@ -207,18 +207,31 @@ can start when the wave opens unless its row says otherwise.
 
 ### Wave 3: the rest of the default stack (parallel)
 
+The plan is `docs/superpowers/plans/2026-12-26-vein-wave-3.md` (19 tasks). Task 1 opened the wave
+(seams W3-1 to W3-32 except W3-17 and W3-28, spikes S12 and S13; ledger `## Wave 3 (lead)`). The
+lead cut four work packages into parts (ruling W3-2); each part is one task with its own brief
+(`plans/wp/briefs/WP-<id>-brief.md`), and `plans/wp_map.yml` keeps one entry per WP. Handed-over
+paths are listed in the map's `note:` and in each brief.
+
 | WP | Paths | Scope |
 |---|---|---|
-| WP-30 | `pkg/vein/turbo` | Frames, stream actions, `respond`, signed stream names, `stream_from`, `broadcast`. Starts after WP-34's SSE endpoint merges. |
-| WP-31 | `pkg/vein/storage` (core files, facade, manifest) | `Blobs.Disk`, `.Memory`, `store`, `attach`, `attached`, `detach`, `purge`, signed paths, the `Files` service, `schema_sql`, content sniffing. |
-| WP-32 | `pkg/vein/storage/media/` | `variant` through `image`; `Previewer.Tools` and `.None`; analysis through `ffprobe`; time and size limits; blocked-gate reporting when tools are absent. |
-| WP-33 | `pkg/vein/storage/s3` | Signature V4, put, get, range, remove, presigned URLs; tested against recorded exchanges with the stub HTTP client. |
-| WP-34 | `pkg/vein/cable` and its adapters | `PubSub.Memory`, `.Db` with trimming, the SSE endpoint and `pump` per the S4 ruling, signed streams; the WebSocket endpoint and channels if S4 allows; then `vein.cable.pg` and `vein.cable.redis`. |
-| WP-35 | `pkg/vein/job` (`recurring/`, `steps/`, `outbox/`) | Recurring tasks, continuations (`Steps`, `Cursor`), concurrency limits across processes, the outbox relay for a separate queue database, `<app> jobs failed`, `retry` and `discard`. |
-| WP-36 | `pkg/vein/cache/db`, `pkg/vein/cache/redis` | The two cache adapters. |
-| WP-37 | `pkg/vein/record/extras/` | `Enum` derive, `Sealed`, signed ids, `lock()`, bulk insert and upsert, scoped database selection, through and polymorphic association helpers, the deprecated-accessor lint. |
-| WP-38 | `apps/vein`, `pkg/vein/gen/generators/` | `vein dev` (polling watcher, rebuild, restart, asset rebuild; S9 failed as measured, so WP-38 implements the hand-over in `vein dev` and re-measures against the 3 s target on an idle machine, P39), `credentials`, `assets`, `ci`; generators for job, mailer (with the preview table and its development route), channel and authentication. The vendored scripts are WP-30's: it embeds them in the binary and writes them (P92, G1); WP-38 does not copy them. |
-| WP-39 | Generator templates under `pkg/vein/gen/generators/deploy/` | The generated Dockerfile (fetching Vein from `https://github.com/igbanam/vein.git` at the app's tag or commit, P85; O6 closed 2026-12-25), Kamal config, the health route, drain on `SIGTERM`, trusted-proxy defaults, the "unaudited crypto" notice in generated READMEs. Starts after WP-38 merges. Left after wave 2b: a real `docker build` of the generated Dockerfile, the README notice, a migrate step in the generated `deploy.yml`, and `/up` exempt from the host and TLS guards. |
+| WP-30a | `pkg/vein/turbo` | Task 8. Frames, stream actions, `respond`, signed stream names, `stream_from`, `broadcast`, written through `vein.html"..."` with `src` in URL holes (W3-32, PF-16). Starts after WP-34a merges. |
+| WP-30b | `pkg/vein/gen/generators/app/` (handed over by WP-2A), `pkg/vein/gen/generators/scripts/` (`files.blood`, `hotwire.blood`), `tools/vein-embed` | Task 12. Generated full apps with live updates and files by default (W3-16): `Site.Root`, `Site.Tick`, the cable and storage layers and tables, `Files` mounted in `Site.Web` with `Site.Root.check_head` refusing the disk-upload `PUT` (100 MiB plan on the route) with 404 before the body until WP-31b (PF-6 as built), Turbo and Stimulus embedded (W3-15) and written into `assets/vendor/`. Starts after WP-31, WP-30a and WP-32 merge (PF-3). |
+| WP-31 | `pkg/vein/storage` (core files, facade, manifest) | Task 3. `Blobs.Disk`, `.Memory`, `store` (W3-8 types), `attach`, `attached`, `detach`, `purge`, `signed_path` with the clock, the `Files` service (`show`, `redirect`; W3-8 headers), the W3-9 status table, `schema_sql`, content sniffing. Does not touch `uploads.blood` (PF-2). |
+| WP-31b | `pkg/vein/storage/js/`, `pkg/vein/storage/uploads.blood` and its tests, `pkg/vein/gen/generators/scripts/vein_upload.blood`; modifies `files.blood`, `blob.blood`, `blobs.blood`, `generators/app/site.blood`, `config_files.blood`, `assets_files.blood`, `scripts/files.blood` | Task 19. Direct uploads v1 (W3-29, contracts 19): `Files.direct_upload` and `disk_upload`, `Blobs.upload_target` (S3 presigned `PUT`, base64 checksum, PF-15), `blob_from_signed`, the original `vein_upload.js` (W3-27, W3-30). Starts after WP-31, WP-33, WP-30b and WP-38b merge. |
+| WP-32 | `pkg/vein/storage/media/` | Task 9. `variant` through `image` (crop and pad over the pixel buffer); `Previewer.Tools` (W3-19, W3-19a) and `.None`; `analyze` and `preview`; analysis through `ffprobe`; time and size limits; blocked-gate reporting when tools are absent. Starts after WP-31 merges. |
+| WP-33 | `pkg/vein/storage/s3` | Task 7. Signature V4 through `Keys.mac_with` (W3-14), put, get, range, remove, presigned URLs, retries of transient failures; tested against recorded exchanges with the stub HTTP client and AWS's published examples. |
+| WP-34a | `pkg/vein/cable` (core, `listeners.blood`) | Task 2. `PubSub.Memory`, `.Db` with trimming (W3-6), `Listeners.Memory` (W3-4), the SSE endpoint, `answer`, `forget` and `pump` per the S4 ruling, signed streams (W3-5), `stream_path`. |
+| WP-34b | `pkg/vein/cable/js/`, `pkg/vein/gen/generators/scripts/vein_cable.blood`, `pkg/vein/gen/generators/channel.blood` (created; handed over after WP-38b merges); modifies `config_files.blood`, `assets_files.blood`, `scripts/files.blood` | Task 13. The WebSocket endpoint and channels (W3-17) with the wire protocol (W3-28) and the original `vein_cable.js` (W3-27, W3-30). Spike S12 passed, so it runs. Starts after WP-34a, WP-38b and WP-31b merge. |
+| WP-34c | `pkg/vein/cable/pg`, `pkg/vein/cable/redis` | Task 11. `PubSub.Pg` (calling WP-34a's shared SQL functions, PF-11; its real `needs`, PF-12) and `PubSub.Redis` (a private `Wire`, PF-10). Starts after WP-34a merges. |
+| WP-35 | `pkg/vein/job` (`recurring/`, `steps/`, `outbox/`; handed over: `queue`, `db`, `memory`, `worker`, `envelope`, `errors`, `job` and their tests) | Task 6. Recurring tasks (`schedule` with run-row de-duplication, `recurring_from_toml`), continuations (`Steps`, `Cursor`), concurrency limits across processes, the outbox and relay (S13 passed), `Queue.failed`, `revive`, `remove`, `trim_failed` for `<app> jobs failed`, `retry` and `discard` (W3-10). |
+| WP-36 | `pkg/vein/cache/db`, `pkg/vein/cache/redis` | Task 4. The two cache adapters under the W3-13 guarantees and one conformance table (PF-8, PF-9). |
+| WP-37 | `pkg/vein/record/extras/` (handed over: `pkg/vein/record/time.blood`, `pkg/vein/record/schema/`) | Task 5. `Enum` derive, `Sealed` column impls, signed ids, `lock()`, bulk insert and upsert, scoped database selection, through and polymorphic association helpers, `check_times` and strict `Time.from_val` (W3-21), the deprecated-accessor lint marker (W3-12). |
+| WP-38a | `apps/vein` (handed over by WP-2A; also `pkg/vein/credentials*.blood`, `pkg/vein/assets/build.blood`) | Task 10. `vein dev` (polling watcher, rebuild, restart, asset rebuild; S9 failed as measured, so WP-38a implements the hand-over in `vein dev` and re-measures against the 3 s target, P39), `credentials`, `assets`, `ci`, offline `vein new`, the deprecated-accessor warning in `vein check`. |
+| WP-38b | `pkg/vein/gen/generators/` except `deploy/` and `scripts/` (handed over by WP-2A) | Task 14. Generators for job and mailer (with the preview table and its development route); the generated `main` (W3-18) with the `jobs schedule`, `relay`, `failed`, `retry`, `discard` arms (PF-7) and `db check` calling `check_times`. The vendored scripts are WP-30b's; WP-38b does not copy them. |
+| WP-38c | the authentication generator; `pkg/vein/web/record/` (handed over) | Task 15. `vein generate authentication` (design 9.16; PF-22) and `vein.web.record.reply` honouring `json_errors`. Starts after WP-38b merges. |
+| WP-39 | Generator templates under `pkg/vein/gen/generators/deploy/`; `pkg/vein/web/pipeline/early.blood`, `pipeline.blood`, `serve.blood` (handed over, PF-0) | Task 16. The generated Dockerfile (fetching Vein from `https://github.com/igbanam/vein.git` at the app's tag or commit, P85), Kamal config, the Dockerfile `CMD` using `serve --prepare` (W3-11; the arm itself is WP-38b's, Task 14), the `/up` exemption (W3-26), drain on `SIGTERM`, trusted-proxy defaults, `VEIN_ENV=production`, zone data, the "unaudited crypto" notice in generated READMEs, the `serve --workers` exit message, a real `docker build` (owner Q8; PF-23). Starts after WP-38c merges. |
+| WP-03c | `examples/blog` (lead-owned) | Task 17. The example app grows by hand (W3-23): a live index, a cover image with a variant, a recurring clean-up job, authentication; gate 8 gains the wave 3 steps; the manual browser check (W3-30). Task 18 is the wave exit. |
 
 ### Wave 4: remaining components and hardening
 
@@ -247,7 +260,14 @@ wave 2a   Task 1 (open the wave) first, alone; then at most three at once, each 
           WP-2B after WP-23b and WP-27;  WP-25a after WP-22;  then WP-03b (the example app) after all of them
           (the plan's schedule, `docs/superpowers/plans/2026-12-25-vein-wave-2a.md`)
 wave 2b   WP-2A after all of wave 2a
-wave 3    WP-31 .. WP-38 in parallel;  WP-30 after WP-34;  WP-39 after WP-38
+wave 3    Task 1 (open the wave: 1a spikes, 1b seams, 1c documents) first; then at most three at once,
+          each task after its dependencies (the plan's schedule, PF-3):
+          WP-34a -> WP-30a (after 34a) -> WP-30b (after 31, 30a, 32) -> WP-38b (after 37, 35, 38a, 30b)
+            -> WP-38c -> WP-39;
+          WP-31 -> WP-32 -> WP-33 -> WP-31b (after 31, 33, 30b, 38b) -> WP-34b (after 34a, 38b, 31b);
+          WP-35 -> WP-37 -> WP-36 -> WP-38a -> WP-34c (after 34a);
+          WP-31, WP-33, WP-35, WP-36, WP-37, WP-38a need only Task 1;
+          then WP-03c (Task 17, the example app) after all of them, and Task 18 (the wave exit)
 wave 4    WP-40 WP-41 WP-42 in parallel;  then WP-3A, WP-43, WP-44 one at a time
 ```
 

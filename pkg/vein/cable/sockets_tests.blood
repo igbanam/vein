@@ -1,0 +1,1030 @@
+namespace vein.cable
+
+// The sockets and the tick pump over the in-process connection `Wire.Script` (PF-21), with
+// `Sockets.Memory`, `PubSub.Memory` and a test clock. Review Focus 6: an oversized frame closes
+// 1009, an unmasked one 1002, a client that never reads is closed when its queue passes the
+// limit; a socket past `max_sockets` is closed 1013.
+
+/// A connection id for slot `slot`.
+priv fn socket_conn(slot: u32) -> http.ConnId {
+    http.ConnId { slot, gen: 1 }
+}
+
+/// Adopts the scripted descriptor `raw` as connection `raw`, with no identity.
+priv fn open_socket(raw: i32) -> bool needs { Sockets } {
+    Sockets.adopt(socket_conn(raw.to_u32()), raw, [])
+}
+
+/// Adopts `raw` after an upgrade that verified `identity`.
+priv fn open_socket_as(raw: i32, identity: str) -> bool needs { Sockets } {
+    let _ = Sockets.expect(socket_conn(raw.to_u32()), .Some(identity.clone()))
+    Sockets.adopt(socket_conn(raw.to_u32()), raw, [])
+}
+
+/// Feeds `raw` a client text frame (masked) holding `text`.
+priv fn send_text(raw: i32, text: str) needs { Script } {
+    Script.feed(raw, client_text(text))
+}
+
+/// Feeds `raw` a subscribe to `channel` with id `id`.
+priv fn subscribe(raw: i32, id: str, channel: str) needs { Script } {
+    send_text(raw, "{\"op\":\"subscribe\",\"id\":\"$id\",\"channel\":\"$channel\",\"params\":{}}")
+}
+
+/// Every frame the server wrote to `raw` since the last call: a text frame as its text, a close
+/// frame as `<close CODE>`, a pong as `<pong>`.
+priv fn server_frames(raw: i32) -> Vec<str> needs { Script } {
+    let bytes = Script.take_written(raw)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        match http.ws_decode_frame(bytes.view_range(at, bytes.len()), 1_048_576) {
+            .Frame { frame, consumed } => {
+                at += consumed
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let code = (frame.payload.get_cloned(0) ?? 0).to_u64() * 256 + (frame.payload.get_cloned(1) ?? 0).to_u64()
+                    out.push("<close $code>")
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    out.push("<pong>")
+                } else {
+                    out.push(std.text.from_utf8_lossy(frame.payload))
+                }
+            },
+            _ => {
+                out.push("<garbage>")
+                break
+            },
+        }
+    }
+    out
+}
+
+/// A channel app for the tests: `Chat` confirms on the stream `chat` and broadcasts every message
+/// on it; `Echo` confirms with no stream and replies with what it got; `Who` replies with the
+/// socket's identity; `Shut` closes the socket; `Mute` answers nothing; every other channel is
+/// rejected.
+priv fn chat(incoming: Incoming) -> Vec<Outgoing> {
+    match incoming.received {
+        .Subscribe { .. } => {
+            if incoming.channel == "Chat" { return [.Confirm { stream: .Some("chat") }] }
+            if incoming.channel == "Echo" || incoming.channel == "Who" || incoming.channel == "Shut" { return [.Confirm { stream: .None }] }
+            if incoming.channel == "Mute" { return [] }
+            [.Reject { reason: "unknown channel" }]
+        },
+        .Message { data, .. } => {
+            if incoming.channel == "Chat" { return [.Broadcast { stream: "chat", data: data.clone() }] }
+            if incoming.channel == "Echo" { return [.Reply { data: data.clone() }] }
+            if incoming.channel == "Who" {
+                let who = incoming.identity ?? "nobody"
+                return [.Reply { data: "{\"who\":\"$who\"}" }]
+            }
+            if incoming.channel == "Shut" { return [.Close { reason: "bye", reconnect: false }] }
+            []
+        },
+        .Unsubscribe { .. } => [],
+    }
+}
+
+/// A channel that tells where a subscription goes (lead ruling L5): it confirms on `room:7`
+/// (`room:none` for the id `bare`, confirmed with no stream), answers a message with the stream
+/// the socket says it came on, and on an unsubscribe broadcasts that stream on `audit`.
+priv fn where_channel(incoming: Incoming) -> Vec<Outgoing> {
+    match incoming.received {
+        .Subscribe { .. } => {
+            if incoming.id == "bare" { return [.Confirm { stream: .None }] }
+            [.Confirm { stream: .Some("room:7") }]
+        },
+        .Message { stream, .. } => {
+            let s = stream ?? "none"
+            [.Reply { data: "{\"stream\":\"$s\"}" }]
+        },
+        .Unsubscribe { stream } => {
+            let s = stream ?? "none"
+            [.Broadcast { stream: "audit", data: "{\"left\":\"$s\"}" }]
+        },
+    }
+}
+
+/// The payloads published on `topic`, as text.
+priv fn published_on(topic: str) -> Vec<str> needs { PubSub } fails { Error } {
+    let out: Vec<Polled> = []
+    let _ = PubSub.poll(topic, 0, mut out)?
+    let texts: Vec<str> = []
+    for m in out {
+        texts.push(std.text.from_utf8_lossy(m.payload))
+    }
+    texts
+}
+
+test "a message reaches the channel with the stream its subscription was confirmed with" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"post\":2}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"stream\":\"room:7\"}}"]
+    }
+}
+
+test "a message right behind its subscribe reaches the channel with the confirmed stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"stream\":\"room:7\"}}")
+    }
+}
+
+test "a message on a subscription confirmed without a stream carries none" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "bare", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"bare\",\"data\":{}}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"bare\",\"data\":{\"stream\":\"none\"}}"]
+    }
+}
+
+test "an unsubscribe reaches the channel with the stream its subscription was confirmed with" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        pump_wire(mut c) { i => where_channel(i) }
+        send_text(5, "{\"op\":\"unsubscribe\",\"id\":\"a\"}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert published_on("audit")? == ["{\"left\":\"room:7\"}"]
+    }
+}
+
+test "an unsubscribe right behind its subscribe reaches the channel with the confirmed stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Where")
+        send_text(5, "{\"op\":\"unsubscribe\",\"id\":\"a\"}")
+        pump_wire(mut c) { i => where_channel(i) }
+        assert published_on("audit")? == ["{\"left\":\"room:7\"}"]
+    }
+}
+
+/// Pub/sub that counts `head` calls and holds no message; `head` of `broken` fails `Backend`.
+priv layer Heads.PubSub: PubSub, HeadCount {
+    let asked: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {}
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        asked.with_mutex { n => n += 1 }
+        if topic == "broken" { fail .Backend }
+        0
+    }
+    fn heads() -> u64 {
+        asked.with_mutex { n => n }
+    }
+}
+
+priv service HeadCount {
+    fn heads() -> u64
+}
+
+test "the sockets ask the head of at most 16 new streams per tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        for i in 1..=20 {
+            subscribe(5, "s$i", "Rooms")
+        }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        assert HeadCount.heads() == 16
+    }
+}
+
+test "the sockets follow the streams past the tick's heads at the next tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        for i in 1..=20 {
+            subscribe(5, "s$i", "Rooms")
+        }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        pump_wire(mut c) { i => [Outgoing.Confirm { stream: .Some("room:${i.id}") }] }
+        assert HeadCount.heads() == 20
+    }
+}
+
+test "a stream whose head fails is asked again after a back-off that doubles" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), Heads.PubSub, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Broken")
+        for _ in 0..7 {
+            pump_wire(mut c) { _ => [Outgoing.Confirm { stream: .Some("broken") }] }
+        }
+        assert HeadCount.heads() == 3
+    }
+}
+
+/// Feeds `raw` `n` messages on subscription `a`.
+priv fn feed_messages(raw: i32, n: u64) needs { Script } {
+    let bytes: Vec<u8> = []
+    for i in 0..n { bytes.push_bytes(client_text("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"i\":$i}}")) }
+    Script.feed(raw, bytes)
+}
+
+test "one socket hands the channel at most 64 messages a second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        feed_messages(5, 100)
+        tick(mut c)
+        tick(mut c)
+        tick(mut c)
+        assert server_frames(5).len() == 64
+    }
+}
+
+test "a socket past its message rate is read again a second later" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        feed_messages(5, 100)
+        tick(mut c)
+        tick(mut c)
+        tick(mut c)
+        let _ = server_frames(5)
+        later(1_000)
+        tick(mut c)
+        assert server_frames(5).len() == 32
+    }
+}
+
+/// The digit after `"i":` in a frame's text (a broadcast's index), or the whole text when absent.
+priv fn broadcast_index(frame: str) -> str {
+    let at = frame.find("\"i\":") ?? frame.len()
+    if at + 5 > frame.len() { return frame.clone() }
+    frame[at + 4..at + 5].clone()
+}
+
+/// One tick of the pump with the test channels.
+priv fn tick(mut cursors: Cursors) needs { Sockets, PubSub, Wire, std.sys.Clock, std.Log } {
+    pump_wire(mut cursors) { incoming => chat(incoming) }
+}
+
+/// Moves the test clock on by `ms` milliseconds.
+priv fn later(ms: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(ms * 1_000_000))
+}
+
+test "a new socket is welcomed first" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"welcome\"}"]
+    }
+}
+
+test "a new socket is switched to non-blocking before it is read" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        assert Script.prepared(5)
+    }
+}
+
+test "a socket whose descriptor cannot be made non-blocking is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        Wire.close(5)
+        let _ = open_socket(5)
+        tick(mut c)
+        assert Sockets.count() == 0
+    }
+}
+
+test "a subscription the channel confirms is confirmed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "s1", "Chat")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"welcome\"}", "{\"op\":\"confirm\",\"id\":\"s1\"}"]
+    }
+}
+
+test "a subscription the channel rejects is rejected with its reason" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Nope")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"unknown channel\"}"]
+    }
+}
+
+test "a subscription the channel does not answer is rejected" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Mute")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"refused\"}"]
+    }
+}
+
+test "a second subscription with the same id is rejected" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "s1", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Echo")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"duplicate id\"}"]
+    }
+}
+
+test "a subscription past the limit is rejected" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_subscriptions: 2 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "s1", "Echo")
+        subscribe(5, "s2", "Echo")
+        subscribe(5, "s3", "Echo")
+        tick(mut c)
+        assert server_frames(5).contains("{\"op\":\"reject\",\"id\":\"s3\",\"reason\":\"too many subscriptions\"}")
+    }
+}
+
+test "a subscription past the limit never reaches the channel" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_subscriptions: 2 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "s1", "Echo")
+        subscribe(5, "s2", "Echo")
+        subscribe(5, "s3", "Echo")
+        // Each subscribe the channel hears of is counted on the stream `asked`.
+        pump_wire(mut c) { _ => [Outgoing.Confirm { stream: .None }, Outgoing.Broadcast { stream: "asked", data: "{}" }] }
+        assert PubSub.head("asked")? == 2
+    }
+}
+
+test "the default subscription limit is 32" {
+    assert SocketLimits {}.max_subscriptions == 32
+}
+
+test "a broadcast reaches every socket subscribed to its stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        let _ = open_socket(6)
+        subscribe(5, "a", "Chat")
+        subscribe(6, "b", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        let _ = server_frames(6)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"text\":\"hi\"}}")
+        tick(mut c)
+        assert server_frames(6) == ["{\"op\":\"message\",\"id\":\"b\",\"data\":{\"text\":\"hi\"}}"]
+    }
+}
+
+test "a broadcast reaches its sender's own subscription" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"text\":\"hi\"}}")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"text\":\"hi\"}}"]
+    }
+}
+
+test "a broadcast sent in the tick that confirmed the stream is delivered" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"n\":1}}")
+        tick(mut c)
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"n\":1}}")
+    }
+}
+
+test "a broadcast published before the stream was followed is not delivered" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        PubSub.publish("chat", std.bytes.of_str("{\"old\":true}"))?
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"welcome\"}", "{\"op\":\"confirm\",\"id\":\"a\"}"]
+    }
+}
+
+test "a broadcast published by the app elsewhere reaches the subscribers" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        PubSub.publish("chat", std.bytes.of_str("{\"from\":\"job\"}"))?
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"from\":\"job\"}}"]
+    }
+}
+
+test "a broadcast on the stream that is not a JSON object is skipped" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        PubSub.publish("chat", std.bytes.of_str("<turbo-stream></turbo-stream>"))?
+        tick(mut c)
+        assert server_frames(5).is_empty()
+    }
+}
+
+test "a reply reaches only its own subscription" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        let _ = open_socket(6)
+        subscribe(5, "a", "Echo")
+        subscribe(6, "b", "Echo")
+        tick(mut c)
+        let _ = server_frames(6)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":1}}")
+        tick(mut c)
+        assert server_frames(6).is_empty()
+    }
+}
+
+test "a reply is sent as a message for the subscription" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":1}}")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":1}}"]
+    }
+}
+
+test "a message for an id the socket has not subscribed is ignored" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"zz\",\"data\":{\"x\":1}}")
+        tick(mut c)
+        assert server_frames(5).is_empty()
+    }
+}
+
+test "an unsubscribed subscription gets no more broadcasts" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        send_text(5, "{\"op\":\"unsubscribe\",\"id\":\"a\"}")
+        tick(mut c)
+        let _ = server_frames(5)
+        PubSub.publish("chat", std.bytes.of_str("{\"n\":2}"))?
+        tick(mut c)
+        assert server_frames(5).is_empty()
+    }
+}
+
+test "the identity the upgrade verified reaches the channel" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket_as(5, "user-42")
+        subscribe(5, "a", "Who")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        tick(mut c)
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"who\":\"user-42\"}}")
+    }
+}
+
+test "a socket whose upgrade verified no identity is anonymous" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket_as(6, "user-42")
+        let _ = open_socket(5)
+        subscribe(5, "a", "Who")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        tick(mut c)
+        assert server_frames(5).contains("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"who\":\"nobody\"}}")
+    }
+}
+
+test "a channel that closes the socket sends close then a close frame 1000" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Shut")
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"close\",\"reason\":\"bye\",\"reconnect\":false}", "<close 1000>"]
+    }
+}
+
+test "a socket the channel closed is closed once its queue is written" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Shut")
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        tick(mut c)
+        assert Script.closed(5)
+    }
+}
+
+test "an unknown op closes the socket with 1003" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"shout\"}")
+        tick(mut c)
+        assert server_frames(5) == ["<close 1003>"]
+    }
+}
+
+test "a frame that is not JSON closes the socket with 1007" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "hello")
+        tick(mut c)
+        assert server_frames(5) == ["<close 1007>"]
+    }
+}
+
+test "an unmasked client frame closes the socket with 1002" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        Script.feed(5, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str("{\"op\":\"pong\"}"), .None).view_of())
+        tick(mut c)
+        assert server_frames(5) == ["<close 1002>"]
+    }
+}
+
+test "a frame over the message limit closes the socket with 1009" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        Script.feed(5, client_text("x".repeat(65_537)))
+        tick(mut c)
+        assert server_frames(5) == ["<close 1009>"]
+    }
+}
+
+test "a socket closed for a protocol failure is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        Script.feed(5, client_text("x".repeat(65_537)))
+        tick(mut c)
+        assert Sockets.count() == 0
+    }
+}
+
+test "a ping control frame is answered with a pong" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        Script.feed(5, client_frame(true, http.WS_OPCODE_PING, std.bytes.of_str("p")))
+        tick(mut c)
+        assert server_frames(5) == ["<pong>"]
+    }
+}
+
+test "a client's close is answered with a close and the socket is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        Script.feed(5, client_frame(true, http.WS_OPCODE_CLOSE, [0x03, 0xe8]))
+        tick(mut c)
+        assert server_frames(5) == ["<close 1000>"] && Script.closed(5)
+    }
+}
+
+test "a peer that hangs up is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        Script.hang_up(5)
+        tick(mut c)
+        assert Script.closed(5) && Sockets.count() == 0
+    }
+}
+
+test "a socket whose read fails is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        Script.break_reads(5)
+        tick(mut c)
+        assert Sockets.count() == 0
+    }
+}
+
+test "a socket is pinged every 3 seconds" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        later(2_999)
+        tick(mut c)
+        let before = server_frames(5)
+        later(1)
+        tick(mut c)
+        assert before.is_empty() && server_frames(5) == ["{\"op\":\"ping\"}"]
+    }
+}
+
+test "a socket silent for the idle time is closed with 1001" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { idle_ms: 10_000 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        later(10_000)
+        tick(mut c)
+        assert server_frames(5).contains("<close 1001>") && Sockets.count() == 0
+    }
+}
+
+test "a pong keeps a socket open past the idle time" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { idle_ms: 10_000 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        later(6_000)
+        send_text(5, "{\"op\":\"pong\"}")
+        tick(mut c)
+        later(6_000)
+        tick(mut c)
+        assert Sockets.count() == 1
+    }
+}
+
+test "the default idle time is a minute" {
+    assert SocketLimits {}.idle_ms == 60_000
+}
+
+test "a frame the socket takes in pieces arrives whole over several ticks" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        Script.limit_writes(5, 4)
+        let _ = open_socket(5)
+        for _ in 0..5 { tick(mut c) }
+        assert server_frames(5) == ["{\"op\":\"welcome\"}"]
+    }
+}
+
+test "a subscriber that never reads is closed when broadcasts pass its queue limit" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        Script.limit_writes(5, 0)
+        let blob = "y".repeat(500)
+        for _ in 0..5 { PubSub.publish("chat", std.bytes.of_str("{\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        Script.limit_writes(5, std.u64.MAX)
+        assert Sockets.count() == 0 && Script.closed(5)
+    }
+}
+
+test "a client that never reads stays open while its queue is under the limit" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        Script.limit_writes(5, 0)
+        PubSub.publish("chat", std.bytes.of_str("{\"t\":1}"))?
+        tick(mut c)
+        assert Sockets.count() == 1
+    }
+}
+
+test "a subscriber whose queue the broadcasts overflow is told to come back later" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let _ = server_frames(5)
+        let blob = "y".repeat(500)
+        for _ in 0..5 { PubSub.publish("chat", std.bytes.of_str("{\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"close\",\"reason\":\"slow\",\"reconnect\":true}", "<close 1013>"]
+    }
+}
+
+test "a subscriber the broadcasts overflowed is closed" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        let blob = "y".repeat(500)
+        for _ in 0..5 { PubSub.publish("chat", std.bytes.of_str("{\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        assert Script.closed(5) && Sockets.count() == 0
+    }
+}
+
+test "a client whose own replies overflow its queue is closed with 1008" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_queue_bytes: 2_048 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        let blob = "y".repeat(600)
+        for _ in 0..5 { send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"t\":\"$blob\"}}") }
+        tick(mut c)
+        assert server_frames(5) == ["<close 1008>"]
+    }
+}
+
+test "a subscription left waiting by a failed channel is rejected next tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Chat")
+        let _ = try pump_wire(mut c) { _ => fail Error.Backend }
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"s1\",\"reason\":\"refused\"}"]
+    }
+}
+
+test "the id of a subscription a failed channel left waiting can be used again" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        subscribe(5, "s1", "Chat")
+        let _ = try pump_wire(mut c) { _ => fail Error.Backend }
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "s1", "Chat")
+        tick(mut c)
+        assert server_frames(5) == ["{\"op\":\"confirm\",\"id\":\"s1\"}"]
+    }
+}
+
+test "one socket's messages reach the channel up to 32 KiB a tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        let blob = "y".repeat(12_000)
+        let bytes: Vec<u8> = []
+        for _ in 0..5 { bytes.push_bytes(client_text("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"t\":\"$blob\"}}")) }
+        Script.feed(5, bytes)
+        tick(mut c)
+        let first = server_frames(5).len()
+        tick(mut c)
+        assert first == 3 && server_frames(5).len() == 2
+    }
+}
+
+test "broadcasts past the tick's fan-out budget wait for the next tick, in order" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        for n in 1..=8 {
+            let raw = n.to_i32()
+            let _ = open_socket(raw)
+            subscribe(raw, "a", "Chat")
+        }
+        tick(mut c)
+        for n in 1..=8 { let _ = server_frames(n.to_i32()) }
+        let blob = "y".repeat(30_000)
+        for i in 0..6 { PubSub.publish("chat", std.bytes.of_str("{\"i\":$i,\"t\":\"$blob\"}"))? }
+        tick(mut c)
+        let first = [broadcast_index(f) for f in server_frames(8)]
+        tick(mut c)
+        let second = [broadcast_index(f) for f in server_frames(8)]
+        assert first == ["0", "1", "2", "3"] && second == ["4", "5"]
+    }
+}
+
+test "a socket past the sockets one identity may hold is refused with 1013" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_per_identity: 2 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket_as(5, "u")
+        let _ = open_socket_as(6, "u")
+        let third = open_socket_as(7, "u")
+        tick(mut c)
+        assert !third && server_frames(7) == ["<close 1013>"]
+    }
+}
+
+test "another identity is not counted against one identity's sockets" {
+    provide { Sockets.Memory(SocketLimits { max_per_identity: 1 }) } {
+        let _ = open_socket_as(5, "u")
+        assert open_socket_as(6, "v")
+    }
+}
+
+test "an anonymous socket past the anonymous limit is refused" {
+    provide { Sockets.Memory(SocketLimits { max_anonymous: 1 }) } {
+        let _ = open_socket(5)
+        assert !open_socket(6)
+    }
+}
+
+test "a signed socket is not counted against the anonymous limit" {
+    provide { Sockets.Memory(SocketLimits { max_anonymous: 0 }) } {
+        assert open_socket_as(5, "u")
+    }
+}
+
+test "one identity may hold 8 sockets by default" {
+    assert SocketLimits {}.max_per_identity == 8
+}
+
+test "anonymous sockets are a quarter of the default socket limit" {
+    assert SocketLimits {}.max_anonymous == 256
+}
+
+test "the default queue limit is 256 KiB" {
+    assert SocketLimits {}.max_queue_bytes == 262_144
+}
+
+test "a socket past the limit is refused and closed with 1013" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_sockets: 1 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        let second = open_socket(6)
+        tick(mut c)
+        assert !second && server_frames(6) == ["<close 1013>"] && Script.closed(6)
+    }
+}
+
+test "a refused socket does not count as open" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits { max_sockets: 1 }), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let _ = open_socket(5)
+        let _ = open_socket(6)
+        assert Sockets.count() == 1
+    }
+}
+
+test "there is no room once the refused sockets fill their queue" {
+    provide { Sockets.Memory(SocketLimits { max_sockets: 0 }) } {
+        for i in 0..64 { let _ = open_socket(i.to_i32()) }
+        assert !Sockets.room()
+    }
+}
+
+test "an upgrade cannot be expected once there is no room" {
+    provide { Sockets.Memory(SocketLimits { max_sockets: 0 }) } {
+        for i in 0..64 { let _ = open_socket(i.to_i32()) }
+        assert !Sockets.expect(socket_conn(99), .None)
+    }
+}
+
+test "the default socket limit is 1,024" {
+    assert SocketLimits {}.max_sockets == 1_024
+}
+
+test "a channel's failure fails the pump and keeps the sockets" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        let r = try pump_wire(mut c) { _ => fail Error.Backend }
+        assert r is .Err(.Backend) && Sockets.count() == 1
+    }
+}
+
+test "a reply that is not a JSON object is dropped" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        pump_wire(mut c) { i => if i.received is .Message { .. } { [Outgoing.Reply { data: "not json" }] } else { [] } }
+        assert server_frames(5).is_empty()
+    }
+}
+
+test "a broadcast that is not a JSON object is not published" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Chat")
+        tick(mut c)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{}}")
+        pump_wire(mut c) { i => if i.received is .Message { .. } { [Outgoing.Broadcast { stream: "chat", data: "[1]" }] } else { [] } }
+        assert PubSub.head("chat")? == 0
+    }
+}
+
+test "a confirm naming a stream over 512 bytes is rejected" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        tick(mut c)
+        let _ = server_frames(5)
+        subscribe(5, "a", "Long")
+        pump_wire(mut c) { _ => [Outgoing.Confirm { stream: .Some("s".repeat(513)) }] }
+        assert server_frames(5) == ["{\"op\":\"reject\",\"id\":\"a\",\"reason\":\"refused\"}"]
+    }
+}
+
+test "at most 32 messages of one socket reach the channel in a tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Echo")
+        tick(mut c)
+        let _ = server_frames(5)
+        let bytes: Vec<u8> = []
+        for i in 0..40 { bytes.push_bytes(client_text("{\"op\":\"message\",\"id\":\"a\",\"data\":{\"i\":$i}}")) }
+        Script.feed(5, bytes)
+        tick(mut c)
+        let first = server_frames(5).len()
+        tick(mut c)
+        assert first == 32 && server_frames(5).len() == 8
+    }
+}
+
+test "the sockets a tick's read budget leaves unread are read first next tick" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let chunk = "x".repeat(65_536)
+        for n in 1..=20 {
+            let raw = n.to_i32()
+            let _ = open_socket(raw)
+            Script.feed(raw, std.bytes.of_str(chunk))
+        }
+        tick(mut c)
+        let unread = Script.reads(20)
+        tick(mut c)
+        assert unread == 0 && Script.reads(20) == 1
+    }
+}
