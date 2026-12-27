@@ -268,6 +268,177 @@ export function routeInfo(p) {
   return { ok: true, params };
 }
 
+// ---------- Live updates: a broadcast, an event stream, a catch-up ----------
+
+/** Two readers of the posts index, both connected, and an empty message table. */
+export function liveStart() {
+  return {
+    messages: [],
+    readers: {
+      a: { online: true, last: 0, posts: [] },
+      b: { online: true, last: 0, posts: [] },
+    },
+  };
+}
+
+const copyReaders = (readers) => Object.fromEntries(
+  Object.entries(readers).map(([k, r]) => [k, { ...r, posts: [...r.posts] }]),
+);
+
+/**
+ * One `Post.create` in one transaction. On commit the post's broadcast is a row of the message
+ * table with the next id, and every connected reader gets it, prepended to its list. On roll
+ * back there is no row, so no reader hears anything. Never mutates `state`.
+ * @returns {{state: object, message: {id: number, title: string}|null, delivered: string[]}}
+ */
+export function livePublish(state, commit) {
+  const readers = copyReaders(state.readers);
+  if (!commit) return { state: { messages: [...state.messages], readers }, message: null, delivered: [] };
+  const id = state.messages.length + 1;
+  const message = { id, title: `Post ${id}` };
+  const delivered = [];
+  for (const [name, r] of Object.entries(readers)) {
+    if (!r.online) continue;
+    r.posts.unshift(message.title);
+    r.last = id;
+    delivered.push(name);
+  }
+  return { state: { messages: [...state.messages, message], readers }, message, delivered };
+}
+
+/**
+ * Drops or restores one reader's connection. A reader that reconnects sends the last id it saw
+ * (`Last-Event-ID`) and is sent every later message, oldest first, before it rejoins the stream.
+ * @returns {{state: object, online: boolean, lastEventId: number, caughtUp: number[]}}
+ */
+export function liveToggle(state, name) {
+  const readers = copyReaders(state.readers);
+  const r = readers[name];
+  if (!r) throw new RangeError(`no such reader: ${String(name)}`);
+  if (r.online) {
+    r.online = false;
+    return { state: { messages: [...state.messages], readers }, online: false, lastEventId: r.last, caughtUp: [] };
+  }
+  const lastEventId = r.last;
+  const missed = state.messages.filter((m) => m.id > lastEventId);
+  for (const m of missed) {
+    r.posts.unshift(m.title);
+    r.last = m.id;
+  }
+  r.online = true;
+  return { state: { messages: [...state.messages], readers }, online: true, lastEventId, caughtUp: missed.map((m) => m.id) };
+}
+
+// ---------- Direct uploads (pkg/vein/storage/uploads.blood, vein_upload.js) ----------
+
+/** The most bytes a direct upload stores: 100 MiB. A larger file is never read. */
+export const UPLOAD_MAX_BYTES = 104857600;
+
+/**
+ * The steps of one direct upload, as the script and the server take them. `file` is
+ * `{name, type, size, checksum}`; `corrupt` flips the bytes after the target was signed.
+ * Each step: `{who, text, result, ok}`; `events` are the DOM events the script dispatches.
+ * @returns {{steps: object[], events: string[], stored: boolean, status: number, attached: boolean}}
+ */
+export function uploadPlan(file, { corrupt = false } = {}) {
+  const steps = [];
+  const events = ['vein:upload:start'];
+  if (file.size > UPLOAD_MAX_BYTES) {
+    steps.push({ who: 'script', text: 'check the size', result: 'over 100 MiB: never read', ok: false });
+    events.push('vein:upload:error');
+    return { steps, events, stored: false, status: 413, attached: false };
+  }
+  steps.push({ who: 'script', text: 'SHA-256 of the bytes', result: file.checksum, ok: true });
+  steps.push({ who: 'app', text: 'POST /vein/files/direct_uploads', result: '200: a target and a signed id', ok: true });
+  events.push('vein:upload:progress');
+  if (corrupt) {
+    steps.push({ who: 'storage', text: 'PUT /vein/files/disk/<token>', result: '422: the SHA-256 is not the token\u2019s', ok: false });
+    events.push('vein:upload:error');
+    return { steps, events, stored: false, status: 422, attached: false };
+  }
+  steps.push({ who: 'storage', text: 'PUT /vein/files/disk/<token>', result: '204: stored', ok: true });
+  events.push('vein:upload:end');
+  steps.push({ who: 'app', text: 'the form submits post[cover]=<signed id>', result: 'attached to the post', ok: true });
+  return { steps, events, stored: true, status: 204, attached: true };
+}
+
+/** A size in bytes as text: "2.4 MiB", "180 MiB", "640 KiB". */
+export function sizeText(bytes) {
+  if (bytes >= 1048576) {
+    const mib = bytes / 1048576;
+    return `${mib >= 10 ? Math.round(mib) : Math.round(mib * 10) / 10} MiB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+
+// ---------- Channels (examples/blog/app/channels/comments.blood) ----------
+
+/** The longest comment the example's channel passes on, in bytes. */
+export const MOST_COMMENT_BYTES = 500;
+
+const byteLength = (s) => new TextEncoder().encode(String(s)).length;
+
+/**
+ * `CommentsChannel.subscribed`: a page without an identity is rejected; one that names no post
+ * is rejected; otherwise it is confirmed on the stream the server builds from the checked id.
+ * @param {string|null} identity  who the page's verified token says, or null
+ * @param {{post?: unknown}} params
+ */
+export function channelSubscribe(identity, params) {
+  if (identity == null) return { op: 'reject', reason: 'sign in first' };
+  const post = params?.post;
+  if (!Number.isInteger(post) || post <= 0) return { op: 'reject', reason: 'no post' };
+  return { op: 'confirm', stream: `comments:${post}` };
+}
+
+/**
+ * `CommentsChannel.received`: a comment from a signed-in page goes to the stream its
+ * subscription was confirmed with. Anything the message says about a post is never read.
+ * @param {string|null} identity
+ * @param {string|null} stream  the confirmed stream (the server's record)
+ * @param {{text?: unknown}} data
+ * @returns {{stream: string, data: {by: string, text: string}}[]}
+ */
+export function channelMessage(identity, stream, data) {
+  if (identity == null || stream == null) return [];
+  if (!stream.startsWith('comments:')) return [];
+  const text = data?.text;
+  if (typeof text !== 'string' || text === '' || byteLength(text) > MOST_COMMENT_BYTES) return [];
+  return [{ stream, data: { by: `user ${identity}`, text } }];
+}
+
+// ---------- Sign-in (a generated app's sessions.blood and authentication.blood) ----------
+
+export const SIGN_IN_LIMIT = 10;
+export const SIGN_IN_WINDOW_SECONDS = 180;
+export const SIGN_IN_FAILED = 'Try another email address or password.';
+
+/**
+ * One `POST /session`. `attempts` is how many this client already made in the window; `users`
+ * maps a stored address (trimmed, lower-cased) to its password. The rate limit is counted first.
+ * An unknown address and a wrong password do the same work and get the same answer.
+ * @returns {{status: number, location?: string, flash?: string, retryAfter?: number,
+ *   lookup: 'found'|'none'|'skipped', work: 'verify'|'hash-and-drop'|'none', signedIn: boolean}}
+ */
+export function signIn(email, password, attempts, users) {
+  if (attempts + 1 > SIGN_IN_LIMIT) {
+    return { status: 429, retryAfter: SIGN_IN_WINDOW_SECONDS, lookup: 'skipped', work: 'none', signedIn: false };
+  }
+  const address = String(email).trim().toLowerCase();
+  const known = Object.hasOwn(users, address);
+  if (known && users[address] === password) {
+    return { status: 303, location: '/', lookup: 'found', work: 'verify', signedIn: true };
+  }
+  return {
+    status: 303,
+    location: '/session/new',
+    flash: SIGN_IN_FAILED,
+    lookup: known ? 'found' : 'none',
+    work: known ? 'verify' : 'hash-and-drop',
+    signedIn: false,
+  };
+}
+
 /** The URL a reverse-URL function answers: `mount` + `path` with each {parameter} filled. */
 export function routeUrl(mount, p, values) {
   const filled = p.replace(/\{([a-z_][a-z0-9_]*)\}/g, (_, n) => encodeURIComponent(String(values[n] ?? '')));

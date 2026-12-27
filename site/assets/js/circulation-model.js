@@ -6,11 +6,11 @@ export const STAGES = [
   { id: 'host', label: 'Host check', short: 'HOST', arm: 'in', code: 'vein.web.before_routing(mut req, config)' },
   { id: 'static', label: 'Static files', short: 'STATIC', arm: 'in', code: 'http.serve_file(...)' },
   { id: 'override', label: 'Method override', short: 'OVERRIDE', arm: 'in', code: '_method=patch → PATCH' },
-  { id: 'visit', label: 'Visit · session · CSRF', short: 'VISIT', arm: 'in', code: 'let visit = vein.web.Visit.open(req, config)' },
+  { id: 'visit', label: 'Visit · session · CSRF', short: 'VISIT', arm: 'in', code: 'let visit = vein.web.Visit.open_within(req, config, body_limit(req, config))' },
   { id: 'router', label: 'Router', short: 'ROUTER', arm: 'core', code: 'http.dispatch(router, mut req)' },
   { id: 'controller', label: 'Controller', short: 'CONTROLLER', arm: 'core', code: 'fn show(id: i64) -> http.Response' },
   { id: 'model', label: 'Model', short: 'MODEL', arm: 'core', code: 'let post = Post.require(id)?' },
-  { id: 'view', label: 'View', short: 'VIEW', arm: 'core', code: 'vein.web.html(200, views.posts.show(post))' },
+  { id: 'view', label: 'View', short: 'VIEW', arm: 'core', code: 'vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post)))' },
   { id: 'finish', label: 'Finish · cookies · headers', short: 'FINISH', arm: 'out', code: 'vein.web.finish(move visit, move reply, config)' },
   { id: 'log', label: 'Request log', short: 'LOG', arm: 'out', code: '// one record, target vein.web.request' },
 ];
@@ -31,7 +31,7 @@ const IN = ['host', 'static', 'override', 'visit'];
 const OUT = ['finish', 'log'];
 
 // Per request: the stages it passes, where it is answered early (if anywhere), whether it crosses
-// the V by a shunt, and the route the router matched (for the log line).
+// the V by a shunt, and the route the router matched (not shown: a v0.4.0 app logs `route=""`).
 const ROUTES = {
   show: { stages: ORDER, stop: null, shunt: false, route: '/posts/{id}' },
   asset: { stages: ['host', 'static', ...OUT], stop: 'static', shunt: true, route: null },
@@ -54,15 +54,15 @@ function requestFor(id) {
 export function routeFor(id) {
   const req = requestFor(id);
   const r = ROUTES[id];
-  const fields = [`method=${req.method}`, `path=${req.path}`];
-  if (r.route) fields.push(`route=${r.route}`);
-  fields.push(`status=${req.status}`);
+  // The record a v0.4.0 app writes, trimmed: the real one also carries `route` (empty in
+  // v0.4.0), `duration_ms`, `request_id` and `params`. The site shows no durations.
+  const fields = [`method=${req.method}`, `path=${req.path}`, `status=${req.status}`];
   return {
     stages: [...r.stages],
     stop: r.stop,
     shunt: r.shunt,
     status: req.status,
-    log: `vein.web.request ${fields.join(' ')}`,
+    log: `vein.web.request: request ${fields.join(' ')}`,
   };
 }
 

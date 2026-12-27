@@ -246,3 +246,103 @@ Where the sources were silent, nothing was written:
   version 1" and routes it nowhere; it belongs to the jobs page (Part A) in any case.
 - **MySQL** (design 12, Later adapter): none of the six pages is its place.
 - `vein dev` waiting for the drain (WP-43, from WP-STOP): the cli page's, not deployment's.
+
+## Promise pass (2026-12-27)
+
+The owner, on seeing the first pass: "this is a marketing site as well. inasmuch as we want to
+share what's currently obtainable in vein, we also want to let people know what's possible, and
+how they could use vein … ensure that the market site sells the promise of what Vein would be
+built to be". The first pass made the site accurate; this pass makes it sell again without
+undoing a correction. `docs/website.md` now opens with what the site is for, so the next wave
+does not repeat the miss.
+
+### What changed
+
+- **Landing page** (`site/index.html`, its styles and scripts):
+  - hero: "Get started" (to `docs/installation/`) and "View on GitHub"; builder's call S1
+    changed because v0.4.0 installs from a tag. The chip names the version, one sentence says
+    what a new app has, one line says what it builds with. The stage lines and the log line of
+    the circulation follow a generated app's `Site.Web.handle` and its real log record;
+  - First Pulse: the terminal is a real run of v0.4.0 (new app, scaffold, authentication,
+    migrate, test, dev), shortened. The brand brief's greeting from `vein new` is shown apart,
+    labelled "An intention, not a plan" (the design is silent on it);
+  - One binary: six commands with their real output (`serve` with the live-update delivery,
+    `db migrate`, `jobs work`, `jobs schedule`, `jobs relay`, `routes`);
+  - demos: eleven. The four new ones are a page that updates itself, an upload that goes
+    straight to storage, a channel that denies by default, and sign-in from one command;
+  - "What you can build": six kinds of app, each with Today, Know first and Coming;
+  - "What is coming": wave 4 as `plans/STATUS.md` and the work packages have it, each with why
+    it matters; what waits on Blood; the Later rows of the parity map; and the brief's API
+    reference and showcase as intentions, not plans;
+  - Vital signs still has no numbers; Experimental gains "Built is not the same as proven".
+- **Parity map** (`site/assets/data/progress.js`): "Multiple databases, replicas" is two rows
+  (a second database; read replicas, with "Never tried" in its note); the associations row says
+  there is no counter-cache helper; the console's Vein form is scripts or the database's own
+  client.
+- **Docs**: First Pulse ends at a live page behind sign-in; the introduction gains "Who it is
+  for", "What you could build" and "What it is being built to be"; the status page says what
+  wave 4 will add and why each part matters; the docs index and the changelog say what is next.
+- **README.md**: the headline and descriptor from the brief, "What you get", "A first example"
+  (it follows First Pulse), "What is coming", and a link to the site.
+- **docs/website.md**: what the site is for and where its sources live; the landing page, First
+  Pulse and the README in "Recording progress when a wave lands"; the shape of a feature page
+  ("What you can build with it", "What is built", "What is coming"); "Adding a demo"; more copy
+  rules; that S1 changed.
+
+### Where each sample and output came from
+
+Blood 0.0.23, `vein` built from this branch, scratch apps outside the repository (deleted).
+
+- The terminal: `vein new hello`, `vein generate scaffold Post title:str body:str`,
+  `vein generate authentication`, `vein db migrate` (5 migrations applied), `vein test`
+  (112 passed) and `vein dev`, in that order in a fresh app. Lines that start with `…` are
+  summaries; their counts are from the real lists (46, 9 and 14 files; 6 edits).
+- One binary: `hello serve`, `hello db migrate` and `db check`, `hello jobs work`,
+  `hello jobs schedule` (the sample task of `config/recurring.toml`, set to every minute so one
+  firing could be shown), `hello jobs relay` (its real refusal in an app with no
+  `queue.database`), `hello routes` (7 of its 23 rows). Timestamps, `duration_ms`, `request_id`
+  and `params` are left out; the port shown is 3000 (the runs used 8111 and 8112).
+- The demos' code: `examples/blog` (`app/views/posts/index.html.vein`, `app/models/post.blood`,
+  `app/views/posts/form.html.vein` shortened, `app/channels/comments.blood`), `pkg/vein/storage`
+  (`uploads.blood`: `DIRECT_UPLOADS_PATH`, `blob_from_signed`, doc comments shortened), and a
+  generated app's `app/controllers/sessions.blood` and `authentication.blood`.
+- What the demos simulate was checked against the code and, where it can be run, a running
+  app: the event (`id: 1`, a `turbo-stream` that prepends the list item) and the catch-up with
+  `Last-Event-ID` with `curl` against `vein dev`; a forged stream name answers 404; an unknown
+  address and a wrong password both answer 303 to `/session/new` with "Try another email
+  address or password."; the upload's statuses (200, 204, 422, the script's own 413) and events
+  from `uploads.blood` and `vein_upload.js`; the channel's frames from contracts 20 and
+  `vein_cable.js`; the limit of 10 in 180 seconds and `Retry-After` from the generated
+  `sessions.blood` and `vein.web.rate_limit`.
+- First Pulse's new steps were run as written in a fresh app named `blog`, with each code block
+  taken from the page: six scaffold tests fail once the writes ask for sign-in, all 112 pass
+  after the helper and again after the live step, `vein check` ends `check: ok`, and under
+  `vein dev` an anonymous `GET /posts/new` is redirected to `/session/new`, a signed-in post
+  answers 303 and the event arrives on the stream.
+
+### Left out, and why
+
+- A request in the hero's picker that shows a live stream or an upload: both are answered by
+  `Site.Root` before `Site.Web`, so neither passes the ten stages the drawing shows. The demos
+  show them instead.
+- A fifth demo for shipping one binary: "One binary" and the last "What you can build" card
+  carry it, and a simulation of a deploy the project has never run would promise too much.
+- Promises no source holds: a run against AWS S3, a real `kamal setup`, a step-boundary stop
+  for workers, a second Ctrl-C that shortens the drain, sign-up, a second factor, outside
+  sign-in, an outside audit.
+- The move to Blood 0.0.24 is said as the first pass said it (it comes from the lead's brief;
+  `plans/` does not name it).
+
+### For the lead
+
+- A v0.4.0 app logs `route=""` in every `vein.web.request` record (seen under `vein dev` and
+  `serve`), while `vein.error` records carry the path as `route`. The site no longer shows a
+  `route=` field.
+- "Read replicas" is shown as Built with the note "Never tried", because design section 12
+  gives the whole row one status. Whether it should carry another word is an owner decision.
+- `site/assets/data/docs-nav.js` and the matching card in `site/docs/index.html` still summarise
+  First Pulse as "A preview of the tutorial: a small blog, from new app to first request." The
+  tutorial now ends at a live page behind sign-in; the two must change together, and
+  `docs-nav.js` is not this pass's file.
+- The landing page links to `docs/<slug>/#what-is-coming` for mail, views, the-app, models,
+  security and cli. Those sections are on the trunk, not on this branch.

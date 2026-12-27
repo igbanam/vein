@@ -1,10 +1,73 @@
 # Vein
 
+**Give your web apps a pulse.** An opinionated web framework for
+[Blood](https://github.com/anomalyco/blood).
+
 Vein is a Rails-like web framework written in Blood (not Ruby): conventions over configuration,
 generators, an ORM-style record layer, templates, jobs and mail, live updates with Hotwire (Turbo
 and Stimulus), file uploads and deploy files, compiled into one binary.
 
-Status: early. v0.4.0 (wave 3) is the rest of the default stack: live updates over server-sent
+The website has the tour, the demos and the documentation: <https://igbanam.github.io/vein/>.
+
+## What you get
+
+One `vein new` writes an app that builds, passes its tests and serves a page. In v0.4.0 it has:
+
+- **Records and pages.** Models, migrations, validations, typed routes, templates that escape
+  every value by where it sits, and a scaffold generator that writes all of it with tests.
+- **Live pages.** Turbo and Stimulus, vendored. A change is broadcast in the transaction that
+  stores it and reaches every open page over server-sent events from the app's own process.
+- **Files.** Uploads that go straight from the browser to storage (disk or S3-compatible), signed
+  paths, image variants, and stills of videos and PDFs when `ffmpeg` and `pdftoppm` are installed.
+- **Jobs and mail.** A queue in the app's own database, recurring jobs, mailers with previews,
+  SMTP delivery.
+- **Sign-in from one command.** `vein generate authentication` writes users, sessions and password
+  reset as code you own; API apps get bearer tokens.
+- **Channels.** WebSocket channels that deny by default.
+- **One binary.** The app is its own web server, job worker, scheduler and admin tool, with a
+  generated `Dockerfile` and Kamal config. `vein dev` rebuilds and restarts it as you work.
+
+Vein and Blood are both experimental. Read the status below before you rely on any of it.
+
+## A first example
+
+After [installing `vein`](#install-vein):
+
+```sh
+vein new blog && cd blog
+vein generate scaffold Post title:str body:str
+vein generate authentication
+vein db migrate
+vein test
+vein dev
+```
+
+That is a blog with posts, sign-in and a passing test suite, served on port 3000. `vein new`
+fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.4.0`); to use an
+unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
+`vein build` makes the release binary and `./blog serve` runs it.
+
+Making the list of posts update in every open window comes down to two lines. The page listens:
+
+```
+<%= vein.turbo.stream_from(blog.POSTS_STREAM) %>
+```
+
+and the model broadcasts each new post, inside the transaction that stores it:
+
+```blood
+vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post)))
+```
+
+The post and its broadcast are written together or not at all, and a page that lost its
+connection catches up when it returns. Around those two lines go a partial for the list item and
+the transaction itself: the
+[First Pulse tutorial](https://igbanam.github.io/vein/docs/first-pulse/) has every line, and
+`examples/blog` is the finished app, taken further.
+
+## Status
+
+Early. v0.4.0 (wave 3) is the rest of the default stack: live updates over server-sent
 events and WebSocket channels, file storage with direct uploads and previews, recurring jobs and
 an outbox, cache adapters, an authentication generator, `vein dev`, `vein ci` and deploy files (a
 Dockerfile and Kamal config). What is new, how to upgrade an app made by v0.1.0 to v0.3.0, and the
@@ -77,22 +140,26 @@ commit instead, replace `tag: "v0.4.0"` with `rev: "<commit>"`.
 `blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
 script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.23 without asking.
 
-## Try it
+Then follow [A first example](#a-first-example) above.
 
-```sh
-vein new blog && cd blog
-vein generate scaffold Post title:str body:str
-vein db migrate
-vein test
-vein build
-./blog serve
-```
+## What is coming
 
-`vein new` fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.4.0`).
-To use an unreleased commit, pin it with `vein new blog --vein-rev <commit>`.
+None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`), after the toolchain moves
+to Blood 0.0.24:
+
+- inbound mail (`vein.mailbox`) and rich text (`vein.richtext`);
+- a written guide for building real applications, with every code sample compiled by a test;
+- a pass that runs every PostgreSQL path against a real server;
+- a hardening pass: the project's own security review, longer fuzz campaigns and the first
+  measured baselines (until then, no performance figure is quoted anywhere);
+- a prebuilt `vein` binary for macOS arm64 and Linux, so installing it becomes a download.
+
+The website says why each matters: <https://igbanam.github.io/vein/#coming>.
 
 ## Documents
 
+- [The website](https://igbanam.github.io/vein/): the tour, the demos and the documentation
+  (its source is `site/`; `docs/website.md` is its maintenance guide).
 - [Design](docs/design/2026-12-24-vein-design.md): the authority.
 - [Contracts](docs/design/2026-12-24-vein-contracts.md): package seams and capability ceilings.
 - [Work packages](docs/design/2026-12-24-vein-work-packages.md): how the work is cut.
