@@ -97,34 +97,69 @@
   <p><strong>Preview:</strong> this describes the design; names may change.</p>
 </aside>
 
-<p>A job is work that runs after the request: sending mail, resizing an image, calling another service. In Vein a job is a struct that derives <code>std.Json</code>, and your app lists every job in one enum. By default the queue is a table in your app's own database, so a job can be written in the same transaction as the change that caused it. A worker is the same binary: <code>blog jobs work</code> (wave 2b).</p>
+<p>A job is work that runs after the request: sending mail, resizing an image, calling another service. In Vein a job is a struct that derives <code>std.Json</code>, and your app lists every job in one enum. By default the queue is a table in your app's own database, so a job can be written in the same transaction as the change that caused it. A worker is the same binary: <code>blog jobs work</code>.</p>
 
 <h2 id="a-job">A job and the list of jobs</h2>
-<p>Blood has no runtime lookup of classes by name, so the app keeps a compile-time list. <code>enum Jobs</code> has one variant per job, and <code>Jobs.run</code> is a <code>match</code> the generator writes (wave 2b) that calls each job's <code>perform</code>. A stored row holds <code>{"job": name, "args": {...}}</code>.</p>
-<figure class="code-block"><figcaption>Sketch · app/jobs.blood</figcaption><pre data-copy><code data-lang="blood">@derive(std.Json)
-pub enum Jobs {
-    Welcome(Welcome)
-    // vein:jobs
+<p>Blood has no runtime lookup of classes by name, so the app keeps a compile-time list in <code>app/jobs.blood</code>: <code>enum Jobs</code> has one variant per job, and <code>run_job</code> is a <code>match</code> that performs each one. <code>vein generate job</code> writes a job and adds it to both:</p>
+<pre data-copy><code>vein generate job Cleanup</code></pre>
+<pre><code>  create  app/jobs/cleanup.blood
+  create  app/jobs/cleanup_tests.blood
+  edit    app/jobs.blood</code></pre>
+<figure class="code-block"><figcaption>app/jobs/cleanup.blood</figcaption><pre data-copy><code data-lang="blood">@derive(Copy, std.Json)
+pub struct Cleanup {}
+
+pub fn Cleanup.perform(job: Cleanup, mut steps: vein.job.Steps) needs { vein.job.Queue } fails { vein.job.Error } {
+    steps.run("perform") { mut _cursor =&gt;
+        // Do the job's work here.
+    }?
 }</code></pre></figure>
+<p>The struct's fields are the job's arguments. A job is stored on the queue as the JSON of its <code>Jobs</code> variant, so drop <code>Copy</code> when a field holds text. After the command, <code>app/jobs.blood</code> reads:</p>
+<figure class="code-block"><figcaption>app/jobs.blood (the list and the match)</figcaption><pre data-copy><code data-lang="blood">@derive(std.Json)
+pub enum Jobs {
+    /// Runs one empty step: enqueue it to see that `blog jobs work` runs jobs.
+    Ping
+    /// The job in `app/jobs/cleanup.blood`.
+    Cleanup(Cleanup)
+    // vein:jobs
+}
+
+pub fn run_job(move job: Jobs, mut steps: vein.job.Steps)
+    needs { vein.job.Queue, AppServices }
+    fails { vein.job.Error }
+{
+    match job {
+        .Ping =&gt; steps.run("ping") { mut _cursor =&gt; {} }?,
+        .Cleanup(cleanup) =&gt; cleanup.perform(mut steps)?,
+        // vein:job-arms
+    }
+}</code></pre></figure>
+<p>The generator refuses a name it cannot use (a reserved word, a type the app already declares, <code>Mail</code>, <code>Ping</code>) and says why.</p>
 <p>To enqueue, call <code>vein.job.enqueue</code> with the job and its options:</p>
-<figure class="code-block"><figcaption>pkg/vein/job (contract)</figcaption><pre data-copy><code data-lang="blood">pub struct Options {
+<figure class="code-block"><figcaption>pkg/vein/job</figcaption><pre data-copy><code data-lang="blood">pub struct Options {
     pub queue: str = "default"
     pub priority: i32 = 0
     pub run_at: Option&lt;std.time.Timestamp&gt; = .None
-    pub key: Option&lt;str&gt; = .None                    // de-duplication key
+    /// The de-duplication key.
+    pub key: Option&lt;str&gt; = .None
     pub max_attempts: u32 = 5
+    /// At most `limit` jobs with the same `key` are claimed at once (ruling W3-10).
+    pub concurrency: Option&lt;Concurrency&gt; = .None
 }
 
 pub fn enqueue&lt;J: std.Json&gt;(job: J, options: Options = Options {}) -&gt; Option&lt;Id&gt; needs { Queue, std.Log } fails { Error }</code></pre></figure>
+<p>A payload over one mebibyte fails <code>Encoding</code>; a queue name or key over 255 bytes fails <code>Failed</code>.</p>
 
 <h2 id="in-the-transaction">Enqueue in the transaction</h2>
-<p>When the queue shares the app's database, which is the default, a job enqueued inside a transaction commits or rolls back with it. The job row exists if and only if the post does:</p>
-<figure class="code-block"><figcaption>From the design's tour</figcaption><pre data-copy><code data-lang="blood">pub fn publish(id: i64) -&gt; Post needs { sql.Db, std.sys.Clock, vein.job.Queue } fails { vein.record.Error, vein.job.Error } {
-    sql.tx_write({ mut tx =&gt;
-        provide { sql.InTx(tx.id()) } { publish_in_tx(id) }
-    })?
+<p>When the queue shares the app's database, which is the default, a job enqueued inside a transaction commits or rolls back with it. A new app has a function for this in <code>app/jobs.blood</code>:</p>
+<figure class="code-block"><figcaption>app/jobs.blood</figcaption><pre data-copy><code data-lang="blood">pub fn enqueue_in(t: sql.Tx, job: Jobs, options: vein.job.Options = vein.job.Options {}) -&gt; Option&lt;vein.job.Id&gt;
+    needs { sql.Db, std.Log }
+    fails { vein.job.Error }
+{
+    provide { sql.InTx(t.id()), vein.job.Queue.Db } { vein.job.enqueue(job, options)? }
 }</code></pre></figure>
-<p>There is no second system to keep in step, so no job is lost when the commit fails and no job runs for a change that never happened.</p>
+<p>The queue layer is provided inside the transaction on purpose: a layer uses the database of the place it is provided. You call it from a write transaction, beside the change that causes the job:</p>
+<figure class="code-block"><figcaption>the call</figcaption><pre data-copy><code data-lang="blood">let _ = sql.tx_write { mut t =&gt; enqueue_in(t, Jobs.Cleanup(Cleanup {}))? }?</code></pre></figure>
+<p>The job is kept if and only if <code>t</code> commits. There is no second system to keep in step, so no job is lost when the commit fails and no job runs for a change that never happened.</p>
 
 <h2 id="claims">Claims and fencing tokens</h2>
 <p>A worker claims the next ready job with one atomic statement (<code>UPDATE ... WHERE id = (SELECT ... LIMIT 1) RETURNING</code>, with <code>FOR UPDATE SKIP LOCKED</code> on PostgreSQL). The claim is a lease, and lease times use the database's clock, not the worker's.</p>
@@ -132,36 +167,88 @@ pub fn enqueue&lt;J: std.Json&gt;(job: J, options: Options = Options {}) -&gt; O
 
 <h2 id="guarantees">The guarantees, exactly</h2>
 <ul>
-  <li><strong>Delivery is at least once.</strong> A job can run more than once, for example after a worker crash. Write jobs so that a second run does no harm.</li>
-  <li><strong>At most one valid claim at a time</strong> for any job, enforced by the fencing token.</li>
-  <li><strong>Transactional enqueue:</strong> a job enqueued inside a transaction on the same database is visible if and only if that transaction commits.</li>
-  <li><strong>Ordering:</strong> among ready jobs on one queue, by priority and then by id. Nothing else is promised.</li>
-  <li><strong>De-duplication:</strong> with <code>Options.key</code> set, a unique index refuses a second job with the same key, and <code>enqueue</code> returns <code>.None</code>.</li>
+  <li><strong>Delivery is at least once.</strong> A job runs at least once and may run more than once: a worker whose lease runs out while its job is still running loses the job to another worker. Write jobs so that a second run does no harm.</li>
+  <li><strong>One live claim.</strong> A job runs under at most one valid claim at a time. Every write on a claim names its fencing token; a stale holder gets <code>LeaseLost</code> and changes nothing.</li>
+  <li><strong>Transactional enqueue:</strong> a job enqueued inside a transaction on the queue's own database is visible if and only if that transaction commits, when the queue layer is provided inside the transaction, as <code>enqueue_in</code> does.</li>
+  <li><strong>Ordering:</strong> ready jobs on one queue are claimed by priority, then by id. Nothing else is ordered.</li>
+  <li><strong>De-duplication:</strong> with <code>Options.key</code> set, a second job with the same key is dropped while the first is queued or running, and <code>enqueue</code> returns <code>.None</code>. The key is free again once that job finishes or fails.</li>
+</ul>
+
+<h2 id="steps">Steps and resuming</h2>
+<p>A job does its work in named steps. <code>steps.run(name) { mut cursor =&gt; ... }</code> skips a step the job already finished, so a job that is interrupted (a retry, a lease that ran out, a killed worker) picks up at the step it was in. A step that fails is not marked done and runs again.</p>
+<p>Inside a long step, save how far you got:</p>
+<figure class="code-block"><figcaption>pkg/vein/job</figcaption><pre data-copy><code data-lang="blood">/// The position saved for this step, or `None` when it starts fresh.
+pub fn Cursor.position(c: Cursor) -&gt; Option&lt;i64&gt;
+
+/// Saves `position` for this step in the job's cursor and extends the claim by the worker's
+/// lease. A stale claim fails `LeaseLost` and saves nothing; a cursor that would pass 64 KiB fails
+/// `Encoding`.
+pub fn Cursor.advance(mut c: Cursor, position: i64) needs { Queue } fails { Error }</code></pre></figure>
+<p>A claim's lease is five minutes by default. A job that runs longer than its lease without calling <code>advance</code> can be claimed by another worker and run twice; that is the at-least-once rule above, not a fault.</p>
+
+<h2 id="concurrency">Concurrency limits</h2>
+<p>A concurrency key holds jobs back instead of dropping them: at most <code>limit</code> jobs that share the key hold a live claim at once, and the others wait.</p>
+<figure class="code-block"><figcaption>one cleanup at a time</figcaption><pre data-copy><code data-lang="blood">let options = vein.job.Options { concurrency: .Some(vein.job.Concurrency { key: "cleanup", limit: 1 }) }
+let _ = sql.tx_write { mut t =&gt; enqueue_in(t, Jobs.Cleanup(Cleanup {}), options)? }?</code></pre></figure>
+<p>A limit of 0 is stored as 1. On SQLite the claim is one statement under the database's write lock. On PostgreSQL, which has not been run against a server yet, the claim can exceed a limit in a narrow race: a key whose first job appears between the lock statement and the claim statement is not serialised.</p>
+
+<h2 id="recurring">Recurring jobs</h2>
+<p><code>config/recurring.toml</code> lists the jobs to push on a schedule. This is the example app's, which runs its clean-up job at the top of every hour:</p>
+<figure class="code-block"><figcaption>examples/blog/config/recurring.toml</figcaption><pre data-copy><code>[[task]]
+name = "cleanup"
+cron = "0 * * * *"
+job = "Cleanup"</code></pre></figure>
+<p>Each task names a job of <code>app/jobs.blood</code>; <code>args</code> (an inline table) are its fields, and <code>queue</code> and <code>priority</code> are optional. Times are UTC. A scheduler process pushes the jobs, and a worker runs them:</p>
+<pre data-copy>blog jobs schedule</pre>
+<ul>
+  <li>A task that names no job of the app stops <code>jobs schedule</code> before it starts.</li>
+  <li><strong>A fire time is pushed at most once,</strong> by however many schedulers share the database: the run is recorded before the push. There is one exception: a push that fails after it committed (an unknown outcome) is treated as failed and pushed again, so that fire time can run twice.</li>
+  <li>A scheduler that stops between recording a run and pushing it loses that one fire time.</li>
+  <li>Nothing is back-filled: fire times at or before a scheduler started, and those missed while no scheduler ran, are not pushed.</li>
+  <li>The scheduler also trims failed jobs older than 30 days and its own run records older than 7 days.</li>
+</ul>
+
+<h2 id="outbox">A queue in its own database</h2>
+<p>Set <code>queue.database.path</code> (<code>queue.database.url</code> in a PostgreSQL app) and the queue lives in a database of its own. A transaction on the app's database can no longer hold the job, so the job goes into an outbox table in the app's database instead, with <code>enqueue_outboxed_in</code> from <code>app/jobs.blood</code>, and a relay moves it across:</p>
+<pre data-copy>blog jobs relay</pre>
+<ul>
+  <li>The outboxed job is kept if and only if the app's transaction commits.</li>
+  <li><strong>Delivery through the outbox is at least once.</strong> A relay that stops between pushing a job and deleting it from the outbox pushes it again when it restarts. The job's key drops the copy while the first is still queued or running; once the first has finished, the job runs one more time.</li>
+  <li><strong>Run one relay per outbox.</strong> Two relays take the same rows.</li>
+  <li>With no <code>queue.database</code> set, <code>jobs relay</code> has nothing to do, says so and exits.</li>
 </ul>
 
 <h2 id="retries">Retries and failures</h2>
-<p>A failing job is retried a bounded number of times (<code>max_attempts</code>, five by default), with capped exponential back-off and jitter. A job that runs out of attempts moves to a failed set, which generated app binaries will let you inspect and act on (a later wave; in wave 2b's binaries these commands say they are not available yet):</p>
+<p>A failing job is retried a bounded number of times (<code>max_attempts</code>, five by default), with capped exponential back-off and jitter. A job that runs out of attempts stays in the queue's table as failed, with its reason, and frees its de-duplication key. The app's binary lists the failed jobs and acts on them:</p>
 <pre data-copy>blog jobs failed
 blog jobs retry 42
 blog jobs discard all</pre>
+<p><code>jobs failed</code> prints one line per job under the heading <code>id queue job attempts failed at reason</code>. <code>retry</code> makes a failed job ready again with its attempts at zero and its saved step kept; <code>discard</code> deletes it. Both take an id or <code>all</code>. An id no failed job has prints <code>no failed job 42</code> and exits 1.</p>
 
 <h2 id="workers">Workers</h2>
-<p>The worker loop is built; the <code>jobs work</code> command that runs it comes with generated apps (wave 2b).</p>
-<pre data-copy>blog jobs work
-blog jobs work --workers 4</pre>
+<pre data-copy>blog jobs work</pre>
 <ul>
-  <li>One worker process runs one job at a time. <code>--workers N</code> starts N processes; the fenced claims make that safe.</li>
-  <li>On <code>SIGTERM</code> a worker stops claiming, lets the running job reach a step boundary, and releases its lease.</li>
-  <li>The generated <code>jobs work</code> command will restart the worker loop after a job failure or a queue error, with back-off when the database is the problem.</li>
+  <li>One worker process runs one job at a time. For more, start more processes; the fenced claims make that safe. <code>jobs work --workers N</code> does not start them for you: it logs a warning and runs one worker.</li>
+  <li>On <code>SIGTERM</code> or <code>SIGINT</code> a worker finishes the job in hand, logs <code>stopping</code> and exits. It reads signals between jobs, so it does not interrupt a job, and there is no stop at a step boundary in this version.</li>
+  <li>A killed worker's lease lapses, and its job resumes from its saved step under another claim.</li>
+  <li><code>jobs work</code> starts the worker loop again after a job failure or a queue error: after a second, or after a wait that doubles up to a minute when the database is the problem.</li>
 </ul>
 
 <h2 id="in-tests">In tests</h2>
-<p>Provide <code>vein.job.Queue.Memory</code> instead of <code>Queue.Db</code>. Its control lists what was enqueued, and <code>vein.testing.run_jobs(Jobs.run)</code> runs the queue until it is empty. See <a href="../testing/">Testing</a>.</p>
+<p>Provide <code>vein.job.Queue.Memory</code> instead of <code>Queue.Db</code>. Its control lists what was enqueued, and <code>vein.testing.run_jobs</code> runs the queue until it is empty. The generator writes such a test beside each job:</p>
+<figure class="code-block"><figcaption>app/jobs/cleanup_tests.blood</figcaption><pre data-copy><code data-lang="blood">test "a cleanup job runs from the queue" {
+    provide { vein.job.Queue.Memory, std.sys.Clock.Fixed, std.Log.Null } {
+        let _ = vein.job.enqueue(Cleanup {})?
+        let ran = vein.testing.run_jobs { move job: Cleanup, mut steps =&gt; job.perform(mut steps)? }?
+        assert ran == 1
+    }
+}</code></pre></figure>
+<p>See <a href="../testing/">Testing</a>.</p>
 
 <h2 id="differences">How it differs from Rails</h2>
 <ul>
   <li><strong>One backend, in your database.</strong> There is no adapter to choose and no Redis to run. The queue is a seam, so other backends are possible, but none is planned.</li>
-  <li><strong>The job list is an enum.</strong> A worker runs a job through <code>Jobs.run</code>, a <code>match</code> the generator writes (wave 2b), not by looking up a class by name.</li>
+  <li><strong>The job list is an enum.</strong> A worker runs a job through <code>run_job</code>, a <code>match</code> the generator keeps up to date, not by looking up a class by name.</li>
   <li><strong>Enqueue joins the transaction.</strong> You do not need an after-commit hook to avoid jobs for rolled-back changes.</li>
   <li><strong>Claims are fenced.</strong> A slow worker cannot finish a job someone else now owns.</li>
 </ul>
@@ -169,10 +256,14 @@ blog jobs work --workers 4</pre>
 <h2 id="status">Built and planned</h2>
 <ul>
   <li><strong>Built (wave 2a):</strong> the queue with its database, memory and null layers; enqueue with priorities, delayed runs and de-duplication keys; claims with fencing tokens; bounded retries with back-off; the worker loop.</li>
-  <li><strong>Built (wave 2b):</strong> <code>jobs work</code> in generated app binaries; <code>jobs failed</code>, <code>retry</code> and <code>discard</code> say they are not available yet.</li>
-  <li><strong>Planned (wave 3):</strong> <code>vein generate job</code>; recurring jobs from <code>config/recurring.toml</code>; continuations, where a job is written as named steps and resumes at the last saved one; concurrency limits; an outbox for a queue in a separate database.</li>
+  <li><strong>Built (wave 2b):</strong> <code>jobs work</code> in generated app binaries.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein generate job</code>; recurring jobs from <code>config/recurring.toml</code> and <code>jobs schedule</code>; named steps that resume at the last saved one; concurrency limits; the outbox and <code>jobs relay</code> for a queue in a separate database; <code>jobs failed</code>, <code>retry</code> and <code>discard</code>.</li>
+  <li><strong>Not yet exercised:</strong> the PostgreSQL claim and its locks are written but have not been run against a server (planned for wave 4).</li>
   <li><strong>Not planned:</strong> other queue backends.</li>
 </ul>
+<aside class="note" role="note">
+  <p>An app made by v0.1.0 to v0.3.0 has the old job table and the old <code>run_job</code>. <a href="../upgrading/">Upgrading</a> has the statements to run by hand and the code to copy. The generated <code>config/deploy.yml</code> runs <code>jobs work</code> as a role of its own and has a commented role for <code>jobs schedule</code>, to run on one host only; see <a href="../deployment/">Deployment</a>.</p>
+</aside>
 </article>
 
 <nav id="docs-pager" class="docs-pager" aria-label="Previous and next"></nav>
