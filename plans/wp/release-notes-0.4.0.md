@@ -39,7 +39,8 @@ the steps below by hand.
 - **Stopping.** A server, the worker parent, `jobs work`, `jobs schedule` and `jobs relay` each log
   `stopping` with the signal (`signal=SIGINT` or `SIGTERM`) when Ctrl-C or `SIGTERM` stops them: the
   server says `stopping: finishing open requests for up to 5 s`, the worker parent `stopping the
-  workers`. When `serve` has returned it logs `stopped` with `drain_ms`, how long the stop took.
+  workers`. When `serve` returns cleanly it logs `stopped` with `drain_ms`, how long the stop took (a
+  run that fails passes its error on without it).
 
 ## Upgrading an app made by 0.1.0–0.3.0
 
