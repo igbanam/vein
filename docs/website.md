@@ -53,8 +53,17 @@ GitHub" beside it.
 - One-time settings on GitHub: Settings → Pages → Source is "GitHub Actions", and Settings →
   Environments → `github-pages` → deployment branches must allow `release`. Without the second,
   the first deploy is rejected.
-- The site is served at `https://igbanam.github.io/vein/`. Canonical URLs and `og:url` use that
-  address.
+- The site is served at `https://igbanam.github.io/vein/`, which redirects to
+  `https://igbanam.com/vein/` (the account's custom domain, behind a cache). Canonical URLs and
+  `og:url` use the first address; the owner decided to leave the redirect as it is (2026-12-27).
+- Stylesheets and scripts are cached: the cache in front of the site keeps an asset for about ten
+  minutes, and a visitor's browser keeps it for four hours (`cache-control: max-age=14400`,
+  measured 2026-12-27). Pages are not cached. So for four hours after a deploy a returning
+  visitor can get a new page with an old stylesheet: a page change that only looks right with a
+  stylesheet change in the same deploy needs to hold up under the old stylesheet too (an inline
+  `style` on the new element is enough), and a script change must work with the old page. Do not
+  fetch an asset's plain URL while a deploy is running: the answer is cached. Check a deploy with
+  a query string (`components.css?t=<now>`).
 
 ## Previewing locally
 
