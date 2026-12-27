@@ -82,7 +82,7 @@ CREATE TABLE vein_job_outbox (
 );
 ```
 
-PostgreSQL:
+PostgreSQL (recorded SQL, not run against a server; WP-3A):
 
 ```sql
 ALTER TABLE vein_jobs ADD COLUMN concurrency_key TEXT;
