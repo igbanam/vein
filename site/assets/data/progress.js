@@ -29,6 +29,7 @@ export const WAVES = [
   { id: '2c', title: 'Blood 0.0.23', status: 'built', date: '2026-12-25', summary: 'the toolchain upgrade (v0.2.0)' },
   { id: '2d', title: 'Upstream html', status: 'built', date: '2026-12-26', summary: "Blood's html behind the vein.html gate (v0.3.0)" },
   { id: '3', title: 'Live and deployed', status: 'built', date: '2026-12-27', summary: 'Hotwire, storage, cable, dev loop, deploy (v0.4.0)' },
+  { id: '3b', title: 'Blood 0.0.25', status: 'built', date: '2026-12-27', summary: 'the toolchain upgrade (v0.5.0)' },
   { id: '4', title: 'Breadth and release', status: 'planned', summary: 'mailbox, rich text, guide, PostgreSQL and hardening sweeps, release tooling' },
 ];
 
@@ -115,5 +116,5 @@ export const PARITY = [
 
   { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2b · 3', status: 'built', note: 'Core in wave 2b; job, mailer, channel and authentication in wave 3.' },
   { area: 'Tooling', feature: 'Dev server with reload', vein: 'vein dev', wave: '3', status: 'built', note: 'Rebuilds and restarts the app on a change; the browser page is not reloaded for you.' },
-  { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'built', note: 'The Dockerfile was built and run with Vein from a local source, and kamal config was run; kamal setup never was.' },
+  { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'built', note: 'The Dockerfile was built and run on Linux arm64 with Vein from a local source, and kamal config was run; kamal setup never was.' },
 ];

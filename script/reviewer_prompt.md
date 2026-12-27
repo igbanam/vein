@@ -4,7 +4,7 @@ its requirements, then whether it is well built.
 ## What was requested
 
 Read the brief: [BRIEF_FILE] (its numbered lead rulings are requirements). The
-project is Vein (a Rails-like framework) in Blood 0.0.23. The specification is
+project is Vein (a Rails-like framework) in Blood 0.0.25. The specification is
 `docs/design/2026-12-24-vein-design.md` with `docs/design/2026-12-24-vein-contracts.md`
 (the package's section); it wins every disagreement. Global constraints: seams in the
 contracts are unchanged; no dependency outside design section 5; no `ffi`, no `unsafe`;

@@ -67,7 +67,10 @@ version (Safari → About Safari); in Safari turn on the developer tools first (
 
 1. Window A: `http://localhost:3000/posts`. Open the developer tools, Network tab, filter `stream`:
    one request to `/vein/cable/stream?s=…`, type `eventsource`, status 200, still pending.
-2. Console of window A: no errors.
+2. Console of window A: no errors. (Note, 2026-12-27: one Content-Security-Policy error per page
+   load, about Turbo's inline style, is expected until finding 2 of
+   `plans/wp/browser-checks-0.5.0.md` is fixed; so is one 404 for `/favicon.ico` per browser
+   session, which a new app does not have.)
 3. Window B (a second window of the same browser): `http://localhost:3000/posts/new`, title
    `Live one`, body `x`, no cover, **Create Post**.
 4. Expected in window A, without a reload: `Live one` appears at the top of the list within about
@@ -101,9 +104,14 @@ here.
 6. Expected on the post page: a `Post created.` flash; the cover frame loads by itself (Network:
    `GET /posts/<id>/cover?frame=cover&v=<n>` 200) and shows the image at most 400 px wide; the
    `<img>` has a `srcset` of two `/vein/files/…` paths with `400w` and `800w`.
+   (Note, 2026-12-27: with the 20 MiB PNG this step cannot hold. The frame says "The cover
+   cannot be shown.": a PNG file over about 16 MiB cannot be decoded, finding 1 of
+   `plans/wp/browser-checks-0.5.0.md`. To see a cover, use a JPEG or a PNG under 16 MiB, such as
+   `cover.png`.)
 7. Right-click the image, "Open image in new tab": it is shown (not downloaded). In the Network tab
    the image's response has `Content-Disposition: inline…` and `X-Content-Type-Options: nosniff`.
-8. Console: no errors.
+8. Console: no errors. (Note, 2026-12-27: but for the one policy error per page load of
+   section 1 step 2.)
 
 ## 3. A checksum mismatch is refused (W3-29, Review Focus 9)
 
@@ -169,7 +177,8 @@ the page module opens one socket on the first such page and subscribes to that p
 7. Anonymous reader: a third window (private, not signed in) on the same post shows "Sign in to
    comment." and opens no socket (Network, `WS`: nothing).
 8. Console in windows A and B over the whole section: no errors from `vein/cable.js`,
-   `channels/comments.js` or Turbo.
+   `channels/comments.js` or Turbo. (Note, 2026-12-27: but for the one policy error per page
+   load of section 1 step 2, whose source is `vendor/turbo.js`.)
 
 What Task 17 checked without a browser (`plans/wp/WP-03c.md`): the same subscribe, both-ways
 comments, anonymous reject, a foreign `Origin` and a tampered token (both 403) over a real loopback

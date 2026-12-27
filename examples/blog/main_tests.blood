@@ -32,6 +32,54 @@ priv fn drain_in(text: str, env: vein.Env) -> std.time.Duration
     web_config(snapshot.decode<Settings>()?, snapshot).drain
 }
 
+// Lists in layered settings (wave 3b, ruling B13): what `web_config` reads for `web.hosts` when
+// two sections of `config/app.toml`, or a section and a variable, set it. Blood 0.0.24's change to
+// `config` (a TOML array in a later layer replaces the earlier one) does not reach an app:
+// `vein.settings` flattens the file itself, so a later section still replaces item by item.
+
+/// A `config/app.toml` whose `[default]` sets `web.hosts` to three names and whose `[production]`
+/// holds `production` (a line, or nothing).
+priv fn toml_with_hosts(production: str) -> str {
+    "[default]\nweb.hosts = [\"a.example\", \"b.example\", \"c.example\"]\n\n[production]\n$production\n"
+}
+
+/// The hosts a `config/app.toml` holding `text` gives in production with the variables provided;
+/// the file is written into the file system provided, as `drain_in` does.
+priv fn hosts_in(text: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env }
+    fails { vein.Error, config.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("config")?
+    std.sys.Fs.write("config/app.toml", std.bytes.of_str(text))?
+    let snapshot = vein.settings(.Production, ".", "BLOG_")?
+    web_config(snapshot.decode<Settings>()?, snapshot).hosts
+}
+
+test "a list set in the environment's section replaces the default section's items one by one" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert hosts_in(toml_with_hosts("web.hosts = [\"p.example\"]"))? == ["p.example", "b.example", "c.example"]
+    }
+}
+
+test "an empty list in the environment's section leaves the default section's list" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert hosts_in(toml_with_hosts("web.hosts = []"))? == ["a.example", "b.example", "c.example"]
+    }
+}
+
+test "a list set only in the default section is kept" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        assert hosts_in(toml_with_hosts(""))? == ["a.example", "b.example", "c.example"]
+    }
+}
+
+test "a list from a variable replaces both sections' lists" {
+    let variables = std.sys.EnvMap.from([("BLOG_WEB__HOSTS", "x.example,y.example")])?
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(variables) } {
+        assert hosts_in(toml_with_hosts("web.hosts = [\"p.example\"]"))? == ["x.example", "y.example"]
+    }
+}
+
 test "the settings read the drain time from web.drain_ms" {
     let snapshot = config.Snapshot.from_pairs([("web.drain_ms", "1000")], "a test")
     let settings = snapshot.decode<Settings>()?

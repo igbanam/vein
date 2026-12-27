@@ -31,7 +31,7 @@ const IN = ['host', 'static', 'override', 'visit'];
 const OUT = ['finish', 'log'];
 
 // Per request: the stages it passes, where it is answered early (if anywhere), whether it crosses
-// the V by a shunt, and the route the router matched (not shown: a v0.4.0 app logs `route=""`).
+// the V by a shunt, and the route the router matched (not shown: a v0.5.0 app logs `route=""`).
 const ROUTES = {
   show: { stages: ORDER, stop: null, shunt: false, route: '/posts/{id}' },
   asset: { stages: ['host', 'static', ...OUT], stop: 'static', shunt: true, route: null },
@@ -54,8 +54,8 @@ function requestFor(id) {
 export function routeFor(id) {
   const req = requestFor(id);
   const r = ROUTES[id];
-  // The record a v0.4.0 app writes, trimmed: the real one also carries `route` (empty in
-  // v0.4.0), `duration_ms`, `request_id` and `params`. The site shows no durations.
+  // The record a v0.5.0 app writes, trimmed: the real one also carries `route` (empty in
+  // v0.5.0), `duration_ms`, `request_id` and `params`. The site shows no durations.
   const fields = [`method=${req.method}`, `path=${req.path}`, `status=${req.status}`];
   return {
     stages: [...r.stages],

@@ -27,7 +27,7 @@ so.
    goes to the lead, and from the lead to the owner when it touches the approved list.
 6. **Agents never push, publish or post.** The owner does.
 7. **The release is the reference.** Check an upstream API with `blood show` or `blood map` in
-   a project pinned to 0.0.23. The Blood checkout is on another commit and may show APIs that do not exist
+   a project pinned to 0.0.25. The Blood checkout is on another commit and may show APIs that do not exist
    in the release.
 
 ## 2. Day-0 files
@@ -286,7 +286,7 @@ allows. The lead decides, and the brief names which stubs are still stubs.
 
 ## 9. Toolchain upgrades
 
-The workspace pins the Blood `0.0.23` release. Upgrades happen between waves, never during
+The workspace pins the Blood `0.0.25` release. Upgrades happen between waves, never during
 one, and follow design section 10.8. The trigger is the end of a wave, or the owner asking.
 
 | Step | Who | What |

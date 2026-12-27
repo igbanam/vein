@@ -109,7 +109,7 @@ the first-party dependency `toml` (approved list, no capabilities) for `recurrin
 `config/recurring.toml` is read by a pure parser in `vein.job`. `tools/vein-check/table.blood` and
 `pkg/vein/gen/graph.blood` hold the same rows.
 
-`html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.23 manifest is
+`html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.25 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
 first-party dependency of every row that names `html.Html` or another `html` symbol:
 
@@ -127,7 +127,7 @@ These rows keep a `vein.html` edge but get no `html` dependency:
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
 capabilities and the Vein then first-party dependencies, followed by the first-party packages'
-own 0.0.23 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+own 0.0.25 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
 
@@ -431,7 +431,7 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 pub fn is_safe_url(text: str) -> bool
 ```
 
-**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23.
+**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b).
 
 - "Flagged": `vein check` reports a use in app code or in a `.vein` template's code tags
   (P61; `gen/` and `vein.*` packages are exempt).
@@ -714,7 +714,7 @@ pub struct ValidateAttrs {
 // A custom check is the attribute key `validate: path.to.fn`, with `fn(value: FieldType, mut errors: Errors)`
 // (ruling W1-13, superseding P60). It is the trait function's name, so it is not a field of `ValidateAttrs`.
 // It runs last, on fresh `Errors`, and its issues are filed under the attributed field with `Errors.absorb`.
-// Not available on generic field types such as `Option<T>` (0.0.22 and 0.0.23 refuse the attribute).
+// Not available on generic field types such as `Option<T>` (0.0.22, 0.0.23 and 0.0.25 refuse the attribute).
 @deriver(vein.model.derive_validate, attrs: vein.model.ValidateAttrs)
 pub trait Validate { fn validate(x: Self, mut errors: Errors) }
 pub fn check<T: Validate>(x: T) fails { Invalid }
@@ -1460,7 +1460,7 @@ pub shareable service Manifest {
 }
 pub layer Manifest.Dev(root: str): Manifest needs { std.sys.Fs }
 pub layer Manifest.Live(move table: Table): Manifest
-pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22 and 0.0.23
+pub layer Manifest.Embedded(table: Vec<Embedded>): Manifest            // W2-21: a slice cannot be a shareable layer's state on 0.0.22, 0.0.23 and 0.0.25
 pub struct Table { priv ... }
 pub struct Embedded { pub logical: str, pub served: str, pub content_type: str, pub bytes: Vec<u8> }
 pub fn Table.load(public_dir: str) -> Table needs { std.sys.Fs } fails { Error }
@@ -2516,8 +2516,8 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.4.0"         // wave 3 (W3-1); 0.3.0 in wave 2d (H3)
-pub const VEIN_TOOLCHAIN: str = "0.0.23"      // the workspace pin; generated manifests, Dockerfile, `vein about`
+pub const VEIN_VERSION: str = "0.5.0"         // wave 3b (B1); 0.4.0 in wave 3 (W3-1); 0.3.0 in wave 2d (H3)
+pub const VEIN_TOOLCHAIN: str = "0.0.25"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
 pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v${VEIN_VERSION}" } }
@@ -2564,7 +2564,7 @@ anything else: a tag outside `[A-Za-z0-9._-]{1,64}`; a rev that is not 40 lowerc
 dir containing `"`, `\` or a control byte, or not starting with `/`; a url that is not `https://`
 followed by at least one byte, with the same character rules.
 
-**Grants (ruling P87).** Blood 0.0.22 and 0.0.23 ask for one `Grant` per package an app reaches only
+**Grants (ruling P87).** Blood 0.0.22, 0.0.23 and 0.0.25 (ruling B10: a generated app's grants are accepted; kept probe F19 `dep_and_grant`: the refusal below, both under 0.0.25) ask for one `Grant` per package an app reaches only
 indirectly and that has capabilities, along any path from a direct dependency; a grant whose path
 ends at a direct dependency is refused ("a direct dependency's authority stays on its Dep edge").
 `grants_for(direct)` walks the roots in the order given, each breadth first; the first path to reach
@@ -2891,7 +2891,7 @@ in an error value, a log field or a message.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing; the wave 3 exit's P48 tail for Tasks 13, 15, 16, 19, 20 and 21 added 57: 621 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing; the wave 3 exit's P48 tail for Tasks 13, 15, 16, 19, 20 and 21 added 57: 621 symbols, 0 missing), and again in the 0.0.25 packages (wave 3b, the port: `plans/upstream/baseline-0.0.25.json`, 639 symbols, 0 missing, 27 probes). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
 `tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
