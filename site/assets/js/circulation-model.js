@@ -31,7 +31,7 @@ const IN = ['host', 'static', 'override', 'visit'];
 const OUT = ['finish', 'log'];
 
 // Per request: the stages it passes, where it is answered early (if anywhere), whether it crosses
-// the V by a shunt, and the route the router matched (for the log line).
+// the V by a shunt, and the route the router matched (not shown: a v0.4.0 app logs `route=""`).
 const ROUTES = {
   show: { stages: ORDER, stop: null, shunt: false, route: '/posts/{id}' },
   asset: { stages: ['host', 'static', ...OUT], stop: 'static', shunt: true, route: null },
