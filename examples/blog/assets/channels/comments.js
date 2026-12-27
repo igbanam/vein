@@ -5,10 +5,15 @@
 // On a post page with <section id="comments" data-comments-post="ID"> (a signed-in reader's), it
 // subscribes to that post's comments, writes each comment it receives as a list item (as text,
 // never markup), and sends the section's form as a comment. It makes its own consumer on the
-// first such page rather than importing channels/consumer, which opens a socket at import on
-// every page, signed out or not. vein/cable reads <meta name="vein-cable-token"> at each
-// (re)connect, but an open socket keeps the identity it connected with across Turbo visits
-// (reload the page after signing in as someone else).
+// first such page rather than importing channels/consumer: createConsumer opens its socket when
+// it is called, so the shared consumer, made at import, would open one on every page, signed out
+// or not. vein/cable remembers the token of <meta name="vein-cable-token"> it connected with: on
+// each subscribe and each turbo:load it reads the page's token again and, when that differs
+// (another reader signed in, or nobody after signing out), closes the socket and opens a new one
+// with the page's token, then subscribes again. No reload is needed.
+//
+// A comment goes to the post its subscription was confirmed for: the server routes by the
+// stream it confirmed, never by anything a message says, so the message carries only its text.
 import { createConsumer } from "vein/cable"
 
 let consumer = null
@@ -53,7 +58,7 @@ function send(event) {
   const field = form.elements.namedItem("text")
   const text = field ? field.value.trim() : ""
   if (!text) return
-  current.subscription.send({ post: current.post, text })
+  current.subscription.send({ text })
   field.value = ""
 }
 

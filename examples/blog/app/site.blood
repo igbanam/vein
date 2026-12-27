@@ -35,6 +35,8 @@ pub layer Site.Live: Site
         Home,
         MailPreviews,
         vein.storage.Files, vein.web.Current, vein.cache.Store,
+        // By hand (lead ruling W2): who is signed in, for the uploads; the log, if that fails.
+        Authentication, std.Log,
         Posts,
         Sessions,
         Passwords,
@@ -46,15 +48,26 @@ pub layer Site.Live: Site
 
     // The files answer reads and the two steps of a direct upload (`POST /vein/files/direct_uploads`,
     // `PUT /vein/files/disk/{token}`; their routes take no other path). Every other method answers
-    // 404. Both writes pass through the visit, so they need the session's CSRF token. Each request
-    // for an upload target records a blob row, so a client may ask for `UPLOAD_TARGETS_PER_HOUR` an
-    // hour (429 with `Retry-After` past it; counted in the cache by client address).
+    // 404. Both writes pass through the visit, so they need the session's CSRF token, and (by
+    // hand; lead ruling W2) both are for a signed-in reader only: anyone else is answered 403
+    // (`upload_refusal`) before the files see the request, so an anonymous visitor can record no
+    // blob row and store no bytes. Reads stay open to everyone: a signed path is its own
+    // permission. Each request for an upload target records a blob row, so a client may ask for
+    // `UPLOAD_TARGETS_PER_HOUR` an hour (429 with `Retry-After` past it; counted in the cache by
+    // client address).
     fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response {
         match r.method() {
-            .Get | .Head | .Put => vein.storage.Files.Http.handle(mut r),
-            .Post => match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
-                .Ok(_) => vein.storage.Files.Http.handle(mut r),
-                .Err(http.Answered { answer }) => answer,
+            .Get | .Head => vein.storage.Files.Http.handle(mut r),
+            .Put => {
+                if upload_refusal() is .Some(refusal) { return refusal }
+                vein.storage.Files.Http.handle(mut r)
+            },
+            .Post => {
+                if upload_refusal() is .Some(refusal) { return refusal }
+                match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
+                    .Ok(_) => vein.storage.Files.Http.handle(mut r),
+                    .Err(http.Answered { answer }) => answer,
+                }
             },
             _ => http.Response.status(404),
         }
@@ -68,6 +81,18 @@ pub layer Site.Live: Site
     fn passwords(mut r: http.At<Passwords.Http.Routes>) -> http.Response { Passwords.Http.handle(mut r) }
 
     // vein:mount-impls
+}
+
+/// What an upload (a request for an upload target, or the upload itself) is answered with instead
+/// of reaching the files: nothing for a signed-in reader; 403 for anyone else (a redirect to the
+/// sign-in page would only hand the upload script a page it cannot use); the error page when who
+/// is signed in cannot be read (by hand; lead ruling W2).
+priv fn upload_refusal() -> Option<http.Response> needs { Authentication, std.Log, vein.web.Current } {
+    match try Authentication.user() {
+        .Ok(.Some(_)) => .None,
+        .Ok(.None) => .Some(http.Response.status(403)),
+        .Err(e) => .Some(vein.web.record.reply(.Err(e.clone()))),
+    }
 }
 
 /// The compiled router of `Site`.
@@ -135,6 +160,17 @@ priv const DISK_UPLOAD_PREFIX: str = "/vein/files/disk/"
 priv const DISK_UPLOAD_ROUTE: u32 = 0xF11E
 priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
 
+/// The most upload bodies the process takes in at once. At this Blood version a body is held in
+/// memory before `vein.storage.Files.disk_upload` sees it, so each costs up to `MOST_UPLOAD_BYTES`;
+/// one more is answered 503 with `Retry-After: 1` before its body is read.
+priv const MOST_UPLOADS_AT_ONCE: u64 = 4
+
+/// How long an upload keeps its slot at most, in nanoseconds (two minutes). The server gives a
+/// whole request 60 seconds to arrive (`http.Config.idle_ms`) and calls neither `on_send` nor
+/// `on_close` for one that fails mid-body, so a slot held longer belongs to an upload that is
+/// done or gone, and the next upload takes it back.
+priv const UPLOAD_SLOT_NS: u64 = 120_000_000_000
+
 /// How many upload targets (`POST /vein/files/direct_uploads`) one client may ask for an hour,
 /// and the cache key they are counted under. Each target records a blob row that only WP-43's
 /// clean-up removes if the upload never happens, so the limit bounds the rows a client can make.
@@ -152,11 +188,17 @@ priv const SOCKET_ORIGINS: [str; 0] = []
 
 /// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`) and
 /// WebSocket upgrades (`vein.cable.SOCKET_PATH`), which outlive a request, and hands every other
-/// request to `Site.Web`. It writes no log line (it has no `std.Log`), so the cable's tokens in a
-/// stream's or a socket's query string are never logged.
-pub layer Site.Root: http.Exchange
-    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock }
+/// request to `Site.Web`. `config` is the site's: the host check and the HTTPS redirect
+/// (`vein.web.guard`) hold for the cable's routes as for every page. A request the guard refuses
+/// is logged by `vein.web.finish_early`, which masks the stream's `s` and the socket's `token`;
+/// the root writes no other log line.
+pub layer Site.Root(config: vein.web.Config): http.Exchange
+    needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock, std.sys.Random, std.Log }
 {
+    /// The upload bodies being taken in: each one's request id and when it began
+    /// (`RequestMeta.start_ns`), at most `MOST_UPLOADS_AT_ONCE`.
+    let uploading: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> = std.sync.Shared.new_mutex([])
+
     /// The site's routes, the cable's stream and socket routes, and the upload route with its own
     /// body plan: up to `MOST_UPLOAD_BYTES`, where the server's default is 1 MiB.
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -169,21 +211,31 @@ pub layer Site.Root: http.Exchange
 
     /// Runs before a body is read. The upload route goes on only with a disk-upload token that
     /// verifies (else 404), and only when the length it announces is the one the token allows
-    /// (else 422), so no request buffers a body its token does not allow. A chunked `PUT` with no
-    /// `Content-Length` passes this gate: the route's plan still caps it at `MOST_UPLOAD_BYTES`,
-    /// and `vein.storage.Files.disk_upload` checks its length and checksum.
+    /// (else 422), so no request buffers a body its token does not allow; and only while fewer
+    /// than `MOST_UPLOADS_AT_ONCE` upload bodies are being taken in (else 503 with `Retry-After:
+    /// 1`). A chunked `PUT` with no `Content-Length` passes the length check: the route's plan
+    /// still caps it at `MOST_UPLOAD_BYTES`, and `vein.storage.Files.disk_upload` checks its
+    /// length and checksum. Who is signed in is not known here (no session before the body):
+    /// `Site.Live.files` refuses an upload from a visitor who is not, after the body is read, and
+    /// only a signed-in reader is ever given a token to get this far with.
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id != DISK_UPLOAD_ROUTE { return .Proceed }
         let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }
         if req.header("Content-Length") is .Some(length) {
             if length.trim() != "$allowed" { return .Reply(http.Response.status(422)) }
         }
+        let took = uploading.with_mutex { mut held => took_upload_slot(mut held, meta) }
+        if !took {
+            return .Reply(http.Response.status(503).with_header("Retry-After", "1"))
+        }
         .Proceed
     }
 
-    /// A socket upgrade first (the origin, the handshake and the identity token are checked
-    /// there), then a cable stream, then the site.
+    /// The host check and the HTTPS redirect first (`vein.web.guard`; a refusal is finished and
+    /// logged by `vein.web.finish_early`), then a socket upgrade (the origin, the handshake and the
+    /// identity token are checked there), then a cable stream, then the site.
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }
         if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
         if vein.cable.answer(meta, req) is .Some(stream) { return stream }
         http.Outcome.Reply(http.App.handle(mut req))
@@ -195,10 +247,34 @@ pub layer Site.Root: http.Exchange
     }
 
     /// Every head the root sends: the root's own answers (the cable's streams and refusals, the
-    /// upload route's refusals) get the security headers `Site.Web` gives its replies.
-    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { with_root_headers(mut head) }
+    /// upload route's refusals) get the security headers `Site.Web` gives its replies. An upload's
+    /// reply gives its slot back.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        uploading.with_mutex { mut held => gave_back_upload_slot(mut held, meta) }
+        with_root_headers(mut head)
+    }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { vein.cable.forget(meta) }
+    /// A closed stream leaves the cable; an upload's slot is given back.
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        uploading.with_mutex { mut held => gave_back_upload_slot(mut held, meta) }
+        vein.cable.forget(meta)
+    }
+}
+
+/// Gives back the slot in `held` of the upload `meta`, if it holds one (any other request holds
+/// none).
+priv fn gave_back_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) {
+    if meta.route_id != DISK_UPLOAD_ROUTE { return }
+    held.retain { slot => slot.0 != meta.request_id }
+}
+
+/// Takes a slot in `held` for the upload `meta`: first every slot older than `UPLOAD_SLOT_NS` is
+/// dropped, then `false` when `MOST_UPLOADS_AT_ONCE` remain.
+priv fn took_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> bool {
+    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < UPLOAD_SLOT_NS }
+    if held.len() >= MOST_UPLOADS_AT_ONCE { return false }
+    held.push((meta.request_id, meta.start_ns))
+    true
 }
 
 /// The most body bytes the visit lets `req` carry: `MOST_UPLOAD_BYTES` on the upload route (a

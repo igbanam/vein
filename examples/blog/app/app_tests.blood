@@ -141,6 +141,102 @@ test "a request for an upload target without the csrf token is refused" {
     }
 }
 
+// Only a signed-in reader uploads (lead ruling W2): an anonymous visitor's request for an upload
+// target, and an anonymous upload, are answered 403 by the mount; reading a stored file stays
+// open to everyone.
+
+/// How many blob rows are stored.
+priv fn blobs_stored() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_blobs", [])?
+}
+
+test "an anonymous visitor's request for an upload target is refused with 403" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let asked = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${visit_headers()}Content-Type: application/json\r\n", request)
+        assert asked.status == 403
+    }
+}
+
+test "an anonymous visitor's request for an upload target records no blob" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let _ = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${visit_headers()}Content-Type: application/json\r\n", request)
+        assert blobs_stored()? == 0
+    }
+}
+
+test "a signed-in reader's request for an upload target is answered with one" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let request = "{\"filename\":\"a.txt\",\"content_type\":\"text/plain\",\"byte_size\":5,\"checksum\":\"${"0".repeat(64)}\"}"
+        let asked = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${signed_in_headers()?}Content-Type: application/json\r\n", request)
+        assert asked.status == 200
+        assert blobs_stored()? == 1
+    }
+}
+
+test "an anonymous visitor's upload with a valid token is refused with 403" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert http.call(.Put, upload_url_for("hello"), visit_headers(), "hello").status == 403
+    }
+}
+
+test "a signed-in reader's upload with a valid token is stored" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert http.call(.Put, upload_url_for("hello"), signed_in_headers()?, "hello").status == 204
+    }
+}
+
+test "an anonymous visitor reads a stored file" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let blob = vein.storage.store("note.txt", "text/plain", std.bytes.of_str("hello"))?
+        let path = vein.storage.signed_path(blob, std.time.seconds(60))
+        assert http.call(.Get, path).status == 200
+    }
+}
+
 test "a request for an upload target with the csrf token reaches the files" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -150,7 +246,7 @@ test "a request for an upload target with the csrf token reaches the files" {
         Site.Web(test_config()),
     } {
         ready()?
-        let b = vein.testing.Browser.new()?
+        let b = signed_in_browser()?
         let home = b.get("/")
         let token = vein.testing.select(home, "meta[name=csrf-token]").attr("content") ?? ""
         // A form body is not the JSON the files read: they answer 400, so the request got past
@@ -168,7 +264,7 @@ test "a client asking for more than 60 upload targets an hour is refused with 42
         Site.Web(test_config()),
     } {
         ready()?
-        let b = vein.testing.Browser.new()?
+        let b = signed_in_browser()?
         let home = b.get("/")
         let token = vein.testing.select(home, "meta[name=csrf-token]").attr("content") ?? ""
         let answered: Vec<u16> = []
@@ -196,6 +292,57 @@ priv fn visit_headers() -> str needs { http.App } {
         .None => "",
     }
     "Cookie: ${pair}\r\nX-CSRF-Token: ${token}\r\n"
+}
+
+/// `name=value` of the session cookie `r` sets; `""` when it sets none.
+priv fn set_cookie_pair(r: http.Response) -> str {
+    let cookie = r.header("Set-Cookie") ?? ""
+    cookie.split(";").get_cloned(0) ?? ""
+}
+
+/// The CSRF token in the `csrf-token` meta tag of the page `r`; `""` when it has none.
+priv fn meta_token(r: http.Response) -> str {
+    match (try std.text.split_once(text_of(r), "name=\"csrf-token\" content=\"")).ok() {
+        .Some(p) => match (try std.text.split_once(p.after, "\"")).ok() {
+            .Some(q) => q.before.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// `visit_headers` for a signed-in reader, as the upload script's requests carry them from a
+/// signed-in reader's page: the tests' reader (`ADA_EMAIL`, stored first when it is not yet)
+/// signs in through the sign-in form, and the lines hold the session's cookie after signing in
+/// and the CSRF token of a page opened with it.
+priv fn signed_in_headers() -> str needs { http.App, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    if User.with_email(ADA_EMAIL)? is .None {
+        let _ = seed_ada()?
+    }
+    let form = http.call(.Get, SIGN_IN_PATH)
+    let before = set_cookie_pair(form)
+    let sent = "session%5Bemail%5D=ada%40example.com&session%5Bpassword%5D=correct+horse+battery+staple"
+    let signed = http.call(.Post, "/session", "Cookie: ${before}\r\nX-CSRF-Token: ${meta_token(form)}\r\nContent-Type: application/x-www-form-urlencoded\r\n", sent)
+    let after = set_cookie_pair(signed)
+    let home = http.call(.Get, "/", "Cookie: ${after}\r\n")
+    let kept = set_cookie_pair(home)
+    let pair = if kept.is_empty() { after } else { kept }
+    "Cookie: ${pair}\r\nX-CSRF-Token: ${meta_token(home)}\r\n"
+}
+
+test "the signed-in headers are a signed-in reader's" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        // The new post form answers 200 only to a signed-in reader (anyone else is redirected).
+        let headers = signed_in_headers()?
+        assert http.call(.Get, "/posts/new", headers).status == 200
+    }
 }
 
 /// The `Cookie` header line of a visit to the home page, without the CSRF token.
@@ -236,7 +383,7 @@ test "a put to a stored file's path is refused" {
         Site.Web(test_config()),
     } {
         ready()?
-        assert http.call(.Put, "/vein/files/abc/a.png", visit_headers(), "x").status == 405
+        assert http.call(.Put, "/vein/files/abc/a.png", signed_in_headers()?, "x").status == 405
     }
 }
 
@@ -249,7 +396,7 @@ test "a put to the upload route with a forged token is not found" {
         Site.Web(test_config()),
     } {
         ready()?
-        assert http.call(.Put, "/vein/files/disk/abc", visit_headers(), "x").status == 404
+        assert http.call(.Put, "/vein/files/disk/abc", signed_in_headers()?, "x").status == 404
     }
 }
 
@@ -297,7 +444,7 @@ test "an upload of 8,388,609 bytes to the upload route is stored" {
     } {
         ready()?
         let body = "a".repeat(8_388_609)
-        assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        assert http.call(.Put, upload_url_for(body), signed_in_headers()?, body).status == 204
     }
 }
 
@@ -312,7 +459,7 @@ test "an upload of 100 MiB to the upload route is stored" {
     } {
         ready()?
         let body = "a".repeat(104_857_600)
-        assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        assert http.call(.Put, upload_url_for(body), signed_in_headers()?, body).status == 204
     }
 }
 
@@ -487,7 +634,7 @@ test "a cable stream with no token is not found" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         ready()?
         let server = http.TestServer.new()?
@@ -503,7 +650,7 @@ test "a signed cable stream opens an event stream" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         ready()?
         let target = vein.cable.stream_path("posts")
@@ -523,7 +670,7 @@ test "the upload route with a forged token is refused before its body is read" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let target = "/vein/files/disk/abc"
         let got = root_request("PUT", target)
@@ -541,7 +688,7 @@ test "a page goes on past the head" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let got = root_request("GET", "/")
         assert got is .Some(_)
@@ -558,7 +705,7 @@ test "the upload route takes a body of up to 100 MiB" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         assert root_route(.Put, "/vein/files/disk/abc")?.1 == .Some(104_857_600)
     }
@@ -572,7 +719,7 @@ test "the upload route with a valid token and its length goes on past the head" 
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         ready()?
         let target = disk_upload_url(5)
@@ -591,7 +738,7 @@ test "the upload route with a valid token and another length is refused before i
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         ready()?
         let target = disk_upload_url(5)
@@ -618,7 +765,7 @@ test "a large upload with a forged token is answered 404 before its body arrives
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let server = http.TestServer.new()?
         // The head announces 100 MiB; only five bytes follow. The answer comes from the head.
@@ -635,7 +782,7 @@ test "a refusal the root answers itself carries the security headers" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let server = http.TestServer.new()?
         let refused = server.get(vein.cable.STREAM_PATH)
@@ -653,7 +800,7 @@ test "a page the site answers keeps one of each security header" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         ready()?
         let server = http.TestServer.new()?
@@ -688,7 +835,7 @@ test "a socket upgrade from another site is refused" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let got = upgrade_request("http://evil.example")
         assert got is .Some(_)
@@ -706,13 +853,297 @@ test "a socket upgrade from the app's own page switches protocols" {
         vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
         http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
         vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-        Site.Web(test_config()), Site.Root,
+        Site.Web(test_config()), Site.Root(test_config()),
     } {
         let got = upgrade_request("http://localhost")
         assert got is .Some(_)
         let .Some(req) = move got else { return }
         let switched = http.Exchange.handle(root_route(.Get, vein.cable.SOCKET_PATH)?.0, mut req, .Empty)
         assert switched is .Upgrade { .. }
+    }
+}
+
+/// `upgrade_request` with `host` as the `Host` header.
+priv fn upgrade_request_to(host: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET ${vein.cable.SOCKET_PATH} HTTP/1.1\r\nHost: $host\r\nOrigin: http://$host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    rx.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: vein-cable-v1\r\n\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+/// A cable stream request for `target` with `host` as the `Host` header.
+priv fn stream_request_to(target: str, host: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 0 }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+// The host check and the HTTPS redirect hold for the routes the root answers itself.
+
+test "a socket upgrade from a host that is not listed is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        // The page and the socket agree on the host, so only the host list can refuse it.
+        let got = upgrade_request_to("evil.example")
+        assert got is .Some(_)
+        let .Some(req) = move got else { return }
+        let refused = http.Exchange.handle(root_route(.Get, vein.cable.SOCKET_PATH)?.0, mut req, .Empty)
+        assert refused is .Reply(r) && r.status == 403
+    }
+}
+
+test "a cable stream from a host that is not listed is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        let target = vein.cable.stream_path("posts")
+        let got = stream_request_to(target, "evil.example")
+        assert got is .Some(_)
+        let .Some(req) = move got else { return }
+        let refused = http.Exchange.handle(root_route(.Get, target)?.0, mut req, .Empty)
+        assert refused is .Reply(r) && r.status == 403
+    }
+}
+
+test "a cable stream over plain http is redirected when tls is forced" {
+    let c = test_config()
+    c.force_tls = true
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(c), Site.Root(c),
+    } {
+        let target = vein.cable.stream_path("posts")
+        let got = stream_request_to(target, "localhost")
+        assert got is .Some(_)
+        let .Some(req) = move got else { return }
+        let moved = http.Exchange.handle(root_route(.Get, target)?.0, mut req, .Empty)
+        assert moved is .Reply(r) && r.status == 301
+    }
+}
+
+test "a socket upgrade over plain http is redirected when tls is forced" {
+    let c = test_config()
+    c.force_tls = true
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(c), Site.Root(c),
+    } {
+        let got = upgrade_request_to("localhost")
+        assert got is .Some(_)
+        let .Some(req) = move got else { return }
+        let moved = http.Exchange.handle(root_route(.Get, vein.cable.SOCKET_PATH)?.0, mut req, .Empty)
+        assert moved is .Reply(r) && r.status == 301
+    }
+}
+
+// At most four upload bodies are taken in at once (each is held in memory); a slot is given
+// back when the upload's reply is sent, or taken back once it is two minutes old.
+
+/// What `check_head` answers for the upload `req` as the `id`-th request, begun at `start_ns`.
+priv fn upload_verdict(target: str, id: u64, start_ns: u64) -> http.ExchangeHeadVerdict needs { http.Exchange } fails { http.RouteConflict } {
+    let meta = root_route(.Put, target)?.0
+    meta.request_id = id
+    meta.start_ns = start_ns
+    let got = bodied_request("PUT", target, "hello")
+    let .Some(req) = move got else { return .Reply(http.Response.status(0)) }
+    http.Exchange.check_head(meta, req)
+}
+
+test "four uploads at once go on past the head" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        let went: u64 = 0
+        for id in 1..5 {
+            if upload_verdict(target, id, 1_000)? is .Proceed { went += 1 }
+        }
+        assert went == 4
+    }
+}
+
+test "a fifth upload at once is answered 503 before its body" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        assert upload_verdict(target, 5, 1_000)? is .Reply(r) && r.status == 503
+    }
+}
+
+test "a fifth upload at once is asked to come back in a second" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        assert upload_verdict(target, 5, 1_000)? is .Reply(r) && r.header("Retry-After") == .Some("1")
+    }
+}
+
+test "an upload's slot is given back when its reply is sent" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        let first = root_route(.Put, target)?.0
+        first.request_id = 1
+        let head = http.ResponseHead { status: 204 }
+        http.Exchange.on_send(first, mut head)
+        assert upload_verdict(target, 5, 1_000)? is .Proceed
+    }
+}
+
+test "a reply to another request gives no upload slot back" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        let page = root_route(.Get, "/")?.0
+        page.request_id = 1
+        let head = http.ResponseHead { status: 200 }
+        http.Exchange.on_send(page, mut head)
+        assert upload_verdict(target, 5, 1_000)? is .Reply(_)
+    }
+}
+
+test "an upload's slot is given back when its connection closes" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        let first = root_route(.Put, target)?.0
+        first.request_id = 1
+        http.Exchange.on_close(first, .PeerClosed)
+        assert upload_verdict(target, 5, 1_000)? is .Proceed
+    }
+}
+
+test "an upload slot held for two minutes is taken back by the next upload" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        // Four uploads that failed mid-body: the server tells the root nothing of them.
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        assert upload_verdict(target, 5, 1_000 + 120_000_000_000)? is .Proceed
+    }
+}
+
+test "an upload slot held for less than two minutes is kept" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        let target = disk_upload_url(5)
+        for id in 1..5 {
+            let _ = upload_verdict(target, id, 1_000)?
+        }
+        assert upload_verdict(target, 5, 1_000 + 119_999_999_999)? is .Reply(_)
     }
 }
 
