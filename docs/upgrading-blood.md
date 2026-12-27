@@ -79,7 +79,13 @@ Run every command from the repository root (or any folder under it), with
    `plans/wp_map.yml`) to classify and assign by hand.
 
    Then read upstream's release notes for every version in between, quoting each "Breaking
-   changes" entry; the tool cannot read prose.
+   changes" entry; the tool cannot read prose. Read also what the new toolchain ships for
+   people who upgrade (each of these is there on 0.0.25):
+   `~/.blood/toolchains/v<new>/share/migrations/` holds `UPGRADE.md` (the release's notes),
+   `api-diff.txt` (the public API against the release before it) and the rewrite rules, one
+   `to-<version>.blood` file per release that has any (0.0.25 ships `to-0.0.24.blood` and none
+   of its own); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
+   rewrites, checks.
 3. **Classify and decide**, finding by finding, by this rule:
 
    | Finding | Who decides |
@@ -91,6 +97,31 @@ Run every command from the repository root (or any folder under it), with
 
    A capability finding that can only be met by changing the approved dependency list, or a
    stand-in that could only be replaced by adding a dependency, is an owner question.
+
+   Before classifying, run upstream's rewrite rules as a dry run, on a scratch copy of the
+   workspace outside the repository (for example from `git archive`), with its own `BLOOD_DB`
+   and after `blood pkg update` under the new toolchain:
+
+   ```sh
+   blood rewrite --to <new> --from <old>
+   ```
+
+   Its default is a preview (it prints the diffs and writes nothing); `--apply` writes. When
+   the new release ships no rules of its own, `--to` names the last release that does (wave 3b
+   ran `--to 0.0.24 --from 0.0.23` for the move to 0.0.25). Read what it prints; do not obey
+   it. What wave 3b learned (ledger, rulings B2, B9 and B11):
+
+   - "the tool changes nothing in Vein but the pin line, and no rule applies to Vein's code":
+     it printed "1 file would change, 114 notes. Nothing written", and no `.Rename` old name
+     occurs in Vein.
+   - Its notes go by method name and are guesses: "All 114 notes are guesses by method name
+     ("receiver dot call `.close(...)` may target `http.Pool.close`")", and "None is real".
+     A note is a place to read, not a change to make.
+   - When a version is skipped, the tool's own pin edit is not used: "it would write 0.0.24,
+     and the port sets 0.0.25 by hand". The pin moves by hand, in the first commit of the
+     port's branch (step 6).
+   - A rename the tool misses costs little: "`blood check` on 0.0.25 finds a rename the tool
+     did not".
 4. **Documents lead code.** Update the design (facts, calls), the contracts, the four tables and
    the probes first, so that `blood run vein_upstream.main -- probes --toolchain <new>` exits 0
    against the new facts.
@@ -115,17 +146,36 @@ Run every command from the repository root (or any folder under it), with
    spikes under `tools/vein-upstream/spikes/` pin the
    toolchain they were measured on and are left as they are.
 
-   Re-check, at every upgrade, two things no table covers: `vein check`'s `ok: 0 lint findings`
-   line and the diagnostic format it parses from `blood check`/`blood lint`, and `VALUE_FLAGS` in
-   `apps/vein/test_cmd.blood` (the `blood test` flags that take a value). For 0.0.23: the
+   Re-check, at every upgrade, three things no table covers: `vein check`'s `ok: 0 lint findings`
+   line and the diagnostic format it parses from `blood check`/`blood lint`; `VALUE_FLAGS` in
+   `apps/vein/test_cmd.blood` (the `blood test` flags that take a value); and the reserved
+   words, the words Blood refuses with `syntax_error` as a parameter name or a `let` name
+   (`reserved_words` in `pkg/vein/gen/reserved.blood`) and as a function name, a namespace
+   segment or a call (`is_keyword` in `pkg/vein/template/source.blood`). The comment above
+   each list says how its check is run: a scratch package outside the repository with one file
+   per word and position, checked under the old and the new toolchain; compare the refused
+   sets with each other and with the two lists, and re-date the comments. For 0.0.23: the
    workspace cache moves to `<cache>/v1/ws/`, and `git worktree remove` does not free it, so
    delete the old worktrees' entries by hand when disk is short. Done for 0.0.23 (wave 2c,
    2026-12-25): the pin moved, the output `vein check` parses is unchanged, and `VALUE_FLAGS`
    gained `--trace`, `--slot`, `--store-branch` and `--self-profile-trace`. Done for 0.0.25 (wave
    3b, 2026-12-27; 0.0.24 was skipped): the pin moved; the `ok: 0 lint findings` line is
    unchanged, but a lint finding now starts with its place (`path:line:col:`) where 0.0.23 wrote
-   the symbol, and `vein check` reads the new form (ruling B12); `VALUE_FLAGS` is unchanged (the
-   one new flag, `--read-only-store`, takes no value).
+   the symbol (ruling B12). `vein check` needed no change for it: `lint_clean`
+   (`apps/vein/diagnostics.blood`, called from `check_cmd.blood`) matches only the
+   `ok: 0 lint findings` line, and `rewrite_line` (the same file) already took a
+   `gen/views/<unit>.blood:<line>[:<column>]` place wherever it stands in a line; that file is
+   byte for byte `v0.4.0`'s. Tests that pin the new form were added
+   (`apps/vein/check_cmd_tests.blood`, commit f333f08). `VALUE_FLAGS` is unchanged (the
+   one new flag, `--read-only-store`, takes no value). The reserved words (152 candidates, run
+   under 0.0.23 and 0.0.25 on 2026-12-27): the refused sets are the same under both in every
+   position the lists are built from (parameter name, `let` name, function name, namespace
+   segment, call). The function-name set is `is_keyword`'s 26 words; `reserved_words` is the
+   parameter-name set (26 words) and `Self`, `is`, `provide` and `try`, as it was on 0.0.23.
+   One thing differs beside them: 0.0.25 accepts reading a variable named `provide` or `try`,
+   which 0.0.23 refused, and that refusal was the reason given for keeping those two words.
+   Neither list was changed: the two words stay refused in 0.5.0, which changes nothing a
+   generator accepts (ruling fr-reserved), and whether to drop them is WP-43's.
 
    Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
 

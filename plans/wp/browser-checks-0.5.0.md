@@ -23,9 +23,10 @@ are that file's. A check that was not run is recorded as not run, never as passe
 - Section 4, Turbo back-navigation after an upload.
 - Section 5, previews of a video and a PDF.
 - Section 7, two schedulers.
-- Sections 11 (`vein ci` in a generated app) and 12 (a real `kamal setup`): the lead's record
-  names neither, as run or as not run, so they count as not run here. `vein ci` was run on the
-  two upgraded apps (`plans/wp/release-notes-0.5.0.md`); `kamal setup` has never been run.
+- Sections 11 (`vein ci` in a generated app) and 12 (a real `kamal setup`), and steps 3 and 4 of
+  section 13 (`jobs schedule`, `jobs relay`): not run in this pass (confirmed by the lead).
+  `vein ci` was run on the two upgraded apps (`plans/wp/release-notes-0.5.0.md`); `kamal setup`
+  has never been run.
 
 These remain for a person: Safari, Firefox, a screen reader, the terminal-editor checks, and
 sections 4, 5 and 7.
@@ -76,8 +77,7 @@ post is redirected and the post still answers 200.
 **13. Stop lines, with browsers connected** (open event streams and sockets). SIGINT printed
 `INFO vein.web.serve: stopping: finishing open requests for up to 1 s signal=SIGINT` and `INFO
 vein.web.serve: stopped drain_ms=0`; the process was gone 0.07 s after the signal. Three runs,
-the same each time. The lead's record covers the server's stop (step 1) only; it names no run
-of `jobs schedule` or `jobs relay` (steps 3 and 4), so those count as not run here.
+the same each time. This is step 1, the server's stop, only.
 
 **The server log over the whole pass:** no `ERROR`; one `WARN` (finding 1); no token outside
 `[FILTERED]`.
@@ -91,8 +91,7 @@ that listed every failed request and console error over `/`, `/posts`, sign-in, 
 `/vein/mail`: nothing else but these two and the event stream the browser itself aborts when a
 page is left). Routed to WP-43 (ship a `public/favicon.ico` in a new app; a `data:` icon would
 be refused by the policy). During the restart the browser also logged its own refused
-connections. Sections 11 and 12 and steps 3 and 4 of section 13 were indeed not run in this
-pass.
+connections.
 
 ## Finding 1: a PNG file over about 16 MiB cannot be shown (not new in 0.5.0)
 

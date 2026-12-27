@@ -69,8 +69,8 @@ the transaction itself: the
 
 ## Status
 
-Early. v0.5.0 (wave 3b) is v0.4.0 moved to Blood 0.0.25, the Blood you get when you install it
-today; it adds no feature. v0.4.0 (wave 3) was the rest of the default stack: live updates over
+Early. v0.5.0 (wave 3b) is v0.4.0 moved to Blood 0.0.25, the current Blood release as of
+2026-12-27; it adds no feature. v0.4.0 (wave 3) was the rest of the default stack: live updates over
 server-sent events and WebSocket channels, file storage with direct uploads and previews,
 recurring jobs and an outbox, cache adapters, an authentication generator, `vein dev`, `vein ci`
 and deploy files (a Dockerfile and Kamal config). What changed, how to upgrade an app made by
