@@ -18,8 +18,9 @@ priv fn main_text(app: str, database: Database) -> str {
     text = text.replace("__SITE_NEEDS__", " vein.assets.Manifest,")
     text = text.replace("__SITE_ARGS__", "web")
     text = fill_line(text, "__SERVE_TICK__", FULL_SERVE_TICK)
-    text = fill_line(text, "__LIVE_LAYERS__", FULL_LIVE_LAYERS)
-    text = text.replace("__ROOT_LAYERS__", "Site.Root, Site.Tick")
+    text = fill_line(text, "__CABLE_OPEN__", cable_open(database))
+    text = fill_line(text, "__LIVE_LAYERS__", FULL_LIVE_LAYERS.replace("__CABLE_PUBSUB__", cable_pubsub(database)))
+    text = text.replace("__ROOT_LAYERS__", "Site.Root(web), Site.Tick")
     text = fill_line(text, "__HUB_CATCH__", FULL_HUB_CATCH)
     text = fill_line(text, "__DESCRIBE_ASSETS__", DESCRIBE_ASSETS_TEXT)
     with_database(text, app, database)
@@ -37,9 +38,30 @@ priv fn with_database(text: str, app: str, database: Database) -> str {
     out = fill_line(out, "__DB_OPEN__", db_open(database))
     out = out.replace("__DB_LAYER__", db_layer(database))
     out = out.replace("__DB_NEEDS__", db_needs(database))
+    out = out.replace("__SEED_NEEDS__", seed_needs(database))
     out = out.replace("__DB_EXTRA__", db_extra_needs(database))
     out = out.replace("__DB_CREATED__", db_created(database))
     with_app_name(out, app)
+}
+
+/// What opens the cable's own pool in a full app's `serve_site` (lead ruling L7): nothing for
+/// SQLite; for PostgreSQL a pool apart from the request pool, from which `vein.cable.pg.PubSub`
+/// leases its one listening connection.
+priv fn cable_open(database: Database) -> str {
+    match database {
+        .Sqlite => "",
+        .Postgresql => "// The cable's own pool: vein.cable.pg.PubSub holds one connection of it to LISTEN on.\nlet cable_pool = sql.pg.Pool.open_url(settings.database)?\ndefer sql.pg.Pool.close(move cable_pool)",
+    }
+}
+
+/// The cable's pub/sub layer in a full app (lead ruling L7): the table (`vein.cable.PubSub.Db`)
+/// on SQLite, where one writer commits ids in order; `vein.cable.pg.PubSub` on PostgreSQL, whose
+/// per-topic lock keeps a reader from skipping a message committed after a higher id.
+priv fn cable_pubsub(database: Database) -> str {
+    match database {
+        .Sqlite => "vein.cable.PubSub.Db,",
+        .Postgresql => "vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool),",
+    }
 }
 
 /// What `db create` says, as Blood text: opening a SQLite database makes its file; a PostgreSQL
@@ -127,6 +149,16 @@ priv fn db_needs(database: Database) -> str {
     }
 }
 
+/// What `db seed` and `db reset` need beyond the database layer's own (`db_needs`): the files
+/// and the randomness that reading the key ring (`key_ring`) and `vein.crypto.Keys.Live` use,
+/// each named once.
+priv fn seed_needs(database: Database) -> str {
+    match database {
+        .Sqlite => "std.sys.Random",
+        .Postgresql => "std.sys.Fs",
+    }
+}
+
 /// The services the database layer needs beyond those a server needs anyway.
 priv fn db_extra_needs(database: Database) -> str {
     match database {
@@ -178,12 +210,13 @@ priv fn fill_line(text: str, token: str, lines: str) -> str {
 }
 
 /// `main.blood`, with `__APP__`, `__PREFIX__`, the database tokens (`__DB_SETTING__`,
-/// `__DB_OPEN__`, `__DB_LAYER__`, `__DB_NEEDS__`, `__DB_EXTRA__`, `__DB_CREATED__`,
+/// `__DB_OPEN__`, `__DB_LAYER__`, `__DB_NEEDS__`, `__SEED_NEEDS__`, `__DB_EXTRA__`, `__DB_CREATED__`,
 /// `__QUEUE_DB_SETTING__`, `__QUEUE_OPEN__`, `__QUEUE_LAYER__`, `__DB_FOLDER__`,
 /// `__PREPARE_DOC__`) and the tokens a full and an
 /// API-only app fill differently (`__SETTINGS_API__`, `__WEB_API__`, `__SERVE_DOC__`,
 /// `__SERVE_SITE__`, `__SITE_DOC__`, `__SITE_PARAM__`, `__SITE_NEEDS__`, `__SITE_ARGS__`,
-/// `__SERVE_TICK__`, `__LIVE_LAYERS__`, `__ROOT_LAYERS__`, `__HUB_CATCH__`, `__DESCRIBE_ASSETS__`)
+/// `__SERVE_TICK__`, `__CABLE_OPEN__`, `__LIVE_LAYERS__`, `__ROOT_LAYERS__`, `__HUB_CATCH__`,
+/// `__DESCRIBE_ASSETS__`)
 /// still in it.
 priv const MAIN_TEXT: str = r#"// The process entry: the admin commands every Vein app answers (design 9.1). `__APP__ serve`,
 // `__APP__ db migrate`, `__APP__ jobs work`, `__APP__ routes`, `__APP__ credentials show`, `__APP__ version`.
@@ -383,6 +416,7 @@ priv fn serve_site(options: vein.web.ServeOptions, settings: Settings, web: vein
     let tables = vein.i18n.Tables.load_dir("config/locales") catch { e => return failed("cannot read config/locales", describe_i18n(e)) }
     try {
         __DB_OPEN__
+        __CABLE_OPEN__
         let ring = key_ring() catch { e => return failed("cannot read the keys", describe_vein(e)) }
         provide {
             vein.crypto.Keys.Live(move ring),
@@ -445,16 +479,29 @@ priv fn prepare(settings: Settings) -> u8 needs { __DB_NEEDS__, std.sys.Stdio, s
 }
 
 /// `db create | migrate | rollback | seed | reset | check`. `db reset` drops every table, so in
-/// production it is refused unless `RESET_OVERRIDE` is `1`.
-priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { __DB_NEEDS__, std.sys.Env, std.sys.Stdio } {
+/// production it is refused unless `RESET_OVERRIDE` is `1`. `db seed` and `db reset` first open
+/// the key ring from the credentials (`key_ring`), so `seed()` can register users (lead ruling
+/// G5).
+priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { __DB_NEEDS__, __SEED_NEEDS__, std.sys.Env, std.sys.Stdio } {
     if command is .Reset && env == .Production && !(std.sys.Env.var(RESET_OVERRIDE) is .Some(v) && v == "1") {
         return failed("db reset is refused in production", "it drops every table; set $RESET_OVERRIDE=1 to run it anyway")
+    }
+    let seeding = command is .Seed || command is .Reset
+    let ring: Vec<vein.crypto.MasterKey> = []
+    if seeding {
+        ring = key_ring() catch { e => return failed("cannot read the keys", describe_vein(e)) }
     }
     try {
         __DB_OPEN__
         provide { __DB_LAYER__ } {
-            let done = run_database(command) catch {
-                e => return failed("the database command failed", describe_record(e)),
+            let ran = if seeding {
+                provide { vein.crypto.Keys.Live(move ring) } { try run_seeds(command is .Reset) }
+            } else {
+                try run_database(command)
+            }
+            let done = match ran {
+                .Ok(d) => d,
+                .Err(e) => return failed("the database command failed", describe_record(e)),
             }
             if done.1 { say(done.0) } else { failed("db check", done.0) }
         }
@@ -463,22 +510,27 @@ priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> 
     }
 }
 
-/// Runs `command` on the open database: what it did, in words, and whether all is well.
+/// `db seed` (`reset` false) or `db reset` (`reset` true) on the open database, with the key
+/// ring: what it did, in words, and that all is well.
+priv fn run_seeds(reset: bool) -> (str, bool) needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {
+    if !reset {
+        seed()?
+        return ("the seeds are loaded", true)
+    }
+    let _ = vein.record.rollback(migrations(), migrations().len())?
+    let applied = vein.record.migrate(migrations())?
+    seed()?
+    (counted(applied, "applied and the seeds loaded"), true)
+}
+
+/// Runs `command` on the open database: what it did, in words, and whether all is well. `db
+/// seed` and `db reset` go through `run_seeds`, which has the key ring.
 priv fn run_database(command: vein.DbCommand) -> (str, bool) needs { sql.Db } fails { vein.record.Error } {
     match command {
         .Create => (__DB_CREATED__, true),
         .Migrate => (counted(vein.record.migrate(migrations())?, "applied"), true),
         .Rollback => (counted(vein.record.rollback(migrations(), 1)?, "rolled back"), true),
-        .Seed => {
-            seed()
-            ("the seeds are loaded", true)
-        },
-        .Reset => {
-            let _ = vein.record.rollback(migrations(), migrations().len())?
-            let applied = vein.record.migrate(migrations())?
-            seed()
-            (counted(applied, "applied and the seeds loaded"), true)
-        },
+        .Seed | .Reset => ("db seed and db reset need the key ring: run_seeds runs them", false),
         .Check => {
             let waiting = vein.record.pending(migrations())?
             if !waiting.is_empty() { return ("pending migrations: ${waiting.len()}; run db migrate", false) }
@@ -677,36 +729,39 @@ priv fn relay_once(settings: Settings) -> u64 needs { __DB_NEEDS__ } fails { vei
 
 /// The outbox rows of the app's database (the `sql.Db` this runs over) pushed through `Queue.Db`
 /// over the queue's database, in a nested `provide`: inside it `sql.Db` is the queue's, outside
-/// it the app's again (probe S13); the rows are deleted once every push is done.
+/// it the app's again (probe S13). The rows pushed are deleted, then a push that failed part-way
+/// is reported (lead ruling D7), so the next pass starts at the row that failed instead of pushing
+/// the ones before it again.
 priv fn relay_batch(settings: Settings) -> u64 needs { sql.Db, __DB_NEEDS__ } fails { vein.job.Error } {
     let batch = vein.job.outbox_take(RELAY_BATCH)?
     if batch.is_empty() { return 0 }
     let pushed = try {
         __QUEUE_OPEN__
-        provide { __QUEUE_LAYER__, vein.job.Queue.Db } { try push_outboxed(move batch) }
+        provide { __QUEUE_LAYER__, vein.job.Queue.Db } { push_outboxed(move batch) }
     }
-    let ids = match pushed {
-        .Ok(.Ok(ids)) => ids,
-        .Ok(.Err(e)) => fail e,
+    let done = match pushed {
+        .Ok(d) => d,
         .Err(e) => fail .Database(e),
     }
-    vein.job.outbox_done(ids)?
-    ids.len()
+    vein.job.outbox_done(done.0)?
+    if done.1 is .Some(e) { fail e }
+    done.0.len()
 }
 
-/// Pushes each outboxed job; the row ids pushed. A job keeps its own de-duplication key, else
-/// gets `vein.outbox:<row id>`, so a copy pushed again after a crash is dropped while the first
-/// is still queued (ruling 35-relay-key).
-priv fn push_outboxed(move batch: Vec<vein.job.Outboxed>) -> Vec<i64> needs { vein.job.Queue } fails { vein.job.Error } {
+/// Pushes each outboxed job in order, stopping at the first push that fails: the row ids pushed
+/// before it, and its error (`.None` when every push was done). A job keeps its own
+/// de-duplication key, else gets `vein.outbox:<row id>`, so a copy pushed again after a crash is
+/// dropped while the first is still queued (ruling 35-relay-key).
+priv fn push_outboxed(move batch: Vec<vein.job.Outboxed>) -> (Vec<i64>, Option<vein.job.Error>) needs { vein.job.Queue } {
     let ids: Vec<i64> = []
     for row in move batch {
         let id = row.id
         let envelope = move row.envelope
         if envelope.options.key.is_none() { envelope.options.key = .Some("vein.outbox:${id}") }
-        let _ = vein.job.Queue.push(move envelope)?
+        if (try vein.job.Queue.push(move envelope)) is .Err(e) { return (ids, .Some(e)) }
         ids.push(id)
     }
-    ids
+    (ids, .None)
 }
 
 /// `jobs failed`: every failed job, `FAILED_PAGE` at a time, one line each: the id, the queue, the
@@ -945,8 +1000,8 @@ if env == .Development {
 /// `serve_site`'s comment in a full app.
 priv const FULL_SITE_DOC: str = r#"/// Serves the site with the asset manifest `serve` chose: in development the sources on disk;
 /// otherwise the table `vein build --embed` compiled into `gen/assets.blood` (`embedded()`), or
-/// the one `vein build` wrote under `public/assets/`. The process root is `Site.Root` with the
-/// tick `Site.Tick` (live updates; design 7)."#
+/// the one `vein build` wrote under `public/assets/`. The process root is `Site.Root`, under the
+/// same web settings as the site, with the tick `Site.Tick` (live updates; design 7)."#
 
 /// The end of `serve`'s options in a full app: the server tick that pumps broadcasts into the open
 /// streams (ruling W3-3).
@@ -966,7 +1021,7 @@ http.SseHub.Memory(http.SseHubConfig {}),
 vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
 // The WebSockets the root upgrades and the tick serves (vein.cable channels, app/channels.blood).
 vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-vein.cable.PubSub.Db,
+__CABLE_PUBSUB__
 vein.storage.Blobs.Disk("storage"),
 // Previews of videos and PDFs run ffmpeg, ffprobe and pdftoppm in folders under tmp/.
 vein.storage.Previewer.Tools("tmp"),
