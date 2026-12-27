@@ -1,0 +1,135 @@
+# WP-SITE: the site for v0.4.0, part B (the new docs pages)
+
+Branch `s04-new`, worktree `../vein.worktrees/s04-new`, cut from `release` at 2cb72d6 (v0.4.0's
+code). Part A (progress data and every existing page) is the branch `s04-pages`; the lead merges
+both into the trunk `site-0.4.0`.
+
+## The owner's instruction (2026-12-27)
+
+"yes, update the site for v0.4.0. the site is both marketing and documentation for Vein. always
+keep this updated with what's in Vein."
+
+Wave 3 (v0.4.0) shipped without touching `site/`. The brief is
+`.superpowers/sdd/2026-12-26-vein-wave-3/site-brief.md` ("Rules for both parts", "Part B").
+
+## What the site now covers
+
+Seven new docs pages, each made as `docs/website.md` "Adding a docs page" says, listed in
+`site/assets/data/docs-nav.js` and as matching cards in `site/docs/index.html`:
+
+| Page | Group, place | Covers |
+|---|---|---|
+| `live-updates` | Concepts, after `views` | vendored Turbo and Stimulus and the import map; frames; Turbo Stream tags; `stream_from`; `broadcast` in the transaction; how it travels (SSE, signed names, the message table, catch-up); the four `PubSub` layers; limits |
+| `channels` | Concepts, after `live-updates` | `vein generate channel`; what it writes; the answers a channel gives; deny by default; `vein_cable.js` in the page; the identity token; routing by the confirmed stream; caps and rates; the endpoint; limits |
+| `files` | Concepts, after `mail` | blobs; `attach`/`attached`/`detach`/`purge`; `Form.file_field`; direct uploads and their events; who may upload; signed paths and what is inline; variants; previews and their tools; the disk and S3 stores; personal data; limits |
+| `cache` | Concepts, after `files` | the `Store` service; `fetch`; counters; the memory, database and Redis stores; the guarantees table; `rate_limit`; what else uses the cache; limits |
+| `authentication` | Concepts, before `security` | `vein generate authentication` (full and `--api`); users and the first user by `db seed`; sign-in and sign-out; `Authentication.require`; password reset through the job; rate limits; bearer tokens; guarantees and what is unaudited |
+| `deployment` | Concepts, after `security` | the steps; the Dockerfile; `.dockerignore`; `config/deploy.yml`; the master key and `.kamal/secrets`; `serve --prepare`; `/up`; hosts, TLS and the proxy; workers; the job roles; stopping and the drain; preview tools; limits |
+| `upgrading` | Reference, after `cli` | v0.1.0–v0.3.0 to v0.4.0 in the release notes' eight steps (same order and statements, the SQL exactly); features that need a fresh app's files; "Known limits in 0.4.0" in full; the earlier upgrades |
+
+Also changed in `site/docs/index.html` (this part's file): the group counts (Concepts 15,
+Reference 5), the two group blurbs (they now end at deployment and name upgrading), and the lede,
+which said "Vein is unreleased: these pages follow the design" and now says "Vein is experimental:
+these pages follow v0.4.0".
+
+## Where each code sample came from
+
+Scratch apps were generated outside the repository with a `vein` built from this worktree
+(`vein new NAME --vein-path <worktree>`, a `BLOOD_DB` per app, Blood 0.0.23): `shop` (full,
+SQLite), `pgshop` (`--database postgresql`), `apishop` (`--api`), `desk` (full, with
+`vein generate authentication`). All were deleted afterwards.
+
+- **live-updates.** `config/importmap.toml` and `assets/application.js`: generated `shop`, whole.
+  The cover frame, the `cover` action, the posts index template, `broadcast_new` and the
+  transaction: `examples/blog` (`app/views/posts/cover_frame.html.vein` with its comment trimmed,
+  `app/controllers/posts.blood`, `app/views/posts/index.html.vein`, `app/models/post.blood`). The
+  `Action`, `stream` and `respond` signatures: `pkg/vein/turbo`. The two PostgreSQL lines:
+  generated `pgshop`'s `main.blood`.
+- **channels.** The generator's output, `app/channels/comments.blood` (doc comments trimmed), one
+  test of `comments_tests.blood` and `assets/channels/comments.js` (header comment trimmed):
+  `vein generate channel Comments` in `shop`. The identity token line, the meta tag, and the
+  example's `subscribed` and `received`: `examples/blog` (`app/controllers/posts.blood`,
+  `app/views/posts/show.html.vein`, `app/channels/comments.blood`).
+- **files.** `store`'s signature and the S3 `Config`: `pkg/vein/storage`,
+  `pkg/vein/storage/s3/config.blood`. Everything else: `examples/blog` (`app/models/post.blood`,
+  `app/views/posts/form.html.vein`, `app/controllers/posts.blood`, `app/site.blood`); the
+  `sent_cover` sample is that function's body without its header.
+- **cache.** The `Store` service: `pkg/vein/cache/services.blood`. The `fetch` lines:
+  `pkg/vein/cache/typed_tests.blood` (inside the package, so unqualified). The rate-limit lines:
+  `app/controllers/sessions.blood` generated in `desk`. **Written for the page and checked:** the
+  `vein.cache.db` migration line and the `vein.cache.db.Store` provide line were put into `shop`
+  (with the `vein.cache.db` dependency added to its `package.blood`), then `vein check` (ok, 0
+  lint findings) and `vein test` (66 passed, among them the test that rolls every migration back
+  and migrates again).
+- **authentication.** The generator's file lists (full and `--api`), `User.register`, `create`
+  and the `Authentication` service: generated in `desk` and `apishop`; the routes: `vein routes`
+  in `desk`. The guarded `new` action: `examples/blog`. **Written for the page and checked:** the
+  `seed()` sample was put into `desk`'s `db/seeds.blood`, then `vein check` (ok), `vein db
+  migrate` ("4 migrations applied"), `vein db seed` twice ("the seeds are loaded" both times) and
+  `vein test` (102 passed). `apishop` with authentication: `vein check` ok, `vein test` 35 passed.
+- **deployment.** The Dockerfile's last lines, `config/deploy.yml` (comments trimmed, marked
+  "trimmed"), `.kamal/secrets` (two comment lines trimmed) and the `[production]` settings
+  (comments trimmed): generated `shop`. The steps list is the generated `README.md`'s.
+- **upgrading.** Every SQL block and Blood fragment is `plans/wp/release-notes-0.4.0.md`'s,
+  unchanged. The v0.2.0→v0.3.0 list is `git show v0.3.0:README.md`.
+
+## Left out, and why
+
+- **A wiring sample for `vein.cable.redis.PubSub`, `vein.cache.redis.Store` and
+  `vein.storage.s3.Blobs`.** No generated app provides them and none was wired in a scratch app,
+  so the pages name the layer, its `Config` fields and its package, with no `provide` sample.
+  (Gate 8's fetch smoke test checks a `provide` of each adapter; the pages do not copy it.)
+- **Storing an ordinary (multipart) file field.** The `files` page says how the form and the
+  `vein.web.Upload` field work, from the doc comments, but shows no action that stores one: the
+  example app uses direct uploads only.
+- **Publishing to a channel's stream from server code** (outside a channel's answer). The code
+  suggests `PubSub.publish` of a JSON object reaches sockets; no sample or test of an app doing it
+  was found, so the page does not say it.
+- **A sign-out button sample.** The example app has no such view; the page names `DELETE /session`.
+- **Cost parameters of the password hash.** The page says Argon2id and no more.
+- **`http.SseHubConfig` limits** (the event-stream hub is Blood's): not read, not stated.
+- **A source-level list for v0.1.0 → v0.2.0.** None was published (ruling U12); the page says the
+  toolchain pin moved from 0.0.22 to 0.0.23 and to compare with a fresh app.
+- **Performance figures** (the P41 worker measurement in `serve.blood`'s doc comment): copy rule.
+- Work-package ids (WP-43, WP-3A) in the known limits: dropped from the public page; the
+  statements are unchanged.
+
+## Where sources disagree
+
+- `vendor/hotwire/README.md` says `@hotwired/stimulus` 3.2.2; the vendored file's own banner says
+  "Stimulus 3.2.1" (upstream's 3.2.2 package ships a file whose banner was not bumped). The page
+  says 3.2.2, the package version.
+- The brief says "`jobs schedule` on one host"; the release notes say two schedulers never fire
+  the same job twice. Both are true (the generated `deploy.yml` says "on one host only"; a fire
+  time is pushed once across schedulers). The page says one host, as the generated file does.
+- The brief's limit "no real `kamal setup` has been run": true, and the page says so. The ledger
+  (Task 16) records real Docker builds and runs of the generated image (`serve --prepare`, `/up`,
+  uid 1000) and `kamal config` accepting the files; the page says the image was built and run
+  with Docker.
+
+## Checks
+
+- A script outside the repository parsed the seven pages and the docs index: tags balanced, one
+  `h1` each, every `h2`/`h3` in the article has an `id`, no duplicate ids, every relative link
+  resolves to a file, every `#fragment` exists in its target, each page has its `data-doc`, the
+  two canonical URLs, the preview callout, the three navs and the view-transition style;
+  `docs-nav.js` (24 pages) equals the index cards word for word, in order.
+- `python3 -m http.server 8100` on 127.0.0.1: the seven pages, the index and `docs-nav.js`
+  answered 200; the server was stopped. `docs-nav.js` imports in Node and `flatPages()` gives the
+  24 slugs in the order the brief fixes.
+- `blood run vein_check.main`: `pending: 0`.
+- Not done here (the lead's browser pass): themes, phone width, the console, the search crawl.
+
+## For the other part and the lead
+
+- Links from Part A's pages to these use `../live-updates/`, `../channels/`, `../files/`,
+  `../cache/`, `../authentication/`, `../deployment/`, `../upgrading/`. Useful anchors:
+  `upgrading/#known-limits`, `upgrading/#step-2`, `deployment/#stopping`, `deployment/#hosts-tls`,
+  `files/#who-may-upload`, `channels/#identity`, `cache/#rate-limits`,
+  `authentication/#guarantees`.
+- These pages link to existing pages by slug only (`../jobs/`, `../security/`, `../views/`,
+  `../the-app/`, `../mail/`, `../testing/`, `../installation/`), never to an anchor inside them,
+  so Part A may rename headings freely.
+- The preview callout ("this describes the design; names may change") is kept on every new page
+  as `docs/website.md` requires, though these pages describe shipped code. If Part A rewords the
+  callout or the guide, the seven pages need the same edit.
