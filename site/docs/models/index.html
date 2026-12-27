@@ -100,9 +100,10 @@
 <p>A model in Vein is three plain structs. The <strong>row</strong> is what the table stores. The <strong>draft</strong> is what you insert: no id, no timestamps. The <strong>patch</strong> is a change: each field is either set or left alone. Validation lives in <code>vein.model</code>, which does no I/O. Reading and writing live in <code>vein.record</code>, a thin layer over Blood's <code>sql</code> package.</p>
 
 <h2 id="row-and-draft">The row and the draft</h2>
-<p>This is the one model of the <a href="https://github.com/igbanam/vein/tree/release/examples/blog">example app</a>, a small blog:</p>
-<figure class="code-block"><figcaption>blog/app/models/post.blood</figcaption><pre data-copy><code data-lang="blood">@derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields)
+<p>This is the model <code>vein generate scaffold Post title:str body:str</code> writes (<code>vein generate model</code> writes the same file):</p>
+<figure class="code-block"><figcaption>app/models/post.blood (the row, the draft and create)</figcaption><pre data-copy><code data-lang="blood">@derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)
 @sql.Table(name: "posts")
+@vein.model.Named(singular: "post", plural: "posts")
 pub struct Post {
     pub id: i64
     pub title: str
@@ -116,33 +117,45 @@ pub struct Post {
 @derive(vein.record.Draft, vein.model.Validate, vein.web.Params, vein.model.Named, vein.model.Fields)
 @vein.model.Named(singular: "post", plural: "posts")
 pub struct PostDraft {
-    @vein.model.Validate(presence: true, max: 120)
+    @vein.model.Validate(presence: true)
     pub title: str
+    @vein.model.Validate(presence: true)
     pub body: str
 }
 
+// Write `normalize` here to trim or fold a field before the draft is checked.
+impl vein.model.Normalize for PostDraft {}
+
+/// Stores `draft`, normalised; `Invalid` when it breaks a rule, and then nothing is written.
 pub fn Post.create(move draft: PostDraft) -&gt; Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.model.Normalize.normalize(mut draft)
     vein.record.create&lt;Post, PostDraft&gt;(draft)?
 }</code></pre></figure>
-<p><code>create</code> normalises the draft, validates it, inserts it with both timestamps and returns the stored row. If a rule fails it fails with <code>Invalid</code> and writes nothing. A unique-index violation comes back as <code>Invalid</code> too, with the kind <code>Taken</code> on the field the model names for that index.</p>
-<p>Timestamps are <code>vein.record.Time</code>: UTC nanoseconds in an <code>i64</code>, with conversions to and from <code>std.time.Timestamp</code>.</p>
+<p><code>Post.create</code> normalises the draft; <code>vein.record.create</code> then validates it, inserts it with both timestamps and returns the stored row. If a rule fails it fails with <code>Invalid</code> and writes nothing. A unique-index violation comes back as <code>Invalid</code> too, with the kind <code>Taken</code> on the field the model names for that index.</p>
+<p>Timestamps are <code>vein.record.Time</code>: UTC nanoseconds in an <code>i64</code>, with conversions to and from <code>std.time.Timestamp</code>. A <code>Time</code> is stored in an integer column, which is what <code>@sql.Table(sql_type: "BIGINT")</code> says. A <code>Time</code> read from a text column fails; <a href="#schema-checks">db check</a> reports such a column for <code>created_at</code> and <code>updated_at</code>.</p>
 
 <h2 id="patches">Changing a record</h2>
-<p>A patch struct derives <code>sql.Patch</code>. Each field is a <code>std.FieldPatch</code>, so the patch says exactly which columns change:</p>
-<figure class="code-block"><figcaption>Sketch · PostPatch</figcaption><pre data-copy><code data-lang="blood">@derive(sql.Patch)
+<p>A patch struct derives <code>sql.Patch</code>. Each field is a <code>std.FieldPatch</code>, so the patch says exactly which columns change. The generator writes this beside the row and the draft:</p>
+<figure class="code-block"><figcaption>app/models/post.blood (the patch)</figcaption><pre data-copy><code data-lang="blood">/// The fields an update changes; a field left `Unchanged` keeps its value.
+@derive(sql.Patch)
 pub struct PostPatch {
     pub title: std.FieldPatch&lt;str&gt; = .Unchanged
     pub body: std.FieldPatch&lt;str&gt; = .Unchanged
 }
 
-// The Validate derive does not look inside FieldPatch yet, so this rule is written by hand.
+// `vein.model.Validate` does not check a `std.FieldPatch` field, so the patch's
+// rules are written here: the draft's rules, for the fields the patch sets.
 impl vein.model.Validate for PostPatch {
     fn validate(x: PostPatch, mut errors: vein.model.Errors) {
-        if x.title is .Set(title) { errors.presence("title", title) }
+        if x.title is .Set(v) { errors.presence("title", v) }
+        if x.body is .Set(v) { errors.presence("body", v) }
     }
 }
 
-let renamed: Post = vein.record.patch(post, PostPatch { title: .Set("Hello again") })?</code></pre></figure>
+/// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
+pub fn Post.patch(row: Post, move changes: PostPatch) -&gt; Post needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.patch&lt;Post, PostPatch&gt;(row, changes)?
+}</code></pre></figure>
 <ul>
   <li><code>patch</code> validates, writes only the changed columns and moves <code>updated_at</code>.</li>
   <li>If the table has a <code>lock_version</code> column, the update adds <code>WHERE lock_version = ?</code> and increments it. If another writer got there first, no row changes and the call fails with <code>Stale</code>, which the web bridge answers with 409.</li>
@@ -161,33 +174,125 @@ let renamed: Post = vein.record.patch(post, PostPatch { title: .Set("Hello again
 
 <h2 id="reading">Reading</h2>
 <p><code>Post.find(id)</code> returns an <code>Option</code>. <code>Post.require(id)</code> fails with <code>NotFound</code>, which the bridge answers with 404. <code>Post.all()</code> returns a <code>Relation&lt;Post&gt;</code>: an immutable description of a query. Nothing runs until you call a terminal operation.</p>
-<figure class="code-block"><figcaption>Sketch · a scope</figcaption><pre data-copy><code data-lang="blood">pub fn Post.recent() -&gt; vein.record.Relation&lt;Post&gt; {
-    Post.all().order(sql.desc(Post.c().created_at)).limit(10)
-}
-
-let posts = Post.recent().load()?
-let total = Post.all().count()?</code></pre></figure>
+<p>A scope is a function that returns a relation. The generated model has one:</p>
+<figure class="code-block"><figcaption>app/models/post.blood (a scope)</figcaption><pre data-copy><code data-lang="blood">/// Every post, newest first: by `created_at`, then by `id`, both descending.
+pub fn Post.newest_first() -&gt; vein.record.Relation&lt;Post&gt; {
+    vein.record.all&lt;Post&gt;().order(sql.desc(Post.c().created_at)).order(sql.desc(Post.pk()))
+}</code></pre></figure>
+<p>The posts controller runs it with <code>Post.newest_first().load()?</code>, and the scaffold's tests count rows with <code>Post.all().count()?</code>.</p>
 <ul>
-  <li>Building: <code>filter</code>, <code>order</code>, <code>limit</code>, <code>offset</code>, <code>joins</code>, <code>select_columns</code>, <code>group</code>, <code>distinct</code>, <code>none</code>. It is <code>filter</code> because <code>where</code> is a Blood keyword.</li>
+  <li>Building: <code>filter</code>, <code>order</code>, <code>limit</code>, <code>offset</code>, <code>joins</code>, <code>select_columns</code>, <code>group</code>, <code>distinct</code>, <code>lock</code>, <code>none</code>. It is <code>filter</code> because <code>where</code> is a Blood keyword.</li>
   <li>Running: <code>load</code>, <code>first</code>, <code>count</code>, <code>exists</code>, <code>pluck</code>, <code>ids</code>, <code>sum</code>, <code>min</code>, <code>max</code>, <code>average</code>, <code>each_batch</code>, <code>update_all</code>, <code>delete_all</code>.</li>
   <li><code>first</code> with no order orders by the primary key, ascending.</li>
 </ul>
 
 <h2 id="associations">Associations</h2>
-<p>An association is a one-line accessor function, which a generator is planned to write for you (a later wave; wave 2b does not), over three helpers: <code>belongs_to</code>, <code>has_many</code> (which returns a <code>Relation</code>) and <code>has_one</code>. To load the children of a page of parents, call <code>preload</code>; it keys its map with a random seed, so ids chosen by a request cannot slow it down. Referential rules such as <code>ON DELETE CASCADE</code> are declared in migrations and enforced by the database. Counter caches are atomic <code>UPDATE ... SET n = n + 1</code> statements.</p>
+<p>An association is a one-line accessor function you write (no generator writes them yet) over these helpers: <code>belongs_to</code>, <code>has_many</code> (which returns a <code>Relation</code>), <code>has_one</code>, and since v0.4.0 <code>has_many_through</code> and <code>has_many_as</code>. To load the children of a page of parents, call <code>preload</code>; it keys its map with a random seed, so ids chosen by a request cannot slow it down. Referential rules such as <code>ON DELETE CASCADE</code> are declared in migrations and enforced by the database. Counter caches are atomic <code>UPDATE ... SET n = n + 1</code> statements.</p>
+<figure class="code-block"><figcaption>pkg/vein/record</figcaption><pre data-copy><code data-lang="blood">pub fn has_many_through&lt;C: sql.Table, J: sql.Table&gt;(owner_fk: sql.Col&lt;i64&gt;, target_fk: sql.Col&lt;i64&gt;, id: i64) -&gt; Relation&lt;C&gt;
+
+pub fn has_many_as&lt;C: sql.Table&gt;(owner_kind: sql.Col&lt;str&gt;, owner_id: sql.Col&lt;i64&gt;, kind: str, id: i64) -&gt; Relation&lt;C&gt;</code></pre></figure>
+<ul>
+  <li><code>has_many_through</code> answers the rows of <code>C</code> linked to owner <code>id</code> through the join table <code>J</code>, which holds both columns. A target linked twice is one row.</li>
+  <li><code>has_many_as</code> is the polymorphic form: the rows of <code>C</code> whose owner is the pair (<code>kind</code>, <code>id</code>), stored in two columns. <code>kind</code> is whatever your app stores for the owner's type, such as an enum's text.</li>
+  <li>Both answer a relation, so they compose with <code>filter</code>, <code>order</code>, <code>limit</code> and the rest.</li>
+</ul>
 <p>There is no lazy loading. Instead, in development and test each request runs under a small query budget (<code>sql.QueryBudget</code>), so a page that loads authors one by one fails loudly. Production sets the limit high.</p>
 
+<h2 id="enums">Enums</h2>
+<p>A field-less enum can be a column. Derive <code>vein.record.Enum</code> and use the enum as the field's type:</p>
+<figure class="code-block"><figcaption>an enum column's type</figcaption><pre data-copy><code data-lang="blood">@derive(Copy, Eq, Show, vein.record.Enum)
+pub enum Phase {
+    Draft
+    InReview
+    Published
+}</code></pre></figure>
+<ul>
+  <li>By default a variant is stored as its snake-case name: <code>InReview</code> is <code>"in_review"</code>. With <code>@vein.record.Enum(storage: "integer")</code> it is stored as its position, counted from 0.</li>
+  <li>Reading is exact. A stored value no variant has, a value of the other storage, or <code>NULL</code> fails with a decode error; it never becomes a default variant.</li>
+  <li>So renaming a variant of a text enum, or reordering the variants of an integer enum, changes what stored rows mean. Migrate the data when you do either.</li>
+  <li>The derive refuses a variant with a payload and two variants whose stored names collide.</li>
+</ul>
+
+<h2 id="sealed">Sealed columns</h2>
+<p><code>vein.record.Sealed</code> is a column that holds ciphertext only. You seal and open it yourself, by purpose:</p>
+<figure class="code-block"><figcaption>sealing and opening</figcaption><pre data-copy><code data-lang="blood">pub fn sealed_note(text: str) -&gt; vein.record.Sealed needs { vein.crypto.Keys } {
+    vein.record.Sealed.seal("note", std.bytes.of_str(text))
+}
+
+pub fn opened_note(s: vein.record.Sealed) -&gt; Vec&lt;u8&gt; needs { vein.crypto.Keys } fails { vein.crypto.Error } {
+    s.open("note")?
+}</code></pre></figure>
+<ul>
+  <li>Declare the column with <code>t.column(name, .Bytes)</code> in the migration and <code>@sql.Table(sql_type: "BLOB")</code> on the field.</li>
+  <li>The purpose is a constant of your program, such as the column's name, never request data. Bytes sealed for one purpose do not open under another.</li>
+  <li><code>Sealed</code> derives no <code>Show</code> and no <code>Eq</code>, so a sealed value is never printed or compared by its bytes.</li>
+  <li><strong>Integrity covers the purpose, not the row.</strong> Whoever can write the column can move a ciphertext from one row to another row of the same purpose, and it still opens. If the value must be bound to its row, seal a value that includes the row's id and check it after opening.</li>
+  <li>The encryption is <code>vein.crypto</code>'s, which is unaudited. See <a href="../security/#unaudited">Security</a>.</li>
+</ul>
+
+<h2 id="signed-ids">Signed ids</h2>
+<p>A signed id is a token that names one row for one purpose: a share link, an unsubscribe link.</p>
+<figure class="code-block"><figcaption>making and reading a signed id</figcaption><pre data-copy><code data-lang="blood">pub fn share_token(post: Post) -&gt; str needs { vein.crypto.Keys } {
+    vein.record.signed_id(post, "share")
+}
+
+pub fn shared_post(token: str) -&gt; Post needs { sql.Db, vein.crypto.Keys, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.require_signed&lt;Post&gt;(token, "share")?
+}</code></pre></figure>
+<ul>
+  <li>A token for one model or purpose never names a row of another.</li>
+  <li>The id is signed, not encrypted: anyone who holds the token can read it.</li>
+  <li><code>require_signed</code> answers <code>NotFound</code> for every failure alike: a forged, changed or expired token, another model's or purpose's token, or a row that is gone.</li>
+  <li>An expiry comes from the options you pass to <code>signed_id</code>. <strong>A token made without an expiry lasts as long as the key that signed it,</strong> and it cannot be revoked short of rotating that key.</li>
+</ul>
+
+<h2 id="bulk">Bulk writes</h2>
+<p><code>vein.record.insert_all</code> validates every draft, then inserts them all; <code>upsert_all</code> also updates a row whose <code>unique_by</code> columns match an existing one. The generated model wraps both so the drafts are normalised first:</p>
+<figure class="code-block"><figcaption>app/models/post.blood (bulk writes)</figcaption><pre data-copy><code data-lang="blood">pub fn Post.insert_all(move drafts: Vec&lt;PostDraft&gt;) -&gt; u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.insert_all&lt;Post, PostDraft&gt;(normalized_post(move drafts))?
+}
+
+pub fn Post.upsert_all(move drafts: Vec&lt;PostDraft&gt;, unique_by: [str]) -&gt; u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    vein.record.upsert_all&lt;Post, PostDraft&gt;(normalized_post(move drafts), unique_by)?
+}</code></pre></figure>
+<ul>
+  <li>One invalid draft fails <code>Invalid</code> with its errors, and nothing is written.</li>
+  <li>The clock is read once, so every row of a call gets the same timestamps.</li>
+  <li>Rows go in statements of at most 999 bound values. More than one statement runs in one transaction, so a failing statement writes nothing.</li>
+  <li>A unique violation in <code>insert_all</code> is a database error, not a per-field <code>Taken</code> as in <code>create</code>.</li>
+  <li><code>unique_by</code> must name the columns of a unique index or the primary key, and is a constant of your program, never request data. An upsert never overwrites <code>created_at</code>.</li>
+  <li>Two drafts with the same <code>unique_by</code> values in one call are yours to de-duplicate: PostgreSQL refuses the statement, and SQLite applies them in order.</li>
+</ul>
+
+<h2 id="locking">Locking rows</h2>
+<p><code>lock_version</code> is the optimistic lock described under <a href="#patches">Changing a record</a>. For a pessimistic lock, add <code>.lock()</code> to a relation inside a write transaction, and write the rows in that same transaction:</p>
+<figure class="code-block"><figcaption>a locked read</figcaption><pre data-copy><code data-lang="blood">pub fn locked_posts() -&gt; Vec&lt;Post&gt; needs { sql.Db } fails { vein.record.Error, sql.Error } {
+    sql.tx_write { mut t =&gt;
+        provide { sql.InTx(t.id()) } { Post.all().lock().load()? }
+    }?
+}</code></pre></figure>
+<ul>
+  <li>On PostgreSQL the <code>SELECT</code> ends in <code>FOR UPDATE</code>. On SQLite the statement is unchanged: a write transaction already holds the database's one write lock.</li>
+  <li>Outside a transaction PostgreSQL releases the lock when the statement ends, so it protects nothing.</li>
+  <li>PostgreSQL refuses <code>FOR UPDATE</code> with <code>group</code> or <code>distinct</code>: lock the rows first, then group in a second query.</li>
+  <li>The PostgreSQL side is checked by the SQL it sends, not against a server.</li>
+</ul>
+
+<h2 id="deprecated">Deprecating an accessor</h2>
+<p>To retire an accessor, put a marker comment on the line directly above its <code>fn</code>:</p>
+<figure class="code-block"><figcaption>from pkg/vein/record</figcaption><pre data-copy><code data-lang="blood">/// The post's title.
+// vein:deprecated use `title` instead; removed in 0.6.0
+pub fn Post.headline(p: Post) -&gt; str { p.title.clone() }</code></pre></figure>
+<p><code>vein check</code> then reports every call of it outside <code>gen/</code>, in Blood sources and in templates, as a warning with your reason. The warning does not fail the check, and the marker changes nothing when the app compiles.</p>
+
 <h2 id="migrations">Migrations</h2>
-<p>A migration is a Blood value built with a schema DSL. The list of migrations is compiled into the binary, so <code>blog db migrate</code> applies whatever is pending and <code>blog db rollback</code> undoes the newest, with no migration files needed at run time:</p>
-<figure class="code-block"><figcaption>blog/db/migrations.blood</figcaption><pre data-copy><code data-lang="blood">pub fn migrations() -&gt; Vec&lt;vein.record.Migration&gt; {
-    [
-        vein.record.Migration.new(1, "create_posts").create_table("posts") { mut t =&gt;
-            t.text("title", vein.record.ColumnOptions { null: false })
-            t.text("body", vein.record.ColumnOptions { null: false })
-            t.timestamps()
-        },
-        // vein:migrations
-    ]
+<p>A migration is a Blood value built with a schema DSL. The list of migrations is compiled into the binary, so <code>blog db migrate</code> applies whatever is pending and <code>blog db rollback</code> undoes the newest, with no migration files needed at run time. The scaffold writes one file per migration and adds a call to it in <code>db/migrations.blood</code>, at <code>// vein:migrations</code>:</p>
+<figure class="code-block"><figcaption>db/migrate/20261227112826_create_posts.blood</figcaption><pre data-copy><code data-lang="blood">pub fn migration_20261227112826() -&gt; vein.record.Migration {
+    vein.record.Migration.new(20261227112826, "create_posts").create_table("posts") { mut t =&gt;
+        t.column("title", .Text, vein.record.ColumnOptions { null: false })
+        t.column("body", .Text, vein.record.ColumnOptions { null: false })
+        t.timestamps()
+    }
 }</code></pre></figure>
 <pre data-copy>blog db migrate
 blog db rollback</pre>
@@ -195,10 +300,15 @@ blog db rollback</pre>
   <li>Each operation renders SQL for the database's dialect and knows its own inverse. An operation with no inverse, such as raw SQL, needs an explicit <code>down</code> or makes the migration irreversible.</li>
   <li>Applied migrations are recorded with a SHA-256 checksum, so editing one that already ran is refused.</li>
   <li>Only one migrator runs at a time: the write lock on SQLite, and on PostgreSQL an advisory lock (designed in, not yet exercised against a real server).</li>
-  <li>A generated test is planned to fail if a file in <code>db/migrate/</code> is missing from the list (a later wave; wave 2b does not write it).</li>
-  <li>After each migration, <code>db/structure.sql</code> is written as a sorted snapshot for review and for quick test setup.</li>
+  <li>A new app's first three migrations create the tables of the job queue, the live-update messages and the stored files. A generated test rolls every migration back and migrates again, so a <code>down</code> that leaves a table behind fails the tests.</li>
+  <li><code>vein.record.structure()</code> answers the live schema as sorted SQL text, for review. A generated app does not write it to a file.</li>
 </ul>
-<p>The struct declares the columns, and the database must agree. <code>blog db check</code> compares every model's columns with the live schema and lists the differences (wave 2b; the schema check underneath is <code>vein.record.check_schema</code>).</p>
+
+<h3 id="schema-checks">Checking the schema</h3>
+<p>The struct declares the columns, and the database must agree. <code>blog db check</code> (and <code>vein check</code>, which runs it for a SQLite app whose database exists) fails when a migration is pending, and when a model's <code>created_at</code> or <code>updated_at</code> is not stored in an integer column. <code>vein generate model</code> adds that second check for its model, one line at <code>// vein:models</code> in <code>main.blood</code>:</p>
+<figure class="code-block"><figcaption>main.blood (in db check)</figcaption><pre data-copy><code data-lang="blood">vein.record.check_times&lt;Post&gt;()?
+// vein:models</code></pre></figure>
+<p><code>check_times</code> covers those two columns only; any other <code>Time</code> field stored as text is not reported and fails when it is read. To compare all of a model's columns with its table (names, null rules and type classes), call <code>vein.record.check_schema&lt;Post&gt;()</code> yourself; a generated app does not call it.</p>
 
 <h2 id="transactions">Transactions</h2>
 <p>Use <code>sql.tx</code>, <code>sql.tx_write</code> and <code>sql.InTx</code> from Blood's <code>sql</code> package directly. Vein adds no wrapper. The <a href="../jobs/">jobs</a> page shows a job enqueued in the same transaction as the record it belongs to.</p>
@@ -208,7 +318,7 @@ blog db rollback</pre>
   <li><strong>Three shapes, not one object.</strong> A Rails model is a mutable object that tracks its own changes. Vein separates what is stored, what is inserted and what is changed, so dirty tracking is just the patch.</li>
   <li><strong>No callbacks with side effects.</strong> Sending mail or enqueuing work is an explicit call in the operation that causes it.</li>
   <li><strong>No lazy loading.</strong> Every query is a call you can see; the query budget catches N+1 pages.</li>
-  <li><strong>No runtime schema reflection.</strong> The struct is the schema the code expects; <code>db check</code> will compare it with the database.</li>
+  <li><strong>No runtime schema reflection.</strong> The struct is the schema the code expects; <code>check_schema</code> compares it with the database.</li>
   <li><strong>No single-table inheritance.</strong> Use an enum column.</li>
 </ul>
 
@@ -217,7 +327,8 @@ blog db rollback</pre>
   <li><strong>Built (wave 1):</strong> validations, errors, naming and normalisation in <code>vein.model</code>.</li>
   <li><strong>Built (wave 2a):</strong> create, patch and destroy; relations, scopes, batches and calculations; migrations with rollback and the schema snapshot; basic associations and <code>preload</code>; optimistic locking. SQLite is what runs today; the PostgreSQL statements are written but have not run against a server yet.</li>
   <li><strong>Built (wave 2b):</strong> <code>vein generate model</code>, <code>migration</code> and <code>scaffold</code>, and the <code>vein db</code> commands.</li>
-  <li><strong>Planned (wave 3):</strong> through and polymorphic associations; pessimistic <code>lock()</code>; enums, encrypted columns, signed ids and bulk upserts; multiple databases and replicas.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>has_many_through</code> and <code>has_many_as</code>; pessimistic <code>lock()</code>; enums, sealed columns, signed ids, <code>insert_all</code> and <code>upsert_all</code>; the deprecated-accessor warning in <code>vein check</code>; <code>check_times</code> in <code>db check</code>.</li>
+  <li><strong>Other databases:</strong> there is no record API for a second database or a replica. A call uses whichever <code>sql.Db</code> is provided around it, so you choose a database by providing another one for that call. A generated app does this for a job queue in a database of its own; replicas have not been tried.</li>
   <li><strong>Planned (wave 4):</strong> the PostgreSQL sweep.</li>
   <li><strong>Later:</strong> MySQL.</li>
   <li><strong>Not planned:</strong> callbacks with side effects, single-table inheritance, lazy loading.</li>
