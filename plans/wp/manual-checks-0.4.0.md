@@ -41,9 +41,14 @@ Use `~/.blood/toolchains/v0.0.23` first on `PATH` in every terminal:
    Leave the terminal open; its log is needed below.
 7. Open `http://localhost:3000/posts` (use `localhost`, not `127.0.0.1`, in both browsers:
    `crypto.subtle`, which the upload script needs, exists only in a secure context, and
-   `http://localhost` is one).
+   `http://localhost` is one). Since the final review (W2) creating, editing and deleting a post
+   and requesting an upload target need a signed-in reader: in each browser open
+   `http://localhost:3000/session/new` and sign in as `ada@example.com` / `ada-reads-the-blog`
+   before sections 1 to 5 (section 6 signs in its own readers). Section 9 checks the anonymous
+   case.
 
-Run sections 1 to 6 in Chrome, then again in Firefox. Firefox was not installed on the machine
+Run sections 1 to 6 and 9 in Chrome, then again in Firefox (sections 10 to 12 need no second
+browser). Firefox was not installed on the machine
 Task 17 ran on (so neither browser check was run by an agent): install it with
 `brew install --cask firefox`. If you prefer not to install it, Chrome plus Safari is an accepted
 alternative (ruling 17-firefox): run the sections in Safari instead and record "Safari" with its
@@ -68,11 +73,12 @@ version (Safari → About Safari); in Safari turn on the developer tools first (
 
 ## 2. A 20 MiB cover with progress events (W3-29, W3-30 (4))
 
-**Known failure at Task 17's head (finding F1 in `plans/wp/WP-03c.md`):** `vein.web`'s visit
-answers 413 to any `PUT` body over `web.params.max_bytes` (8 MiB) before `vein.storage.Files` sees
-it, so a 20 MiB upload fails at step 5 below with `error … 413`. Run this section as written once
-the lead's fix for F1 has merged; until then run it with `/tmp/vein-0.4.0/cover-7m.png` (which
-passes) and record the 20 MiB result as the known failure.
+Finding F1 in `plans/wp/WP-03c.md` (a 413 for a `PUT` over 8 MiB) was fixed by Task 21
+(`Visit.open_within`), so run this section as written with the 20 MiB file. The example now needs a
+signed-in reader for every post write and upload target (final review W2): sign in first (section
+0 step 7), or the form redirects to the sign-in page. Past 100 MiB the script refuses a file
+itself (`vein:upload:error`, status 413, "file too large", no request sent); that is not checked
+here.
 
 1. Window A: `http://localhost:3000/posts/new`.
 2. In the console, type this one line (it logs every upload event):
@@ -182,7 +188,65 @@ edit`; (b) `EDITOR="vim -n"` with `secret_key_base` deleted; (c) Ctrl-C against 
 is open; (d) Ctrl-C typed inside the editor; (e) Ctrl-C during `vein test`. Steps and expected
 results are in STATE §6 item 13 and `plans/wp/WP-38a.md` ("Manual checks").
 
-## 9. Clean up
+## 9. Sign out and back in under Turbo: the socket reopens with the new token (L4)
+
+`vein_cable.js` remembers the token it connected with and, on every `subscribe` and `turbo:load`,
+reopens the socket when the page's `<meta name="vein-cable-token">` differs. It has no JavaScript
+test runner, so this is its only check. Chrome is enough; Firefox or Safari if time allows.
+
+1. Window A: signed in as `ada@example.com`, on `http://localhost:3000/posts/<a post id>` (the
+   section 6 post `Talk`). Network tab, filter `WS`: one `/vein/cable/socket?token=…`, status 101.
+   Note the first characters of `token`.
+2. Sign out with the page's own control (a Turbo visit, no full reload), then sign in as
+   `grace@example.com` / `grace-reads-the-blog` and open the same post (Turbo visits again).
+3. Expected: the Network tab lists a second socket request whose `token` differs from step 1, status
+   101, and the first one is closed (a close frame, not still open); the Messages of the new socket
+   show `welcome`, `subscribe`, `confirm`. Send a comment: it shows as `user 2: …` (Grace's own
+   identity), never `user 1`.
+4. Sign out and stay signed out on a post page: Expected: the socket closes and no new one opens
+   (the anonymous page has no token; the section 6 step 7 result).
+5. Console: no errors.
+
+## 10. An anonymous visitor cannot write or request an upload target (W2)
+
+Window C: a private window, not signed in.
+
+1. `http://localhost:3000/posts/new`, `http://localhost:3000/posts/<id>/edit` and a `DELETE` (the
+   post page's delete control, if shown) all end at the sign-in page (a redirect) or are refused;
+   no post is created, changed or deleted (`http://localhost:3000/posts` is unchanged).
+2. In the console of window C:
+   `fetch("/vein/files/direct_uploads", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({filename: "a.png", content_type: "image/png", byte_size: 10, checksum: "0".repeat(64)})}).then(r => console.log(r.status))`.
+   Expected: not 200 (a refusal: 401, 403 or 422 for the missing CSRF token, as the example's
+   `Files` mount answers an anonymous caller); no `vein_blobs` row appears
+   (`sqlite3 db/blog.db "SELECT count(*) FROM vein_blobs"` unchanged).
+3. The same as a signed-in reader (window A) does work (sections 2 to 5).
+
+## 11. `vein ci` in a generated app (G1)
+
+The generated `config/ci.toml` runs `["vein", "check"]` and `["vein", "test"]`; an older
+`run = "vein check"` string is refused by `vein ci`.
+
+1. In an empty folder: `/tmp/vein-0.4.0/vein new ciapp` (use a `BLOOD_DB` of its own outside the
+   checkout; the repository's pin is used), `cd ciapp`.
+2. `PATH=/tmp/vein-0.4.0:$PATH /tmp/vein-0.4.0/vein ci`. Expected: `check … ok` and `test … ok`
+   lines, exit 0. Delete the folder afterwards.
+3. In `examples/blog`: the same command passes (the blog's own `ci.toml` is the array form).
+
+## 12. A real `kamal setup` against a throwaway host (G2; owner, if you have one)
+
+Optional, needs a host you can throw away. It is the one check that would have caught the missing
+`builder.context` (Kamal built from a Git clone that lacked the git-ignored `gen/` and
+`public/assets/`).
+
+1. In a fresh app from `vein new` (step 11): `vein build`, set `servers`, `registry` and
+   `proxy.host` in `config/deploy.yml`, put the master key into `.kamal/secrets`'s source, commit
+   the app in a local repository.
+2. `kamal setup`. Expected: the image builds from the app folder (no "gen/ not found" or missing
+   asset error), the container starts, `serve --prepare` migrates, `/up` answers 200, and the site
+   loads over the proxy.
+3. Record the host kind and Kamal's version; or record "not run: no host".
+
+## 13. Clean up
 
 Stop the server (Ctrl-C), `rm -rf /tmp/vein-0.4.0`, and in `examples/blog` remove `db/blog.db*`,
 `storage/`, `tmp/` and `./blog` (none is committed).
