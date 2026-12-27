@@ -280,12 +280,12 @@ test "pdftoppm is given the exact argument array for a still, scaled to 4,096" {
     }
 }
 
-test "pdftoppm is given the exact argument array for analysis, unscaled at 72 dpi" {
+test "pdftoppm is given the exact argument array for analysis, unscaled at 72 dpi and cropped to 4,097" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), []) } {
         tmp()
         let _ = try tool_analyze(TEST_ROOT, pdf(), "application/pdf")
         let dir = run_dir()
-        assert first_command().args == ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", "$dir/input", "$dir/page"]
+        assert first_command().args == ["-png", "-singlefile", "-r", "72", "-x", "0", "-y", "0", "-W", "4097", "-H", "4097", "-f", "1", "-l", "1", "$dir/input", "$dir/page"]
     }
 }
 
@@ -683,6 +683,62 @@ test "a PDF's analysis is the size of its first page" {
         let found = tool_analyze(TEST_ROOT, pdf(), "application/pdf")?
         assert found.width == 3 && found.height == 2
     }
+}
+
+test "a PDF page cropped at 4,097 points wide is too large" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: image.png_encode(ramp(4097, 1)) ?? [] }]) } {
+        tmp()
+        assert (try tool_analyze(TEST_ROOT, pdf(), "application/pdf")).err() is .Some(.TooLarge)
+    }
+}
+
+test "a PDF page cropped at 4,097 points high is too large" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: image.png_encode(ramp(1, 4097)) ?? [] }]) } {
+        tmp()
+        assert (try tool_analyze(TEST_ROOT, pdf(), "application/pdf")).err() is .Some(.TooLarge)
+    }
+}
+
+test "a PDF page 4,096 points wide is its size" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: image.png_encode(ramp(4096, 1)) ?? [] }]) } {
+        tmp()
+        assert tool_analyze(TEST_ROOT, pdf(), "application/pdf")?.width == 4096
+    }
+}
+
+test "a PDF page cropped to 4,097 by 4,097 is too large, not unreadable" {
+    // 4,097² pixels is past the variant cap of 16,777,216; the size run's header is read with a
+    // cap of its own, so the crop reads as too large rather than as a broken page.
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.Log.Null, Tool.Script(brewed(), [Step { writes: .LastArgPng, bytes: png_header_only(4097, 4097) }]) } {
+        tmp()
+        assert (try tool_analyze(TEST_ROOT, pdf(), "application/pdf")).err() is .Some(.TooLarge)
+    }
+}
+
+/// A 1×1 PNG whose header claims `w`×`h` (the IHDR rewritten with its CRC), for header reads.
+priv fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+    let png = image.png_encode(ramp(1, 1)) ?? []
+    let out: Vec<u8> = []
+    for i in 0..png.len() {
+        out.push(png.get_cloned(i) ?? 0)
+    }
+    // Signature (8), IHDR length (4), "IHDR" (4), then width and height big-endian at 16 and 20;
+    // the chunk's CRC covers bytes 12..29 and sits at 29.
+    put_u32_be(mut out, 16, w)
+    put_u32_be(mut out, 20, h)
+    let covered: Vec<u8> = []
+    for i in 12..29 {
+        covered.push(out.get_cloned(i) ?? 0)
+    }
+    put_u32_be(mut out, 29, std.hash.crc32(covered))
+    out
+}
+
+priv fn put_u32_be(mut out: Vec<u8>, at: u64, v: u32) {
+    let _ = try out.set(at, ((v >> 24) & 0xFF).to_u8())
+    let _ = try out.set(at + 1, ((v >> 16) & 0xFF).to_u8())
+    let _ = try out.set(at + 2, ((v >> 8) & 0xFF).to_u8())
+    let _ = try out.set(at + 3, (v & 0xFF).to_u8())
 }
 
 test "a PDF page that is not a PNG is an integrity failure" {

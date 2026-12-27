@@ -18,7 +18,9 @@ changes it makes are the hidden fields and those `disabled` attributes.
 
 Events bubble from the file input as `CustomEvent`s: `vein:upload:start {file}`,
 `vein:upload:progress {file, loaded, total}`, `vein:upload:end {file, key, signed_id}` and
-`vein:upload:error {file, status, message}`. A page that is not a secure context (no
+`vein:upload:error {file, status, message}`. A file over 100 MiB (104,857,600 bytes, what the
+server stores) is refused before it is read or hashed: `vein:upload:error` with status 413 and the
+message `file too large`, and no request is sent. A page that is not a secure context (no
 `crypto.subtle`) reports `vein:upload:error` with status 0 and the message `insecure context`.
 
 The module exports only `start(root = document)`, which also runs when the module is imported.

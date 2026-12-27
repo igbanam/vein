@@ -23,7 +23,10 @@ namespace vein.storage
 //   token's size or whose SHA-256 is not the token's (nothing is stored); else it stores the bytes
 //   with the type `stored_type` gives them (the row's type is updated when the bytes sniff as
 //   another) and answers 204. Its size counts against `Files.Live`'s 256 MiB of bytes in hand
-//   (shared with `show`) while it runs: past it, 503 with `Retry-After: 1`. The same upload sent
+//   (shared with `show`) while it runs: past it, 503 with `Retry-After: 1`. At toolchain 0.0.23
+//   the body is already in memory when `disk_upload` runs (`BodyPlan.Spool` is not built), so
+//   that count bounds only the copies made while checking and storing it; the app's `Site.Root`
+//   caps concurrent disk-upload bodies per process before they are read. The same upload sent
 //   twice, even at once, stores the same whole bytes (`Blobs.Disk` writes each through its own
 //   temporary file).
 
@@ -59,7 +62,9 @@ pub fn blob_from_signed(signed_id: str) -> Blob needs { sql.Db, vein.crypto.Keys
 
 /// The number of bytes a disk-upload token lets its `PUT` carry, or `.None` when the token does
 /// not verify (forged, tampered, expired, another purpose, over 512 bytes). The app's process
-/// root reads it before the body arrives, so a request without a valid token buffers nothing.
+/// root reads it before the body arrives, so a request without a valid token buffers nothing; a
+/// request with one has its whole body read into memory before `Files.disk_upload` runs, which is
+/// why the root also caps how many such bodies a process takes at once (final review S1).
 pub fn disk_upload_bytes(token: str) -> Option<u64> needs { vein.crypto.Keys, std.sys.Clock } {
     let .Some(grant) = disk_grant_of(token) else { return .None }
     .Some(grant.byte_size)
@@ -197,9 +202,11 @@ priv fn direct_upload_reply(req: http.Request) -> http.Response
 
 /// `Files.disk_upload` (see the top of this file). Once the token verifies, the upload's size is
 /// added to `in_flight`, `Files.Live`'s count of bytes being handled (31-serve, 256 MiB, shared
-/// with whole-file `show` replies), before any byte of the body is read; one that would take the
+/// with whole-file `show` replies), before the body is checked or stored; one that would take the
 /// count past the cap answers 503 with `Retry-After: 1` and stores nothing. The size is taken back
-/// off on every path when this function returns (ruling 31b-inflight).
+/// off on every path when this function returns (ruling 31b-inflight). The body itself was read
+/// into memory by the server before this runs (0.0.23 has no `BodyPlan.Spool`), so the count does
+/// not bound it; `Site.Root` caps concurrent disk-upload bodies (final review S1).
 priv fn disk_upload_reply(in_flight: Shared<Mutex<u64>>, token: str, req: http.Request) -> http.Response
     needs { Blobs, sql.Db, vein.crypto.Keys, std.sys.Clock, std.Log }
 {

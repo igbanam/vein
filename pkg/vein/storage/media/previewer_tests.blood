@@ -158,6 +158,156 @@ test "purging a previewed video removes its still and previews" {
     }
 }
 
+// A failed still is recorded (final review S3): a page view does not run the tool again.
+
+/// A previewer whose still always fails: `class` 0 `Integrity`, 1 `TooLarge`, 2 `Timeout`, any
+/// other `Unavailable { tool: "pdftoppm" }`. It counts the stills asked for.
+priv layer Previewer.Refusing(class: u8): Previewer, Fake.Calls {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn still(data: [u8], content_type: str) -> Vec<u8> fails { Error } {
+        calls.with_mutex { n => n += 1 }
+        match class {
+            0 => fail .Integrity,
+            1 => fail .TooLarge,
+            2 => fail .Timeout,
+            _ => fail .Unavailable { tool: "pdftoppm" },
+        }
+    }
+
+    fn analyze(data: [u8], content_type: str) -> Metadata fails { Error } {
+        Metadata {}
+    }
+
+    fn stills() -> u64 {
+        calls.with_mutex { n => n }
+    }
+}
+
+/// Asks for a preview of `blob` twice and answers the second failure.
+priv fn second_failure(blob: Blob) -> Option<Error> needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } {
+    let _ = try preview(blob, Variant { width: 2, height: 2 })
+    (try preview(blob, Variant { width: 2, height: 2 })).err()
+}
+
+test "a still the tool refused fails as refused again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        assert second_failure(doc) is .Some(.Integrity)
+    }
+}
+
+test "a still the tool refused is not asked for again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = second_failure(doc)
+        assert Fake.Calls.stills() == 1
+    }
+}
+
+test "a still that failed is not asked for again for another size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant { width: 2, height: 2 })
+        let _ = try preview(doc, Variant { width: 9, height: 9 })
+        assert Fake.Calls.stills() == 1
+    }
+}
+
+test "a still that was too large fails as too large again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(1) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        assert second_failure(doc) is .Some(.TooLarge)
+    }
+}
+
+test "a still that timed out fails as timed out again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(2) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        assert second_failure(doc) is .Some(.Timeout)
+    }
+}
+
+test "a still that timed out is not asked for again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(2) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = second_failure(doc)
+        assert Fake.Calls.stills() == 1
+    }
+}
+
+test "a still whose tool is unavailable is asked for again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(3) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = second_failure(doc)
+        assert Fake.Calls.stills() == 2
+    }
+}
+
+test "a failed still stores no file" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant {})
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "a failed still is recorded with its failure class" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(1) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant {})
+        assert failed_still(doc.id)? == .Some("preview:still:failed:too_large")
+    }
+}
+
+test "purging a blob whose still failed removes the failure record" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant {})
+        purge(doc)?
+        assert count("vein_variant_records")? == 0
+    }
+}
+
+test "purging a blob whose still failed removes the blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant {})
+        purge(doc)?
+        assert count("vein_blobs")? == 0
+    }
+}
+
+test "a failure record is not answered as a variant" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.Refusing(0) } {
+        let doc = stored_as("doc.pdf", "application/pdf", pdf())?
+        let _ = try preview(doc, Variant {})
+        assert recorded_variant(doc.id, digest_of("preview:still"))? == .None
+    }
+}
+
+/// The statement `failed_still` sends in `dialect`.
+priv fn failed_still_texts(dialect: sql.Dialect) -> Vec<str> {
+    provide { sql.Recorder(dialect) } {
+        let _ = try failed_still(7)
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql: text, .. } {
+                out.push(text.clone())
+            }
+        }
+        out
+    }
+}
+
+test "the failed-still statement is pinned for sqlite" {
+    assert failed_still_texts(.Sqlite) == ["SELECT digest FROM vein_variant_records WHERE blob_id = ? AND variant_id = ? ORDER BY id LIMIT 1"]
+}
+
+test "the failed-still statement is pinned for postgres" {
+    assert failed_still_texts(.Postgres) == ["SELECT digest FROM vein_variant_records WHERE blob_id = $1 AND variant_id = $2 ORDER BY id LIMIT 1"]
+}
+
 test "a preview without a previewer is unavailable and stores nothing" {
     provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Fresh.Keys, sql.sqlite.Memory, Blobs.Memory, Previewer.None } {
         let clip = stored_as("clip.mp4", "video/mp4", mp4())?

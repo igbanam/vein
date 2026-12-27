@@ -46,6 +46,13 @@ priv const MAX_TOOL_OUTPUT: u64 = 20_971_520
 /// The most bytes handed to a tool: 100 MiB, as `store` keeps.
 priv const MAX_TOOL_INPUT: u64 = 104_857_600
 
+/// The side, in points at 72 dpi, the PDF size run is cropped to: a page side that reaches it is
+/// `TooLarge` (without the crop, a 333-byte PDF with a 20,000-point page rendered 1.6 GB).
+priv const PAGE_CROP: u32 = 4097
+
+/// The pixels of a whole `PAGE_CROP` crop, the cap its header is read with.
+priv const PAGE_CROP_PIXELS: u64 = 16_785_409
+
 /// The most bytes of a failed tool's stderr kept in its Debug record.
 priv const MAX_STDERR_KEPT: u64 = 200
 
@@ -85,8 +92,12 @@ priv fn live_is_program(path: str) -> bool needs { std.sys.Fs } {
 /// Stills of videos and PDFs, and their analysis, through `ffmpeg`, `ffprobe` and `pdftoppm` (see
 /// the guarantees above). `still` answers a PNG: a video's frame at one second, a PDF's first page
 /// with its longer side at 4,096 pixels. `analyze` answers a video's first video stream's size and
-/// the format's duration, a PDF's first page's size at 72 dpi, and nothing for any other type.
-/// Any other type is `Integrity` for `still`.
+/// the format's duration, a PDF's first page's size at 72 dpi (a side of 4,097 points or more is
+/// `TooLarge`), and nothing for any other type. Any other type is `Integrity` for `still`.
+///
+/// Each run blocks the thread that calls it for up to 30 seconds, and the child has no memory
+/// limit of its own (only its 30-second budget and the 20 MiB output cap bound it): call
+/// `preview` and `analyze` from a job, not from a request handler on the serving reactor.
 ///
 /// Runs work under `work_root` (ruling W3-19b): a folder relative to the working directory (a
 /// generated app passes `"tmp"`, its own `tmp/`; a layer argument cannot have a default at 0.0.23)
@@ -137,17 +148,20 @@ priv fn tool_still(root: str, data: [u8], content_type: str) -> Vec<u8> needs { 
 }
 
 /// The metadata of `data`: a video through `ffprobe`, a PDF's first page's size in points (an
-/// unscaled render at 72 dpi), nothing else.
+/// unscaled render at 72 dpi, cropped to 4,097 a side; reaching it is `TooLarge`), nothing else.
 priv fn tool_analyze(root: str, data: [u8], content_type: str) -> Metadata needs { Tool, std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     match media_of(data, content_type) {
         .Mp4 => metadata_of_probe(run_job(root, .ProbeMp4, data)?)?,
         .Webm => metadata_of_probe(run_job(root, .ProbeWebm, data)?)?,
         .Pdf => {
             let page = run_job(root, .PageSize, data)?
-            match image.probe(page, image.Caps { max_pixels: MAX_VARIANT_PIXELS }) {
-                .Some(header) => Metadata { width: header.w, height: header.h },
-                .None => fail .Integrity,
+            let .Some(header) = image.probe(page, image.Caps { max_pixels: PAGE_CROP_PIXELS }) else { fail .Integrity }
+            // The run is cropped at 4,097 points a side, so a side that reaches it is a page
+            // larger than the 4,096 a still is scaled to: too large, not its size.
+            if header.w >= PAGE_CROP || header.h >= PAGE_CROP {
+                fail .TooLarge
             }
+            Metadata { width: header.w, height: header.h }
         },
         .Other => Metadata {},
     }
@@ -186,7 +200,9 @@ priv fn job_demuxer(job: Job) -> str {
 /// something else. `ffmpeg`'s output takes `-fs 20971520`, which `ffmpeg` checks between packets,
 /// so a single frame is written whole; the 20 MiB read cap is the real bound. The PDF still is
 /// scaled so its longer side is 4,096 pixels (`-scale-to 4096`); the size run is unscaled at
-/// 72 dpi, so its pixels are the page's points.
+/// 72 dpi, so its pixels are the page's points, and cropped to the top-left 4,097 × 4,097
+/// (`-x 0 -y 0 -W 4097 -H 4097`), so a huge page costs at most that crop (a 20,000-point page:
+/// 78 MB and 0.26 s instead of 1.6 GB and 5.6 s); a side of 4,097 reads as too large.
 priv fn job_args(job: Job, dir: str) -> Vec<str> {
     let input = "$dir/input"
     let demuxer = job_demuxer(job)
@@ -194,7 +210,7 @@ priv fn job_args(job: Job, dir: str) -> Vec<str> {
         .FrameMp4 | .FrameWebm => ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-ss", "1", "-i", input, "-frames:v", "1", "-f", "image2", "-c:v", "png", "-fs", "20971520", "$dir/still.png"],
         .ProbeMp4 | .ProbeWebm => ["-v", "error", "-protocol_whitelist", "file", "-f", demuxer, "-print_format", "json", "-show_streams", "-show_format", input],
         .Page => ["-png", "-singlefile", "-r", "72", "-scale-to", "4096", "-f", "1", "-l", "1", input, "$dir/page"],
-        .PageSize => ["-png", "-singlefile", "-r", "72", "-f", "1", "-l", "1", input, "$dir/page"],
+        .PageSize => ["-png", "-singlefile", "-r", "72", "-x", "0", "-y", "0", "-W", "4097", "-H", "4097", "-f", "1", "-l", "1", input, "$dir/page"],
     }
 }
 

@@ -33,7 +33,8 @@ priv const MAX_HEADER_BYTES: u64 = 1_048_576
 ///
 /// An image (`image/*`) is read from its first 1 MiB through `image.probe`, with no tool; a header
 /// it cannot read gives `Metadata {}`. A video (`video/*`) or PDF (`application/pdf`) is read
-/// whole and handed to `Previewer.analyze`. Any other type is `Metadata {}`, asking nothing.
+/// whole and handed to `Previewer.analyze`, which may run a tool for up to 30 seconds (run it in
+/// a job, as `preview`). Any other type is `Metadata {}`, asking nothing.
 pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error } {
     let kind = blob.content_type
     if kind.starts_with("image/") {
@@ -58,6 +59,16 @@ pub fn analyze(blob: Blob) -> Metadata needs { Blobs, Previewer } fails { Error 
 /// answered without asking `Previewer`; another size reuses the recorded still. `purge(blob)`
 /// removes the still and every preview. A race on either record keeps the first and purges the
 /// duplicate, as `variant` does.
+///
+/// A still `Previewer` refused (`Integrity`), found too large (`TooLarge`) or gave up on
+/// (`Timeout`) is recorded as failed, and every later `preview` of `blob` fails the same way
+/// without asking `Previewer` again; `purge(blob)` clears the record with the blob. An
+/// `Unavailable` tool is not recorded, so installing it lets the next request try.
+///
+/// Cost: making a still runs a tool for up to 30 seconds (`Previewer.Tools`), and reading a blob
+/// from S3 may retry; both block the calling thread, which on the serving reactor is every other
+/// request of that worker. Make previews in a job (`vein.job`) and show the recorded one; call
+/// `preview` from a request only when it is already recorded or the app accepts the stall.
 pub fn preview(blob: Blob, spec: Variant) -> Blob
     needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 {
@@ -70,18 +81,87 @@ pub fn preview(blob: Blob, spec: Variant) -> Blob
     keep_variant(blob.id, digest, shaped)?
 }
 
+/// The digest text of the failure recorded for `blob_id`'s still, if one is: a variant record
+/// whose variant is the blob itself.
+priv fn failed_still(blob_id: i64) -> Option<str> needs { sql.Db } fails { Error } {
+    let found = select_failed_still_sql(blob_id).query_opt<FailedStill>() catch { e => fail .Database(e) }
+    match found {
+        .Some(row) => .Some(row.digest),
+        .None => .None,
+    }
+}
+
+/// The digest `select_failed_still_sql` answers.
+@derive(sql.Row)
+priv struct FailedStill {
+    priv digest: str
+}
+
+priv fn select_failed_still_sql(blob_id: i64) -> sql.Query {
+    sql"SELECT digest FROM vein_variant_records WHERE blob_id = $blob_id AND variant_id = $blob_id ORDER BY id LIMIT 1"
+}
+
 /// The digest a preview of `spec` is recorded under.
 priv fn preview_digest(spec: Variant) -> str {
     digest_of("preview:${spec.width}x${spec.height}:${fit_name(spec.fit)}:${spec.format}")
 }
 
 /// The recorded still of `blob`, made through `Previewer` and stored on first request.
+///
+/// A still `Previewer` failed `Integrity`, `TooLarge` or `Timeout` is recorded as failed (a
+/// variant record of `blob` naming `blob` itself, its digest `preview:still:failed:<class>`), and
+/// later requests fail the same way without asking `Previewer` (final review S3). `Unavailable`
+/// (a tool missing or killed) and a failure to read the bytes are not recorded: installing the
+/// tool, or the backend coming back, lets the next request try again. `purge(blob)` removes the
+/// record; nothing else does.
 priv fn preview_still(blob: Blob) -> Blob needs { Blobs, Previewer, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error } {
     let digest = digest_of("preview:still")
     if recorded_variant(blob.id, digest)? is .Some(found) {
         return found
     }
-    let png = Previewer.still(Blobs.get(blob.key)?, blob.content_type)?
+    if failed_still(blob.id)? is .Some(failure) {
+        fail recorded_failure(failure)
+    }
+    let source = Blobs.get(blob.key)?
+    let png = match try Previewer.still(source, blob.content_type) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if failure_class(e) is .Some(class) {
+                // Best effort: when the record cannot be written, the next request runs the tool
+                // again; the tool's own failure is still the one reported.
+                let _ = failure_recorded(blob.id, class)
+            }
+            fail e
+        },
+    }
     let made = store(variant_filename(blob.filename, .Png), "image/png", png)?
     keep_variant(blob.id, digest, made)?
+}
+
+/// The prefix of a failed still's digest text.
+priv const FAILED_STILL: str = "preview:still:failed:"
+
+/// The class a still's failure is recorded under, or `.None` for one that is not recorded.
+priv fn failure_class(e: Error) -> Option<str> {
+    match e {
+        .Integrity => .Some("integrity"),
+        .TooLarge => .Some("too_large"),
+        .Timeout => .Some("timeout"),
+        _ => .None,
+    }
+}
+
+/// The failure a recorded digest text stands for; an unknown text is `Integrity`.
+priv fn recorded_failure(digest: str) -> Error {
+    match digest {
+        "preview:still:failed:too_large" => .TooLarge,
+        "preview:still:failed:timeout" => .Timeout,
+        _ => .Integrity,
+    }
+}
+
+/// Records the still of `blob_id` as failed with `class` (a record already there is kept);
+/// answers whether the statement worked.
+priv fn failure_recorded(blob_id: i64, class: str) -> bool needs { sql.Db, std.sys.Clock } {
+    (try insert_variant_record(blob_id, "$FAILED_STILL$class", blob_id)).is_ok()
 }
