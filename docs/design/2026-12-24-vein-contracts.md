@@ -2891,7 +2891,7 @@ in an error value, a log field or a message.
 WP-02 turns this list into an inventory test that names each symbol, so a toolchain upgrade
 that removes one fails to compile. The same list, as data, is what `tools/vein-upstream`
 records signatures for (design section 10.8). All were checked for presence in the 0.0.22
-packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing; the wave 3 exit's P48 tail for Tasks 13, 15, 16, 19, 20 and 21 added 57: 621 symbols, 0 missing). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
+packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d re-recorded it with the `html` row: 527 symbols, 0 missing; wave 3 Task 1 added the S13 fact and `http.ConnId`: 528 symbols, 0 missing, 27 probes; the wave 3 P48 batch for Tasks 8, 9 and 12 added 36: 564 symbols, 0 missing; the wave 3 exit's P48 tail for Tasks 13, 15, 16, 19, 20 and 21 added 57: 621 symbols, 0 missing), and again in the 0.0.25 packages (wave 3b, the port: `plans/upstream/baseline-0.0.25.json`, 639 symbols, 0 missing, 27 probes). The exact symbol paths are `vein_upstream.symbols()` (`tools/vein-upstream/symbols.blood`);
 `tools/vein-inventory/inventory.blood` names each in compiling Blood.
 
 | Package | Used |
