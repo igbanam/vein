@@ -1,11 +1,12 @@
-// First Pulse: a terminal that types a first run of `vein` 0.4.0.
+// First Pulse: a terminal that types a first run of `vein` 0.5.0.
 // The script and its helpers are pure (FIRST_PULSE, commandsOf, stepsOf, lineHtml,
 // transcriptHtml); initTerminal wires them to the page (ruling R3).
 
 /** @typedef {{kind: 'cmd'|'out', text: string}} Entry */
 
-/** A first run of v0.4.0: a new app, a scaffold, sign-in, the database, the tests and the dev
- *  loop. Every line is what `vein` 0.4.0 printed in a scratch app on 2026-12-27; the output is
+/** A first run of v0.5.0: a new app, a scaffold, sign-in, the database, the tests and the dev
+ *  loop. Every line is what `vein` 0.4.0 printed in a scratch app on 2026-12-27, and `vein` 0.5.0
+ *  printed the same lines that day (only the migration's timestamp differs); the output is
  *  shortened, and a line that starts with `…` says what was left out of a list (the counts are
  *  real). Keep it in step with the static transcript in index.html, and run the commands again
  *  when a version changes. */

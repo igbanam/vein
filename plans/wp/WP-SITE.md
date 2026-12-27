@@ -356,3 +356,52 @@ security review, baselines); the wave 2d merge id in the changelog.
   `docs-nav.js` is not this pass's file.
 - The landing page links to `docs/<slug>/#what-is-coming` for mail, views, the-app, models,
   security and cli. Those sections are on the trunk, not on this branch.
+
+## Wave 3b: v0.5.0, Blood 0.0.25 (2026-12-27, WP-UP25-docs)
+
+The site and the README for v0.5.0, by "Recording progress when a wave lands". The runs behind
+every claim are in `plans/wp/WP-UP25-docs.md`.
+
+### New elements (for the browser pass)
+
+- `site/docs/installation/`: the note under "Requirements" is new (`<aside class="note"
+  id="from-vein-0-4" style="flex-direction: column">`: a paragraph, a `pre data-copy` with `unset
+  BLOOD_TOOLCHAIN`, a paragraph). It replaces the stop-gap note `#newer-blood` and has the same
+  shape and the same inline style, so it stacks under a cached stylesheet too.
+- `site/docs/upgrading/`: a list of three links after the opening paragraph; a new first section
+  `#from-0-4-0` with a plain `pre` holding Blood's one long refusal line (it scrolls sideways, like
+  the recipe's `Dep` line), seven `h3` steps `#v5-step-1` to `#v5-step-7` (four `pre data-copy`,
+  one `figure.code-block` for the Dockerfile lines), `#v5-notice` and `#v5-proof`; "Before you
+  start" is now an `h3` under `#to-0-4-0` (same id); a paragraph under `#known-limits`. Only
+  existing classes; nothing here needs the new stylesheet.
+- `site/docs/the-app/`: `<h3 id="lists">` under "Configuration" (two paragraphs, a list of four,
+  a paragraph), and a "Built (wave 3b, v0.5.0)" item in "What is built".
+- `site/docs/deployment/`: one paragraph, `<p id="lists">`, after the list under "Hosts, TLS and
+  the proxy".
+- `site/docs/status/`: the wave "3b · Blood 0.0.25" in the static list; `<h3 id="wave-3b">` with
+  six items under "What works today"; `#building-now` now reads "Next: wave 4".
+- `site/changelog/`: a new first entry, `<li class="report" id="wave-3b">`, chip "Built",
+  reference "v0.5.0" (no merge id yet: add it as "v0.5.0, merge <id>" once the wave merges, as
+  wave 3's entry has).
+- `site/index.html`: the wave "3b" in the static roadmap list (nine waves now); the "Next"
+  paragraph of "What is coming"; the version in the hero chip, the hero's last line, the strip,
+  First Pulse's note, "One binary", "What you can build", the four real-code demo captions and
+  "Read this before you try it".
+- `site/assets/data/progress.js`: `WAVES` gains `{ id: '3b', title: 'Blood 0.0.25', … }`, so the
+  rendered roadmap and status lists show nine waves.
+
+### Text only
+
+The version on every page that means "the current version" (`None of this is in v0.5.0` on 15
+feature pages; introduction, the-app, first-pulse, cli, routing, pipeline, rails-to-vein, the docs
+index and its Upgrading card with `docs-nav.js`); `0.0.25` where a page names the toolchain
+(installation, status, deployment, files, upgrading's limits). Mentions that date a feature
+("Built (wave 3, v0.4.0)", "since v0.4.0") stay.
+
+### Not changed, and why
+
+- The terminal transcript, the "One binary" panels and First Pulse's quoted output: run again on
+  0.5.0 and equal, apart from a migration's timestamp.
+- "What is coming" on every page and the landing page's `coming` section: wave 4 is as it was;
+  only the sentence that the toolchain move was under way is gone.
+- The parity map: no row moved.

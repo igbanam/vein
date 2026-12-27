@@ -102,7 +102,8 @@ all of them in one commit:
    `id="building-now"`, "What works today" (add a list for the wave that landed) and "Not yet
    exercised". The heading reads "Building now: wave …" while a wave is in flight. When none is,
    it reads "Next: …" and says what is planned next and on whose word (after wave 3 it first read "Next:
-   Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25). Keep the id.
+   Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25, and after
+   wave 3b it reads "Next: wave 4"). Keep the id.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
    being built has the chip `<span class="chip chip--live">Building</span>`; when it lands, its
    chip becomes `<span class="chip">Built</span>`, it drops the `report--live` class, and the text
@@ -175,12 +176,25 @@ all of them in one commit:
    `experimental` section). Search for the old tag:
 
    ```sh
-   grep -rn "v0.4.0" README.md site/
+   grep -rn "v0.5.0" README.md site/
    ```
+
+   Not every hit moves. A mention that says when something arrived stays ("Built (wave 3,
+   v0.4.0)", "since v0.4.0", a wave's summary); a mention that means "the current version" moves
+   ("None of this is in v0.5.0", "what `vein new` of v0.5.0 writes", a demo's caption). A caption
+   or a quoted output may move only after the code or the output was compared again.
 
    The new pages for a wave (a feature page, the steps in `site/docs/upgrading/index.html`) are
    part of the same change: the site is Vein's documentation, so a wave is not recorded until
    the site says what is in it.
+10. The upgrade steps (`site/docs/upgrading/index.html`, newest version first, and the release
+    notes under `plans/wp/`). They are the steps that were run, in order, on an app made by the
+    previous released `vein` (built from the recipe at its tag, in a scratch folder outside the
+    repository): a step that was not run is not written, and the section ends with what was run
+    and what was not. The older sections stay below, each under its own `h2` with its old id.
+    When the toolchain moves, the pages that tell users to set `BLOOD_TOOLCHAIN` for the old
+    version (the install page's note, the README) are rewritten to what is true of the new one;
+    for v0.5.0 that was "unset it": an upgraded app is refused while the old value is set.
 
 ## Adding a docs page
 
@@ -286,7 +300,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release` and in the version named on the installation page (`v0.4.0` now). |
+| Built | Merged into `release` and in the version named on the installation page (`v0.5.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
