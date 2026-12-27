@@ -89,15 +89,21 @@ all of them in one commit:
 
    A built wave's meta is `<span>Done </span><time datetime="…">…</time>`; the building wave's is
    "Building now"; a planned wave's is "Planned". Change `data-status` on the `<li>` too.
-3. The prose of `site/docs/status/index.html`: the "Building now: wave …" heading and paragraph,
-   "What works today" (add a list for the wave that landed) and "Not yet exercised".
+3. The prose of `site/docs/status/index.html`: the heading and paragraph under
+   `id="building-now"`, "What works today" (add a list for the wave that landed) and "Not yet
+   exercised". The heading reads "Building now: wave …" while a wave is in flight. When none is,
+   it reads "Next: …" and says what is planned next and on whose word (after wave 3: "Next:
+   Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`, agreed by the owner). Keep the id.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
    being built has the chip `<span class="chip chip--live">Building</span>`; when it lands, its
    chip becomes `<span class="chip">Built</span>`, it drops the `report--live` class, and the text
    says the day it merged into `release`. Update "What comes after wave …" at the end of the list.
 5. The landing page, `site/index.html`. It is the pitch, so a wave that lands must show there,
    not only in the roadmap. Wave 3 shipped without any of this, and the page went on selling the
-   Vein of the wave before. Go through it top to bottom:
+   Vein of the wave before. Its sections, in order: `hero`, `strip`, `first-pulse`, `network`,
+   `build`, `features`, `roadmap`, `coming`, `vital-signs`, `blood`, `philosophy`,
+   `experimental`. "What you can build" comes before the demos on purpose: a visitor learns what
+   they can build before touring the mechanisms. Go through it top to bottom:
    - `hero`: the chip (`Experimental · vX.Y.Z`), the sentence under the descriptor that says
      what a new app has, the line under the buttons (the Blood version), and the stage lines in
      `site/assets/js/circulation-model.js`, checked against `Site.Web.handle` in a freshly
@@ -111,13 +117,15 @@ all of them in one commit:
    - `network`: each tab's `data-status` and hidden "(Built)" text, each panel's badge, and each
      panel's output, run again on the generated app's binary. Add a tab when the binary gains a
      command a visitor should know about;
+   - `build` ("What you can build"): for each kind of app, move what landed from "Coming" to
+     "Today", rewrite "Know first" from the new release notes' known limits, and add a kind of
+     app when the wave makes one possible. Its intro and the `experimental` section each carry
+     one link to the full list, `docs/upgrading/#known-limits`: keep its text on the version;
    - `features` (the demos): a wave that makes something new possible gets a demo, to the
      standard of the others (see "Adding a demo" below). Update the count in the section's
      heading and in `site/assets/css/demos.css` (`" / 11"` in `.demo__rail .eyebrow::after`),
-     and re-check the code beside every existing demo against the example app;
-   - `build` ("What you can build"): for each kind of app, move what landed from "Coming" to
-     "Today", rewrite "Know first" from the new release notes' known limits, and add a kind of
-     app when the wave makes one possible;
+     re-check the code beside every existing demo against the example app, and give each demo
+     the caption that is true of its code (step 5 of "Adding a demo");
    - `coming` ("What is coming"): remove what shipped, and write what is next from
      `plans/STATUS.md` and the work packages, each with why it matters to someone building an
      app. Check it against the "What is coming" sections of the docs pages: same items, same
@@ -253,8 +261,13 @@ and the code beside it. To add one:
    `role="status"` line with `say`, and stay silent until the visitor acts. Use `wait` for
    pauses, so reduced motion lands every change at once.
 5. The code beside it is real: copied from `examples/blog`, a generated app or a package,
-   trimmed but not altered, with the file named in the `figcaption`. End the column with
-   `<p class="demo__label">Illustrates the design; names may change.</p>`.
+   trimmed but not altered, with the file named in the `figcaption`. End the column with a
+   `<p class="demo__label">` that is true of that code. For code copied from the current
+   version: "Code from `examples/blog`, as in vX.Y.Z. The demo simulates it in your browser."
+   (name the generator or the package instead where that is the source; demos 08 to 11).
+   "Illustrates the design; names may change." is only for a demo whose code is still the
+   design's and not what the example app or the generator has (demos 01 to 07 in v0.4.0). When
+   such a demo's code is replaced by real code, change its caption too.
 6. Update the count in the section's heading and in `demos.css`, then try it in both themes,
    at phone width, with the keyboard, and with reduced motion.
 
@@ -290,7 +303,9 @@ When you write for the site:
 - use the anatomy words (circulation, pulse, vital signs and the like) only as eyebrow labels, not
   in place of plain names. No horror or medical imagery, no blood drops, no heartbeat monitors;
   crimson is one vivid path through a monochrome system, not the theme;
-- demo panels say "Illustrates the design; names may change." Output shown as a command's
+- a demo's caption says whose code is beside it: "Illustrates the design; names may change."
+  where it is the design's, "Code from `examples/blog`, as in vX.Y.Z. …" where it is copied
+  from the current version (see "Adding a demo"). Output shown as a command's
   output is what the command printed, shortened at most, and says so.
 
 ## The hero

@@ -42,7 +42,9 @@ vein test
 vein dev
 ```
 
-That is a blog with posts, sign-in and a passing test suite, served on port 3000. `vein new`
+That is a blog with posts, a sign-in page and a passing test suite, served on port 3000.
+Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
+that write, as the tutorial shows. `vein new`
 fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.4.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
@@ -144,14 +146,16 @@ Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`), after the toolchain moves
-to Blood 0.0.24:
+None of this is in v0.4.0. It is planned for wave 4 (`plans/STATUS.md`). The planned step before
+it, agreed by the owner, is moving the toolchain to Blood 0.0.24:
 
 - inbound mail (`vein.mailbox`) and rich text (`vein.richtext`);
 - a written guide for building real applications, with every code sample compiled by a test;
-- a pass that runs every PostgreSQL path against a real server;
-- a hardening pass: the project's own security review, longer fuzz campaigns and the first
-  measured baselines (until then, no performance figure is quoted anywhere);
+- a pass that is to run every PostgreSQL path against a real server where one is available (a
+  path that cannot be run is recorded as blocked);
+- a hardening pass: the project's own security review against the design's security rules,
+  longer fuzz campaigns and the first measured baselines (until then, no performance figure is
+  quoted anywhere);
 - a prebuilt `vein` binary for macOS arm64 and Linux, so installing it becomes a download.
 
 The website says why each matters: <https://igbanam.github.io/vein/#coming>.

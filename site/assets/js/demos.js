@@ -454,8 +454,8 @@ const BUDGET = 20;
 const ROWS = 50;
 const BUDGET_CODE = {
   head: [
-    '// In development and test, Site.Web provides sql.QueryBudget(config.query_budget)',
-    '// for each request; here the budget is 20.',
+    '// Site.Web provides sql.QueryBudget(config.query_budget) for each request: 100 in a',
+    '// generated app\'s tests (web.query_budget under [test]). Here the budget is 20.',
     'fn index() -> http.Response {',
     '    vein.web.record.reply(try {',
     '        let posts = Post.all().limit(50).load()?',
@@ -909,7 +909,7 @@ function signin(stage, article) {
     stage.dataset.state = r.status === 429 ? 'limited' : r.signedIn ? 'in' : 'refused';
     if (r.status === 429) {
       outReply.textContent = `429 Too Many Requests\nRetry-After: ${r.retryAfter}`;
-      outWork.textContent = 'rate_limit: over 10 attempts in 180 s from this address\nno lookup, no password work';
+      outWork.textContent = 'rate_limit: over 10 attempts counted in 180 s\nno lookup, no password work';
       paintLines(code, src, { 2: 'is-error' });
       say(status, 'The eleventh attempt in three minutes: 429, before any address is looked up.');
       return;

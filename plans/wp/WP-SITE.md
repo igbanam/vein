@@ -330,8 +330,18 @@ Blood 0.0.23, `vein` built from this branch, scratch apps outside the repository
 - Promises no source holds: a run against AWS S3, a real `kamal setup`, a step-boundary stop
   for workers, a second Ctrl-C that shortens the drain, sign-up, a second factor, outside
   sign-in, an outside audit.
-- The move to Blood 0.0.24 is said as the first pass said it (it comes from the lead's brief;
-  `plans/` does not name it).
+- The move to Blood 0.0.24 is worded as planned next and agreed by the owner: its source is
+  `plans/wp/STATE.md` ("the owner agreed, 2026-12-27"), and no work package carries it.
+
+### Fix round (2026-12-27, after the two accuracy reviews)
+
+"What you can build" moved above the demos; one link to `docs/upgrading/#known-limits` in its
+intro and in Experimental; demos 08 to 11 captioned as real code (01 to 07 keep "Illustrates the
+design": none of their code is the example's or the generator's as it stands); demo 06 says the
+budget is a test-time one (100 in a generated app, 20 in the demo); the introduction shows the
+scaffold's model as generated; sign-in's limit and what signing out does not end are said on the
+demo and the cards; promises reworded to their sources (Blood 0.0.24, the PostgreSQL pass, the
+security review, baselines); the wave 2d merge id in the changelog.
 
 ### For the lead
 
