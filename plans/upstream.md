@@ -681,9 +681,92 @@ Ready to file.
 - Ruling: WP-STOP (`plans/wp/WP-STOP.md`, "The run that decided stop-2"; ledger, "Owner
   checkpoint fixes").
 
+## `image.decode` answers `Malformed` for a PNG file over about 16 MiB (wave 3b, the lead's browser pass)
+
+Ready to file.
+
+- Blood 0.0.23 and 0.0.25, first-party `image` (`image.decode`, `image.probe`). Measured the same
+  on both, so it is not new in 0.0.25.
+- Reproduction (2026-12-27): a scratch program calling `image.decode(bytes, image.Caps {
+  max_pixels: 16_777_216 })` and `image.probe` on each file. The 21,668,027-byte file is
+  `cover-20m.png` of `plans/wp/manual-checks-0.4.0.md` section 0 (`ffmpeg -f lavfi -i
+  testsrc=size=2700x2000 -frames:v 1 -pix_fmt rgba -compression_level 0`); the commands for the
+  other files are not in the lead's record (`.superpowers/sdd/2026-12-27-vein-wave-3b/
+  lead-browser-pass.md`), which gives their format, level, bytes and pixels as below.
+- Seen: `image.probe` answers the right size and format for every file; `image.decode` answers
+  `Error.Malformed` when the PNG file is larger than about 16 MiB, whatever its pixels:
+
+  | File | Bytes | Pixels | `image.decode` |
+  |---|---|---|---|
+  | PNG, RGBA, level 0 | 9,029,218 | 1500×1500 | ok |
+  | PNG, RGBA, level 0 | 16,699,429 | 2040×2040 | ok |
+  | PNG, RGBA, level 0 | 16,853,813 | 2100×2000 | `Malformed` |
+  | PNG, RGBA, level 0 | 21,668,027 | 2700×2000 | `Malformed` |
+  | PNG, RGB, level 0 | 16,251,636 | 2700×2000 | ok |
+  | PNG, RGBA, level 6 | 32,342 | 2700×2000 | ok |
+  | PNG, RGBA, level 1 | 111,742 | 2700×2000 | ok |
+  | PNG, noise | 8,392,442 | 2400×2400 | ok |
+  | JPEG, noise | 20,194,632 | 3000×3000 | ok |
+  | JPEG, noise | 35,894,963 | 4000×4000 | ok |
+
+  The limit is on a PNG's size as a file, between 16,699,429 and 16,853,813 bytes (about 2^24),
+  not on its pixel count or its decoded size: the same 2700×2000 RGBA pixels decode at 32,342
+  bytes and not at 21,668,027. JPEG is not affected at 36 MB. The cause inside `image` was not
+  looked for.
+- Wanted: decode a well-formed PNG of any file size within `Caps`; or, if a limit on the
+  compressed size is meant, a failure that says so (a size or limit error, not `Malformed`), and
+  the limit written in `image.decode`'s documentation.
+- Vein: nothing changed. `vein.storage.variant` reads a source of up to 50 MiB
+  (`MAX_VARIANT_SOURCE`, `pkg/vein/storage/media/variant.blood`) and maps every `image` failure
+  but `PixelLimit` to `Integrity`, so a PNG between about 16 MiB and 50 MiB is stored and served
+  as a file while every variant of it fails `Integrity`, the answer a damaged file gets. In the
+  example app the post page of a 21,668,027-byte cover says "The cover cannot be shown." and the
+  log has `WARN blog.posts: cover not shown blob=1 kind=integrity`.
+- Ruling: B5 (recorded and routed, not fixed in wave 3b). WP-43 answers something a user can act
+  on (a `TooLarge` check on a PNG source's size before decoding, or what upstream gives). The
+  sites that say so: the files page, the known limits of `plans/wp/release-notes-0.5.0.md`,
+  `plans/wp/browser-checks-0.5.0.md` (finding 1).
+
+## A second `blood` workspace command in a later image layer fails with errno 18 (wave 3b, the Linux runs)
+
+Ready to file.
+
+- Blood 0.0.25, Linux arm64, Docker 29.10.2 (overlayfs; OrbStack, Debian 13 image). Not measured
+  on 0.0.23: the 2026-12-26 runs never ran a second `blood` command in the image.
+- Reproduction (2026-12-27; `plans/wp/WP-39.md`, "Finding: a second `blood` command in a later
+  image layer fails"): the Dockerfile `vein new` writes, with `RUN blood check` (or `RUN blood
+  test`) added after its `RUN blood build shop.main --release -o /app/bin/shop` line; or `docker
+  build --target build`, then `docker run --rm <that image> blood check`. A probe Dockerfile
+  narrowed it: a second `RUN blood check` straight after a first passes when no step in between
+  adds or removes an entry directly in `/app`; after `RUN mkdir /app/bin` it fails in that step
+  and the next. A `COPY` into `/app` between `blood pkg fetch` and the first workspace command is
+  harmless (no cache exists yet).
+- Seen: every workspace command (`check`, `test`, `build`) ends `error: cannot inspect
+  "/root/.cache/blood/v1/ws/<id>" (errno 18)`, exit 2.
+- Cause as measured (`strace`, and `stat /app` and the cache's `origin` file printed per step):
+  the first workspace command writes `~/.cache/blood/v1/ws/<id>/origin` with `/app`'s device,
+  inode and birth time (`blood pkg fetch` does not create it). `blood build -o /app/bin/shop`
+  makes `/app/bin`, which on overlayfs copies `/app` up into the step's layer: a new birth time at
+  once, a new inode in the next step. Blood then takes the cache for another workspace's and
+  renames it to `~/.cache/blood/v1/tmp/stale-…`; `renameat` of a directory from a lower layer
+  returns `EXDEV` (18), and Blood stops.
+- Wanted: when the rename of a stale cache entry fails with `EXDEV`, remove it or build a fresh
+  entry beside it instead of stopping; or an identity for the workspace that survives an
+  overlayfs copy-up (the path, or a marker file inside the workspace); and an error that says
+  what to do.
+- Vein: nothing changed. The generated Dockerfile runs exactly one workspace command (`blood
+  build`) and builds as written. Workarounds that worked: one `RUN` joining the commands with
+  `&&`, or `rm -rf /root/.cache/blood/v1/ws` before the later command (how the app's 112 tests
+  were run on Linux).
+- Ruling: 39-linux-second-command (`plans/wp/WP-39.md`): recorded, the generators unchanged. The
+  deployment page and the known limits of `plans/wp/release-notes-0.5.0.md` tell users.
+
 ## Re-tried on Blood 0.0.25 (wave 3b, 2026-12-27)
 
-Every entry above was re-tried on 0.0.25 (ruling B5; ledger "Wave 3b", B15), each with its
+The two entries directly above were added after this re-try, from the wave's own real runs, and
+are not in the table below; each says what was measured on which version.
+
+Every entry above them was re-tried on 0.0.25 (ruling B5; ledger "Wave 3b", B15), each with its
 recorded reproduction, in scratch workspaces outside the repository with their own `BLOOD_DB`
 (a copy of the Vein workspace pinned to 0.0.25 with small packages added to it, and standalone
 packages), deleted afterwards. Where an answer differed from the entry, the same reproduction was
