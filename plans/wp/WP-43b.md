@@ -119,3 +119,209 @@ PostgreSQL 19 and 15.
   alone, and `vein.crypto` wipes only a `MasterKey`).
 - Rich text: `pkg/vein/richtext` reads blobs through `vein.storage.find`; its `select_blob_sql`
   is gone; behaviour and its recorded statements are unchanged (the text is the same).
+
+## Fix round 1 (lead rulings L-sweep-continue, L-grace-floor, L-sweep-lock)
+
+- `sweep_unattached` answers `Swept { removed, kept, failed }` and goes on past a blob it cannot
+  remove; three failures in a row stop the call; it fails only when the batch cannot be read.
+  `sweep_disk_tmp` answers the same shape (a folder it cannot list or a file it cannot stat or
+  remove is `failed`; a too-young `.tmp` file is `kept`; a missing root is nothing to do).
+- Ruling 43b-held: a purge refused by a foreign key means a reference holds the blob: `kept`. That
+  is `ForeignKeyViolation`, and also `Constraint`: `sql.pg` reads PostgreSQL 18's and 19's refusal
+  by an `ON DELETE RESTRICT` key (SQLSTATE 23001; the default of Vein's migrations) as
+  `Constraint` (`plans/upstream.md`, ruling 3A-restrict), and a `DELETE` from `vein_blobs` meets no
+  check or unique constraint — why: without it every RESTRICT-held blob would be `failed` on
+  PostgreSQL 19 nightly (measured: `storage.held_by_foreign_key` answered `{1, 1, 1}` on 19 with the
+  arm removed) — cost if wrong: a real constraint failure on that delete would be read as held.
+- Ruling 43b-held-limit: a blob a reference holds is selected again by every call and takes one of
+  the `limit` places each time; more than `limit` such blobs (500 by default) would leave no place
+  for free ones — cost if wrong: such an app's sweep stalls; the count of `kept` shows it.
+- Grace floors: `sweep_unattached` reads `older_than` below two hours as two hours
+  (`MIN_GRACE_NS`, held to at least twice `uploads.blood`'s `UPLOAD_SECONDS` by a test);
+  `vein.mailbox.sweep` and `expire_pending` read a retention below one day as one day
+  (`MIN_RETENTION_NS`). `tools/vein-pg` checks date their rows back instead of waiting.
+- `purge_if_unattached` on PostgreSQL: `SET LOCAL lock_timeout = '5s'`, then `SELECT id FROM
+  vein_blobs WHERE id = $1 FOR UPDATE`, then the variants' rows `… WHERE id IN (SELECT variant_id
+  …) ORDER BY id FOR UPDATE` (a variant recorded while the first lock waited is seen). `sql.pg`
+  runs `SET LOCAL` as a plain statement inside the write transaction (no API of its own; pinned
+  as text). A writer holding its transaction past 5 s makes that blob `failed` (measured: the
+  sweep answered after about 5 s; with the `SET LOCAL` removed it waited 6.9 s and answered
+  `kept`). Not mutation-checked: the split of the two lock statements (no deterministic race for
+  a variant recorded during the wait).
+- Not changed: the costs of L-sweep-lock are stated in the doc comments.
+
+### The real-Redis runner (repeatable, by hand; fix round 1, 2026-12-28)
+
+Run on Redis 7.4.12 (`redis:7`, Docker Hub), loopback, removed afterwards. The client speaks
+RESP3 (`CLIENT LIST`: `resp=3`, one `HELLO`); inside the scripts `redis.call` answers are RESP2
+tables, which the adapter reads.
+
+```sh
+export PATH=$HOME/.blood/toolchains/v0.0.25:$PATH
+T=<a scratch folder outside the checkout>
+mkdir -p $T/ws/pkg/vein $T/ws/app $T/stores
+cp -R pkg/vein/cable pkg/vein/crypto $T/ws/pkg/vein/       # from the worktree root
+rm -rf $T/ws/pkg/vein/cable/pg $T/ws/pkg/vein/cable/conformance $T/ws/pkg/vein/cable/js
+find $T/ws -name '*_tests.blood' -delete
+# write $T/ws/workspace.blood, $T/ws/app/package.blood, $T/ws/app/main.blood from below
+export BLOOD_DB=$T/stores/r
+cd $T/ws && blood pkg lock && blood build --db $BLOOD_DB cablerun.main -o $T/cablerun
+docker run -d --rm --name vein-w4-redis -p 127.0.0.1:6392:6379 redis:7
+docker exec vein-w4-redis redis-cli FLUSHALL
+$T/cablerun
+docker stop vein-w4-redis; rm -rf $T
+```
+
+`workspace.blood`:
+
+```blood
+Workspace {
+    members: ["pkg/**", "app"]
+    toolchain: "0.0.25"
+    grants: [
+        Grant { via: ["redis", "tls"], caps: [.Fs] }
+        Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}
+```
+
+`app/package.blood`:
+
+```blood
+Package {
+    name: "cablerun"
+    version: "0.1.0"
+    entry: "cablerun.main"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "vein.cable", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vein.cable.redis", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
+```
+
+`app/main.blood`:
+
+```blood
+namespace cablerun
+
+priv const URL: str = "redis://127.0.0.1:6392"
+priv const CONTAINER: str = "vein-w4-redis"
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+priv layer Print.Log: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "LOG ${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v")
+                _ => {}
+            }
+        }
+        say(line)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { let _ = open.into_parts() }
+}
+
+priv fn cli(args: [str]) -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["exec", CONTAINER.clone(), "redis-cli"]
+    for a in args { argv.push(a.clone()) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.Command { program: "/usr/local/bin/docker", args: argv, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 10_000_000_000 })
+    match ran {
+        .Some(o) => std.text.trim(o.stdout).replace("\n", " | "),
+        .None => "<cli failed>",
+    }
+}
+
+priv fn polled(topic: str, cursor: u64) -> str needs { vein.cable.PubSub } {
+    let out: Vec<vein.cable.Polled> = []
+    let next = match try vein.cable.PubSub.poll(topic, cursor, mut out) {
+        .Ok(n) => "$n",
+        .Err(_) => "err",
+    }
+    let items = ""
+    for p in out {
+        if !items.is_empty() { items.push(",") }
+        items.push("${p.id}:${std.text.from_utf8_lossy(p.payload)}")
+    }
+    "[$items] next $next"
+}
+
+priv fn head(topic: str) -> str needs { vein.cable.PubSub } {
+    match try vein.cable.PubSub.head(topic) {
+        .Ok(n) => "$n",
+        .Err(_) => "err",
+    }
+}
+
+priv fn publish(topic: str, text: str) needs { vein.cable.PubSub, std.sys.Stdio } {
+    if (try vein.cable.PubSub.publish(topic, std.bytes.of_str(text))).is_err() { say("publish $text failed") }
+}
+
+pub fn main() {
+    provide { std.sys.Host, Print.Log } {
+        provide { vein.cable.redis.PubSub(vein.cable.redis.Config { url: std.Redacted.new(URL.clone()), retention: std.time.seconds(3_600) }) } {
+            for i in 1u64..6 { publish("posts", "m$i") }
+            say("1 head posts: ${head("posts")}")
+            say("1 poll posts from 0: ${polled("posts", 0)}")
+            say("1 poll posts from 3: ${polled("posts", 3)}")
+            say("1 client protocol: ${cli(["CLIENT", "LIST"])}")
+            say("1 PTTL set (retention 1 h): ${cli(["PTTL", "{vein:cable:posts}"])}")
+            say("1 PTTL counter: ${cli(["PTTL", "{vein:cable:posts}:seq"])}")
+            say("2 DEL counter: ${cli(["DEL", "{vein:cable:posts}:seq"])}")
+            publish("posts", "m6")
+            say("2 GET counter: ${cli(["GET", "{vein:cable:posts}:seq"])}")
+            say("2 poll posts from 5: ${polled("posts", 5)}")
+            say("2 head posts: ${head("posts")}")
+            say("3 DEL both: ${cli(["DEL", "{vein:cable:posts}", "{vein:cable:posts}:seq"])}")
+            say("3 poll posts from 6 (nothing published yet): ${polled("posts", 6)}")
+            publish("posts", "r1")
+            publish("posts", "r2")
+            say("3 head posts: ${head("posts")}")
+            say("3 poll posts from 6 (ahead of the counter): ${polled("posts", 6)}")
+            say("3 poll posts from 2: ${polled("posts", 2)}")
+            publish("posts", "r3")
+            say("3 poll posts from 2 after r3: ${polled("posts", 2)}")
+            say("4 poll posts from 999999: ${polled("posts", 999_999)}")
+            say("4 commandstats: ${cli(["INFO", "commandstats"])}")
+        }
+    }
+}
+```
+
+Recorded output (2026-12-28; `CLIENT LIST` shortened to the protocol field):
+
+```
+1 head posts: 5
+1 poll posts from 0: [1:m1,2:m2,3:m3,4:m4,5:m5] next 5
+1 poll posts from 3: [4:m4,5:m5] next 5
+1 client protocol: … cmd=eval … resp=3   (the adapter's connection; redis-cli's own is resp=2)
+1 PTTL set (retention 1 h): 3599939
+1 PTTL counter: -1
+2 DEL counter: 1
+2 GET counter: 6                          (reseeded one above the set's highest, 5)
+2 poll posts from 5: [6:m6] next 6
+2 head posts: 6
+3 DEL both: 2
+3 poll posts from 6 (nothing published yet): [] next 6
+3 head posts: 2
+LOG Level.Warn vein.cable cable backend failed op=poll store=redis error=restart
+3 poll posts from 6 (ahead of the counter): [1:r1,2:r2] next 2
+3 poll posts from 2: [] next 2
+3 poll posts from 2 after r3: [3:r3] next 3
+LOG Level.Warn vein.cable cable backend failed op=poll store=redis error=restart
+4 poll posts from 999999: [1:r1,2:r2,3:r3] next 3     (a forged cursor: the retained messages, once)
+```
+
+`commandstats`: `eval` 17, `exists` 9, `incr` 6, `zrange` 3 (one reseed each time the counter
+was missing: the first publish, after `DEL counter`, after `DEL both`), `set` 3, `zadd` 9,
+`zremrangebyrank` 9, `pexpire` 9, `zrangebyscore` 8, `get` 12, `del` 2 and `flushall` 1 (typed),
+no failed or rejected call.
