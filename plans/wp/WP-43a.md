@@ -20,3 +20,18 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
 - Ruling 43a-example-count: the generated home-page test gains 4 lines (the nonce check), so
   `tools/vein-check`'s listed count for `app/app_tests.blood` moves 10 → 14 with the reason —
   why: `examples/blog/app/app_tests.blood` is the lead's — cost if wrong: none.
+
+### Step 2 (the favicon)
+
+- Ruling 43a-favicon: full apps get `public/favicon.svg`, a 32×32 rounded square in `#e60026`
+  with a white "V" branching like a vein, drawn for this task (no script, no link, no `url(`;
+  under 1 KiB). API apps get none (they serve no HTML). The layout links it on its own line
+  after `<title>`; each error page carries the link inside its one-line `<head>` — why: one
+  changed line per error page — cost if wrong: none; an app replaces the file.
+- Ruling 43a-example-new-file: `tools/vein-check`'s example test lets a generated file that
+  `examples/blog` does not have yet stand when it is listed with every one of its non-blank
+  lines missing (`public/favicon.svg`, 1); any other count, or no listing, is still a fault (a
+  test holds both) — why: the example is the lead's and a new generated file could otherwise not
+  be listed at all — cost if wrong: one branch in the checker; the lead copies the file in
+  Task 13 and takes the entry off.
+- The layout (1 line) and the four error pages (1 line each) are listed as not yet copied.
