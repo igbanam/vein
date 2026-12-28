@@ -172,3 +172,22 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   ignores that one sum. The script still downloads the toolchain itself (its own checks are
   upstream's) — cost if wrong: a re-tagged installer stops every image build until the sum
   moves.
+
+### Step 9 (W3-24's leftovers)
+
+- Evidence for "JSON-field 422" (a scratch API app, `POST /posts` with `{"title":5,...}`): the
+  derived `http.Api` handler already answers 422, but with upstream's own problem,
+  `application/problem+json` `{"title":"Unprocessable Content","status":422,"detail":"invalid JSON
+  at byte 9 in field `title`: expected str, found number","at":9,"field":"title",...}`; a body
+  cut short gets the same without `field`. Design 9.18 promises one stable 422 shape (`status`,
+  `code`, `message`, `errors` by field), which the generated `invalid_json` writes.
+- Ruling 43a-json-422: `finish` (step 3, before the error pages) turns upstream's 422
+  `application/problem+json` into `{"status":422,"code":"invalid","message":"The record is
+  invalid.","errors":{"<field>":["errors.invalid"]}}` when it names a field, else
+  `{"status":422,"code":"invalid_json","message":"The request body is not valid
+  JSON.","errors":{}}`, `application/json`. It reads at most 4 KiB of the problem, decodes only
+  `field`, and echoes a field only when it is 1 to 128 bytes of ASCII letters, digits, `_`, `.`,
+  `[`, `]`; `detail`, the offset and the types seen are dropped. An app's own 422
+  (`application/json`) and other statuses are untouched. A fuzz test and two mutations hold it —
+  why: "in the shape a form's errors have" (the brief) and design 9.18 — cost if wrong: a client
+  that read upstream's `detail` loses it.

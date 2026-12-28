@@ -519,6 +519,75 @@ test "a static html file answered early gets the security headers and a policy w
     }
 }
 
+// A JSON body that does not decode (STATE 7, W3-24, "JSON-field 422"): upstream answers 422 with
+// its own problem (`application/problem+json`); `finish` answers design 9.18's stable shape, the
+// one a record's own errors have (ruling 43a-json-422).
+
+/// Upstream's 422 for a JSON body whose field `title` held a number.
+priv const FIELD_PROBLEM: str = "{\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\"invalid JSON at byte 9 in field `title`: expected str, found number\",\"at\":9,\"field\":\"title\",\"expected\":\"str\",\"found\":\"number\"}"
+
+/// Upstream's 422 for a JSON body cut short.
+priv const PARSE_PROBLEM: str = "{\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\"invalid JSON at byte 12: expected a JSON value, found end of input\",\"at\":12,\"expected\":\"a JSON value\",\"found\":\"end of input\"}"
+
+/// A 422 reply with `body` of `content_type`.
+priv fn problem_reply(content_type: str, body: str) -> http.Response {
+    http.Response { status: 422, content_type: content_type.clone(), headers: "", body: http.Body.Text(body.clone()) }
+}
+
+test "a json field that does not decode answers 422 with that field's error" {
+    let r = with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{\"title\":[\"errors.invalid\"]}}"
+}
+
+test "the stable problem is plain json" {
+    assert with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM)).content_type == "application/json"
+}
+
+test "json that does not parse answers 422 with no field errors" {
+    let r = with_stable_problem(problem_reply("application/problem+json", PARSE_PROBLEM))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid_json\",\"message\":\"The request body is not valid JSON.\",\"errors\":{}}"
+}
+
+test "upstream's detail and byte offset are never sent" {
+    let r = with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM))
+    assert !body_text(r).contains("byte 9") && !body_text(r).contains("number")
+}
+
+test "a field name outside letters, digits, underscores, dots and brackets is not echoed" {
+    let r = with_stable_problem(problem_reply("application/problem+json", "{\"status\":422,\"field\":\"a<script>\"}"))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid_json\",\"message\":\"The request body is not valid JSON.\",\"errors\":{}}"
+}
+
+test "a field name over 128 bytes is not echoed" {
+    let long = "a".repeat(129)
+    let r = with_stable_problem(problem_reply("application/problem+json", "{\"status\":422,\"field\":\"$long\"}"))
+    assert !body_text(r).contains(long)
+}
+
+test "a problem over 4 KiB is not read" {
+    let padded = "{\"status\":422,\"field\":\"title\",\"detail\":\"${"x".repeat(4_096)}\"}"
+    let r = with_stable_problem(problem_reply("application/problem+json", padded))
+    assert body_text(r).contains("\"errors\":{}")
+}
+
+test "the app's own 422 is left as it is" {
+    let own = "{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{\"title\":[\"errors.blank\"]}}"
+    assert body_text(with_stable_problem(problem_reply("application/json", own))) == own
+}
+
+test "a problem of another status is left as it is" {
+    let other = http.Response { status: 400, content_type: "application/problem+json", headers: "", body: http.Body.Text(FIELD_PROBLEM) }
+    assert body_text(with_stable_problem(move other)) == FIELD_PROBLEM
+}
+
+test "a finished reply of upstream's json problem has the stable shape" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r = finished(get("/posts", ""), problem_reply("application/problem+json", FIELD_PROBLEM), Config {})
+        assert r.status == 422
+        assert body_text(r).contains("\"errors\":{\"title\":[\"errors.invalid\"]}")
+    }
+}
+
 // W4-36: Turbo's progress-bar `<style>` carries the nonce it reads from `<meta name="csp-nonce">`.
 
 test "the default policy lets a style element carry the visit's nonce" {
