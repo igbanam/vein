@@ -10,89 +10,136 @@ generators `job`, `mailer`, `channel`, `authentication`, `kinds`, `model`, `scaf
 `app/config_files.blood`, `app/api.blood`, and `apps/vein` (`cli`, `generate_cmd`, `planner`,
 `apply`, `secrets`, `credentials_cmd`).
 
-## Status: blocked on the relay's place (W4-17, contracts 23)
+## History
 
-W4-17 puts the relay route on `Site.Root` at three anchors inside it (`// vein:root-routes`,
-`// vein:root-heads`, `// vein:root-handlers`). As written that cannot work in a generated app:
+The first session stopped (BLOCKED, commit 5098011): W4-17's three anchors inside `Site.Root`
+cannot work, because the relay's password must reach the root and every `provide` of `Site.Root`
+in the app's own tests (24 of them, no anchor) would then lack it. The lead accepted the block and
+ruled L-relay-root (the relay is its own process root wrapping `Site.Root`, one anchor
+`// vein:roots` in `serve_site`'s provide), L-recurring-anchor, L-first-only, L-route-mail,
+L-worker-store, L-richtext-api and L-pattern-source (ledger, at merge). This branch builds them.
 
-1. The root must judge the password in `check_head`. The password is a credential
-   (`mailbox.ingress_password`), so `Site.Root` must reach a source of it (`vein.Secrets`, or a
-   service of the generator's holding it). `Site.Root`'s `needs` line has no anchor, and its
-   handler also needs `sql.Db` and `vein.storage.Blobs` (for `vein.mailbox.accept_then`), which
-   it does not name today.
-2. Whatever is added to `Site.Root`'s `needs` must then be provided by every `provide` that
-   provides `Site.Root`. `main.blood` can be reached (`// vein:layers`, `// vein:services`), but
-   the app's own tests cannot: `app/app_tests.blood` provides `Site.Root(test_config())` in 24
-   tests, none with a credential source, and has no anchor. Probe (scratch app from `vein new`
-   at 6ca50aa, outside the repository, own `BLOOD_DB`): adding `vein.Secrets` to the root's
-   `needs` makes `blood check` refuse 24 definitions of `app/app_tests.blood`, each
-   `missing_provider: layer Site.Root needs vein.Secrets, which nothing provides here`. So
-   `vein generate mailbox` would leave an app whose tests do not compile.
-3. The slot state for "at most two bodies at once" needs a field of the layer (no anchor
-   there), and giving a slot back where the upload route does it (`on_send`, `on_close`) needs
-   two more places with no anchor.
+## How it was built
 
-Recommended (proved by a probe in the same scratch app, `blood test`: 1 of 1): the relay is a
-process root of its own that wraps `Site.Root`. Blood 0.0.25 accepts a layer for
-`http.Exchange` that needs `http.Exchange`; provided after `Site.Root`, it is the server's
-exchange, answers its own route and hands every other call to `Site.Root` (`routes`,
-`check_head`, `handle`, `on_send`, `on_close`, the rest by default). The probe's wrapper had its
-own route with its own body plan, a `Shared<Mutex<..>>` field, `vein.Secrets` in its `needs`;
-through `http.TestServer` its route answered it, a cable stream still answered 404 from
-`Site.Root`, and a 100 MiB upload head with a forged token still answered 404 before its body.
-
-- `app/mailboxes.blood` (first `generate mailbox`) declares `pub layer MailRelay(config:
-  vein.web.Config): http.Exchange needs { http.Exchange, vein.Secrets, sql.Db,
-  vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.Log }` with the ten requirements of
-  addendum 2, its two slots in its own field, given back in `handle`, `on_send` and `on_close`
-  (requirement 3 in full), and an old slot taken back after two minutes.
-- `Site.Root` and the app's own tests do not change; the three root anchors are not needed.
-- One anchor instead: `main.blood`'s `serve_site` provide, written over lines by `vein new` from
-  0.6.0 with `// vein:roots` after `Site.Root(web), Site.Tick,` (contracts 23: the three
-  `app/site.blood` rows become one `main.blood` row). `generate mailbox` inserts `MailRelay(web),`
-  there; an app made before 0.6.0 gets one `skip` line saying where to add it.
-- The relay's tests (`app/mailboxes_tests.blood`) provide `MailRelay(test_config())` after
-  `Site.Root(test_config())`, with `vein.Secrets.Memory([...])`.
-
-The alternative that keeps W4-17's anchors in `Site.Root`: `vein new` writes the root's `needs`
-with `vein.Secrets, sql.Db, vein.storage.Blobs` always, a fourth anchor for a field, and
-`vein.Secrets.Memory([])` in each of the 24 test `provide`s; slots given back only in `handle`
-and by age unless two more anchors (`on_send`, `on_close`). More lines of `vein new` change, the
-example app's root changes, and requirement 3 is met less well.
-
-The `rich_text` kind (Step 4) does not depend on this and is not started.
-
-## Smaller points found while designing (my defaults on resume unless the lead rules otherwise)
-
-- `config/recurring.toml` has no anchor, so the nightly `MailboxSweep` task cannot be added.
-  Default: `vein new` writes `# vein:recurring` as the file's last line (`app/config_files.blood`
-  is in my file list; contracts 23 gains the row); an older app gets a `skip` line with the task.
-- A second mailbox, or a second model with a `rich_text` field, must not write the shared file,
-  the table's migration or the package again (`vein generate` refuses a second migration of the
-  same name). Default: the `vein` tool tells the generator (`mailbox(app, name, pattern, version,
-  database, first)`; `model`/`resource`/`scaffold` gain `rich_text_table: bool = false`), read
-  from whether `app/mailboxes.blood` and a `*_create_vein_rich_texts.blood` migration exist.
-  Contracts 22 text for the lead.
-- The job settles `failed` on `Malformed` before routing (addendum 2, requirement 6), so it
-  parses the entity once and routing reads it: `route_mail(inbound, entity)` (W4-17 wrote
-  `route_mail(inbound)`).
-- `run_job` cannot name `sql.Db` or `vein.storage.Blobs` (as for the reset job, 38c), so the
-  worker side is a service in `AppServices` whose layer opens the app's database itself (by
-  engine, as `PasswordResetMail` does) and `vein.storage.Blobs.Disk("storage")`, the store
-  `serve_site` uses; an app that moves its files elsewhere changes both.
-- API apps: `vein.richtext.write` needs `vein.storage.Blobs` and always reads and writes
-  `vein_attachments` (it detaches before it attaches), which an API app does not have. Default:
-  an API app's first `rich_text` migration also creates the storage tables, and the JSON
-  controller gives `write` a `vein.storage.Blobs.Memory` of its own (an API app stores no file,
-  so no embed is ever kept). Contracts 29 text for the lead.
-- Patterns are embedded in generated source as string literals; the generator accepts ASCII
-  letters, digits and `. _ + - * @` only, besides W4-14's limits, and a `*` on the domain side
-  only as the whole domain or a whole first label (`*@*.example.com`, never `*@*example.com`;
-  addendum 2, requirement 7).
+Each generated file was first written by hand in scratch apps outside the repository (from
+`vein new --vein-path <worktree>`, a Local source at a committed head, each with its own
+`BLOOD_DB`), made to pass `vein check` (lint 0) and `vein test`, mutation-checked there, and then
+transcribed into the generators. The built `vein` then regenerated the apps and the output was
+compared with the hand copies (only the line breaks of four provide lists, a blank line at the end
+of the relay tests and the migration versions differed). Scratch
+apps: a full SQLite app (mailbox, then a second mailbox, then a rich text scaffold and resource),
+a full PostgreSQL app with a mailbox (`vein check` only: no server), an app with the two 0.6.0
+anchors removed (the `skip` lines, its tests still pass), and an `--api` app with a rich text
+scaffold.
 
 ## Rulings
 
-Ruling: stop at the relay's place rather than add anchors or `needs` to `Site.Root` — W4-17 and
-contracts 23 fix the three anchors and the file list grants `app/site.blood` for them only; any
-working shape changes what `vein new` writes beyond them (impl-common: a seam that cannot work as
-written is a stop-and-report) — cost if wrong: one round trip.
+Ruling: the relay's route is `POST vein.mailbox.RELAY_PATH` with its own route id (`0x3A11`) and a
+body cap of 2^62 bytes on the route itself, not `mailbox.max_bytes` — with the route capped at
+`max_bytes` the server answered 413 to an announced length over it *before* `check_head` ran, so a
+caller without the password learned the limit (addendum 2, requirement 1, "nothing about size is
+told to an unauthenticated caller"); `check_head` instead requires a `Content-Length` (411
+without, chunked refused) of at most `max_bytes` (413) after the password, the server reads no
+more than the announced length, and `take_mail` checks the body's length again — cost if wrong: a
+relay route whose cap is the configured limit (one constant).
+
+Ruling: the host guard runs first on the relay's route, before the password: a request the guard
+would refuse or redirect is 403 with no `Location` (requirement 4 said where the guard would
+redirect; this puts the host check there too) — a relay that follows a redirect would send the
+password again, and a wrong host should learn nothing more — cost if wrong: one order swap.
+
+Ruling: two `Authorization` header lines are counted with `http.header_in` and `http.line_end_of`
+over the head (the scan `http.RequestMeta.from_request` uses for `traceparent`), never a parser of
+the generated app's own — cost if wrong: a third-party relay that splits the header in two is
+refused.
+
+Ruling: the relay re-runs its head checks in `handle` (`take_mail`) — the root's `check_head` is
+the server's to call; checking again costs nothing and covers a path that skips it — cost if
+wrong: a second `op=refused` line for a request that reached `handle` without `check_head`.
+
+Ruling: the relay's slots are given back in `handle`, `on_send` and `on_close`, and a slot older
+than two minutes is taken back by the next message (as the upload slots) — requirement 3 — cost
+if wrong: none.
+
+Ruling: the settings are read through `vein.Secrets` (`mailbox_config()`): `mailbox.max_bytes`
+(clamped to 1..100 MiB, `vein.storage.store`'s limit; `limits.max_bytes` follows it, so a message
+the relay takes in is one `Inbound.entity` parses) and `mailbox.retention_days` (at most 3,650); a
+value that is not a whole number is read as its default — `Settings` has no anchor, and
+`smtp_config` reads its settings the same way — cost if wrong: a typo in a setting is silent
+(documented in the generated comment).
+
+Ruling: the routing job is enqueued with `vein.job.Queue.Db` inside `sql.InTx(tx)`; an app with
+`queue.database` must switch it to `Queue.Outbox` (a plan note says so, as the reset job's does) —
+the queue's own database is not in reach of the root — cost if wrong: routing jobs wait in the
+app's database until the note is followed.
+
+Ruling: `deliver_mail` answers a message that is no longer stored (swept, or never there) by
+doing nothing; Malformed → `failed`; `Unrouted` → `unrouted`; a mailbox's failure, a store or
+database failure fail the job (retried); every settled state is logged with `op`, the row's `id`
+and the state only — requirement 6 — cost if wrong: none.
+
+Ruling: `MailboxSweep` logs `count` and `pending` (messages `pending` for more than an hour), at
+`Warn` when `pending > 0`; the count is one `COUNT(*)` statement in the generated app (SQLite
+exercised by the generated test; its PostgreSQL run is WP-3A-b's) — requirement 8 — cost if wrong:
+one statement.
+
+Ruling: the generated relay tests use a `RelayKeys` test layer (`Keys.Fixed` with a fresh
+`random` per call), as `vein.mailbox`'s own tests do — under `Keys.Fixed` two stores draw one
+blob key and the second delivery of a message failed `UniqueViolation` (500), so "three
+deliveries, one row, one job" could not be shown otherwise — cost if wrong: none (test-only).
+
+Ruling: a mailbox's `receive` needs `{ sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log }` and
+fails `{ vein.job.Error }`; `route_mail` fails `{ vein.job.Error, vein.mailbox.Error }` and ends
+`fail .Unrouted` — what the worker's layer provides; a failure retries the job — cost if wrong: a
+mailbox that needs keys or mail adds them to the layer.
+
+Ruling: a mailbox name may not be a type the app or `app/mailboxes.blood` declares (`MailRelay`,
+`Mailboxes`, `MailTask`, `Waiting`, `MessageId`, `RelayKeys`, `RelayLog`, `RelayLines`) — cost if
+wrong: none.
+
+Ruling: the mailbox's test file sends an address made from the pattern (`*` in the local part →
+`someone`; a domain `*` → `example.com`; a first label `*` → `mail`); the "unrouted" test sends
+`X-Original-To: (none)`, which gives no address, so it stays true whatever mailboxes an app adds
+(a catch-all `*@*` included) — cost if wrong: none.
+
+Ruling: a second mailbox writes its file and its test file (two files) and one arm — "one file"
+in L-first-only read as "no shared file"; the test file is the mailbox's own proof that it is
+reached — cost if wrong: one file fewer.
+
+Ruling: `vein generate mailbox` is refused in an `--api` app (exit 1): it has no `Site.Root` to
+wrap — cost if wrong: none.
+
+Ruling: `model` gains `api_only: bool = false` before `rich_text_table` (an API app's first rich
+text migration also creates the storage tables, and `model` could not tell otherwise), and
+`rich_text_table` is `RichTextTable = .Absent` (`Absent | Present`), not a `bool` — `blood lint`
+refuses a public function with two `bool` parameters (`bool_param_flag`), and gate 2 is 0
+findings — cost if wrong: one enum in contracts 22.
+
+Ruling: a `rich_text` field may not be optional (`?`), may not be named after a companion the
+model has (`create`, `patch`, `destroy`, `require`, `find`, `c`, `pk` and the rest of
+`rich_text_taken_names`), and may not meet a column named `<field>_html` — its accessor
+`<Type>.<field>` and the API's `<field>_html` would clash — cost if wrong: none.
+
+Ruling: the form sends the rich text as `<Type>Text` under the model's own key (`post[body]`),
+read with a second `vein.web.params_at`; the draft keeps its columns only (`vein.record.Draft`
+inserts every field it has) — cost if wrong: the form is parsed twice per request (documented by
+`params`).
+
+Ruling: the row and its rich text are written in one transaction by model companions
+(`<Type>.create_with`, `<Type>.patch_with`, and `destroy` with `vein.richtext.remove`), which the
+HTML and JSON controllers call — W4-25's "in `create` and `update` inside the row's transaction";
+companions let both controllers share it — cost if wrong: none.
+
+Ruling: markup over `vein.richtext`'s limits is `Invalid` on its field (`errors.invalid`), so the
+form shows it again with 422; a store failure is `Database(Internal)` — cost if wrong: none.
+
+Ruling: a full app's JSON resource with rich text uses the app's own store (`vein.storage.Blobs`
+in its layer's needs); only an API app gives `write` a `Blobs.Memory` of its own — a full app has
+a store, and its embeds are its files — cost if wrong: none.
+
+## Upstream symbols named and not in `tools/vein-upstream/symbols.blood`
+
+`http.header_in`, `http.line_end_of`, `http.PullStep`, the ops `http.Exchange.pull`,
+`pipe_chunk`, `on_upgrade`, `on_send`, `on_close` (the service is listed), the field
+`http.Request.rx`, and the test layer `std.sys.Env.Test` (in `apps/vein` tests). Users: the
+generated `app/mailboxes.blood` (written by `vein.gen`) and `apps/vein`.
