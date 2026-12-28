@@ -5,7 +5,23 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
 
 ## Rulings
 
-### Step 1 (W4-36, the policy header)
+### Fix round 1
+
+- Ruling L-csp-hash (lead, replaces W4-36 and the rulings 43a-nonce-meta and 43a-style-src
+  below): no `csp-nonce` meta (`csrf_meta_tags` is 0.5.0's again, byte for byte bar its doc
+  comment); the default policy is `default-src 'self'; script-src 'self' 'nonce-{nonce}';
+  style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'`. The
+  hash is of `vein.web.TURBO_PROGRESS_BAR_CSS`, the text Turbo 8.0.23's `ProgressBar.defaultCSS`
+  evaluates to (the `unindent` template, `animationDuration` 300, 300 / 2 = 150; 13 lines and a
+  final newline). Derived by hand from the vendored file, then hashed with `openssl dgst -sha256
+  -binary | base64` and by the test with `std.crypto.sha256`: both give the security reviewer's
+  value. `tools/vein-check/scripts_tests.blood` evaluates the template from the vendored file and
+  holds the constant's text (read from `config.blood`) to it. Why the nonce had to go: Turbo's
+  `activateScriptElement` puts `getCspNonce()` on every `<script>` of markup it inserts.
+- Ruling 43a-turbo-css-pub: `TURBO_PROGRESS_BAR_CSS` is `pub` in `vein.web` (contracts 12 text
+  for the lead), so an app that writes its own policy can hash it too.
+
+### Step 1 (W4-36, the policy header; replaced by L-csp-hash in fix round 1)
 
 - Ruling 43a-nonce-meta: `csrf_meta_tags` writes the `csrf-param`/`csrf-token` pair when the page
   has a token and `<meta name="csp-nonce">` when it has a nonce, independently; a page with neither
