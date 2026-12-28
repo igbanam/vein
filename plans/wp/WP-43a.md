@@ -97,3 +97,11 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   `syntax_error` on 0.0.22 and 0.0.23 in both positions, which was not true of `is` on 0.0.23.
   — cost if wrong: a generator accepts a name that does not compile; the scratch apps' `vein ci`
   with a scaffold field `try` and `provide` is the end-to-end proof (report).
+- Ruling 43a-import-anchors: `config/importmap.toml` ends with `# vein:pins` (after
+  `"channels/consumer"`), and `assets/application.js` has `// vein:imports` right after `import
+  "vein/upload"`. `vein generate channel` adds the pin and the import there as optional edits,
+  so an app made before 0.6.0 gets two `skip` lines naming the exact lines to add; its notes now
+  say only that the module is imported on every page. The page module's header comment says
+  where it was pinned and imported — why: STATUS WP-43 H10 — cost if wrong: every page of an app
+  with a channel loads the channel's module (it did once the developer followed the old notes).
+  The example's two files are listed as not having the anchors yet (missing 1 each).
