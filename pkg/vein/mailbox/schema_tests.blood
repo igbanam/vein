@@ -1,0 +1,88 @@
+namespace vein.mailbox
+
+// The table's statements per dialect, and the unique key on a real engine (`sql.sqlite.Memory`).
+
+/// `text` without the indent its lines carry in the source.
+priv fn flat(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let kept = line.trim()
+        if !kept.is_empty() { out.push(kept) }
+    }
+    out
+}
+
+test "the mailbox table's SQLite statements are the recorded ones" {
+    assert flat(schema_sql(.Sqlite)) == [
+        "CREATE TABLE vein_inbound_messages (",
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,",
+        "message_id TEXT NOT NULL,",
+        "checksum TEXT NOT NULL,",
+        "blob_id INTEGER NOT NULL REFERENCES vein_blobs (id),",
+        "state TEXT NOT NULL,",
+        "received_at INTEGER NOT NULL,",
+        "settled_at INTEGER NULL,",
+        "UNIQUE (message_id, checksum)",
+        ");",
+        "CREATE INDEX vein_inbound_messages_settled ON vein_inbound_messages (settled_at);",
+    ]
+}
+
+test "the mailbox table's PostgreSQL statements are the recorded ones" {
+    assert flat(schema_sql(.Postgres)) == [
+        "CREATE TABLE vein_inbound_messages (",
+        "id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,",
+        "message_id TEXT NOT NULL,",
+        "checksum TEXT NOT NULL,",
+        "blob_id BIGINT NOT NULL REFERENCES vein_blobs (id),",
+        "state TEXT NOT NULL,",
+        "received_at BIGINT NOT NULL,",
+        "settled_at BIGINT NULL,",
+        "UNIQUE (message_id, checksum)",
+        ");",
+        "CREATE INDEX vein_inbound_messages_settled ON vein_inbound_messages (settled_at);",
+    ]
+}
+
+/// Makes the storage tables and the mailbox table, in the order a generated migration does.
+priv fn tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(vein.storage.schema_sql(.Sqlite))?
+    sql.exec_script(schema_sql(.Sqlite))?
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM $table", [])?
+}
+
+/// A blob row for a message row to name.
+priv fn a_blob() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ('k', 'f', 't', 1, 'c', 0) RETURNING id", [])?
+}
+
+/// Inserts a message row by hand, as a second writer would.
+priv fn a_row(message_id: str, checksum: str, blob_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO vein_inbound_messages (message_id, checksum, blob_id, state, received_at) VALUES ($message_id, $checksum, $blob_id, 'pending', 0)".exec()?
+}
+
+test "a second row with the same message id and checksum is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        let blob = a_blob()?
+        a_row("<m1@example.com>", "c1", blob)?
+        assert (try a_row("<m1@example.com>", "c1", blob)) is .Err(.UniqueViolation)
+    }
+}
+
+test "the same message id with another checksum is a second row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        let blob = a_blob()?
+        a_row("<m1@example.com>", "c1", blob)?
+        a_row("<m1@example.com>", "c2", blob)?
+        assert count("vein_inbound_messages")? == 2
+    }
+}
+
+test "any dialect but PostgreSQL gets the SQLite statements" {
+    assert schema_sql(.Mysql) == schema_sql(.Sqlite)
+}

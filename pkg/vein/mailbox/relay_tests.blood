@@ -1,0 +1,294 @@
+namespace vein.mailbox
+
+// The relay's password check and the answers a relay gets (contracts 28; W4-8, W4-9).
+
+/// A configuration whose relay password is `password`.
+priv fn with_password(password: str) -> Config {
+    Config { ingress_password: std.Redacted.new(password.clone()) }
+}
+
+/// `Basic` and the base64 of `user:password`.
+priv fn basic(user: str, password: str) -> str {
+    let token = std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)
+    "Basic $token"
+}
+
+test "the right password passes" {
+    assert authorized(.Some(basic("relay", "s3cret-s3cret")), with_password("s3cret-s3cret"))
+}
+
+test "a wrong password is refused" {
+    assert !authorized(.Some(basic("relay", "s3cret-s3creT")), with_password("s3cret-s3cret"))
+}
+
+test "a password one byte short is refused" {
+    assert !authorized(.Some(basic("relay", "s3cret-s3cre")), with_password("s3cret-s3cret"))
+}
+
+test "a password one byte long is refused" {
+    assert !authorized(.Some(basic("relay", "s3cret-s3crett")), with_password("s3cret-s3cret"))
+}
+
+test "another user is refused" {
+    assert !authorized(.Some(basic("admin", "s3cret-s3cret")), with_password("s3cret-s3cret"))
+}
+
+test "a scheme other than Basic is refused" {
+    let token = std.enc.base64_str(std.bytes.of_str("relay:s3cret-s3cret"), .Standard)
+    assert !authorized(.Some("Bearer $token"), with_password("s3cret-s3cret"))
+}
+
+test "a scheme as long as Basic is refused" {
+    let token = std.enc.base64_str(std.bytes.of_str("relay:s3cret-s3cret"), .Standard)
+    assert !authorized(.Some("Token $token"), with_password("s3cret-s3cret"))
+}
+
+test "Basic with no space before the credentials is refused" {
+    let token = std.enc.base64_str(std.bytes.of_str("relay:s3cret-s3cret"), .Standard)
+    assert !authorized(.Some("Basic$token"), with_password("s3cret-s3cret"))
+}
+
+test "the scheme is read without regard to case" {
+    let token = std.enc.base64_str(std.bytes.of_str("relay:s3cret-s3cret"), .Standard)
+    assert authorized(.Some("bAsIc $token"), with_password("s3cret-s3cret"))
+}
+
+test "base64 that does not decode is refused" {
+    assert !authorized(.Some("Basic !!!not-base64!!!"), with_password("s3cret-s3cret"))
+}
+
+test "credentials with no colon are refused" {
+    let token = std.enc.base64_str(std.bytes.of_str("relays3cret-s3cret"), .Standard)
+    assert !authorized(.Some("Basic $token"), with_password("s3cret-s3cret"))
+}
+
+test "a password may hold a colon" {
+    assert authorized(.Some(basic("relay", "a:b:c")), with_password("a:b:c"))
+}
+
+test "no header is refused" {
+    assert !authorized(.None, with_password("s3cret-s3cret"))
+}
+
+test "an empty header is refused" {
+    assert !authorized(.Some(""), with_password("s3cret-s3cret"))
+}
+
+/// A header of exactly `len` bytes that carries the right password: spaces pad the gap between
+/// the scheme and the credentials.
+priv fn padded(len: u64) -> str {
+    let token = std.enc.base64_str(std.bytes.of_str("relay:s3cret-s3cret"), .Standard)
+    let out = std.bytes.Bytes.new()
+    out.push_str("Basic ")
+    while out.len() + token.len() < len { out.push_byte(' ') }
+    out.push_str(token)
+    out.to_str() ?? ""
+}
+
+test "a header of 1,024 bytes with the right password passes" {
+    assert authorized(.Some(padded(1_024)), with_password("s3cret-s3cret"))
+}
+
+test "a header of 1,025 bytes is refused though its password is right" {
+    assert !authorized(.Some(padded(1_025)), with_password("s3cret-s3cret"))
+}
+
+/// A password of `n` bytes.
+priv fn long_password(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_byte('p') }
+    out.to_str() ?? ""
+}
+
+test "a password of 756 bytes still passes: its header is 1,022 bytes" {
+    assert authorized(.Some(basic("relay", long_password(756))), with_password(long_password(756)))
+}
+
+test "a configured password of 757 bytes refuses the right password: its header passes 1,024 bytes" {
+    assert !authorized(.Some(basic("relay", long_password(757))), with_password(long_password(757)))
+}
+
+// The comparison itself cannot be timed by a test, and no test double can stand in for it, so
+// the source is read: both the user and the password go through `vein.crypto.secure_eq`, and
+// both are compared before either answer is used. Run from the repository's root, as every
+// gate is.
+
+/// The text of `authorized`, from its `pub fn` line to the brace that closes it.
+priv fn authorized_source() -> str needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read("pkg/vein/mailbox/relay.blood")
+    let text = std.text.from_utf8_lossy((read ?? []).view_of())
+    let body = ""
+    let inside = false
+    for line in text.split("\n") {
+        if line.starts_with("pub fn authorized(") { inside = true }
+        if inside {
+            body.push(line)
+            body.push("\n")
+            if line == "}" { return body }
+        }
+    }
+    body
+}
+
+test "the source of authorized is found" {
+    provide { std.sys.Host } {
+        assert authorized_source().starts_with("pub fn authorized(authorization: Option<str>, config: Config) -> bool {")
+    }
+}
+
+test "authorized compares the user through vein.crypto.secure_eq" {
+    provide { std.sys.Host } {
+        assert authorized_source().contains("    let user_ok = vein.crypto.secure_eq(user, ")
+    }
+}
+
+test "authorized compares the password through vein.crypto.secure_eq" {
+    provide { std.sys.Host } {
+        assert authorized_source().contains("    let password_ok = vein.crypto.secure_eq(password, ")
+    }
+}
+
+test "authorized makes both comparisons before it answers with either" {
+    provide { std.sys.Host } {
+        assert authorized_source().ends_with("    user_ok && password_ok\n}\n")
+    }
+}
+
+test "authorized compares nothing with ==" {
+    // The only `==` an early exit could hide in: the one comparison left is `!=` on the colon.
+    provide { std.sys.Host } {
+        assert !authorized_source().contains(" == ")
+    }
+}
+
+test "an empty configured password refuses the empty password" {
+    assert !authorized(.Some(basic("relay", "")), with_password(""))
+}
+
+test "the default configuration refuses every request" {
+    assert !authorized(.Some(basic("relay", "")), Config {})
+}
+
+test "a megabyte of header is refused" {
+    let big = std.bytes.Bytes.new()
+    big.push_str("Basic ")
+    for _ in 0..1_048_576 { big.push_byte('A') }
+    assert !authorized(.Some(big.to_str() ?? ""), with_password("s3cret-s3cret"))
+}
+
+/// A piece of an `Authorization` header, or raw text.
+priv fn draw_authorization(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 8)
+    for _ in 0..n {
+        let k = t.pick(10)
+        if k == 0 { out.push("Basic ") }
+        else if k == 1 { out.push("basic") }
+        else if k == 2 { out.push(" ") }
+        else if k == 3 { out.push("cmVsYXk6") }
+        else if k == 4 { out.push("=") }
+        else if k == 5 { out.push(std.enc.base64_str(t.bytes(24), .Standard)) }
+        else if k == 6 { out.push(":") }
+        else if k == 7 { out.push(t.utf8(12)) }
+        else { out.push(t.ascii(200)) }
+    }
+    out
+}
+
+test "fuzz: any Authorization header is judged without a trap" (seed: u64, mut t: std.Tape) {
+    let header = draw_authorization(mut t)
+    let password = t.ascii(40)
+    let passed = authorized(.Some(header.clone()), with_password(password))
+    // Only the one header that names the user and the password may pass.
+    assert !passed || (!password.is_empty() && header.len() <= 1_024)
+}
+
+test "fuzz: the right credentials pass whatever the password holds" (seed: u64, mut t: std.Tape) {
+    let password = t.ascii(40)
+    t.assume(!password.is_empty())
+    assert authorized(.Some(basic("relay", password)), with_password(password))
+}
+
+// The answers (W4-9): one assert a status.
+
+test "an unauthorized relay is answered 401" {
+    assert refusal(.Unauthorized).status == 401
+}
+
+test "the 401 names the Basic realm vein.mailbox" {
+    assert refusal(.Unauthorized).header("WWW-Authenticate") == .Some("Basic realm=\"vein.mailbox\"")
+}
+
+test "a message that is too large is answered 413" {
+    assert refusal(.TooLarge).status == 413
+}
+
+test "a malformed message is answered 422" {
+    assert refusal(.Malformed(.BadHeader)).status == 422
+}
+
+test "a storage failure is answered 500" {
+    assert refusal(.Storage(.Io)).status == 500
+}
+
+test "a database failure is answered 500" {
+    assert refusal(.Database(.Busy)).status == 500
+}
+
+test "an unrouted message is answered 500" {
+    assert refusal(.Unrouted).status == 500
+}
+
+test "a missing message is answered 500" {
+    assert refusal(.NotFound).status == 500
+}
+
+test "only the 401 carries a challenge" {
+    assert refusal(.TooLarge).header("WWW-Authenticate") == .None
+}
+
+// The refused-password record (ruling L-refused-log).
+
+/// Keeps every log record as one line: level, target, message, then `key=value` fields.
+priv shareable service Lines {
+    fn lines() -> Vec<str>
+}
+
+priv layer KeptLog: std.Log, Lines {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+test "a refused password is one Warn record on vein.mailbox with op=refused and no other field" {
+    provide { KeptLog } {
+        note_refused()
+        assert Lines.lines() == ["Level.Warn vein.mailbox relay refused op=refused"]
+    }
+}

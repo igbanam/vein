@@ -1,0 +1,190 @@
+namespace vein.mailbox
+
+// The log target `vein.mailbox` (contracts 24, W4-16): which records are written, and that none
+// holds anything of the message.
+
+test "a new message is one Info record: op, id, state and bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables()?
+        let _ = accept(fixture())?
+        assert Lines.lines() == ["Level.Info vein.mailbox message stored op=accept id=1 state=pending bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a known message is one Info record with op=known and its state" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Delivered)?
+        let lines = provide { KeptLog } {
+            let _ = accept(fixture())?
+            Lines.lines()
+        }
+        assert lines == ["Level.Info vein.mailbox message already stored op=known id=1 state=delivered bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a message that is too large is one Info record with op=too_large and its size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables()?
+        let _ = try accept(fixture(), Config { max_bytes: 10 })
+        assert Lines.lines() == ["Level.Info vein.mailbox message refused op=too_large bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a malformed message is one Info record with op=malformed and its size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables()?
+        let _ = try accept(std.bytes.of_str("no colon here\r\n\r\nbody"))
+        assert Lines.lines() == ["Level.Info vein.mailbox message refused op=malformed bytes=21"]
+    }
+}
+
+test "a spare blob that cannot be removed is one Warn record with op=purge" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, true), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        let lines = provide { KeptLog } {
+            let _ = accept(fixture())?
+            Lines.lines()
+        }
+        assert lines == [
+            "Level.Warn vein.mailbox spare blob not removed op=purge id=1",
+            "Level.Info vein.mailbox message already stored op=known id=1 state=pending bytes=${FIXTURE.len()}",
+        ]
+    }
+}
+
+test "a failure to store writes no record" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(true, false), KeptLog } {
+        tables()?
+        let _ = try accept(fixture())
+        assert Lines.lines().is_empty()
+    }
+}
+
+/// Every record written while the fixture is taken in, taken in again, refused for its size,
+/// refused for its headers and refused for its password.
+priv fn every_line() -> Vec<str>
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log, Lines }
+{
+    let _ = try tables()
+    let _ = try accept(fixture())
+    let _ = try accept(fixture())
+    let _ = try accept(fixture(), Config { max_bytes: 10 })
+    let _ = try accept(fixture(), Config { limits: vein.mime.Limits { max_header_bytes: 40 } })
+    if !authorized(.Some("Basic Z3JhY2VAc2VuZGVyLmV4YW1wbGU6aHVudGVyMg=="), Config {}) { note_refused() }
+    Lines.lines()
+}
+
+/// Whether no record of the fixture's life holds `needle`.
+priv fn is_kept_out(needle: str) -> bool
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log, Lines }
+{
+    !any_holds(every_line(), needle)
+}
+
+test "the fixture's life writes five records" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert every_line().len() == 5
+    }
+}
+
+test "the needle search finds what a record does hold" {
+    assert any_holds(["Level.Info vein.mailbox message stored op=accept"], "OP=ACCEPT")
+}
+
+/// Whether any of `lines` holds `needle`, in any letter case.
+priv fn any_holds(lines: [str], needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle)
+    for line in lines {
+        if std.text.ascii_lower_str(line).contains(want) { return true }
+    }
+    false
+}
+
+test "no record holds the message id" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("fixture-7f3a")
+    }
+}
+
+test "no record holds the sender's address" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("grace@sender.example")
+    }
+}
+
+test "no record holds the sender's name" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("Hopper")
+    }
+}
+
+test "no record holds a recipient's address" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("app.example")
+    }
+}
+
+test "no record holds the subject" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("Quarterly")
+    }
+}
+
+test "no record holds the body" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("Please find")
+    }
+}
+
+test "no record holds the checksum" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out(checksum_of(fixture()))
+    }
+}
+
+test "no record holds the refused credentials" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("Z3JhY2VA")
+    }
+}
+
+test "no record holds the refused password" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        assert is_kept_out("hunter2")
+    }
+}
+
+test "every record is on the target vein.mailbox" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        let elsewhere: Vec<str> = []
+        for line in every_line() {
+            if !(line.starts_with("Level.Info vein.mailbox ") || line.starts_with("Level.Warn vein.mailbox ")) { elsewhere.push(line.clone()) }
+        }
+        assert elsewhere == []
+    }
+}
+
+/// The field names of one line (`key=value` after the message).
+priv fn keys_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.split(" ") {
+        let parts = word.split("=")
+        if parts.len() == 2 { out.push(parts.get_cloned(0) ?? "") }
+    }
+    out
+}
+
+test "every field is one of op, id, state, bytes and count" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        let other: Vec<str> = []
+        for line in every_line() {
+            for k in keys_of(line) {
+                if !(k == "op" || k == "id" || k == "state" || k == "bytes" || k == "count") { other.push(k.clone()) }
+            }
+        }
+        assert other == []
+    }
+}
