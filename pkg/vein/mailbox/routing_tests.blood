@@ -1,0 +1,197 @@
+namespace vein.mailbox
+
+// Recipient patterns (contracts 28, W4-14): a table, the limits, and the matcher's cost.
+
+priv struct PatternRow {
+    priv pattern: str
+    priv email: str
+    priv want: bool
+}
+
+priv fn row(pattern: str, email: str, want: bool) -> PatternRow {
+    PatternRow { pattern: pattern.clone(), email: email.clone(), want }
+}
+
+priv fn pattern_rows() -> Vec<PatternRow> {
+    [
+        row("support@example.com", "support@example.com", true),
+        row("support@example.com", "SUPPORT@Example.COM", true),
+        row("SUPPORT@Example.COM", "support@example.com", true),
+        row("support@example.com", "support@example.org", false),
+        row("support@example.com", "supports@example.com", false),
+        row("support@example.com", "support@example.com.evil.test", false),
+        row("support@example.com", "x.support@example.com", false),
+        row("reply+*@example.com", "reply+42@example.com", true),
+        row("reply+*@example.com", "reply+@example.com", true),
+        row("reply+*@example.com", "reply@example.com", false),
+        row("reply+*@example.com", "reply+42@example.org", false),
+        row("*@support.example.com", "anyone@support.example.com", true),
+        row("*@support.example.com", "anyone@example.com", false),
+        row("*@support.example.com", "anyone@evil.test/support.example.com", false),
+        row("*@*", "anyone@anywhere.test", true),
+        row("*@*.example.com", "a@eu.example.com", true),
+        row("*@*.example.com", "a@example.com", false),
+        row("a*c@example.com", "abc@example.com", true),
+        row("a*c@example.com", "ac@example.com", true),
+        row("a*c@example.com", "ab@example.com", false),
+        row("a*a@example.com", "a@example.com", false),
+        row("a*b*c@example.com", "a1b2c@example.com", true),
+        row("a*b*c@example.com", "a1c2b@example.com", false),
+        row("a*b*c@example.com", "abbc@example.com", true),
+        row("**@example.com", "anyone@example.com", true),
+        // A star never crosses the `@`.
+        row("a*example.com", "a@example.com", false),
+        row("*", "a@example.com", false),
+        row("a@*@example.com", "a@b@example.com", false),
+        row("*@*@*", "a@example.com", false),
+        row("*+*@*", "a+b@example.com", false),
+        row("@example.com", "@example.com", false),
+        row("support@", "support@", false),
+        row("", "a@example.com", false),
+    ]
+}
+
+/// One address with this email.
+priv fn to(email: str) -> Vec<vein.mail.Address> {
+    [vein.mail.Address { email: email.clone() }]
+}
+
+test "every row of the pattern table is judged as written" {
+    // The rows judged otherwise, so a failure names them.
+    let wrong: Vec<str> = []
+    for r in pattern_rows() {
+        if is_for(to(r.email), r.pattern) != r.want { wrong.push("${r.pattern} on ${r.email}") }
+    }
+    assert wrong == []
+}
+
+test "one matching recipient among several is enough" {
+    let all: Vec<vein.mail.Address> = [
+        vein.mail.Address { email: "a@example.com" },
+        vein.mail.Address { email: "support@example.com", name: "Support" },
+    ]
+    assert is_for(all, "support@example.com")
+}
+
+test "no recipients match nothing" {
+    assert !is_for([], "*@*")
+}
+
+test "a pattern with three stars matches nothing" {
+    assert !is_for(to("a@example.com"), "*a*@*")
+}
+
+/// A pattern of `len` bytes, `a…a@example.com`, and the address it would match.
+priv fn long_pattern(len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    while out.len() + 12 < len { out.push_byte('a') }
+    out.push_str("@example.com")
+    out.to_str() ?? ""
+}
+
+test "a pattern of 320 bytes matches its address" {
+    assert is_for(to(long_pattern(320)), long_pattern(320))
+}
+
+test "a pattern of 321 bytes matches nothing" {
+    assert !is_for(to(long_pattern(321)), long_pattern(321))
+}
+
+test "a pattern of 321 bytes matches nothing, though its star would take an address of 320" {
+    assert !is_for(to(long_pattern(320)), "*${long_pattern(320)}")
+}
+
+test "a pattern of 320 bytes with a star matches an address of 319" {
+    assert is_for(to(long_pattern(319)), "*${long_pattern(319)}")
+}
+
+test "an address longer than 320 bytes matches nothing" {
+    assert !is_for(to(long_pattern(321)), "*@example.com")
+}
+
+test "a megabyte of address is refused before it is read" {
+    let big = std.bytes.Bytes.new()
+    for _ in 0..1_048_576 { big.push_byte('a') }
+    big.push_str("@example.com")
+    assert !is_for(to(big.to_str() ?? ""), "*@example.com")
+}
+
+test "the worst pattern for a naive search stays linear" {
+    // `*aaa…ab*@x` against `aaa…a`: a naive search restarts at every byte.
+    let pattern = std.bytes.Bytes.new()
+    pattern.push_byte('*')
+    for _ in 0..150 { pattern.push_byte('a') }
+    pattern.push_str("b*@x")
+    let email = std.bytes.Bytes.new()
+    for _ in 0..300 { email.push_byte('a') }
+    email.push_str("@x")
+    let steps: u64 = 0
+    let _ = matches_address(std.bytes.of_str(pattern.to_str() ?? ""), std.bytes.of_str(email.to_str() ?? ""), mut steps)
+    assert steps <= 4 * (pattern.len() + email.len()) + 16
+}
+
+/// A piece of a pattern or of an address.
+priv fn draw_side(mut t: std.Tape, stars: bool) -> str {
+    let out = ""
+    let n = t.uint_span(0, 6)
+    for _ in 0..n {
+        let k = t.pick(8)
+        if k == 0 && stars { out.push("*") }
+        else if k == 1 { out.push("a") }
+        else if k == 2 { out.push("A") }
+        else if k == 3 { out.push("ab") }
+        else if k == 4 { out.push("@") }
+        else if k == 5 { out.push(t.utf8(6)) }
+        else { out.push(t.ascii(8)) }
+    }
+    out
+}
+
+/// The plain meaning of a pattern side over lower-cased bytes, by trying every split: the
+/// reference the linear matcher is held to. Exponential, so only for short inputs.
+priv fn slow_match(pattern: [u8], p: u64, text: [u8], i: u64) -> bool {
+    if p >= pattern.len() { return i >= text.len() }
+    if pattern[p] == '*' {
+        let j = i
+        loop {
+            if slow_match(pattern, p + 1, text, j) { return true }
+            if j >= text.len() { return false }
+            j += 1
+        }
+    }
+    if i >= text.len() || text[i] != pattern[p] { return false }
+    slow_match(pattern, p + 1, text, i + 1)
+}
+
+priv fn lower(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push(std.text.ascii_lower(text.byte(i))) }
+    out
+}
+
+test "fuzz: one side of a pattern matches as the plain meaning of its stars says" (seed: u64, mut t: std.Tape) {
+    let pattern = lower(draw_side(mut t, true))
+    let text = lower(draw_side(mut t, false))
+    let stars: u64 = 0
+    for c in pattern { if c == '*' { stars += 1 } }
+    t.assume(stars <= 2)
+    let steps: u64 = 0
+    assert matches_side(pattern.view_of(), text.view_of(), mut steps) == slow_match(pattern.view_of(), 0, text.view_of(), 0)
+}
+
+test "fuzz: any pattern and address are matched in time linear in their length" (seed: u64, mut t: std.Tape) {
+    let pattern = draw_side(mut t, true)
+    let email = draw_side(mut t, false)
+    let steps: u64 = 0
+    let _ = matches_address(std.bytes.of_str(pattern), std.bytes.of_str(email), mut steps)
+    assert steps <= 4 * (pattern.len() + email.len()) + 16
+}
+
+test "fuzz: any pattern and recipients are judged without a trap" (seed: u64, mut t: std.Tape) {
+    let pattern = draw_side(mut t, true)
+    let all: Vec<vein.mail.Address> = []
+    let n = t.uint_span(0, 4)
+    for _ in 0..n { all.push(vein.mail.Address { email: draw_side(mut t, false), name: t.utf8(8) }) }
+    // Nothing matches a pattern with no `@`, and nobody is matched when nobody is named.
+    assert !is_for(all, pattern) || (pattern.contains("@") && n > 0)
+}

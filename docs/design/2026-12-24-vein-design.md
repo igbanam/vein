@@ -1107,15 +1107,21 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
     message stored before), 401, 413, 415, 422 for a message that does not parse, 500, and 503
     with `Retry-After` when two bodies are already being taken in. A 4xx tells a relay to bounce,
     a 5xx to try again.
-  - `accept` stores the bytes as a blob, records a row of `vein_inbound_messages` (`pending`,
-    unique on the message id and the bytes' checksum) and attaches the blob to it; a message
-    delivered again answers as stored and is neither stored nor routed twice. The app enqueues
-    its routing job in the same transaction as the row (section 10.2).
+  - `accept_then` stores the bytes as a blob, records a row of `vein_inbound_messages`
+    (`pending`, unique on the message id and the bytes' checksum) and attaches the blob to it; a
+    message delivered again answers as stored and is neither stored nor routed twice. The package
+    owns the write transaction, and the app enqueues its routing job inside it, in `then`, so the
+    message and its job are kept together or not at all; when nothing was kept the bytes are
+    removed again (section 10.2; rulings L-accept-then, L-commit-unknown).
   - The job loads the message, parses it and calls the app's generated `route_mail`, whose arms
-    ask `is_for(recipients, "local@domain")` in order; `*` matches within its side of the `@`,
-    and there are no regular expressions. The outcome is settled on the row (`delivered`,
-    `unrouted`, `failed`); a nightly sweep deletes settled messages older than the retention (30
-    days by default) with their bytes (section 10.3).
+    ask `is_for(routing_recipients(entity), "local@domain")` in order; `*` matches within its
+    side of the `@`, and there are no regular expressions. Routing reads the relay's envelope
+    recipient (the first `X-Original-To`) or nothing: `To` and `Cc` route only a message with no
+    `X-Original-To` at all, since the sender writes them (rulings L-routing, L-routing-closed).
+    The outcome is settled on the row (`delivered`, `unrouted`, `failed`; `settle` answers
+    whether the row changed); a nightly sweep deletes settled messages older than the retention
+    (30 days by default) with their bytes, but keeps a blob something else is attached to
+    (section 10.3; ruling L-sweep-shared).
   - `vein generate mailbox <Name> <pattern>` adds all of it to an app; `vein new` adds none.
   - Nothing from a message (an address, the subject, the message id) appears in an error value or
     a log line.
@@ -1256,14 +1262,19 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
     256 levels) is refused.
   - A stored file is embedded as `<vein-embed ref="R"></vein-embed>`, where `R` is the blob's id
     signed under the purpose `vein.richtext.embed`, with no expiry. On write an embed whose
-    reference does not verify or whose blob is gone is dropped, at most 64 are kept, and the
-    blobs attached to the content are made exactly the embeds kept, so the storage clean-up
-    keeps embedded files and removes replaced ones.
+    reference does not verify or whose blob is gone is dropped, and the blobs attached to the
+    content are made exactly the embeds kept, so the storage clean-up keeps embedded files and
+    removes replaced ones. A file is embedded once, while it is attached to nothing: a blob
+    already attached elsewhere (another content, a record, a mailbox message) is dropped like a
+    forged reference, so a reference copied out of one body embeds nothing in another (ruling
+    L-embed-owner). A content keeps at most 64 files and 256 embed elements; more elements
+    refuse the write (ruling L-embed-cap).
   - `render` sanitises the body again and writes each embed through the `vein.html` gate as a
     figure: an image for PNG, JPEG, GIF and WebP, a link for any other type, with a signed path
-    that lasts `embed_ttl` (one hour). A render writes nothing and makes no variant; an embed
-    whose blob is gone renders nothing. `to_text` gives plain text, with `[file name]` for an
-    embed.
+    that lasts `embed_ttl` (one hour). No reference stands on a rendered page: no `vein-embed`
+    element and no `ref` attribute is written (ruling L-ref-attr). A render writes nothing and
+    makes no variant; an embed whose blob is gone renders nothing. `to_text` gives plain text,
+    with `[file name]` for an embed, and needs what `render` needs (ruling L-to-text).
   - `vein.dom` gains `sanitize_embeds` and `plain_text` for it (contracts 7): its tree walk is
     private, and a second sanitiser in `vein.richtext` would be a weaker one.
   - In an app it is a field kind, `rich_text`, for `vein generate model`, `scaffold` and

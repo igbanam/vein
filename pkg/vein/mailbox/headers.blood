@@ -3,35 +3,338 @@ namespace vein.mailbox
 // What an app's mailbox reads from a parsed message (contracts 28, ruling W4-13). Every value
 // comes from the message, so it is untrusted: each reader is bounded and none traps. An app that
 // needs another header walks `entity.headers`.
+//
+// `vein.mime` parsed the header block (its lines are unfolded, its size is under
+// `Limits.max_header_bytes`); what is read here is the text of single header values. Every read
+// is `byte_of` (0 past the end) or `part_of` (clamped), every loop moves forward by at least one
+// byte, and every builder grows one buffer, so each reader is linear in the values it reads.
+//
+// Structure first, decoding second: an address list is split and each address parsed by
+// `vein.mail.Address.parse` as it was sent; only then is the display name's encoded text
+// decoded. An encoded word can therefore never add an address, a comma or an angle bracket.
 
-/// The first address of the `From` header, or `.None` when it is missing or
-/// `vein.mail.Address.parse` refuses it. Encoded words are decoded.
-// pending: WP-40
+/// The most addresses `recipients` answers.
+priv const RECIPIENTS_MAX: u64 = 100
+
+/// The longest text of one address handed to `vein.mail.Address.parse`, in bytes (its own
+/// limit). A longer piece is skipped, and no more than this much of it (and one byte) is ever
+/// copied out of the header.
+priv const ADDRESS_TEXT_MAX: u64 = 1_024
+
+/// The deepest comments may nest in an address header; deeper, the header gives no address.
+priv const COMMENT_DEPTH_MAX: u64 = 8
+
+/// The deepest nesting `text_body` follows. `vein.mime.parse_entity` never builds a deeper
+/// entity; one built by hand is read this deep and no further.
+priv const WALK_DEPTH_MAX: u64 = 100
+
+/// The first address of the first `From` header, or `.None` when there is none or
+/// `vein.mail.Address.parse` refuses it. Encoded words in the display name are decoded.
+/// `From` is whatever the sender wrote: it is forgeable, and proves nothing about who sent the
+/// message.
 pub fn sender(e: vein.mime.Entity) -> Option<vein.mail.Address> {
-    assert false
-    .None
+    let value = header_value(e, "from")?
+    let found: Vec<vein.mail.Address> = []
+    read_addresses(value, 1, mut found)
+    found.try_pop()
 }
 
-/// Whom the message is for: the addresses of `X-Original-To` first (a relay names the envelope
-/// recipient there), then `To` and `Cc`, at most 100 in all; an address `vein.mail.Address.parse`
-/// refuses is skipped. Encoded words are decoded.
-// pending: WP-40
+/// Whom the message says it is for: the addresses of every `X-Original-To` header first (a
+/// relay names the envelope recipient there), then of every `To`, then of every `Cc`, at most
+/// 100 in all; an address `vein.mail.Address.parse` refuses (a non-ASCII or bracketed domain,
+/// more than 1 KiB) is skipped. A group (`Team: a@x.example, b@x.example;`) gives its members.
+/// A comment in parentheses and a domain literal in brackets never give an address; comments
+/// nested more than 8 deep make their header give none, and a header that ends inside a comment
+/// or a domain literal gives only the addresses complete before it. `sender` and
+/// `envelope_recipient` read a header by the same rules. Encoded words in display names are decoded; a control byte a name decodes to
+/// becomes a space. An address named twice is answered twice.
+///
+/// This is what the message says, for the app to read. All of it can be written by the sender:
+/// route on `routing_recipients`, not on this.
 pub fn recipients(e: vein.mime.Entity) -> Vec<vein.mail.Address> {
-    assert false
-    []
+    let out: Vec<vein.mail.Address> = []
+    for name in ["x-original-to", "to", "cc"] {
+        for h in e.headers {
+            if out.len() >= RECIPIENTS_MAX { return out }
+            if std.text.eq_ignore_ascii_case(h.name, name) { read_addresses(h.value, RECIPIENTS_MAX, mut out) }
+        }
+    }
+    out
 }
 
-/// The `Subject` header with encoded words decoded, or `""`.
-// pending: WP-40
+/// The envelope recipient as the relay recorded it: the first address of the FIRST
+/// `X-Original-To` header, and nothing else. `.None` when the message has no such header or its
+/// first one holds no address `vein.mail.Address.parse` accepts; a later `X-Original-To` is
+/// never read.
+///
+/// It is the relay's word only when the relay sets `X-Original-To` itself, before every other
+/// header, and removes any that arrived with the message. Without that, the sender wrote it.
+pub fn envelope_recipient(e: vein.mime.Entity) -> Option<vein.mail.Address> {
+    let value = header_value(e, "x-original-to")?
+    let found: Vec<vein.mail.Address> = []
+    read_addresses(value, 1, mut found)
+    found.try_pop()
+}
+
+/// What routing reads (`is_for(routing_recipients(e), pattern)`). When the message has any
+/// `X-Original-To` header: the envelope recipient alone, or nobody when the first
+/// `X-Original-To` gives no address (the message is then routed to no mailbox). `To` and `Cc`
+/// are read for routing only when the message has no `X-Original-To` header at all; then the
+/// answer is `recipients(e)`.
+///
+/// So a message the relay stamped is routed by the address it was delivered to or not at all:
+/// a stamp `vein.mail.Address.parse` refuses (a local part over 64 bytes, say) does not hand
+/// the routing to a second `X-Original-To`, a `To` or a `Cc` the sender wrote.
+///
+/// Every header named here can be written by the sender unless the relay sets `X-Original-To`
+/// itself and removes any that arrived. An address is a name, never a credential: that a
+/// message reached a mailbox says nothing about who sent it or what they may do. `sender` is
+/// forgeable.
+pub fn routing_recipients(e: vein.mime.Entity) -> Vec<vein.mail.Address> {
+    if header_value(e, "x-original-to") is .None { return recipients(e) }
+    match envelope_recipient(e) {
+        .Some(a) => [a],
+        .None => [],
+    }
+}
+
+/// The first `Subject` header with encoded words decoded, or `""`. It is the sender's text:
+/// escape it wherever it is shown.
 pub fn subject(e: vein.mime.Entity) -> str {
-    assert false
-    ""
+    let .Some(value) = header_value(e, "subject") else { return "" }
+    vein.mime.decode_words(value)
 }
 
-/// The message's plain-text body: the entity's own when it is `text/plain`, else the first
-/// `text/plain` part; `.None` when there is none (an HTML-only message).
-// pending: WP-40
+/// The message's plain-text body: the entity's own when it is `text/plain` (or has no
+/// `Content-Type`, which RFC 2045 reads as `text/plain`), else the first `text/plain` part at
+/// any depth, parts sent as attachments (`Content-Disposition: attachment`) passed over;
+/// `.None` when there is none (an HTML-only message). The bytes are read as UTF-8, or as
+/// ISO-8859-1 when the part's `charset` says so; a byte that is not UTF-8 becomes U+FFFD.
 pub fn text_body(e: vein.mime.Entity) -> Option<str> {
-    assert false
+    text_in(e, 0)
+}
+
+/// The value of the first header named `name` (lower case), compared without regard to case.
+priv fn header_value(e: vein.mime.Entity, name: str) -> Option<str> {
+    for h in e.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
     .None
+}
+
+/// Adds the addresses of one header value to `out`, as long as `out` holds fewer than `max`.
+/// The whole value is read whatever `max` is, so the rules below give one answer whether a
+/// caller wants one address or a hundred.
+///
+/// A list is split at `,` and `;` outside a quoted string, a comment, a domain literal and
+/// `<...>`; a `:` outside all four ends a group's name, which is dropped. Each piece goes to
+/// `vein.mail.Address.parse` as it was sent, less its comments; a refused piece is skipped.
+///
+/// A quoted string is `" ... "`; inside it a backslash takes the next byte with it, and no
+/// parenthesis or bracket means anything.
+///
+/// A comment is `( ... )` outside a quoted string and a domain literal (RFC 5322): comments
+/// nest, and a backslash inside one takes the next byte with it. A comment is read as one
+/// space, so it never gives an address and never joins what stands on its two sides; a mail
+/// server reads the same header the same way. Comments nested deeper than `COMMENT_DEPTH_MAX`
+/// make the whole header give no address. A `)` with no comment open stays in its piece, which
+/// `vein.mail.Address.parse` then refuses.
+///
+/// A domain literal is `[ ... ]` outside a quoted string and a comment: nothing inside it
+/// splits or opens anything, and a backslash takes the next byte with it. It stays in its
+/// piece, and `vein.mail.Address.parse` refuses an address with a bracket: a literal hides no
+/// address and gives none.
+///
+/// A header that ends inside a comment or a domain literal ends there: it gives the addresses
+/// that were complete before the piece the comment or literal opened in, and no other.
+priv fn read_addresses(value: str, max: u64, mut out: Vec<vein.mail.Address>) {
+    let data = std.bytes.of_str(value)
+    let n = data.len()
+    // What `out` held before this header: nested too deep, the header gives none of its own.
+    let base = out.len()
+    // The piece being read, without its comments; never more of it than `Address.parse` reads.
+    let piece = std.bytes.Bytes.new()
+    let quoted = false
+    let bracketed = false
+    let angled = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = byte_of(data, i)
+        if depth > 0 {
+            // Inside a comment nothing is kept. A backslash takes the next byte with it.
+            if c == '\\' {
+                i += 1
+            } else if c == '(' {
+                depth += 1
+                if depth > COMMENT_DEPTH_MAX {
+                    out.truncate(base)
+                    return
+                }
+            } else if c == ')' {
+                depth -= 1
+            }
+        } else if quoted || bracketed {
+            keep(mut piece, c)
+            if c == '\\' {
+                i += 1
+                if i < n { keep(mut piece, byte_of(data, i)) }
+            } else if quoted && c == '"' {
+                quoted = false
+            } else if bracketed && c == ']' {
+                bracketed = false
+            }
+        } else if c == '(' {
+            depth = 1
+            // One space for the comment, and one for a run of them, so that comments cannot
+            // push an address past the length `vein.mail.Address.parse` reads.
+            if !piece.is_empty() && byte_of(piece.view_of(), piece.len() - 1) != ' ' { keep(mut piece, ' ') }
+        } else if (c == ',' || c == ';') && !angled {
+            if out.len() < max { take_address(piece.view_of(), mut out) }
+            piece.clear()
+        } else if c == ':' && !angled {
+            piece.clear()
+        } else {
+            if c == '"' {
+                quoted = true
+            } else if c == '[' {
+                bracketed = true
+            } else if c == '<' {
+                angled = true
+            } else if c == '>' {
+                angled = false
+            }
+            keep(mut piece, c)
+        }
+        i += 1
+    }
+    // A header that ends inside a comment or a domain literal ends there: the piece it opened
+    // in is not read.
+    if depth == 0 && !bracketed && out.len() < max { take_address(piece.view_of(), mut out) }
+}
+
+/// Adds `c` to the piece being read, unless the piece is already longer than an address may
+/// be: such a piece is skipped whatever follows, so no more of it is copied.
+priv fn keep(mut piece: std.bytes.Bytes, c: u8) {
+    if piece.len() <= ADDRESS_TEXT_MAX { piece.push_byte(c) }
+}
+
+/// Parses `piece` as one address and adds it to `out` when it is one.
+priv fn take_address(piece: [u8], mut out: Vec<vein.mail.Address>) {
+    if piece.is_empty() || piece.len() > ADDRESS_TEXT_MAX { return }
+    // The piece is the header's text cut at ASCII bytes, so it is valid text.
+    let text = std.text.from_utf8_lossy(piece)
+    match try vein.mail.Address.parse(text) {
+        .Ok(a) => out.push(vein.mail.Address { email: a.email, name: shown_name(a.name) }),
+        .Err(_) => {},
+    }
+}
+
+/// A display name with its encoded words decoded and every control byte written as a space, so
+/// the name is one `vein.mail.Address.parse` would itself accept.
+priv fn shown_name(name: str) -> str {
+    if name.is_empty() { return "" }
+    let decoded = vein.mime.decode_words(name)
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    for i in 0..decoded.len() {
+        let c = decoded.byte(i)
+        out.push_byte(if c < 32 || c == 127 { ' ' } else { c })
+    }
+    // Only single ASCII bytes were replaced by an ASCII byte, so the text is still UTF-8.
+    out.to_str() ?? ""
+}
+
+/// The plain-text body of `e`, `depth` multiparts deep.
+priv fn text_in(e: vein.mime.Entity, depth: u64) -> Option<str> {
+    match e.content {
+        .Leaf { body } => {
+            if is_attachment(e) { return .None }
+            let content_type = header_value(e, "content-type") ?? "text/plain"
+            let value = std.bytes.of_str(content_type)
+            if !is_text_plain(value) { return .None }
+            .Some(if is_latin1(value) { latin1_text(body.view_of()) } else { std.text.from_utf8_lossy(body.view_of()) })
+        }
+        .Multipart { parts, .. } => {
+            if depth >= WALK_DEPTH_MAX { return .None }
+            for p in parts {
+                if text_in(p, depth + 1) is .Some(text) { return .Some(text) }
+            }
+            .None
+        }
+    }
+}
+
+/// Whether the entity's `Content-Disposition` is `attachment`.
+priv fn is_attachment(e: vein.mime.Entity) -> bool {
+    let .Some(value) = header_value(e, "content-disposition") else { return false }
+    let data = std.bytes.of_str(value)
+    let end = token_end(data)
+    is_word(data, 0, end, "attachment")
+}
+
+/// Whether a `Content-Type` value's media type is `text/plain`.
+priv fn is_text_plain(value: [u8]) -> bool {
+    is_word(value, 0, token_end(value), "text/plain")
+}
+
+/// The offset of the first `;` of a header value, or its length.
+priv fn token_end(value: [u8]) -> u64 {
+    let end: u64 = 0
+    while end < value.len() && byte_of(value, end) != ';' { end += 1 }
+    end
+}
+
+/// Whether `data[from..to]`, without the spaces and tabs around it, is `word` (lower case)
+/// without regard to ASCII case.
+priv fn is_word(data: [u8], from: u64, to: u64, word: str) -> bool {
+    let lo = from
+    let hi = if to < data.len() { to } else { data.len() }
+    while lo < hi && is_blank(byte_of(data, lo)) { lo += 1 }
+    while hi > lo && is_blank(byte_of(data, hi - 1)) { hi -= 1 }
+    if hi - lo != word.len() { return false }
+    for i in 0..word.len() {
+        if lower_of(data, lo + i) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether a `Content-Type` value's first `charset` parameter is `ISO-8859-1`, quoted or not.
+priv fn is_latin1(value: [u8]) -> bool {
+    let n = value.len()
+    let at = token_end(value)
+    while at < n {
+        // `at` is on a `;`: the parameter runs to the next one.
+        let from = at + 1
+        let to = from
+        while to < n && byte_of(value, to) != ';' { to += 1 }
+        let eq = from
+        while eq < to && byte_of(value, eq) != '=' { eq += 1 }
+        if eq < to && is_word(value, from, eq, "charset") {
+            let lo = eq + 1
+            let hi = to
+            while lo < hi && is_blank(byte_of(value, lo)) { lo += 1 }
+            while hi > lo && is_blank(byte_of(value, hi - 1)) { hi -= 1 }
+            if hi > lo + 1 && byte_of(value, lo) == '"' && byte_of(value, hi - 1) == '"' {
+                lo += 1
+                hi -= 1
+            }
+            return is_word(value, lo, hi, "iso-8859-1")
+        }
+        at = to
+    }
+    false
+}
+
+/// ISO-8859-1 bytes as text: each byte is the character of the same number.
+priv fn latin1_text(body: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    for c in body {
+        if c < 128 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(0xC0 | (c >> 6))
+            out.push_byte(0x80 | (c & 0x3F))
+        }
+    }
+    out.to_str() ?? ""
 }

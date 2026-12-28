@@ -65,3 +65,34 @@ Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on `pkg/ve
 ## Addendum (lead, 2026-12-28)
 
 - Ruling L-refused-log: where the generated root code refuses a relay request because `vein.mailbox.authorized` answered false, it calls `vein.mailbox.note_refused()` before answering 401.
+
+## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
+
+Tasks 2 and 3 have merged (trunk 27f8781). Contracts 28 and 29 now hold what they built; read them, not the plan's wording, and read the ledger's entries for Task 2 and Task 3 (rulings L-count to L-domain-literal and L-embed-cap to L-ref-attr).
+
+**The relay, the generated app's side.** Task 2's security reviewer set these requirements for the generated app; each is yours, and each gets a test:
+
+1. `check_head` judges, in this order, before the body is read: method and path → `authorized` (401, and `note_refused()`) → `Content-Length` present and at most `max_bytes` (411 when it is missing, 413 when it is over) → the content type `message/rfc822` (415) → the two-body limit (503, `Retry-After: 1`). Nothing about size or type is told to an unauthenticated caller.
+2. More than one `Authorization` header is 401.
+3. The body is read capped at `max_bytes`, whatever length was announced; the body slot is released on every exit.
+4. The relay path is never redirected to HTTPS: where the guard would redirect, refuse (403) with no redirect. The docs say the relay URL is `https://` or loopback.
+5. `accept_then` with the enqueue inside it; `Known` answers 204.
+6. The job: `load`; a message already `Delivered` → stop; `Malformed` from `entity` → settle `failed`; `.Unrouted` → settle `unrouted`; otherwise `receive`, then `settle(.Delivered)`. The generated comments say a mailbox must be idempotent.
+7. Routing on `routing_recipients`. The generated comments say recipients and sender are the sender's text; patterns are written `*@example.com` or `*@*.example.com`, never `*example.com`.
+8. The sweep job runs outside a transaction, and a count of messages stuck `pending` is visible (the job logs it).
+9. The generated password is 32 random bytes.
+10. No message id or address is ever echoed in a response or a job log.
+
+- **Taking a message in (L-accept-then, L-commit-unknown).** The generated root calls `vein.mailbox.accept_then(raw, config) { tx, inbound => … }` and enqueues `Jobs.Inbound` inside `then`. `then` is given the transaction's id (`u64`), not a `sql.Tx` (Blood 0.0.25 refused the ruled shape; contracts 28 "Spellings"), so the enqueue goes through a helper that takes the id: `provide { sql.InTx(tx), vein.job.Queue.Db } { … }`. A write in `then` made without `provide { sql.InTx(tx) }` is outside the transaction. `then` must never commit or roll back the transaction itself, and `accept_then` must not be called inside a transaction. This replaces W4-12's "the generated code provides `sql.InTx`" around `accept`.
+- **Routing (L-routing, L-routing-closed).** `route_mail`'s arms ask `vein.mailbox.is_for(vein.mailbox.routing_recipients(entity), pattern)`, never `recipients`. With any `X-Original-To` in the message, routing is the relay's envelope recipient or nothing; an unreadable stamp routes nowhere and the message settles `unrouted`.
+- **Settling (L-settle-bool).** `vein.mailbox.settle` answers `bool`: `true` when the row was written, `false` when the message was already `delivered` (a retried job can tell).
+- **The sweep's count (L-count).** `vein.mailbox.sweep` writes no log record; it answers its count, and the generated `MailboxSweep` job logs it.
+
+**Rich text, the generated app's side.**
+
+- **A file is embedded once (ruling L-embed-owner).** `vein.richtext.write` keeps an embed only when its blob is attached to nothing, or already to this same content. A file that is a record's attachment, a mailbox message, or another content's embed is dropped on write, silently. A reference copied out of one body embeds nothing in another.
+- **The caps (ruling L-embed-cap).** At most 64 files and 256 embed elements a content; a body with more than 256 elements fails the write with `Markup(.TooLarge)` and stores nothing.
+- **`to_text`'s needs (ruling L-to-text).** `vein.richtext.to_text` needs `{ sql.Db, std.sys.Clock, vein.crypto.Keys }`, as `render` does.
+- **API apps (amends W4-25 and Step 4).** An API app answers the rendered markup as well as the stored one: the stored markup carries references, which are inert elsewhere under L-embed-owner but should not be all a reader gets. Step 4's `--api` test holds both.
+
+**Site samples (ruling L-sample-owner).** A task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only, nothing else on the page). `blood test tools/vein-check` is a gate on your branch: the generator changes you make will move `generated:` samples.

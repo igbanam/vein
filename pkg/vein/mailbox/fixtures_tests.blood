@@ -1,0 +1,126 @@
+namespace vein.mailbox
+
+// What the intake, reading, settling and sweeping tests share: a blob store that counts what it
+// holds and can be made to fail, keys that differ from draw to draw, and the fixture message.
+// The layers here have undotted names because a dotted private name (`Drawn.Keys`) is seen only
+// in its own file, and these are provided from four.
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (SHA-256 of a turn count),
+/// so two `store`s draw two keys. `Keys.Fixed` answers the same bytes every time.
+priv layer DrawnKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        let out: Vec<u8> = []
+        let block: u64 = 0
+        while out.len() < n {
+            let seed = std.bytes.Bytes.new()
+            seed.push_u64_be(turn)
+            seed.push_u64_be(block)
+            for b in std.crypto.sha256(seed.view_of()) {
+                if out.len() < n { out.push(b) }
+            }
+            block += 1
+        }
+        out
+    }
+
+    ..
+}
+
+/// What the tests ask of the blob store under them.
+priv shareable service Held {
+    /// How many keys hold bytes now.
+    fn held() -> u64
+    /// How many times bytes were put, ever.
+    fn puts() -> u64
+}
+
+/// Keeps bytes in this process and counts them. `put` fails `Io` when `put_fails`, `remove`
+/// when `remove_fails`.
+priv layer CountedBlobs(put_fails: bool, remove_fails: bool): vein.storage.Blobs, Held {
+    let files: Shared<Mutex<Map<str, Vec<u8>>>> = Shared.new_mutex(Map.new())
+    let put_count: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn put(key: str, data: [u8], content_type: str) fails { vein.storage.Error } {
+        if put_fails { fail .Io }
+        let bytes = data.to_vec()
+        files.with_mutex { m => m.insert(key.clone(), move bytes) }
+        put_count.with_mutex { n => n += 1 }
+    }
+
+    fn get(key: str) -> Vec<u8> fails { vein.storage.Error } {
+        let found: Option<Vec<u8>> = files.with_mutex { m => m.lookup(key) }
+        let .Some(bytes) = found else { fail .NotFound }
+        bytes
+    }
+
+    fn get_range(key: str, from: u64, to: u64) -> Vec<u8> fails { vein.storage.Error } { fail .Io }
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        if remove_fails { fail .Io }
+        let _ = files.with_mutex { m => m.remove(key) }
+    }
+
+    fn exists(key: str) -> bool fails { vein.storage.Error } {
+        files.with_mutex { m => m.contains(key) }
+    }
+
+    fn url(key: str, expires_in: std.time.Duration) -> Option<str> fails { vein.storage.Error } { .None }
+
+    fn upload_target(key: str, content_type: str, byte_size: u64, checksum: str, expires_in: std.time.Duration)
+        -> Option<vein.storage.UploadTarget> fails { vein.storage.Error }
+    {
+        .None
+    }
+
+    fn held() -> u64 {
+        files.with_mutex { m => m.len() }
+    }
+
+    fn puts() -> u64 {
+        put_count.with_mutex { n => n }
+    }
+}
+
+/// The fixture message. Its message id, subject and addresses are what no log line may hold.
+priv const FIXTURE: str = "Message-ID: <fixture-7f3a@mail.sender.example>\r\nFrom: Grace Hopper <grace@sender.example>\r\nTo: support@app.example\r\nCc: audit@app.example\r\nSubject: Quarterly figures enclosed\r\n\r\nPlease find them below.\r\n"
+
+priv const FIXTURE_ID: str = "<fixture-7f3a@mail.sender.example>"
+
+priv fn fixture() -> Vec<u8> {
+    std.bytes.of_str(FIXTURE)
+}
+
+/// A small message with this message id and body.
+priv fn mail(message_id: str, body: str) -> Vec<u8> {
+    std.bytes.of_str("Message-ID: $message_id\r\nSubject: s\r\n\r\n$body")
+}
+
+/// The stored message of either answer.
+priv fn inbound_of(move a: Accepted) -> Inbound {
+    match a {
+        .New(m) => m,
+        .Known(m) => m,
+    }
+}
+
+priv fn is_new(a: Accepted) -> bool {
+    a is .New(_)
+}
+
+/// The lowercase hex SHA-256 of `raw`.
+priv fn checksum_of(raw: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+/// The state and the settling time of message `id` as the row holds them.
+priv fn row_state(id: i64) -> (str, Option<i64>) needs { sql.Db } fails { sql.Error } {
+    let state = sql.scalar<str>("SELECT state FROM vein_inbound_messages WHERE id = ?", [.Int(id)])?
+    let settled = sql.scalar<Option<i64>>("SELECT settled_at FROM vein_inbound_messages WHERE id = ?", [.Int(id)])?
+    (state, settled)
+}

@@ -1,0 +1,575 @@
+namespace vein.mailbox
+
+// The readers at their limits: large inputs, deep entities, and anything a header may hold.
+
+/// A header block of exactly `Config {}.limits.max_header_bytes` bytes: a subject, a `To` of
+/// 12,000 addresses, and padding.
+priv fn full_header_block() -> Vec<u8> {
+    let max = Config {}.limits.max_header_bytes
+    let out = std.bytes.Bytes.new()
+    out.push_str("Subject: full\r\n")
+    out.push_str("To: ")
+    for i in 0..12_000 {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("r$i@example.com")
+    }
+    out.push_str("\r\nX-Pad: ")
+    // The block ends with this line's CRLF, which counts.
+    while out.len() + 2 < max { out.push_byte('p') }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+/// `block`, a blank line and a one-line body.
+priv fn with_body(block: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(block.len() + 8)
+    out.push_bytes(block)
+    out.push_str("\r\nbody")
+    out.into_vec()
+}
+
+test "the large header block is exactly the limit" {
+    assert full_header_block().len() == 262_144
+}
+
+test "a header block at the limit gives its first 100 recipients" {
+    let e = vein.mime.parse_entity(with_body(full_header_block()), Config {}.limits)?
+    assert recipients(e).len() == 100
+}
+
+test "a header block at the limit gives its subject" {
+    let e = vein.mime.parse_entity(with_body(full_header_block()), Config {}.limits)?
+    assert subject(e) == "full"
+}
+
+test "a To of 10,000 addresses gives 100, the first ones" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("To: ")
+    for i in 0..10_000 {
+        if i > 0 { raw.push_str(", ") }
+        raw.push_str("r$i@example.com")
+    }
+    raw.push_str("\r\n\r\nx")
+    let all = recipients(vein.mime.parse_entity(raw.view_of(), Config {}.limits)?)
+    assert all.len() == 100
+    assert (emails_of(all).get_cloned(99) ?? "") == "r99@example.com"
+}
+
+test "a header of 100,000 pieces that are not addresses gives nobody" {
+    let value = std.bytes.Bytes.new()
+    for _ in 0..100_000 { value.push_str("x,") }
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: value.to_str() ?? "" }], content: .Leaf { body: [] } }
+    assert recipients(e).is_empty()
+}
+
+test "a piece longer than 1 KiB is skipped and the next address is read" {
+    let value = std.bytes.Bytes.new()
+    for _ in 0..2_000 { value.push_byte('a') }
+    value.push_str("@example.com, b@example.com")
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: value.to_str() ?? "" }], content: .Leaf { body: [] } }
+    assert emails_of(recipients(e)) == ["b@example.com"]
+}
+
+test "an unclosed quote takes the rest of the header with it" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: "a@example.com, \"b@example.com, c@example.com" }], content: .Leaf { body: [] } }
+    assert emails_of(recipients(e)) == ["a@example.com"]
+}
+
+test "a header that ends in a backslash inside a quote is read to its end" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: "a@example.com, \"b\\" }], content: .Leaf { body: [] } }
+    assert emails_of(recipients(e)) == ["a@example.com"]
+}
+
+test "header names are read without regard to case" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "SUBJECT", value: "loud" }], content: .Leaf { body: [] } }
+    assert subject(e) == "loud"
+}
+
+priv fn emails_of(all: [vein.mail.Address]) -> Vec<str> {
+    [a.email.clone() for a in all]
+}
+
+// Comments (ruling L-comments).
+
+/// An entity with one `To` header.
+priv fn to_header(value: str) -> vein.mime.Entity {
+    vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: value.clone() }], content: .Leaf { body: [] } }
+}
+
+test "an address inside a comment is not a recipient" {
+    assert emails_of(recipients(to_header("(x,victim@target.example,y) real@other.example"))) == ["real@other.example"]
+}
+
+test "a comment between a name and its address is passed over" {
+    assert emails_of(recipients(to_header("Ada (the first) <ada@example.com>"))) == ["ada@example.com"]
+}
+
+test "a comment inside an address makes it no address" {
+    assert recipients(to_header("ada(c)lovelace@example.com")).is_empty()
+}
+
+test "a closing parenthesis with no comment open makes its piece no address" {
+    assert emails_of(recipients(to_header("a) b@example.com, c@example.com"))) == ["c@example.com"]
+}
+
+test "100,000 opening parentheses give nobody" {
+    let value = std.bytes.Bytes.new()
+    value.push_str("a@example.com, ")
+    for _ in 0..100_000 { value.push_byte('(') }
+    value.push_str(" b@example.com")
+    assert recipients(to_header(value.to_str() ?? "")).is_empty()
+}
+
+test "100,000 comments in a row are passed over" {
+    let value = std.bytes.Bytes.new()
+    for _ in 0..100_000 { value.push_str("()") }
+    value.push_str(" b@example.com")
+    assert emails_of(recipients(to_header(value.to_str() ?? ""))) == ["b@example.com"]
+}
+
+// The envelope recipient and what routing reads (ruling L-routing).
+
+/// The reviewer's message: the relay's `X-Original-To` first, then one the sender wrote.
+priv fn two_envelopes() -> vein.mime.Entity {
+    vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "X-Original-To", value: "public@app.example" },
+            vein.mime.Header { name: "Received", value: "by relay" },
+            vein.mime.Header { name: "X-Original-To", value: "internal@app.example" },
+            vein.mime.Header { name: "To", value: "other@app.example" },
+            vein.mime.Header { name: "Cc", value: "internal@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+}
+
+/// A message with no `X-Original-To`.
+priv fn no_envelope() -> vein.mime.Entity {
+    vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "To", value: "a@app.example" },
+            vein.mime.Header { name: "Cc", value: "b@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+}
+
+test "the envelope recipient is the first address of the first X-Original-To" {
+    assert email_of(envelope_recipient(two_envelopes())) == "public@app.example"
+}
+
+/// The email of an address that may not be there, or "".
+priv fn email_of(found: Option<vein.mail.Address>) -> str {
+    match found {
+        .Some(a) => a.email.clone(),
+        .None => "",
+    }
+}
+
+test "the envelope recipient is the first address when the header names two" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "x-original-to", value: "one@app.example, two@app.example" }], content: .Leaf { body: [] } }
+    assert email_of(envelope_recipient(e)) == "one@app.example"
+}
+
+test "there is no envelope recipient without an X-Original-To" {
+    assert envelope_recipient(no_envelope()) is .None
+}
+
+test "a first X-Original-To that holds no address gives no envelope recipient, whatever a later one says" {
+    let e = vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "X-Original-To", value: "nobody" },
+            vein.mime.Header { name: "X-Original-To", value: "internal@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+    assert envelope_recipient(e) is .None
+}
+
+test "routing reads the envelope recipient alone when there is one" {
+    assert emails_of(routing_recipients(two_envelopes())) == ["public@app.example"]
+}
+
+test "a second X-Original-To does not route a message to its address" {
+    assert !is_for(routing_recipients(two_envelopes()), "internal@app.example")
+}
+
+test "the envelope recipient routes the message" {
+    assert is_for(routing_recipients(two_envelopes()), "public@app.example")
+}
+
+test "recipients still answers every address the message names" {
+    assert emails_of(recipients(two_envelopes())) == ["public@app.example", "internal@app.example", "other@app.example", "internal@app.example"]
+}
+
+test "routing reads To and Cc when there is no X-Original-To" {
+    assert emails_of(routing_recipients(no_envelope())) == ["a@app.example", "b@app.example"]
+}
+
+// Routing fails closed (ruling L-routing-closed).
+
+/// The re-review's message: the relay's stamp holds a local part of 65 bytes, which
+/// `vein.mail.Address.parse` refuses; the sender wrote a second `X-Original-To` and a `To`.
+priv fn unreadable_envelope() -> vein.mime.Entity {
+    let stamp = std.bytes.Bytes.new()
+    stamp.push_str("public+")
+    for _ in 0..58 { stamp.push_byte('a') }
+    stamp.push_str("@app.example")
+    vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "X-Original-To", value: stamp.to_str() ?? "" },
+            vein.mime.Header { name: "X-Original-To", value: "internal@app.example" },
+            vein.mime.Header { name: "To", value: "internal@app.example" },
+            vein.mime.Header { name: "Cc", value: "other@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+}
+
+test "the unreadable stamp's local part is 65 bytes" {
+    let value = match unreadable_envelope().headers.get_view(0) {
+        .Some(h) => h.value.clone(),
+        .None => "",
+    }
+    assert value.len() == 65 + 12
+}
+
+test "an unreadable first X-Original-To gives no envelope recipient" {
+    assert envelope_recipient(unreadable_envelope()) is .None
+}
+
+test "an unreadable first X-Original-To gives no routing recipient: To, Cc and a later X-Original-To are not read" {
+    assert routing_recipients(unreadable_envelope()).is_empty()
+}
+
+test "a message with an unreadable envelope is routed to no pattern" {
+    assert !is_for(routing_recipients(unreadable_envelope()), "*@*")
+}
+
+test "recipients still answers what a message with an unreadable envelope says" {
+    assert emails_of(recipients(unreadable_envelope())) == ["internal@app.example", "internal@app.example", "other@app.example"]
+}
+
+test "an empty X-Original-To is still an envelope header: routing reads nothing" {
+    let e = vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "x-original-to", value: "" },
+            vein.mime.Header { name: "To", value: "internal@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+    assert routing_recipients(e).is_empty()
+}
+
+// Domain literals (ruling L-domain-literal).
+
+test "an address inside a domain literal is not a recipient" {
+    assert recipients(to_header("x@[, victim@target.example, ]")).is_empty()
+}
+
+test "a comma inside a closed domain literal does not split, and the next address is read" {
+    assert emails_of(recipients(to_header("x@[a, victim@target.example], real@other.example"))) == ["real@other.example"]
+}
+
+test "a backslash inside a domain literal takes the next byte with it" {
+    assert emails_of(recipients(to_header("x@[\\], victim@target.example, ], real@other.example"))) == ["real@other.example"]
+}
+
+test "a bracket inside a quoted name opens no domain literal" {
+    assert emails_of(recipients(to_header("\"[, \" <a@example.com>, b@example.com"))) == ["a@example.com", "b@example.com"]
+}
+
+test "a bracket inside a comment opens no domain literal" {
+    assert emails_of(recipients(to_header("([, ) a@example.com, b@example.com"))) == ["a@example.com", "b@example.com"]
+}
+
+test "a parenthesis inside a domain literal opens no comment" {
+    assert emails_of(recipients(to_header("x@[(], a@example.com"))) == ["a@example.com"]
+}
+
+test "an unterminated domain literal ends the header's addresses: what was complete stays" {
+    assert emails_of(recipients(to_header("a@example.com, x@[never closed, c@example.com"))) == ["a@example.com"]
+}
+
+test "100,000 opening brackets give only what came before them" {
+    let value = std.bytes.Bytes.new()
+    value.push_str("a@example.com, ")
+    for _ in 0..100_000 { value.push_byte('[') }
+    value.push_str(", b@example.com")
+    assert emails_of(recipients(to_header(value.to_str() ?? ""))) == ["a@example.com"]
+}
+
+test "100,000 domain literals in a row are passed over" {
+    let value = std.bytes.Bytes.new()
+    for _ in 0..100_000 { value.push_str("[]") }
+    value.push_str(", b@example.com")
+    assert emails_of(recipients(to_header(value.to_str() ?? ""))) == ["b@example.com"]
+}
+
+// One rule for a header nested past 8, whoever reads it.
+
+/// An entity whose `name` header is one address and then comments nested nine deep.
+priv fn nested_past_eight(name: str) -> vein.mime.Entity {
+    vein.mime.Entity { headers: [vein.mime.Header { name: name.clone(), value: "a@x.example, (((((((((" }], content: .Leaf { body: [] } }
+}
+
+test "a header nested past 8 gives recipients no address" {
+    assert recipients(nested_past_eight("X-Original-To")).is_empty()
+}
+
+test "a header nested past 8 gives no envelope recipient" {
+    assert envelope_recipient(nested_past_eight("X-Original-To")) is .None
+}
+
+test "a header nested past 8 gives no sender" {
+    assert sender(nested_past_eight("From")) is .None
+}
+
+test "100 addresses and then comments nested past 8 give no address" {
+    let value = std.bytes.Bytes.new()
+    for i in 0..100 { value.push_str("r$i@example.com, ") }
+    value.push_str("(((((((((")
+    assert recipients(to_header(value.to_str() ?? "")).is_empty()
+}
+
+test "100 addresses and then an unterminated comment are still 100" {
+    let value = std.bytes.Bytes.new()
+    for i in 0..100 { value.push_str("r$i@example.com, ") }
+    value.push_str("(never closed")
+    assert recipients(to_header(value.to_str() ?? "")).len() == 100
+}
+
+/// A `text/plain` leaf holding `text`.
+priv fn text_leaf(text: str) -> vein.mime.Entity {
+    vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value: "text/plain" }], content: .Leaf { body: std.bytes.of_str(text) } }
+}
+
+/// `leaf` wrapped in `depth` multiparts.
+priv fn nested(depth: u64, move leaf: vein.mime.Entity) -> vein.mime.Entity {
+    let e = leaf
+    for _ in 0..depth {
+        e = vein.mime.Entity { headers: [], content: .Multipart { subtype: "mixed", parts: [e] } }
+    }
+    e
+}
+
+test "a text part 100 multiparts deep is found" {
+    assert text_body(nested(100, text_leaf("deep"))) == .Some("deep")
+}
+
+test "a text part 101 multiparts deep is not looked for" {
+    assert text_body(nested(101, text_leaf("deeper"))) == .None
+}
+
+test "a megabyte of ISO-8859-1 text is read" {
+    let body: Vec<u8> = Vec.filled<u8>(1_048_576, 0xE9)
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value: "text/plain; charset=iso-8859-1" }], content: .Leaf { body } }
+    assert (text_body(e) ?? "").len() == 2_097_152
+}
+
+test "a charset other than ISO-8859-1 is read as UTF-8" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value: "text/plain; charset=windows-1252" }], content: .Leaf { body: [0x63, 0xE9] } }
+    assert text_body(e) == .Some("c\u{FFFD}")
+}
+
+test "a Content-Type of text/plainer is not text" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value: "text/plainer" }], content: .Leaf { body: [0x61] } }
+    assert text_body(e) == .None
+}
+
+/// A piece of header syntax, or raw bytes.
+priv fn draw_header_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let k = t.pick(30)
+    if k == 27 { out.push_str("[") }
+    else if k == 28 { out.push_str("]") }
+    else if k == 29 { out.push_str("x@[, l@iteral.example, ") }
+    else if k == 24 { out.push_str("(") }
+    else if k == 25 { out.push_str(")") }
+    else if k == 26 { out.push_str("(c@omment.example, ") }
+    else if k == 0 { out.push_str("From: ") }
+    else if k == 1 { out.push_str("To: ") }
+    else if k == 2 { out.push_str("Cc: ") }
+    else if k == 3 { out.push_str("X-Original-To: ") }
+    else if k == 4 { out.push_str("Subject: ") }
+    else if k == 5 { out.push_str("Content-Type: text/plain; charset=") }
+    else if k == 6 { out.push_str("Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n") }
+    else if k == 7 { out.push_str("\r\n--b--\r\n") }
+    else if k == 8 { out.push_str("Content-Disposition: attachment") }
+    else if k == 9 { out.push_str("\r\n") }
+    else if k == 10 { out.push_str("\r\n ") }
+    else if k == 11 { out.push_str("a@example.com") }
+    else if k == 12 { out.push_str(", ") }
+    else if k == 13 { out.push_str("; ") }
+    else if k == 14 { out.push_str("<") }
+    else if k == 15 { out.push_str(">") }
+    else if k == 16 { out.push_str("\"") }
+    else if k == 17 { out.push_str("\\") }
+    else if k == 18 { out.push_str(": ") }
+    else if k == 19 { out.push_str("=?UTF-8?Q?=40=2C=3C?=") }
+    else if k == 20 { out.push_str("=?ISO-8859-1?B?6Q==?=") }
+    else if k == 21 { out.push_str("iso-8859-1") }
+    else if k == 22 { out.push_str(t.ascii(12)) }
+    else { out.push_bytes(t.bytes(12)) }
+}
+
+priv fn draw_message(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 40)
+    for _ in 0..n { draw_header_piece(mut t, mut out) }
+    out.into_vec()
+}
+
+/// Whether `a` is an address `vein.mail.Address.parse` could have answered: exactly one `@`
+/// with text on both sides, and no control byte in the name.
+priv fn is_sound(a: vein.mail.Address) -> bool {
+    for i in 0..a.name.len() {
+        if a.name.byte(i) < 32 || a.name.byte(i) == 127 { return false }
+    }
+    is_for([vein.mail.Address { email: a.email.clone() }], "*@*")
+}
+
+/// Whether the four readers answer soundly for `e`: at most 100 recipients, every address one
+/// `vein.mail.Address.parse` could have answered, and a subject and a body that are read.
+priv fn is_read_soundly(e: vein.mime.Entity) -> bool {
+    let all = recipients(e)
+    if all.len() > 100 { return false }
+    for a in all {
+        if !is_sound(a) { return false }
+    }
+    if sender(e) is .Some(a) {
+        if !is_sound(a) { return false }
+    }
+    let _ = subject(e)
+    let _ = text_body(e)
+    true
+}
+
+test "fuzz: any header block reads without a trap" (seed: u64, mut t: std.Tape) {
+    let raw = draw_message(mut t)
+    let parsed: Option<vein.mime.Entity> = try vein.mime.parse_entity(raw, Config {}.limits)
+    // What does not parse is read as an entity with no header: nothing to get wrong.
+    let e = parsed ?? vein.mime.Entity { headers: [], content: .Leaf { body: [] } }
+    assert is_read_soundly(e)
+}
+
+test "fuzz: any header value gives at most the addresses asked for" (seed: u64, mut t: std.Tape) {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 30)
+    for _ in 0..n { draw_header_piece(mut t, mut out) }
+    let value = std.text.from_utf8_lossy(out.view_of())
+    let max = t.uint_span(0, 5)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses(value, max, mut found)
+    assert found.len() <= max
+}
+
+/// Header text with no parenthesis and no backslash: what a comment may hold without ending.
+priv fn draw_comment_text(mut t: std.Tape) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(8)
+        if k == 0 { out.push_str("victim@target.example") }
+        else if k == 1 { out.push_str(", ") }
+        else if k == 2 { out.push_str("<") }
+        else if k == 3 { out.push_str(">") }
+        else if k == 4 { out.push_str("\"") }
+        else if k == 5 { out.push_str(": ") }
+        else if k == 6 { out.push_str("; ") }
+        else {
+            for c in t.bytes(8) {
+                if c != '(' && c != ')' && c != '\\' { out.push_byte(c) }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "fuzz: whatever a comment holds, it gives no address" (seed: u64, mut t: std.Tape) {
+    let inside = draw_comment_text(mut t)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses("a@example.com, ($inside) real@other.example", 100, mut found)
+    assert emails_of(found) == ["a@example.com", "real@other.example"]
+}
+
+test "fuzz: a header that ends inside a comment gives only what came before the piece it opened in" (seed: u64, mut t: std.Tape) {
+    let inside = draw_comment_text(mut t)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses("a@example.com, b@example.com ($inside", 100, mut found)
+    assert emails_of(found) == ["a@example.com"]
+}
+
+/// Header text that ends none of the three wrappers: no parenthesis, bracket, quote or
+/// backslash. It names an address, commas and everything else a header may hold.
+priv fn draw_wrapped_text(mut t: std.Tape) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(7)
+        if k == 0 { out.push_str("victim@target.example") }
+        else if k == 1 { out.push_str(", ") }
+        else if k == 2 { out.push_str("<") }
+        else if k == 3 { out.push_str(">") }
+        else if k == 4 { out.push_str(": ") }
+        else if k == 5 { out.push_str("; ") }
+        else {
+            for c in t.bytes(8) {
+                if c != '(' && c != ')' && c != '[' && c != ']' && c != '"' && c != '\\' { out.push_byte(c) }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `found` begins with `a@example.com` and names nobody but it and
+/// `real@other.example`.
+priv fn is_only_the_two(found: [vein.mail.Address]) -> bool {
+    let seen: u64 = 0
+    for a in found {
+        if seen == 0 && a.email != "a@example.com" { return false }
+        if a.email != "a@example.com" && a.email != "real@other.example" { return false }
+        seen += 1
+    }
+    seen > 0
+}
+
+test "fuzz: no address comes out of a comment, a quoted string or a domain literal" (seed: u64, mut t: std.Tape) {
+    let inside = draw_wrapped_text(mut t)
+    let kind = t.pick(3)
+    let value = if kind == 0 {
+        "a@example.com, ($inside) real@other.example"
+    } else if kind == 1 {
+        "a@example.com, \"$inside\" <real@other.example>"
+    } else {
+        "a@example.com, x@[$inside], real@other.example"
+    }
+    let found: Vec<vein.mail.Address> = []
+    read_addresses(value, 100, mut found)
+    assert is_only_the_two(found)
+}
+
+test "fuzz: a header that ends inside a domain literal gives only what came before the piece it opened in" (seed: u64, mut t: std.Tape) {
+    let inside = draw_wrapped_text(mut t)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses("a@example.com, b@example.com [$inside", 100, mut found)
+    assert emails_of(found) == ["a@example.com"]
+}
+
+test "fuzz: any Content-Type is judged without a trap" (seed: u64, mut t: std.Tape) {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 8)
+    for _ in 0..n {
+        let k = t.pick(8)
+        if k == 0 { out.push_str("text/plain") }
+        else if k == 1 { out.push_str(";") }
+        else if k == 2 { out.push_str(" charset") }
+        else if k == 3 { out.push_str("=") }
+        else if k == 4 { out.push_str("\"") }
+        else if k == 5 { out.push_str("ISO-8859-1") }
+        else { out.push_bytes(t.bytes(6)) }
+    }
+    let value = std.text.from_utf8_lossy(out.view_of())
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value }], content: .Leaf { body: t.bytes(16) } }
+    // At most 16 bytes of body, each at most the three bytes of U+FFFD.
+    assert (text_body(e) ?? "").len() <= 48
+}

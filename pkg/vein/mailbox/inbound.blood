@@ -15,6 +15,7 @@ pub enum State {
 
 /// A row of `vein_inbound_messages`. `message_id` is the `Message-ID` header's value, or the
 /// message's checksum when it has none; `received_at` is in nanoseconds since the epoch.
+/// `message_id` is the sender's text: untrusted, and never to be logged (contracts 24).
 pub struct Inbound {
     pub id: i64
     pub message_id: str
@@ -22,34 +23,73 @@ pub struct Inbound {
     pub received_at: i64
 }
 
+/// The name a state is stored under.
+priv fn state_text(state: State) -> str {
+    match state {
+        .Pending => "pending",
+        .Delivered => "delivered",
+        .Unrouted => "unrouted",
+        .Failed => "failed",
+    }
+}
+
+/// The state a stored name stands for, or `.None` for a name this package never wrote.
+priv fn state_of(text: str) -> Option<State> {
+    if text == "pending" { return .Some(.Pending) }
+    if text == "delivered" { return .Some(.Delivered) }
+    if text == "unrouted" { return .Some(.Unrouted) }
+    if text == "failed" { return .Some(.Failed) }
+    .None
+}
+
+/// A row as an `Inbound`; a state nobody wrote (a row edited by hand) is `Database(Decode)`.
+priv fn inbound_from(move row: Stored) -> Inbound fails { Error } {
+    let .Some(state) = state_of(row.state) else { fail .Database(.Decode) }
+    Inbound { id: row.id, message_id: row.message_id, state, received_at: row.received_at }
+}
+
 /// The stored message with this id; `NotFound` when there is none.
-// pending: WP-40
 pub fn load(id: i64) -> Inbound needs { sql.Db } fails { Error } {
-    assert false
-    fail .NotFound
+    let found = select_message_sql(id).query_opt<Stored>() catch { e => fail .Database(e) }
+    let .Some(row) = found else { fail .NotFound }
+    inbound_from(row)?
 }
 
 /// The message parsed with `vein.mime.parse_entity` under `config.limits`, read from its blob.
-// pending: WP-40
+/// `Malformed` when the message does not parse within them: `accept` judged only its header
+/// block, so a body the parser refuses is met here. `NotFound` and `Storage` as `Inbound.raw`.
 pub fn Inbound.entity(m: Inbound, config: Config = Config {}) -> vein.mime.Entity
     needs { vein.storage.Blobs, sql.Db } fails { Error }
 {
-    assert false
-    fail .NotFound
+    let raw = stored_bytes(m.id)?
+    vein.mime.parse_entity(raw, config.limits) catch { e => fail .Malformed(e) }
 }
 
-/// The message's bytes as the relay sent them.
-// pending: WP-40
+/// The message's bytes as the relay sent them. `NotFound` when no blob is attached to the
+/// message (it was swept, or never stored); `Storage` when the store cannot give the bytes.
 pub fn Inbound.raw(m: Inbound) -> Vec<u8> needs { vein.storage.Blobs, sql.Db } fails { Error } {
-    assert false
-    fail .NotFound
+    stored_bytes(m.id)?
 }
 
-/// Records how the message's routing ended, with the time. A message already `Delivered` stays
-/// so, whatever `state` says, so a retried job does nothing; `NotFound` when there is no such
-/// message.
-// pending: WP-40
-pub fn settle(id: i64, state: State) needs { sql.Db, std.sys.Clock } fails { Error } {
-    assert false
-    fail .NotFound
+/// The bytes of the blob attached to message `id` as `("vein.mailbox", id, "raw")`.
+priv fn stored_bytes(id: i64) -> Vec<u8> needs { vein.storage.Blobs, sql.Db } fails { Error } {
+    let blobs = vein.storage.attached(BLOB_RECORD, id, BLOB_NAME) catch { e => fail storage_failure(e) }
+    let .Some(blob) = blobs.get_view(0) else { fail .NotFound }
+    vein.storage.Blobs.get(blob.key) catch { e => fail storage_failure(e) }
+}
+
+/// Records how the message's routing ended, with the time, and answers whether the row was
+/// written: `true` when it now holds `state` and this call's time, `false` when the message was
+/// already `Delivered`. A delivered message stays so, whatever `state` says, and keeps its
+/// time, so a retried job does nothing and can tell that it did nothing; `NotFound` when there
+/// is no such message. `settle(id, .Pending)` puts a message back in the queue's hands: it has
+/// no settling time and `sweep` leaves it. One statement decides: two jobs settling the same
+/// message cannot undo a delivery. Nothing is logged (the seam has no `std.Log`).
+pub fn settle(id: i64, state: State) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let at: Option<i64> = if state is .Pending { .None } else { .Some(std.sys.Clock.wall().ns) }
+    let changed = settle_sql(id, state_text(state), at, state_text(.Delivered)).exec() catch { e => fail .Database(e) }
+    if changed > 0 { return true }
+    // No row, or a delivered one: only the first is a failure.
+    let _ = load(id)?
+    false
 }
