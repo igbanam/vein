@@ -21,8 +21,11 @@ priv fn drawn_cookie_header(mut t: std.Tape) -> str {
     out
 }
 
-// The tape VM refuses `Shared<Mutex>` (a host effect), so these tests drive the visit's state
-// functions directly: `open_state` is everything `Visit.open` does but the lock.
+// This test drives the visit's state functions directly (`open_state` is everything `Visit.open`
+// does but the lock), so it also reaches header text upstream's reader would refuse. Until Blood
+// 0.0.23 the tape refused the lock, `std.sys.Clock.Test` and `http.Form.parse`
+// (`plans/upstream.md`, B15); the three tests after `seed_bytes` drive `Visit.open` with its lock,
+// the session's sealing round trip, and `form_field` against `http.Form.parse`.
 
 test "fuzz: a cookie header of arbitrary bytes opens a visit without a trap" (seed: u64, mut t: std.Tape) {
     let header = drawn_cookie_header(mut t)
@@ -104,4 +107,120 @@ priv fn seed_bytes() -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..32 { out.push(7) }
     out
+}
+
+/// Whether `text` holds a byte a header value may not: a control byte other than tab, or DEL.
+priv fn has_header_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 0x20 && b != '\t') || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+test "fuzz: a visit opened with its lock on an arbitrary cookie header never traps and keeps no session" (seed: u64, mut t: std.Tape) {
+    let header = drawn_cookie_header(mut t)
+    let name = t.ascii(12)
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let parsed = parsed_request("GET", "/", "Cookie: $header\r\n", "")
+        // Upstream's reader refuses a header only for a control byte in it.
+        assert parsed is .Some(_) || has_header_control(header)
+        if parsed is .Some(req) {
+            let v = Visit.open(req, Config {})
+            let seen = provide { Session.Live(v.share()), Flash.Live(v.share()), Cookies.Live(v.share()), Csrf.Live(v.share()), Current.Live(v.share()) } {
+                let _ = Flash.messages()
+                let _ = Cookies.get(name)
+                let opened = (Session.get(name), Session.id())
+                // Asking for a form token makes a session (and its CSRF secret) when there is none.
+                let _ = Csrf.token()
+                opened
+            }
+            let _ = close_visit(move v, Config {})
+            // Text the tape chose never decrypts under the key: there is no session.
+            assert seen.0 is .None
+            assert seen.1 == ""
+        }
+    }
+}
+
+/// `n` session entries: a key unique to its place (`k<i>_` and drawn text) and a drawn value.
+priv fn drawn_entries(mut t: std.Tape, n: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..n {
+        let value = if t.bool() { t.ascii(32) } else { t.utf8(16) }
+        out.push(("k${i}_${t.ascii(8)}", value))
+    }
+    out
+}
+
+test "fuzz: session entries the tape chose are sealed into the cookie, read back next request, and lost when it changes or expires" (seed: u64, mut t: std.Tape) {
+    let entries = drawn_entries(mut t, t.uint_span(1, 4))
+    let at = t.uint_span(0, 4_095)
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, SessionStore.Cookie } {
+        let v1 = Visit.open(get("/", ""), Config {})
+        provide { Session.Live(v1.share()), Flash.Live(v1.share()), Cookies.Live(v1.share()), Csrf.Live(v1.share()), Current.Live(v1.share()) } {
+            for e in entries { Session.set(e.0, e.1.clone()) }
+        }
+        let first = close_visit(move v1, Config {})
+        let sealed = cookie_value(first.set_cookies, "_session") ?? ""
+        assert !sealed.is_empty()
+        for e in entries {
+            // The cookie is sealed: no value is readable in it.
+            assert e.1.len() < 8 || !sealed.contains(e.1)
+        }
+        let v2 = Visit.open(get("/", session_header(sealed)), Config {})
+        let read = provide { Session.Live(v2.share()), Flash.Live(v2.share()), Cookies.Live(v2.share()), Csrf.Live(v2.share()), Current.Live(v2.share()) } {
+            let out: Vec<Option<str>> = []
+            for e in entries { out.push(Session.get(e.0)) }
+            out
+        }
+        let _ = close_visit(move v2, Config {})
+        let changed = flipped(sealed, at % sealed.len())
+        let v3 = Visit.open(get("/", session_header(changed)), Config {})
+        let forged = provide { Session.Live(v3.share()), Flash.Live(v3.share()), Cookies.Live(v3.share()), Csrf.Live(v3.share()), Current.Live(v3.share()) } {
+            let out: Vec<Option<str>> = []
+            for e in entries { out.push(Session.get(e.0)) }
+            out
+        }
+        let _ = close_visit(move v3, Config {})
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_209_601))
+        let v4 = Visit.open(get("/", session_header(sealed)), Config {})
+        let expired = provide { Session.Live(v4.share()), Flash.Live(v4.share()), Cookies.Live(v4.share()), Csrf.Live(v4.share()), Current.Live(v4.share()) } {
+            let out: Vec<Option<str>> = []
+            for e in entries { out.push(Session.get(e.0)) }
+            out
+        }
+        let _ = close_visit(move v4, Config {})
+        let i: u64 = 0
+        for e in entries {
+            assert read.get_cloned(i) == .Some(.Some(e.1.clone()))
+            // A changed character either breaks the seal or (in a final character's unused bits)
+            // decodes to the same bytes: never another value.
+            let f = forged.get_cloned(i) ?? .None
+            assert f is .None || f == .Some(e.1.clone())
+            assert expired.get_cloned(i) == .Some(.None)
+            i += 1
+        }
+    }
+}
+
+/// URL-encoded text built only from well-formed pieces: field names, separators, `+`, and escapes
+/// that decode to ASCII or to whole UTF-8 characters.
+priv fn drawn_form(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = ["a", "b", "locale", "authenticity_token", "=", "&", "+", "%41", "%61", "%26", "%3D", "%2B", "%25", "%20", "%C3%A9", "x", "fr"]
+    let out = ""
+    let n = t.uint_span(0, 32)
+    for i in 0..n {
+        out.push(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "")
+    }
+    out
+}
+
+test "fuzz: form_field reads the first value of a well-formed field as http.Form.parse does" (seed: u64, mut t: std.Tape) {
+    let text = drawn_form(mut t)
+    let names: Vec<str> = ["a", "b", "locale", "authenticity_token", "a b", "A", "&", "=", "+", "fr"]
+    let name = names.get_cloned(t.uint_span(0, names.len() - 1)) ?? "a"
+    assert form_field(text, name) == http.Form.get_cloned(http.Form.parse(text), name)
 }

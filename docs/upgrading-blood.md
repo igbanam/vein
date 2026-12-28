@@ -200,6 +200,14 @@ Run every command from the repository root (or any folder under it), with
      bare `html"..."` writes for the cases the gate refuses (H16); a failure there means upstream
      changed, which is recorded in the ledger. Relaxing the gate is never automatic (H4).
 
+   Benchmarks (design 10.7, ruling W4-39): before the pin moves, run the compare of
+   `plans/bench/README.md` under the old toolchain (it must exit 0); after it moves, run it under
+   the new one and record the four rows' instructions, heap bytes and medians beside the old in
+   the ledger (a new compiler changes instruction counts, so a change here is the toolchain's,
+   not Vein's), then re-record `plans/bench/blog.jsonl` with that README's recording command on
+   an idle machine. Also re-read what the new `blood bench` calls a regression (`blood guide
+   perf`, and a throwaway benchmark slowed on purpose) and correct that README if it moved.
+
    Stores (rulings U3, U11; durable): a tool or test that starts `blood` in a temporary folder
    passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
    (for example `<tmp>/stores/<name>` beside `<tmp>/apps/<name>`), so removing the temporary

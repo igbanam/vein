@@ -1,7 +1,9 @@
 namespace vein.web
 
-// Fuzz tests of the parameter parsers. The tape VM refuses upstream's request reader paths that
-// carry host effects, so these drive the collectors and the tree directly.
+// Fuzz tests of the parameter parsers. The first three drive the collectors and the tree directly
+// (written when the tape refused host effects on the request path; `plans/upstream.md`, B15); the
+// last drives a whole request, read by upstream's reader, through `request_tree` and
+// `params_at`.
 
 /// Text built from pieces of the bracket grammar, or arbitrary bytes.
 priv fn drawn_query(mut t: std.Tape) -> Vec<u8> {
@@ -82,5 +84,49 @@ test "fuzz: decoding into PostParams never traps" (seed: u64, mut t: std.Tape) {
     for issue in issues {
         // An issue names a path; only a key could carry the marker, never a value.
         assert issue.contains(": ")
+    }
+}
+
+/// `bytes` as request-target text upstream's reader takes: the bracket grammar's bytes
+/// (`[ ] = & +`) and unreserved bytes as they are, every other byte `%XX` (`%` too: the reader
+/// refuses a malformed escape in a target, so those reach the collector through the body).
+priv fn target_text(bytes: [u8]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' || b == '[' || b == ']' || b == '=' || b == '&' || b == '+' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}
+
+test "fuzz: a whole request reads into params or is refused 400, 413 or 414, never traps" (seed: u64, mut t: std.Tape) {
+    let query = target_text(drawn_query(mut t))
+    let body = std.text.from_utf8_lossy(drawn_query(mut t))
+    let headers = match t.uint_span(0, 2) {
+        0 => "Content-Type: application/x-www-form-urlencoded\r\n"
+        1 => "Content-Type: multipart/form-data; boundary=XyZzy\r\n"
+        _ => "Content-Type: text/plain\r\n"
+    }
+    let limits = drawn_limits(mut t)
+    // Upstream's reader takes every request built here, so each case reaches `request_tree`.
+    let .Some(req) = parsed_request("POST", "/posts?$query", headers, body) else {
+        assert false
+        return
+    }
+    match try request_tree(req, limits) {
+        .Ok(tree) => assert tree_lines(tree).len() <= limits.max_keys,
+        .Err(e) => assert http.Status.status(e) == 400 || http.Status.status(e) == 413,
+    }
+    provide { Current.Memory } {
+        match try params_at<PostParams>(req, "post") {
+            .Ok(p) => assert p.tags.len() <= ParamLimits {}.max_keys,
+            .Err(http.Answered { answer }) => assert answer.status == 400 || answer.status == 413 || answer.status == 414,
+        }
     }
 }
