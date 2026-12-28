@@ -139,3 +139,16 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   question 2); the fix wave's scoped re-review covers them.
 - Every fixed test trapped before its clamp (watched: `bounds_check` or `integer_overflow` at
   the helper's line).
+
+## Item 5: `vein.zone`'s echo (C-4)
+
+- `shown_name`: the first 64 bytes, cut on a character boundary, C0, DEL and C1 controls as
+  spaces; used in every `UnknownZone` (both layers) and in `load_or_utc`'s `zone` log field.
+- Ruling: the fuzz test the brief names (`fuzz: any zone name loads, or is unknown, and never
+  names a path outside the zone folder`) is a tape test over the pure guard and the echo, and
+  its loading half is a `verify.property` against `Zones.System` on `std.sys.MemFs` (a zone
+  folder with New York and an `/etc/passwd` that is valid TZif: only `UTC` and
+  `America/New_York` ever load) — why: a tape test cannot provide `std.sys.MemFs` (COMMON) —
+  cost if wrong: none (both run in gate 1; the tape half in gate 4).
+- What users see: `vein.zone.Error.UnknownZone { name }` and the `vein.zone` warning's `zone`
+  field carry at most 64 bytes of the name, control characters as spaces.
