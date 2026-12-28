@@ -204,6 +204,45 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   `-c` reads its line from a pipe or a file, which needs a shell or a file written into the
   container; the tool's steps are argument arrays — cost if wrong: none (the same digest of the
   same file, the same refusal).
+- What users see: superseded by fix round 1 (L-cred-parent) below.
+
+## Fix round 1 (the security review and the task review of part 1)
+
+- Ruling L-dom-items (applied): attributes count against `max_nodes` with the nodes; an element
+  and its attributes are charged before they are pushed (memory bound; not observable in a
+  result, since the check before the next token refuses the same input one tag later).
+- Ruling (L-scan-dots, completed): a line whose code ends with `.` is joined by the next code
+  line; `code_lines` strips a string-aware trailing `//` comment first (`vein_check`'s
+  `code_of` already did). A line starting with `{` joins a line ending with a dotted path; the
+  space before `:` goes.
+- Ruling (minor 5): a marker covers what lies on its own physical line; a joined line keeps
+  each physical line's start and reason, and a named text is covered when a line it lies on
+  carries a reason (so a split sink is covered by a marker on either of its lines, and a sink
+  wholly on another line is not). The reviewer's literal fixture (`sql.frag("SELECT 1") //
+  vein:trusted fixed` then `.frag(x)`) is not a sink on its second line in either scanner (no
+  rule matches a bare `.frag(`), so the fixture used is `wrap(sql.frag("SELECT 1")) //
+  vein:trusted fixed` then `.and(sql.frag(x))`.
+- Ruling (minor 4): `sql.Db.run` is judged on its third argument (its signature: `tx, kind, s,
+  params, stmt_id`); `sql.Db.exec` is listed although `sql.Db` has no such operation on 0.0.25;
+  a `sql.BatchOp { … sql: … }` literal (tracked across lines as the `Message` literal is) is
+  judged on its `sql:` value.
+- Minor 3: the anonymous `let m: vein.mail.Message = .{ …, html: … }` is flagged (`type_path =
+  .{` in any spacing). Not seen: a `.{ … }` literal whose type is only inferred (`f(.{ html: …
+  })` passed to a `Message` parameter).
+- Minor 6: `vein check`'s `Keys.Fixed` exemption is the app root's `bench.blood` only;
+  `vein_check`'s rule is unchanged.
+- Minor 10: `check_relay` rejects `!=` and `.eq(` on a line naming `user` or `password`.
+- Ruling L-cred-parent (applied): the plain parent is `$XDG_RUNTIME_DIR/vein-credentials` when
+  `XDG_RUNTIME_DIR` is set and is a private folder (a folder, not a link, no group or other
+  bits), else `$HOME/.cache/vein-credentials` (`.cache` made when missing); with neither set,
+  `credentials edit` refuses, saying to set `XDG_RUNTIME_DIR` or `HOME`. Ruling (the choice):
+  an `XDG_RUNTIME_DIR` that is set but not private (or missing) is passed over for `$HOME/.cache`,
+  not refused — why: it is a convenience the system sets, `$HOME` is the user's own, and refusing
+  would stop editing on a machine where only that variable is wrong — cost if wrong: a user who
+  set `XDG_RUNTIME_DIR` to a shared folder on purpose gets `$HOME/.cache` silently. What the new
+  base guarantees: another local user cannot create or replace the parent unless they can write
+  into the user's own runtime folder or home; nothing else is claimed.
 - What users see: `vein credentials edit` writes its plain file under
-  `<temporary folder>/vein-credentials/` (made 0700) and refuses to run when that folder is not
-  a private folder.
+  `$XDG_RUNTIME_DIR/vein-credentials/` (when that folder is private) or
+  `$HOME/.cache/vein-credentials/`, made 0700, never in a shared temporary folder; with neither
+  variable set it refuses.
