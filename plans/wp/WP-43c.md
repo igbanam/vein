@@ -117,6 +117,25 @@ writes nothing and `vein.turbo.broadcast` fails for it; `pub fn vein.cable.publi
   node limit (they hold the reader linear), the sanitize and `plain_text` ones read a list of
   49,000 items and a list past the limit (as text / empty), and rich text's "four mebibytes of
   markup are stored" stores 32,768 paragraphs of 128 bytes (65,536 nodes).
-- What users see: a rich-text body (or any `sanitize` input) with more than 100,000 nodes or a
-  tag with more than 256 attributes is refused by `vein.richtext.write` (`Markup(TooLarge)`) and
-  written as escaped text by `sanitize`.
+- What users see (item 3): a rich-text body (or any `sanitize` input) with more than 100,000
+  nodes or a tag with more than 256 attributes is refused by `vein.richtext.write`
+  (`Markup(TooLarge)`) and written as escaped text by `sanitize`.
+
+## Item 4: helpers safe only through their callers (C-3, A-12, C-8)
+
+Each clamps inside itself, with a fixed out-of-range test and a `fuzz:` test with arbitrary
+positions in a new file beside it: `vein.dom` `lower_range`, `same_text`
+(`helpers_fuzz_tests.blood`); `vein.i18n` `copy_of` (`locale_fuzz_tests.blood`, since
+`fuzz_tests.blood` there is Task 10's); `vein.storage` `first_dir`, `key_dir` (a shorter key
+names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
+(`builder_fuzz_tests.blood`); `vein.mailbox` `is_word`, `find_in` (`helpers_fuzz_tests.blood`).
+
+- Ruling: `vein.view`'s `push_grouped` (`pkg/vein/view/numbers.blood`, A-12's second helper) is
+  clamped here too, with `numbers_fuzz_tests.blood`, although `pkg/vein/view/**` is not in the
+  brief's file list — why: the brief's item 4 names "the second helper A-12 names", which is this
+  one, and no other live task holds `vein.view` — cost if wrong: a two-line conflict for the
+  folder's holder.
+- `vein.mailbox`'s two clamps go in without their own security review (lead's ruling on C-8
+  question 2); the fix wave's scoped re-review covers them.
+- Every fixed test trapped before its clamp (watched: `bounds_check` or `integer_overflow` at
+  the helper's line).
