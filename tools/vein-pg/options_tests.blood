@@ -1,0 +1,157 @@
+namespace vein_pg
+
+test "no arguments ask for nothing and name no server" {
+    let o = parse_args([]) catch { _ => Options { url: .Some(std.Redacted.new("x")), only: [], list: true } }
+    assert o.url is .None
+}
+
+test "--url keeps the url it is given" {
+    let o = parse_args(["--url", "postgres://u:pw@127.0.0.1:5449/postgres"]) catch { _ => Options { url: .None, only: [], list: false } }
+    let got = match o.url {
+        .Some(u) => u.expose().to_owned(),
+        .None => "",
+    }
+    assert got == "postgres://u:pw@127.0.0.1:5449/postgres"
+}
+
+test "-k may be given more than once" {
+    let o = parse_args(["-k", "job", "-k", "cable"]) catch { _ => Options { url: .None, only: [], list: false } }
+    assert o.only == ["job", "cable"]
+}
+
+test "--list asks for the names only" {
+    let o = parse_args(["--list"]) catch { _ => Options { url: .None, only: [], list: false } }
+    assert o.list
+}
+
+test "an unknown argument is a usage error" {
+    assert (try parse_args(["--verbose"])).is_err()
+}
+
+test "--url without a value is a usage error" {
+    assert (try parse_args(["--url"])).is_err()
+}
+
+test "-k followed by another flag is a usage error" {
+    assert (try parse_args(["-k", "--list"])).is_err()
+}
+
+test "--url given twice is a usage error" {
+    assert (try parse_args(["--url", "postgres://a@h/d", "--url", "postgres://b@h/d"])).is_err()
+}
+
+test "a usage error does not repeat the url's password" {
+    let message = match try parse_args(["--url", "postgres://u:sekrit@h/d", "--url", "postgres://u:sekrit@h/d"]) {
+        .Err(.Usage { message }) => message,
+        _ => "",
+    }
+    assert !message.contains("sekrit")
+}
+
+test "every check runs when no -k is given" {
+    assert selected("job.claim", [])
+}
+
+test "a check runs when its name contains a -k text" {
+    assert selected("job.claim", ["claim"])
+}
+
+test "a check whose name contains no -k text does not run" {
+    assert !selected("job.claim", ["cable"])
+}
+
+test "a passing check prints ok and its name" {
+    assert result_line("server.select_one", .None, ["pw"]) == "ok   server.select_one"
+}
+
+test "a failing check prints FAIL, its name and why" {
+    assert result_line("server.select_one", .Some("refused"), ["pw"]) == "FAIL server.select_one: refused"
+}
+
+test "a failing check's message never shows the password" {
+    let line = result_line("server.version", .Some("could not open postgres://u:hunter2@h/d"), ["hunter2"])
+    assert !line.contains("hunter2")
+}
+
+test "a failing check's message marks where the password was" {
+    let line = result_line("server.version", .Some("u:hunter2@h"), ["hunter2"])
+    assert line.contains("u:<password>@h")
+}
+
+test "a failing check's message hides the password as written and decoded" {
+    let line = result_line("n", .Some("a%40b and a@b"), passwords_of("postgres://u:a%40b@h/d"))
+    assert line == "FAIL n: <password> and <password>"
+}
+
+test "the password is found in a url" {
+    assert passwords_of("postgres://u:hunter2@127.0.0.1:5449/postgres") == ["hunter2"]
+}
+
+test "a url without a password has none to hide" {
+    assert passwords_of("postgres://u@h/d").is_empty()
+}
+
+test "a pool url sets the schema, a connect timeout and the application name" {
+    assert url_for("postgres://u@h/d", "vein_pg_x") == "postgres://u@h/d?connect_timeout=5&application_name=vein_pg&options=-c%20search_path%3Dvein_pg_x"
+}
+
+test "a pool url keeps the query the url already has" {
+    assert url_for("postgres://u@h/d?sslmode=disable", "") == "postgres://u@h/d?sslmode=disable&connect_timeout=5&application_name=vein_pg"
+}
+
+test "a check's schema is its name with only letters, digits and underscores" {
+    assert schema_of("job.claim-two") == "vein_pg_job_claim_two"
+}
+
+test "every check has a name of its own" {
+    let names: Vec<str> = []
+    for c in all_checks() {
+        assert !names.contains(check_name(c))
+        names.push(check_name(c))
+    }
+}
+
+test "every check's name is a group and a part" {
+    for c in all_checks() {
+        assert check_name(c).contains(".")
+    }
+}
+
+test "an empty password hides nothing" {
+    assert hide("abc", "") == "abc"
+}
+
+test "a failing check's message is cut to its limit" {
+    let long = "x".repeat(MESSAGE_MAX + 50)
+    let line = result_line("n", .Some(long), [])
+    assert line.len() == "FAIL n: ".len() + MESSAGE_MAX
+}
+
+test "a failing check's message stays on one line" {
+    let line = result_line("n", .Some("a\nb"), [])
+    assert line == "FAIL n: a?b"
+}
+
+test "the major version is the digits server_version starts with" {
+    assert major_of("19.0 (Debian 19.0-2.pgdg13+1)") == 19
+}
+
+test "a two-part version reads its major" {
+    assert major_of("15.20") == 15
+}
+
+test "a beta version reads its major" {
+    assert major_of("16beta1") == 16
+}
+
+test "a version that starts with no digit reads as zero" {
+    assert major_of("devel") == 0
+}
+
+test "a version of endless digits reads as zero, not a trap" {
+    assert major_of("9".repeat(40)) == 0
+}
+
+test "the summary names the server's version" {
+    assert summary_line(3, 4, "15.20") == "3 of 4 checks passed on PostgreSQL 15.20"
+}

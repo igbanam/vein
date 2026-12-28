@@ -1,0 +1,83 @@
+/// The PostgreSQL run (ruling W4-31; WP-3A): `blood run vein_pg.main -- --url <postgres url>
+/// [-k <name>]... [--list]` runs named checks against a real server, each in a schema of its own
+/// that it creates and drops, and prints `ok` or `FAIL` per check, then a summary naming the
+/// server's version (`SHOW server_version`, ruling W4-6). It exits 0 when every selected check
+/// passed, 1 when one failed (or none matched `-k`), and 2 with `blocked: no server` when `--url`
+/// is absent, or for a usage error.
+///
+/// The URL carries a password: it is kept as a `std.Redacted<str>`, never printed, and every
+/// failure message has it replaced by `<password>` before it is printed.
+namespace vein_pg
+
+/// Runs the tool on this process's arguments and answers its exit status.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
+}
+
+/// `main` without the process: parses `args`, then lists the checks or runs them.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let options = parse_args(args) catch {
+        e => {
+            say("vein_pg: ${message_of(e)}")
+            return EXIT_BLOCKED
+        }
+    }
+    if options.list {
+        for c in all_checks() {
+            say(check_name(c))
+        }
+        return EXIT_OK
+    }
+    let .Some(url) = options.url else {
+        say(BLOCKED_LINE)
+        return EXIT_BLOCKED
+    }
+    let raw_url: str = url.expose().to_owned()
+    let secret = passwords_of(raw_url)
+    let version = match try server_version(url) {
+        .Ok(v) => v,
+        .Err(e) => {
+            say(result_line("server.reach", .Some(message_of(e)), secret))
+            return EXIT_FAILED
+        },
+    }
+    say("vein_pg: PostgreSQL ${printable(version)}")
+    let ran: u64 = 0
+    let passed: u64 = 0
+    for c in all_checks() {
+        let name = check_name(c)
+        if !selected(name, options.only) {
+            continue
+        }
+        ran += 1
+        let outcome: Option<str> = match try run_in_schema(c, url) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(message_of(e)),
+        }
+        if outcome is .None {
+            passed += 1
+        }
+        say(result_line(name, outcome, secret))
+    }
+    say(summary_line(passed, ran, version))
+    if ran == 0 || passed != ran { EXIT_FAILED } else { EXIT_OK }
+}
+
+/// The text of an `Error`.
+priv fn message_of(e: Error) -> str {
+    match e {
+        .Usage { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Writes one line to standard output.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        _ => {}
+    }
+}

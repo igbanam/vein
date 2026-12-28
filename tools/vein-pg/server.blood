@@ -1,0 +1,138 @@
+/// Reaching the server: pools for a check's own schema, and the schema made and dropped around
+/// each check.
+namespace vein_pg
+
+/// Where a check runs: the server and the schema made for it.
+pub struct Ctx {
+    pub url: std.Redacted<str>
+    pub schema: str
+}
+
+/// The password in `url` as written and percent-decoded (each once; none when it has none or
+/// does not parse), for `result_line` to hide.
+pub fn passwords_of(url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let view = std.url.parse_view(url) catch {
+        _ => return out
+    }
+    let info = view.userinfo
+    let colon = match try info.find(":") {
+        .Ok(i) => i,
+        .Err(_) => return out,
+    }
+    let raw = info[colon + 1..info.len()]
+    if raw.is_empty() {
+        return out
+    }
+    out.push(raw.clone())
+    let decoded = ""
+    if (try std.url.decode_component(raw, mut decoded)).is_ok() && decoded != raw && !decoded.is_empty() {
+        out.push(decoded)
+    }
+    out
+}
+
+/// `url` with the session settings every `vein_pg` connection uses: `search_path` set to
+/// `schema` (left alone when empty), a 5-second connect timeout and the application name
+/// `vein_pg`. `schema` is one `schema_of` made, so it needs no escaping.
+pub fn url_for(url: str, schema: str) -> str {
+    let out = url.clone()
+    out.push(if url.contains("?") { "&" } else { "?" })
+    out.push("connect_timeout=5&application_name=vein_pg")
+    if !schema.is_empty() {
+        out.push("&options=-c%20search_path%3D")
+        out.push(schema)
+    }
+    out
+}
+
+/// The schema a check runs in: `vein_pg_` and its name with every byte other than a letter or a
+/// digit as `_`.
+pub fn schema_of(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("vein_pg_") { out.push_byte(b) }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        out.push_byte(if ok { b } else { '_' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A pool (at most 10 connections, `sql.pg`'s default) whose sessions read and write `schema`.
+/// Its error names no part of the URL.
+pub fn open_pool(url: std.Redacted<str>, schema: str) -> sql.pg.Pool fails { Error } {
+    let raw: str = url.expose().to_owned()
+    match try sql.pg.Pool.open_url(url_for(raw, schema)) {
+        .Ok(p) => p,
+        .Err(e) => fail .Failed { message: "could not open a pool: $e" },
+    }
+}
+
+/// A pool for the check's schema.
+pub fn ctx_pool(ctx: Ctx) -> sql.pg.Pool fails { Error } {
+    open_pool(ctx.url, ctx.schema)?
+}
+
+/// A `Failed` error naming `what`, the `sql.Error`, and the server's last error on `pool`, if any.
+pub fn db_error(pool: sql.pg.Pool, what: str, e: sql.Error) -> Error {
+    let detail = match pool.last_server_error() {
+        .Some(s) => " (SQLSTATE ${s.code}: ${s.message})",
+        .None => "",
+    }
+    .Failed { message: "$what: $e$detail" }
+}
+
+/// A `Failed` error with `message`.
+pub fn failed(message: str) -> Error {
+    .Failed { message: message.clone() }
+}
+
+/// Fails with `message` unless `ok`.
+pub fn expect(ok: bool, message: str) fails { Error } {
+    if !ok {
+        fail .Failed { message: message.clone() }
+    }
+}
+
+@derive(sql.Row)
+priv struct VersionRow {
+    priv server_version: str
+}
+
+/// `SHOW server_version` on the server, through a pool of one.
+pub fn server_version(url: std.Redacted<str>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(url, "")?
+    defer sql.pg.Pool.close(move pool)
+    let got = try {
+        provide { sql.pg.Pooled(pool) } { sql"SHOW server_version".query_one<VersionRow>()? }
+    }
+    match got {
+        .Ok(r) => r.server_version.clone(),
+        .Err(e) => fail db_error(pool, "SHOW server_version", e),
+    }
+}
+
+/// Runs `statement` on the server outside any check's schema, through a pool of one.
+priv fn admin(url: std.Redacted<str>, statement: sql.Query) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(url, "")?
+    defer sql.pg.Pool.close(move pool)
+    let done = try {
+        provide { sql.pg.Pooled(pool) } { let _ = statement.exec()? }
+    }
+    if done is .Err(e) {
+        fail db_error(pool, "admin statement", e)
+    }
+}
+
+/// Creates the schema of `check` (dropping a stale one first), runs the check in it, and drops it
+/// again whether the check passed or failed.
+pub fn run_in_schema(check: Check, url: std.Redacted<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let schema = schema_of(check_name(check))
+    let id = sql.ident(schema)
+    admin(url, sql"DROP SCHEMA IF EXISTS $id CASCADE")?
+    admin(url, sql"CREATE SCHEMA $id")?
+    let outcome = try run_check(check, Ctx { url: std.Redacted.new(url.expose().to_owned()), schema: schema.clone() })
+    let dropped = try admin(url, sql"DROP SCHEMA IF EXISTS $id CASCADE")
+    outcome?
+    dropped?
+}

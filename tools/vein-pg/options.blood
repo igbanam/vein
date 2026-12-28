@@ -1,0 +1,172 @@
+/// What `vein_pg` reads from its command line and how it writes a result: the parts of the tool
+/// that need no server, so package tests hold them (ruling W4-31).
+namespace vein_pg
+
+/// The exit status when every selected check passed.
+pub const EXIT_OK: u8 = 0
+
+/// The exit status when a check failed, or none matched `-k`.
+pub const EXIT_FAILED: u8 = 1
+
+/// The exit status when there is no server to run against (`--url` absent) or the command line
+/// is wrong.
+pub const EXIT_BLOCKED: u8 = 2
+
+/// The line printed when `--url` is absent (W4-31).
+pub const BLOCKED_LINE: str = "blocked: no server"
+
+/// What the text standing for the URL's password reads, wherever a message would show it.
+pub const PASSWORD_MARK: str = "<password>"
+
+/// The longest message a `FAIL` line carries, in bytes; a longer one is cut.
+pub const MESSAGE_MAX: u64 = 400
+
+/// What the command line asked for.
+pub struct Options {
+    /// The server, as a `postgres://` URL. It carries a password, so it is never printed.
+    pub url: Option<std.Redacted<str>>
+    /// The `-k` texts: a check runs when its name contains one of them; every check when empty.
+    pub only: Vec<str>
+    /// `--list`: print the checks' names and run nothing.
+    pub list: bool
+}
+
+/// What can go wrong in `vein_pg`.
+pub enum Error {
+    /// The command line is wrong.
+    Usage { message: str }
+    /// A check found something other than what it expected; `message` never holds the password.
+    Failed { message: str }
+}
+
+/// Reads `args` (without the program name): `--url <url>`, `-k <text>` (repeatable) and
+/// `--list`. Anything else is a usage error. `--url` given twice is a usage error.
+pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
+    let out = Options { url: .None, only: [], list: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        i += 1
+        if a == "--list" {
+            out.list = true
+            continue
+        }
+        if a != "--url" && a != "-k" {
+            fail .Usage { message: "unknown argument `${printable(a)}`; use --url <postgres url>, -k <name> or --list" }
+        }
+        let value = args.get_cloned(i) ?? ""
+        i += 1
+        if value.is_empty() || value.starts_with("-") {
+            fail .Usage { message: "$a needs a value" }
+        }
+        if a == "-k" {
+            out.only.push(value)
+        } else {
+            if out.url is .Some(_) {
+                fail .Usage { message: "--url is given twice" }
+            }
+            out.url = .Some(std.Redacted.new(value))
+        }
+    }
+    out
+}
+
+/// True when the check `name` runs under `only` (the `-k` texts): no texts, or one of them is
+/// part of the name.
+pub fn selected(name: str, only: [str]) -> bool {
+    if only.is_empty() {
+        return true
+    }
+    for k in only {
+        if name.contains(k) {
+            return true
+        }
+    }
+    false
+}
+
+/// The line a check's result prints: `ok   <name>` or `FAIL <name>: <message>`, the message with
+/// every occurrence of each of `secrets` replaced by `<password>`, then cut to `MESSAGE_MAX`
+/// bytes and made printable. An empty secret hides nothing.
+pub fn result_line(name: str, failure: Option<str>, secrets: [str]) -> str {
+    match failure {
+        .None => "ok   $name",
+        .Some(m) => {
+            let text = m.clone()
+            for s in secrets {
+                text = hide(text, s)
+            }
+            "FAIL $name: ${printable(cut(text, MESSAGE_MAX))}"
+        },
+    }
+}
+
+/// `text` with every occurrence of `secret` replaced by `<password>`; `text` itself when `secret`
+/// is empty.
+pub fn hide(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        return text.clone()
+    }
+    text.replace(secret, PASSWORD_MARK)
+}
+
+/// The first `most` bytes of `text`, ending on a character boundary.
+priv fn cut(text: str, most: u64) -> str {
+    if text.len() <= most {
+        return text.clone()
+    }
+    let end: u64 = 0
+    for c in text.chars() {
+        let next = end + char_len(c)
+        if next > most {
+            break
+        }
+        end = next
+    }
+    text[0..end]
+}
+
+priv fn char_len(c: u32) -> u64 {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// `text` with every byte outside printable ASCII shown as `?`, so a line stays one line.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        out.push_byte(if b >= 0x20 && b <= 0x7E { b } else { '?' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The summary line after the results: how many passed, out of how many ran, and the server.
+pub fn summary_line(passed: u64, ran: u64, version: str) -> str {
+    "$passed of $ran checks passed on PostgreSQL ${printable(version)}"
+}
+
+/// The major version in `server_version` text (`19.0 (Debian ...)`, `15.20`, `16beta1`): the
+/// digits it starts with; 0 when it starts with none or they overflow.
+pub fn major_of(version: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(version) {
+        if b < '0' || b > '9' {
+            break
+        }
+        if n > 100_000 {
+            return 0
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The oldest PostgreSQL major Vein supports (the owner's answer to OQ-1).
+pub const OLDEST_MAJOR: u64 = 15
