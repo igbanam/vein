@@ -1,0 +1,56 @@
+# WP-43c: Task 9's fix wave, part 1 (the security audit's fixes outside `vein.web` and `vein.gen`)
+
+Brief: `.superpowers/sdd/2026-12-27-vein-wave-4/task-9-fix-1-brief.md` (ten items, the lead's
+rulings in `progress.md`). Findings: `task-9-audit-a.md`, `-b.md`, `-c.md` beside it. Base
+15e4345. One commit per item.
+
+## Item 1: the topic split (A-2, L-topic-split) with the budget and the cap (C-1, L-cable-budget)
+
+Built as the lead's seam says: `pub const vein.cable.CHANNEL_TOPIC_PREFIX = "vein.channel:"`;
+the sockets follow, poll and publish `prefix + stream`; a channel stream is at most 499 bytes;
+the stream route answers 404 for a well-signed name with the prefix; `vein.turbo.stream_from`
+writes nothing and `vein.turbo.broadcast` fails for it; `pub fn vein.cable.publish_to_channel`.
+
+- Ruling: the sockets keep their cursors, back-offs and held broadcasts under the stream name
+  and translate to the topic only at the three `PubSub` calls (head through a new private
+  `first_cursor_of(c, key, topic)`, poll, publish) — why: `Received.Message`/`Unsubscribe` hand
+  the app its own stream name, and one translation point per call is the smallest change —
+  cost if wrong: none outside the package (all private).
+- Ruling: a new variant `vein.cable.Error.Refused` (no existing one fits): `vein.turbo.broadcast`
+  of a prefixed name, `publish_to_channel` with an empty stream or data that is not a JSON
+  object. A stream past 499 bytes is `TooLarge` (the topic limit, as before) — why: `TooLarge`
+  and `Signature` say something else, and the brief allows a new variant — cost if wrong: an
+  exhaustive `match` on `vein.cable.Error` outside Vein needs one more arm (none in Vein's tree,
+  the blog or the generated texts; `tools/vein-pg` has a `_` arm).
+- Ruling: `publish_to_channel` refuses data that is not one JSON object (64 KiB, depth 32, the
+  sockets' own `is_json_object`) instead of publishing what the sockets would drop — why: a
+  silent drop hides a server-side bug — cost if wrong: none (the sockets drop it anyway).
+- Ruling (the cap's cadence): the count cap runs on every publish, after its insert, for the
+  topic just published (`DELETE … WHERE topic = $1 AND id <= (SELECT id … ORDER BY id DESC LIMIT
+  1 OFFSET 1000)`), not only on the 100th publish with the age trim — why: the 100th-publish
+  counter counts across topics, so a topic whose publishes never land on a multiple of 100 (two
+  topics alternating) would never be capped; per publish the bound is exact ("at most 1,000")
+  — cost if wrong: one more indexed statement per publish (a walk of at most 1,001 entries of
+  `(topic, id)`); in a PostgreSQL transaction a failed cap aborts the publish (`Backend`), where
+  on SQLite and outside a transaction it is logged (`op: "cap"`) and the message kept.
+- Ruling (the budget's shape): 64 KiB of message bytes a socket a second (all texts it hands
+  `receive`, a subscribe included), enforced exactly: the frame reader looks at the size of the
+  text a final frame would end before reading it and leaves it in the reader when it would pass
+  the second's bytes; the socket is then not read until its window ends. The budget is at least
+  `max_message_bytes`, so a window that took nothing yet always takes the next message — why:
+  "no more than the budget in one second", and a raised message limit must not stall a socket
+  for ever — cost if wrong: a message of 64 KiB behind any other bytes in its second waits up
+  to one second.
+- Redis: `vein.cable.redis.PubSub` already keeps a topic's newest 1,000 (`ZREMRANGEBYRANK` in
+  its publish script, its doc): unchanged.
+- C-3 question 8 (the stall): REAL, and narrower than reasoned. A masked frame under 65,536
+  bytes has an 8-byte head (not 14), so the frames a 64 KiB read cannot hold are payloads of
+  65,529 to 65,536 bytes (65,537 to 65,550 on the wire); the 65,530 and 65,536 tests failed
+  before the fix (0 replies in three ticks). Fixed: a socket is read while its reader holds
+  less than `max(64 KiB, max_message_bytes + 14)`.
+- Not migrated: messages stored under an old topic name before the split stay under it and are
+  trimmed by age and the cap; a channel's subscribers reconnecting after the upgrade start from
+  the new topic's head.
+- PostgreSQL: the cap's statement ran on a real `postgres:19` (19.0) through
+  `tools/vein-pg`'s `cable.db` check, extended (1,150 publishes, 1,000 kept, the oldest kept is
+  `m150`); all ten `cable.*` checks passed there (one skipped: needs `--container`).
