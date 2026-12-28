@@ -212,3 +212,22 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   brief routes this item to `visit/state.blood`'s `too_large`); the tests are in
   `pipeline/finish_tests.blood` — cost if wrong: none for buffered routes (the server never
   buffers more than it was told).
+
+### Step 10 (Task 21's two tests; PF-3)
+
+- Ruling 43a-csrf-put: the generated app test "an upload of 8,388,609 bytes without the csrf token
+  is refused 422 and the token still works": the upload route's 100 MiB limit does not lift the
+  visit's CSRF check, and the refused upload leaves its token usable.
+- Ruling 43a-variants: "encoded variants at 8 MiB" is read as the brief's pointer gives it
+  (`variant.blood`): a noise PNG of 1,450² pixels (over 8,388,608 bytes, past the parameter limit,
+  so it came through the upload route) makes its 64×64 variant as PNG, JPEG and WebP. The other
+  reading, an upload path written with escapes (`%64isk`, `//`, a trailing `/`) at 8 MiB + 1, is
+  already pinned by three generated tests ("an upload to a percent-encoded upload path keeps the
+  parameter limit" and its two siblings), so both readings are now held.
+- Ruling 43a-pf3: PF-3 is closed by a text-level test in `tools/vein-check/js_tests.blood`: the
+  real `vein_cable.js` holds the reopen path in order (the `turbo:load` listener and `subscribe`
+  call `refresh()`; `refresh()` returns when stopped or when `pageToken() === this.token`, else
+  detaches, closes the old socket and calls `open()`; `open()` reads `this.token = pageToken()`
+  before it makes the new `WebSocket`). It is not behavioural (no JavaScript runs, D3, W3-22): a
+  changed condition inside one of those lines that keeps its text would pass. The script is
+  unchanged, so its `SHA256SUMS`, embedded and example copies are unchanged.
