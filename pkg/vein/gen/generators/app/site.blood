@@ -456,7 +456,10 @@ priv fn took_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> b
 /// The most body bytes the visit lets `req` carry: `MOST_UPLOAD_BYTES` on the upload route (a
 /// `PUT` to `DISK_UPLOAD_PREFIX` and one token segment, which `Site.Root` caps at that size and
 /// `vein.storage.Files.disk_upload` checks against its token), `config.params.max_bytes`, the
-/// limit of every form and parameter, everywhere else.
+/// limit of every form and parameter, everywhere else. A body is refused past the smaller of
+/// this and the route's own limit, which the server checks first (1 MiB unless the route's
+/// `http.RoutePolicy` raises `max_body`): a route raised past `config.params.max_bytes` (8 MiB
+/// unless lowered) needs that raised too.
 priv fn body_limit(req: http.Request, config: vein.web.Config) -> u64 {
     if req.method() is .Put && !upload_token(req).is_empty() { return MOST_UPLOAD_BYTES }
     config.params.max_bytes
@@ -1099,7 +1102,8 @@ priv const APP_TESTS_TEXT: str = """
     }
 
     // The upload route takes the 100 MiB its root route allows; every other request keeps the
-    // parameter limit (1 MiB by default, the server's own), and the visit answers 413 past it.
+    // parameter limit (8 MiB by default), and the visit answers 413 past it; the server's own
+    // 1 MiB refuses a body sooner on every route whose policy does not raise it.
 
     test "an upload of 8,388,609 bytes to the upload route is stored" {
         provide {
@@ -1176,17 +1180,22 @@ priv const APP_TESTS_TEXT: str = """
         }
     }
 
+    // Through the server, whose own body limit (1 MiB unless a route's policy raises it) refuses
+    // a body before the visit's (8 MiB unless lowered) is reached.
     test "a form of 2 MiB is refused with 413, as the server's 1 MiB limit refuses it" {
         provide {
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
             vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
             vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
             vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
-            Site.Web(test_config()),
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
         } {
             ready()?
-            let form = "Content-Type: application/x-www-form-urlencoded\\r\\n$${visit_headers()}"
-            assert http.call(.Post, "/", form, "a".repeat(2_097_152)).status == 413
+            let server = http.TestServer.new()?
+            let req = http.TestReq.post("/").header("Content-Type", "application/x-www-form-urlencoded").body_text("a".repeat(2_097_152))
+            assert server.call(req).status == 413
         }
     }
 
