@@ -1,7 +1,9 @@
 namespace vein.web
 
-// Fuzz tests of the parameter parsers. The tape VM refuses upstream's request reader paths that
-// carry host effects, so these drive the collectors and the tree directly.
+// Fuzz tests of the parameter parsers. The first three drive the collectors and the tree directly
+// (written when the tape refused host effects on the request path; `plans/upstream.md`, B15); the
+// last drives a whole request, read by upstream's reader, through `request_tree` and
+// `params_at`.
 
 /// Text built from pieces of the bracket grammar, or arbitrary bytes.
 priv fn drawn_query(mut t: std.Tape) -> Vec<u8> {
@@ -82,5 +84,26 @@ test "fuzz: decoding into PostParams never traps" (seed: u64, mut t: std.Tape) {
     for issue in issues {
         // An issue names a path; only a key could carry the marker, never a value.
         assert issue.contains(": ")
+    }
+}
+
+test "fuzz: a whole request reads into params or is refused 400, 413 or 414, never traps" (seed: u64, mut t: std.Tape) {
+    let query = std.text.from_utf8_lossy(drawn_query(mut t)).replace(" ", "+").replace("#", "%23")
+    let body = std.text.from_utf8_lossy(drawn_query(mut t))
+    let headers = match t.uint_span(0, 2) {
+        0 => "Content-Type: application/x-www-form-urlencoded\r\n"
+        1 => "Content-Type: multipart/form-data; boundary=XyZzy\r\n"
+        _ => "Content-Type: text/plain\r\n"
+    }
+    let limits = drawn_limits(mut t)
+    let .Some(req) = parsed_request("POST", "/posts?$query", headers, body) else { return }
+    if (try request_tree(req, limits)) is .Ok(tree) {
+        assert tree_lines(tree).len() <= limits.max_keys
+    }
+    provide { Current.Memory } {
+        match try params_at<PostParams>(req, "post") {
+            .Ok(p) => assert p.tags.len() <= ParamLimits {}.max_keys,
+            .Err(http.Answered { answer }) => assert answer.status == 400 || answer.status == 413 || answer.status == 414,
+        }
     }
 }
