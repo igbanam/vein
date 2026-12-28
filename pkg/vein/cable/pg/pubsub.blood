@@ -18,12 +18,15 @@ namespace vein.cable.pg
 /// - Called inside a transaction the caller holds (`sql.InTx`), `publish`'s transaction is a
 ///   savepoint of it (`sql.InTx` nests `begin` as a savepoint), and `pg_advisory_xact_lock` is
 ///   transaction-scoped: the topic's lock is held until the caller commits, so publishes on that
-///   topic from elsewhere wait for it,
+///   topic from elsewhere wait for it, and
 ///   two such transactions that publish on two topics in opposite orders can deadlock (PostgreSQL
-///   breaks it by failing one), and the `NOTIFY` is sent before the caller's commit, so a reader
-///   woken by it may find nothing yet and the message arrives by the 1 s sweep. Publish after the
-///   caller's commit, or use `vein.cable.PubSub.Db` inside a transaction (untested on a real
-///   server; WP-3A).
+///   breaks it by failing one). The `NOTIFY` is sent on another connection before the caller's
+///   commit, so a reader woken by it finds nothing yet and the message arrives by its 1 s sweep.
+///   Run on PostgreSQL 15 and 19 (`tools/vein-pg`, WP-3A): a publisher on the same topic waited
+///   the whole 600 ms the caller held, and a reader read the message about 400 ms after the
+///   commit, one sweep after the publish. A failed 100th publish inside a caller's transaction
+///   rolls back only its savepoint and stores the message once (also run). Publish after the
+///   caller's commit to have the notification find the message.
 /// - A topic past 512 bytes (so every topic over 7,000 bytes; `NOTIFY`'s payload limit is 8,000)
 ///   or a payload past 64 KiB fails `TooLarge` and stores and sends nothing. A failed transaction
 ///   fails `Backend` and sends no notification. A failed `NOTIFY` logs `Warn` on `vein.cable`
@@ -56,9 +59,13 @@ namespace vein.cable.pg
 /// of its own (`max_size: 1`, a short `connect_timeout` in its `pg.Config`), not the app's
 /// request pool.
 ///
-/// Waits (a known limit, for WP-3A to measure): when PostgreSQL is down or unreachable, one
-/// attempt per back-off window still waits for the connect to fail, up to the pool's connect
-/// limit, inside that tick. Notification payloads are only compared with topics this layer
+/// Waits (a known limit, measured on PostgreSQL 15 and 19 by `tools/vein-pg`, WP-3A): when
+/// PostgreSQL cannot be reached, one attempt per back-off window still waits for the connect to
+/// fail, up to the pool's connect timeout, inside that tick: 10 seconds with `sql.pg`'s default
+/// (what `sql.pg.Pool.open_url` gives), so give the cable's pool a short `connect_timeout` in its
+/// URL. Polls inside the window do not wait. When the server is stopped and started, a connect is
+/// refused at once (no poll took more than 30 ms) and listening resumed within one back-off
+/// window of the server answering again. Notification payloads are only compared with topics this layer
 /// already reads; they never add one. One poller: notifications are read by one caller at a time
 /// (`pump`); a concurrent caller takes none that time.
 pub layer PubSub(config: Config, pool: sql.pg.Pool): vein.cable.PubSub needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
