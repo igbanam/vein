@@ -148,8 +148,8 @@ priv fn make_mailbox_tables() needs { sql.Db, sql.pg.Pg } fails { Error } {
 /// Every statement of `pkg/vein/mailbox/schema.blood`: `accept` (the insert with `ON CONFLICT DO
 /// NOTHING ... RETURNING`; again for the same bytes, the read by message id and checksum),
 /// `accept_then`, `load` (the read by id), `settle` (its conditional update, a delivered message
-/// staying delivered), and `sweep` (the select with a bound `LIMIT`, the count over
-/// `vein_attachments`, the delete).
+/// staying delivered), and `sweep` (the select with a bound `LIMIT`, the delete, and the blob
+/// through `vein.storage.purge_if_unattached`: its lock and guarded delete).
 pub fn check_mailbox_messages(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
     let pool = ctx_pool(ctx)?
     defer sql.pg.Pool.close(move pool)
@@ -360,5 +360,321 @@ priv fn deliver(url: str, schema: str, ready: std.sync.Atomic<u64>) -> str needs
 priv fn hold(tx: u64, m: vein.mailbox.Inbound) needs { sql.Db } fails { vein.mailbox.Error } {
     provide { sql.InTx(tx) } {
         let _ = sql"SELECT pg_sleep(0.3)".exec() catch { e => fail vein.mailbox.Error.Database(e) }
+    }
+}
+
+// -- storage.clean_up (WP-43b) -------------------------------------------------------------
+
+/// `vein.storage.find`, `purge_if_unattached` and `sweep_unattached` (the lock, the guarded
+/// `DELETE ... WHERE NOT EXISTS ... RETURNING`, the select with its `NOT EXISTS` conditions and
+/// a bound `LIMIT`) on the PostgreSQL tables, whose foreign keys cascade: an attached blob stays;
+/// a free blob goes with its variant, the variant's record and its own failed-preview record (a
+/// record naming the blob twice); a blob younger than the grace period stays.
+pub fn check_storage_clean_up(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } { clean_up_body()? }
+    }
+}
+
+priv fn clean_up_body() needs { vein.storage.Blobs, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_storage_tables()?
+    let kept = vein.storage.store("kept.txt", "text/plain", std.bytes.of_str("kept")) catch { e => fail storage_fail("store kept", e) }
+    vein.storage.attach("posts", 1, "cover", kept) catch { e => fail storage_fail("attach kept", e) }
+    let free = vein.storage.store("free.png", "text/plain", std.bytes.of_str("free")) catch { e => fail storage_fail("store free", e) }
+    let small = vein.storage.store("small.png", "text/plain", std.bytes.of_str("small")) catch { e => fail storage_fail("store small", e) }
+    let (fid, sid) = (free.id, small.id)
+    let _ = sql"INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES (${fid}, 'w100', ${sid}, 0)".exec() catch { e => fail sql_fail("a variant record", e) }
+    let _ = sql"INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES (${fid}, 'preview:still:failed:integrity', ${fid}, 0)".exec() catch { e => fail sql_fail("a failed-preview record", e) }
+    let found = vein.storage.find(kept.id) catch { e => fail storage_fail("find", e) }
+    expect(found == .Some(kept.clone()), "find did not answer the stored blob")?
+    let none = vein.storage.find(9_999_999) catch { e => fail storage_fail("find a missing id", e) }
+    expect(none == .None, "find of a missing id answered a blob")?
+    let young = vein.storage.sweep_unattached(std.time.seconds(3_600)) catch { e => fail storage_fail("sweep within the grace period", e) }
+    expect(young == 0, "a sweep with an hour's grace took $young blobs")?
+    let held = vein.storage.purge_if_unattached(kept) catch { e => fail storage_fail("purge_if_unattached of an attached blob", e) }
+    expect(!held, "purge_if_unattached took an attached blob")?
+    let variant_alone = vein.storage.purge_if_unattached(small) catch { e => fail storage_fail("purge_if_unattached of a variant", e) }
+    expect(!variant_alone, "purge_if_unattached took a variant of another blob")?
+    std.sys.Clock.sleep(std.time.millis(20))
+    let swept = vein.storage.sweep_unattached(std.time.seconds(0)) catch { e => fail storage_fail("sweep", e) }
+    expect(swept == 1, "the sweep took $swept blobs, not the one free blob")?
+    let blobs = sql"SELECT count(*) FROM vein_blobs".scalar<i64>() catch { e => fail sql_fail("count blobs", e) }
+    let records = sql"SELECT count(*) FROM vein_variant_records".scalar<i64>() catch { e => fail sql_fail("count records", e) }
+    let links = sql"SELECT count(*) FROM vein_attachments".scalar<i64>() catch { e => fail sql_fail("count links", e) }
+    expect(blobs == 1 && records == 0 && links == 1, "the sweep left $blobs blobs, $records variant records, $links links")?
+    let bytes = vein.storage.Blobs.exists(kept.key) catch { e => fail storage_fail("exists", e) }
+    expect(bytes, "the attached blob's bytes are gone")?
+}
+
+// -- storage.sweep_race (WP-43b) -----------------------------------------------------------
+
+/// "`sweep_unattached` against a write that attaches the same blob at the same moment": a
+/// writer's transaction attaches a free blob and holds 300 ms; 100 ms in, `purge_if_unattached`
+/// of that blob runs on another connection, then, on a second blob, `sweep_unattached`. Each
+/// waits for the writer (its row lock on the blob meets the writer's key lock) and then keeps the
+/// blob: the blob, its bytes and the attachment all stay. And the other order: a blob purged
+/// first, a write that then attaches it fails cleanly (the foreign key), leaving no attachment.
+pub fn check_storage_sweep_race(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let (one, two) = provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            make_storage_tables()?
+            let a = vein.storage.store("a.txt", "text/plain", std.bytes.of_str("a")) catch { e => fail storage_fail("store a", e) }
+            let b = vein.storage.store("b.txt", "text/plain", std.bytes.of_str("b")) catch { e => fail storage_fail("store b", e) }
+            (a.id, b.id)
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(20))
+    let took_one = race(ctx, one, false)?
+    expect(took_one == "kept", "purge_if_unattached against a concurrent attach: $took_one")?
+    let took_two = race(ctx, two, true)?
+    expect(took_two == "kept", "sweep_unattached against a concurrent attach: $took_two")?
+    provide { sql.pg.Pooled(pool) } {
+        let blobs = sql"SELECT count(*) FROM vein_blobs".scalar<i64>() catch { e => fail sql_fail("count blobs", e) }
+        let links = sql"SELECT count(*) FROM vein_attachments".scalar<i64>() catch { e => fail sql_fail("count links", e) }
+        expect(blobs == 2 && links == 2, "after the races $blobs blobs and $links attachments stayed, not 2 and 2")?
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            let c = vein.storage.store("c.txt", "text/plain", std.bytes.of_str("c")) catch { e => fail storage_fail("store c", e) }
+            let gone = vein.storage.purge_if_unattached(c) catch { e => fail storage_fail("purge c", e) }
+            expect(gone, "a free blob was not purged")?
+            let late = try vein.storage.attach("posts", 9, "cover", c)
+            expect(late is .Err(.Database(_)), "attaching a purged blob did not fail with the database's refusal")?
+            let orphans = sql"SELECT count(*) FROM vein_attachments WHERE record_id = 9".scalar<i64>() catch { e => fail sql_fail("count late links", e) }
+            expect(orphans == 0, "a late attach left $orphans attachments to a blob that is gone")?
+        }
+    }
+}
+
+/// One race on blob `id`: a writer attaches it inside a transaction held 300 ms; 100 ms after
+/// the writer's insert, `purge_if_unattached` (or, with `sweep`, `sweep_unattached` with no
+/// grace) runs on another connection. Answers `kept` when the cleaner took nothing and the
+/// writer committed, else what happened.
+priv fn race(ctx: Ctx, id: i64, sweep: bool) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let attached = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let (writer, cleaner) = scope {
+        let w = fork { attach_and_hold(url_a, schema_a, id, attached)? }
+        let c = fork { clean_after(url_b, schema_b, id, sweep, attached)? }
+        (w.join(), c.join())
+    }
+    let wrote = match writer {
+        .Ok(w) => w,
+        .Err(e) => message_of(e),
+    }
+    let cleaned = match cleaner {
+        .Ok(c) => c,
+        .Err(e) => message_of(e),
+    }
+    if wrote == "committed" && cleaned == "nothing" { "kept" } else { "writer $wrote, cleaner $cleaned" }
+}
+
+/// The writer: attaches blob `id` in a transaction, says so, holds 300 ms, commits.
+priv fn attach_and_hold(url: str, schema: str, id: i64, attached: std.sync.Atomic<u64>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let blob = vein.storage.Blob { id, key: "", filename: "", content_type: "", byte_size: 0, checksum: "", created_at: 0 }
+    provide { sql.pg.Pooled(pool) } {
+        let got = try {
+            sql.tx_write { mut t =>
+                provide { sql.InTx(t.id()) } {
+                    vein.storage.attach("posts", id, "cover", blob) catch {
+                        vein.storage.Error.Database(e) => fail e,
+                        _ => fail sql.Error.Internal,
+                    }
+                    let _ = attached.fetch_add(1, .SeqCst)
+                    let _ = sql"SELECT pg_sleep(0.3)".exec()?
+                }
+            }?
+        }
+        let _ = attached.fetch_add(1, .SeqCst)
+        match got {
+            .Ok(_) => "committed",
+            .Err(e) => "failed: $e${server_said()}",
+        }
+    }
+}
+
+/// The cleaner: waits for the writer's insert, 100 ms more, then cleans blob `id`. Answers
+/// `nothing` when it took nothing.
+priv fn clean_after(url: str, schema: str, id: i64, sweep: bool, attached: std.sync.Atomic<u64>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let waited: u64 = 0
+    while attached.load(.SeqCst) < 1 && waited < 5_000 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        waited += 1
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    let blob = vein.storage.Blob { id, key: "", filename: "", content_type: "", byte_size: 0, checksum: "", created_at: 0 }
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory } {
+            if sweep {
+                let n = vein.storage.sweep_unattached(std.time.seconds(0)) catch { e => fail storage_fail("sweep_unattached", e) }
+                if n == 0 { "nothing" } else { "took $n" }
+            } else {
+                let took = vein.storage.purge_if_unattached(blob) catch { e => fail storage_fail("purge_if_unattached", e) }
+                if took { "took the blob" } else { "nothing" }
+            }
+        }
+    }
+}
+
+// -- storage.sweep_race_unlocked (WP-43b, why the lock) ------------------------------------
+
+/// The witness for ruling 43b-lock: the same race with `purge_if_unattached`'s guarded `DELETE`
+/// sent alone, without the row lock before it. READ COMMITTED: the delete reads its snapshot (no
+/// attachment yet), waits for the writer's key lock, then deletes the blob, and the cascade of
+/// `vein_attachments` takes the writer's committed attachment with it. Held as "the attachment
+/// is lost", so that a server that behaves otherwise shows up here.
+pub fn check_storage_sweep_race_unlocked(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let id = provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            make_storage_tables()?
+            let a = vein.storage.store("a.txt", "text/plain", std.bytes.of_str("a")) catch { e => fail storage_fail("store a", e) }
+            a.id
+        }
+    }
+    let attached = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let (writer, deleter) = scope {
+        let w = fork { attach_and_hold(url_a, schema_a, id, attached)? }
+        let d = fork { delete_unlocked_after(url_b, schema_b, id, attached)? }
+        (w.join(), d.join())
+    }
+    let wrote = match writer {
+        .Ok(w) => w,
+        .Err(e) => message_of(e),
+    }
+    let deleted = match deleter {
+        .Ok(n) => "$n",
+        .Err(e) => message_of(e),
+    }
+    let links = provide { sql.pg.Pooled(pool) } {
+        sql"SELECT count(*) FROM vein_attachments".scalar<i64>() catch { e => fail sql_fail("count links", e) }
+    }
+    expect(wrote == "committed" && deleted == "1" && links == 0, "unlocked: the writer $wrote, the delete took $deleted rows, $links attachments stayed")?
+}
+
+/// The guarded delete alone, 100 ms after the writer's insert; answers the rows it deleted.
+priv fn delete_unlocked_after(url: str, schema: str, id: i64, attached: std.sync.Atomic<u64>) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let waited: u64 = 0
+    while attached.load(.SeqCst) < 1 && waited < 5_000 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        waited += 1
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    provide { sql.pg.Pooled(pool) } {
+        sql"DELETE FROM vein_blobs WHERE id = ${id} AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = ${id}) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = ${id} AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = ${id} AND p.blob_id <> p.variant_id)".exec() catch { e => fail sql_fail("the unlocked delete", e) }
+    }
+}
+
+// -- mailbox.expire_pending (WP-43b, L-pending-age) ----------------------------------------
+
+/// `vein.mailbox.expire_pending` (the update with its `IN (SELECT ... LIMIT)`): a pending message
+/// past the retention becomes `failed` with a settling time, a delivered one is untouched; and a
+/// message a job settles `delivered` while the expiry waits on its row keeps `delivered` (the
+/// update reads `pending` again on the row it takes).
+pub fn check_mailbox_expire_pending(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let racing = provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            make_mailbox_tables()?
+            let first = vein.mailbox.accept(message()) catch { e => fail mailbox_fail("accept", e) }
+            let .New(m) = first else { fail failed("a first delivery was not New") }
+            let other = std.bytes.of_str("From: b@example.com\r\nMessage-ID: <two@example.com>\r\n\r\ntwo\r\n")
+            let second = vein.mailbox.accept(other) catch { e => fail mailbox_fail("accept two", e) }
+            let .New(d) = second else { fail failed("a second delivery was not New") }
+            let _ = vein.mailbox.settle(d.id, .Delivered) catch { e => fail mailbox_fail("settle", e) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            let young = vein.mailbox.expire_pending() catch { e => fail mailbox_fail("expire within the retention", e) }
+            expect(young == 0, "expiry within 30 days took $young messages")?
+            let n = vein.mailbox.expire_pending(vein.mailbox.Config { retention: std.time.seconds(0) }) catch { e => fail mailbox_fail("expire", e) }
+            expect(n == 1, "expiry settled $n messages, not the one pending")?
+            let state = vein.mailbox.load(m.id) catch { e => fail mailbox_fail("load", e) }
+            expect(state.state == .Failed, "the expired message is not failed")?
+            let mid = m.id
+            let at = sql"SELECT COALESCE(settled_at, 0) FROM vein_inbound_messages WHERE id = ${mid}".scalar<i64>() catch { e => fail sql_fail("read settled_at", e) }
+            expect(at > 0, "the expired message has no settling time")?
+            let kept = vein.mailbox.load(d.id) catch { e => fail mailbox_fail("load delivered", e) }
+            expect(kept.state == .Delivered, "expiry changed a delivered message")?
+            let third = std.bytes.of_str("From: c@example.com\r\nMessage-ID: <three@example.com>\r\n\r\nthree\r\n")
+            let r = vein.mailbox.accept(third) catch { e => fail mailbox_fail("accept three", e) }
+            let .New(x) = r else { fail failed("a third delivery was not New") }
+            x.id
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(20))
+    let settled = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let (job, expiry) = scope {
+        let j = fork { deliver_and_hold(url_a, schema_a, racing, settled)? }
+        let e = fork { expire_after(url_b, schema_b, settled)? }
+        (j.join(), e.join())
+    }
+    let jobbed = match job {
+        .Ok(w) => w,
+        .Err(e) => message_of(e),
+    }
+    let expired = match expiry {
+        .Ok(n) => "$n",
+        .Err(e) => message_of(e),
+    }
+    let state = provide { sql.pg.Pooled(pool) } {
+        sql"SELECT state FROM vein_inbound_messages WHERE id = ${racing}".scalar<str>() catch { e => fail sql_fail("read the raced state", e) }
+    }
+    expect(jobbed == "committed" && expired == "0" && state == "delivered", "a job settling while expiry waited: job $jobbed, expiry took $expired, state $state")?
+}
+
+/// The job: marks message `id` delivered in a transaction, says so, holds 300 ms, commits.
+priv fn deliver_and_hold(url: str, schema: str, id: i64, settled: std.sync.Atomic<u64>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        let got = try {
+            sql.tx_write { mut t =>
+                provide { sql.InTx(t.id()) } {
+                    let _ = sql"UPDATE vein_inbound_messages SET state = 'delivered', settled_at = 1 WHERE id = ${id}".exec()?
+                    let _ = settled.fetch_add(1, .SeqCst)
+                    let _ = sql"SELECT pg_sleep(0.3)".exec()?
+                }
+            }?
+        }
+        let _ = settled.fetch_add(1, .SeqCst)
+        match got {
+            .Ok(_) => "committed",
+            .Err(e) => "failed: $e${server_said()}",
+        }
+    }
+}
+
+/// The expiry: waits for the job's update, 100 ms more, then expires with no retention.
+priv fn expire_after(url: str, schema: str, settled: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let waited: u64 = 0
+    while settled.load(.SeqCst) < 1 && waited < 5_000 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        waited += 1
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    provide { sql.pg.Pooled(pool) } {
+        vein.mailbox.expire_pending(vein.mailbox.Config { retention: std.time.seconds(0) }) catch { e => fail mailbox_fail("expire_pending", e) }
     }
 }
