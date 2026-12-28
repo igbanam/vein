@@ -164,3 +164,17 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   a row holding `4000000000` is pushed with 2,147,483,647 and the row behind it moves too
   (SQLite: the push itself would not fail there; the clamped value is asserted on the job row).
 - What users see: none (a hand-written outbox row above an int4 is relayed with the int4 most).
+
+## Item 8: mail (L-mail-subject, C's question 6)
+
+- `vein.mail.deliver` logs `to_count`, `transport` and `outcome`; no `subject` (tests: no field
+  named `subject`, the subject's text in no field, delivered or failed).
+- Ruling: `Delivery.Log` (the development transport that logs a summary instead of sending)
+  keeps its `subject` field — why: the ruling names `deliver`, and that layer's purpose is to
+  show the developer the mail; generated production settings never select it — cost if wrong:
+  an app that runs `Delivery.Log` in production logs subjects (say so on the mail page).
+- Measured (C's question 6): a mail with a 300 KiB attachment encodes to more than one mebibyte
+  of JSON (an attachment's bytes are JSON numbers, up to four bytes each), so it does not fit
+  `vein.job.enqueue`'s payload limit; 250 KiB does. The limit is not raised; `deliver`'s doc
+  says so. What users see: a queued mail's attachments fit only up to about 250 KiB in all
+  (`Encoding` past it); send larger ones with `vein.mail.deliver` directly.
