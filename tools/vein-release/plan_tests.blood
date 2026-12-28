@@ -1,0 +1,804 @@
+namespace vein_release
+
+priv const HEAD: str = "0123456789abcdef0123456789abcdef01234567"
+
+priv fn parsed(args: Vec<str>) -> Result<Options, Error> {
+    try parse_args(args)
+}
+
+priv fn usage_of(args: Vec<str>) -> str {
+    match parsed(args) {
+        .Err(.Usage { message }) => message,
+        _ => "",
+    }
+}
+
+priv fn where_host() -> Where {
+    Where { workspace: "/src/vein", tmp: "/tmp/r", out: "/out/dist", head: HEAD, version: "1.2.3", toolchain: "0.0.9", tar: .Bsd, run: "7-9" }
+}
+
+priv fn titles(steps: Vec<Step>) -> str {
+    let out = ""
+    for s in steps {
+        out.push(s.title)
+        out.push("\n")
+    }
+    out
+}
+
+/// Every child step of `steps` as one line: the program and its arguments, separated by spaces.
+priv fn commands(steps: Vec<Step>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        if s.action is .Child { program, args, .. } {
+            let line = program.clone()
+            for a in args {
+                line.push(" ")
+                line.push(a)
+            }
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn name_of(t: Target) -> str {
+    slug(t)
+}
+
+priv fn platform_of(t: Target) -> str {
+    platform(t)
+}
+
+priv fn manifest_text() -> str {
+    let made = try host_manifest("file:///src/vein", HEAD, "0.0.9")
+    let .Ok(text) = made else { return "(refused)" }
+    text
+}
+
+priv fn host_steps() -> Vec<Step> {
+    let made = try plan_host(where_host(), .MacosArm64)
+    let .Ok(steps) = made else { return [] }
+    steps
+}
+
+priv fn linux_steps(target: Target) -> Vec<Step> {
+    let made = try plan_linux(where_host(), target)
+    let .Ok(steps) = made else { return [] }
+    steps
+}
+
+priv fn has_action(steps: Vec<Step>, action: Action) -> bool {
+    for s in steps {
+        if s.action == action {
+            return true
+        }
+    }
+    false
+}
+
+priv fn action_at(steps: Vec<Step>, i: u64) -> Option<Action> {
+    let .Some(s) = steps.get_cloned(i) else { return .None }
+    .Some(s.action)
+}
+
+priv fn has_command(steps: Vec<Step>, text: str) -> bool {
+    for line in commands(steps) {
+        if line == text {
+            return true
+        }
+    }
+    false
+}
+
+/// The place of the first command holding `text`, or the count of commands when none does.
+priv fn place_of(steps: Vec<Step>, text: str) -> u64 {
+    let lines = commands(steps)
+    for i in 0..lines.len() {
+        if (lines.get_cloned(i) ?? "").contains(text) {
+            return i
+        }
+    }
+    lines.len()
+}
+
+// The command line.
+
+test "build needs an output folder" {
+    assert usage_of(["build"]).contains("--out DIR")
+}
+
+test "build with an output folder builds for this machine" {
+    assert parsed(["build", "--out", "dist"]) is .Ok(Options { mode: .Host, .. })
+}
+
+test "the output folder is kept as given" {
+    let .Ok(o) = parsed(["build", "--out", "dist"]) else {
+        assert false
+        return
+    }
+    assert o.out == "dist"
+}
+
+test "linux needs an architecture" {
+    assert usage_of(["linux", "--out", "dist"]).contains("--arch arm64|amd64")
+}
+
+test "linux for arm64 builds linux-arm64" {
+    assert parsed(["linux", "--arch", "arm64", "--out", "dist"]) is .Ok(Options { mode: .Linux { target: .LinuxArm64 }, .. })
+}
+
+test "linux for amd64 builds linux-x86_64" {
+    assert parsed(["linux", "--arch", "amd64", "--out", "dist"]) is .Ok(Options { mode: .Linux { target: .LinuxX86_64 }, .. })
+}
+
+test "an architecture outside the two is refused" {
+    assert usage_of(["linux", "--arch", "riscv64", "--out", "dist"]).contains("--arch arm64|amd64")
+}
+
+test "an architecture is refused for build" {
+    assert usage_of(["build", "--arch", "arm64", "--out", "dist"]).contains("--arch belongs to `linux`")
+}
+
+test "no command is a usage error" {
+    assert usage_of([]).contains("usage: vein_release")
+}
+
+test "an unknown command is a usage error" {
+    assert usage_of(["publish", "--out", "dist"]).contains("unknown argument")
+}
+
+test "a flag is never taken for the output folder" {
+    assert usage_of(["build", "--out", "--verbose"]).contains("--out needs a value")
+}
+
+test "an unknown argument is printed without its control bytes" {
+    assert usage_of(["build", "--out", "dist", "\u{1b}[31m"]).contains("`?[31m`")
+}
+
+test "--plan, --verbose and --keep are read" {
+    let .Ok(o) = parsed(["build", "--out", "dist", "--plan", "--verbose", "--keep"]) else {
+        assert false
+        return
+    }
+    assert o.dry_run && o.verbose && o.keep
+}
+
+// Targets.
+
+test "the three targets have Blood's archive names" {
+    assert [name_of(.MacosArm64), name_of(.LinuxArm64), name_of(.LinuxX86_64)] == ["macos-arm64", "linux-arm64", "linux-x86_64"]
+}
+
+test "a Mac on Apple silicon is macos-arm64" {
+    assert host_target(.MacOs, .Aarch64) == .Some(.MacosArm64)
+}
+
+test "a Mac on Intel has no target" {
+    assert host_target(.MacOs, .X86_64) == .None
+}
+
+test "Linux on x86-64 is linux-x86_64" {
+    assert host_target(.Linux, .X86_64) == .Some(.LinuxX86_64)
+}
+
+test "Linux on arm64 is linux-arm64" {
+    assert host_target(.Linux, .Aarch64) == .Some(.LinuxArm64)
+}
+
+test "Windows has no target" {
+    assert host_target(.Windows, .X86_64) == .None
+}
+
+test "the Docker platform of linux-x86_64 is linux/amd64" {
+    assert platform_of(.LinuxX86_64) == "linux/amd64"
+}
+
+test "the Docker platform of linux-arm64 is linux/arm64" {
+    assert platform_of(.LinuxArm64) == "linux/arm64"
+}
+
+// What is written into Blood source.
+
+test "a commit id is 40 lower-case hex digits" {
+    assert is_commit_id(HEAD)
+}
+
+test "a short commit id is refused" {
+    assert !is_commit_id("0123456789ab")
+}
+
+test "an upper-case commit id is refused" {
+    assert !is_commit_id("0123456789ABCDEF0123456789abcdef01234567")
+}
+
+test "a commit id that closes the string is refused" {
+    assert !is_commit_id("0123456789abcdef0123456789abcdef012345\" ")
+}
+
+test "a plain absolute path is accepted" {
+    assert is_plain_path("/Users/me/projects/vein.worktrees/w4-wp-44")
+}
+
+test "a relative path is refused" {
+    assert !is_plain_path("projects/vein")
+}
+
+test "a path with a quote is refused" {
+    assert !is_plain_path("/src/ve\"in")
+}
+
+test "a path with a dollar sign is refused" {
+    assert !is_plain_path("/src/$$HOME")
+}
+
+test "a path with a backslash is refused" {
+    assert !is_plain_path("/src/ve\\in")
+}
+
+test "a path with a space is refused" {
+    assert !is_plain_path("/src/my vein")
+}
+
+test "a path with a line feed is refused" {
+    assert !is_plain_path("/src/vein\n")
+}
+
+test "the host main calls run_stamped with the commit and the target" {
+    let text = try host_main(HEAD, .LinuxArm64)
+    assert text == .Ok("namespace veinhost\n\n/// Runs the `vein` command line, stamped with what it was built from.\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n        veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: \"0123456789abcdef0123456789abcdef01234567\", target: \"linux-arm64\" })\n    }\n}\n")
+}
+
+test "the host main refuses a commit that is not a commit id" {
+    let text = try host_main("\" }) } pub fn x() {", .LinuxArm64)
+    assert text is .Err(.Failed { .. })
+}
+
+test "the host manifest names veincli at the commit through the Git source" {
+    let text = manifest_text()
+    assert text.contains("Dep { name: \"veincli\", source: .Git { url: \"file:///src/vein\", rev: \"0123456789abcdef0123456789abcdef01234567\", path: \"apps/vein\" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }")
+}
+
+test "the host manifest pins the toolchain" {
+    let text = manifest_text()
+    assert text.contains("    toolchain: \"0.0.9\"\n")
+}
+
+test "the host manifest carries the four grants of the install recipe" {
+    let text = manifest_text()
+    assert text.contains("        Grant { via: [\"veincli\", \"vein\"], caps: [.Clock, .Env, .Fs, .Random] }\n        Grant { via: [\"veincli\", \"vein\", \"config\"], caps: [.Env, .Fs] }\n        Grant { via: [\"veincli\", \"vein.assets\"], caps: [.Fs] }\n        Grant { via: [\"veincli\", \"vein.crypto\"], caps: [.Clock, .Random] }\n")
+}
+
+test "the host manifest refuses a commit that is not a commit id" {
+    assert (try host_manifest("file:///src/vein", "HEAD", "0.0.9")) is .Err(.Failed { .. })
+}
+
+test "the host manifest refuses a source that is not a file URL of a plain path" {
+    assert (try host_manifest("file:///src/ve\"in", HEAD, "0.0.9")) is .Err(.Failed { .. })
+}
+
+test "the host manifest refuses a source on the network" {
+    assert (try host_manifest("https://example.com/vein.git", HEAD, "0.0.9")) is .Err(.Failed { .. })
+}
+
+// The archive.
+
+test "an archive is named for the version and the target" {
+    assert archive_name("1.2.3", .LinuxX86_64) == "vein-1.2.3-linux-x86_64.tar.gz"
+}
+
+test "an archive unpacks into one folder named as the archive" {
+    assert archive_root("1.2.3", .MacosArm64) == "vein-1.2.3-macos-arm64"
+}
+
+test "an archive holds exactly the five files, each inside its folder" {
+    assert members("vein-1.2.3-macos-arm64") == ["vein-1.2.3-macos-arm64/vein", "vein-1.2.3-macos-arm64/LICENSE", "vein-1.2.3-macos-arm64/LICENSE-turbo", "vein-1.2.3-macos-arm64/LICENSE-stimulus", "vein-1.2.3-macos-arm64/README.txt"]
+}
+
+test "the listing an archive must give is its five files, one a line" {
+    assert listing_text("r") == "r/vein\nr/LICENSE\nr/LICENSE-turbo\nr/LICENSE-stimulus\nr/README.txt\n"
+}
+
+test "bsdtar is told to pack as root, without the Mac's extra files" {
+    assert tar_args(.Bsd, "/tmp/a.tar.gz", "/tmp/stage", "r") == ["-czf", "/tmp/a.tar.gz", "--format", "ustar", "--no-xattrs", "--no-mac-metadata", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-C", "/tmp/stage", "r/vein", "r/LICENSE", "r/LICENSE-turbo", "r/LICENSE-stimulus", "r/README.txt"]
+}
+
+test "GNU tar is told to pack as root" {
+    assert tar_args(.Gnu, "/tmp/a.tar.gz", "/tmp/stage", "r") == ["-czf", "/tmp/a.tar.gz", "--format", "ustar", "--no-xattrs", "--owner", "root:0", "--group", "root:0", "-C", "/tmp/stage", "r/vein", "r/LICENSE", "r/LICENSE-turbo", "r/LICENSE-stimulus", "r/README.txt"]
+}
+
+test "another tar gets no ownership flags" {
+    assert tar_args(.Other, "/tmp/a.tar.gz", "/tmp/stage", "r") == ["-czf", "/tmp/a.tar.gz", "-C", "/tmp/stage", "r/vein", "r/LICENSE", "r/LICENSE-turbo", "r/LICENSE-stimulus", "r/README.txt"]
+}
+
+test "the Mac's tar is bsdtar" {
+    assert tar_flavor("bsdtar 3.5.3 - libarchive 3.7.4 zlib/1.2.12 liblzma/5.4.3 bz2lib/1.0.8 \n") == .Bsd
+}
+
+test "Debian's tar is GNU tar" {
+    assert tar_flavor("tar (GNU tar) 1.35\nCopyright (C) 2023 Free Software Foundation, Inc.\n") == .Gnu
+}
+
+test "a tar that names neither is another tar" {
+    assert tar_flavor("") == .Other
+}
+
+test "the read-me names the version, the target and the commit" {
+    assert readme_text("1.2.3", "0.0.9", .LinuxArm64, HEAD).starts_with("vein 1.2.3 for linux-arm64, built from commit 0123456789abcdef0123456789abcdef01234567\n")
+}
+
+test "the read-me says it needs Blood at the pinned toolchain" {
+    assert readme_text("1.2.3", "0.0.9", .LinuxArm64, HEAD).contains("Blood 0.0.9")
+}
+
+test "the read-me says it needs Clang" {
+    assert readme_text("1.2.3", "0.0.9", .LinuxArm64, HEAD).contains("Clang 16 or newer")
+}
+
+test "the read-me says where the documentation is" {
+    assert readme_text("1.2.3", "0.0.9", .LinuxArm64, HEAD).contains("https://igbanam.github.io/vein/docs/installation/")
+}
+
+test "the read-me names the three licences" {
+    let text = readme_text("1.2.3", "0.0.9", .LinuxArm64, HEAD)
+    assert text.contains("LICENSE ") && text.contains("LICENSE-turbo") && text.contains("LICENSE-stimulus")
+}
+
+test "the read-me is plain ASCII within 100 columns" {
+    let text = readme_text("1.2.3", "0.0.9", .LinuxX86_64, HEAD)
+    let fine = true
+    for line in text.split("\n") {
+        if line.len() > 100 || printable(line) != line {
+            fine = false
+        }
+    }
+    assert fine
+}
+
+// What the built `vein about` must print.
+
+test "a stamped vein about outside an app prints four lines" {
+    assert about_text("1.2.3", "0.0.9", HEAD, .MacosArm64) == "vein 1.2.3\nblood toolchain 0.0.9\nnot in an app (no package.blood here)\nbuild 0123456789ab macos-arm64\n"
+}
+
+// SHA256SUMS.
+
+test "an archive name starts vein- and ends .tar.gz" {
+    assert is_archive_name("vein-0.6.0-linux-arm64.tar.gz")
+}
+
+test "the sums file is not an archive" {
+    assert !is_archive_name("SHA256SUMS")
+}
+
+test "another tarball is not an archive" {
+    assert !is_archive_name("notes.tar.gz")
+}
+
+test "an archive name with a space is not an archive" {
+    assert !is_archive_name("vein-0.6.0 copy.tar.gz")
+}
+
+test "an archive name with a line feed is not an archive" {
+    assert !is_archive_name("vein-0.6.0\n.tar.gz")
+}
+
+test "the sums file has one line an archive, sorted by name, as sha256sum writes them" {
+    assert sums_text([("vein-1-b.tar.gz", "bb"), ("vein-1-a.tar.gz", "aa")]) == "aa  vein-1-a.tar.gz\nbb  vein-1-b.tar.gz\n"
+}
+
+test "the sums file names nothing that is not an archive" {
+    assert sums_text([("SHA256SUMS", "cc"), ("vein-1-a.tar.gz", "aa"), (".DS_Store", "dd")]) == "aa  vein-1-a.tar.gz\n"
+}
+
+test "the sums file of an empty folder is empty" {
+    assert sums_text([]) == ""
+}
+
+// Containers.
+
+test "a container is named for the wave, the target and its part" {
+    assert container_name(.LinuxX86_64, "7-9", "build") == "vein-w4-release-linux-x86_64-7-9-build"
+}
+
+test "two runs of one target never share a container name" {
+    assert container_name(.LinuxArm64, "7-9", "build") != container_name(.LinuxArm64, "7-10", "build") && container_name(.LinuxArm64, "7-9", "try") != container_name(.LinuxArm64, "7-10", "try")
+}
+
+test "every container a Linux plan names is this run's" {
+    let mine = true
+    for line in commands(linux_steps(.LinuxArm64)) {
+        if line.contains("vein-w4-release-") && !line.contains("vein-w4-release-linux-arm64-7-9-") {
+            mine = false
+        }
+    }
+    assert mine
+}
+
+test "the plans of two runs name no container in common" {
+    let other = where_host()
+    other.run = "8-1"
+    other.tmp = "/tmp/s"
+    let theirs = match try plan_linux(other, .LinuxArm64) {
+        .Ok(steps) => commands(steps),
+        .Err(_) => [],
+    }
+    let shared = theirs.is_empty()
+    for line in theirs {
+        if line.contains("-7-9-") {
+            shared = true
+        }
+    }
+    assert !shared
+}
+
+test "a run's id is digits and dashes" {
+    assert is_run_id("71234-99887766")
+}
+
+test "a run's id with a space is refused" {
+    assert !is_run_id("7 9")
+}
+
+test "a run's id that could be read as an option is refused" {
+    assert !is_run_id("-7")
+}
+
+test "an empty run id is refused" {
+    assert !is_run_id("")
+}
+
+test "the Linux plan refuses a run id that is not one" {
+    let w = where_host()
+    w.run = "x; rm"
+    assert (try plan_linux(w, .LinuxArm64)) is .Err(.Failed { .. })
+}
+
+// The output folder belongs to one release.
+
+priv const OTHER: str = "fedcba9876543210fedcba9876543210fedcba98"
+
+priv fn refusal(folder: Folder) -> str {
+    match folder {
+        .Refused { message } => message.clone(),
+        _ => "",
+    }
+}
+
+test "the record is one line: the version and the full commit" {
+    assert record_text("1.2.3", HEAD) == "vein 1.2.3 0123456789abcdef0123456789abcdef01234567\n"
+}
+
+test "the record's name is not an archive's" {
+    assert !is_archive_name(RECORD_NAME)
+}
+
+test "a record is read back as its version and commit" {
+    assert parse_record(record_text("1.2.3", HEAD)) == .Some(("1.2.3", HEAD))
+}
+
+test "a record with a short commit is not a record" {
+    assert parse_record("vein 1.2.3 0123456789ab\n") == .None
+}
+
+test "a record with a second line is not a record" {
+    assert parse_record("vein 1.2.3 $HEAD\nvein 1.2.4 $OTHER\n") == .None
+}
+
+test "a record with a fourth word is not a record" {
+    assert parse_record("vein 1.2.3 $HEAD extra\n") == .None
+}
+
+test "a record that does not start with vein is not a record" {
+    assert parse_record("blood 1.2.3 $HEAD\n") == .None
+}
+
+test "an empty file is not a record" {
+    assert parse_record("") == .None
+}
+
+test "an empty folder is fresh" {
+    assert folder_decision("/out/dist", .None, [], "1.2.3", HEAD) == .Fresh
+}
+
+test "a folder with the same record is accepted" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "SHA256SUMS", "vein-1.2.3-linux-arm64.tar.gz"], "1.2.3", HEAD) == .Same
+}
+
+test "a folder whose record names another commit is refused" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", OTHER)), [RECORD_NAME], "1.2.3", HEAD) is .Refused { .. }
+}
+
+test "the refusal for another commit names the folder and both commits" {
+    let message = refusal(folder_decision("/out/dist", .Some(record_text("1.2.3", OTHER)), [RECORD_NAME], "1.2.3", HEAD))
+    assert message.contains("/out/dist") && message.contains(HEAD) && message.contains(OTHER)
+}
+
+test "a folder whose record names another version is refused" {
+    assert refusal(folder_decision("/out/dist", .Some(record_text("1.2.2", HEAD)), [RECORD_NAME], "1.2.3", HEAD)).contains("vein 1.2.2")
+}
+
+test "a folder with archives and no record is refused" {
+    assert refusal(folder_decision("/out/dist", .None, ["vein-1.2.3-linux-arm64.tar.gz", "SHA256SUMS"], "1.2.3", HEAD)).contains("no release-record.txt")
+}
+
+test "a folder with a record and an unrelated file is accepted" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "notes.txt", ".DS_Store"], "1.2.3", HEAD) == .Same
+}
+
+test "a folder with no record and only unrelated files is fresh" {
+    assert folder_decision("/out/dist", .None, ["notes.txt"], "1.2.3", HEAD) == .Fresh
+}
+
+test "a folder whose record cannot be read is refused" {
+    assert refusal(folder_decision("/out/dist", .Some("vein\n"), [RECORD_NAME], "1.2.3", HEAD)).contains("release-record.txt")
+}
+
+test "a folder with the same record and an archive of another version is refused" {
+    assert refusal(folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "vein-1.2.2-linux-arm64.tar.gz"], "1.2.3", HEAD)).contains("vein-1.2.2-linux-arm64.tar.gz")
+}
+
+test "a refusal prints the record's control bytes as question marks" {
+    assert !refusal(folder_decision("/out/dist", .Some("vein 1\u{1b}2 $OTHER\n"), [RECORD_NAME], "1.2.3", HEAD)).contains("\u{1b}")
+}
+
+// Paths are checked before anything is made.
+
+test "plain workspace and temporary paths pass the check" {
+    assert (try check_paths("/src/vein", "/tmp/vein-release-7-9")) is .Ok(_)
+}
+
+test "a temporary path that is not plain fails the check" {
+    assert (try check_paths("/src/vein", "/tmp/my folder/vein-release-7-9")) is .Err(.Failed { .. })
+}
+
+test "a workspace path that is not plain fails the check" {
+    assert (try check_paths("/src/ve\"in", "/tmp/vein-release-7-9")) is .Err(.Failed { .. })
+}
+
+test "a run's temporary folder is named for the run" {
+    assert temp_path("/tmp", "7-9") == "/tmp/vein-release-7-9"
+}
+
+// Git is asked with the path after `--`.
+
+test "git is asked whether it ignores a path with the path after two dashes" {
+    assert ignore_args("/src/vein", "/src/vein/dist") == ["-C", "/src/vein", "check-ignore", "-q", "--", "/src/vein/dist/"]
+}
+
+test "git is asked about the output folder as a folder, so a rule for a folder that is not there yet applies" {
+    assert (ignore_args("/src/vein", "/src/vein/dist").get_cloned(5) ?? "").ends_with("dist/")
+}
+
+test "a folder given with its slash gets no second one" {
+    assert ignore_args("/src/vein", "/src/vein/dist/").get_cloned(5) == .Some("/src/vein/dist/")
+}
+
+test "a licence is read from the commit, not the working files" {
+    assert show_args("/src/vein", HEAD, "vendor/hotwire/LICENSE-turbo") == ["-C", "/src/vein", "show", "0123456789abcdef0123456789abcdef01234567:vendor/hotwire/LICENSE-turbo"]
+}
+
+test "a container starts from debian:trixie-slim for its platform with BLOOD_CPU=generic" {
+    assert docker_start("n", .LinuxX86_64) == ["run", "-d", "--name", "n", "--platform", "linux/amd64", "-e", "BLOOD_CPU=generic", "-e", "BLOOD_PKG_ALLOW_LOCAL=1", "-e", "BLOOD_DB=/work/store", "-e", "DEBIAN_FRONTEND=noninteractive", "-e", "PATH=/root/.blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "debian:trixie-slim", "sleep", "infinity"]
+}
+
+test "a container publishes no port and mounts nothing" {
+    let args = docker_start("n", .LinuxArm64)
+    assert !args.contains("-p") && !args.contains("-v") && !args.contains("--mount") && !args.contains("--privileged")
+}
+
+test "a command in a container is an argument array after the container's name" {
+    assert docker_exec("n", "/work", ["blood", "pkg", "lock"]) == ["exec", "-w", "/work", "n", "blood", "pkg", "lock"]
+}
+
+test "a container gets the packages and the installer lines of the generated Dockerfile" {
+    let lines = commands(container_setup("n", "0.0.9"))
+    assert lines == [
+        "docker exec -w / n apt-get update",
+        "docker exec -w / n apt-get install -y --no-install-recommends ca-certificates curl clang lld git",
+        "docker exec -w / n curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.9/tools/install/install.sh -o /tmp/install.sh",
+        "docker exec -w / n sh /tmp/install.sh --version 0.0.9",
+        "docker exec -w / n /root/.blood/bin/blood toolchain install 0.0.9",
+        "docker exec -w / n mkdir -p /work/empty /work/apps",
+    ]
+}
+
+// The plans.
+
+test "the host plan builds from the workspace's commit through a file URL" {
+    let steps = host_steps()
+    assert action_at(steps, 0) == .Some(.WriteHost { dir: "/tmp/r/host", url: "file:///src/vein", commit: HEAD, target: .MacosArm64 })
+}
+
+test "the host plan builds a release binary into the archive's folder with its own store" {
+    let steps = host_steps()
+    assert has_action(steps, .Child { program: "blood", args: ["build", "veinhost.main", "--release", "-o", "/tmp/r/stage/vein-1.2.3-macos-arm64/vein"], cwd: "/tmp/r/host", env: ["BLOOD_PKG_ALLOW_LOCAL=1", "BLOOD_DB=/tmp/r/stores/host"], expect: .None })
+}
+
+test "the host plan compares what the built vein about prints with the stamp" {
+    let steps = host_steps()
+    assert has_action(steps, .Child { program: "/tmp/r/stage/vein-1.2.3-macos-arm64/vein", args: ["about"], cwd: "/tmp/r/empty", env: ["BLOOD_DB=/tmp/r/stores/host"], expect: .Some("vein 1.2.3\nblood toolchain 0.0.9\nnot in an app (no package.blood here)\nbuild 0123456789ab macos-arm64\n") })
+}
+
+test "the host plan compares the archive's listing with the five files" {
+    let steps = host_steps()
+    assert has_action(steps, .Child { program: "tar", args: ["-tzf", "/tmp/r/vein-1.2.3-macos-arm64.tar.gz"], cwd: "/tmp/r", env: [], expect: .Some("vein-1.2.3-macos-arm64/vein\nvein-1.2.3-macos-arm64/LICENSE\nvein-1.2.3-macos-arm64/LICENSE-turbo\nvein-1.2.3-macos-arm64/LICENSE-stimulus\nvein-1.2.3-macos-arm64/README.txt\n") })
+}
+
+test "the host plan runs about, new, check and test with the unpacked vein" {
+    let steps = host_steps()
+    let vein = "/tmp/r/try/vein-1.2.3-macos-arm64/vein"
+    assert has_command(steps, "$vein about") && has_command(steps, "$vein new shop --vein-path /src/vein") && has_command(steps, "$vein check") && has_command(steps, "$vein test")
+}
+
+test "the host plan publishes the archive last" {
+    let steps = host_steps()
+    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-macos-arm64.tar.gz", out: "/out/dist", version: "1.2.3", commit: HEAD })
+}
+
+test "the host plan refuses a workspace path that is not plain" {
+    let w = where_host()
+    w.workspace = "/src/ve\"in"
+    assert (try plan_host(w, .MacosArm64)) is .Err(.Failed { .. })
+}
+
+test "the Linux plan clones the workspace and detaches it at the commit" {
+    let steps = linux_steps(.LinuxArm64)
+    assert has_command(steps, "git clone --quiet --no-hardlinks file:///src/vein /tmp/r/src") && has_command(steps, "git -C /tmp/r/src checkout --quiet --detach $HEAD")
+}
+
+test "the Linux plan's host package names the clone inside the container" {
+    let steps = linux_steps(.LinuxArm64)
+    assert has_action(steps, .WriteHost { dir: "/tmp/r/host", url: "file:///src", commit: HEAD, target: .LinuxArm64 })
+}
+
+test "the Linux plan gives the clone to root in the build container before blood reads it" {
+    let steps = linux_steps(.LinuxArm64)
+    assert place_of(steps, "vein-w4-release-linux-arm64-7-9-build chown -R root:root /src") < place_of(steps, "vein-w4-release-linux-arm64-7-9-build blood pkg lock")
+}
+
+test "the Linux plan gives the clone to root in the fresh container before vein reads it" {
+    let steps = linux_steps(.LinuxArm64)
+    assert place_of(steps, "vein-w4-release-linux-arm64-7-9-try chown -R root:root /src") < place_of(steps, "new shop --vein-path /src")
+}
+
+test "the Linux plan builds inside the build container" {
+    let steps = linux_steps(.LinuxX86_64)
+    assert has_command(steps, "docker exec -w /work/host vein-w4-release-linux-x86_64-7-9-build blood build veinhost.main --release -o /work/vein")
+}
+
+test "the Linux plan compares the stamp inside the build container" {
+    let steps = linux_steps(.LinuxArm64)
+    assert has_action(steps, .Child { program: "docker", args: ["exec", "-w", "/work/empty", "vein-w4-release-linux-arm64-7-9-build", "/work/vein", "about"], cwd: "/tmp/r", env: [], expect: .Some("vein 1.2.3\nblood toolchain 0.0.9\nnot in an app (no package.blood here)\nbuild 0123456789ab linux-arm64\n") })
+}
+
+test "the Linux plan removes the build container before it starts the fresh one" {
+    let steps = linux_steps(.LinuxArm64)
+    assert place_of(steps, "docker rm -f vein-w4-release-linux-arm64-7-9-build") < place_of(steps, "--name vein-w4-release-linux-arm64-7-9-try")
+}
+
+test "the Linux plan runs about, new, check and test with the unpacked vein in the fresh container" {
+    let steps = linux_steps(.LinuxArm64)
+    let at = "docker exec -w /work/apps vein-w4-release-linux-arm64-7-9-try /work/vein-1.2.3-linux-arm64/vein"
+    let shop = "docker exec -w /work/apps/shop vein-w4-release-linux-arm64-7-9-try /work/vein-1.2.3-linux-arm64/vein"
+    assert has_command(steps, "$at about") && has_command(steps, "$at new shop --vein-path /src") && has_command(steps, "$shop check") && has_command(steps, "$shop test")
+}
+
+test "the Linux plan publishes the archive last, after the fresh container's run" {
+    let steps = linux_steps(.LinuxArm64)
+    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-linux-arm64.tar.gz", out: "/out/dist", version: "1.2.3", commit: HEAD })
+}
+
+test "the Linux plan refuses a temporary folder that is not plain" {
+    let w = where_host()
+    w.tmp = "/tmp/my folder"
+    assert (try plan_linux(w, .LinuxArm64)) is .Err(.Failed { .. })
+}
+
+test "the Linux plan refuses a target that is not Linux" {
+    assert (try plan_linux(where_host(), .MacosArm64)) is .Err(.Failed { .. })
+}
+
+test "every step has a title" {
+    let steps = linux_steps(.LinuxArm64)
+    let titled = !steps.is_empty()
+    for s in steps {
+        if s.title.is_empty() {
+            titled = false
+        }
+    }
+    assert titled
+}
+
+// Paths.
+
+test "a folder is inside the workspace when it is the workspace or below it" {
+    assert inside_workspace("/src/vein/dist", "/src/vein") && inside_workspace("/src/vein", "/src/vein")
+}
+
+test "a folder beside the workspace is not inside it" {
+    assert !inside_workspace("/src/vein-dist", "/src/vein")
+}
+
+test "a relative output folder is taken from the folder the tool runs in" {
+    assert absolute("dist", "/src/vein") == "/src/vein/dist"
+}
+
+test "an absolute output folder stays as given" {
+    assert absolute("/out/dist", "/src/vein") == "/out/dist"
+}
+
+test "an output folder cannot climb out with dots unnoticed" {
+    assert absolute("../vein/dist", "/src/vein") == "/src/vein/dist"
+}
+
+// A dirty tree.
+
+test "a tree with nothing uncommitted is clean" {
+    assert dirty_message("") == .None
+}
+
+test "a changed file makes the tree dirty" {
+    assert (dirty_message(" M apps/vein/about.blood\n") ?? "").contains("1 uncommitted")
+}
+
+test "an untracked file makes the tree dirty" {
+    assert (dirty_message("?? dist/\n") ?? "").contains("?? dist/")
+}
+
+test "a dirty tree's message names at most ten paths" {
+    let lines = ""
+    for i in 0..25 {
+        lines.push(" M file$i\n")
+    }
+    let message = dirty_message(lines) ?? ""
+    assert message.contains("25 uncommitted") && message.contains("file9") && !message.contains("file10")
+}
+
+test "a dirty tree's message prints a path's control bytes as question marks" {
+    assert (dirty_message("?? a\u{1b}b\n") ?? "").contains("?? a?b")
+}
+
+// What a child inherits.
+
+test "a child gets PATH" {
+    assert inherited("PATH")
+}
+
+test "a child gets no master key" {
+    assert !inherited("VEIN_MASTER_KEY")
+}
+
+test "a child gets no app's master key" {
+    assert !inherited("BLOG_MASTER_KEY")
+}
+
+test "a child gets no store from the shell" {
+    assert !inherited("BLOOD_DB")
+}
+
+test "a child gets no CPU choice from the shell" {
+    assert !inherited("BLOOD_CPU")
+}
+
+test "a child gets no leave to read local sources from the shell" {
+    assert !inherited("BLOOD_PKG_ALLOW_LOCAL")
+}
+
+// The time a child gets.
+
+test "a child gets what is left of the run's time" {
+    assert child_budget(100, 30) == 70
+}
+
+test "a child that starts after the run's time gets none" {
+    assert child_budget(100, 100) == 0
+}
+
+test "a duration under a second is in milliseconds" {
+    assert duration_text(250_000_000) == "250 ms"
+}
+
+test "a duration over a minute is in minutes and seconds" {
+    assert duration_text(125_000_000_000) == "2 min 5 s"
+}

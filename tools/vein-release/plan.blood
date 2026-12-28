@@ -1,0 +1,776 @@
+namespace vein_release
+
+/// The one error of `vein_release`.
+@derive(Eq)
+pub enum Error {
+    /// The command line is wrong (exit status 2).
+    Usage { message: str }
+    /// The run could not be prepared (exit status 1).
+    Failed { message: str }
+}
+
+/// What an archive is built for. The names are Blood's own archive names.
+@derive(Copy, Eq)
+priv enum Target {
+    MacosArm64
+    LinuxArm64
+    LinuxX86_64
+}
+
+/// The target's name in an archive's name and in the build stamp.
+priv fn slug(t: Target) -> str {
+    match t {
+        .MacosArm64 => "macos-arm64",
+        .LinuxArm64 => "linux-arm64",
+        .LinuxX86_64 => "linux-x86_64",
+    }
+}
+
+/// The Docker platform a Linux target is built on; empty for a target that is not Linux.
+priv fn platform(t: Target) -> str {
+    match t {
+        .MacosArm64 => "",
+        .LinuxArm64 => "linux/arm64",
+        .LinuxX86_64 => "linux/amd64",
+    }
+}
+
+/// The target of a machine running `os` on `cpu`, when it is one of the three.
+priv fn host_target(os: std.os.Os, cpu: std.os.CpuArch) -> Option<Target> {
+    match (os, cpu) {
+        (.MacOs, .Aarch64) => .Some(.MacosArm64),
+        (.Linux, .Aarch64) => .Some(.LinuxArm64),
+        (.Linux, .X86_64) => .Some(.LinuxX86_64),
+        _ => .None,
+    }
+}
+
+/// What a run builds.
+@derive(Copy, Eq)
+priv enum Mode {
+    /// `build`: for this machine, on this machine.
+    Host
+    /// `linux --arch`: for `target`, in containers.
+    Linux { target: Target }
+}
+
+/// The parsed command line.
+priv struct Options {
+    mode: Mode
+    /// `--out DIR`, as given.
+    out: str
+    /// `--plan`: print the steps and run nothing.
+    dry_run: bool
+    /// `--verbose`: print every step's output, not only a failing one's.
+    verbose: bool
+    /// `--keep`: keep the temporary folder and the containers after the run.
+    keep: bool
+}
+
+/// The usage lines.
+priv const USAGE: str = "usage: vein_release build --out DIR [--plan] [--verbose] [--keep]\n       vein_release linux --arch arm64|amd64 --out DIR [--plan] [--verbose] [--keep]"
+
+priv fn usage(message: str) -> Error {
+    .Usage { message: "$message\n$USAGE" }
+}
+
+/// Parses the tool's arguments (without the program name): the command (`build` or `linux`)
+/// first, then its flags. A value that is empty or starts with `-` is refused, so a flag is never
+/// taken for a value.
+priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
+    let command = args.get_cloned(0) ?? ""
+    if command.is_empty() {
+        fail usage("a command is needed: build or linux")
+    }
+    if command != "build" && command != "linux" {
+        fail usage("unknown argument `${printable(command)}`")
+    }
+    let out = Options { mode: .Host, out: "", dry_run: false, verbose: false, keep: false }
+    let arch: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        i += 1
+        if a == "--plan" {
+            out.dry_run = true
+        } else if a == "--verbose" {
+            out.verbose = true
+        } else if a == "--keep" {
+            out.keep = true
+        } else if a == "--out" || a == "--arch" {
+            let value = args.get_cloned(i) ?? ""
+            i += 1
+            if value.is_empty() || value.starts_with("-") {
+                fail usage("$a needs a value")
+            }
+            if a == "--out" {
+                out.out = value
+            } else {
+                arch = .Some(value)
+            }
+        } else {
+            fail usage("unknown argument `${printable(a)}`")
+        }
+    }
+    if out.out.is_empty() {
+        fail usage("$command needs --out DIR")
+    }
+    if command == "build" {
+        if arch.is_some() {
+            fail usage("--arch belongs to `linux`; `build` builds for this machine")
+        }
+        return out
+    }
+    let target: Target = match arch ?? "" {
+        "arm64" => .LinuxArm64,
+        "amd64" => .LinuxX86_64,
+        _ => fail usage("linux needs --arch arm64|amd64"),
+    }
+    out.mode = .Linux { target: target }
+    out
+}
+
+/// Exactly 40 lower-case hex digits: the only commit text written into the host package.
+priv fn is_commit_id(text: str) -> bool {
+    if text.len() != 40 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// An absolute path of ASCII letters, digits and `/ . _ + -` only: the only path text written
+/// into the host package, a container command or an archive (nothing that could close a Blood
+/// string, start an interpolation or be read as a flag).
+priv fn is_plain_path(text: str) -> bool {
+    if !text.starts_with("/") {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '+' || b == '-'
+        if !plain {
+            return false
+        }
+    }
+    true
+}
+
+/// The host package's `main.blood`: design 9.16's, calling `veincli.run_stamped` with `commit`
+/// and `target` (ruling W4-40). The stamp reaches the binary here and nowhere else; `commit` must
+/// be a commit id and `target` is one of three names, so no argument can write code.
+priv fn host_main(commit: str, target: Target) -> str fails { Error } {
+    if !is_commit_id(commit) {
+        fail .Failed { message: "the commit to stamp is not 40 lower-case hex digits" }
+    }
+    let out = "namespace veinhost\n\n/// Runs the `vein` command line, stamped with what it was built from.\npub fn main() -> u8 {\n    provide { std.sys.Host } {\n"
+    out.push("        veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: \"$commit\", target: \"${slug(target)}\" })\n")
+    out.push("    }\n}\n")
+    out
+}
+
+/// The host package's `package.blood`: design 9.16's recipe (the capabilities `veincli.run`
+/// needs and the four grants), with `veincli` from the Git source `url` at the commit `commit`
+/// and `toolchain` as its pin. `url` must be `file://` and a plain path, `commit` a commit id.
+priv fn host_manifest(url: str, commit: str, toolchain: str) -> str fails { Error } {
+    if !is_commit_id(commit) {
+        fail .Failed { message: "the commit to build is not 40 lower-case hex digits" }
+    }
+    if !url.starts_with("file://") || !is_plain_path(url.strip_prefix("file://") ?? "") {
+        fail .Failed { message: "the source to build from is not file:// and a plain absolute path (letters, digits and / . _ + -): ${printable(url)}" }
+    }
+    let out = "/// `veinhost`: builds the `vein` command line (design 9.16, \"Installing `vein`\").\nPackage {\n"
+    out.push("    name: \"veinhost\"\n    entry: \"veinhost.main\"\n    src: \".\"\n    toolchain: \"$toolchain\"\n")
+    out.push("    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]\n    deps: [\n")
+    out.push("        Dep { name: \"veincli\", source: .Git { url: \"$url\", rev: \"$commit\", path: \"apps/vein\" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }\n")
+    out.push("    ]\n    grants: [\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\"], caps: [.Clock, .Env, .Fs, .Random] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein\", \"config\"], caps: [.Env, .Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.assets\"], caps: [.Fs] }\n")
+    out.push("        Grant { via: [\"veincli\", \"vein.crypto\"], caps: [.Clock, .Random] }\n")
+    out.push("    ]\n}\n")
+    out
+}
+
+/// The one folder an archive unpacks into: `vein-<version>-<target>`.
+priv fn archive_root(version: str, target: Target) -> str {
+    "vein-$version-${slug(target)}"
+}
+
+/// An archive's file name: `vein-<version>-<target>.tar.gz` (ruling W4-40).
+priv fn archive_name(version: str, target: Target) -> str {
+    "${archive_root(version, target)}.tar.gz"
+}
+
+/// The files of an archive, in the order they are packed: the binary, Vein's licence, the two
+/// vendored licences (`vendor/hotwire/`) and the read-me.
+priv const MEMBERS: [str; 5] = ["vein", "LICENSE", "LICENSE-turbo", "LICENSE-stimulus", "README.txt"]
+
+/// Where each file of `MEMBERS` but the binary and the read-me comes from in the repository.
+priv const LICENCES: [(str, str); 3] = [("LICENSE", "LICENSE"), ("LICENSE-turbo", "vendor/hotwire/LICENSE-turbo"), ("LICENSE-stimulus", "vendor/hotwire/LICENSE-stimulus")]
+
+/// The archive's five paths: each of `MEMBERS` inside `root`.
+priv fn members(root: str) -> Vec<str> {
+    ["$root/$m" for m in MEMBERS]
+}
+
+/// What `tar -tzf` must print for the archive: `members`, one a line, and nothing else.
+priv fn listing_text(root: str) -> str {
+    let out = ""
+    for m in members(root) {
+        out.push(m)
+        out.push("\n")
+    }
+    out
+}
+
+/// Which `tar` this machine has; the two spell "pack as root" differently.
+@derive(Copy, Eq)
+priv enum Tar {
+    Bsd
+    Gnu
+    Other
+}
+
+/// Reads the flavour from what `tar --version` prints.
+priv fn tar_flavor(version_output: str) -> Tar {
+    if version_output.contains("bsdtar") {
+        return .Bsd
+    }
+    if version_output.contains("GNU tar") {
+        return .Gnu
+    }
+    .Other
+}
+
+/// The arguments that pack `members(root)`, found in `stage`, into the gzip archive `archive`:
+/// the five files by name (no folder entry, so nothing else can enter), owned by root, in the
+/// `ustar` format, without extended attributes or the Mac's `._` files.
+priv fn tar_args(flavor: Tar, archive: str, stage: str, root: str) -> Vec<str> {
+    let out: Vec<str> = ["-czf", archive.clone()]
+    let owner: Vec<str> = match flavor {
+        .Bsd => ["--format", "ustar", "--no-xattrs", "--no-mac-metadata", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root"],
+        .Gnu => ["--format", "ustar", "--no-xattrs", "--owner", "root:0", "--group", "root:0"],
+        .Other => [],
+    }
+    out.append_move(move owner)
+    out.push("-C")
+    out.push(stage.clone())
+    out.append_move(move members(root))
+    out
+}
+
+/// Where the documentation says how to install `vein`.
+priv const DOCS_URL: str = "https://igbanam.github.io/vein/docs/installation/"
+
+/// The archive's `README.txt`: what this is, what it needs on the machine, where the
+/// documentation is.
+priv fn readme_text(version: str, toolchain: str, target: Target, commit: str) -> str {
+    let out = "vein $version for ${slug(target)}, built from commit $commit\n\n"
+    out.push("This is `vein`, the command line of Vein: a web framework written in Blood.\n")
+    out.push("It makes new apps, generates code in them, and runs their checks, tests and builds.\n\n")
+    out.push("What it needs on this machine\n\n")
+    out.push("  - Blood $toolchain (https://github.com/anomalyco/blood): `vein` starts `blood` to check,\n")
+    out.push("    test and build an app, so `blood` must be on your PATH.\n")
+    out.push("  - Clang 16 or newer, which Blood needs to build native binaries (on Linux, lld too).\n")
+    out.push("  - Git, which Blood uses to fetch Vein's packages for an app.\n\n")
+    out.push("To use it\n\n")
+    out.push("  Put the file `vein` in a folder on your PATH, then:\n\n")
+    out.push("      vein about\n")
+    out.push("      vein new blog\n\n")
+    out.push("  `vein about` prints the version, the Blood toolchain and, as its last line, the commit\n")
+    out.push("  and the target this file was built from.\n\n")
+    out.push("Documentation\n\n")
+    out.push("  $DOCS_URL\n\n")
+    out.push("Licences\n\n")
+    out.push("  LICENSE           Vein\n")
+    out.push("  LICENSE-turbo     Turbo, which `vein new` writes into an app\n")
+    out.push("  LICENSE-stimulus  Stimulus, which `vein new` writes into an app\n")
+    out
+}
+
+/// What a `vein` stamped with `commit` and `target` prints for `vein about` outside an app
+/// (`apps/vein/about.blood`): the built binary must print exactly this or the build fails.
+priv fn about_text(version: str, toolchain: str, commit: str, target: Target) -> str {
+    let short = std.text.get_view(commit, 0, 12) ?? commit
+    "vein $version\nblood toolchain $toolchain\nnot in an app (no package.blood here)\nbuild $short ${slug(target)}\n"
+}
+
+/// Whether a file in the output folder is one of this tool's archives: `vein-….tar.gz`, of
+/// ASCII letters, digits and `. _ + -` only (a name `sha256sum -c` reads back as one field).
+priv fn is_archive_name(name: str) -> bool {
+    if !name.starts_with("vein-") || !name.ends_with(".tar.gz") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '+' || b == '-'
+        if !plain {
+            return false
+        }
+    }
+    true
+}
+
+/// The text of `SHA256SUMS` for `files` (each a file's name and its SHA-256 in hex): one line
+/// for every archive (`is_archive_name`) and nothing else, sorted by name, as `sha256sum`
+/// writes them (`<hex>  <name>`), so `shasum -a 256 -c` and `sha256sum -c` both read it.
+priv fn sums_text(files: Vec<(str, str)>) -> str {
+    let names: Vec<str> = []
+    for (name, _) in files {
+        if is_archive_name(name) {
+            names.push(name.clone())
+        }
+    }
+    names.sort()
+    let out = ""
+    for name in names {
+        for (n, sum) in files {
+            if n == name {
+                out.push("$sum  $name\n")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// What a step does.
+@derive(Eq)
+priv enum Action {
+    /// Writes the host package into `dir`: `host_manifest(url, commit, …)` and
+    /// `host_main(commit, target)`.
+    WriteHost { dir: str, url: str, commit: str, target: Target }
+    /// Makes the archive's folder `dir` with the three licences as the commit `commit` of
+    /// `workspace` holds them (`git show`, never the working files) and the read-me.
+    Stage { workspace: str, dir: str, target: Target, commit: str }
+    /// `program args...` in `cwd`, with `env` (`KEY=value`) added to the child's environment.
+    /// With `expect`, its standard output must be exactly that text.
+    Child { program: str, args: Vec<str>, cwd: str, env: Vec<str>, expect: Option<str> }
+    /// Copies the archive into the output folder `out`, which must be empty of archives or hold
+    /// the record of this `version` and `commit` (`folder_decision`), writes the record when the
+    /// folder is fresh, and rewrites its `SHA256SUMS`.
+    Publish { archive: str, out: str, version: str, commit: str }
+}
+
+/// One step of a run: the line printed for it, and what it does.
+@derive(Eq)
+priv struct Step {
+    title: str
+    action: Action
+}
+
+/// What a plan is made from.
+priv struct Where {
+    /// The Vein workspace (resolved).
+    workspace: str
+    /// The run's temporary folder, outside the workspace.
+    tmp: str
+    /// The output folder (absolute).
+    out: str
+    /// The workspace's committed HEAD.
+    head: str
+    /// `vein.gen.VEIN_VERSION`.
+    version: str
+    /// `vein.gen.VEIN_TOOLCHAIN`.
+    toolchain: str
+    tar: Tar
+    /// What is unique to this run (`<pid>-<clock>`): in its temporary folder's name and in the
+    /// names of its containers, so two runs never touch each other's.
+    run: str
+}
+
+/// A run's id: digits and dashes, starting with a digit (it is written into container names).
+priv fn is_run_id(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The name every temporary folder of this tool starts with (`vein-release-<run>`).
+priv const TEMP_PREFIX: str = "vein-release-"
+
+/// The temporary folder of the run `run` in `base`.
+priv fn temp_path(base: str, run: str) -> str {
+    std.path.join(base, "$TEMP_PREFIX$run")
+}
+
+/// Fails unless `workspace` and `tmp` are plain absolute paths (`is_plain_path`). Both are
+/// written into the host package or a container command; the check is made before the temporary
+/// folder exists, so a refusal leaves nothing behind.
+priv fn check_paths(workspace: str, tmp: str) fails { Error } {
+    if !is_plain_path(workspace) || !is_plain_path(tmp) {
+        fail .Failed { message: "the workspace and the temporary folder must be plain absolute paths (letters, digits and / . _ + -): ${printable(workspace)}, ${printable(tmp)}" }
+    }
+}
+
+/// `git` arguments that ask whether the folder `path` is ignored in `workspace`. The path
+/// follows `--`, so it is never read as an option, and ends with `/`: a rule for a folder
+/// (`/dist/`) does not match the bare name of a folder that is not there yet (found by a real
+/// run: `--out dist` was refused with `/dist/` in `.gitignore`).
+priv fn ignore_args(workspace: str, path: str) -> Vec<str> {
+    let folder = if path.ends_with("/") { path.clone() } else { "$path/" }
+    ["-C", workspace.clone(), "check-ignore", "-q", "--", folder]
+}
+
+/// `git` arguments that print the file `path` as the commit `commit` of `workspace` holds it.
+priv fn show_args(workspace: str, commit: str, path: str) -> Vec<str> {
+    ["-C", workspace.clone(), "show", "$commit:$path"]
+}
+
+/// The file in an output folder that says which release its archives belong to. Its name is
+/// not an archive's, so it is never listed in `SHA256SUMS` and is not an artefact to upload.
+priv const RECORD_NAME: str = "release-record.txt"
+
+/// A release: the version and the full commit its archives are built from.
+priv struct Release {
+    version: str
+    commit: str
+}
+
+/// The record's one line: `vein <version> <commit>`.
+priv fn record_text(version: str, commit: str) -> str {
+    "vein $version $commit\n"
+}
+
+/// The version and commit of a record: exactly `vein <version> <commit>` and at most one line
+/// feed, the commit a commit id; `.None` for anything else.
+priv fn parse_record(text: str) -> Option<(str, str)> {
+    let line = text.strip_suffix("\n") ?? text
+    let words = line.split(" ")
+    if words.len() != 3 || (words.get_cloned(0) ?? "") != "vein" {
+        return .None
+    }
+    let version = words.get_cloned(1) ?? ""
+    let commit = words.get_cloned(2) ?? ""
+    if version.is_empty() || printable(version) != version || !is_commit_id(commit) {
+        return .None
+    }
+    .Some((version, commit))
+}
+
+/// What an output folder is to a run.
+@derive(Eq)
+priv enum Folder {
+    /// No record and no archive: this run binds it to its release.
+    Fresh
+    /// Its record names this run's version and commit.
+    Same
+    /// It belongs to another release, or cannot be told to belong to this one.
+    Refused { message: str }
+}
+
+/// Whether the run building `version` at `commit` may publish into the folder `out`, given its
+/// record's text (`.None` when it has none) and the names of its files: one folder holds the
+/// archives of one release, so that `SHA256SUMS` and an upload of the folder never mix an
+/// archive left by a run at another commit or version with this run's. Refused: a record that
+/// names another version or commit, or cannot be read; an archive with no record; an archive not
+/// named for `version`. Other files do not matter.
+priv fn folder_decision(out: str, record: Option<str>, names: Vec<str>, version: str, commit: str) -> Folder {
+    let archives: Vec<str> = []
+    for n in names {
+        if is_archive_name(n) {
+            archives.push(n.clone())
+        }
+    }
+    let this = "this run builds vein $version at commit $commit"
+    let way_out = "use another folder, or empty this one"
+    let .Some(text) = record else {
+        if archives.is_empty() {
+            return .Fresh
+        }
+        return .Refused { message: "the output folder ${printable(out)} holds ${archives.len()} archives (${printable(archives.get_cloned(0) ?? "")}) and no $RECORD_NAME, so it cannot be told which commit they were built from; $this: $way_out" }
+    }
+    let .Some((v, c)) = parse_record(text) else {
+        return .Refused { message: "the output folder ${printable(out)} has a $RECORD_NAME that is not `vein <version> <commit>`; $this: $way_out" }
+    }
+    if v != version || c != commit {
+        return .Refused { message: "the output folder ${printable(out)} holds the archives of vein $v at commit $c; $this: $way_out" }
+    }
+    for a in archives {
+        if !a.starts_with("vein-$version-") {
+            return .Refused { message: "the output folder ${printable(out)} holds ${printable(a)}, which is not an archive of vein $version; $this: $way_out" }
+        }
+    }
+    .Same
+}
+
+priv fn child(title: str, program: str, move args: Vec<str>, cwd: str, move env: Vec<str>) -> Step {
+    Step { title: title.clone(), action: .Child { program: program.clone(), args: args, cwd: cwd.clone(), env: env, expect: .None } }
+}
+
+priv fn child_expecting(title: str, program: str, move args: Vec<str>, cwd: str, move env: Vec<str>, expect: str) -> Step {
+    Step { title: title.clone(), action: .Child { program: program.clone(), args: args, cwd: cwd.clone(), env: env, expect: .Some(expect.clone()) } }
+}
+
+/// The steps that pack `stage/<root>` into `tmp/<archive>` and compare its listing.
+priv fn pack_steps(w: Where, target: Target) -> Vec<Step> {
+    let root = archive_root(w.version, target)
+    let archive = std.path.join(w.tmp, archive_name(w.version, target))
+    let stage = std.path.join(w.tmp, "stage")
+    [
+        child("pack: tar -czf ${archive_name(w.version, target)} (the five files)", "tar", tar_args(w.tar, archive, stage, root), w.tmp, ["COPYFILE_DISABLE=1"]),
+        child_expecting("pack: the archive lists exactly the five files", "tar", ["-tzf", archive.clone()], w.tmp, [], listing_text(root)),
+    ]
+}
+
+/// `build`: the archive for this machine's `target`, built on this machine. A two-file host
+/// package in `tmp/host` names `veincli` at the commit `head` through `file://<workspace>` (never
+/// the working files) and carries the stamp; `blood pkg lock` and a release build with a store of
+/// its own (`tmp/stores/host`: a workspace's store would build the workspace); the built `vein
+/// about` must print the stamp; the five files are packed and the listing compared; the archive
+/// is unpacked in `tmp/try`, where the unpacked `vein` runs `about`, `new`, `check` and `test` on
+/// a new app (its store `tmp/stores/try`); only then is the archive published.
+priv fn plan_host(w: Where, target: Target) -> Vec<Step> fails { Error } {
+    check_paths(w.workspace, w.tmp)?
+    let root = archive_root(w.version, target)
+    let host = std.path.join(w.tmp, "host")
+    let stage = std.path.join(std.path.join(w.tmp, "stage"), root)
+    let built = std.path.join(stage, "vein")
+    let empty = std.path.join(w.tmp, "empty")
+    let archive = std.path.join(w.tmp, archive_name(w.version, target))
+    let try_dir = std.path.join(w.tmp, "try")
+    let vein = std.path.join(std.path.join(try_dir, root), "vein")
+    let shop = std.path.join(try_dir, "shop")
+    let host_store = "BLOOD_DB=${std.path.join(w.tmp, "stores/host")}"
+    let try_store = "BLOOD_DB=${std.path.join(w.tmp, "stores/try")}"
+    let about = about_text(w.version, w.toolchain, w.head, target)
+    let steps: Vec<Step> = [
+        Step { title: "host: write package.blood and main.blood (veincli from file://${w.workspace} at commit ${w.head}, stamped ${slug(target)})", action: .WriteHost { dir: host.clone(), url: "file://${w.workspace}", commit: w.head.clone(), target: target } },
+        Step { title: "stage: the licences and README.txt", action: .Stage { workspace: w.workspace.clone(), dir: stage.clone(), target: target, commit: w.head.clone() } },
+        child("host: blood pkg lock", "blood", ["pkg", "lock"], host, ["BLOOD_PKG_ALLOW_LOCAL=1", host_store.clone()]),
+        child("host: blood build veinhost.main --release", "blood", ["build", "veinhost.main", "--release", "-o", built.clone()], host, ["BLOOD_PKG_ALLOW_LOCAL=1", host_store.clone()]),
+        child_expecting("stamp: the built vein about prints the commit and the target", built, ["about"], empty, [host_store], about),
+    ]
+    steps.append_move(move pack_steps(w, target))
+    steps.push(child("try: tar -xzf the archive into a new folder", "tar", ["-xzf", archive.clone(), "-C", try_dir.clone()], try_dir, []))
+    steps.push(child_expecting("try: vein about", vein, ["about"], try_dir, [try_store.clone()], about))
+    steps.push(child("try: vein new shop --vein-path ${w.workspace}", vein, ["new", "shop", "--vein-path", w.workspace.clone()], try_dir, [try_store.clone()]))
+    steps.push(child("try: vein check", vein, ["check"], shop, [try_store.clone()]))
+    steps.push(child("try: vein test", vein, ["test"], shop, [try_store]))
+    steps.push(Step { title: "publish: ${archive_name(w.version, target)} and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone(), version: w.version.clone(), commit: w.head.clone() } })
+    steps
+}
+
+/// The base image of the Linux builds: the generated Dockerfile's
+/// (`pkg/vein/gen/generators/deploy/dockerfile.blood`), so the binary is built against the glibc
+/// of Debian 13 with Clang 19.
+priv const IMAGE: str = "debian:trixie-slim"
+
+/// The packages a container needs to run Blood: the generated Dockerfile's.
+priv const PACKAGES: [str; 5] = ["ca-certificates", "curl", "clang", "lld", "git"]
+
+/// The clone of the workspace inside a container.
+priv const SRC: str = "/src"
+
+/// A container's name: `vein-w4-release-<target>-<run>-<part>` (wave 4's rule for containers,
+/// and the run's id, so two runs of one target never share a name).
+priv fn container_name(target: Target, run: str, part: str) -> str {
+    "vein-w4-release-${slug(target)}-$run-$part"
+}
+
+/// `docker` arguments that start the container `name` for `target`'s platform, doing nothing
+/// until commands are run in it: no port, no mount, `BLOOD_CPU=generic` (owner, OQ-3: the binary
+/// must run on any CPU of the architecture), a store of its own, and `blood` on `PATH`.
+priv fn docker_start(name: str, target: Target) -> Vec<str> {
+    [
+        "run", "-d", "--name", name.clone(), "--platform", platform(target),
+        "-e", "BLOOD_CPU=generic",
+        "-e", "BLOOD_PKG_ALLOW_LOCAL=1",
+        "-e", "BLOOD_DB=/work/store",
+        "-e", "DEBIAN_FRONTEND=noninteractive",
+        "-e", "PATH=/root/.blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        IMAGE, "sleep", "infinity",
+    ]
+}
+
+/// `docker` arguments that run `argv` in the container `name`, in its folder `cwd`: an argument
+/// array, never a shell line.
+priv fn docker_exec(name: str, cwd: str, move argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["exec", "-w", cwd.clone(), name.clone()]
+    out.append_move(move argv)
+    out
+}
+
+priv fn in_container(title: str, name: str, cwd: str, move argv: Vec<str>, tmp: str) -> Step {
+    child(title, "docker", docker_exec(name, cwd, argv), tmp, [])
+}
+
+/// The steps that give the running container `name` Clang and Blood `toolchain`: the package
+/// and installer lines of the generated Dockerfile, each as its own command, then the folders
+/// the run uses. All of one build's `blood` commands then run in this one container (a second
+/// `blood` workspace command in a later image layer fails on Blood 0.0.25; `plans/wp/WP-39.md`).
+priv fn container_setup(name: str, toolchain: str) -> Vec<Step> {
+    let installer = "https://raw.githubusercontent.com/anomalyco/blood/v$toolchain/tools/install/install.sh"
+    let install: Vec<str> = ["apt-get", "install", "-y", "--no-install-recommends"]
+    for p in PACKAGES {
+        install.push(p.clone())
+    }
+    [
+        in_container("$name: apt-get update", name, "/", ["apt-get", "update"], ""),
+        in_container("$name: ${std.text.join(install, " ")}", name, "/", install, ""),
+        in_container("$name: fetch Blood's installer at v$toolchain", name, "/", ["curl", "-fsSL", installer, "-o", "/tmp/install.sh"], ""),
+        in_container("$name: install Blood $toolchain", name, "/", ["sh", "/tmp/install.sh", "--version", toolchain.clone()], ""),
+        in_container("$name: blood toolchain install $toolchain", name, "/", ["/root/.blood/bin/blood", "toolchain", "install", toolchain.clone()], ""),
+        in_container("$name: make /work", name, "/", ["mkdir", "-p", "/work/empty", "/work/apps"], ""),
+    ]
+}
+
+/// `linux --arch`: the archive for the Linux `target`, built in a `debian:trixie-slim` container
+/// of its platform. The workspace is cloned into `tmp/src` and detached at `head`; the clone and
+/// the host package (which names it as `file:///src`) are copied into the build container, where
+/// `blood pkg lock`, the release build and the stamp's comparison run; the binary is copied out,
+/// the container removed, and the five files packed on this machine. Then a fresh container of
+/// the same platform, with Blood installed, gets the archive and the clone: the unpacked `vein`
+/// runs `about`, `new`, `check` and `test` on a new app there. Only then is the archive
+/// published.
+priv fn plan_linux(w: Where, target: Target) -> Vec<Step> fails { Error } {
+    if platform(target).is_empty() {
+        fail .Failed { message: "${slug(target)} is not a Linux target" }
+    }
+    check_paths(w.workspace, w.tmp)?
+    let root = archive_root(w.version, target)
+    let name = archive_name(w.version, target)
+    let host = std.path.join(w.tmp, "host")
+    let src = std.path.join(w.tmp, "src")
+    let stage = std.path.join(std.path.join(w.tmp, "stage"), root)
+    let archive = std.path.join(w.tmp, name)
+    let about = about_text(w.version, w.toolchain, w.head, target)
+    if !is_run_id(w.run) {
+        fail .Failed { message: "the run's id is not digits and dashes: ${printable(w.run)}" }
+    }
+    let build = container_name(target, w.run, "build")
+    let fresh = container_name(target, w.run, "try")
+    let vein = "/work/$root/vein"
+    let steps: Vec<Step> = [
+        child("source: git clone the workspace", "git", ["clone", "--quiet", "--no-hardlinks", "file://${w.workspace}", src.clone()], w.tmp, []),
+        child("source: detach the clone at commit ${w.head}", "git", ["-C", src.clone(), "checkout", "--quiet", "--detach", w.head.clone()], w.tmp, []),
+        Step { title: "host: write package.blood and main.blood (veincli from file://$SRC at commit ${w.head}, stamped ${slug(target)})", action: .WriteHost { dir: host.clone(), url: "file://$SRC", commit: w.head.clone(), target: target } },
+        Step { title: "stage: the licences and README.txt", action: .Stage { workspace: w.workspace.clone(), dir: stage.clone(), target: target, commit: w.head.clone() } },
+        child("$build: docker run $IMAGE (${platform(target)})", "docker", docker_start(build, target), w.tmp, []),
+    ]
+    steps.append_move(move with_cwd(container_setup(build, w.toolchain), w.tmp))
+    steps.push(child("$build: copy the clone to $SRC", "docker", ["cp", src.clone(), "$build:$SRC"], w.tmp, []))
+    steps.push(own_clone(build, w.tmp))
+    steps.push(child("$build: copy the host package to /work/host", "docker", ["cp", host.clone(), "$build:/work/host"], w.tmp, []))
+    steps.push(in_container("$build: blood pkg lock", build, "/work/host", ["blood", "pkg", "lock"], w.tmp))
+    steps.push(in_container("$build: blood build veinhost.main --release", build, "/work/host", ["blood", "build", "veinhost.main", "--release", "-o", "/work/vein"], w.tmp))
+    steps.push(child_expecting("stamp: the built vein about prints the commit and the target", "docker", docker_exec(build, "/work/empty", ["/work/vein", "about"]), w.tmp, [], about))
+    steps.push(child("$build: copy vein out", "docker", ["cp", "$build:/work/vein", std.path.join(stage, "vein")], w.tmp, []))
+    steps.push(child("$build: docker rm -f", "docker", ["rm", "-f", build.clone()], w.tmp, []))
+    steps.append_move(move pack_steps(w, target))
+    steps.push(child("$fresh: docker run $IMAGE (${platform(target)})", "docker", docker_start(fresh, target), w.tmp, []))
+    steps.append_move(move with_cwd(container_setup(fresh, w.toolchain), w.tmp))
+    steps.push(child("$fresh: copy the clone to $SRC", "docker", ["cp", src, "$fresh:$SRC"], w.tmp, []))
+    steps.push(own_clone(fresh, w.tmp))
+    steps.push(child("$fresh: copy the archive to /work", "docker", ["cp", archive.clone(), "$fresh:/work/$name"], w.tmp, []))
+    steps.push(in_container("$fresh: tar -xzf the archive", fresh, "/work", ["tar", "-xzf", "/work/$name", "-C", "/work"], w.tmp))
+    steps.push(child_expecting("$fresh: vein about", "docker", docker_exec(fresh, "/work/apps", [vein.clone(), "about"]), w.tmp, [], about))
+    steps.push(in_container("$fresh: vein new shop --vein-path $SRC", fresh, "/work/apps", [vein.clone(), "new", "shop", "--vein-path", SRC], w.tmp))
+    steps.push(in_container("$fresh: vein check", fresh, "/work/apps/shop", [vein.clone(), "check"], w.tmp))
+    steps.push(in_container("$fresh: vein test", fresh, "/work/apps/shop", [vein, "test"], w.tmp))
+    steps.push(child("$fresh: docker rm -f", "docker", ["rm", "-f", fresh.clone()], w.tmp, []))
+    steps.push(Step { title: "publish: $name and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone(), version: w.version.clone(), commit: w.head.clone() } })
+    steps
+}
+
+/// Gives the clone in the container `name` to root: `docker cp` keeps the files' owner on this
+/// machine, and Git refuses to read a repository another user owns ("dubious ownership").
+priv fn own_clone(name: str, tmp: str) -> Step {
+    in_container("$name: chown -R root:root $SRC", name, "/", ["chown", "-R", "root:root", SRC], tmp)
+}
+
+/// `steps` with every child's folder set to `cwd`.
+priv fn with_cwd(steps: Vec<Step>, cwd: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for s in steps {
+        match s.action {
+            .Child { program, args, env, expect, .. } => out.push(Step { title: s.title.clone(), action: .Child { program: program.clone(), args: args.clone(), cwd: cwd.clone(), env: env.clone(), expect: expect.clone() } }),
+            _ => out.push(s.clone()),
+        }
+    }
+    out
+}
+
+/// What refuses a run when `porcelain` (the output of `git status --porcelain`) has a line: the
+/// count and the first ten lines; `.None` for a clean tree.
+priv fn dirty_message(porcelain: str) -> Option<str> {
+    let lines: Vec<str> = []
+    for line in porcelain.split("\n") {
+        if !line.trim().is_empty() {
+            lines.push(line.clone())
+        }
+    }
+    if lines.is_empty() {
+        return .None
+    }
+    let out = "the tree is dirty (${lines.len()} uncommitted or untracked paths): the archive is built from the commit, so commit or remove them first:"
+    let shown: u64 = 0
+    for line in lines {
+        if shown == 10 {
+            out.push("\n  ...")
+            break
+        }
+        out.push("\n  ${printable(line)}")
+        shown += 1
+    }
+    .Some(out)
+}
+
+/// `dir` is `workspace` or inside it.
+priv fn inside_workspace(dir: str, workspace: str) -> bool {
+    let prefix = workspace.clone()
+    prefix.push("/")
+    dir == workspace || dir.starts_with(prefix)
+}
+
+/// `path` as an absolute, normalised path: itself when absolute, else inside `cwd`.
+priv fn absolute(path: str, cwd: str) -> str {
+    if path.starts_with("/") {
+        return std.path.normalize(path)
+    }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+/// The time a child may run: what is left of the run's `total_ns` after `spent_ns`.
+priv fn child_budget(total_ns: u64, spent_ns: u64) -> u64 {
+    total_ns.saturating_sub(spent_ns)
+}
+
+/// `ns` as `N ms` under a second, `N.D s` under a minute, otherwise `M min S s`.
+priv fn duration_text(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1000 {
+        return "$ms ms"
+    }
+    if ms < 60_000 {
+        return "${ms / 1000}.${(ms % 1000) / 100} s"
+    }
+    "${ms / 60_000} min ${(ms % 60_000) / 1000} s"
+}
+
+/// `text` with every byte outside printable ASCII as `?`, for a message.
+priv fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x20 && b < 0x7f {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() ?? ""
+}

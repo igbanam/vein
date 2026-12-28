@@ -2849,6 +2849,17 @@ app's `package.blood` has no `vein.view` dependency: JSON actions only, no templ
 provides `std.sys.Host` and calls it; a host package (design 9.16, "Installing `vein`") does the
 same, because only a root package's `main` may provide `std.sys.Host`.
 
+Wave 4 (WP-44, Task 12; ruling W4-40). The build stamp:
+`pub struct veincli.BuildStamp { pub commit: str, pub target: str }` and
+`pub fn veincli.run_stamped(args: Vec<str>, stamp: BuildStamp) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }`
+(the arguments, exit statuses and `needs` of `run`). `run` is `run_stamped` with an empty stamp
+(`commit: ""`), which is no stamp. With a stamp whose `commit` is not empty, `vein about` prints
+one more line, its last: `build <commit, at most its first 12 bytes> <target>`, every byte
+outside printable ASCII as `?`; with no stamp it prints what it printed before. A released
+`vein` gets its stamp from the `main.blood` of the host package `tools/vein-release` writes (the
+full commit, and the target `macos-arm64`, `linux-arm64` or `linux-x86_64`); no file of the
+repository is rewritten at build time.
+
 Wave 3 (WP-38a, Task 10). The tool's `Command` (private to `veincli`) gains
 `Dev(DevArgs { port: u16 = 3000 })`, `Assets(AssetsCommand { Build, Clean(CleanArgs { keep: u64 = 2 }) })`,
 `Credentials(CredentialsCommand { Show, Edit })` (the tool's own enum, not the app binary's `vein.CredentialsCommand`

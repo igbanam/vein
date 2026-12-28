@@ -1,0 +1,560 @@
+/// The release tool (ruling W4-40; WP-44): builds the downloadable `vein` archives.
+///
+/// `blood run vein_release.main -- build --out DIR` builds the archive for this machine;
+/// `blood run vein_release.main -- linux --arch arm64|amd64 --out DIR` builds a Linux archive in
+/// `debian:trixie-slim` containers. Each writes `DIR/vein-<version>-<target>.tar.gz` and rewrites
+/// `DIR/SHA256SUMS`. Nothing is uploaded.
+namespace vein_release
+
+/// How long a `build` run may take in all: one hour.
+priv const HOST_BUDGET_NS: u64 = 3_600_000_000_000
+
+/// How long a `linux` run may take in all: two hours (owner, OQ-3: an x86-64 build that cannot be
+/// built and run under emulation in that time is left out, and the run says where it stopped).
+priv const LINUX_BUDGET_NS: u64 = 7_200_000_000_000
+
+/// How long `git`, `tar --version` and removing a container may take: one minute.
+priv const SHORT_BUDGET_NS: u64 = 60_000_000_000
+
+/// The largest record `check_folder` reads: 4 KiB (a record is one short line).
+priv const MAX_RECORD_BYTES: u64 = 4096
+
+/// The variables a child never gets from this process: where `blood` keeps its store, whether it
+/// reads `file://` sources, and which CPU it builds for (a step that needs one sets it).
+priv const DROPPED: [str; 3] = ["BLOOD_DB", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_CPU"]
+
+/// The largest archive `publish` reads back to sum: 256 MiB.
+priv const MAX_ARCHIVE_BYTES: u64 = 268_435_456
+
+/// Runs the release tool on this process's arguments and answers its exit status.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        release(std.os.args())
+    }
+}
+
+/// Parses `args` (without the program name), then prints the plan (`--plan`) or runs it in a new
+/// temporary folder outside the workspace: 0 when every step passed, 1 when one failed or the run
+/// could not be prepared, 2 for a usage error. The workspace must be clean (`clean_tree`): the
+/// archive is the commit its stamp names. The output folder must be empty of archives or belong
+/// to this version and commit (`check_folder`), which is checked before anything is built. The
+/// temporary folder and, for `linux`, this run's two containers (named for the run; no other
+/// run's are touched) are removed after the run, passing or failing, unless `--keep`. A run that
+/// is interrupted removes nothing: its first lines name what it would have removed.
+priv fn release(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let options = parse_args(args) catch {
+        e => return report(e)
+    }
+    let prepared = try prepare(options)
+    let .Ok((steps, w, target)) = prepared else {
+        if prepared is .Err(e) {
+            return report(e)
+        }
+        return 1
+    }
+    if options.dry_run {
+        for i in 0..steps.len() {
+            if steps.get_view(i) is .Some(s) {
+                say("${i + 1}/${steps.len()}  ${s.title}")
+            }
+        }
+        return 0
+    }
+    say("vein_release: ${archive_name(w.version, target)} from ${w.workspace} at commit ${w.head}")
+    let made = try std.sys.Fs.create_dir_mode(w.tmp, 0o700)
+    if made is .Err(std.sys.IoError { kind, .. }) {
+        return report(.Failed { message: "could not create ${w.tmp}: ${kind.message()}" })
+    }
+    say("vein_release: temporary folder ${w.tmp}")
+    let linux = options.mode != .Host
+    let containers = "${container_name(target, w.run, "build")} and ${container_name(target, w.run, "try")}"
+    if linux {
+        say("vein_release: containers $containers (if this run is interrupted, remove them and the temporary folder by hand)")
+    }
+    let budget = if linux { LINUX_BUDGET_NS } else { HOST_BUDGET_NS }
+    let status = run_steps(steps, options.verbose, budget)
+    if options.keep {
+        say("vein_release: --keep: the temporary folder ${w.tmp} is kept${if linux { ", and so are the containers $containers, when they exist" } else { "" }} (remove them when done)")
+        return status
+    }
+    if linux {
+        remove_containers(target, w.run, w.tmp)
+    }
+    let removed = remove_folder(w.tmp)
+    if status == 0 && removed {
+        say("vein_release: every step passed")
+        return 0
+    }
+    if status == 0 { 1 } else { status }
+}
+
+/// Everything a run needs before its first step: the workspace, its clean committed HEAD, the
+/// output folder (refused inside the workspace unless Git ignores it there), this machine's
+/// `tar`, the target and the plan. Nothing is made here: the temporary folder is only named
+/// (`temp_path`), so a refusal (a dirty tree, an output folder that belongs to another release,
+/// a path that is not plain) leaves nothing behind.
+priv fn prepare(options: Options) -> (Vec<Step>, Where, Target) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let workspace = find_workspace()?
+    let head = head_commit(workspace)?
+    clean_tree(workspace)?
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "this folder cannot be resolved: ${kind.message()}" }
+    }
+    let out = absolute(options.out, cwd)
+    if inside_workspace(out, workspace) && !ignored(workspace, out) {
+        fail .Failed { message: "the output folder $out is inside the repository and Git does not ignore it: its files would make the tree dirty; name a folder outside, or one .gitignore lists" }
+    }
+    let target: Target = match options.mode {
+        .Linux { target } => target,
+        .Host => host_target(std.os.target(), std.os.host_cpu()) ?? fail .Failed { message: "this machine is not one of the three targets (macos-arm64, linux-arm64, linux-x86_64)" },
+    }
+    check_folder(out, vein.gen.VEIN_VERSION, head)?
+    let run = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let tmp = temp_path(temp_base(workspace)?, run)
+    check_paths(workspace, tmp)?
+    let w = Where { workspace: workspace, tmp: tmp, out: out, head: head, version: vein.gen.VEIN_VERSION, toolchain: vein.gen.VEIN_TOOLCHAIN, tar: tar_here(), run: run }
+    let steps = match options.mode {
+        .Host => plan_host(w, target)?,
+        .Linux { .. } => plan_linux(w, target)?,
+    }
+    (steps, w, target)
+}
+
+/// Runs `steps` in order, printing a line for each with the time it took, and stops at the
+/// first that fails (1); 0 when all passed. A child gets what is left of `budget_ns`; a step
+/// that would start after it fails without running, saying so.
+priv fn run_steps(steps: Vec<Step>, verbose: bool, budget_ns: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let n = steps.len()
+    let began = std.sys.Clock.now()
+    let i: u64 = 0
+    for s in steps {
+        i += 1
+        let started = std.sys.Clock.now()
+        let left = child_budget(budget_ns, started.saturating_sub(began))
+        let outcome = if left == 0 {
+            Outcome { passed: false, output: "not started: the run's time (${duration_text(budget_ns)}) is spent" }
+        } else {
+            perform(s, left)
+        }
+        let took = duration_text(std.sys.Clock.now().saturating_sub(started))
+        if outcome.passed {
+            say("ok    $i/$n  ${s.title}  ($took)")
+            if verbose && !outcome.output.is_empty() {
+                say(outcome.output)
+            }
+            continue
+        }
+        say("FAIL  $i/$n  ${s.title}  ($took)")
+        std.sys.Stdio.eprintln(outcome.output)
+        std.sys.Stdio.eprintln("vein_release: step $i failed after ${duration_text(std.sys.Clock.now().saturating_sub(began))} in all: ${s.title}")
+        return 1
+    }
+    say("vein_release: ${duration_text(std.sys.Clock.now().saturating_sub(began))} in all")
+    0
+}
+
+/// How a step ended, and the output of what it ran.
+priv struct Outcome {
+    passed: bool
+    output: str
+}
+
+/// Performs one step for real; a child may run for `budget_ns`.
+priv fn perform(step: Step, budget_ns: u64) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match step.action {
+        .WriteHost { dir, url, commit, target } => write_host(dir, url, commit, target),
+        .Stage { workspace, dir, target, commit } => stage(workspace, dir, target, commit),
+        .Child { program, args, cwd, env, expect } => run_child(program, args, cwd, env, expect, budget_ns),
+        .Publish { archive, out, version, commit } => publish(archive, out, Release { version: version.clone(), commit: commit.clone() }),
+    }
+}
+
+/// Writes `dir/package.blood` (`host_manifest`) and `dir/main.blood` (`host_main`), making `dir`.
+priv fn write_host(dir: str, url: str, commit: str, target: Target) -> Outcome needs { std.sys.Fs } {
+    let texts = try { (host_manifest(url, commit, vein.gen.VEIN_TOOLCHAIN)?, host_main(commit, target)?) }
+    let .Ok((manifest, main_text)) = texts else {
+        if texts is .Err(.Failed { message }) {
+            return Outcome { passed: false, output: message }
+        }
+        return Outcome { passed: false, output: "the host package could not be written" }
+    }
+    let written = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "package.blood"), manifest)?
+        std.sys.write_text(std.path.join(dir, "main.blood"), main_text)?
+    }
+    if written is .Err(std.sys.IoError { kind, path }) {
+        return Outcome { passed: false, output: "could not write the host package ($path): ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood:\n$manifest\n$main_text" }
+}
+
+/// Reads the three licences (`LICENCES`) as the commit `commit` of `workspace` holds them
+/// (`git show <commit>:<path>`: the archive is the commit, whatever the working files are by
+/// now), then `stage_files`.
+priv fn stage(workspace: str, dir: str, target: Target, commit: str) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let licences: Vec<(str, str)> = []
+    for (name, source) in LICENCES {
+        let .Some(text) = stdout_of("git", show_args(workspace, commit, source)) else {
+            return Outcome { passed: false, output: "`git show` did not print $source at commit $commit" }
+        }
+        licences.push((name.clone(), text))
+    }
+    stage_files(dir, licences, target, commit)
+}
+
+/// The standard output of `program args...` when it exits 0 within a minute, and nothing of its
+/// standard error; `.None` otherwise.
+priv fn stdout_of(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(child_environment([]))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = SHORT_BUDGET_NS
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else { return .None }
+    if output.timed_out || !exited_zero(output.status) {
+        return .None
+    }
+    .Some(output.stdout.clone())
+}
+
+/// Makes the archive's folder `dir` with `licences` (each a file's name and its text) and
+/// `README.txt` (`readme_text`). The binary is put there by a later step.
+priv fn stage_files(dir: str, licences: Vec<(str, str)>, target: Target, commit: str) -> Outcome needs { std.sys.Fs } {
+    let staged = try {
+        std.sys.Fs.make_dir_all(dir)?
+        for (name, text) in licences {
+            write_public(std.path.join(dir, name), std.bytes.of_str(text))?
+        }
+        write_public(std.path.join(dir, "README.txt"), std.bytes.of_str(readme_text(vein.gen.VEIN_VERSION, vein.gen.VEIN_TOOLCHAIN, target, commit)))?
+    }
+    if staged is .Err(std.sys.IoError { kind, path }) {
+        return Outcome { passed: false, output: "could not stage the archive's files ($path): ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "staged LICENSE, LICENSE-turbo, LICENSE-stimulus and README.txt in $dir" }
+}
+
+/// What the folder `out` is to a run building `version` at `commit` (`folder_decision` over its
+/// record and the names of its files); a folder that is not there is fresh. Reads only.
+priv fn folder_state(out: str, version: str, commit: str) -> Folder needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list(out)? }
+    let .Ok(entries) = listed else {
+        let there = std.sys.Fs.exists(out) ?? true
+        if there {
+            return .Refused { message: "the output folder ${printable(out)} cannot be read" }
+        }
+        return .Fresh
+    }
+    let names: Vec<str> = []
+    let recorded = false
+    for entry in entries {
+        if entry.name == RECORD_NAME {
+            recorded = true
+        }
+        if entry.kind == .File {
+            names.push(entry.name.clone())
+        }
+    }
+    if !recorded {
+        return folder_decision(out, .None, names, version, commit)
+    }
+    let held = try { std.sys.Fs.read_regular_bounded_nofollow(std.path.join(out, RECORD_NAME), MAX_RECORD_BYTES)? }
+    let text = match held {
+        .Ok(bytes) => bytes.to_str() ?? "",
+        .Err(_) => "",
+    }
+    folder_decision(out, .Some(text), names, version, commit)
+}
+
+/// Fails when the folder `out` does not belong to this `version` and `commit` (`folder_state`):
+/// the check a run makes before it builds anything.
+priv fn check_folder(out: str, version: str, commit: str) needs { std.sys.Fs } fails { Error } {
+    if folder_state(out, version, commit) is .Refused { message } {
+        fail .Failed { message: message }
+    }
+}
+
+/// Copies `archive` into the folder `out` (made when missing), then rewrites `out/SHA256SUMS`
+/// from every archive there (`sums_text`), and answers the archive's size and sum. The folder is
+/// asked again whether it belongs to this `version` and `commit` (`folder_state`; it was asked
+/// before the build, which may have taken an hour): refused, nothing is written; fresh, its
+/// record is written first. So every archive summed is one of this release.
+priv fn publish(archive: str, out: str, release: Release) -> Outcome needs { std.sys.Fs } {
+    let version = release.version.clone()
+    let commit = release.commit.clone()
+    let name = std.path.file_name(archive) ?? ""
+    if !is_archive_name(name) {
+        return Outcome { passed: false, output: "not an archive name: ${printable(name)}" }
+    }
+    let state = folder_state(out, version, commit)
+    if state is .Refused { message } {
+        return Outcome { passed: false, output: message.clone() }
+    }
+    let done = try {
+        std.sys.Fs.make_dir_all(out)?
+        if state == .Fresh {
+            write_public(std.path.join(out, RECORD_NAME), std.bytes.of_str(record_text(version, commit)))?
+        }
+        let bytes = std.sys.Fs.read(archive)?
+        let size = bytes.len()
+        write_public(std.path.join(out, name), bytes.view_of())?
+        let files: Vec<(str, str)> = []
+        let mine = ""
+        for entry in std.sys.Fs.list(out)? {
+            if entry.kind != .File || !is_archive_name(entry.name) {
+                continue
+            }
+            let held = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(out, entry.name), MAX_ARCHIVE_BYTES)?
+            let sum = std.enc.hex_32(std.crypto.sha256(held.view_of()))
+            if entry.name == name {
+                mine = sum.clone()
+            }
+            files.push((entry.name.clone(), sum))
+        }
+        write_public(std.path.join(out, "SHA256SUMS"), std.bytes.of_str(sums_text(files)))?
+        "archive: ${std.path.join(out, name)}\nsize: $size bytes\nsha256: $mine\nsums: ${std.path.join(out, "SHA256SUMS")} (${files.len()} archives)"
+    }
+    match done {
+        .Ok(text) => {
+            Outcome { passed: true, output: text }
+        },
+        .Err(std.sys.IoError { kind, path }) => Outcome { passed: false, output: "could not publish the archive ($path): ${kind.message()}" },
+    }
+}
+
+/// Writes `bytes` to `path` with mode 0644 (`Fs.write` would make it 0600, and these are files
+/// other people unpack and read): to a sibling `.tmp` file created new, renamed over `path`. The
+/// `.tmp` is removed when writing, closing or renaming it fails.
+priv fn write_public(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = "$path.tmp"
+    std.sys.Fs.remove(temp) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o644)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(fd)
+    let renamed = try {
+        wrote?
+        closed?
+        std.sys.Fs.rename(temp, path)?
+    }
+    if renamed is .Err(e) {
+        std.sys.Fs.remove(temp) ?? ()
+        fail e
+    }
+}
+
+/// Runs `program args...` in `cwd` (made when missing and not empty) with `child_environment`
+/// and `env`, both streams kept, stopped after `budget_ns`; passes on exit status 0 and, with
+/// `expect`, only when its standard output is exactly that text.
+priv fn run_child(program: str, args: Vec<str>, cwd: str, env: Vec<str>, expect: Option<str>, budget_ns: u64) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !cwd.is_empty() {
+        let made = try { std.sys.Fs.make_dir_all(cwd)? }
+        if made is .Err(std.sys.IoError { kind, .. }) {
+            return Outcome { passed: false, output: "could not make $cwd: ${kind.message()}" }
+        }
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_environment(env))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = budget_ns
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else {
+        if ran is .Err(std.sys.IoError { kind, .. }) {
+            return Outcome { passed: false, output: "`${printable(program)}` could not run or was stopped after ${duration_text(budget_ns)}: ${kind.message()}" }
+        }
+        return Outcome { passed: false, output: "`${printable(program)}` could not run" }
+    }
+    if output.timed_out {
+        let text = output.stdout.clone()
+        text.push(output.stderr)
+        text.push("\n(stopped after ${duration_text(budget_ns)}: what was left of the run's time)")
+        return Outcome { passed: false, output: text }
+    }
+    verdict(output.stdout, output.stderr, exited_zero(output.status), exit_text(output.status), expect)
+}
+
+/// What a finished child means: it fails unless it exited 0 (`ok`; `ended` says how it ended)
+/// and, with `expect`, unless its standard output is exactly that text: a built `vein about`
+/// that does not print the stamp it was given, or an archive listing with one name more or
+/// less, fails the run. The output is its standard output then its standard error.
+priv fn verdict(stdout: str, stderr: str, ok: bool, ended: str, expect: Option<str>) -> Outcome {
+    let text = stdout.clone()
+    text.push(stderr)
+    if !ok {
+        text.push("\n(ended with $ended)")
+        return Outcome { passed: false, output: text }
+    }
+    if expect is .Some(want) {
+        if stdout != want {
+            return Outcome { passed: false, output: "standard output is not what was expected.\nexpected:\n$want\ngot:\n$text" }
+        }
+    }
+    Outcome { passed: true, output: text }
+}
+
+/// This process's environment for a child: without any variable whose name ends `_MASTER_KEY`
+/// and without `DROPPED`, then `extra` (`KEY=value`).
+priv fn child_environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if !inherited(key) {
+            continue
+        }
+        let line = key.clone()
+        line.push("=")
+        line.push(value)
+        out.push(line)
+    }
+    for e in extra {
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Whether a child gets the variable `key` from this process: not a master key (a name ending
+/// `_MASTER_KEY`), not one of `DROPPED`, not an empty name.
+priv fn inherited(key: str) -> bool {
+    if key.is_empty() || key.ends_with("_MASTER_KEY") {
+        return false
+    }
+    for d in DROPPED {
+        if key == d {
+            return false
+        }
+    }
+    true
+}
+
+/// Removes the two containers of the run `run` for `target`, whether or not they still exist,
+/// after the run. Their names hold the run's id, so no other run's container is ever removed.
+priv fn remove_containers(target: Target, run: str, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for part in ["build", "try"] {
+        let _ = run_child("docker", ["rm", "-f", container_name(target, run, part)], cwd, [], .None, SHORT_BUDGET_NS)
+    }
+}
+
+/// Removes `dir` and everything in it; true when it did. A failure is reported on standard error
+/// with the reason and the path, which the user must remove by hand.
+priv fn remove_folder(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let removed = try { std.sys.Fs.remove_tree(dir)? }
+    if removed is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("vein_release: could not remove the temporary folder $dir: ${kind.message()}; remove it by hand")
+        return false
+    }
+    say("vein_release: removed the temporary folder $dir")
+    true
+}
+
+/// The standard output of `program args...` when it exits 0 within a minute, with `status` and
+/// the error text otherwise.
+priv fn asked(program: str, args: Vec<str>) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    run_child(program, args, "", [], .None, SHORT_BUDGET_NS)
+}
+
+/// `git -C workspace rev-parse HEAD`: the commit the archive is built from; `Failed` when git
+/// cannot run or answers anything but a commit id.
+priv fn head_commit(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let got = asked("git", ["-C", workspace.clone(), "rev-parse", "HEAD"])
+    let id = got.output.trim()
+    if !got.passed || !is_commit_id(id) {
+        fail .Failed { message: "`git -C $workspace rev-parse HEAD` did not answer a commit id" }
+    }
+    id.clone()
+}
+
+/// Refuses a workspace with anything uncommitted (`git status --porcelain` prints a line: a
+/// changed, staged or untracked file): the archive is built from the commit, so what it holds
+/// must be what the tree shows.
+priv fn clean_tree(workspace: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let got = asked("git", ["-C", workspace.clone(), "status", "--porcelain"])
+    if !got.passed {
+        fail .Failed { message: "`git -C $workspace status --porcelain` failed: ${printable(got.output)}" }
+    }
+    if dirty_message(got.output) is .Some(message) {
+        fail .Failed { message: message }
+    }
+}
+
+/// Whether Git ignores `path` in `workspace` (`git check-ignore -q` exits 0).
+priv fn ignored(workspace: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    asked("git", ignore_args(workspace, path)).passed
+}
+
+/// This machine's `tar` (`tar_flavor` of `tar --version`); `Other` when it cannot be asked.
+priv fn tar_here() -> Tar needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let got = asked("tar", ["--version"])
+    if got.passed { tar_flavor(got.output) } else { .Other }
+}
+
+/// The Vein workspace: the nearest folder at or above this process's folder holding
+/// `workspace.blood` (`blood run` starts the tool inside the workspace).
+priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
+    let dir = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "this folder cannot be resolved: ${kind.message()}" }
+    }
+    for _ in 0..64 {
+        let found = std.sys.Fs.exists(std.path.join(dir, "workspace.blood")) ?? false
+        if found {
+            return dir
+        }
+        let up = std.path.parent(dir) ?? dir
+        if up == dir || up.is_empty() {
+            break
+        }
+        dir = up
+    }
+    fail .Failed { message: "no workspace.blood at or above this folder; run the tool from inside the Vein workspace" }
+}
+
+/// The system's temporary folder, resolved; refused when it is inside `workspace`. A run's own
+/// folder (`temp_path`, mode 0700) is made in it by `release`, after every check has passed.
+priv fn temp_base(workspace: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
+    }
+    if inside_workspace(base, workspace) {
+        fail .Failed { message: "the temporary folder $base is inside the workspace" }
+    }
+    base
+}
+
+/// A process ended with exit status 0.
+priv fn exited_zero(status: std.sys.Exit) -> bool {
+    status == .Code { code: 0 }
+}
+
+/// How a process ended, for a message.
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "an unknown status",
+    }
+}
+
+/// Prints `e` on standard error and answers its exit status (2 for usage, 1 otherwise).
+priv fn report(e: Error) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .Usage { message } => {
+            std.sys.Stdio.eprintln("vein_release: $message")
+            2
+        },
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("vein_release: $message")
+            1
+        },
+    }
+}
+
+/// Prints `line` and a line feed on standard output; a failed write is reported on standard error.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vein_release: standard output: ${kind.message()}")
+    }
+}

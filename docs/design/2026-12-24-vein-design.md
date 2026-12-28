@@ -1296,7 +1296,7 @@ file without `--force`.
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
 | `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. `db console` is not available: the app answers so; use the database's own client (`sqlite3`, `psql`) (ruling W4-37). |
-| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
+| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source, and in a released build a last line `build <commit, 12 characters> <target>` (W4-40; 9.16). |
 | `vein assets build\|clean [--keep N]` | Section 9.9. `clean` keeps 2 older digested files by default. |
 | `vein credentials edit\|show` | Section 9.1. `edit` validates the text before sealing it and reopens the editor on a refusal. |
 | `vein ci` | Runs the steps in `config/ci.toml` (`[[step]]` with `name` and `run`; at most 50 steps, 16 KiB) in order and reports each (Rails 8.1 local CI). |
@@ -1447,6 +1447,21 @@ then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8`
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
 `std.sys.Host` and calls it. Replace `v0.6.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
+
+**What `vein about` prints, and the build stamp (ruling W4-40).** Outside an app, three lines:
+`vein <version>`, `blood toolchain <pin>`, `not in an app (no package.blood here)`; in an app,
+the app's name, its database and where it finds Vein in place of the third. A `vein` built by
+this recipe prints exactly that. A released `vein` (an archive made by `tools/vein-release`)
+prints one more line, its last: `build <the commit's first 12 characters> <target>`, the target
+being `macos-arm64`, `linux-arm64` or `linux-x86_64`. The stamp reaches the binary through the
+host package the release tool writes, whose `main.blood` calls
+`veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: "<commit>", target: "<target>" })`
+instead of `veincli.run`; no source file of the repository is rewritten for a release. The tool
+builds from the committed HEAD of a clean tree, checks that the built `vein about` prints the
+stamp it gave, packs `vein`, `LICENSE`, the two vendored licences and `README.txt` into
+`vein-<version>-<target>.tar.gz`, runs the unpacked binary (`about`, `new`, `check`, `test`),
+and writes `SHA256SUMS` over the archives of that one release: an output folder holds a
+`release-record.txt` naming its version and commit, and a run for another is refused.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
 and overwrites files whose contents differ, but keeps an existing `config/master.key` and
