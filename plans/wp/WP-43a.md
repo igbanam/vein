@@ -204,3 +204,11 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   `vein.assets` (it provided `Manifest.Embedded([])` before) — why: STATE 7, W3-24 ("an
   assets-free `before_routing` for API apps"); a new function, `before_routing` itself unchanged
   — cost if wrong: one function in contracts 12 (text for the lead). API digests re-recorded.
+- Ruling 43a-unbuffered-413: the visit's 413 takes the larger of the buffered body and the head's
+  `Content-Length` (`req.head.content_length`), so an unsafe request whose body the server did not
+  buffer (a streamed or spooled route) is still refused when it announces more than the limit;
+  safe methods are not judged. A chunked body announces no length and is judged by what was
+  buffered, as before. The change is one line in `pkg/vein/web/visit.blood` (`open_state`; the
+  brief routes this item to `visit/state.blood`'s `too_large`); the tests are in
+  `pipeline/finish_tests.blood` — cost if wrong: none for buffered routes (the server never
+  buffers more than it was told).
