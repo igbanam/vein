@@ -44,15 +44,20 @@ vein about
   `// vein:trusted <reason>` at the end of the physical line lets that line through (not for
   `Keys.Fixed`) and is listed as `code rules: trusted at …`. Test files are not read by the code
   rules. Code is read without trailing comments, with spacing round `.`, `(` and `:` dropped and
-  split paths joined.
+  split paths joined. A character literal (`'x'`, `'\x'`, longer escapes up to their closing
+  quote, at most 12 bytes) is one token in the scans: its quote opens no string, so a `'"'` before
+  a trailing comment does not hide a sink after it.
 - **Child processes** (`blood`, `git`, the editor, each `vein ci` step) get an argument array and
   no `*_MASTER_KEY`; the app binary gets `VEIN_MASTER_KEY` only when `config/master.key` is absent.
 - **`vein credentials edit`** writes the plain text under `$XDG_RUNTIME_DIR/vein-credentials/` when
-  that is a private directory of this user's, else `$HOME/.cache/vein-credentials/`, made 0700
-  (the file 0600), never a shared temporary folder; it refuses a link or a folder that is not
-  private, and refuses when neither variable is set. The text is checked with `vein.key_ring`
-  before it is saved; the plain file is zeroed and its folder removed on every exit. The master
-  key's hex text and the credentials texts the tool holds are wiped once read.
+  `$XDG_RUNTIME_DIR` is set and is a private folder (a folder, not a link, its mode giving a group
+  and others nothing), else under `$HOME/.cache/vein-credentials/`; the `vein-credentials` folder
+  is made 0700 and the file 0600, never in a shared temporary folder. `$HOME/.cache` is made, mode
+  0700, when it is missing; `$HOME` itself is never made. It refuses, writing nothing and saying
+  what to set: a `$HOME` that does not exist; a `$HOME/.cache` that is a link, is not a folder, or
+  that a group or others can write; and neither variable set. The text is checked with
+  `vein.key_ring` before it is saved; the plain file is zeroed and its folder removed on every
+  exit. The master key's hex text and the credentials texts the tool holds are wiped once read.
 - `vein generate mailbox` seals 32 random bytes as `mailbox.ingress_password` into the credentials
   when absent, and wipes the bytes and their hex text; it is refused in an `--api` app (exit 1).
 - `vein about` prints the Vein version, the Blood toolchain and where the app finds Vein; a
@@ -67,5 +72,10 @@ vein about
   process).
 - `db console` is not available: use the database's own client.
 - Editor swap and backup files are removed but not zeroed: use `EDITOR="vim -n"`.
+- `vein credentials edit` checks a folder's mode, not its owner (Blood 0.0.25's `std.sys.Stat` has
+  no owner field): run as root with another user's `XDG_RUNTIME_DIR` in the environment
+  (`sudo -E`), that folder passes as private and its owner can read the plain text. Run it as
+  yourself, never with `sudo -E`. Only a host file system's modes count: under an `std.sys.Fs`
+  layer that tracks no mode (`std.sys.MemFs`, in tests) every folder reads as private.
 - An app made before 0.6.0 is upgraded by hand; generators print `skip` lines where an anchor is
   missing.

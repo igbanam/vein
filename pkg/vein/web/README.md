@@ -55,12 +55,39 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
 - **TLS and proxies.** With `force_tls`, a request that is not secure is redirected (301 GET and
   HEAD, 307 otherwise); `health_path` (`/up`, matched byte for byte) is exempt from the host guard
   and the redirect. With `trusted_proxies` empty, forwarded headers are ignored, the client
-  address is `""` and the scheme `http`. `serve` warns when `force_tls` is on and
+  address is `""` and the scheme `http`. With it set (ruling L-proxy-lines), every
+  `X-Forwarded-For` line is read, joined in written order as one list, right to left skipping
+  trusted entries (at most 32 entries, an address at most 64 bytes); and the scheme is the last
+  value of the last `X-Forwarded-Proto` line. Header names match whatever their case. So behind a
+  proxy that adds its own line or value after the client's, the proxy's is believed: a client
+  cannot choose its address or claim HTTPS. More than 4,096 bytes of either header's lines
+  together read as no address and plain `http`. `serve` warns when `force_tls` is on and
   `trusted_proxies` is empty, and when `trusted_proxies` is set and the address is not loopback.
+- **The session cookie** is named by `session_cookie` (`_session`; generated apps read
+  `web.session_cookie`, and a new app's `config/app.toml` names it `__Host-<app>_session` in
+  `[production]`). It is written `HttpOnly; SameSite=Lax; Path=/` with no `Domain`, and `Secure`
+  over TLS or with `force_tls`, so a `__Host-` name is kept by browsers when `force_tls` is on: a
+  sibling subdomain cannot plant a session. A generated app refuses to start when the name is
+  empty, over 256 bytes, or has a byte an HTTP token does not allow (`the settings are not valid:
+  web.session_cookie: …`, the key, never the value). Changing the name signs every user out once.
+- **`send_file(root, relative, req)`**, for the app's own files: a `relative` path that breaks the
+  static path rule (a `..` or dot segment, a backslash, a control byte, an empty segment, a
+  folder) is a bare 404. Every other reply carries `Content-Security-Policy: default-src 'none';
+  sandbox` and `X-Content-Type-Options: nosniff`, as `vein.storage` gives every stored file, and
+  `Content-Disposition: attachment` unless the type is `image/png`, `image/jpeg`, `image/gif`,
+  `image/webp`, `text/plain` or `application/pdf`: an HTML or SVG file is downloaded, never shown
+  on this origin.
 - `redirect(to)` goes to this site only; `redirect_to_host` to a listed host only.
 - **Parameters** are parsed within `ParamLimits` (a depth of 8, 1,000 keys); a decoding issue
   answers 400 (`BadParams`) with no value in the message. Method override reads `_method` from a
   `POST` body within the same limits.
+- **The body limit** (ruling L-params-limit-2). A body is refused with 413 past the smaller of two
+  limits: the route's, which the server checks before Vein sees the request (Blood's
+  `http.Config.max_body`, 1 MiB, which `serve` keeps, unless the route's `http.RoutePolicy`
+  raises `max_body`), and `Config.params.max_bytes` (8 MiB unless lowered). So with the defaults a form is refused past 1 MiB by the server; a route whose
+  policy raises `max_body` takes bodies up to 8 MiB; past 8 MiB it needs `max_bytes` raised too
+  (or `Visit.open_within` with its own limit). A query string longer than `max_bytes` answers
+  414.
 - `finish` answers a 422 of upstream's JSON-decode problem as `application/json`
   `{"status":422,"code":"invalid","message":"The record is invalid.","errors":{"<field>":
   ["errors.invalid"]}}`, or `{"status":422,"code":"invalid_json","message":"The request body is
@@ -92,6 +119,22 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
   matching waits on upstream.
 - A request body is read whole into memory before the app sees it (`BodyPlan.Spool` is not built in
   Blood 0.0.25).
+- **A PostgreSQL server that stops answering stalls the worker that reads from it** (ruling
+  L-db-hang-limit). When the server is paused, or a network drops its packets, a query waits until
+  the server answers: Blood 0.0.25's `pg` has no read deadline. The serving worker that runs the
+  query answers nothing meanwhile, so every request that worker would answer waits, `/up`
+  included. While a page follows a live update the cable's pump reads the database on every tick,
+  so this begins at once; otherwise it begins with the first request that reads the database. It
+  ends the moment the server answers again. A server that refuses connections (stopped) is not
+  affected: `/up` stays fast and a request that needs the database fails at once. Filed upstream
+  as https://github.com/anomalyco/blood/issues/10933.
+- `send_file` takes the type from the file name's extension (Blood's `http.serve_file`), so a name
+  a user chose decides it: a user's HTML saved as `.txt` is shown as text on this origin. Serve
+  user uploads through `vein.storage`, which decides the type from the bytes. Under the sandbox
+  policy Chromium may not show a PDF inline (reasoned, not run): send PDFs as downloads or store
+  them with `vein.storage`.
+- A `__Host-` session cookie needs `Secure`: production keeps `force_tls` on with it, or the
+  browser drops the cookie and every visitor is signed out.
 - A `Memory` cache counts a rate limit per process, and without `trusted_proxies` every signed-out
   client shares one counter.
 - A second signal does not shorten the drain; with a browser's spare sockets open, a stop waits the

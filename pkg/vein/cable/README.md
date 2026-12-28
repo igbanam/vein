@@ -49,8 +49,24 @@ socket routes are answered in the app's process root (`Site.Root`) and pumped by
   until its second ends (no close, no other socket stalled). A subscription's stream comes from the
   server's record, never from the client; a generated channel denies a subscription by default.
 - **The cap.** After each insert `PubSub.Db`, `PubSub.DbWith` and `vein.cable.pg.PubSub` delete a
-  topic's rows behind its newest 1,000 (`PubSub.Memory` and Redis keep 1,000 as well); a failed cap
-  logs `Warn` (`op: "cap"`) and keeps the message.
+  topic's rows behind its newest 1,000 (`PubSub.Memory` and Redis keep 1,000 as well). What a
+  failed cap does depends on the layer and the database:
+  - `PubSub.Db` and `PubSub.DbWith` on SQLite, and on PostgreSQL outside a caller's transaction:
+    it logs `Warn` (`op: "cap"`, `topic`) and the message is still stored.
+  - `PubSub.Db` and `PubSub.DbWith` inside a caller's PostgreSQL transaction (`sql.InTx`): the
+    `Warn` is logged and the failed `DELETE` aborts the transaction, so the caller's commit fails
+    and the message goes with the rest of its work.
+  - `vein.cable.pg.PubSub` stores each message in a transaction of its own, so a failed cap logs
+    the `Warn`, that transaction's commit fails, and the publish fails `Backend` with nothing
+    stored (the 100th publish's retry runs the cap again, and fails the same way).
+- **Store failures are logged sparingly** (ruling L-cable-warn-rate). A `PubSub` failure of the
+  pump (`poll`, `head`, a socket's `publish`) is logged `Warn` on `vein.cable` (`pub/sub failed`,
+  fields `op`, `topic`, `failures`) at most once per window per operation and topic: the first at
+  once, then once per window of 50 ticks, doubling after each record up to 600 ticks (5 to 60
+  seconds at the 100 ms tick), each with `failures`, the failures since the last record, that one
+  included. A success writes the failures still held and ends the count, so the next failure is
+  written at once. At most 1,000 pairs of operation and topic are counted; past them every
+  failure is written. The window is counted in ticks, not by the clock.
 - `pump` reads at most 64 topics a tick round-robin and at most 16 heads; `pump_sockets` queues at
   most 1 MiB of broadcast frames a tick, deferring the rest in order.
 

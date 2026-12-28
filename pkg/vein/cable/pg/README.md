@@ -26,8 +26,10 @@ Generated PostgreSQL full apps provide it. The contract is section 20 of
   when it was notified, is new, was asked for from behind, filled a page, or was last read a
   second or more ago. The first `poll` or `head` of each pump pass takes, without waiting, at most
   1,000 notifications.
-- After each insert the topic's rows behind its newest 1,000 are deleted; every 100th publish also
-  trims rows older than `Config.retention` (run on PostgreSQL 15 and 19, `vein-pg cable.retention`).
+- After each insert the topic's rows behind its newest 1,000 are deleted, inside the publish's own
+  transaction: a failed cap logs `Warn` (`op: "cap"`), the commit fails, and the publish fails
+  `Backend` with nothing stored. Every 100th publish also trims rows older than
+  `Config.retention` (run on PostgreSQL 15 and 19, `vein-pg cable.retention`).
 - A failed attempt to listen logs `Warn` (`op: "listen"`) and is retried 5 s after it returned,
   doubling to 60 s, reset once listening works; with no free connection in the pool no attempt is
   made. Measured on PostgreSQL 15 and 19: a restarted server refused connects at once and listening
@@ -36,14 +38,21 @@ Generated PostgreSQL full apps provide it. The contract is section 20 of
 
 ## Limits
 
-- **A database that stops answering stalls the server.** Blood 0.0.25's `pg` has no read deadline,
-  so a query waits until the database answers, and the worker that runs it answers nothing
-  meanwhile, its health check `/up` included. While a page follows a live update the cable's pump
-  queries every second, so this begins at once; otherwise it begins with the first request that
-  reads the database. It ends the moment the database answers again. A database that refuses
-  connections does not stall the server: requests that need it fail at once (500), `/up` keeps
-  answering, and while a page follows a live update the cable logs `Warn`s until the database is
-  back.
+- **A PostgreSQL server that stops answering stalls the worker that reads from it** (ruling
+  L-db-hang-limit). When the server is paused, or a network drops its packets, a query waits until
+  the server answers: Blood 0.0.25's `pg` has no read deadline. The serving worker that runs the
+  query answers nothing meanwhile, so every request that worker would answer waits, `/up`
+  included. While a page follows a live update the cable's pump reads the database on every tick,
+  so this begins at once; otherwise it begins with the first request that reads the database. It
+  ends the moment the server answers again. A server that refuses connections (stopped) is not
+  affected: `/up` stays fast and a request that needs the database fails at once. Filed upstream
+  as https://github.com/anomalyco/blood/issues/10933.
+- Measured on PostgreSQL 15.20 with one worker: under `docker pause` `/up` timed out with a stream
+  open, and also with none once a request read the database; it answered in under a millisecond
+  after the unpause. Under `docker stop` (96 s) `/up` answered 200 every time (slowest 11 ms),
+  `/posts` failed 500 at once, and the cable wrote 6 `poll` warnings (`failures` 1, 50, 100, 200,
+  400, then 205 at recovery; `vein.cable`'s rate limit) and 6 `listen` warnings (the back-off
+  below).
 - While PostgreSQL cannot be reached, one attempt to listen per back-off window waits inside the
   server tick until the pool's connect timeout (10 s with `sql.pg`'s default): give the cable a
   small pool of its own (`max_size: 1`, a short `connect_timeout`), not the app's request pool.

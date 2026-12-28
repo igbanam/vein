@@ -194,6 +194,16 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
 - **List the hosts in production.** `serve` warns of an empty `web.hosts` only when bound beyond
   loopback. `web.trusted_proxies` is not matched against the peer: only the proxy may reach the
   app's port.
+- **Body limits.** A body is refused with 413 past the smaller of the route's limit (the
+  server's 1 MiB unless the route's `http.RoutePolicy` raises `max_body`) and the parameter limit
+  (8 MiB). A larger upload goes direct to storage; a test of the server's limit goes through
+  `http.TestServer`, not `http.call`.
+- **The session cookie.** Production names it `__Host-<app>_session` (`web.session_cookie`), which
+  a browser keeps only over HTTPS: keep `web.force_tls = true` in production. Renaming it signs
+  every user out once.
+- **A hung PostgreSQL stalls the worker.** Blood 0.0.25's `pg` has no read deadline: a server
+  that stops answering (paused, packets dropped) stalls the worker reading from it, `/up`
+  included, until it answers. A stopped server only fails requests that need it.
 - **Live updates.** `vein.cable.PubSub.Db` on PostgreSQL can skip a message (generated PostgreSQL
   apps use `vein.cable.pg.PubSub`); a broadcast inside a PostgreSQL transaction holds a lock until
   commit and can deadlock across topics: broadcast after the commit. A topic keeps its newest

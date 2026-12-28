@@ -73,6 +73,39 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   database is missing, the user or password refused, or the server unreachable.
 - The generated `Dockerfile` runs Blood's installer only when its SHA-256 is
   `BLOOD_INSTALLER_SHA256` (the sum covers the installer script, not what it downloads).
+- `serve --prepare`, as the generated `main.blood` and `AGENTS.md` say (ruling
+  L-prepare-sentence): on SQLite it creates the database if it is missing (its folder is made, and
+  opening it makes the file); on PostgreSQL it creates nothing: the database must exist already
+  (`createdb` it once). Then it applies the pending migrations under the migrator lock.
+- A new app's `AGENTS.md` names the Vein skill of the version that wrote it:
+  `https://github.com/igbanam/vein/blob/v0.6.0/skills/vein/SKILL.md` (`VEIN_REPOSITORY` at
+  `v${VEIN_VERSION}`, whatever source the app fetches Vein from).
+- **The session cookie** (ruling L-host-cookie): every app's `Settings` reads
+  `web.session_cookie` (`_session` unless set) into `vein.web.Config.session_cookie`; a new full
+  app's `config/app.toml` sets `web.session_cookie = "__Host-<app>_session"` under
+  `[production]`, with the comment to keep `web.force_tls` on with it (a browser drops a
+  `__Host-` cookie sent over plain HTTP); an `--api` app sets none. `run` refuses to start when the
+  name is empty, over 256 bytes, or has a byte an HTTP token does not allow: `the settings are not
+  valid: web.session_cookie: a cookie name of 1 to 256 letters, digits and the marks an HTTP token
+  allows` (the key, never the value; `cookie_name_issues`, `is_token_byte`).
+- A new app's `.gitignore` lists `.env*`.
+- The mail previews' HTML part (`/vein/mail/<mailer>/<action>/html_part`, development only) is
+  answered with `Content-Security-Policy: sandbox`; each mailer's tests hold it, one test per
+  action.
+- `vein generate authentication`: the reset form shown again after a refused new password (422)
+  carries `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, as the reset page does;
+  the reset job logs `Info` on `<app>.passwords`, `reset mail sent` with `to_count` only, after the
+  mail is handed to delivery.
+- The process root's body limits are stated in `app/site.blood` (`body_limit`'s doc, ruling
+  L-params-limit-2): a body is refused past the smaller of the route's limit (1 MiB unless the
+  route's policy raises it) and `vein.web`'s parameter limit (8 MiB); the app's tests hold that a
+  form of 2 MiB is refused with 413 by the server (through `http.TestServer` and `Site.Root`).
+- The relay's message slot (`vein generate mailbox`) is held for twice the server's idle time
+  (`http.ServerConfig {}.config.idle_ms`, 60 s, so two minutes), as the upload slot is.
+- A scaffold's generated tests bind values in their statements (`sql"UPDATE … WHERE id =
+  ${_older.id}".exec()`); none builds a statement by interpolation into `exec_script`.
+- A generated channel's comment says that its `Broadcast` never reaches a page and that server
+  code reaches the channel's followers with `vein.cable.publish_to_channel(stream, data)`.
 
 ## Limits
 
