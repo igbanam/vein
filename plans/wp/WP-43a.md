@@ -36,6 +36,28 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   shape ("the limit counts under vein.web.rate, the key and the client address"), and the
   generated test "a signed-in user's upload targets are counted under the user's own key" pins
   the user's key beside it.
+- The lead's browser check (not mine; recorded as the lead gave it), Chromium, a scratch app
+  built from 1c097ae: the policy header as ruled; no `csp-nonce` meta; no violation and no
+  console entry on a full load, a Turbo visit and Back; the progress bar's `<style>` accepted
+  and the bar styled (fixed, 3px, rgb(0, 118, 255)); a script with no nonce in a turbo-frame
+  response and in a turbo-stream template did not run; as a control, the same script ran once a
+  `csp-nonce` meta holding the document's nonce was added by hand. The security re-review
+  evaluated `ProgressBar.defaultCSS` three ways: 251 bytes, equal to the constant, same hash.
+
+### Fix round 2
+
+- Ruling L-hosts-signal (lead; replaces the `production` option of L-hosts-empty):
+  `ServeOptions.production` is gone. `serve` warns "web.hosts is empty, so every Host header is
+  accepted, and the server is reachable beyond loopback" (fields `setting=web.hosts`, `addr`)
+  when `config.hosts.is_empty() && !is_loopback(options.addr)`, the `trusted_proxies` warning's
+  signal. It misses a production server bound to loopback behind a proxy on the same host. An
+  app made before 0.6.0 gets it with no change. The generated and the example's `main.blood`
+  lose `options.production = …`; the `app.toml` comment says "(serve warns of it when bound
+  beyond loopback)"; the 0.5.0 main-file digest test is back to setting aside the roots anchor
+  only; API digests re-recorded. Two older `trusted_proxies` tests that bound `0.0.0.0` with no
+  hosts now list one, so each still tests only its own warning.
+- `TURBO_PROGRESS_BAR_STYLE_SOURCE` (`pub`, beside `TURBO_PROGRESS_BAR_CSS`): the ready
+  `'sha256-…'` source; the policy's doc says an app's own policy must carry it.
 - Ruling 43a-turbo-css-pub: `TURBO_PROGRESS_BAR_CSS` is `pub` in `vein.web` (contracts 12 text
   for the lead), so an app that writes its own policy can hash it too.
 
