@@ -26,6 +26,16 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   wrong: an app built before 0.6.0 that does not set it gets no warning. The generated
   `config/app.toml` (and the example's) gains "# An empty list accepts every host (serve warns
   of it in production)." beside `web.hosts`.
+- Ruling 43a-socket-token (M3): `logged_params` masks every `token` field on the cable socket
+  path (`/vein/cable/socket`, compared as the stream path is: segments percent-decoded, empty
+  and `.` segments skipped) whatever `filter_parameters` holds, as `s` is on the stream path.
+  `is_stream_path` became `cable_path` (Stream, Socket, Other).
+- M4: `MailRelay`'s comment says its record logs the query string, filtered. M1/M2: the comment
+  on `upload_target_counted` says what is counted and that a signed-in user's count is separate
+  from the same address's signed-out count. Task review 2: `vein.web` pins `rate_limit`'s key
+  shape ("the limit counts under vein.web.rate, the key and the client address"), and the
+  generated test "a signed-in user's upload targets are counted under the user's own key" pins
+  the user's key beside it.
 - Ruling 43a-turbo-css-pub: `TURBO_PROGRESS_BAR_CSS` is `pub` in `vein.web` (contracts 12 text
   for the lead), so an app that writes its own policy can hash it too.
 

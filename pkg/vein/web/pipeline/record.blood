@@ -50,8 +50,17 @@ priv fn log_overflow(closed: Closed) needs { std.Log } {
 /// (`/vein/cable/stream`); `vein.web` does not depend on `vein.cable`, so it is repeated here.
 /// The path's segments are compared percent-decoded with empty ones skipped, and the key
 /// percent-decoded in any letter case, as `logged_path` and `filtered_query` compare theirs.
+///
+/// On the cable socket path (`vein.cable.SOCKET_PATH`, `/vein/cable/socket`) every `token` field
+/// is masked the same way, whatever `filter` holds (fix round 1, M3): it is the page's signed
+/// identity, a bearer token for the socket.
 priv fn logged_params(path: str, query: str, filter: [str]) -> str {
-    masked_query(query, filter, if is_stream_path(path) { "s" } else { "" })
+    let exact = match cable_path(path) {
+        .Stream => "s",
+        .Socket => "token",
+        .Other => "",
+    }
+    masked_query(query, filter, exact)
 }
 
 /// `query` with the value of each field whose key, percent-decoded, holds a word of `filter` in
@@ -190,12 +199,19 @@ priv fn is_dot_segment(path: str, at: u64, end: u64) -> bool {
     end - at <= 3 && form_decode(path, at, end) == "."
 }
 
-/// Whether `path` is the cable stream path: its non-empty segments other than `.` segments,
-/// percent-decoded, are exactly `vein`, `cable`, `stream`. A segment over `MOST_MOUNT_NAME` bytes
-/// is none of them. Linear in `path`; it stops at the fourth segment.
-priv fn is_stream_path(path: str) -> bool {
+/// Which of the cable's two paths a request path is.
+@derive(Copy, Eq)
+priv enum CablePath { Stream, Socket, Other }
+
+/// Whether `path` is the cable stream path or the cable socket path: its non-empty segments other
+/// than `.` segments, percent-decoded, are exactly `vein`, `cable`, then `stream`
+/// (`vein.cable.STREAM_PATH`) or `socket` (`vein.cable.SOCKET_PATH`); `vein.web` does not depend
+/// on `vein.cable`, so the names are repeated here. A segment over `MOST_MOUNT_NAME` bytes is
+/// none of them. Linear in `path`; it stops at the fourth segment.
+priv fn cable_path(path: str) -> CablePath {
     let n = path.len()
     let seen: u64 = 0
+    let last = ""
     let at: u64 = 0
     while at < n {
         let end = at
@@ -203,14 +219,16 @@ priv fn is_stream_path(path: str) -> bool {
             end += 1
         }
         if end > at && !is_dot_segment(path, at, end) {
-            // The cable stream path's segments (`vein.cable.STREAM_PATH`, `/vein/cable/stream`).
-            let want = if seen == 0 { "vein" } else if seen == 1 { "cable" } else if seen == 2 { "stream" } else { "" }
-            if want.is_empty() || end - at > MOST_MOUNT_NAME || form_decode(path, at, end) != want {
-                return false
-            }
+            if seen >= 3 || end - at > MOST_MOUNT_NAME { return .Other }
+            let name = form_decode(path, at, end)
+            let fits = if seen == 0 { name == "vein" } else if seen == 1 { name == "cable" } else { name == "stream" || name == "socket" }
+            if !fits { return .Other }
+            last = name
             seen += 1
         }
         at = end + 1
     }
-    seen == 3
+    if seen != 3 { return .Other }
+    if last == "stream" { .Stream } else { .Socket }
 }
+
