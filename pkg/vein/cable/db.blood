@@ -5,7 +5,7 @@ namespace vein.cable
 /// Guarantees:
 /// - `publish` is one `INSERT`; the cursor is the row's id, never a time (DS-3). Every 100th
 ///   publish of this layer first deletes up to 500 rows older than 24 hours (by `std.sys.Clock`'s
-///   wall time, used for retention only).
+///   wall time, used for retention only). `PubSub.DbWith(config)` trims by `config.retention`.
 /// - `poll` answers at most 100 messages of the topic after the cursor, in id order, each with its
 ///   id, and the id of the last one (or the cursor it was given); `head` is the topic's highest
 ///   id, or 0.
@@ -45,28 +45,53 @@ pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log } {
     }
 }
 
+/// `PubSub.Db` with the cable's configuration (ruling L-cable-config): every 100th publish trims
+/// rows older than `config.retention` instead of 24 hours (a retention below zero is read as
+/// zero). Everything else is `PubSub.Db`'s, guarantees and statements included: the trim's
+/// statement is the same, with another bound value. Retention is housekeeping by wall time; the
+/// cursor stays the row id (DS-3).
+pub layer PubSub.DbWith(config: Config): PubSub needs { sql.Db, std.sys.Clock, std.Log } {
+    let publishes: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        check_message(topic, payload)?
+        let count = publishes.with_mutex { n =>
+            n = std.u64.saturating_add(n, 1)
+            n
+        }
+        let _ = store_message(topic, payload, count, config)?
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        read_polled(topic, cursor, mut out)?
+    }
+
+    fn head(topic: str) -> u64 fails { Error } {
+        newest_message_id(topic)?
+    }
+}
+
 /// How often a publish also trims: every 100th (W3-6).
 priv const TRIM_EVERY: u64 = 100
 
 /// The most rows one trim deletes (W3-6).
 priv const TRIM_BATCH: u64 = 500
 
-/// How long a message is kept, in nanoseconds: 24 hours (W3-6).
-priv const RETENTION_NS: i64 = 86_400_000_000_000
-
 /// Stores one message in `vein_cable_messages` and answers its id, the cursor that reads after
 /// it (PF-11: `PubSub.Db`'s store step, shared with `vein.cable.pg.PubSub`). `publishes` is the
 /// caller's running count of publishes, from 1; when it is a multiple of 100 the step first
-/// deletes up to 500 rows older than 24 hours. A payload past 64 KiB or a topic past 512 bytes
-/// fails `TooLarge` and stores nothing; a failed insert fails `Backend`; a failed trim logs `Warn`
-/// on `vein.cable` (`op: "trim"`, `topic`) and the message is still stored.
-pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error } {
+/// deletes up to 500 rows older than `config.retention` (24 hours by default; below zero is read
+/// as zero). A payload past 64 KiB or a topic past 512 bytes fails `TooLarge` and stores
+/// nothing; a failed insert fails `Backend`; a failed trim logs `Warn` on `vein.cable` (`op:
+/// "trim"`, `topic`) and the message is still stored.
+pub fn store_message(topic: str, payload: [u8], publishes: u64, config: Config = Config {}) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error } {
     check_message(topic, payload)?
     let now = std.sys.Clock.wall().ns
     if publishes > 0 && publishes % TRIM_EVERY == 0 {
         // Retention is housekeeping: a failed trim is logged and the message is still stored
         // (lead ruling 34a-trim); the next 100th publish trims again.
-        let trimmed = try trim_sql(std.i64.saturating_sub(now, RETENTION_NS)).exec()
+        let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+        let trimmed = try trim_sql(std.i64.saturating_sub(now, keep)).exec()
         if trimmed.is_err() {
             std.Log.log(.Warn, "vein.cable", "trim failed", [.Str("op", "trim"), .Str("topic", topic)])
         }
