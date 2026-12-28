@@ -331,9 +331,26 @@ priv fn mail_failure(move e: vein.mailbox.Error) -> vein.job.Error {
 }
 "#
 
-/// The `provide` a relay test opens with: `clock` (`Fixed` or `Test`), `log`, `keys` after
-/// `Keys.Fixed` (empty, or `, RelayKeys`), the relay's `secrets` and the web settings `config`.
-priv fn relay_provide(clock: str, log: str, keys: str, secrets: str, config: str) -> str {
+/// The layers a relay test provides that differ between tests (`relay_provide`).
+priv struct RelayLayers {
+    /// `Fixed` or `Test`.
+    clock: str = "Fixed"
+    log: str = "std.Log.Null"
+    /// After `Keys.Fixed`: empty, or `, RelayKeys`.
+    keys: str = ""
+    /// The relay's settings, as `vein.Secrets.Memory` takes them.
+    secrets: str = "relay_settings()"
+    /// The web settings.
+    config: str = "test_config()"
+}
+
+/// The `provide` a relay test opens with, with `layers`.
+priv fn relay_provide(layers: RelayLayers) -> str {
+    let clock = layers.clock.clone()
+    let log = layers.log.clone()
+    let keys = layers.keys.clone()
+    let secrets = layers.secrets.clone()
+    let config = layers.config.clone()
     let out = "    provide {\n"
     out.push("        std.sys.Clock.$clock, std.sys.Random.Fixed, std.sys.MemFs(), $log,\n")
     out.push("        vein.crypto.Keys.Fixed$keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),\n")
@@ -348,77 +365,77 @@ priv fn relay_provide(clock: str, log: str, keys: str, secrets: str, config: str
 
 /// The usual `provide` of a relay test.
 priv fn usual_relay_provide() -> str {
-    relay_provide("Fixed", "std.Log.Null", "", "relay_settings()", "test_config()")
+    relay_provide(RelayLayers {})
 }
 
-/// One test of `app/mailboxes_tests.blood`: `name`, the `provide` it opens, `before` (lines
-/// before the `provide`) and `body` (the lines inside it, indented eight spaces).
-priv fn relay_test(name: str, before: str, provide: str, body: str) -> str {
-    "test \"$name\" {\n$before$provide$body    }\n}\n\n"
+/// One test of `app/mailboxes_tests.blood`: `name`, the lines it opens with (any lines before its
+/// `provide`, then the `provide`) and `body` (the lines inside it, indented eight spaces).
+priv fn relay_test(name: str, opening: str, body: str) -> str {
+    "test \"$name\" {\n$opening$body    }\n}\n\n"
 }
 
 /// `app/mailboxes_tests.blood`: the relay through both roots, in memory with no port, then the
 /// worker's side (ruling L-relay-root; the ten requirements of the generated relay).
 priv fn mailboxes_tests_text(app: str) -> str {
     let usual = usual_relay_provide()
-    let forced = relay_provide("Fixed", "std.Log.Null", "", "relay_settings()", "c")
+    let forced = relay_provide(RelayLayers { config: "c" })
     let force_tls = "    let c = test_config()\n    c.force_tls = true\n"
     let out = with_app_name(RELAY_TESTS_HEAD_TEXT, app)
-    out.push(relay_test("a relay message with the password and no csrf token is stored", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
-    out.push(relay_test("a stored message is answered with no body", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).body.is_empty()\n"))
-    out.push(relay_test("a stored message is queued for routing once", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        assert queued_messages()?.len() == 1\n"))
-    let drawn = relay_provide("Fixed", "std.Log.Null", ", RelayKeys", "relay_settings()", "test_config()")
-    out.push(relay_test("a message delivered three times is answered 204 each time", "", drawn, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
+    out.push(relay_test("a relay message with the password and no csrf token is stored", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
+    out.push(relay_test("a stored message is answered with no body", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).body.is_empty()\n"))
+    out.push(relay_test("a stored message is queued for routing once", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        assert queued_messages()?.len() == 1\n"))
+    let drawn = relay_provide(RelayLayers { keys: ", RelayKeys" })
+    out.push(relay_test("a message delivered three times is answered 204 each time", drawn, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
     let thrice = "        ready()?\n        let server = http.TestServer.new()?\n        for _ in 0..3 {\n            let _ = server.call(relay_post(RELAY_MESSAGE))\n        }\n"
-    out.push(relay_test("a message delivered three times is queued for routing once", "", drawn, "${thrice}        assert queued_messages()?.len() == 1\n"))
-    out.push(relay_test("a message delivered three times is stored once", "", drawn, "${thrice}        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.len() == 1\n"))
-    out.push(relay_test("a relay request with a session cookie and no password is refused", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let cookie = header_value(server.get(\"/\"), \"Set-Cookie\").split(\";\").get_cloned(0) ?? \"\"\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Cookie\", cookie).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n"))
-    out.push(relay_test("a refused password is asked for again with the basic challenge", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert header_value(server.call(req), \"WWW-Authenticate\") == \"Basic realm=\\\"vein.mailbox\\\"\"\n"))
-    let logged = relay_provide("Fixed", "RelayLog", "", "relay_settings()", "test_config()")
-    out.push(relay_test("a refused password is logged as one warning naming nothing but the refusal", "", logged, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        let _ = head_status(lines)?\n        assert RelayLines.lines() == [\"Level.Warn vein.mailbox relay refused op=refused\"]\n"))
-    out.push(relay_test("no log line of a message taken in and routed names its id, its addresses, its subject or the password", "", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        for id in queued_messages()? { deliver_mail(id, mailbox_config())? }\n        let named = RelayLines.lines().any { l => l.contains(\"relay-test@example.com\") || l.contains(\"ada@example.com\") || l.contains(\"Hello\") || l.contains(RELAY_PASSWORD) }\n        assert !named\n"))
-    out.push(relay_test("a password one byte short is refused", "", usual, "        ready()?\n        let short = std.text.get_view(RELAY_PASSWORD, 0, RELAY_PASSWORD.len() - 1) ?? \"\"\n        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(short)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
-    out.push(relay_test("no relay message is taken while the password is unset", "", relay_provide("Fixed", "std.Log.Null", "", "[]", "test_config()"), "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 401\n"))
-    out.push(relay_test("a relay request with two authorization headers is refused", "", usual, "        let lines = \"$${relay_lines(0)}Authorization: $${relay_basic(RELAY_PASSWORD)}\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push(relay_test("a message delivered three times is queued for routing once", drawn, "${thrice}        assert queued_messages()?.len() == 1\n"))
+    out.push(relay_test("a message delivered three times is stored once", drawn, "${thrice}        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.len() == 1\n"))
+    out.push(relay_test("a relay request with a session cookie and no password is refused", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let cookie = header_value(server.get(\"/\"), \"Set-Cookie\").split(\";\").get_cloned(0) ?? \"\"\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Cookie\", cookie).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n"))
+    out.push(relay_test("a refused password is asked for again with the basic challenge", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert header_value(server.call(req), \"WWW-Authenticate\") == \"Basic realm=\\\"vein.mailbox\\\"\"\n"))
+    let logged = relay_provide(RelayLayers { log: "RelayLog" })
+    out.push(relay_test("a refused password is logged as one warning naming nothing but the refusal", logged, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        let _ = head_status(lines)?\n        assert RelayLines.lines() == [\"Level.Warn vein.mailbox relay refused op=refused\"]\n"))
+    out.push(relay_test("no log line of a message taken in and routed names its id, its addresses, its subject or the password", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        for id in queued_messages()? { deliver_mail(id, mailbox_config())? }\n        let named = RelayLines.lines().any { l => l.contains(\"relay-test@example.com\") || l.contains(\"ada@example.com\") || l.contains(\"Hello\") || l.contains(RELAY_PASSWORD) }\n        assert !named\n"))
+    out.push(relay_test("a password one byte short is refused", usual, "        ready()?\n        let short = std.text.get_view(RELAY_PASSWORD, 0, RELAY_PASSWORD.len() - 1) ?? \"\"\n        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(short)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push(relay_test("no relay message is taken while the password is unset", relay_provide(RelayLayers { secrets: "[]" }), "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 401\n"))
+    out.push(relay_test("a relay request with two authorization headers is refused", usual, "        let lines = \"$${relay_lines(0)}Authorization: $${relay_basic(RELAY_PASSWORD)}\\r\\n\"\n        assert head_status(lines)? == 401\n"))
     out.push("// Before the body: the host, the password, the length, the type, a slot, in that order.\n\n")
-    out.push(relay_test("a wrong password with a length over the limit is refused as a wrong password", "", usual, "        let server = http.TestServer.new()?\n        // The head announces 26 MiB; only five bytes follow. The answer comes from the head.\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"27262976\").body_text(\"short\")\n        assert server.call(req).status == 401\n"))
-    out.push(relay_test("a wrong password with another type is refused as a wrong password", "", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
-    out.push(relay_test("a relay request with no length is refused with 411", "", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\n\"\n        assert head_status(lines)? == 411\n"))
-    out.push(relay_test("a chunked relay request is refused with 411", "", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Transfer-Encoding\", \"chunked\").body_text(\"5\\r\\nhello\\r\\n0\\r\\n\\r\\n\")\n        assert server.call(req).status == 411\n"))
-    out.push(relay_test("a relay request announcing more than the limit is refused with 413 before its body", "", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"26214401\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
-    out.push(relay_test("a relay request of another type is refused with 415", "", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 415\n"))
+    out.push(relay_test("a wrong password with a length over the limit is refused as a wrong password", usual, "        let server = http.TestServer.new()?\n        // The head announces 26 MiB; only five bytes follow. The answer comes from the head.\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"27262976\").body_text(\"short\")\n        assert server.call(req).status == 401\n"))
+    out.push(relay_test("a wrong password with another type is refused as a wrong password", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push(relay_test("a relay request with no length is refused with 411", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\n\"\n        assert head_status(lines)? == 411\n"))
+    out.push(relay_test("a chunked relay request is refused with 411", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Transfer-Encoding\", \"chunked\").body_text(\"5\\r\\nhello\\r\\n0\\r\\n\\r\\n\")\n        assert server.call(req).status == 411\n"))
+    out.push(relay_test("a relay request announcing more than the limit is refused with 413 before its body", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"26214401\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
+    out.push(relay_test("a relay request of another type is refused with 415", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 415\n"))
     out.push("test \"the message type is read with its parameters and in any letter case\" {\n    assert is_message(.Some(\"Message/RFC822; charset=utf-8\"))\n}\n\n")
-    out.push(relay_test("a relay request for a host that is not listed is refused", "", usual, "        let lines = \"Host: evil.example\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 403\n"))
-    out.push(relay_test("a relay request over plain http is refused, not redirected, when tls is forced", force_tls, forced, "        assert head_status(relay_lines(0))? == 403\n"))
-    out.push(relay_test("a refused relay request over plain http names no place to go", force_tls, forced, "        let server = http.TestServer.new()?\n        assert !has_header(server.call(relay_post(RELAY_MESSAGE)), \"Location\")\n"))
-    out.push(relay_test("a relay answer carries the root's security headers", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert header_value(server.call(relay_post(RELAY_MESSAGE)), \"X-Content-Type-Options\") == \"nosniff\"\n"))
-    out.push(relay_test("a message whose header block does not parse is refused with 422", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(\"this is no header\\r\\n\\r\\nbody\\r\\n\")).status == 422\n"))
+    out.push(relay_test("a relay request for a host that is not listed is refused", usual, "        let lines = \"Host: evil.example\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 403\n"))
+    out.push(relay_test("a relay request over plain http is refused, not redirected, when tls is forced", "$force_tls$forced", "        assert head_status(relay_lines(0))? == 403\n"))
+    out.push(relay_test("a refused relay request over plain http names no place to go", "$force_tls$forced", "        let server = http.TestServer.new()?\n        assert !has_header(server.call(relay_post(RELAY_MESSAGE)), \"Location\")\n"))
+    out.push(relay_test("a relay answer carries the root's security headers", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert header_value(server.call(relay_post(RELAY_MESSAGE)), \"X-Content-Type-Options\") == \"nosniff\"\n"))
+    out.push(relay_test("a message whose header block does not parse is refused with 422", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(\"this is no header\\r\\n\\r\\nbody\\r\\n\")).status == 422\n"))
     out.push("// At most two message bodies are taken in at once; a slot is given back when the message is\n// answered, sent or closed, or taken back once it is two minutes old.\n\n")
-    out.push(relay_test("two messages at once go on past the head", "", usual, "        let went: u64 = 0\n        for id in 1..3 {\n            if relay_verdict(id, 1_000)? is .Proceed { went += 1 }\n        }\n        assert went == 2\n"))
+    out.push(relay_test("two messages at once go on past the head", usual, "        let went: u64 = 0\n        for id in 1..3 {\n            if relay_verdict(id, 1_000)? is .Proceed { went += 1 }\n        }\n        assert went == 2\n"))
     let two = "        for id in 1..3 {\n            let _ = relay_verdict(id, 1_000)?\n        }\n"
-    out.push(relay_test("a third message at once is answered 503 before its body", "", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.status == 503\n"))
-    out.push(relay_test("a third message at once is asked to come back in a second", "", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.header(\"Retry-After\") == .Some(\"1\")\n"))
-    out.push(relay_test("a message's slot is given back when it is answered", "", usual, "        ready()?\n${two}        let .Some(req) = relay_request(relay_lines(RELAY_MESSAGE.len()), RELAY_MESSAGE) else { assert false; return }\n        let _ = http.Exchange.handle(relay_meta(1, 1_000)?.0, mut req, .Buffered)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
-    out.push(relay_test("a message's slot is given back when its reply is sent", "", usual, "${two}        let head = http.ResponseHead { status: 413 }\n        http.Exchange.on_send(relay_meta(1, 1_000)?.0, mut head)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
-    out.push(relay_test("a message's slot is given back when its connection closes", "", usual, "${two}        http.Exchange.on_close(relay_meta(1, 1_000)?.0, .PeerClosed)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
-    out.push(relay_test("a message slot held for two minutes is taken back by the next message", "", usual, "${two}        assert relay_verdict(3, 1_000 + 120_000_000_000)? is .Proceed\n"))
-    let small = relay_provide("Fixed", "std.Log.Null", "", "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"1000\")]", "test_config()")
-    out.push(relay_test("a relay head announcing more than a smaller limit is refused with 413", "", small, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"1001\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
-    out.push(relay_test("a relay head announcing the limit goes on past the head", "", small, "        ready()?\n        let server = http.TestServer.new()?\n        // Taken in whole: a body of a thousand `a`s is no header block, so it is refused with 422.\n        assert server.call(relay_post(\"a\".repeat(1000))).status == 422\n"))
-    let tiny = relay_provide("Fixed", "std.Log.Null", "", "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"10\")]", "test_config()")
-    out.push(relay_test("a relay body over the limit, whatever its head said, is refused with 413", "", tiny, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 413\n"))
+    out.push(relay_test("a third message at once is answered 503 before its body", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.status == 503\n"))
+    out.push(relay_test("a third message at once is asked to come back in a second", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.header(\"Retry-After\") == .Some(\"1\")\n"))
+    out.push(relay_test("a message's slot is given back when it is answered", usual, "        ready()?\n${two}        let .Some(req) = relay_request(relay_lines(RELAY_MESSAGE.len()), RELAY_MESSAGE) else { assert false; return }\n        let _ = http.Exchange.handle(relay_meta(1, 1_000)?.0, mut req, .Buffered)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message's slot is given back when its reply is sent", usual, "${two}        let head = http.ResponseHead { status: 413 }\n        http.Exchange.on_send(relay_meta(1, 1_000)?.0, mut head)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message's slot is given back when its connection closes", usual, "${two}        http.Exchange.on_close(relay_meta(1, 1_000)?.0, .PeerClosed)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message slot held for two minutes is taken back by the next message", usual, "${two}        assert relay_verdict(3, 1_000 + 120_000_000_000)? is .Proceed\n"))
+    let small = relay_provide(RelayLayers { secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"1000\")]" })
+    out.push(relay_test("a relay head announcing more than a smaller limit is refused with 413", small, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"1001\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
+    out.push(relay_test("a relay head announcing the limit goes on past the head", small, "        ready()?\n        let server = http.TestServer.new()?\n        // Taken in whole: a body of a thousand `a`s is no header block, so it is refused with 422.\n        assert server.call(relay_post(\"a\".repeat(1000))).status == 422\n"))
+    let tiny = relay_provide(RelayLayers { secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"10\")]" })
+    out.push(relay_test("a relay body over the limit, whatever its head said, is refused with 413", tiny, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 413\n"))
     out.push(with_app_name(RELAY_TESTS_SETTINGS_TEXT, app))
-    out.push(relay_test("the root's own answers are what the root answers", "", usual, "        ready()?\n        assert root_answers()? == [404, 403, 404, 200]\n"))
+    out.push(relay_test("the root's own answers are what the root answers", usual, "        ready()?\n        assert root_answers()? == [404, 403, 404, 200]\n"))
     out.push("// The worker's side.\n\n")
     let routed = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let ids = queued_messages()?\n        for id in ids { deliver_mail(id, mailbox_config())? }\n"
-    out.push(relay_test("a message whose envelope names no address settles unrouted", "", usual, "${routed}        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted\n"))
+    out.push(relay_test("a message whose envelope names no address settles unrouted", usual, "${routed}        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted\n"))
     out.push("/// A message's row id.\n@derive(sql.Row, Copy)\npriv struct MessageId {\n    priv id: i64\n}\n\n")
-    let ticking = relay_provide("Test", "std.Log.Null", "", "relay_settings()", "test_config()")
-    out.push(relay_test("a message pending for more than an hour is counted as stuck", "", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_601))\n        assert stuck_messages()? == 1\n"))
-    out.push(relay_test("a message pending for less than an hour is not counted as stuck", "", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_599))\n        assert stuck_messages()? == 0\n"))
-    out.push(relay_test("a message whose body does not parse settles failed", "", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let broken = \"From: ada@example.com\\r\\nMessage-ID: <broken@example.com>\\r\\nContent-Type: multipart/mixed; boundary=b\\r\\n\\r\\n--b\\r\\nContent-Type: text/plain\\r\\n\\r\\nno end\\r\\n\"\n        let _ = server.call(relay_post(broken))\n        let ids = queued_messages()?\n        for id in ids { deliver_mail(id, mailbox_config())? }\n        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
-    let retained = relay_provide("Test", "std.Log.Null", "", "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]", "test_config()")
-    out.push(relay_test("the nightly sweep deletes settled messages past their retention", "", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())?\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    let ticking = relay_provide(RelayLayers { clock: "Test" })
+    out.push(relay_test("a message pending for more than an hour is counted as stuck", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_601))\n        assert stuck_messages()? == 1\n"))
+    out.push(relay_test("a message pending for less than an hour is not counted as stuck", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_599))\n        assert stuck_messages()? == 0\n"))
+    out.push(relay_test("a message whose body does not parse settles failed", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let broken = \"From: ada@example.com\\r\\nMessage-ID: <broken@example.com>\\r\\nContent-Type: multipart/mixed; boundary=b\\r\\n\\r\\n--b\\r\\nContent-Type: text/plain\\r\\n\\r\\nno end\\r\\n\"\n        let _ = server.call(relay_post(broken))\n        let ids = queued_messages()?\n        for id in ids { deliver_mail(id, mailbox_config())? }\n        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
+    let retained = relay_provide(RelayLayers { clock: "Test", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep deletes settled messages past their retention", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())?\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
     out
 }
 
