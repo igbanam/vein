@@ -874,4 +874,34 @@ Ready to file.
   constraint is a refusal for a reference", "a delete_all refused as a constraint is a refusal for
   a reference"; `tools/vein-pg` check `record.relations`). Vein's migrations write `ON DELETE
   RESTRICT` by default (`ReferenceOptions`), so every app on PostgreSQL 18 or later meets it.
-- Ruling: 3A-restrict (`plans/wp/WP-3A.md`).
+- Ruling: 3A-restrict (`plans/wp/WP-3A.md`). WP-43b meets it too: `vein.storage.sweep_unattached`
+  reads `Constraint` from its `DELETE` of a blob as a reference holding the blob (`kept`, not
+  `failed`), held by `tools/vein-pg` check `storage.held_by_foreign_key` on both servers.
+
+## `sql.sqlite` refuses some correlated subqueries with `Usage` (wave 4, WP-43b)
+
+Ready to file.
+
+- Blood 0.0.25, first-party `sql.sqlite` (`sql.sqlite.Memory`); probed 2026-12-28 in a
+  throwaway test of `pkg/vein/storage`.
+- Reproduction: the tables of `vein.storage.schema_sql(.Sqlite)` with a few rows in
+  `vein_blobs`, `vein_attachments` and `vein_variant_records`, then, through `query_as`:
+  1. `SELECT b.id FROM vein_blobs b WHERE b.created_at < ? AND NOT EXISTS (SELECT 1 FROM
+     vein_variant_records r JOIN vein_attachments va ON va.blob_id = r.variant_id WHERE r.blob_id
+     = b.id)`: fails `sql.Error.Usage` (a correlated subquery that joins), as an inline `sql"..."`
+     and as a `sql.Query` a function returns alike.
+  2. `SELECT b.id FROM vein_blobs b WHERE NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE
+     p.variant_id = b.id AND p.blob_id <> b.id)`: fails `Usage` (a correlated subquery comparing an
+     outer column with `<>`), while `… AND p.blob_id <> p.variant_id` runs.
+  3. `SELECT b.id FROM vein_blobs b WHERE NOT EXISTS (SELECT 1 FROM vein_attachments va WHERE
+     va.blob_id IN (SELECT r.variant_id FROM vein_variant_records r WHERE r.blob_id = b.id))`:
+     fails `Usage` (a correlation two levels down); `… NOT EXISTS (SELECT 1 FROM
+     vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM
+     vein_attachments va))` runs and answers the same rows.
+  The failure shows only once rows reach the subquery: with an empty outer result the statements
+  answer nothing, without error. PostgreSQL 15 and 19 run all three.
+- Wanted: these standard forms run (or fail at `prepare` with `Syntax` naming the construct), so a
+  statement that runs on PostgreSQL does not fail on SQLite with data present only.
+- Vein: `vein.storage`'s clean-up statements are written in the forms that run
+  (`pkg/vein/storage/schema.blood`, `select_unattached_sql`, `delete_free_blob_sql`).
+- Ruling: 43b-sqlite-forms (`plans/wp/WP-43b.md`).

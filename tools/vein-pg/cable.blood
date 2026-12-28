@@ -80,6 +80,53 @@ priv fn cable_db_body() needs { vein.cable.PubSub, sql.Db, sql.pg.Pg } fails { E
     expect(old == 0, "the 100th publish did not trim the old row")?
 }
 
+// -- cable.retention (WP-43b, L-cable-config) ----------------------------------------------
+
+/// The trim with the configured retention bound: `vein.cable.PubSub.DbWith` and
+/// `vein.cable.pg.PubSub` with a retention of one hour. A row two hours old and one a minute old
+/// are there before 100 publishes; the 100th trims the first and keeps the second.
+pub fn check_cable_retention(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let hour = std.time.seconds(3_600)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        aged_rows()?
+        provide { vein.cable.PubSub.DbWith(vein.cable.Config { retention: hour }) } { hundred_publishes()? }
+        let (old, recent) = aged_counts()?
+        expect(old == 0 && recent == 1, "PubSub.DbWith with an hour's retention left $old rows two hours old and $recent a minute old")?
+        aged_rows()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL, retention: hour }, cable_pool) } { hundred_publishes()? }
+        // Both `recent` rows, the first run's and this one's, are inside the hour.
+        let (old2, recent2) = aged_counts()?
+        expect(old2 == 0 && recent2 == 2, "vein.cable.pg.PubSub with an hour's retention left $old2 rows two hours old and $recent2 a minute old")?
+    }
+}
+
+/// One row two hours old (topic `old`) and one a minute old (topic `recent`), by the wall clock.
+priv fn aged_rows() needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.wall().ns
+    let two_hours = now - 7_200_000_000_000
+    let minute = now - 60_000_000_000
+    let _ = sql"INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ('old', '\\x00'::bytea, ${two_hours}), ('recent', '\\x00'::bytea, ${minute})".exec() catch { e => fail sql_fail("aged rows", e) }
+}
+
+/// How many `old` and `recent` rows are left.
+priv fn aged_counts() -> (i64, i64) needs { sql.Db, sql.pg.Pg } fails { Error } {
+    let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+    let recent = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'recent'".scalar<i64>() catch { e => fail sql_fail("count recent", e) }
+    (old, recent)
+}
+
+/// A hundred publishes on topic `t`: the 100th trims.
+priv fn hundred_publishes() needs { vein.cable.PubSub } fails { Error } {
+    for i in 0..100 {
+        vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish m$i", e) }
+    }
+}
+
 // -- cable.db_out_of_order ----------------------------------------------------------------
 
 /// `PubSub.Db`'s documented case on PostgreSQL ("concurrent publishers may commit ids out of

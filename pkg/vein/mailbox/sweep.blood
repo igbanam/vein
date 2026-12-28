@@ -6,6 +6,15 @@ namespace vein.mailbox
 /// The most messages one call deletes.
 priv const SWEEP_MAX: i64 = 500
 
+/// The shortest retention `sweep` and `expire_pending` use: one day (ruling L-grace-floor). A
+/// shorter one would let a nightly job delete, or fail, a message accepted a moment ago.
+priv const MIN_RETENTION_NS: i64 = 86_400_000_000_000
+
+/// `config.retention` held to at least one day, in nanoseconds.
+priv fn kept_for(config: Config) -> i64 {
+    if config.retention.ns < MIN_RETENTION_NS { MIN_RETENTION_NS } else { config.retention.ns }
+}
+
 @derive(sql.Row, Copy)
 priv struct SweptId {
     priv id: i64
@@ -14,22 +23,30 @@ priv struct SweptId {
 /// Deletes every settled message (`delivered`, `unrouted`, `failed`) whose `settled_at` is older
 /// than `config.retention`, each with its blob, at most 500 a call (oldest first), and answers
 /// how many messages went. A `pending` message is never swept, however old. A retention below
-/// zero is read as zero.
+/// one day (negative included) is read as one day (ruling L-grace-floor).
 ///
 /// For each message the row and its own attachment (`("vein.mailbox", id, "raw")`) are deleted
-/// in one transaction; the blob (its rows and bytes) is purged after it, and only when nothing
-/// else is attached to it. A blob the app attached to a record of its own stays, with that
-/// attachment and its bytes: the message is gone and counted, the blob is now the app's.
+/// in one transaction; the blob (its rows and bytes) is purged after it by
+/// `vein.storage.purge_if_unattached`, only when nothing else is attached to it, checked in the
+/// statement that deletes it (rulings L-sweep-shared, 43b). A blob the app attached to a record of
+/// its own, before or while the sweep runs, stays, with that attachment and its bytes: the
+/// message is gone and counted, the blob is now the app's.
 ///
-/// A failure between the transaction and the purge leaves an unattached blob, which
+/// A failure between the transaction and the purge leaves an unattached blob (with its row and
+/// its bytes: a removal that fails rolls the blob's rows back), which
 /// `vein.storage.sweep_unattached` removes; it fails this call (`Storage`, or `Database` when
 /// the database refused), and the next call goes on with the messages that are left.
+///
+/// It costs what `vein.storage.purge_if_unattached` costs (ruling L-sweep-lock): on SQLite the
+/// write lock is held while one blob's bytes are removed (up to 90 s with a failing remote
+/// store), and on PostgreSQL a blob whose row another transaction holds more than 5 s fails the
+/// call; a job calling it must not retry at once.
 ///
 /// Never call it inside a transaction (`sql.InTx`): it removes bytes before the caller's
 /// commit, and a rollback would bring the rows back without their bytes. Nothing is logged
 /// (the seam has no `std.Log`).
 pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.Db, std.sys.Clock } fails { Error } {
-    let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+    let keep = kept_for(config)
     let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, keep)
     let pending = state_text(.Pending)
     let due = select_swept_sql(pending, cutoff, SWEEP_MAX).query_as<SweptId>() catch { e => fail .Database(e) }
@@ -40,50 +57,54 @@ pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.
     swept
 }
 
-/// What the transaction of one message found.
-priv enum Swept {
-    /// The message was no longer due (settled back to pending, or already gone).
-    Kept
-    /// The row and its attachment are deleted; these blobs have no attachment left.
-    Gone { free: Vec<i64> }
+/// Settles as `failed` every `pending` message received more than `config.retention` ago, at
+/// most 500 a call (oldest first), and answers how many it settled (ruling L-pending-age). Its
+/// settling time is now, so `sweep` deletes it, with its bytes, a retention period later: a
+/// message nobody processed is kept at most twice the retention period. A message a job is
+/// still processing that late is marked `failed` too; the job's own `settle` then overwrites
+/// that (a `delivered` message stays `delivered`). A message settled by a job between this
+/// call's choice and its write keeps the job's state: the update reads `pending` again on the
+/// row it takes. A retention below one day (negative included) is read as one day (ruling
+/// L-grace-floor). Nothing is logged (the seam has no
+/// `std.Log`).
+pub fn expire_pending(config: Config = Config {}) -> u64 needs { sql.Db, std.sys.Clock } fails { Error } {
+    let keep = kept_for(config)
+    let now = std.sys.Clock.wall().ns
+    let cutoff = std.i64.saturating_sub(now, keep)
+    let changed = expire_pending_sql(state_text(.Failed), now, state_text(.Pending), cutoff, SWEEP_MAX).exec() catch { e => fail .Database(e) }
+    // `exec` answers the rows changed: at most `SWEEP_MAX`, never below zero.
+    if changed < 0 { 0 } else { changed.to_u64() }
 }
 
 /// Deletes message `id` and, when nothing else holds it, its blob; answers whether the message
-/// went.
+/// went. The blob goes through `vein.storage.purge_if_unattached`, whose delete itself checks
+/// that nothing is attached (ruling L-sweep-shared): an attachment another record makes at any
+/// moment is never lost with it.
 priv fn sweep_one(id: i64, pending: str, cutoff: i64) -> bool needs { vein.storage.Blobs, sql.Db } fails { Error } {
     let blobs = vein.storage.attached(BLOB_RECORD, id, BLOB_NAME) catch { e => fail storage_failure(e) }
-    let ids: Vec<i64> = [b.id for b in blobs]
-    let found: Swept = sql.tx_write { mut t =>
-        provide { sql.InTx(t.id()) } { delete_detached(id, ids, pending, cutoff)? }
+    let gone: bool = sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { delete_detached(id, pending, cutoff)? }
     } catch {
         e => fail .Database(e)
     }
-    let .Gone { free } = found else { return false }
+    if !gone { return false }
     for b in blobs {
-        if free.contains(b.id) {
-            vein.storage.purge(b) catch { e => fail storage_failure(e) }
-        }
+        // `false`: something else holds the blob, which is now theirs.
+        let _ = vein.storage.purge_if_unattached(b) catch { e => fail storage_failure(e) }
     }
     true
 }
 
 /// Deletes the row of message `id` if it is still settled and older than `cutoff`, and with it
-/// the link to its blob; then answers which of `blobs` nothing is attached to any more. The row
-/// goes first: it refers to the blob's row.
-priv fn delete_detached(id: i64, blobs: [i64], pending: str, cutoff: i64) -> Swept needs { sql.Db } fails { sql.Error } {
-    if delete_swept_sql(id, pending, cutoff).exec()? == 0 { return .Kept }
+/// the link to its blob; answers whether it did. The row goes first: it refers to the blob's row.
+priv fn delete_detached(id: i64, pending: str, cutoff: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if delete_swept_sql(id, pending, cutoff).exec()? == 0 { return false }
     // `detach` fails with nothing but a database error.
     vein.storage.detach(BLOB_RECORD, id, BLOB_NAME) catch {
         vein.storage.Error.Database(e) => fail e,
         _ => fail sql.Error.Internal,
     }
-    let free: Vec<i64> = []
-    for blob_id in blobs {
-        // Read in the transaction that deleted this message's own link: what is counted is
-        // what others hold.
-        if count_links_sql(blob_id).query_one<LinkCount>()?.links == 0 { free.push(blob_id) }
-    }
-    .Gone { free }
+    true
 }
 
 /// A `vein.storage` failure as this package's: the database's refusals are `Database`, like

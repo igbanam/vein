@@ -121,3 +121,40 @@ priv fn delete_attachments_sql(blob_id: i64) -> sql.Query {
 priv fn delete_blob_sql(id: i64) -> sql.Query {
     sql"DELETE FROM vein_blobs WHERE id = $id RETURNING id, key, filename, content_type, byte_size, checksum, created_at"
 }
+
+// The clean-up's statements (`sweep.blood`). "Nothing refers to a blob" is written the same way
+// in the select and in the delete: no attachment names it or one of its variants, and no variant
+// record makes it another blob's variant (its own failed-preview record, whose `variant_id` is
+// itself, does not count). The forms are the ones `sql.sqlite` 0.0.25 runs: a correlated
+// subquery that joins, or compares an outer column with `<>`, fails there with `Usage`, so the
+// variants' attachments are an `IN` over `vein_attachments` and "another blob's" compares the
+// record's own two columns.
+
+/// PostgreSQL only: the purge's transaction waits at most 5 seconds for a lock (ruling
+/// L-sweep-lock), so a transaction left idle while attaching cannot hang the sweep.
+priv fn lock_timeout_sql() -> sql.Query {
+    sql"SET LOCAL lock_timeout = '5s'"
+}
+
+/// PostgreSQL only: locks the row of blob `id` until the transaction ends, so an attachment
+/// being written meanwhile is committed, and seen, before the delete reads.
+priv fn lock_blob_sql(id: i64) -> sql.Query {
+    sql"SELECT id FROM vein_blobs WHERE id = $id FOR UPDATE"
+}
+
+/// PostgreSQL only: then the rows of its variants, read after the blob's lock is held, so a
+/// variant recorded while that lock waited is locked too.
+priv fn lock_variants_sql(id: i64) -> sql.Query {
+    sql"SELECT id FROM vein_blobs WHERE id IN (SELECT variant_id FROM vein_variant_records WHERE blob_id = $id) ORDER BY id FOR UPDATE"
+}
+
+/// Deletes blob `id` only when nothing refers to it, and answers the row it deleted.
+priv fn delete_free_blob_sql(id: i64) -> sql.Query {
+    sql"DELETE FROM vein_blobs WHERE id = $id AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = $id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = $id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = $id AND p.blob_id <> p.variant_id) RETURNING id, key, filename, content_type, byte_size, checksum, created_at"
+}
+
+/// At most `most` blobs nothing refers to that were created before `before` and whose id is
+/// above `after` (the cursor, ruling L-sweep-cursor), oldest id first.
+priv fn select_unattached_sql(before: i64, after: i64, most: i64) -> sql.Query {
+    sql"SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < $before AND b.id > $after AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT $most"
+}

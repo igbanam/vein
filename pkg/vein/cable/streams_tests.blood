@@ -840,6 +840,68 @@ test "a stream behind the topic rejoins the hub when nothing came back and the h
     }
 }
 
+/// What `Ahead.PubSub` was asked.
+priv service Ahead {
+    fn heads() -> u64
+}
+
+/// Pub/sub whose topics' heads are all 5 and whose messages are gone: a stream resuming after 2
+/// needs a head to rejoin the hub. Counts the heads asked.
+priv layer Ahead.PubSub: PubSub, Ahead {
+    let headed: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        fail .Backend
+    }
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        cursor
+    }
+    fn head(topic: str) -> u64 fails { Error } {
+        headed.with_mutex { h => h += 1 }
+        5
+    }
+    fn heads() -> u64 {
+        headed.with_mutex { h => h }
+    }
+}
+
+test "a catch-up's head counts against the tick's sixteen heads" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Ahead.PubSub, std.Log.Null } {
+        for i in 0u32..16 {
+            let _ = status_of(i + 1, stream_path("t$i"), "Last-Event-ID: 2\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        assert Ahead.heads() == 16
+    }
+}
+
+test "a stream whose catch-up found the heads spent waits in the backlog for the next tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Ahead.PubSub, std.Log.Null } {
+        for i in 0u32..16 {
+            let _ = status_of(i + 1, stream_path("t$i"), "Last-Event-ID: 2\r\n")
+        }
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        // Each topic's first read and its stream's catch-up take a head each: eight topics fit.
+        let waiting: u64 = 0
+        for i in 0u32..16 {
+            if !Listeners.backlog("t$i").is_empty() { waiting += 1 }
+        }
+        assert waiting == 8
+    }
+}
+
+test "a stream that waited for a head rejoins the hub on a later tick" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Ahead.PubSub, std.Log.Null } {
+        let _ = status_of(1, stream_path("posts"), "Last-Event-ID: 2\r\n")
+        let cursors = Cursors.new()
+        pump(mut cursors)
+        pump(mut cursors)
+        assert http.SseHub.subscriber_count("posts") == 1
+    }
+}
+
 /// What `Counted.PubSub` was asked.
 priv service Counted {
     fn polls() -> Vec<str>

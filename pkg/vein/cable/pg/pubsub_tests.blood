@@ -13,6 +13,9 @@ priv struct ScriptState {
     /// Notifications waiting on the connection.
     priv notes: Vec<Note>
     priv taken: u64
+    /// Reads of the listening connection while it listens (each `refresh` ends with one that
+    /// answers nothing).
+    priv tries: u64
     /// Reading the next notification loses the connection.
     priv lose: bool
     priv dropped: u64
@@ -36,11 +39,12 @@ priv service Wire.ScriptControl {
     fn slow_listen(ns: u64)
     fn listens() -> u64
     fn taken() -> u64
+    fn tries() -> u64
     fn notified() -> Vec<(str, str)>
 }
 
 priv layer Wire.Script: Wire, Wire.ScriptControl needs { ClockControl } {
-    let state: Shared<Mutex<ScriptState>> = Shared.new_mutex(ScriptState { refusals: 0, listening: false, listens: 0, notes: [], taken: 0, lose: false, dropped: 0, notify_fails: false, notified: [], exhausted: false, listen_ns: 0 })
+    let state: Shared<Mutex<ScriptState>> = Shared.new_mutex(ScriptState { refusals: 0, listening: false, listens: 0, notes: [], taken: 0, tries: 0, lose: false, dropped: 0, notify_fails: false, notified: [], exhausted: false, listen_ns: 0 })
 
     fn pool_free() -> bool {
         state.with_mutex { s => !s.exhausted }
@@ -122,6 +126,10 @@ priv layer Wire.Script: Wire, Wire.ScriptControl needs { ClockControl } {
         state.with_mutex { s => s.taken }
     }
 
+    fn tries() -> u64 {
+        state.with_mutex { s => s.tries }
+    }
+
     fn notified() -> Vec<(str, str)> {
         state.with_mutex { s => s.notified.clone() }
     }
@@ -134,6 +142,7 @@ priv fn script_next(mut s: ScriptState) -> Result<Option<Note>, vein.cable.Error
         s.listening = false
         return .Err(.Closed)
     }
+    s.tries += 1
     let .Some(n) = s.notes.get_cloned(s.taken) else { return .Ok(.None) }
     s.taken += 1
     .Ok(.Some(n))
@@ -724,7 +733,9 @@ test "a thousand waiting notifications make every topic read again and the rest 
         (reads(), Wire.ScriptControl.taken())
     }
     assert n == 4
-    assert taken == 1_500
+    // The connection is read once per pass (H18): the second pass took 1,000 and the other 500
+    // wait for the next one.
+    assert taken == 1_000
 }
 
 test "nine hundred ninety-nine waiting notifications for other topics read nothing again" {
@@ -801,4 +812,87 @@ priv fn record_lines() -> Vec<str> needs { Kept } {
         out.push(line)
     }
     out
+}
+
+// Retention (ruling L-cable-config) and one read of the listening connection per pump pass
+// (H18).
+
+/// The wall time `Moved.Clock` answers.
+priv const MOVED_WALL_NS: i64 = 1_800_000_000_000_000_000
+
+/// The bound values of the trim the 100th publish sends.
+priv fn trim_bound() -> Vec<sql.Val> needs { vein.cable.PubSub, sql.RecorderCtrl } {
+    for i in 0i64..99 {
+        sql.RecorderCtrl.push_rows(one_int("id", i))
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+    }
+    sql.RecorderCtrl.clear_calls()
+    sql.RecorderCtrl.push_exec(0)
+    sql.RecorderCtrl.push_exec(0)
+    sql.RecorderCtrl.push_rows(one_int("id", 100))
+    let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+    let out: Vec<sql.Val> = []
+    for call in sql.RecorderCtrl.calls() {
+        if call is .TxExec { sql: text, params, .. } {
+            if text.starts_with("DELETE") {
+                for p in params { out.push(p.clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "the PostgreSQL adapter keeps messages 24 hours by default" {
+    assert Config {}.retention.ns == 86_400_000_000_000
+}
+
+test "the 100th publish trims what is older than 24 hours by default" {
+    let got = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } { trim_bound() }
+    assert got == [sql.Val.Int(MOVED_WALL_NS - 86_400_000_000_000), sql.Val.Int(500)]
+}
+
+test "the 100th publish trims by the configured retention" {
+    let got = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config { retention: std.time.seconds(3_600) }) } { trim_bound() }
+    assert got == [sql.Val.Int(MOVED_WALL_NS - 3_600_000_000_000), sql.Val.Int(500)]
+}
+
+/// Polls `topics` in order, `passes` times over; answers how many times the listening connection
+/// was read.
+priv fn reads_of_connection(topics: [str], passes: u64) -> u64 needs { vein.cable.PubSub, Wire.ScriptControl } {
+    for _ in 0..passes {
+        for t in topics {
+            let out: Vec<vein.cable.Polled> = []
+            let _ = try vein.cable.PubSub.poll(t, 0, mut out)
+        }
+    }
+    Wire.ScriptControl.tries()
+}
+
+test "one topic polled three times reads the connection on each later poll" {
+    // The first poll opens the listening connection; the two after it each read it once.
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } { reads_of_connection(["posts"], 3) }
+    assert n == 2
+}
+
+test "three topics polled in three passes read the connection once per later pass" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } { reads_of_connection(["posts", "comments", "likes"], 3) }
+    assert n == 2
+}
+
+test "a notification that arrives during a pass marks its topic at the start of the next" {
+    let n = provide { Moved.Clock, sql.Recorder(.Postgres), Wire.Script, std.Log.Null, Scripted.PubSub(Config {}) } {
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        // Second pass: both read nothing new.
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        Wire.ScriptControl.arrive("vein_cable", "comments")
+        let before = reads()
+        // Third pass: the note is taken by the poll of `posts`, and `comments` reads the table.
+        let _ = try vein.cable.PubSub.poll("posts", 0, mut out)
+        let _ = try vein.cable.PubSub.poll("comments", 0, mut out)
+        reads() - before
+    }
+    assert n == 1
 }

@@ -1,0 +1,197 @@
+namespace vein.mailbox
+
+// Expiring a message nobody processed (ruling L-pending-age; contracts 28): a `pending` message
+// received more than the retention period ago is settled `failed`, and `sweep` takes it a
+// retention period after that. What must stay is written before what must go.
+
+/// Thirty days less one second: inside the default retention.
+priv fn inside_retention() -> std.time.Duration {
+    std.time.seconds(2_591_999)
+}
+
+/// Thirty days and one second: past the default retention.
+priv fn beyond_retention() -> std.time.Duration {
+    std.time.seconds(2_592_001)
+}
+
+/// The settling time of message `id`, or -1 when it has none.
+priv fn settled_at_of(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COALESCE(settled_at, -1) FROM vein_inbound_messages WHERE id = ?", [sql.int(id)])?
+}
+
+// -- what must stay ------------------------------------------------------------------------
+
+test "a pending message one second younger than the retention stays pending" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        std.sys.Clock.Test.advance(inside_retention())
+        assert expire_pending()? == 0
+        assert load(m.id)?.state == .Pending
+    }
+}
+
+test "a delivered message is untouched by expiry, its settling time included" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        let _ = settle(m.id, .Delivered)?
+        let at = settled_at_of(m.id)?
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 0
+        assert load(m.id)?.state == .Delivered
+        assert settled_at_of(m.id)? == at
+    }
+}
+
+test "an unrouted message is untouched by expiry" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        let _ = settle(m.id, .Unrouted)?
+        let at = settled_at_of(m.id)?
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 0
+        assert load(m.id)?.state == .Unrouted
+        assert settled_at_of(m.id)? == at
+    }
+}
+
+test "a failed message keeps its settling time through expiry" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        let _ = settle(m.id, .Failed)?
+        let at = settled_at_of(m.id)?
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 0
+        assert settled_at_of(m.id)? == at
+    }
+}
+
+test "an expired message is not swept before a further retention period" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(beyond_retention())
+        let _ = expire_pending()?
+        std.sys.Clock.Test.advance(inside_retention())
+        assert sweep()? == 0
+        assert Held.held() == 1
+    }
+}
+
+test "the retention for expiry is the configured one" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(std.time.seconds(172_801))
+        assert expire_pending(Config { retention: std.time.seconds(259_200) })? == 0
+        assert expire_pending(Config { retention: std.time.seconds(172_800) })? == 1
+    }
+}
+
+// -- what must go --------------------------------------------------------------------------
+
+test "a pending message older than the retention becomes failed" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 1
+        assert load(m.id)?.state == .Failed
+    }
+}
+
+test "an expired message's settling time is now" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        std.sys.Clock.Test.advance(beyond_retention())
+        let _ = expire_pending()?
+        assert settled_at_of(m.id)? == std.sys.Clock.wall().ns
+    }
+}
+
+test "an expired message keeps its bytes until it is swept" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(beyond_retention())
+        let _ = expire_pending()?
+        assert Held.held() == 1
+    }
+}
+
+test "an expired message is swept a retention period later, with its bytes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(beyond_retention())
+        let _ = expire_pending()?
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert sweep()? == 1
+        assert Held.held() == 0
+    }
+}
+
+test "501 pending messages take two calls to expire: 500, then 1" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        for i in 0..501 {
+            let _ = accept(mail("<p$i@example.com>", "x"))?
+        }
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 500
+        assert expire_pending()? == 1
+        assert expire_pending()? == 0
+    }
+}
+
+test "older settled messages do not take the places of a pending one" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        for i in 0..500 {
+            let m = inbound_of(accept(mail("<d$i@example.com>", "x"))?)
+            let _ = settle(m.id, .Delivered)?
+        }
+        let p = inbound_of(accept(mail("<late@example.com>", "y"))?)
+        std.sys.Clock.Test.advance(beyond_retention())
+        assert expire_pending()? == 1
+        assert load(p.id)?.state == .Failed
+    }
+}
+
+test "a retention below one day is read as one day for expiry: a message received a millisecond ago stays pending" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert expire_pending(Config { retention: std.time.seconds(0) })? == 0
+        assert load(m.id)?.state == .Pending
+    }
+}
+
+test "a retention below zero is read as one day for expiry" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(std.time.seconds(86_399))
+        assert expire_pending(Config { retention: std.time.seconds(-60) })? == 0
+    }
+}
+
+test "a short retention expires a message received more than a day ago" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = accept(fixture())?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert expire_pending(Config { retention: std.time.seconds(0) })? == 1
+    }
+}
+
+test "expiring without the table fails Database" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert (try expire_pending()) is .Err(.Database(_))
+    }
+}

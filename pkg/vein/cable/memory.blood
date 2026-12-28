@@ -33,17 +33,75 @@ pub layer PubSub.Memory: PubSub {
     }
 }
 
+/// `PubSub.Memory` with the cable's configuration (ruling L-cable-config): every 100th publish
+/// of this layer first drops each topic whose newest message is older than `config.retention`
+/// (by `std.sys.Clock`'s wall time; below zero is read as zero), with its messages, so the
+/// topics an app stops publishing to do not stay for the process's life (H16). A dropped
+/// topic's `head` is 0 and its `poll` answers nothing; cursors keep growing across topics, so a
+/// message published to it later has a cursor above every one given before. A reader still
+/// listening to a dropped topic keeps its cursor and receives what is published after it.
+/// Everything else is `PubSub.Memory`'s. The drop costs one pass over the topics every 100th
+/// publish.
+pub layer PubSub.MemoryWith(config: Config): PubSub needs { std.sys.Clock } {
+    let state: Shared<Mutex<Board>> = Shared.new_mutex(empty_board())
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        check_message(topic, payload)?
+        let bytes: Vec<u8> = payload.to_vec()
+        let now = std.sys.Clock.wall().ns
+        let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+        state.with_mutex { b =>
+            board_drop_stale(mut b, std.i64.saturating_sub(now, keep))
+            board_publish(mut b, topic, move bytes)
+            b.newest_at.insert(topic.clone(), now)
+        }
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        state.with_mutex { b => board_poll(b, topic, cursor, mut out) }
+    }
+
+    fn head(topic: str) -> u64 fails { Error } {
+        state.with_mutex { b => board_head(b, topic) }
+    }
+}
+
 /// The most messages `PubSub.Memory` keeps per topic.
 priv const KEPT_PER_TOPIC: u64 = 1_000
 
-/// What `PubSub.Memory` holds: the last cursor given out and each topic's kept messages.
+/// How often `PubSub.MemoryWith` drops stale topics: before every 100th publish.
+priv const DROP_EVERY: u64 = 100
+
+/// What `PubSub.Memory` holds: the last cursor given out and each topic's kept messages; for
+/// `PubSub.MemoryWith` also the wall time of each topic's newest message (nanoseconds).
 priv struct Board {
     priv last: u64
     priv topics: Map<str, Vec<(u64, Vec<u8>)>>
+    priv newest_at: Map<str, i64>
 }
 
 priv fn empty_board() -> Board {
-    Board { last: 0, topics: Map.new() }
+    Board { last: 0, topics: Map.new(), newest_at: Map.new() }
+}
+
+/// Before every 100th publish (the one about to take cursor `last + 1`), drops each topic whose
+/// newest message is older than `cutoff`. Topics with no recorded time (none under
+/// `PubSub.MemoryWith`) are kept.
+priv fn board_drop_stale(mut b: Board, cutoff: i64) {
+    let next = std.u64.saturating_add(b.last, 1)
+    if next % DROP_EVERY != 0 {
+        return
+    }
+    let stale: Vec<str> = []
+    for (topic, at) in b.newest_at.entries() {
+        if at < cutoff {
+            stale.push(topic.clone())
+        }
+    }
+    for topic in stale {
+        let _ = b.topics.remove(topic)
+        let _ = b.newest_at.remove(topic)
+    }
 }
 
 priv fn board_publish(mut b: Board, topic: str, move payload: Vec<u8>) {
