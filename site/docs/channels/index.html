@@ -106,11 +106,14 @@
   create  app/channels/comments_tests.blood
   create  assets/channels/comments.js
   edit    app/channels.blood
-  note    pin the page module in config/importmap.toml: "channels/comments" = "channels/comments.js"
-  note    import it where a page needs it, for every page in assets/application.js: import "channels/comments"</code></pre>
+  edit    config/importmap.toml
+  edit    assets/application.js
+  note    assets/application.js imports the page module on every page; move the import to the pages that need it if you prefer</code></pre>
 <p>In an app made with <code>vein new --api</code> the generator refuses and writes nothing:</p>
 <pre><code>vein: generate channel writes a page module; an --api app has no pages, sockets or channels</code></pre>
-<p>In a full app the generator writes the channel, its tests and a page module, and registers the channel in <code>app/channels.blood</code>. The two notes are steps you do by hand: pin the page module in the import map and import it.</p>
+<p>In a full app the generator writes the channel, its tests and a page module, registers the channel in <code>app/channels.blood</code>, pins the page module in the import map at <code># vein:pins</code> and imports it for every page at <code>// vein:imports</code>. An app made before v0.6.0 has neither anchor: there the generator prints a <code>skip</code> line for each, naming the line to add by hand:</p>
+<pre><code>  skip    config/importmap.toml has no line '# vein:pins', so this was not added; add it there by hand: "channels/comments" = "channels/comments.js"
+  skip    assets/application.js has no line '// vein:imports', so this was not added; add it there by hand: import "channels/comments"</code></pre>
 
 <h2 id="the-channel">What the channel is</h2>
 <p>Blood has no lookup of classes by name, so the app keeps a list. <code>app/channels.blood</code> holds the channel names and a <code>match</code> that hands each client message to its channel; the generator adds to both at their <code>// vein:channels</code> and <code>// vein:channel-arms</code> anchors. A name the app does not have is rejected as <code>"unknown channel"</code>.</p>
@@ -150,7 +153,7 @@ pub fn CommentsChannel.received(_identity: Option&lt;str&gt;, _stream: Option&lt
     <tr><td><code>Confirm { stream }</code></td><td data-label="What it does">Accepts a subscription. With a stream, every broadcast on that stream reaches the subscription.</td></tr>
     <tr><td><code>Reject { reason }</code></td><td data-label="What it does">Refuses a subscription. The reason is sent to the page, cut to 256 bytes. It wins over a <code>Confirm</code> in the same answer.</td></tr>
     <tr><td><code>Reply { data }</code></td><td data-label="What it does">Sends a JSON object to this subscription only.</td></tr>
-    <tr><td><code>Broadcast { stream, data }</code></td><td data-label="What it does">Publishes a JSON object to every socket subscribed to the stream.</td></tr>
+    <tr><td><code>Broadcast { stream, data }</code></td><td data-label="What it does">Publishes a JSON object to every socket subscribed to the stream, never to a page's live updates. Each socket may pass 64 KiB of messages a second; what it relays is kept for the cable's retention period.</td></tr>
     <tr><td><code>Close { reason, reconnect }</code></td><td data-label="What it does">Closes the socket and tells the client whether to connect again.</td></tr>
   </tbody>
 </table>
@@ -241,11 +244,12 @@ export const comments = consumer.subscribe("Comments", {}, {
     <tr><td>Bytes waiting to be written to one socket</td><td data-label="Value">256 KiB</td><td data-label="Past it">Closed with 1008 when the socket's own replies back up past it. A slow reader of broadcasts is told <code>close</code> "slow" with <code>reconnect: true</code>, then closed with 1013.</td></tr>
     <tr><td>Silence from a client</td><td data-label="Value">60 seconds</td><td data-label="Past it">Closed with 1001</td></tr>
     <tr><td>Messages one socket hands the app</td><td data-label="Value">64 a second</td><td data-label="Past it">The rest wait; the socket is not read until the second ends</td></tr>
-    <tr><td>Stream name a channel confirms</td><td data-label="Value">512 bytes</td><td data-label="Past it">The subscription is rejected as <code>"refused"</code></td></tr>
+    <tr><td>Message bytes one socket hands the app</td><td data-label="Value">64 KiB a second</td><td data-label="Past it">The rest wait; the socket is not read until the second ends</td></tr>
+    <tr><td>Stream name a channel confirms</td><td data-label="Value">499 bytes</td><td data-label="Past it">The subscription is rejected as <code>"refused"</code></td></tr>
   </tbody>
 </table>
 </div>
-<p>A channel name is a letter followed by up to 63 letters, digits or underscores. The server sends each socket a ping every 3 seconds, and serves the sockets from the same 100 ms tick as live updates (<code>Site.Tick</code>).</p>
+<p>A channel's stream is its own topic in the cable's store, under the prefix <code>vein.channel:</code>, which is why its name may be 13 bytes shorter than a page's. The store keeps a topic's newest 1,000 messages for the retention period (24 hours by default), so what sockets relay is stored too. Server code that must reach a channel's followers, a job say, calls <code>vein.cable.publish_to_channel(stream, data)</code> with a JSON object. A channel name is a letter followed by up to 63 letters, digits or underscores. The server sends each socket a ping every 3 seconds, and serves the sockets from the same 100 ms tick as live updates (<code>Site.Tick</code>).</p>
 
 <h2 id="the-endpoint">The endpoint</h2>
 <ul>
@@ -258,21 +262,25 @@ export const comments = consumer.subscribe("Comments", {}, {
 <ul>
   <li><strong>Identity tokens cannot be revoked</strong> short of rotating the key, and a sign-out elsewhere does not close an open socket. Check what matters again in the channel when a message arrives.</li>
   <li><strong>The app sees no client address.</strong> Limits per address belong in the proxy.</li>
-  <li><strong>Channels and event streams share one namespace.</strong> A channel's stream and a page's <a href="../live-updates/">live-update</a> stream with the same name see each other's messages. Name them apart.</li>
-  <li><strong>Nothing is stored for you.</strong> A broadcast reaches the sockets that are open. The example's comments are not saved; store what must last in the database.</li>
-  <li><strong>The socket's replies are not in the access log.</strong> <code>Site.Root</code> answers them itself; only a request the host guard refuses is logged.</li>
+  <li><strong>Channels and pages are apart.</strong> Server code reaches a channel's followers with <code>vein.cable.publish_to_channel</code>, and a page with <code>vein.turbo.broadcast</code>; a channel's <code>Broadcast</code> never reaches a <a href="../live-updates/">live-update</a> stream of the same name.</li>
+  <li><strong>Nothing is saved for you.</strong> A broadcast reaches the sockets that are open, and the cable's store keeps it only for the retention period, for catch-up. The example's comments are not saved; store what must last in the database.</li>
+  <li><strong>An open socket writes no log record.</strong> A refused upgrade is logged, with its identity token masked; one that is accepted is not.</li>
+  <li><strong>An expired token is refused like any other.</strong> A page open past 12 hours gets 403 when it reconnects, and must reload.</li>
   <li><strong>A close can read as 1006.</strong> A close frame sent after a partial write can arrive at the browser as an abnormal close.</li>
   <li><strong>The token's signature is unaudited cryptography.</strong> See <a href="../security/">Security</a>.</li>
 </ul>
 
-<h2 id="what-is-coming">What is coming</h2>
-<p>None of this is in v0.5.0. Each item is scheduled in wave 4.</p>
+<h2 id="status">What is built</h2>
 <ul>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> <code>vein generate channel</code> will pin and import the page module itself, through anchors in <code>config/importmap.toml</code> and <code>assets/application.js</code>, so a new channel works in the browser without the two steps you do by hand today.</li>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> a way to revoke a cable identity token before the key is rotated, Today nothing short of rotating the key ends one, so a sign-out cannot reach a copied token.</li>
-  <li><strong>Planned (wave 4, the hardening pass; optional there):</strong> a distinct close for an expired identity token. Today a page open past 12 hours is refused with 403 until it reloads; a close the client can tell apart would let a page fetch a fresh token instead.</li>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> an access-log line for the socket replies the process root answers itself.</li>
-  <li><strong>Planned (wave 4, the PostgreSQL pass):</strong> <code>vein.cable.pg</code>, which carries a PostgreSQL app's channel broadcasts, will be run against a real server.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein generate channel</code>, the socket endpoint, <code>vein_cable.js</code> and its consumer, identity tokens, deny-by-default channels, the caps and rates above.</li>
+  <li><strong>Built (wave 4, v0.6.0):</strong> the page module pinned and imported by the generator; channel streams kept apart from page streams, with <code>publish_to_channel</code> for server code; the 64 KiB a second budget per socket and the 1,000-message cap per topic; a request record for each refused upgrade, the token masked; a 65,529 to 65,536-byte message no longer stalls its socket; <code>vein.cable.pg</code>, which carries a PostgreSQL app's broadcasts, run on PostgreSQL 19.0 and 15.20.</li>
+</ul>
+
+<h2 id="what-is-coming">What is coming</h2>
+<p>None of this is in v0.6.0.</p>
+<ul>
+  <li><strong>Later:</strong> a way to revoke a cable identity token before the key is rotated. Today nothing short of rotating the key ends one, so a sign-out cannot reach a copied token. It needs a design of its own.</li>
+  <li><strong>Later:</strong> a distinct close for an expired identity token. Today a page open past 12 hours is refused with 403 until it reloads; a close the client can tell apart would let a page fetch a fresh token instead. A browser cannot see why a handshake was refused, so it needs a new socket operation.</li>
 </ul>
 </article>
 
