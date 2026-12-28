@@ -149,14 +149,7 @@ when the server is down but its host answers (a restart), the connect is refused
 
 ### For Task 11 (design 9.10's D45 sentence, `pkg/vein/job/README.md:31-34`)
 
-"On PostgreSQL the claim is one transaction: it reads the next open job (row-locked, skipping rows
-another claim holds); a job with a concurrency key is taken only under
-`pg_try_advisory_xact_lock` on that key alone, with the key's live claims counted after the lock
-is granted, and a job whose key's lock is held elsewhere is skipped for the next (at most eight
-per claim). A claim holds at most one advisory lock and never waits for one, and a key's live
-claims never pass its limit, however its jobs appear (run on PostgreSQL 15 and 19 by
-`tools/vein-pg`: two workers, one key at limit 1, 200 jobs). A key found full after its lock was
-granted ends that claim with none: the job waits one poll."
+Superseded by fix round 1: use the guarantee under "Fix round 1" below.
 
 ### Checks (39) and their results
 
@@ -165,3 +158,82 @@ Both servers, 2026-12-28, `--container` given: 39 of 39 passed on PostgreSQL 19.
 (2), `record.*` (7), `job.*` (8), `storage.*` (4), `richtext.content`, `mailbox.*` (4), `cache.*`
 (2), `release_notes.v0_4_0`, `cable.*` (10). The table with each check is in the Task 6a report
 (`.superpowers/sdd/2026-12-27-vein-wave-4/task-6a-report.md`).
+
+### Fix round 1 (after the task review and the claim's integrity review)
+
+Rulings applied as the lead gave them, each with its tests first:
+
+- L-claim-keys (I1, M5): a key whose lock is refused is left out by key for the rest of the claim
+  (`AND (j.concurrency_key IS NULL OR j.concurrency_key NOT IN (…bound…))` on the next candidate
+  read), so eight reads span eight keys and reach jobs without a key. A key found at its limit
+  after its lock is left out too, and the claim goes on reading only jobs without a key
+  (`AND j.concurrency_key IS NULL`); a keyed row read then (it cannot be, by the filter) ends the
+  claim with none. A claim still holds at most one advisory lock. SQLite's statement is unchanged.
+- M2: the job lock is the two-integer form `pg_try_advisory_xact_lock(1986686818,
+  hashtext(<key>))` (`1986686818` is `vjob` in ASCII, `JOB_LOCK_CLASS`, written as text since a
+  bound value would travel as `int8`); its key space is apart from the migrator's single-`bigint`
+  `8342001` and the cable's per-topic keys. Two keys with one `hashtext` share a lock, which only
+  makes a claim skip one needlessly: the live claims are counted by the key's text.
+- L-extend-live (I2): `extend`, on both dialects, also needs `lease_until >= <now>` by the
+  database's clock; a holder whose lease ran out gets `LeaseLost` and its lease stays as it was.
+  Not closed: an `extend` evaluated just before the lease runs out and committed after another
+  claim counted the key's live claims leaves both live (said in `db.blood`).
+  What a job's author sees when `Cursor.advance`'s extension is refused: `advance` fails
+  `LeaseLost` (its `checkpoint` runs first, so the position is saved when the token was still
+  current), the job's `run` fails with it, and the worker's `errdefer` retries the claim: with no
+  successor yet the retry takes (the job is ready again after its back-off and resumes from the
+  saved position, an attempt counted), with a successor it is `LeaseLost` and logged `lease lost`
+  at `Warn` while the successor runs. Either way the job runs again: at least once.
+- T2: `job.lease_clock` is dropped: with a claim that never waits, `now()` would pass it too.
+  W4-33 is held by the recorder test "every PostgreSQL statement reads the clock when it runs,
+  never when its transaction began" (and the recorded texts).
+- T3: deterministic server checks of the new claim that the old shapes fail:
+  `job.claim_held_key` (nine jobs of K ahead of an unkeyed U, K's job lock held by another session:
+  one claim takes U while the lock is held; the old blocking claim would wait and take K's job, an
+  id-based skip would answer none), `job.claim_full_key` (K at limit 1 live-claimed elsewhere, a
+  second job of K open, then U: the claim takes U and K keeps one live claim), `job.claim_limit_two`
+  (limit 2, one running and two open, two workers claiming at the same moment, 20 rounds: exactly
+  two live after each), `job.extend_lapsed` (above). `job.claim_new_keys` stays, described as a
+  stress check: it passed on the old claim too.
+
+The guarantee (the review's wording; in `pkg/vein/job/db.blood` and for contracts 18, design
+9.10 and the job README): "On PostgreSQL a claim is one READ COMMITTED transaction that never
+waits on another claim and holds at most one advisory lock. A job with a concurrency key is taken
+only while that key's live claims (claimed, lease not run out by the database's clock) are below
+the job's limit, counted under the key's lock, however jobs and keys appear meanwhile. Every later
+write on a claim is fenced by its token." Not promised: that at most `limit` jobs of a key are
+executing (a worker that outlives its lease runs beside its successor); that a claimable job is
+claimed on the first poll, or that an empty claim means an empty queue (known limit: workers
+contending for one key at a limit above 1 take it one claim at a time, since a refused worker
+skips that key for its claim); anything for a `claim` called inside a caller's transaction (it
+inherits the caller's isolation level and holds its locks to the caller's commit: call `claim`
+outside one); anything for limits that differ between jobs of one key.
+
+Recorded evidence of D45's first fault (T3a): the old claim's two statements, replayed by hand on
+2026-12-28 against PostgreSQL 19.0 and 15.20 (`docker exec -i <container> psql -U postgres`; no
+URL, no password), in a schema `race` holding `vein_jobs` as `schema_sql(.Postgres)` made it before
+this task:
+
+1. Lock statement, as recorded (`now` is `(extract(epoch from now()) * 1000000000)::bigint`):
+   `SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT DISTINCT j.concurrency_key
+   AS k FROM race.vein_jobs j WHERE j.queue IN ('default') AND j.concurrency_key IS NOT NULL AND
+   ((j.state = 'ready' AND j.run_at <= now) OR (j.state = 'claimed' AND j.lease_until < now)))
+   keys ORDER BY hashtextextended(k, 0);`
+2. Claim statement, as recorded: `UPDATE race.vein_jobs SET state = 'claimed', token = token + 1,
+   attempts = attempts + 1, lease_until = now + 300000000000 WHERE id = (SELECT j.id FROM
+   race.vein_jobs j LEFT JOIN (SELECT c.concurrency_key AS busy_key, COUNT(*) AS busy FROM
+   race.vein_jobs c WHERE c.concurrency_key IS NOT NULL AND c.state = 'claimed' AND c.lease_until
+   >= now GROUP BY c.concurrency_key) b ON b.busy_key = j.concurrency_key WHERE j.queue IN
+   ('default') AND <open> AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) <
+   COALESCE(j.concurrency_limit, 1)) ORDER BY j.priority, j.id LIMIT 1 FOR UPDATE OF j SKIP
+   LOCKED) RETURNING id;`
+3. Steps in order: sessions A and B start together, each `BEGIN; <lock statement>; SELECT
+   pg_sleep(2); <claim statement>; COMMIT;` (the queue is empty, so each lock statement locks
+   nothing); 0.7 s later a third session commits two jobs of a new key `K` at limit 1; after the
+   pauses A's claim takes the first (`busy` 0) and B's, not seeing A's uncommitted claim, skips
+   that row and takes the second; both commit.
+4. Seen: `SELECT count(*) FROM race.vein_jobs WHERE concurrency_key = 'K' AND state = 'claimed'`
+   answered **2** on PostgreSQL 19.0 and **2** on 15.20: two live claims at limit 1.
+
+Fix round 1 runs: 42 of 42 checks passed on PostgreSQL 19.0 and on 15.20 (exit 0, `--container`
+given; `job.lease_clock` gone, four checks added).
