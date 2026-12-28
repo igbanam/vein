@@ -239,13 +239,39 @@ paths are listed in the map's `note:` and in each brief.
 |---|---|---|
 | WP-40 | `pkg/vein/mailbox` | Inbound parsing, raw storage, the routing `match`, relay ingress with a shared secret, the clean-up job. |
 | WP-41 | `pkg/vein/richtext` | The content model, sanitise on write, attachment embeds by signed id, rendering, plain-text conversion. |
-| WP-42 | `docs/guide`, `skills/vein`, package READMEs (by hand-off) | The guide (getting started, each component, deployment, security, how Vein differs from Rails) in original words; `skills/vein/SKILL.md` for agents. A drift test compiles every code sample. |
+| WP-42 | `skills/vein`, package READMEs, the sample checker in `tools/vein-check` (by hand-off) | The site's documentation held to the code by a sample test; package READMEs; `skills/vein/SKILL.md` (owner, 2026-12-27; ruling W4-2: the site is the guide, there is no `docs/guide`). "A drift test compiles every code sample" means: every Blood sample on the site, in the READMEs and in the skill is a verbatim slice of code the gates compile, or is marked as an illustration with its reason (W4-26 to W4-28). Built in two tasks (W4-5): WP-42a the checker and the samples' sources, WP-42b the READMEs and the skill. |
 | WP-3A | Sweep | The PostgreSQL pass: every recorder test for the PostgreSQL dialect; dialect-specific paths (advisory lock, `SKIP LOCKED`, `LISTEN`/`NOTIFY`); an integration run when a server is available (decision D10 assumes none), otherwise recorded as blocked. |
 | WP-43 | Sweep | Hardening: longer fuzz campaigns; `blood bench` baselines as regression gates; a security review against design section 10.1; the parity matrix audited row by row; retention settings checked for every store that can hold personal data. |
-| WP-44 | `tools/release` | Build and package the self-contained `vein` binary (no data folder, ruling P92) for macOS arm64 and Linux; version stamping. |
+| WP-44 | `tools/vein-release` | Build and package the self-contained `vein` binary (no data folder, ruling P92) for macOS arm64, Linux arm64 and Linux x86-64 (owner, 2026-12-27, OQ-3; ruling W4-40); version stamping. |
 
 A sweep WP touches many packages. The lead runs it alone on the folders it needs, when no other
 WP is live there, and it is reviewed package by package.
+
+Wave 4 as planned (`docs/superpowers/plans/2026-12-27-vein-wave-4.md`, approved by the owner
+2026-12-27; rulings W4-1 to W4-41 in the ledger, "Wave 4 (lead)"): one wave, one release,
+`v0.6.0`. The six work packages are built in fourteen tasks (W4-5), each with its brief under
+`plans/wp/briefs/` and its row in `plans/STATUS.md`:
+
+| Task | Work package | What |
+|---|---|---|
+| 1 | WP-4-open | Open the wave: the rulings, contracts 28 and 29, the pending stubs, the version, the briefs. |
+| 2 | WP-40 | `vein.mailbox`, the package. |
+| 3 | WP-41 | `vein.richtext`, and `vein.dom`'s `sanitize_embeds` and `plain_text`. |
+| 4 | WP-42a | Samples and versions held to the code (`tools/vein-check`). |
+| 5 | WP-40g | The generators that put mailboxes and rich text into apps (WP-40 and WP-41, the app side). |
+| 6a | WP-3A-a | PostgreSQL on a real server, the packages; `tools/vein-pg`. |
+| 6b | WP-3A-b | PostgreSQL on a real server, generated apps. |
+| 7 | WP-43a | Routed fixes. |
+| 8 | WP-43b | Clean-up and retention in the packages. |
+| 9 | WP-43c | The security audit against design 10.1, and its fix wave. |
+| 10 | WP-43d | Measurements: benchmarks as gates, the fuzz campaign. |
+| 11 | WP-42b | Package READMEs and the skill. |
+| 12 | WP-44 | Release tooling: `tools/vein-release`, the build stamp. |
+| 13 | lead | The example app, gate 8, the release notes, the site and the README. |
+| 14 | lead | The exit: the browser pass, the final review, the release candidate, the checkpoint. |
+
+WP-3A's integration run is no longer assumed blocked: the owner allowed real PostgreSQL servers
+(2026-12-27, OQ-1), PostgreSQL 19 and 15 from Docker Hub on loopback (W4-6).
 
 ## 7. Dependency graph
 
@@ -268,7 +294,20 @@ wave 3    Task 1 (open the wave: 1a spikes, 1b seams, 1c documents) first; then 
           WP-35 -> WP-37 -> WP-36 -> WP-38a -> WP-34c (after 34a);
           WP-31, WP-33, WP-35, WP-36, WP-37, WP-38a need only Task 1;
           then WP-03c (Task 17, the example app) after all of them, and Task 18 (the wave exit)
-wave 4    WP-40 WP-41 WP-42 in parallel;  then WP-3A, WP-43, WP-44 one at a time
+wave 4    Task 1 (open the wave) first, alone; then at most three at once, each task after its
+          dependencies (the plan's schedule, `docs/superpowers/plans/2026-12-27-vein-wave-4.md`):
+          A  Task 2 (WP-40 mailbox), Task 3 (WP-41 rich text), Task 4 (WP-42a samples and versions)
+          B  Task 5 (WP-40g generators; after 2, 3), Task 6a (WP-3A-a PostgreSQL packages; after 2, 3),
+             Task 12 (WP-44 release tooling; after 4)
+          C  Task 7 (WP-43a routed fixes; after 5), Task 8 (WP-43b clean-up and retention; after 6a)
+          D  Task 6b (WP-3A-b PostgreSQL apps; after 6a, 7), Task 9 (WP-43c the audit, read-only;
+             after 5, 7, 8), Task 10 (WP-43d measurements; after 8);
+             Task 9's fix wave starts when 6b and 10 have merged
+          E  Task 11 (WP-42b READMEs, skill; after 9)
+          then Task 13 (the example app, gate 8, what users read; after all) and Task 14 (the exit).
+          Every file under `pkg/vein/gen/` and `apps/vein/` is held by one task at a time: Task 5,
+          then Task 7, then Task 6b (Task 12 holds only `apps/vein/main.blood`, `about.blood` and
+          their tests). A trunk verify runs after Task 1 and after each of the groups A to E.
 ```
 
 Because wave 0 freezes the seams, a later WP may start early against stubs when capacity
@@ -282,7 +321,7 @@ allows. The lead decides, and the brief names which stubs are still stubs.
 | Wave 1 | Use the foundation libraries on their own: inflection, signing, safe markup, MIME, HTML sanitising, translation, time zones, validation, caching. |
 | Wave 2 | Run `vein new` and `vein generate scaffold`, migrate, and ship a database-backed HTML and JSON app with sessions, CSRF protection, mail and background jobs. |
 | Wave 3 | Add live page updates, file uploads with image variants and previews, recurring and resumable jobs, authentication, a watch-and-rebuild dev loop, and deploy with Docker or Kamal. |
-| Wave 4 | Receive mail, store rich text, read complete documentation, and rely on measured performance and a reviewed security posture. |
+| Wave 4 | Receive mail, store rich text, read documentation whose code samples a test holds to the code, run on PostgreSQL behaviour that was exercised against a real server, rely on measured performance and a reviewed security posture, and install `vein` as a download. |
 
 ## 9. Toolchain upgrades
 

@@ -56,7 +56,7 @@ not how its source is written, and we write our own code, tests and documentatio
 | Non-goal | What exists instead |
 |---|---|
 | Running Ruby code, gems or existing Rails apps | Apps are written in Blood. |
-| An interactive console (REPL) | `blood run script.blood` for one-off scripts, `<app> db console` for SQL. |
+| An interactive console (REPL) | `blood run script.blood` for one-off scripts. For SQL, `<app> db console` is not available; use the database's own client (`sqlite3`, `psql`) (ruling W4-37). |
 | MySQL or MariaDB | SQLite (default) and PostgreSQL. The adapter seam is `sql.Db`; a MySQL client is a later package. |
 | Browser-driven system tests | Request tests through the loopback caller, plus HTML assertions. Extension point documented. |
 | YAML fixtures | Typed fixture functions written in Blood. |
@@ -298,14 +298,21 @@ vein/                              the Vein workspace (this folder, named blood-
   tools/vein-check/                dependency, capability and convention checks, in Blood
   tools/vein-accept/               the end-to-end acceptance tool, in Blood
   tools/vein-upstream/             follows Blood releases: baseline, survey, impact (section 10.8)
+  tools/vein-pg/                   checks against a real PostgreSQL server (wave 4, WP-3A; W4-31)
+  tools/vein-release/              builds and packs the `vein` binary for a release (wave 4, WP-44; W4-40)
   examples/blog/                   the reference app; the acceptance target
   vendor/hotwire/                  pinned Turbo and Stimulus builds with SHA256SUMS
   conformance/                     behaviour tables as data files (section 11.3)
-  docs/guide/                      user documentation, original text
+  site/                            the site: Vein's marketing and its documentation (docs/website.md)
   docs/design/                     this design
-  skills/vein/SKILL.md             how an agent writes a Vein app
+  skills/vein/SKILL.md             how an agent writes a Vein app (wave 4, WP-42; W4-30)
   plans/                           delivery state (work-packages document, section 2)
 ```
+
+There is no `docs/guide/` (owner, 2026-12-27; ruling W4-2): the site is the guide. Its Blood
+samples, the READMEs' and the skill's are held to the code by a test in `tools/vein-check`
+(W4-26 to W4-28): each is a verbatim slice of code the gates compile, or is marked as an
+illustration with its reason.
 
 Inside a package, follow upstream rules: plain subfolders for internal splits, a facade file
 beside the folder, `*_tests.blood` beside the source in a `"tests"` batch, about fifteen source
@@ -1087,7 +1094,31 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   loopback has no trusted certificate.
 - `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
   `vein.storage`, routes it with a generated `match` over recipient patterns, and exposes a
-  relay ingress endpoint. Provider-specific webhooks are later packages.
+  relay ingress endpoint. Provider-specific webhooks are later packages. Its shape (wave 4,
+  rulings W4-7 to W4-17; contracts 28):
+  - The package gives functions, one table and a log target; the app owns the route, the job and
+    the routing. There is no `http.Api` service: the ingress has no session and no CSRF token, so
+    it enters at the process root (`Site.Root`, section 7), beside the cable's routes and the
+    disk-upload route, and a package cannot name the app's `Jobs` enum.
+  - A relay sends `POST /vein/mailbox/relay` with `Content-Type: message/rfc822`, the raw message
+    as the body and `Authorization: Basic` (user `relay`, the shared secret as the password). The
+    secret is compared in constant time and checked, with the announced length, before the body
+    is read; an empty configured secret refuses every request. Answers: 204 stored (also for a
+    message stored before), 401, 413, 415, 422 for a message that does not parse, 500, and 503
+    with `Retry-After` when two bodies are already being taken in. A 4xx tells a relay to bounce,
+    a 5xx to try again.
+  - `accept` stores the bytes as a blob, records a row of `vein_inbound_messages` (`pending`,
+    unique on the message id and the bytes' checksum) and attaches the blob to it; a message
+    delivered again answers as stored and is neither stored nor routed twice. The app enqueues
+    its routing job in the same transaction as the row (section 10.2).
+  - The job loads the message, parses it and calls the app's generated `route_mail`, whose arms
+    ask `is_for(recipients, "local@domain")` in order; `*` matches within its side of the `@`,
+    and there are no regular expressions. The outcome is settled on the row (`delivered`,
+    `unrouted`, `failed`); a nightly sweep deletes settled messages older than the retention (30
+    days by default) with their bytes (section 10.3).
+  - `vein generate mailbox <Name> <pattern>` adds all of it to an app; `vein new` adds none.
+  - Nothing from a message (an address, the subject, the message id) appears in an error value or
+    a log line.
 
 ### 9.12 `vein.storage`
 
@@ -1215,7 +1246,28 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   disposition parameters, multipart parsing with boundary and part-count limits, and multipart
   building. Shared by uploads, mail and inbound mail.
 - `vein.richtext` (wave 4): stores sanitised HTML per record and name, embeds attachments by
-  signed id, renders safely, and converts to plain text. The editor is a later decision.
+  signed id, renders safely, and converts to plain text. The editor is a later decision
+  (section 14, O4; owner, 2026-12-27: no editor yet). Its shape (wave 4, rulings W4-18 to W4-25;
+  contracts 29):
+  - Functions and one table, `vein_rich_texts`, unique on record, record id and name. The rows
+    are written with `sql` directly; the package does not depend on `vein.record`.
+  - Markup is sanitised on write under `vein.richtext.policy()`: `Policy.basic()` plus `figure`,
+    `figcaption`, `vein-embed` and the attribute `ref`. Content over `vein.dom`'s limits (4 MiB,
+    256 levels) is refused.
+  - A stored file is embedded as `<vein-embed ref="R"></vein-embed>`, where `R` is the blob's id
+    signed under the purpose `vein.richtext.embed`, with no expiry. On write an embed whose
+    reference does not verify or whose blob is gone is dropped, at most 64 are kept, and the
+    blobs attached to the content are made exactly the embeds kept, so the storage clean-up
+    keeps embedded files and removes replaced ones.
+  - `render` sanitises the body again and writes each embed through the `vein.html` gate as a
+    figure: an image for PNG, JPEG, GIF and WebP, a link for any other type, with a signed path
+    that lasts `embed_ttl` (one hour). A render writes nothing and makes no variant; an embed
+    whose blob is gone renders nothing. `to_text` gives plain text, with `[file name]` for an
+    embed.
+  - `vein.dom` gains `sanitize_embeds` and `plain_text` for it (contracts 7): its tree walk is
+    private, and a second sanitiser in `vein.richtext` would be a weaker one.
+  - In an app it is a field kind, `rich_text`, for `vein generate model`, `scaffold` and
+    `resource`: no column, a `<textarea>` in the form, and a generated one-line accessor.
 
 ### 9.15 `vein.testing`
 
@@ -1243,7 +1295,7 @@ file without `--force`.
 | `vein check` | Regenerates views, then `blood check`, `blood lint`, the view audit, the schema check and the anchor check. Diagnostics in generated views are reported at the template's line. |
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
-| `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
+| `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. `db console` is not available: the app answers so; use the database's own client (`sqlite3`, `psql`) (ruling W4-37). |
 | `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
 | `vein assets build\|clean [--keep N]` | Section 9.9. `clean` keeps 2 older digested files by default. |
 | `vein credentials edit\|show` | Section 9.1. `edit` validates the text before sealing it and reopens the editor on a refusal. |
@@ -1368,7 +1420,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.5.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.6.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1393,7 +1445,7 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.5.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.6.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
@@ -1684,7 +1736,7 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 | Core | Environments, layered settings | 1 | `vein.Env`, `config` loader |
 | | Encrypted credentials, `credentials:fetch` | 1 | `config/credentials.enc`, `<app> credentials fetch` |
 | | Initialisers, engines, plugins | 2 | Explicit wiring in `main.blood`; a plugin is a package with layers |
-| | Console | N | Scripts and `db console` |
+| | Console | N | Scripts; `db console` is not available; use the database's own client (W4-37) |
 | | Local CI (`bin/ci`) | 3 | `vein ci`, `config/ci.toml` |
 | | Structured event reporting | 1 | `std.Log` targets |
 | Active Support | Inflector, transliteration | 1 | `vein.inflect` |
@@ -1769,7 +1821,7 @@ D10 in section 5. O6 and O7 are closed; O4 is closed for two of its three script
 
 | # | Question | Until answered |
 |---|---|---|
-| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor: it stays with WP-41; the owner may choose an existing library vendored like Turbo and Stimulus, and the lead proposes candidates when WP-41 starts (STATE 6 item 1). |
+| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor. Owner, 2026-12-27 (wave 4; ruling W4-3): no editor yet. Wave 4 builds the content model (`vein.richtext`, section 9.14) so that an editor can be chosen afterwards; markup arrives from a form field or an API; the parity row "Editor" stays X and the site keeps "Later". The earlier answer stands for when it is taken up: the owner may choose an existing library vendored like Turbo and Stimulus, from candidates the lead proposes (adding it changes the approved list, section 5; STATE 6 item 1). |
 | O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
 | O7 | A spend or time limit for the run. | Closed (owner, 2026-12-25; STATE 6 item 3): no spend limit. The cap of three strong agents (D10) still holds, and the per-wave checkpoint (D8) is where the owner can stop or redirect. |
 
