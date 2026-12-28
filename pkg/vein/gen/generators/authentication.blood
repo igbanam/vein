@@ -41,7 +41,7 @@ priv fn authentication_plan(app: str, version: i64, api_only: bool, database: Da
         if version == 9_223_372_036_854_775_807 {
             fail .BadName { name: "$version" }
         }
-        return api_authentication_plan(package, version)
+        return api_authentication_plan(package, version, database)
     }
     full_authentication_plan(package, version, database)?
 }
@@ -123,8 +123,9 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
     Plan { files, edits, notes }
 }
 
-/// The `--api` app's plan.
-priv fn api_authentication_plan(app: str, version: i64) -> Plan {
+/// The `--api` app's plan on `database`, with the nightly trim of expired sessions
+/// (`session_trim_files`, `session_trim_edits`; WP-43a-wire).
+priv fn api_authentication_plan(app: str, version: i64, database: Database) -> Plan {
     let next = version + 1
     let edits: Vec<Edit> = [
         migrations_edit(version),
@@ -134,16 +135,19 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
         Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" },
     ]
     for e in move site_edits("session", "Sessions", "/session") { edits.push(move e) }
+    for e in move session_trim_edits() { edits.push(move e) }
+    let files: Vec<File> = [
+        File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
+        File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
+        users_migration_file(app, version),
+        File { path: "db/migrate/${next}_create_sessions.blood", contents: with_auth_names(SESSIONS_MIGRATION_TEXT, app, version) },
+        File { path: "app/controllers/authentication.blood", contents: with_auth_names("$API_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$API_AUTHENTICATION_TAIL_TEXT", app, version) },
+        File { path: "app/controllers/sessions.blood", contents: with_auth_names(API_SESSIONS_TEXT, app, version) },
+        File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$API_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$API_TESTS_TEXT", app, version) },
+    ]
+    for f in move session_trim_files(app, database) { files.push(move f) }
     Plan {
-        files: [
-            File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
-            File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
-            users_migration_file(app, version),
-            File { path: "db/migrate/${next}_create_sessions.blood", contents: with_auth_names(SESSIONS_MIGRATION_TEXT, app, version) },
-            File { path: "app/controllers/authentication.blood", contents: with_auth_names("$API_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$API_AUTHENTICATION_TAIL_TEXT", app, version) },
-            File { path: "app/controllers/sessions.blood", contents: with_auth_names(API_SESSIONS_TEXT, app, version) },
-            File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$API_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$API_TESTS_TEXT", app, version) },
-        ],
+        files,
         edits,
         notes: [
             "run `vein db migrate` to create the users and sessions tables",
@@ -152,6 +156,7 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
             "a controller whose routes are for signed-in clients names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
             "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
             NO_ACCOUNT_LIMIT_NOTE,
+            SESSION_TRIM_NOTE,
         ],
     }
 }
@@ -185,13 +190,14 @@ priv const SESSIONS_MIGRATION_TEXT: str = r#"// Creates the sessions table, writ
 namespace __APP__
 
 /// Creates `sessions`: one row per bearer token, holding its user and the SHA-256 of the token
-/// (unique), never the token, then `created_at` and `updated_at`.
+/// (unique), never the token, then `created_at` and `updated_at`; `created_at` indexed for the
+/// nightly trim of expired sessions (app/session_trim.blood).
 pub fn migration___NEXT__() -> vein.record.Migration {
     vein.record.Migration.new(__NEXT__, "create_sessions").create_table("sessions") { mut t =>
         t.references("users", vein.record.ReferenceOptions { null: false })
         t.column("token_digest", .Text, vein.record.ColumnOptions { null: false })
         t.timestamps()
-    }.add_index("sessions", ["token_digest"], vein.record.IndexOptions { unique: true })
+    }.add_index("sessions", ["token_digest"], vein.record.IndexOptions { unique: true }).add_index("sessions", ["created_at"])
 }
 "#
 

@@ -1,0 +1,525 @@
+namespace vein.gen
+
+// The nightly clean-up of stored files in a full app (WP-43a-wire, Task 7b; rulings W4-41,
+// L-sweep-continue, L-sweep-lock, L-sweep-cursor, L-grace-floor, L-worker-store, L-job-arm):
+// `app/storage_sweep.blood` and its tests. The texts are raw strings with `__APP__` for the app's
+// package name, `__SWEEP_BODY__` for the body that opens the app's database by engine and
+// `__WORKER_TEST__` for the worker's test (SQLite) or the line that says it needs a server
+// (PostgreSQL).
+
+/// `app/storage_sweep.blood` and `app/storage_sweep_tests.blood` of the full app `app` on
+/// `database`.
+priv fn storage_sweep_files(app: str, database: Database) -> Vec<File> {
+    let worker = match database {
+        .Sqlite => SWEEP_WORKER_TEST_TEXT,
+        .Postgresql => "// The worker's path through `StorageSweeps.Live` needs the app's PostgreSQL server: it is proved by running the app.",
+    }
+    [
+        File { path: "app/storage_sweep.blood", contents: with_app_name(fill_line(STORAGE_SWEEP_TEXT, "__SWEEP_BODY__", sweep_body(database)), app) },
+        File { path: "app/storage_sweep_tests.blood", contents: with_app_name(fill_line(STORAGE_SWEEP_TESTS_TEXT, "__WORKER_TEST__", worker), app) },
+    ]
+}
+
+/// The body of `storage_sweep_in` for the app's engine (ruling L-worker-store): SQLite opens the
+/// file the `database` setting names, PostgreSQL a pool on its URL, closed after; both provide the
+/// app's stored files on disk, as `serve_site` does. A database that cannot be opened is logged,
+/// never failed: the next night is the retry.
+priv fn sweep_body(database: Database) -> str {
+    let store = "// The app's stored files: an app that moves them to another store changes it here and in\n// serve_site, and leaves the temporary files' sweep out of sweep_storage.\n"
+    let unopened = "std.Log.log(.Warn, \"__APP__.storage\", \"the clean-up of stored files could not open the database\", [.Str(\"op\", \"sweep\"), .Str(\"error\", \"database\")])"
+    match database {
+        .Sqlite => "${store}let done = try {\n    provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }\n}\nif done is .Err(_) {\n    $unopened\n}",
+        .Postgresql => "let pool = sql.pg.Pool.open_url(database) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\n${store}provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }",
+    }
+}
+
+/// `app/storage_sweep.blood`.
+priv const STORAGE_SWEEP_TEXT: str = r#"// The nightly clean-up of stored files (design 10.3), written by `vein new`: the `StorageSweep` job
+// (`storage_sweep` in config/recurring.toml, after the mail's sweep) removes each stored file
+// nothing is attached to once it is older than the grace period (`storage.sweep_grace_hours`, 24
+// unless set, at least 2), then the temporary files a crashed write left under storage/.
+namespace __APP__
+
+/// How many stored files one call of `vein.storage.sweep_unattached` looks at.
+priv const SWEEP_BATCH: u64 = 500
+
+/// The most calls one night makes, so at most 10,000 stored files are looked at a night, from
+/// the lowest id; the record says `more=true` when some were left for the next night, which
+/// starts again from the first (no place is kept between nights). An app holding more than
+/// 10,000 files by its own references to `vein_blobs` (not through attachments: those are never
+/// candidates), counted `kept`, and older than its orphans reaches no orphan until it raises
+/// this constant or attaches those files through `vein.storage`; the night's record shows it:
+/// `kept` near `examined`, and `more=true`.
+priv const MOST_SWEEP_ROUNDS: u64 = 20
+
+/// Where the app keeps its stored files (`vein.storage.Blobs.Disk`, as in serve_site).
+priv const STORAGE_ROOT: str = "storage"
+
+/// The worker's side of the clean-up: `jobs work` runs `Jobs.StorageSweep` through it.
+pub service StorageSweeps {
+    /// Removes the stored files nothing is attached to that are older than the grace period, then
+    /// the temporary files a crashed write left, and logs the counts. It never fails: a failure is
+    /// logged, and the next night is the retry (a removal may hold the database's write lock, so
+    /// it is never tried again at once).
+    fn sweep()
+}
+
+/// `StorageSweeps` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens the
+/// app's database (`database`, the `database` setting) and its stored files itself, and keeps a
+/// file for `grace` after its upload.
+pub layer StorageSweeps.Live(database: str, grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log } {
+    fn sweep() {
+        storage_sweep_in(database, grace)
+    }
+}
+
+/// Runs the clean-up over the database `database` and the app's stored files; a database that
+/// cannot be opened is logged.
+priv fn storage_sweep_in(database: str, grace: std.time.Duration) needs { HostServices, std.Log } {
+    __SWEEP_BODY__
+}
+
+/// One night's clean-up on the database and the store provided, outside any transaction (each
+/// file goes in a transaction of its own, with its bytes): the files nothing is attached to,
+/// older than `grace`, looked at `batch` at a time for at most `rounds` calls, each call going on
+/// after the last file the one before looked at; then the temporary files under `root` older
+/// than `grace`. Each step is logged on its own, and a step that fails does not stop the next.
+pub fn sweep_storage(grace: std.time.Duration, root: str, batch: u64, rounds: u64)
+    needs { sql.Db, vein.storage.Blobs, std.sys.Fs, std.sys.Clock, std.Log }
+{
+    let walked = walk_unattached(grace, batch, rounds)
+    if walked.error is .Some(kind) {
+        std.Log.log(.Warn, "__APP__.storage", "the clean-up of stored files stopped", [.Str("op", "sweep_unattached"), .Str("error", kind)])
+    }
+    let w = walked.swept
+    let level: std.log.Level = if w.failed > 0 || walked.error is .Some(_) { .Warn } else { .Info }
+    std.Log.log(level, "__APP__.storage", "swept", [
+        .Str("op", "sweep_unattached"), .Uint("removed", w.removed), .Uint("kept", w.kept),
+        .Uint("failed", w.failed), .Uint("examined", w.examined), .Uint("rounds", walked.rounds),
+        .Bool("more", walked.more),
+    ])
+    let tmp = vein.storage.sweep_disk_tmp(root, grace)
+    let tmp_level: std.log.Level = if tmp.failed > 0 { .Warn } else { .Info }
+    std.Log.log(tmp_level, "__APP__.storage", "swept", [.Str("op", "sweep_disk_tmp"), .Uint("removed", tmp.removed), .Uint("kept", tmp.kept), .Uint("failed", tmp.failed), .Uint("examined", tmp.examined)])
+}
+
+/// What one night's walk over the stored files did: the sums of its calls, how many calls it
+/// made, whether it stopped at `rounds` with files left to look at, and the kind of the failure
+/// that ended it, if one did.
+priv struct Walked {
+    priv swept: vein.storage.Swept
+    priv rounds: u64
+    priv more: bool
+    priv error: Option<str>
+}
+
+/// Calls `vein.storage.sweep_unattached(grace, batch, after)` from `after = 0`, again with
+/// `after` the last file looked at while a call looked at a whole `batch`, for at most `rounds`
+/// calls. A call that stopped on three failures in a row looked at fewer than `batch`, so it ends
+/// the walk, with `more` true (its failed count is at least three: later files were never looked
+/// at); a call that fails ends it too. Nothing is tried again at once. Each night starts again
+/// at `after = 0`, so files held past the grace at the lowest ids are looked at every night
+/// before any after them (`MOST_SWEEP_ROUNDS`).
+priv fn walk_unattached(grace: std.time.Duration, batch: u64, rounds: u64) -> Walked
+    needs { sql.Db, vein.storage.Blobs, std.sys.Clock }
+{
+    let total = vein.storage.Swept { removed: 0, kept: 0, failed: 0, last: 0, examined: 0 }
+    let after: i64 = 0
+    let made: u64 = 0
+    while made < rounds {
+        let swept = match try vein.storage.sweep_unattached(grace, batch, after) {
+            .Ok(s) => s,
+            .Err(e) => return Walked { swept: total, rounds: made, more: false, error: .Some(storage_failure(e)) },
+        }
+        made += 1
+        total = vein.storage.Swept {
+            removed: total.removed.saturating_add(swept.removed),
+            kept: total.kept.saturating_add(swept.kept),
+            failed: total.failed.saturating_add(swept.failed),
+            last: swept.last,
+            examined: total.examined.saturating_add(swept.examined),
+        }
+        if swept.examined < batch {
+            // Fewer than a batch: the end of the candidates, or a stop on three failures in a row.
+            return Walked { swept: total, rounds: made, more: swept.failed >= 3, error: .None }
+        }
+        after = swept.last
+    }
+    Walked { swept: total, rounds: made, more: true, error: .None }
+}
+
+/// The kind of a storage failure, for the log: never a key or a file name.
+priv fn storage_failure(e: vein.storage.Error) -> str {
+    match e {
+        .NotFound => "not_found",
+        .Io => "io",
+        .TooLarge => "too_large",
+        .Integrity => "integrity",
+        .Unavailable { .. } => "unavailable",
+        .Timeout => "timeout",
+        .Database(_) => "database",
+        .Signature(_) => "signature",
+    }
+}
+"#
+
+/// `app/storage_sweep_tests.blood`, with `__WORKER_TEST__` to fill.
+priv const STORAGE_SWEEP_TESTS_TEXT: str = r#"namespace __APP__
+
+// The nightly clean-up of stored files under test (app/storage_sweep.blood): on an in-memory
+// database with the migrations applied and the files in memory, then through the worker's own
+// layer on a database file.
+
+/// The grace period of these tests: the default, a day.
+priv fn sweep_grace() -> std.time.Duration {
+    std.time.seconds(86_400)
+}
+
+/// A file as an upload stores it.
+priv fn stored_file() -> vein.storage.Blob needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.storage.Error } {
+    vein.storage.store("notes.txt", "text/plain", std.bytes.of_str("notes"))?
+}
+
+/// `count` files as uploads store them.
+priv fn stored_test_files(count: u64) -> Vec<vein.storage.Blob> needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.storage.Error } {
+    let out: Vec<vein.storage.Blob> = []
+    for _ in 0..count { out.push(stored_file()?) }
+    out
+}
+
+/// A temporary file a crashed write left under `storage/`, as `vein.storage.Blobs.Disk` names it.
+priv const LEFT_TMP: str = "storage/ab/cd/abcdefghijklmnopqrstuvwxyz01.3.tmp"
+
+/// The database file the worker's test opens, in the test's in-memory file system.
+priv const SWEEP_TEST_DATABASE: str = "storage_sweep_test.sqlite3"
+
+test "an unattached file older than the grace period is removed by the nightly clean-up" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = stored_file()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert vein.storage.find(blob.id)? is .None
+    }
+}
+
+test "the bytes of an unattached file older than the grace period are removed" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = stored_file()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert !vein.storage.Blobs.exists(blob.key)?
+    }
+}
+
+test "an unattached file younger than the grace period is kept" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = stored_file()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_399))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert vein.storage.find(blob.id)? is .Some(_)
+    }
+}
+
+test "a file attached to a record is kept however old" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = stored_file()?
+        vein.storage.attach("posts", 1, "cover", blob)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401 * 30))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert vein.storage.find(blob.id)? is .Some(_)
+    }
+}
+
+test "a temporary file a crashed write left is removed once older than the grace period" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        std.sys.Fs.make_dir_all("storage/ab/cd")?
+        std.sys.Fs.write(LEFT_TMP, std.bytes.of_str("x"))?
+        std.sys.Fs.set_times(LEFT_TMP, .Omit, .At { value: std.sys.Clock.wall() })?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert !std.sys.Fs.exists(LEFT_TMP)?
+    }
+}
+
+// The walk: each call goes on after the last file the one before looked at, for at most the
+// rounds given, and stops when a call looked at fewer files than its batch.
+
+test "the walk goes past files it cannot remove to the ones after them" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory, SweepTestBlobs } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(5)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 2, 5).swept.removed == 3
+    }
+}
+
+test "the walk stops after its most rounds" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(5)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 2, 2).swept.removed == 4
+    }
+}
+
+test "a walk stopped by its most rounds says more files may be left" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(5)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 2, 2).more
+    }
+}
+
+test "a walk whose first call stops on three failures in a row says more files may be left" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory, SweepTestStuckBlobs } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(5)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 5, 5).more
+    }
+}
+
+test "a walk that looked at every file says none is left" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(3)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert !walk_unattached(sweep_grace(), 2, 5).more
+    }
+}
+
+test "the walk ends at the first call that looks at fewer files than its batch" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(3)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 2, 5).rounds == 2
+    }
+}
+
+// What the clean-up logs: its counts on the app's target, never a file's key or name.
+
+test "the clean-up logs its counts on the app's storage target" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), SweepTestLog, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_file()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert SweepTestLines.lines().contains("Level.Info __APP__.storage swept op=sweep_unattached removed=1 kept=0 failed=0 examined=1 rounds=1 more=false")
+    }
+}
+
+test "the clean-up logs the temporary files' counts on the app's storage target" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), SweepTestLog, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert SweepTestLines.lines().contains("Level.Info __APP__.storage swept op=sweep_disk_tmp removed=0 kept=0 failed=0 examined=0")
+    }
+}
+
+test "no record of the clean-up names a file's key or name" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), SweepTestLog, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory, SweepTestBlobs } {
+        let _ = vein.record.migrate(migrations())?
+        let files = stored_test_files(3)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        let named = SweepTestLines.lines().any { l => l.contains("notes.txt") || files.any { b => l.contains(b.key) } }
+        assert !named
+    }
+}
+
+test "a file whose bytes cannot be removed is counted failed in a warning" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), SweepTestLog, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory, SweepTestBlobs } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_file()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert SweepTestLines.lines().contains("Level.Warn __APP__.storage swept op=sweep_unattached removed=0 kept=0 failed=1 examined=1 rounds=1 more=false")
+    }
+}
+
+test "a walk that cannot read the stored files is logged with the failure's kind" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), SweepTestLog, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = sql"DROP TABLE vein_attachments".exec()?
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert SweepTestLines.lines().contains("Level.Warn __APP__.storage the clean-up of stored files stopped op=sweep_unattached error=database")
+    }
+}
+
+test "the temporary files are swept when the walk cannot read the stored files" {
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = sql"DROP TABLE vein_attachments".exec()?
+        std.sys.Fs.make_dir_all("storage/ab/cd")?
+        std.sys.Fs.write(LEFT_TMP, std.bytes.of_str("x"))?
+        std.sys.Fs.set_times(LEFT_TMP, .Omit, .At { value: std.sys.Clock.wall() })?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_storage(sweep_grace(), "storage", 500, 20)
+        assert !std.sys.Fs.exists(LEFT_TMP)?
+    }
+}
+
+// The settings it reads.
+
+test "the grace period is read in hours" {
+    assert hours_kept(Settings {}.sweep_grace_hours).ns == 86_400_000_000_000
+}
+
+test "a grace period under two hours stops the app at start" {
+    assert retention_issues(Settings { sweep_grace_hours: 1 }) == "storage.sweep_grace_hours: from 2 to 87600 hours"
+}
+
+test "a grace period of two hours is taken" {
+    assert retention_issues(Settings { sweep_grace_hours: 2 }) == ""
+}
+
+test "a grace period over ten years stops the app at start" {
+    assert retention_issues(Settings { sweep_grace_hours: 87_601 }) == "storage.sweep_grace_hours: from 2 to 87600 hours"
+}
+
+test "a live update is kept the hours the settings say" {
+    assert hours_kept(Settings { cable_retention_hours: 5 }.cable_retention_hours).ns == 18_000_000_000_000
+}
+
+test "a live-update retention of no hours stops the app at start" {
+    assert retention_issues(Settings { cable_retention_hours: 0 }) == "cable.retention_hours: from 1 to 87600 hours"
+}
+
+test "a live-update retention over ten years stops the app at start" {
+    assert retention_issues(Settings { cable_retention_hours: 87_601 }) == "cable.retention_hours: from 1 to 87600 hours"
+}
+
+__WORKER_TEST__
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (the SHA-256 of a turn
+/// count), so each file stored gets a key of its own.
+priv layer SweepTestKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        let out: Vec<u8> = []
+        let block: u64 = 0
+        while out.len() < n {
+            let seed = std.bytes.Bytes.new()
+            seed.push_u64_be(turn)
+            seed.push_u64_be(block)
+            for b in std.crypto.sha256(seed.view_of()) {
+                if out.len() < n { out.push(b) }
+            }
+            block += 1
+        }
+        out
+    }
+
+    ..
+}
+
+/// `Blobs`, except that the bytes of the first two files stored cannot be removed.
+priv layer SweepTestBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    let stuck: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn put(key: str, data: [u8], content_type: str) fails { vein.storage.Error } {
+        stuck.with_mutex { s =>
+            if s.len() < 2 { s.push(key.clone()) }
+        }
+        vein.storage.Blobs.put(key, data, content_type)?
+    }
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        let held: bool = stuck.with_mutex { s => s.contains(key) }
+        if held { fail .Io }
+        vein.storage.Blobs.remove(key)?
+    }
+
+    ..
+}
+
+/// `Blobs` whose every `remove` fails: each candidate counts failed.
+priv layer SweepTestStuckBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    fn remove(key: str) fails { vein.storage.Error } {
+        fail .Io
+    }
+
+    ..
+}
+
+/// What the tests read back from `SweepTestLog`.
+priv service SweepTestLines {
+    /// Every record so far, one line each: level, target, message and the fields.
+    fn lines() -> Vec<str>
+}
+
+/// A log that keeps every record as a line (`SweepTestLines`).
+priv layer SweepTestLog: std.Log, SweepTestLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+"#
+
+/// The worker's test of a SQLite app's clean-up: the job claimed from the queue and run by the
+/// arm `app/jobs.blood` holds for it, through `StorageSweeps.Live` on a database file in the
+/// test's in-memory file system.
+priv const SWEEP_WORKER_TEST_TEXT: str = r#"// The worker's side, as `jobs work` runs it: the job claimed from the queue and run by the arm
+// `app/jobs.blood` holds for it, written out here (`run_job` needs every service of
+// `AppServices`, which generators add to), through `StorageSweeps.Live` on a database file.
+
+test "the nightly job removes an old unattached file through the worker's own layer" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys,
+            sql.sqlite.Open(SWEEP_TEST_DATABASE, .{}), vein.storage.Blobs.Disk("storage"),
+            StorageSweeps.Live(SWEEP_TEST_DATABASE, sweep_grace()), vein.job.Queue.Db,
+        } {
+            let _ = vein.record.migrate(migrations())?
+            let blob = stored_file()?
+            std.sys.Clock.Test.advance(std.time.seconds(86_401))
+            let _ = vein.job.enqueue(Jobs.StorageSweep)?
+            let ran = vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .StorageSweep => StorageSweeps.sweep(),
+                    _ => {},
+                }
+            }?
+            assert ran
+            assert vein.storage.find(blob.id)? is .None
+        }
+    }
+}"#

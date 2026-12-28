@@ -258,8 +258,9 @@ pub fn route_mail(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)
 pub service Mailboxes {
     /// Routes the message `id` to its mailbox and settles it.
     fn deliver(id: i64) fails { vein.job.Error }
-    /// Deletes the settled messages past `mailbox.retention_days`, and logs how many, and how
-    /// many have waited more than an hour.
+    /// Settles as failed the messages nobody processed within `mailbox.retention_days`, deletes
+    /// the settled messages past it, and logs how many, and how many have waited more than an
+    /// hour (`sweep_mail`). It fails only when the app's database cannot be opened.
     fn sweep() fails { vein.job.Error }
 }
 
@@ -293,7 +294,7 @@ __MAIL_TASK_BODY__}
 priv fn mail_task(task: MailTask, mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } fails { vein.job.Error } {
     match task {
         .Deliver { id } => deliver_inbound(id, mail)?,
-        .Sweep => sweep_mail(mail)?,
+        .Sweep => sweep_mail(mail),
     }
 }
 
@@ -331,16 +332,48 @@ priv fn settled(id: i64, state: vein.mailbox.State) needs { sql.Db, std.sys.Cloc
     std.Log.log(.Info, "__APP__.mailbox", "settled", [.Str("op", "settle"), .Int("id", id), .Str("state", shown)])
 }
 
-/// Deletes the settled messages past their retention, outside any transaction (each message's
-/// row goes in a transaction of its own, before its bytes; one transaction around the sweep would
-/// bring back rows whose bytes are gone when it fails part way), and logs how many went (`count`)
-/// and how many have waited `pending` for more than an hour (`pending`; at `Warn` when any has:
-/// its job is failing, see `__APP__ jobs failed`).
-pub fn sweep_mail(mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } fails { vein.job.Error } {
-    let swept = vein.mailbox.sweep(mail) catch { e => fail mail_failure(e) }
-    let stuck = stuck_messages() catch { e => fail vein.job.Error.Database(e) }
-    let level: std.log.Level = if stuck > 0 { .Warn } else { .Info }
-    std.Log.log(level, "__APP__.mailbox", "swept", [.Str("op", "sweep"), .Uint("count", swept), .Uint("pending", stuck)])
+/// The nightly clean-up of inbound mail, outside any transaction. First the messages still
+/// `pending` past their retention (their job died) are settled `failed` (`expire_pending`, ruling
+/// L-pending-age), then the settled messages past their retention are deleted with their bytes
+/// (`sweep`: each message's row goes in a transaction of its own, before its bytes; one
+/// transaction around the sweep would bring back rows whose bytes are gone when it fails part
+/// way). Each step is logged with its count: `expired`, then `swept` with how many have waited
+/// `pending` for more than an hour (`pending`; at `Warn` when any has: its job is failing, see
+/// `__APP__ jobs failed`). A step that fails is logged at `Warn` with its kind and does not stop
+/// the next. It never fails: the next night is the retry (a purge may hold the database's write
+/// lock, so it is never tried again at once).
+pub fn sweep_mail(mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } {
+    match try vein.mailbox.expire_pending(mail) {
+        .Ok(n) => std.Log.log(.Info, "__APP__.mailbox", "expired", [.Str("op", "expire_pending"), .Uint("count", n)]),
+        .Err(e) => std.Log.log(.Warn, "__APP__.mailbox", "the unprocessed messages could not be settled", [.Str("op", "expire_pending"), .Str("error", mail_failure_kind(e))]),
+    }
+    match try vein.mailbox.sweep(mail) {
+        .Ok(swept) => {
+            let stuck: u64 = match try stuck_messages() {
+                .Ok(n) => n,
+                .Err(_) => {
+                    std.Log.log(.Warn, "__APP__.mailbox", "the messages pending could not be counted", [.Str("op", "pending"), .Str("error", "database")])
+                    0
+                },
+            }
+            let level: std.log.Level = if stuck > 0 { .Warn } else { .Info }
+            std.Log.log(level, "__APP__.mailbox", "swept", [.Str("op", "sweep"), .Uint("count", swept), .Uint("pending", stuck)])
+        },
+        .Err(e) => std.Log.log(.Warn, "__APP__.mailbox", "the sweep of settled messages stopped", [.Str("op", "sweep"), .Str("error", mail_failure_kind(e))]),
+    }
+}
+
+/// The kind of a mail failure, for the log: never anything of a message.
+priv fn mail_failure_kind(e: vein.mailbox.Error) -> str {
+    match e {
+        .Malformed(_) => "malformed",
+        .Storage(_) => "storage",
+        .Database(_) => "database",
+        .Unrouted => "unrouted",
+        .Unauthorized => "unauthorized",
+        .TooLarge => "too_large",
+        .NotFound => "not_found",
+    }
 }
 
 /// How many messages a row counts.
@@ -477,10 +510,19 @@ priv fn mailboxes_tests_text(app: str) -> str {
     out.push(relay_test("a message pending for less than an hour is not counted as stuck", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_599))\n        assert stuck_messages()? == 0\n"))
     out.push(relay_test("a message whose body does not parse settles failed", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let broken = \"From: ada@example.com\\r\\nMessage-ID: <broken@example.com>\\r\\nContent-Type: multipart/mixed; boundary=b\\r\\n\\r\\n--b\\r\\nContent-Type: text/plain\\r\\n\\r\\nno end\\r\\n\"\n        let _ = server.call(relay_post(broken))\n        let ids = queued_messages()?\n        for id in ids { deliver_inbound(id, mailbox_config())? }\n        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
     let retained = relay_provide(RelayLayers { clock: "Test", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
-    out.push(relay_test("the nightly sweep deletes settled messages past their retention", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())?\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
-    out.push("// The sweep runs outside a transaction: each message's row goes in its own, before its bytes,\n// so a sweep that fails part way keeps what it deleted (one transaction around it would bring\n// back rows whose bytes are gone).\n\n")
-    let failing = relay_provide(RelayLayers { clock: "Test", keys: ", RelayKeys", blobs: ", SweepBlobs", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
-    out.push(relay_test("a sweep that fails part way keeps the messages it deleted before", failing, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        let failed = (try sweep_mail(mailbox_config())).is_err()\n        assert failed\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    out.push(relay_test("the nightly sweep deletes settled messages past their retention", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    let unprocessed = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let ids = queued_messages()?\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n"
+    out.push(relay_test("a message nobody processed is settled failed by the nightly sweep past its retention", retained, "${unprocessed}        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
+    let retained_logged = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep logs how many unprocessed messages it settled failed", retained_logged, "${unprocessed.replace("let ids = queued_messages()?", "let _ = queued_messages()?")}        assert RelayLines.lines().contains(\"Level.Info $app.mailbox expired op=expire_pending count=1\")\n"))
+    out.push("// Each step of the nightly sweep is caught on its own: settling the unprocessed messages is an\n// update, which this database refuses (a trigger), and the settled message is still deleted.\n\n")
+    let two = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", keys: ", RelayKeys", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep deletes settled messages when settling the unprocessed ones fails", two, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        let ids = queued_messages()?\n        deliver_inbound(ids.get_cloned(0) ?? 0, mailbox_config())?\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        let _ = sql\"CREATE TRIGGER no_settling BEFORE UPDATE ON vein_inbound_messages BEGIN SELECT RAISE(ABORT, 'refused'); END\".exec()?\n        sweep_mail(mailbox_config())\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.len() == 1\n"))
+    out.push("// The sweep runs outside a transaction: each message's row goes in its own, before its bytes,\n// so a sweep that fails part way keeps what it deleted (one transaction around it would bring\n// back rows whose bytes are gone). It is logged, and the job does not fail: the next night is the\n// retry.\n\n")
+    let failing = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", keys: ", RelayKeys", blobs: ", SweepBlobs", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    let fails_part_way = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n"
+    out.push(relay_test("a sweep that fails part way keeps the messages it deleted before", failing, "${fails_part_way}        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    out.push(relay_test("a sweep that fails part way is logged as a warning with its kind", failing, "${fails_part_way}        assert RelayLines.lines().contains(\"Level.Warn $app.mailbox the sweep of settled messages stopped op=sweep error=storage\")\n"))
     out
 }
 

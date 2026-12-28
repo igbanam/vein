@@ -335,13 +335,112 @@ test "an api app's authentication writes the user and session models, both migra
         "app/controllers/authentication.blood",
         "app/controllers/sessions.blood",
         "app/controllers/authentication_tests.blood",
+        "app/session_trim.blood",
+        "app/session_trim_tests.blood",
     ]
 }
 
-test "an api app's authentication writes no password reset and no mail" {
-    let plan = api_auth_plan()
-    assert auth_inserts(plan, "app/jobs.blood", "// vein:jobs").is_empty()
-    assert auth_inserts(plan, "main.blood", "// vein:layers").is_empty()
+test "an api app's authentication writes no password reset" {
+    assert !auth_inserts(api_auth_plan(), "app/jobs.blood", "// vein:jobs").any { i => i.contains("PasswordReset") }
+}
+
+test "an api app's authentication writes no mail" {
+    assert !auth_inserts(api_auth_plan(), "main.blood", "// vein:layers").any { i => i.contains("MailDelivery") }
+}
+
+// The nightly trim of expired sessions (WP-43a-wire): an API app has a session table only once
+// `vein generate authentication` has run, so the trim is that generator's.
+
+test "an api app's authentication adds the nightly trim of expired sessions to the jobs" {
+    assert auth_inserts(api_auth_plan(), "app/jobs.blood", "// vein:jobs") == ["/// The nightly trim of expired sessions (`ExpiredSessions`, app/session_trim.blood).\nSessionTrim\n"]
+}
+
+test "an api app's authentication runs the trim through its service" {
+    assert auth_inserts(api_auth_plan(), "app/jobs.blood", "// vein:job-arms") == [".SessionTrim => ExpiredSessions.trim(),\n"]
+}
+
+test "an api app's authentication adds the trim's service to the app's services" {
+    assert auth_inserts(api_auth_plan(), "main.blood", "// vein:services") == ["ExpiredSessions,\n"]
+}
+
+test "an api app's authentication provides the trim with the app's database" {
+    assert auth_inserts(api_auth_plan(), "main.blood", "// vein:layers") == ["// The nightly trim of expired sessions (app/session_trim.blood).\nExpiredSessions.Live(settings.database.clone()),\n"]
+}
+
+test "an api app's authentication schedules the trim nightly at a quarter past four" {
+    assert auth_inserts(api_auth_plan(), "config/recurring.toml", "# vein:recurring") == ["# The nightly trim of expired sessions (app/session_trim.blood).\n[[task]]\nname = \"session_trim\"\ncron = \"15 4 * * *\"\njob = \"SessionTrim\"\n\n"]
+}
+
+test "the trim's recurring task is an optional edit, for an api app made before 0.6.0" {
+    assert api_auth_plan().edits.any { e => e.path == "config/recurring.toml" && e.optional }
+}
+
+test "the trim's other edits are not optional" {
+    let optional: Vec<str> = [e.path.clone() for e in api_auth_plan().edits if e.optional && e.anchor != "// vein:models"]
+    assert optional == ["config/recurring.toml"]
+}
+
+test "a full app's authentication adds no session trim" {
+    assert !full_auth_plan().edits.any { e => e.insert.contains("SessionTrim") }
+}
+
+test "a full app's authentication writes no session trim" {
+    assert auth_text_of(full_auth_plan(), "app/session_trim.blood") == ""
+}
+
+test "the trim deletes the sessions whose tokens no longer work" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim.blood").contains("sql\"DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE created_at <= $$cutoff ORDER BY id LIMIT $$batch)\".exec()")
+}
+
+test "the trim's cutoff is the token's lifetime ago" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim.blood").contains("let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, TOKEN_SECONDS * 1_000_000_000)")
+}
+
+test "the trim deletes a thousand sessions a statement" {
+    assert lines_equal(auth_text_of(api_auth_plan(), "app/session_trim.blood"), "priv const TRIM_BATCH: i64 = 1_000") == 1
+}
+
+test "the trim runs at most a hundred statements a night" {
+    assert lines_equal(auth_text_of(api_auth_plan(), "app/session_trim.blood"), "priv const MOST_TRIM_BATCHES: u64 = 100") == 1
+}
+
+test "the trim opens no transaction" {
+    let text = auth_text_of(api_auth_plan(), "app/session_trim.blood")
+    assert !text.contains("tx_write") && !text.contains("InTx")
+}
+
+test "the trim logs on the app's sessions target" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim.blood").contains("std.Log.log(level, \"blogapi.sessions\", \"trimmed\", [.Str(\"op\", \"trim\"), .Uint(\"count\", deleted), .Uint(\"batches\", made), .Bool(\"more\", more)])")
+}
+
+test "a sqlite api app's trim opens the app's database file itself" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim.blood").contains("provide { sql.sqlite.Open(database, .{}) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }")
+}
+
+test "a postgresql api app's trim opens a pool on the app's database itself" {
+    let plan = authentication("blogapi", AUTH_VERSION, true, .Postgresql) ?? plan_empty()
+    assert auth_text_of(plan, "app/session_trim.blood").contains("provide { sql.pg.Pooled(pool) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }")
+}
+
+test "a sqlite api app's trim tests run the worker's own layer" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim_tests.blood").contains("ExpiredSessions.Live(TRIM_TEST_DATABASE)")
+}
+
+test "a postgresql api app's trim tests say the worker's layer is proved by running the app" {
+    let plan = authentication("blogapi", AUTH_VERSION, true, .Postgresql) ?? plan_empty()
+    assert auth_text_of(plan, "app/session_trim_tests.blood").contains("\n// The worker's path through `ExpiredSessions.Live` needs the app's PostgreSQL server: it is proved by running the app.\n")
+}
+
+test "a live session is held by the trim's tests to survive" {
+    assert auth_text_of(api_auth_plan(), "app/session_trim_tests.blood").contains("test \"a session whose token still works survives the nightly trim\" {")
+}
+
+test "an api app's sessions are indexed by when they were given, for the trim" {
+    assert auth_text_of(api_auth_plan(), "db/migrate/20261226120001_create_sessions.blood").contains(".add_index(\"sessions\", [\"created_at\"])")
+}
+
+test "an api app's authentication says expired sessions are trimmed nightly" {
+    assert api_auth_plan().notes.contains("`jobs schedule` trims the sessions whose tokens no longer work every night (config/recurring.toml, session_trim); in an app made before 0.6.0 add the task the skip line shows")
 }
 
 test "an api session stores the sha-256 of a 32-byte token, never the token" {
