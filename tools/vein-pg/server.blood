@@ -6,6 +6,8 @@ namespace vein_pg
 pub struct Ctx {
     pub url: std.Redacted<str>
     pub schema: str
+    /// `--container`, for the checks that stop and start the server.
+    pub container: Option<str>
 }
 
 /// The password in `url` as written and percent-decoded (each once; none when it has none or
@@ -124,15 +126,29 @@ priv fn admin(url: std.Redacted<str>, statement: sql.Query) needs { std.sys.Net,
     }
 }
 
-/// Creates the schema of `check` (dropping a stale one first), runs the check in it, and drops it
-/// again whether the check passed or failed.
-pub fn run_in_schema(check: Check, url: std.Redacted<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl, std.Log } fails { Error } {
+/// Creates the schema of `check` (dropping a stale one first, and its `_copy` and `_fresh`
+/// companions), runs the check in it, and drops them again whether the check passed or failed;
+/// what the check measured. A check that needs `--container` without one is `Skipped` before
+/// anything is made.
+pub fn run_in_schema(check: Check, url: std.Redacted<str>, container: Option<str>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl, std.sys.Process, std.sys.Env, std.Log } fails { Error } {
+    if needs_container(check) && container.is_none() {
+        fail .Skipped { why: "needs --container <name of the server's container>" }
+    }
     let schema = schema_of(check_name(check))
+    drop_schemas(url, schema)?
     let id = sql.ident(schema)
-    admin(url, sql"DROP SCHEMA IF EXISTS $id CASCADE")?
     admin(url, sql"CREATE SCHEMA $id")?
-    let outcome = try run_check(check, Ctx { url: std.Redacted.new(url.expose().to_owned()), schema: schema.clone() })
-    let dropped = try admin(url, sql"DROP SCHEMA IF EXISTS $id CASCADE")
-    outcome?
+    let outcome = try run_check(check, Ctx { url: std.Redacted.new(url.expose().to_owned()), schema: schema.clone(), container: container.clone() })
+    let dropped = try drop_schemas(url, schema)
+    let note = outcome?
     dropped?
+    note
+}
+
+/// Drops `schema` and the two companions a check may make beside it.
+priv fn drop_schemas(url: std.Redacted<str>, schema: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    for name in [schema.clone(), "${schema}_copy", "${schema}_fresh"] {
+        let id = sql.ident(name)
+        admin(url, sql"DROP SCHEMA IF EXISTS $id CASCADE")?
+    }
 }

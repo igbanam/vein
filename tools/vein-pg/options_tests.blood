@@ -1,13 +1,16 @@
 namespace vein_pg
 
+/// What `parse_args` answers for a line it should accept, or empty options when it refuses.
+priv fn parsed(args: Vec<str>) -> Options {
+    parse_args(args) catch { _ => Options { url: .None, only: ["refused"], list: false, container: .None } }
+}
+
 test "no arguments ask for nothing and name no server" {
-    let o = parse_args([]) catch { _ => Options { url: .Some(std.Redacted.new("x")), only: [], list: true } }
-    assert o.url is .None
+    assert parsed([]).url is .None
 }
 
 test "--url keeps the url it is given" {
-    let o = parse_args(["--url", "postgres://u:pw@127.0.0.1:5449/postgres"]) catch { _ => Options { url: .None, only: [], list: false } }
-    let got = match o.url {
+    let got = match parsed(["--url", "postgres://u:pw@127.0.0.1:5449/postgres"]).url {
         .Some(u) => u.expose().to_owned(),
         .None => "",
     }
@@ -15,13 +18,15 @@ test "--url keeps the url it is given" {
 }
 
 test "-k may be given more than once" {
-    let o = parse_args(["-k", "job", "-k", "cable"]) catch { _ => Options { url: .None, only: [], list: false } }
-    assert o.only == ["job", "cable"]
+    assert parsed(["-k", "job", "-k", "cable"]).only == ["job", "cable"]
 }
 
 test "--list asks for the names only" {
-    let o = parse_args(["--list"]) catch { _ => Options { url: .None, only: [], list: false } }
-    assert o.list
+    assert parsed(["--list"]).list
+}
+
+test "--container names the server's container" {
+    assert parsed(["--container", "vein-w4-pg19"]).container == .Some("vein-w4-pg19")
 }
 
 test "an unknown argument is a usage error" {
@@ -40,9 +45,13 @@ test "--url given twice is a usage error" {
     assert (try parse_args(["--url", "postgres://a@h/d", "--url", "postgres://b@h/d"])).is_err()
 }
 
+test "--container given twice is a usage error" {
+    assert (try parse_args(["--container", "a", "--container", "b"])).is_err()
+}
+
 test "a usage error does not repeat the url's password" {
     let message = match try parse_args(["--url", "postgres://u:sekrit@h/d", "--url", "postgres://u:sekrit@h/d"]) {
-        .Err(.Usage { message }) => message,
+        .Err(e) => message_of(e),
         _ => "",
     }
     assert !message.contains("sekrit")
@@ -61,25 +70,38 @@ test "a check whose name contains no -k text does not run" {
 }
 
 test "a passing check prints ok and its name" {
-    assert result_line("server.select_one", .None, ["pw"]) == "ok   server.select_one"
+    assert result_line("server.select_one", .Passed { note: "" }, ["pw"]) == "ok   server.select_one"
+}
+
+test "a passing check that measured something prints it after its name" {
+    assert result_line("cable.pg_notify", .Passed { note: "read 3 ms after" }, []) == "ok   cable.pg_notify: read 3 ms after"
 }
 
 test "a failing check prints FAIL, its name and why" {
-    assert result_line("server.select_one", .Some("refused"), ["pw"]) == "FAIL server.select_one: refused"
+    assert result_line("server.select_one", .Failed { why: "refused" }, ["pw"]) == "FAIL server.select_one: refused"
+}
+
+test "a skipped check prints skip, its name and why" {
+    assert result_line("cable.pg_server_restart", .Skipped { why: "needs --container" }, []) == "skip cable.pg_server_restart: needs --container"
 }
 
 test "a failing check's message never shows the password" {
-    let line = result_line("server.version", .Some("could not open postgres://u:hunter2@h/d"), ["hunter2"])
+    let line = result_line("server.version", .Failed { why: "could not open postgres://u:hunter2@h/d" }, ["hunter2"])
     assert !line.contains("hunter2")
 }
 
 test "a failing check's message marks where the password was" {
-    let line = result_line("server.version", .Some("u:hunter2@h"), ["hunter2"])
+    let line = result_line("server.version", .Failed { why: "u:hunter2@h" }, ["hunter2"])
     assert line.contains("u:<password>@h")
 }
 
+test "a passing check's note never shows the password" {
+    let line = result_line("n", .Passed { note: "hunter2" }, ["hunter2"])
+    assert line == "ok   n: <password>"
+}
+
 test "a failing check's message hides the password as written and decoded" {
-    let line = result_line("n", .Some("a%40b and a@b"), passwords_of("postgres://u:a%40b@h/d"))
+    let line = result_line("n", .Failed { why: "a%40b and a@b" }, passwords_of("postgres://u:a%40b@h/d"))
     assert line == "FAIL n: <password> and <password>"
 }
 
@@ -117,19 +139,26 @@ test "every check's name is a group and a part" {
     }
 }
 
+test "only the restart check needs the server's container" {
+    let needing: Vec<str> = []
+    for c in all_checks() {
+        if needs_container(c) { needing.push(check_name(c)) }
+    }
+    assert needing == ["cable.pg_server_restart"]
+}
+
 test "an empty password hides nothing" {
     assert hide("abc", "") == "abc"
 }
 
 test "a failing check's message is cut to its limit" {
     let long = "x".repeat(MESSAGE_MAX + 50)
-    let line = result_line("n", .Some(long), [])
+    let line = result_line("n", .Failed { why: long }, [])
     assert line.len() == "FAIL n: ".len() + MESSAGE_MAX
 }
 
 test "a failing check's message stays on one line" {
-    let line = result_line("n", .Some("a\nb"), [])
-    assert line == "FAIL n: a?b"
+    assert result_line("n", .Failed { why: "a\nb" }, []) == "FAIL n: a?b"
 }
 
 test "the major version is the digits server_version starts with" {
@@ -153,5 +182,17 @@ test "a version of endless digits reads as zero, not a trap" {
 }
 
 test "the summary names the server's version" {
-    assert summary_line(3, 4, "15.20") == "3 of 4 checks passed on PostgreSQL 15.20"
+    assert summary_line(3, 4, 0, "15.20") == "3 of 4 checks passed on PostgreSQL 15.20"
+}
+
+test "the summary counts the skipped checks" {
+    assert summary_line(3, 3, 1, "19.0") == "3 of 3 checks passed (1 skipped) on PostgreSQL 19.0"
+}
+
+test "a child process gets no master key" {
+    assert !passed_to_child("BLOG_MASTER_KEY")
+}
+
+test "a child process gets an ordinary variable" {
+    assert passed_to_child("PATH")
 }

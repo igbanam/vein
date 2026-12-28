@@ -29,6 +29,9 @@ pub struct Options {
     pub only: Vec<str>
     /// `--list`: print the checks' names and run nothing.
     pub list: bool
+    /// `--container <name>`: the Docker container the server runs in, for the checks that stop
+    /// and start it; without it those checks are skipped.
+    pub container: Option<str>
 }
 
 /// What can go wrong in `vein_pg`.
@@ -37,12 +40,15 @@ pub enum Error {
     Usage { message: str }
     /// A check found something other than what it expected; `message` never holds the password.
     Failed { message: str }
+    /// A check did not run: the command line did not give what it needs.
+    Skipped { why: str }
 }
 
-/// Reads `args` (without the program name): `--url <url>`, `-k <text>` (repeatable) and
-/// `--list`. Anything else is a usage error. `--url` given twice is a usage error.
+/// Reads `args` (without the program name): `--url <url>`, `-k <text>` (repeatable),
+/// `--container <name>` and `--list`. Anything else is a usage error, and so is `--url` or
+/// `--container` given twice.
 pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
-    let out = Options { url: .None, only: [], list: false }
+    let out = Options { url: .None, only: [], list: false, container: .None }
     let i: u64 = 0
     while i < args.len() {
         let a = args.get_cloned(i) ?? ""
@@ -51,8 +57,8 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
             out.list = true
             continue
         }
-        if a != "--url" && a != "-k" {
-            fail .Usage { message: "unknown argument `${printable(a)}`; use --url <postgres url>, -k <name> or --list" }
+        if a != "--url" && a != "-k" && a != "--container" {
+            fail .Usage { message: "unknown argument `${printable(a)}`; use --url <postgres url>, -k <name>, --container <name> or --list" }
         }
         let value = args.get_cloned(i) ?? ""
         i += 1
@@ -61,6 +67,11 @@ pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
         }
         if a == "-k" {
             out.only.push(value)
+        } else if a == "--container" {
+            if out.container is .Some(_) {
+                fail .Usage { message: "--container is given twice" }
+            }
+            out.container = .Some(value)
         } else {
             if out.url is .Some(_) {
                 fail .Usage { message: "--url is given twice" }
@@ -85,20 +96,31 @@ pub fn selected(name: str, only: [str]) -> bool {
     false
 }
 
-/// The line a check's result prints: `ok   <name>` or `FAIL <name>: <message>`, the message with
-/// every occurrence of each of `secrets` replaced by `<password>`, then cut to `MESSAGE_MAX`
-/// bytes and made printable. An empty secret hides nothing.
-pub fn result_line(name: str, failure: Option<str>, secrets: [str]) -> str {
-    match failure {
-        .None => "ok   $name",
-        .Some(m) => {
-            let text = m.clone()
-            for s in secrets {
-                text = hide(text, s)
-            }
-            "FAIL $name: ${printable(cut(text, MESSAGE_MAX))}"
-        },
+/// What a check came to: passed, with what it measured (`""` for nothing); failed, and why; or
+/// not run, and why (a check that needs something the command line did not give).
+pub enum Outcome {
+    Passed { note: str }
+    Failed { why: str }
+    Skipped { why: str }
+}
+
+/// The line a check's result prints: `ok   <name>` (with `: <note>` when it measured
+/// something), `FAIL <name>: <message>` or `skip <name>: <why>`. Every text has every occurrence
+/// of each of `secrets` replaced by `<password>`, then is cut to `MESSAGE_MAX` bytes and made
+/// printable. An empty secret hides nothing.
+pub fn result_line(name: str, outcome: Outcome, secrets: [str]) -> str {
+    let (word, text) = match outcome {
+        .Passed { note } => ("ok  ", note.clone()),
+        .Failed { why } => ("FAIL", why.clone()),
+        .Skipped { why } => ("skip", why.clone()),
     }
+    for s in secrets {
+        text = hide(text, s)
+    }
+    if text.is_empty() {
+        return "$word $name"
+    }
+    "$word $name: ${printable(cut(text, MESSAGE_MAX))}"
 }
 
 /// `text` with every occurrence of `secret` replaced by `<password>`; `text` itself when `secret`
@@ -147,9 +169,11 @@ pub fn printable(text: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// The summary line after the results: how many passed, out of how many ran, and the server.
-pub fn summary_line(passed: u64, ran: u64, version: str) -> str {
-    "$passed of $ran checks passed on PostgreSQL ${printable(version)}"
+/// The summary line after the results: how many passed, out of how many ran, how many were
+/// skipped (when any), and the server.
+pub fn summary_line(passed: u64, ran: u64, skipped: u64, version: str) -> str {
+    let more = if skipped > 0 { " ($skipped skipped)" } else { "" }
+    "$passed of $ran checks passed$more on PostgreSQL ${printable(version)}"
 }
 
 /// The major version in `server_version` text (`19.0 (Debian ...)`, `15.20`, `16beta1`): the
