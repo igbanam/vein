@@ -739,6 +739,11 @@ Ready to file.
   on (a `TooLarge` check on a PNG source's size before decoding, or what upstream gives). The
   sites that say so: the files page, the known limits of `plans/wp/release-notes-0.5.0.md`,
   `plans/wp/browser-checks-0.5.0.md` (finding 1).
+- Wave 4 (Task 7's minor 34, audit B triage 34): the 16 MiB check Vein then put before decoding
+  (W4-38, W4-41) is conservative, not the limit itself: Blood's own 17.8 MB PNG decodes on 0.0.25.
+  The files that failed were `ffmpeg`'s, with many `IDAT` chunks, so the limit seems to follow
+  how the image data is chunked, not the file's size alone. The cause was not looked for
+  upstream; a PNG Vein refuses as `TooLarge` past 16 MiB might have decoded.
 
 ## A second `blood` workspace command in a later image layer fails with errno 18 (wave 3b, the Linux runs)
 
@@ -905,3 +910,21 @@ Ready to file.
 - Vein: `vein.storage`'s clean-up statements are written in the forms that run
   (`pkg/vein/storage/schema.blood`, `select_unattached_sql`, `delete_free_blob_sql`).
 - Ruling: 43b-sqlite-forms (`plans/wp/WP-43b.md`).
+
+## `blood build` refuses a `vein.job.work` call in a nested `provide` with `UseUninit` (wave 4, WP-43a-wire)
+
+Ready to file (a reduced reproduction outside Vein still to be made).
+
+- Blood 0.0.25, `blood build` (release); `blood check` and `blood test` accept the same code.
+- The message: `[lower] unsupported ownership: BIR ownership rule UseUninit`, at the
+  `vein.job.work` call inside `work_jobs`'s nested `provide` (the branch for a queue with its own
+  database) of a generated app's `main.blood`.
+- The shape that triggers it: a generated app with a mailer, authentication and a mailbox, plus
+  one more app-lifetime service (`StorageSweeps`, or a dummy service added by hand to the trunk's
+  own generator output) held across that nested `provide`. One service fewer builds.
+- Wanted: `blood build` accepts what `blood check` accepts, or `check` refuses it too with the
+  same message.
+- Vein: worked round by moving that branch into a function of its own, `work_beside(settings)`,
+  which builds (ruling 43aw-work-beside, `plans/wp/WP-43a-wire.md`). No repository gate builds a
+  generated app in release (`vein ci` runs `check` and `test`), so Task 6b's gate 8 builds the app
+  after every generator to catch a return.

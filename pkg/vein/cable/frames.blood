@@ -57,6 +57,15 @@ priv const MAX_CONTROL_PAYLOAD: u64 = 125
 /// `max_text_bytes` together (the text that reaches it is the last; the rest waits in `r.rx`), or
 /// at an incomplete frame (its bytes wait for the next read).
 priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64, max_text_bytes: u64) -> Vec<FrameEvent> {
+    let (out, _) = read_frames_within(mut r, max_message, max_texts, max_text_bytes, std.u64.MAX)
+    out
+}
+
+/// `read_frames` with a strict budget as well (ruling L-cable-budget): a frame that would end a
+/// text taking the texts of this call past `budget_bytes` is not read; it waits in `r.rx`, with
+/// the fragments before it, and the answer's `true` says so. A text over `max_message` is not
+/// held: it fails 1009 as before.
+priv fn read_frames_within(mut r: FrameReader, max_message: u64, max_texts: u64, max_text_bytes: u64, budget_bytes: u64) -> (Vec<FrameEvent>, bool) {
     let out: Vec<FrameEvent> = []
     let at: u64 = 0
     let texts: u64 = 0
@@ -70,13 +79,18 @@ priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64, max_te
             .Incomplete => break,
             .TooLarge { .. } => {
                 out.push(.Fail(CLOSE_TOO_BIG))
-                return finish_read(mut r, n, move out)
+                return (finish_read(mut r, n, move out), false)
             },
             .Malformed => {
                 out.push(.Fail(CLOSE_PROTOCOL_ERROR))
-                return finish_read(mut r, n, move out)
+                return (finish_read(mut r, n, move out), false)
             },
             .Frame { frame, consumed } => {
+                let ends = ended_text_bytes(r, frame)
+                if ends is .Some(size) && size <= max_message && text_bytes.saturating_add(size) > budget_bytes {
+                    r.rx.drop_front(at)
+                    return (out, true)
+                }
                 at = std.num.min(at.saturating_add(std.num.max(consumed, 1)), n)
                 let event = frame_event(mut r, frame, max_message)
                 match event {
@@ -87,11 +101,11 @@ priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64, max_te
                     },
                     .Some(.Close) => {
                         out.push(.Close)
-                        return finish_read(mut r, n, move out)
+                        return (finish_read(mut r, n, move out), false)
                     },
                     .Some(.Fail(code)) => {
                         out.push(.Fail(code))
-                        return finish_read(mut r, n, move out)
+                        return (finish_read(mut r, n, move out), false)
                     },
                     .Some(e) => out.push(e),
                     .None => {},
@@ -100,7 +114,17 @@ priv fn read_frames(mut r: FrameReader, max_message: u64, max_texts: u64, max_te
         }
     }
     r.rx.drop_front(at)
-    out
+    (out, false)
+}
+
+/// The bytes of the text `frame` would end, read before the frame is: a final masked text frame
+/// outside a fragmented message, or a final continuation inside one (what was put together
+/// first included); `None` for any other frame.
+priv fn ended_text_bytes(r: FrameReader, frame: http.WsFrame) -> Option<u64> {
+    if !frame.masked || !frame.fin { return .None }
+    if frame.opcode == http.WS_OPCODE_TEXT && !r.assembling { return .Some(frame.payload.len()) }
+    if frame.opcode == http.WS_OPCODE_CONTINUATION && r.assembling { return .Some(r.message.len().saturating_add(frame.payload.len())) }
+    .None
 }
 
 /// Drops the first `used` bytes of `r.rx` and answers `out`.

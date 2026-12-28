@@ -20,7 +20,7 @@ pub shareable service Zones {
 /// Answers `UTC` and refuses every other name.
 pub layer Zones.UtcOnly: Zones {
     fn load(name: str) -> time.TimeZone fails { Error } {
-        if name == "UTC" { time.TimeZone.utc() } else { fail .UnknownZone { name: name.clone() } }
+        if name == "UTC" { time.TimeZone.utc() } else { fail .UnknownZone { name: shown_name(name) } }
     }
 }
 
@@ -34,6 +34,8 @@ pub layer Zones.UtcOnly: Zones {
 /// file is touched. No zone folder is `DatabaseMissing`; a missing, unreadable, symlinked or
 /// malformed zone file (over 1 MiB, or not TZif) is `UnknownZone`. The first 64 zones loaded are
 /// kept for the life of the `provide`; past that a zone is loaded each time it is asked for.
+/// `UnknownZone` carries the name's first 64 bytes, control characters as spaces (C-4), as
+/// `Zones.UtcOnly`'s does.
 pub layer Zones.System: Zones needs { std.sys.Fs } {
     let kept: Shared<Mutex<Map<str, time.TimeZone>>> = Shared.new_mutex(Map.new())
 
@@ -42,7 +44,7 @@ pub layer Zones.System: Zones needs { std.sys.Fs } {
             return time.TimeZone.utc()
         }
         if !is_safe_zone_name(name) {
-            fail .UnknownZone { name: name.clone() }
+            fail .UnknownZone { name: shown_name(name) }
         }
         let known: Option<time.TimeZone> = kept.with_mutex { all => all.get_cloned(name) }
         if known is .Some(tz) {
@@ -61,6 +63,28 @@ pub layer Zones.System: Zones needs { std.sys.Fs } {
 /// How many zones `Zones.System` keeps.
 priv const MAX_KEPT_ZONES: u64 = 64
 
+/// The most bytes of a refused zone name an error or a log record shows.
+priv const SHOWN_NAME_BYTES: u64 = 64
+
+/// `name` as an error or a log record shows it (C-4): its first 64 bytes, cut on a character
+/// boundary, every control character (C0, DEL, C1) a space. A name comes from an app's user (a
+/// profile field, a `tz` parameter), so whole it could fill a log line per request.
+priv fn shown_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        let control = c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+        let width = if control { 1 } else { char_bytes(c) }
+        if out.len().saturating_add(width) > SHOWN_NAME_BYTES { break }
+        if control { out.push_byte(' ') } else { let _ = out.push_scalar(c) }
+    }
+    out.into_str_lossy()
+}
+
+/// The UTF-8 length of the character `c`.
+priv fn char_bytes(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
 /// Whether `name` stays inside the zone folder: `time.is_valid_zone_name`, and no `..` and no
 /// leading `/` anywhere, checked here as well so the guard does not rest on one upstream check.
 priv fn is_safe_zone_name(name: str) -> bool {
@@ -73,7 +97,7 @@ priv fn load_from_folder(name: str) -> time.TimeZone needs { std.sys.Fs } fails 
         fail .DatabaseMissing
     }
     time.load_system(name) catch {
-        time.TzError { .. } => fail .UnknownZone { name: name.clone() },
-        std.sys.IoError { .. } => fail .UnknownZone { name: name.clone() },
+        time.TzError { .. } => fail .UnknownZone { name: shown_name(name) },
+        std.sys.IoError { .. } => fail .UnknownZone { name: shown_name(name) },
     }
 }

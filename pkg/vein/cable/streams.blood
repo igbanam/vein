@@ -24,7 +24,9 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 
 /// The outcome for a stream route: an SSE stream subscribed in `http.SseHub` under the topic the
 /// signed stream name carries, and recorded in `Listeners`. A bad token answers 404 and
-/// subscribes nothing (ruling W3-5). `None` for any other route.
+/// subscribes nothing (ruling W3-5), and so does a well-signed name that begins with
+/// `CHANNEL_TOPIC_PREFIX`: a channel's topic is not an event stream (ruling L-topic-split).
+/// `None` for any other route.
 ///
 /// The token is the query's first `s` (at most 4 KiB). A `Last-Event-ID` that is a `u64` asks to
 /// resume after that cursor; any other value is ignored. A registry or hub at its limit answers
@@ -39,6 +41,10 @@ pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
         return .Some(refused(404))
     }
     let .Some(name) = stream_name_of(token) else {
+        return .Some(refused(404))
+    }
+    // A channel's topic is never an event stream (ruling L-topic-split): refused as a bad token.
+    if name.starts_with(CHANNEL_TOPIC_PREFIX) {
         return .Some(refused(404))
     }
     let after = resume_cursor(req)
@@ -97,8 +103,14 @@ priv fn begin_tick(mut c: Cursors) {
 /// `PubSub.head` calls and outside a back-off: `None` when it is not asked this tick or fails. A
 /// failure logs `Warn` and backs the topic off 2 ticks, doubling up to 64; a success clears it.
 priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, std.Log } {
+    first_cursor_of(mut c, topic, topic)
+}
+
+/// `first_cursor` for `topic`, its back-off kept under `key` (the socket side keeps its cursors
+/// by stream name and reads the stream's channel topic).
+priv fn first_cursor_of(mut c: Cursors, key: str, topic: str) -> Option<u64> needs { PubSub, std.Log } {
     if c.heads_left == 0 { return .None }
-    let backoff: u64 = match c.retry.get_view(topic) {
+    let backoff: u64 = match c.retry.get_view(key) {
         .Some(r) => {
             if r.0 > c.tick { return .None }
             r.1
@@ -108,14 +120,14 @@ priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, 
     c.heads_left -= 1
     match try PubSub.head(topic) {
         .Ok(h) => {
-            let _ = c.retry.remove(topic)
+            let _ = c.retry.remove(key)
             .Some(h)
         },
         .Err(_) => {
             warn_failure("head", topic)
             let wait = if backoff == 0 { 2 } else { std.num.min<u64>(std.u64.saturating_mul(backoff, 2), HEAD_BACKOFF_MAX) }
-            let _ = c.retry.remove(topic)
-            c.retry.insert(topic.clone(), (std.u64.saturating_add(c.tick, wait), wait))
+            let _ = c.retry.remove(key)
+            c.retry.insert(key.clone(), (std.u64.saturating_add(c.tick, wait), wait))
             .None
         },
     }
@@ -158,9 +170,12 @@ priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, 
 /// Event ids: every frame carries its own message's cursor, so a client that drops anywhere in a
 /// batch resumes right after the last message it received.
 ///
-/// Topics: the event streams and the WebSocket channels share `PubSub`'s one topic namespace; a
-/// channel's stream and a page's event stream with the same name see each other's messages
-/// (sockets skip what is not a JSON object). Name them apart on purpose (contracts 20).
+/// Topics (ruling L-topic-split): an event stream reads the topic of its own name; a WebSocket
+/// channel's stream travels on `CHANNEL_TOPIC_PREFIX + stream`, a name no event stream may have
+/// (`answer` refuses it). So a channel's `Broadcast` never reaches a page, and nothing published
+/// here reaches a socket. Catch-up from `Last-Event-ID` reaches at most what the store keeps of
+/// a topic: its newest 1,000 messages within the retention period (`PubSub.Memory`,
+/// `PubSub.Db`, `vein.cable.pg.PubSub`, `vein.cable.redis.PubSub`).
 ///
 /// A `PubSub` failure logs `Warn` on `vein.cable` (`op`, `topic`) and the pump goes on with the
 /// next topic. One `Debug` record per topic that got messages (`op: "deliver"`, `topic`, `count`).

@@ -1,0 +1,88 @@
+namespace vein.job
+
+// The outbox's stored options are read back from the database as untrusted text (C-5, C-7):
+// any text reads as options or as the defaults, never a trap, and never above what the job
+// columns hold; and what `options_encode` writes reads back the same.
+
+/// The most an int4 column holds: `max_attempts` and the concurrency limit are clamped to it.
+priv const INT4_MAX: u32 = 2_147_483_647
+
+/// Options drawn from the tape, every number within what `vein.job.enqueue` accepts.
+priv fn drawn_options(mut t: std.Tape) -> Options {
+    let run_at: Option<std.time.Timestamp> = if t.pick(2) == 0 { .None } else { .Some(std.time.Timestamp { ns: t.uint_span(0, 4_000_000_000_000_000_000).to_i64() }) }
+    let key: Option<str> = if t.pick(2) == 0 { .None } else { .Some(t.utf8(20)) }
+    let concurrency: Option<Concurrency> = if t.pick(2) == 0 { .None } else { .Some(Concurrency { key: t.utf8(10), limit: t.uint_span(1, 2_147_483_647).to_u32() }) }
+    Options { queue: t.ascii(10), priority: t.uint_span(0, 200).to_i32() - 100, run_at, key, max_attempts: t.uint_span(1, 2_147_483_647).to_u32(), concurrency }
+}
+
+/// Whether `a` and `b` hold the same options.
+priv fn same_options(a: Options, b: Options) -> bool {
+    let runs = match (a.run_at, b.run_at) {
+        (.Some(x), .Some(y)) => x.ns == y.ns,
+        (.None, .None) => true,
+        _ => false,
+    }
+    let limits = match (a.concurrency, b.concurrency) {
+        (.Some(x), .Some(y)) => x.key == y.key && x.limit == y.limit,
+        (.None, .None) => true,
+        _ => false,
+    }
+    a.queue == b.queue && a.priority == b.priority && runs && a.key == b.key && a.max_attempts == b.max_attempts && limits
+}
+
+test "fuzz: any stored options text reads as options or as the defaults" (seed: u64, mut t: std.Tape) {
+    let text = if t.pick(2) == 0 { options_encode(drawn_options(mut t)) } else { t.utf8(120) }
+    let cut = text.floor_char_boundary(t.uint_span(0, text.len()))
+    let read = options_decode(text[0..cut].clone())
+    assert read.max_attempts <= INT4_MAX
+    if read.concurrency is .Some(c) {
+        assert c.limit <= INT4_MAX
+    }
+}
+
+test "fuzz: options read back as they were written" (seed: u64, mut t: std.Tape) {
+    let o = drawn_options(mut t)
+    assert same_options(options_decode(options_encode(o)), o)
+}
+
+// -- The clamp (C-7) --------------------------------------------------------------------------
+
+/// Stored options with `max_attempts` and the concurrency limit as written.
+priv fn stored_with(max_attempts: str, limit: str) -> str {
+    "{\"queue\":\"default\",\"priority\":0,\"run_at\":null,\"key\":null,\"max_attempts\":$max_attempts,\"concurrency_key\":\"k\",\"concurrency_limit\":$limit}"
+}
+
+test "stored max_attempts above an int4 read as 2,147,483,647" {
+    assert options_decode(stored_with("4000000000", "1")).max_attempts == INT4_MAX
+}
+
+test "a stored concurrency limit above an int4 reads as 2,147,483,647" {
+    assert (options_decode(stored_with("3", "4000000000")).concurrency.map { move c => c.limit } ?? 0) == INT4_MAX
+}
+
+test "stored max_attempts within an int4 read as written" {
+    assert options_decode(stored_with("7", "1")).max_attempts == 7
+}
+
+test "a row holding max_attempts of 4000000000 is pushed with 2,147,483,647 and the rows behind it move" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Queue.Db } {
+        sql.exec_script(schema_sql(.Sqlite))?
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(schema_sql(.Sqlite))?
+            let options = stored_with("4000000000", "1")
+            let _ = sql"INSERT INTO vein_job_outbox (payload, options, created_at) VALUES ('{\"A\":1}', $options, 0)".exec()?
+            provide { Queue.Outbox } {
+                Queue.push(Envelope { payload: "{\"B\":2}", options: Options {} })?
+            }
+            let ids: Vec<i64> = []
+            for row in outbox_take(100)? {
+                let _ = Queue.push(row.envelope.clone())?
+                ids.push(row.id)
+            }
+            outbox_done(ids)?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM vein_job_outbox", [])? == 0
+        }
+        assert sql.scalar<i64>("SELECT max_attempts FROM vein_jobs WHERE payload = '{\"A\":1}'", [])? == 2_147_483_647
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM vein_jobs", [])? == 2
+    }
+}
