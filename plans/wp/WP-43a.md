@@ -49,3 +49,20 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   conservative (it refuses some PNGs that would decode). A PNG followed by any trailing zero
   bytes never decodes (100 bytes to 16 MiB tried). The tests use those facts: the 17 MiB one
   would decode, so its `TooLarge` proves the check runs first.
+
+### Step 4 (the request record's `route`)
+
+- Evidence (`blood show http.RequestMeta`, 0.0.25): `RequestMeta` carries `route_id: u32`, not
+  a pattern; `http.Request.route_pattern(req) -> Option<view str>` exists, and `http.dispatch`
+  writes `req.pattern` when it matches. But a Vein app's root router registers only
+  `catch_all` (`/` and `/*path`); the app's own routes are matched by `http.dispatch(router,
+  mut req)` inside the generated `Site.Web`, after `Visit.open_within` has read the request,
+  and `finish(visit, reply, config)` takes no request. So the matched pattern never reaches
+  `finish`, and early replies have none.
+- Ruling 43a-route: the `route` field leaves `vein.web.request` records (both `finish` and
+  `finish_early`); the fields are `method`, `path`, `status`, `duration_ms`, `request_id`,
+  `params` — why: the brief's "else the field is dropped"; carrying the pattern needs a new seam
+  (for example `Visit.matched(req)` called after `http.dispatch` in the generated `Site.Web`, or
+  `finish` taking the pattern), which no ruling grants — cost if wrong: a log reader that keyed on
+  `route` (always `""`) loses an empty field; adding the seam later puts it back with a value.
+  `vein.error`'s `route` (the logged path, `vein.web.record`) is unchanged.
