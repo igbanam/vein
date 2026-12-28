@@ -4,28 +4,157 @@ namespace vein.richtext
 // An embed in stored markup is `<vein-embed ref="R"></vein-embed>`, where `R` is the blob's id
 // signed under the purpose `vein.richtext.embed`, with no expiry. A leaked reference lets its
 // holder embed that blob in content they may write; it gives no access to the bytes.
+//
+// Reading the embeds of a body has three limits, so that neither a writer nor a body edited by
+// hand can make `write`, `render` or `to_text` work without bound:
+//
+// - a reference longer than 512 bytes is not looked at (one Vein signs is about 80);
+// - only the first 1,024 different references of a body are checked against the keys;
+// - only the first 64 different references that verify are looked up, one statement each.
+//
+// The same reference written many times is one reference: it is checked and looked up once.
+
+/// The purpose embed references are signed for.
+priv const EMBED_PURPOSE: str = "vein.richtext.embed"
+
+/// The element that embeds a stored file, and the attribute that holds its reference.
+priv const EMBED_TAG: str = "vein-embed"
+priv const EMBED_ATTR: str = "ref"
+
+/// The most embedded files one content keeps (W4-21), which is also the most blob rows one
+/// `write`, `render` or `to_text` reads.
+priv const MAX_EMBEDS: u64 = 64
+
+/// The longest reference text that is checked.
+priv const MAX_REF_BYTES: u64 = 512
+
+/// The most different references of one body that are checked against the keys.
+priv const MAX_CHECKED_REFS: u64 = 1_024
+
+/// The most digits of a blob id: `9223372036854775807` has nineteen.
+priv const MAX_ID_DIGITS: u64 = 19
 
 /// What stored rich text may hold: `vein.dom.Policy.basic()` plus the tags `figure`, `figcaption`
 /// and `vein-embed` and the attribute `ref`. `class` and `id` stay out (W1-16); an app that wants
 /// them passes its own policy to `write_with`.
-// pending: WP-41
 pub fn policy() -> vein.dom.Policy {
-    assert false
-    vein.dom.Policy.strict()
+    let p = vein.dom.Policy.basic()
+    p.tags.push("figure")
+    p.tags.push("figcaption")
+    p.tags.push(EMBED_TAG.clone())
+    p.attrs.push(EMBED_ATTR.clone())
+    p
 }
 
 /// The reference that embeds `blob`: `vein.crypto.sign("vein.richtext.embed", <the blob's id as
-/// decimal text>)`, with no expiry.
-// pending: WP-41
+/// decimal text>)`, with no expiry. Its text is URL-safe base64 and dots (`[A-Za-z0-9._-]`),
+/// about 80 bytes. A reference that could not be signed (never for a payload this small) is
+/// `""`, which embeds nothing.
 pub fn embed_ref(blob: vein.storage.Blob) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
+    (try vein.crypto.sign(EMBED_PURPOSE, std.bytes.of_str("${blob.id}"))).ok() ?? ""
 }
 
 /// The markup that embeds `blob`: `<vein-embed ref="R"></vein-embed>` with `R` from `embed_ref`.
 /// It survives `vein.dom.sanitize` under `policy()`.
-// pending: WP-41
 pub fn embed_tag(blob: vein.storage.Blob) -> str needs { vein.crypto.Keys } {
-    assert false
-    ""
+    embed_markup(embed_ref(blob)).into_str()
+}
+
+/// The embed element for `reference`, written through the gate. `write` puts it back in place of
+/// each embed it keeps, so nothing a writer put on or inside the element is stored.
+priv fn embed_markup(reference: str) -> html.Html {
+    vein.html"<vein-embed ref=\"${reference}\"></vein-embed>"
+}
+
+/// A reference that verified and the blob it names, read from its row.
+priv struct Embedded {
+    reference: str
+    blob: vein.storage.Blob
+}
+
+/// The different references of the embeds in `d`, in the order they first stand in it: the `ref`
+/// of each `vein-embed`, at most 512 bytes long, and at most 1,024 of them.
+priv fn references_in(d: vein.dom.Document) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let nodes = (try d.select(EMBED_TAG)).ok() ?? []
+    for node in nodes {
+        let .Some(value) = d.attr(node, EMBED_ATTR) else { continue }
+        if value.is_empty() || value.len() > MAX_REF_BYTES || seen.contains_str(value) {
+            continue
+        }
+        if out.len() >= MAX_CHECKED_REFS {
+            break
+        }
+        seen.insert(value.to_owned(), true)
+        out.push(value.to_owned())
+    }
+    out
+}
+
+/// The blob id `reference` names, when `vein.crypto.verify` accepts it for embeds (so not forged,
+/// not tampered with, not signed for another purpose) and its payload is a positive id in its
+/// one decimal spelling. Nothing of the reference or of the failure is kept or logged.
+priv fn blob_id_of(reference: str) -> Option<i64> needs { vein.crypto.Keys, std.sys.Clock } {
+    if reference.is_empty() || reference.len() > MAX_REF_BYTES {
+        return .None
+    }
+    let .Ok(payload) = try vein.crypto.verify(EMBED_PURPOSE, reference) else { return .None }
+    id_from_decimal(payload)
+}
+
+/// The positive `i64` that `payload` spells in decimal: one to nineteen ASCII digits, no sign, no
+/// leading zero, no other byte, and no more than the largest `i64`.
+priv fn id_from_decimal(payload: [u8]) -> Option<i64> {
+    if payload.is_empty() || payload.len() > MAX_ID_DIGITS {
+        return .None
+    }
+    let id: u64 = 0
+    let first = true
+    for b in payload {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        if first && b == '0' {
+            return .None
+        }
+        first = false
+        // At most nineteen digits: the largest is 9,999,999,999,999,999,999, inside `u64`, so
+        // nothing saturates; the saturating forms only keep the arithmetic checked.
+        id = std.u64.saturating_add(std.u64.saturating_mul(id, 10), (b - '0').to_u64())
+    }
+    if id > std.i64.MAX.to_u64() {
+        return .None
+    }
+    .Some(id.to_i64())
+}
+
+/// The embeds among `references` that hold: the first 64 that verify are looked up, and each
+/// whose blob has a row is answered with it, in order. A reference that does not verify, or whose
+/// blob is gone, is left out. A database failure is passed on: `write` fails with it (dropping an
+/// embed because the database stumbled would lose it for good), `render` and `to_text` show the
+/// body without its embeds.
+priv fn embedded_among(references: Vec<str>) -> Vec<Embedded>
+    needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { sql.Error }
+{
+    let out: Vec<Embedded> = []
+    let looked_up: u64 = 0
+    for reference in references {
+        let .Some(id) = blob_id_of(reference) else { continue }
+        if looked_up >= MAX_EMBEDS {
+            break
+        }
+        looked_up += 1
+        if select_blob_sql(id).query_opt<vein.storage.Blob>()? is .Some(blob) {
+            out.push(Embedded { reference: reference.clone(), blob })
+        }
+    }
+    out
+}
+
+/// The embeds of the stored body `body` that hold, for `render` and `to_text`. A body `vein.dom`
+/// refuses at its default limits, and a database that fails, give none: nothing here fails.
+priv fn embedded_in(body: str) -> Vec<Embedded> needs { sql.Db, std.sys.Clock, vein.crypto.Keys } {
+    let .Ok(d) = try vein.dom.parse_fragment(body) else { return [] }
+    (try embedded_among(references_in(d))).ok() ?? []
 }
