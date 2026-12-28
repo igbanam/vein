@@ -150,3 +150,45 @@ body).
   B15's lift covers only a failing key that captures nothing, and the key needs `at`. The comment
   at the call says so — cost if wrong: none; `keyed_parent` keeps filing a non-integer key under
   `i64.MIN`.
+
+## Step 4: the campaign (2026-12-28, 10:57 to 14:28, on 8a40924's tests)
+
+`grep -rl 'fuzz:' --include='*_tests.blood' pkg apps tools examples` gives 34 folders and 125
+`fuzz:` tests. `blood test` on a package folder runs its sub-folders too, so the campaign ran 23
+units (each package once; `pkg/vein/cable` covers `cable/pg` and `cable/redis`, `pkg/vein/storage`
+covers `media` and `s3`, `pkg/vein/mail` covers `smtp`, `pkg/vein/job` covers `recurring` and
+`steps`, `pkg/vein/gen` covers `generators`, `pkg/vein/web` covers `params`, `pipeline`, `visit`,
+`examples/blog` its two folders). `--fuzz 300s` is a budget per test, so every test had 5 minutes.
+Three queues ran at once, each on its own copy of the store (`.blood/store-campaign-a/b/c`,
+deleted after). Every unit exited 0; no finding, so nothing was reduced or fixed.
+
+| Unit | Tests | Result | Cases per test |
+|---|---|---|---|
+| `pkg/vein/web` | 18 | 18 passed | cookie header 50,272; multipart 26,932; query string 144,865; token 67,414; visit with its lock 18,861 (re-run 23,966); whole request 59,587 (re-run 50,154); before_routing with files 67,621 (re-run 88,226); chosen_coding 993,566; PostParams 109,768; filtered_query 137,309; form_field vs Form.parse 948,969; origin_of 52,395; redirect 740,686; session round trip 3,815; static_path 295,334; log, cable token 285,871; log, files token 797,345; stable problem 127,871 |
+| `pkg/vein/mailbox` | 15 | 15 passed | 464,099; 580,782; 323,103; 229,721; 486,771; 1,251,921; 277,645; 314,242; 467,515; 2,157,214; 955,489; 403,761; 2,036,628; 825,456; 425,696 (in name order) |
+| `pkg/vein/cable` (+ `pg`, `redis`) | 9 | 9 passed | channel message 1,046,181; frame 422,681; identity 459,270; origin 4,997,280; query 472,815; stream token 450,270; pg notifications 79,767; redis reply 1,280,757; redis member 5,534,804 |
+| `pkg/vein/storage` (+ `media`, `s3`) | 16 | 16 passed | Range 1,359,966; crop/pad 903,225; duration 4,655,675; exact duration 5,907,650; filename 639,723; variant plan 15,154,974; blob tokens 487,123; disk tokens 996,516; probe JSON 2,659,334; probe bytes 2,177,178; request reader 1,789,721; stored type 747,530; s3 key 1,298,173; s3 type 1,458,773; s3 endpoint 2,808,848; s3 error body 282,510 |
+| `apps/vein` | 11 | 11 passed | 626,176; 303,893; 194,768; 1,417,459; 454,375; 455,067; 305,656; 114,974; 204,813; 357,539; 437,228 (in name order) |
+| `pkg/vein/dom` | 6 | 6 passed | node id 246,839; parse 144,348; plain_text 83,873; sanitize 53,644; sanitize_embeds 37,786; select 226,644 |
+| `pkg/vein/crypto` | 5 | 5 passed | message with expiry 6,898; seal under a rotated ring 2,797; open 1,752,399; password_verify 660,871; verify/decrypt 395,623 |
+| `pkg/vein/html` | 1 | passed | 212,379 |
+| `pkg/vein/turbo` | 1 | passed | 645,385 |
+| `tools/vein-embed` | 1 | passed | 545,275 |
+| `pkg/vein/record` | 6 | 6 passed | sealed value 6,505; signed id 304,975; signed payload 374,295; enum integer 8,178,788; stored bytes never open 27,606; enum text 4,873,456 |
+| `pkg/vein/i18n` | 5 | 5 passed | Tag.parse 3,446,306; locale file 679,163; locale folder 201,831; negotiate 762,242; t_with 1,005,480 |
+| `pkg/vein/job` (+ `recurring`, `steps`) | 5 | 5 passed | 633,471; 262,773; 456,187; 1,737,994; 11,824,062 |
+| `pkg/vein/mail` (+ `smtp`) | 4 | 4 passed (2 smtp `property` tests skipped: "not a seeded test") | Address.parse 2,785,830; encode 32,320; builders 96,521; smtp reply 515,976 |
+| `pkg/vein/mime` | 4 | 4 passed | 217,397; 76,758; 146,151; 232,656 |
+| `pkg/vein/gen` (+ `generators`) | 3 | 3 passed | 391,183; mailbox pattern 5,562; manifest 194,446 |
+| `tools/vein-accept` | 3 | 3 passed | 409,672; 523,799; 674,746 |
+| `tools/vein-check` | 3 | 3 passed | 304,520; 181,635; 152,726 |
+| `pkg/vein/assets` | 2 | 2 passed | 795,148; 871,488 |
+| `examples/blog` | 2 | 2 passed | 1,627,428; 1,028,824 |
+| `pkg/vein/richtext` | 2 | 2 passed | 991,668; 12,010,921 |
+| `pkg/vein/template` | 2 | 2 passed | 398,287; 96,962 |
+| `pkg/vein/cache/redis` | 1 | passed | 764,999 |
+
+The web unit's build started at 10:57, before 0c53c2d (11:03) changed three of its tests, so
+those three were run again at 300 s each on the final text (the "re-run" counts above; all pass).
+The slow tests (a session round trip in 5 minutes: 3,815 cases; a rotated-ring seal: 2,797) are
+the ones that run AES-GCM and HKDF on the VM.
