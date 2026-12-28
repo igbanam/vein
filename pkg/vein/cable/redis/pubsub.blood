@@ -7,24 +7,31 @@ namespace vein.cable.redis
 ///   `{<prefix><topic>}:seq` the last sequence given out. The braces are a Redis Cluster hash
 ///   tag, so both keys of a topic live in one slot and the one-script publish works on a cluster.
 ///   `publish` is one `EVAL` of a fixed script (`PUBLISH_SCRIPT`), atomic on the server: `INCR`
-///   the counter, `ZADD` the message with the new sequence as its score, `ZREMRANGEBYRANK`
-///   keeping the newest 1,000, `PEXPIRE` the set by 24 hours. The sequence and the insert happen
-///   together, so a reader never skips a message.
-/// - The cursor is the sequence. `poll` is `ZRANGEBYSCORE <key> (<cursor> +inf LIMIT 0 100
-///   WITHSCORES`: at most 100 messages after the cursor, oldest first, each with its sequence,
-///   and the sequence of the last one (or the cursor it was given). `head` is `GET {<prefix><topic>}:seq`, or 0.
+///   the counter (or, when the counter is missing, start it one above the set's highest
+///   sequence), `ZADD` the message with the new sequence as its score, `ZREMRANGEBYRANK`
+///   keeping the newest 1,000, `PEXPIRE` the set by `config.retention` (24 hours by default, in
+///   whole milliseconds, at least one). The sequence and the insert happen together, so a
+///   reader never skips a message.
+/// - The cursor is the sequence. `poll` is one `EVAL` of `POLL_SCRIPT`, which reads the counter
+///   and the range together: at most 100 messages after the cursor, oldest first, each with its
+///   sequence, and the sequence of the last one (or the cursor it was given). `head` is one `GET
+///   {<prefix><topic>}:seq`, or 0.
 /// - Each message is stored as its sequence in decimal, `:`, then the payload bytes (a sorted set
 ///   keeps one copy of equal members), and read back by that prefix, never through a
 ///   floating-point score.
-/// - The counter never expires, so cursors never go back; the set expires 24 hours after the
-///   topic's last publish, and a reader more than 1,000 messages behind loses the older ones. A
-///   server that evicts or loses the counter (`maxmemory` eviction, `FLUSHDB`, a failover before
-///   replication) starts the topic's sequence again, and readers past it miss messages until the
-///   sequence passes them. Counters are small but never go away: one per topic ever published
-///   (a key of about the topic's length plus 8 bytes), so an app that mints many topics grows
-///   them without bound. Run the server with `maxmemory-policy noeviction` (a full server then
-///   refuses publishes instead of evicting counters) and watch its memory; any `allkeys-*`
-///   policy may evict a counter.
+/// - The counter never expires, so cursors never go back; the set expires `config.retention`
+///   after the topic's last publish, and a reader more than 1,000 messages behind loses the older
+///   ones. A counter lost alone (an `allkeys-*` eviction) starts again above the set's highest
+///   sequence. When both keys are lost (`FLUSHDB`, a failover before replication, the set's
+///   expiry and the counter's eviction) the topic's sequence starts again at 1 (H17): a reader
+///   whose cursor is above the counter is then served, by the same `poll`, the messages at or
+///   below the counter, all of them published since the restart, oldest first, and its cursor
+///   moves to the new sequence; it skips none of them and reads none twice, and one `Warn`
+///   (`op: "poll"`, `error: "restart"`) is logged each time a reader moves. What it cannot
+///   receive are the messages lost with the keys. Counters are small but never go away: one per
+///   topic ever published (a key of about the topic's length plus 8 bytes), so an app that mints
+///   many topics grows them without bound. Run the server with `maxmemory-policy noeviction` (a
+///   full server then refuses publishes instead of evicting keys) and watch its memory.
 /// - A payload past 64 KiB or a topic past 512 bytes fails `TooLarge` and sends nothing. A
 ///   connection, protocol or server error, or a reply of the wrong shape (a member that does not
 ///   start with a sequence above the cursor, sequences out of order, more than 100 messages, a
@@ -47,8 +54,11 @@ namespace vein.cable.redis
 ///   up to 65,600 bytes, frames up to 8 MiB).
 ///
 /// Cost: `poll` is one round trip per call, answered from the server's memory (lead ruling
-/// 34a-cost); there is no notification path, because `redis.Client` 0.0.23 has no read of pushed
-/// messages that never waits.
+/// 34a-cost); there is no notification path. `redis.Client.pop_push` (0.0.23 and 0.0.25) pops a
+/// push frame without I/O, but frames reach its queue only while the client reads the reply to
+/// another command on a connection that has subscribed; using it would mean a subscribed RESP3
+/// connection, a `PUBLISH` in the publish script and one command per pump pass to collect the
+/// frames (ruling 43b-pop-push: not done in this adapter).
 ///
 /// The URL is read with `std.Redacted.expose` only to build the `redis.Config`.
 pub layer PubSub(config: Config): vein.cable.PubSub needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
@@ -58,6 +68,10 @@ pub layer PubSub(config: Config): vein.cable.PubSub needs { std.sys.Net, std.sys
     defer hang_up(move link)
 
     fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } {
+        // Set here, not when the gate is made: the test engine refuses a layer whose state is
+        // computed from its configuration (`layer_step`).
+        let ms = retention_ms_of(config.retention)
+        gate.with_mutex { g => g.retention_ms = ms }
         live_publish(link, target, gate, config.prefix, topic, payload)?
     }
 
@@ -71,13 +85,37 @@ pub layer PubSub(config: Config): vein.cable.PubSub needs { std.sys.Net, std.sys
 }
 
 /// The script `publish` runs with `EVAL`: `KEYS[1]` is the topic's set, `KEYS[2]` its counter,
-/// `ARGV[1]` the payload. It answers the new sequence.
-priv const PUBLISH_SCRIPT: str = r#"local seq = redis.call('INCR', KEYS[2])
+/// `ARGV[1]` the payload, `ARGV[2]` the retention in milliseconds. It answers the new sequence.
+/// A counter that is missing while the set still holds messages (evicted by an `allkeys-*`
+/// policy) starts again above the set's highest sequence, so the topic's sequence never goes
+/// back while its messages are kept (H17).
+priv const PUBLISH_SCRIPT: str = r#"local seq
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  seq = redis.call('INCR', KEYS[2])
+else
+  local top = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
+  seq = 1
+  if top[2] then seq = tonumber(top[2]) + 1 end
+  redis.call('SET', KEYS[2], string.format('%d', seq))
+end
 local s = string.format('%d', seq)
 redis.call('ZADD', KEYS[1], s, s .. ':' .. ARGV[1])
 redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -1001)
-redis.call('PEXPIRE', KEYS[1], 86400000)
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return seq
+"#
+
+/// The script `poll` runs with `EVAL`: `KEYS[1]` is the topic's set, `KEYS[2]` its counter,
+/// `ARGV[1]` the reader's cursor. It answers `{0, range}` with at most 100 messages scored above
+/// the cursor; or, when the counter is below the cursor (the topic's sequence started again:
+/// both keys were lost, by `FLUSHDB`, a failover before replication, or eviction), `{1, range}`
+/// with at most 100 messages scored at or below the counter: every one of them was published
+/// since the restart, so the reader receives them and moves to the new sequence (H17).
+priv const POLL_SCRIPT: str = r#"local head = tonumber(redis.call('GET', KEYS[2]) or '0')
+if head < tonumber(ARGV[1]) then
+  return {1, redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', head, 'WITHSCORES', 'LIMIT', 0, 100)}
+end
+return {0, redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. ARGV[1], '+inf', 'WITHSCORES', 'LIMIT', 0, 100)}
 "#
 
 /// The longest topic and the largest payload `vein.cable` publishes (contracts 20).
@@ -96,17 +134,34 @@ priv const DIGITS_MAX: u64 = 20
 priv const BACKOFF_NS: u64 = 1_000_000_000
 priv const BACKOFF_MAX_NS: u64 = 30_000_000_000
 
-/// The back-off state of one `vein.cable.redis.PubSub`.
+/// The back-off state of one `vein.cable.redis.PubSub`, and the retention its publishes set
+/// (it travels with the gate, which every operation already receives).
 @derive(Copy)
 priv struct Gate {
     /// `std.sys.Clock.now` before which calls fail fast; `.None` while calls go through.
     priv until: Option<u64>
     /// The length of the last window, 0 after a success.
     priv wait_ns: u64
+    /// How long the set lives after the topic's last publish, in milliseconds (at least 1).
+    priv retention_ms: u64
 }
 
+/// The default retention: 24 hours, in milliseconds.
+priv const RETENTION_MS: u64 = 86_400_000
+
 priv fn open_gate() -> Gate {
-    Gate { until: .None, wait_ns: 0 }
+    Gate { until: .None, wait_ns: 0, retention_ms: RETENTION_MS }
+}
+
+/// A gate for `config`.
+priv fn gate_for(config: Config) -> Gate {
+    Gate { until: .None, wait_ns: 0, retention_ms: retention_ms_of(config.retention) }
+}
+
+/// `retention` in whole milliseconds, at least one (`PEXPIRE` refuses 0 and below).
+priv fn retention_ms_of(retention: std.time.Duration) -> u64 {
+    let ms = retention.ns / 1_000_000
+    if ms < 1 { 1 } else { ms.to_u64() }
 }
 
 /// The limits replies are decoded under: nesting depth 4, at most 256 elements in one aggregate,
@@ -330,7 +385,8 @@ priv fn close_gate(gate: Shared<Mutex<Gate>>) needs { std.sys.Clock } {
 /// `vein.cable.PubSub.publish` over the wire: one `EVAL` of `PUBLISH_SCRIPT`.
 priv fn wire_publish(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, payload: [u8]) needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
     if topic.len() > TOPIC_MAX || payload.len() > PAYLOAD_MAX { fail .TooLarge }
-    let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(PUBLISH_SCRIPT), .Str("2"), .Bytes(set_key(prefix, topic)), .Bytes(seq_key(prefix, topic)), .Bytes(payload.to_vec())]
+    let retention_ms = gate.with_mutex { g => g.retention_ms }
+    let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(PUBLISH_SCRIPT), .Str("2"), .Bytes(set_key(prefix, topic)), .Bytes(seq_key(prefix, topic)), .Bytes(payload.to_vec()), .Uint(retention_ms)]
     let v = exchange(gate, "publish", args)?
     if published_reply(move v) is .None {
         warn("publish", "reply")
@@ -338,16 +394,43 @@ priv fn wire_publish(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, payload
     }
 }
 
-/// `vein.cable.PubSub.poll` over the wire: one `ZRANGEBYSCORE`.
+/// The answer to `POLL_SCRIPT`: `{0, range}` read as `range_reply` reads a range above the
+/// cursor; `{1, range}` (the topic's sequence started again below the cursor) as a range of
+/// ascending sequences, each below the cursor. Answers whether it was a restart, and the pairs.
+priv fn poll_reply(move v: redis.Value, cursor: u64) -> Option<(bool, Vec<(u64, Vec<u8>)>)> {
+    let .Array(items) = v.unwrap_attributed() else { return .None }
+    if items.len() != 2 { return .None }
+    let restart = match items.get_view(0) {
+        .Some(.Int(0)) => false,
+        .Some(.Int(1)) => true,
+        _ => return .None,
+    }
+    let .Some(range) = items.get_cloned(1) else { return .None }
+    if !restart {
+        return range_reply(move range, cursor).map { move found => (false, found) }
+    }
+    let .Some(found) = range_reply(move range, 0) else { return .None }
+    for (seq, _) in found.view_of() {
+        if seq >= cursor { return .None }
+    }
+    .Some((true, found))
+}
+
+/// `vein.cable.PubSub.poll` over the wire: one `EVAL` of `POLL_SCRIPT`, which reads the counter
+/// and the range together.
 priv fn wire_poll(gate: Shared<Mutex<Gate>>, prefix: str, topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 needs { Wire, std.sys.Clock, std.Log } fails { vein.cable.Error } {
     // Inside a back-off window a poll answers nothing new, so a tick over many topics does not
     // stall or fail per topic.
     if gate_shut(gate) { return cursor }
-    let args: Vec<redis.Arg> = [.Str("ZRANGEBYSCORE"), .Bytes(set_key(prefix, topic)), .Str("($cursor"), .Str("+inf"), .Str("LIMIT"), .Str("0"), .Uint(POLL_LIMIT), .Str("WITHSCORES")]
+    let args: Vec<redis.Arg> = [.Str("EVAL"), .Str(POLL_SCRIPT), .Str("2"), .Bytes(set_key(prefix, topic)), .Bytes(seq_key(prefix, topic)), .Uint(cursor)]
     let v = exchange(gate, "poll", args)?
-    let .Some(found) = range_reply(move v, cursor) else {
+    let .Some((restart, found)) = poll_reply(move v, cursor) else {
         warn("poll", "reply")
         fail .Backend
+    }
+    if restart && !found.is_empty() {
+        // The reader moves to the new sequence: one record each time a reader does.
+        warn("poll", "restart")
     }
     let next = cursor
     for (seq, payload) in found {
