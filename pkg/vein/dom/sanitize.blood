@@ -113,11 +113,11 @@ pub fn sanitize(html: str, policy: Policy) -> html.Html {
     let rules = rules_of(policy)
     let first = try parse_fragment(html)
     let .Ok(d) = first else { return as_text(html) }
-    let once = write_allowed(d, rules)
+    let once = write_allowed(d, rules, no_embeds())
     // The second read takes our own output, which may be longer than the input once escaped.
     let second = try parse_fragment(once, Limits { max_bytes: std.u64.MAX })
     let .Ok(e) = second else { return as_text(html) }
-    sealed(write_allowed(e, rules))
+    sealed(write_allowed(e, rules, no_embeds()))
 }
 
 // The one place `vein.dom` mints markup: the serializer's output for an allowed tree, or the
@@ -172,21 +172,202 @@ pub fn strip_tags(html: str) -> str {
 ///
 /// Guarantee: the output holds only the policy's elements and attributes and the paired markup.
 /// Cost: linear in the markup, the pairs and the output. Never fails.
-// pending: WP-41
+///
+/// What decides an embed (`tag` and `attr` are matched whatever their letter case):
+/// - An element named `tag` is never written, and neither is anything inside it, whatever the
+///   policy lists. It is not unwrapped the way another element the policy leaves out is.
+/// - It is replaced only when the policy keeps `tag` and keeps `attr` with the element's value
+///   (so a `tag` the sanitiser never keeps, such as `script`, is never replaced), and a pair has
+///   exactly that value, byte for byte after character references are decoded. An element
+///   without `attr` is dropped. Of an element's repeated attributes the first counts, and of two
+///   pairs with one value the first.
+/// - The value of `attr` is only compared. It is never written to the output, and neither is
+///   any other attribute of the element.
+/// - A pair's markup is written once for every element that has its value.
+///
+/// Where the output is safe: where `sanitize`'s is (element content only), provided each pair's
+/// markup is. Sanitising the output again does not return it unchanged: the paired markup is not
+/// the policy's.
 pub fn sanitize_embeds(markup: str, policy: Policy, tag: str, attr: str, embeds: [(str, html.Html)]) -> html.Html {
-    assert false
-    html.Html.empty()
+    let rules = rules_of(policy)
+    let first = try parse_fragment(markup)
+    let .Ok(d) = first else { return as_text(markup) }
+    let name = lower_range(tag, 0, tag.len())
+    let key = lower_range(attr, 0, attr.len())
+    // The first pass writes each embed the policy keeps as an empty element holding only `attr`;
+    // the second reads that back, as `sanitize` does, and writes the pair in its place.
+    let marked = Embeds { step: .Mark, tag: name.clone(), attr: key.clone(), pairs: Map.new() }
+    let once = write_allowed(d, rules, marked)
+    let second = try parse_fragment(once, Limits { max_bytes: std.u64.MAX })
+    let .Ok(e) = second else { return as_text(markup) }
+    let swapped = Embeds { step: .Swap, tag: name, attr: key, pairs: paired(embeds) }
+    sealed(write_allowed(e, rules, swapped))
 }
+
+// What the walk does with an element named `Embeds.tag`.
+@derive(Copy)
+priv enum EmbedStep {
+    // `sanitize`: no element is an embed.
+    Off
+    // The first pass of `sanitize_embeds`: an embed the policy keeps is written empty, with `attr`.
+    Mark
+    // Its second pass: the pair's markup is written in the embed's place.
+    Swap
+}
+
+// The embeds of one walk: the element and attribute that make one (lower case), and each pair's
+// markup by its value.
+priv struct Embeds {
+    step: EmbedStep
+    tag: str
+    attr: str
+    pairs: Map<str, str>
+}
+
+// `sanitize`'s walk has no embeds.
+priv fn no_embeds() -> Embeds {
+    Embeds { step: .Off, tag: "", attr: "", pairs: Map.new() }
+}
+
+// Each pair's markup by its value; of two pairs with one value the first is kept.
+priv fn paired(embeds: [(str, html.Html)]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for pair in embeds {
+        if !out.contains_str(pair.0) {
+            out.insert(pair.0.clone(), pair.1.as_str().to_owned())
+        }
+    }
+    out
+}
+
+// The value by which the embed element `node` is paired: that of the first attribute named
+// `attr`, when the policy keeps it with that value.
+priv fn embed_value(d: Document, node: NodeId, rules: Rules, attr: str) -> Option<str> {
+    for a in attrs(d, node) {
+        if a.0 == attr {
+            if keeps_attr(rules, a.0, a.1) {
+                return .Some(a.1.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// Writes what stands for the embed element `node`, named `name`; its children are never
+// visited. Nothing is written unless the policy keeps the element and its `attr`.
+priv fn write_embed(d: Document, node: NodeId, name: str, rules: Rules, embeds: Embeds, mut out: std.bytes.Bytes) {
+    if !keeps_tag(rules, name) {
+        return
+    }
+    let .Some(value) = embed_value(d, node, rules, embeds.attr) else { return }
+    match embeds.step {
+        .Off => {}
+        .Mark => {
+            out.push_byte('<')
+            out.push_str(name)
+            out.push_byte(' ')
+            out.push_str(embeds.attr)
+            out.push_str("=\"")
+            push_attr_value(mut out, value)
+            out.push_str("\">")
+            if !is_void(name) {
+                out.push_str("</")
+                out.push_str(name)
+                out.push_byte('>')
+            }
+        }
+        .Swap => {
+            // The only text written that the policy did not judge: the caller's own markup.
+            if embeds.pairs.get_view_str(value) is .Some(markup) {
+                out.push_str(markup)
+            }
+        }
+    }
+}
+
+// Elements that begin and end a line of `plain_text`: the ones whose start tag closes an open
+// `p`, and table rows.
+priv const TEXT_BLOCKS: [str; 42] = [
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol",
+    "p", "search", "section", "summary", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "listing",
+    "form", "table", "hr", "xmp", "li", "dd", "dt", "tr", "caption",
+]
 
 /// The text of `markup` for a reader: character references decoded, one `\n` between block
 /// elements (and for a `br`), nothing from comments or the content `strip_tags` leaves out
 /// (contracts 7, ruling W4-24). The result is plain decoded text, not markup: write it through
 /// normal escaping. `""` when `parse_fragment` refuses the markup at the default `Limits`.
 /// Linear; never fails.
-// pending: WP-41
+///
+/// - Block elements are `address article aside blockquote caption center dd details dialog dir
+///   div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li
+///   listing main menu nav ol p pre search section summary table tr ul xmp`. Where text follows
+///   text across the start or the end of one or more of them, one `\n` stands between the two;
+///   none is written before the first text or after the last.
+/// - A `br` writes one `\n` wherever it stands, in place of a block's.
+/// - Text that is only white space (space, tab, line feed, form feed, carriage return) and
+///   stands at such a boundary is layout, and is left out. All other text is written as it is:
+///   white space inside it is not collapsed.
+/// - Apart from white space, the result holds exactly what `strip_tags` holds.
 pub fn plain_text(markup: str) -> str {
-    assert false
-    ""
+    let got = try parse_fragment(markup)
+    let .Ok(d) = got else { return "" }
+    let out = std.bytes.Bytes.new()
+    // Whether a block began or ended since the last text: the next text starts a line.
+    let line_due = false
+    let stack: Vec<Walk> = [Walk.Visit(root(d))]
+    while (try stack.pop()).ok() is .Some(step) {
+        match step {
+            .Close(_) => line_due = true
+            .Visit(node) => {
+                if text_of(d, node) is .Some(t) {
+                    if !line_due {
+                        out.push_str(t)
+                    } else if !only_space(t) {
+                        if !out.is_empty() {
+                            out.push_byte('\n')
+                        }
+                        line_due = false
+                        out.push_str(t)
+                    }
+                    continue
+                }
+                if tag(d, node) is .Some(name) {
+                    if listed(name, DROPPED_CONTENT) {
+                        continue
+                    }
+                    if name == "br" {
+                        line_due = false
+                        out.push_byte('\n')
+                    } else if listed(name, TEXT_BLOCKS) {
+                        line_due = true
+                        stack.push(Walk.Close(node))
+                    }
+                }
+                let kids = children(d, node)
+                let k = kids.len()
+                while k > 0 {
+                    k -= 1
+                    if kids.get_cloned(k) is .Some(child) {
+                        stack.push(Walk.Visit(child))
+                    }
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+// Whether `s` holds nothing but white space.
+priv fn only_space(s: str) -> bool {
+    for k in 0..s.len() {
+        if !is_space(s.byte(k)) {
+            return false
+        }
+    }
+    true
 }
 
 // A policy with its names lower-cased.
@@ -216,7 +397,9 @@ priv enum Walk {
 }
 
 // Writes the nodes of `d` that `rules` allow. Explicit stack: nothing recurses on the input.
-priv fn write_allowed(d: Document, rules: Rules) -> str {
+// Unless `embeds.step` is `Off`, an element named `embeds.tag` is an embed: `write_embed` writes
+// what stands for it, and nothing inside it is visited.
+priv fn write_allowed(d: Document, rules: Rules, embeds: Embeds) -> str {
     let out = std.bytes.Bytes.new()
     let stack: Vec<Walk> = [Walk.Visit(root(d))]
     while (try stack.pop()).ok() is .Some(step) {
@@ -234,6 +417,10 @@ priv fn write_allowed(d: Document, rules: Rules) -> str {
                     continue
                 }
                 if tag(d, node) is .Some(name) {
+                    if !(embeds.step is .Off) && name == embeds.tag {
+                        write_embed(d, node, name, rules, embeds, mut out)
+                        continue
+                    }
                     if keeps_tag(rules, name) {
                         out.push_byte('<')
                         out.push_str(name)
