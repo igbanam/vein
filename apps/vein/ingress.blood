@@ -25,11 +25,16 @@ priv enum Ingress { Written, Kept }
 /// that already set it are left as they are (`Kept`). Refused, with nothing written: no master
 /// key, credentials that do not open, credentials with a `[mailbox]` table (`Failed`: add the
 /// key with `vein credentials edit`), and a new text the kernel would refuse (`vein.key_ring`).
-/// The password is wiped from memory once sealed; it is never printed, logged or put in an error.
+/// The password is never printed, logged or put in an error. What this function holds is wiped
+/// on every way out: the master key, the 32 random bytes, their hex text, the opened credentials
+/// text and the new one (security finding 7). Not wiped, because this code never holds them:
+/// copies the string building of `with_ingress_password` may leave behind as it grows, and the
+/// buffers `vein.credentials_open` and `vein.credentials_save` use inside.
 priv fn ensure_ingress_password(root: str) -> Ingress needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
     let key = vein.master_key(root) catch { e => fail kernel_error(e) }
     defer vein.crypto.MasterKey.wipe(move key)
     let text = vein.credentials_open(root, key) catch { e => fail kernel_error(e) }
+    defer wipe_text(move text)
     match ingress_state(text) {
         .Present => return .Kept,
         .Table => fail .Failed { message: "config/credentials.enc has a [mailbox] table: add ingress_password to it with vein credentials edit (32 random bytes as hex)" },
@@ -39,11 +44,20 @@ priv fn ensure_ingress_password(root: str) -> Ingress needs { std.sys.Fs, std.sy
     let hex = std.enc.hex_str(raw)
     wipe_bytes(mut raw)
     let next = with_ingress_password(text, hex)
+    wipe_text(move hex)
+    defer wipe_text(move next)
     if credentials_issue(next) is .Some(issue) {
         fail .Failed { message: "the credentials would not be valid with the relay's password: $issue" }
     }
     vein.credentials_save(root, key, next) catch { e => fail kernel_error(e) }
     .Written
+}
+
+/// Overwrites the bytes of `s` with zeros: a heap string hands its own buffer over
+/// (`std.text.into_bytes`), which `zeroize` wipes.
+priv fn wipe_text(move s: str) {
+    let b = std.text.into_bytes(move s)
+    b.zeroize()
 }
 
 /// Whether the credentials `text` set the relay's password, have a `[mailbox]` table, or

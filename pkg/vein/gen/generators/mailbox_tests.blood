@@ -145,6 +145,82 @@ test "the routing ends unrouted after its arms" {
     assert text.contains("    // vein:mailbox-arms\n    fail .Unrouted\n}\n")
 }
 
+test "the routing's comment says what the sender writes and how a pattern is written" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("/// and `Cc` (`vein.mailbox.routing_recipients`); every address and the sender are the sender's\n/// text, never a credential. A pattern is written `*@example.com` or `*@*.example.com`, never\n/// `*example.com` (which `vein generate mailbox` refuses). No mailbox: `Unrouted`.\n")
+}
+
+test "the relay route's own cap is the most a message may be, not a number above it" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("b.add(.Post, vein.mailbox.RELAY_PATH, RELAY_ROUTE, http.RoutePolicy { max_body: .Some(MOST_MAIL_BYTES), body_plan: .Buffer { max_bytes: .Some(MOST_MAIL_BYTES) } })?")
+    assert text.contains("priv const MOST_MAIL_BYTES: u64 = 104_857_600\n")
+    assert !text.contains("4_611_686_018_427_387_904")
+}
+
+test "the relay's comment says what plain http does with and without forced tls" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("/// such (ruling L-relay-http). With `web.force_tls` on, a relay request that did not arrive as\n/// HTTPS is refused 403, also from the same machine; with it off, plain HTTP is taken in. Point\n/// the relay at an `https://` address, and use plain HTTP only when the relay runs on the same\n/// host. Let only the relay reach this path: every refused request writes one `Warn` line.\n")
+    assert !text.contains("loopback")
+}
+
+test "the relay and the worker each check the number settings when they start" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert times_in(text, "    let bad_settings: u64 = mailbox_settings_checked()\n") == 2
+    assert text.contains("std.Log.log(.Warn, \"blog.mailbox\", \"setting is not a whole number, so its default is used\", [.Str(\"op\", \"settings\"), .Str(\"key\", key)])")
+}
+
+test "no mailbox file declares deliver_mail, which the mailer's and authentication's files declare" {
+    let plan = first_mailbox()
+    for f in plan.files {
+        assert !f.contents.contains("deliver_mail")
+    }
+    assert mail_text(plan, "app/mailboxes.blood").contains("pub fn deliver_inbound(id: i64, mail: vein.mailbox.Config)")
+}
+
+test "a mailbox's test routes on the envelope, not on To" {
+    let text = mail_text(first_mailbox(), "app/mailboxes/support_tests.blood")
+    assert text.contains("X-Original-To: nobody@unrouted.invalid\\r\\nTo: support@example.com\\r\\n")
+    assert text.contains("        assert received_lines(\"support\") == 0\n")
+}
+
+test "a mailbox's test counts one hand-over across two runs of its job" {
+    let text = mail_text(first_mailbox(), "app/mailboxes/support_tests.blood")
+    assert text.contains("test \"a support message's job run twice hands it to a mailbox once\" {")
+    assert text.contains("            deliver_inbound(id, mailbox_config())?\n            deliver_inbound(id, mailbox_config())?\n        }\n        assert received_lines(\"\") == 1\n")
+}
+
+test "a mailbox's test runs the worker's own layer on a database file" {
+    let text = mail_text(first_mailbox(), "app/mailboxes/support_tests.blood")
+    assert text.contains("sql.sqlite.Open(\"mailbox_job_test.sqlite3\", .{}),")
+    assert text.contains("vein.storage.Blobs.Disk(\"storage\"),")
+    assert text.contains("Mailboxes.Live(\"mailbox_job_test.sqlite3\"), vein.job.Queue.Db,")
+    assert text.contains("vein.job.perform_next([\"default\"], std.time.seconds(60)) { move job: Jobs, mut _steps =>")
+    assert text.contains(".Inbound { id } => Mailboxes.deliver(id)?,")
+}
+
+test "the job's arm in the jobs file is the one the mailbox's worker test runs" {
+    assert mail_inserts(first_mailbox(), "app/jobs.blood", "// vein:job-arms").get_cloned(0) == .Some(".Inbound { id } => Mailboxes.deliver(id)?,\n.MailboxSweep => Mailboxes.sweep()?,\n")
+}
+
+test "the relay tests show a sweep that fails part way keeps what it deleted" {
+    let text = mail_text(first_mailbox(), "app/mailboxes_tests.blood")
+    assert text.contains("vein.storage.Blobs.Memory, SweepBlobs,")
+    assert text.contains("test \"a sweep that fails part way keeps the messages it deleted before\" {")
+}
+
+test "a rich text scaffold, then the first mailbox, applies every edit" {
+    let rich = scaffold("blog", "Post", rich_fields(), MAILBOX_VERSION + 10) ?? plan_empty()
+    assert !rich.files.is_empty()
+    let .Some(files) = app_with([rich.clone(), first_mailbox()]) else { assert false; return }
+    assert file_text(files, "app/mailboxes.blood").contains("{ return Support.receive(inbound, entity)? }")
+    assert file_text(files, "main.blood").contains("MailRelay(web),\n")
+    assert file_text(files, "main.blood").contains("Mailboxes.Live(settings.database.clone()),\n")
+    assert files.any { f => f.path == "app/models/post.blood" }
+    assert files.any { f => f.path == "db/migrate/20261228120011_create_vein_rich_texts.blood" }
+    let .Some(other) = app_with([first_mailbox(), rich]) else { assert false; return }
+    assert file_text(files, "main.blood") == file_text(other, "main.blood")
+}
+
 test "a mailbox receives the message and its parsed entity" {
     let text = mail_text(first_mailbox(), "app/mailboxes/support.blood")
     assert text.contains("pub fn Support.receive(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)\n")
@@ -399,6 +475,11 @@ test "a pattern with a byte that could end or escape a string is refused" {
     assert pattern_refused("a{@x")
     assert pattern_refused("a b@x")
     assert pattern_refused("a\n@x")
+}
+
+test "a pattern with a letter outside ASCII is refused" {
+    assert pattern_refused("é@x")
+    assert pattern_refused("a@éxample.com")
 }
 
 test "a star inside a domain label is refused" {

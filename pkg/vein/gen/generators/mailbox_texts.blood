@@ -71,7 +71,8 @@ priv fn mailbox_settings_checked() -> u64 needs { vein.Secrets, std.Log } {
     let bad: u64 = 0
     for key in NUMBER_SETTINGS {
         let .Some(text) = vein.Secrets.get(key) else { continue }
-        if (try std.num.parse_u64(text.expose().trim())).is_err() {
+        let parsed: Option<u64> = try std.num.parse_u64(text.expose().trim())
+        if parsed is .None {
             std.Log.log(.Warn, "__APP__.mailbox", "setting is not a whole number, so its default is used", [.Str("op", "settings"), .Str("key", key)])
             bad += 1
         }
@@ -327,8 +328,9 @@ priv fn settled(id: i64, state: vein.mailbox.State) needs { sql.Db, std.sys.Cloc
     std.Log.log(.Info, "__APP__.mailbox", "settled", [.Str("op", "settle"), .Int("id", id), .Str("state", shown)])
 }
 
-/// Deletes the settled messages past their retention, outside any transaction, and logs how
-/// many went (`count`) and how many have waited `pending` for more than an hour (`pending`; at
+/// Deletes the settled messages past their retention, outside any transaction (each message's
+/// row goes in a transaction of its own, before its bytes; one transaction around the sweep would
+/// bring back rows whose bytes are gone when it fails part way), and logs how many went (`count`) and how many have waited `pending` for more than an hour (`pending`; at
 /// `Warn` when any has: its job is failing, see `__APP__ jobs failed`).
 pub fn sweep_mail(mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } fails { vein.job.Error } {
     let swept = vein.mailbox.sweep(mail) catch { e => fail mail_failure(e) }
@@ -366,6 +368,8 @@ priv struct RelayLayers {
     log: str = "std.Log.Null"
     /// After `Keys.Fixed`: empty, or `, RelayKeys`.
     keys: str = ""
+    /// After `Blobs.Memory`: empty, or `, SweepBlobs`.
+    blobs: str = ""
     /// The relay's settings, as `vein.Secrets.Memory` takes them.
     secrets: str = "relay_settings()"
     /// The web settings.
@@ -377,13 +381,14 @@ priv fn relay_provide(layers: RelayLayers) -> str {
     let clock = layers.clock.clone()
     let log = layers.log.clone()
     let keys = layers.keys.clone()
+    let blobs = layers.blobs.clone()
     let secrets = layers.secrets.clone()
     let config = layers.config.clone()
     let out = "    provide {\n"
     out.push("        std.sys.Clock.$clock, std.sys.Random.Fixed, std.sys.MemFs(), $log,\n")
     out.push("        vein.crypto.Keys.Fixed$keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),\n")
     out.push("        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,\n")
-    out.push("        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,\n")
+    out.push("        vein.storage.Blobs.Memory$blobs, vein.storage.Previewer.None, vein.storage.Files.Live,\n")
     out.push("        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),\n")
     out.push("        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory($secrets),\n")
     out.push("        Site.Web($config), Site.Root($config), MailRelay($config),\n")
@@ -467,6 +472,9 @@ priv fn mailboxes_tests_text(app: str) -> str {
     out.push(relay_test("a message whose body does not parse settles failed", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let broken = \"From: ada@example.com\\r\\nMessage-ID: <broken@example.com>\\r\\nContent-Type: multipart/mixed; boundary=b\\r\\n\\r\\n--b\\r\\nContent-Type: text/plain\\r\\n\\r\\nno end\\r\\n\"\n        let _ = server.call(relay_post(broken))\n        let ids = queued_messages()?\n        for id in ids { deliver_inbound(id, mailbox_config())? }\n        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
     let retained = relay_provide(RelayLayers { clock: "Test", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
     out.push(relay_test("the nightly sweep deletes settled messages past their retention", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())?\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    out.push("// The sweep runs outside a transaction: each message's row goes in its own, before its bytes,\n// so a sweep that fails part way keeps what it deleted (one transaction around it would bring\n// back rows whose bytes are gone).\n\n")
+    let failing = relay_provide(RelayLayers { clock: "Test", keys: ", RelayKeys", blobs: ", SweepBlobs", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("a sweep that fails part way keeps the messages it deleted before", failing, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        let failed = (try sweep_mail(mailbox_config())).is_err()\n        assert failed\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
     out
 }
 
@@ -522,6 +530,22 @@ priv layer RelayKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
             block += 1
         }
         out
+    }
+
+    ..
+}
+
+/// `Blobs`, except that its second `remove` fails: a sweep that fails part way.
+priv layer SweepBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    let removes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        let n: u64 = removes.with_mutex { r =>
+            r += 1
+            r
+        }
+        if n == 2 { fail .Io }
+        vein.storage.Blobs.remove(key)?
     }
 
     ..
