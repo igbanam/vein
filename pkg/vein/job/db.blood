@@ -3,10 +3,15 @@ namespace vein.job
 /// The queue in the app's database: one table, `vein_jobs` (`schema_sql`).
 ///
 /// Every time a lease compares or sets is the database's own clock, so workers on hosts whose
-/// clocks disagree still agree on who holds a job. `claim` is one atomic statement (with
-/// `FOR UPDATE SKIP LOCKED` on PostgreSQL); each claim adds one to the job's fencing token, and
-/// every write on a claim names the token it holds, so a worker whose lease lapsed and was
-/// claimed again gets `LeaseLost` instead of overwriting the new holder. A finished job's row is
+/// clocks disagree still agree on who holds a job. On SQLite `claim` is one atomic statement
+/// under the database's write lock; on PostgreSQL it is one transaction (below). Each claim adds
+/// one to the job's fencing token, and every write on a claim names the token it holds, so a
+/// worker whose lease lapsed and was claimed again gets `LeaseLost` instead of overwriting the
+/// new holder. `extend` also needs the lease not to have run out by the database's clock (ruling
+/// L-extend-live): a holder whose lease lapsed gets `LeaseLost` even before anyone claimed the
+/// job again, so a lapsed lease is never revived beside a successor counted under the key's
+/// limit. Not closed: an `extend` evaluated just before the lease runs out and committed after
+/// another worker's claim counted the key's live claims leaves both live. A finished job's row is
 /// deleted (its key is free again); a failed job's row stays, with its reason, and frees its key (the same statement clears it).
 /// A lease is held between one second and 24 hours (SQLite compares times at one-second
 /// resolution); a zero or negative lease is one second.
@@ -14,16 +19,24 @@ namespace vein.job
 ///
 /// Concurrency limits (ruling W3-10): the claim skips a job whose concurrency key already has its
 /// limit of live claims (claimed, lease not run out). On SQLite the one statement is atomic under
-/// the database's write lock. On PostgreSQL (ruling W4-34) the claim is one transaction: it reads
-/// the next open job, row-locked with `SKIP LOCKED`; a job with a key is taken only under
-/// `pg_try_advisory_xact_lock` on a 64-bit hash (`hashtextextended`) of its own key, with the
-/// key's live claims counted after the lock is granted. A job whose key's lock another claim
-/// holds is skipped for the next (at most eight per claim); a key found at its limit after its
-/// lock was granted ends the claim with none, so that job waits one poll. A claim therefore holds
-/// at most one advisory lock and never waits for one, and a key's live claims stay within its
-/// limit however its jobs appear meanwhile (run on PostgreSQL 15 and 19 by `tools/vein-pg`: two
-/// workers, one key at limit 1, 200 jobs; WP-3A). Two keys whose hashes collide share a lock,
-/// which only makes their claims skip each other now and then.
+/// the database's write lock. On PostgreSQL a claim is one READ COMMITTED transaction that never
+/// waits on another claim and holds at most one advisory lock. A job with a concurrency key is
+/// taken only while that key's live claims (claimed, lease not run out by the database's clock)
+/// are below the job's limit, counted under the key's lock, however jobs and keys appear
+/// meanwhile. Every later write on a claim is fenced by its token. (Rulings W4-34, L-claim-keys:
+/// the lock is `pg_try_advisory_xact_lock(<vein.job's class>, hashtext(key))`; a key whose lock
+/// is held elsewhere, or found at its limit, is left out for the rest of the claim, at most eight
+/// candidates are read, and after a key found at its limit only jobs without a key are taken.
+/// Two keys with one `hashtext` share a lock, which only makes a claim skip one needlessly. Run on
+/// PostgreSQL 15 and 19 by `tools/vein-pg`, WP-3A.)
+///
+/// Not promised: that at most `limit` jobs of a key are executing (a worker that outlives its
+/// lease runs beside its successor); that a claimable job is claimed on the first poll, or that
+/// an empty claim means an empty queue (workers contending for one key at a limit above 1 take it
+/// one claim at a time, since a refused worker skips that key for its claim); anything for a
+/// `claim` called inside a caller's transaction (it inherits the caller's isolation level and
+/// holds its locks to the caller's commit: call `claim` outside one); anything for limits that
+/// differ between jobs of one key.
 ///
 /// The failed set: `failed` answers at most 100 jobs; `revive` makes a failed job ready now with
 /// its attempts at 0 and its reason cleared (its saved cursor is kept, so a resumable job
@@ -159,47 +172,60 @@ priv fn db_claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> nee
 }
 
 /// One claim. On SQLite it is one atomic statement. On PostgreSQL it is one write transaction
-/// (ruling W4-34): the next open candidate, row-locked with `SKIP LOCKED`; an unkeyed candidate
-/// is taken at once; for a keyed one `pg_try_advisory_xact_lock` on its own key alone, then the
-/// key's live claims counted after the lock (a fresh snapshot, READ COMMITTED, so every claim
-/// committed by the lock's last holder is seen), and the candidate is taken while that count is
-/// under its limit. A candidate whose lock is not granted is skipped and the next one read, up to
-/// `CANDIDATES_PER_CLAIM`; a key found full after its lock was granted ends the claim with none
-/// (no second lock is tried). So a claim holds at most one advisory lock, and no key's claims
-/// can pass its limit however keys appear meanwhile.
+/// (rulings W4-34, L-claim-keys): the next open candidate, row-locked with `SKIP LOCKED`; an
+/// unkeyed candidate is taken at once; for a keyed one `pg_try_advisory_xact_lock` on its own key
+/// alone, then the key's live claims counted after the lock (a fresh snapshot, READ COMMITTED, so
+/// every claim committed by the lock's last holder is seen), and the candidate is taken while
+/// that count is under its limit. A key whose lock is not granted is left out (by key) for the
+/// rest of the claim and the next candidate read, up to `CANDIDATES_PER_CLAIM`. A key found full
+/// after its lock was granted is left out too, and from then on the claim reads only candidates
+/// that need no lock (unkeyed jobs), so a claim holds at most one advisory lock.
 priv fn claim_row(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> Option<ClaimRow> needs { sql.Db } fails { sql.Error } {
     if !(dialect is .Postgres) {
         return claim_sql(dialect, queues, lease).returning_opt<ClaimRow>()?
     }
     sql.tx_write { mut t =>
-        let skipped: Vec<i64> = []
-        while skipped.len() < CANDIDATES_PER_CLAIM {
-            let found: Option<CandidateRow> = t.query_opt<CandidateRow>(candidate_sql(queues, skipped))?
+        let left_out: Vec<str> = []
+        let locked = false
+        let reads: u64 = 0
+        while reads < CANDIDATES_PER_CLAIM {
+            reads += 1
+            let found: Option<CandidateRow> = t.query_opt<CandidateRow>(candidate_sql(queues, left_out, locked))?
             let .Some(c) = found else {
                 return .None
             }
             let .Some(key) = c.concurrency_key else {
                 return t.returning_opt<ClaimRow>(take_sql(c.id, lease))?
             }
+            if locked {
+                // This claim already holds a lock: it takes no second one.
+                return .None
+            }
             let granted: bool = t.scalar<bool>(try_lock_sql(key))?
             if !granted {
-                skipped.push(c.id)
+                left_out.push(key.clone())
                 continue
             }
             let live: i64 = t.scalar<i64>(live_claims_sql(key))?
             let limit: i64 = c.concurrency_limit ?? 1
-            if live >= limit {
-                return .None
+            if live < limit {
+                return t.returning_opt<ClaimRow>(take_sql(c.id, lease))?
             }
-            return t.returning_opt<ClaimRow>(take_sql(c.id, lease))?
+            left_out.push(key.clone())
+            locked = true
         }
         .None
     }?
 }
 
-/// The most candidates one PostgreSQL claim reads before it answers none: each candidate whose
-/// key's lock is held elsewhere costs one more.
+/// The most candidates one PostgreSQL claim reads before it answers none: each key whose lock is
+/// held elsewhere costs one more.
 priv const CANDIDATES_PER_CLAIM: u64 = 8
+
+/// The first of the two `int4` keys of every advisory lock a job claim takes (`vjob` in ASCII);
+/// the second is `hashtext` of the concurrency key. The two-integer form keeps the claim's locks
+/// apart from the single-`bigint` locks of the migrator (`8342001`) and the cable's topics.
+priv const JOB_LOCK_CLASS: str = "1986686818"
 
 @derive(sql.Row)
 priv struct CandidateRow {
@@ -369,25 +395,32 @@ priv fn busy_sql(now: sql.Query) -> sql.Query {
 }
 
 /// PostgreSQL only: the next open job on `queues` (the claim's order and its hold-back of keys
-/// already at their limit), leaving out `skipped`, row-locked for this transaction and skipping
-/// rows another claim holds.
-priv fn candidate_sql(queues: [str], skipped: [i64]) -> sql.Query {
+/// already at their limit), row-locked for this transaction and skipping rows another claim
+/// holds. It leaves out jobs of the keys in `left_out` (bound values), or, with `unkeyed_only`,
+/// every job that has a key.
+priv fn candidate_sql(queues: [str], left_out: [str], unkeyed_only: bool) -> sql.Query {
     let names = sql.list(queues)
     let open = open_sql(now_sql(.Postgres))
     let busy = busy_sql(now_sql(.Postgres))
-    let left_out = if skipped.is_empty() {
+    let leaving = if unkeyed_only {
+        sql.frag(" AND j.concurrency_key IS NULL")
+    } else if left_out.is_empty() {
         sql.frag("")
     } else {
-        let ids = sql.list(skipped)
-        sql" AND j.id NOT IN $ids"
+        let keys = sql.list(left_out)
+        sql" AND (j.concurrency_key IS NULL OR j.concurrency_key NOT IN $keys)"
     }
-    sql"SELECT j.id, j.concurrency_key, j.concurrency_limit FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1))$left_out ORDER BY j.priority, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+    sql"SELECT j.id, j.concurrency_key, j.concurrency_limit FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1))$leaving ORDER BY j.priority, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
 }
 
-/// PostgreSQL only: tries the transaction-scoped advisory lock on the 64-bit hash of `key`,
-/// without waiting; whether it was granted.
+/// PostgreSQL only: tries the transaction-scoped advisory lock `(JOB_LOCK_CLASS, hashtext(key))`
+/// without waiting; whether it was granted. Two keys with one `hashtext` share a lock, which only
+/// makes a claim skip one of them needlessly: the live claims are counted by the key's text.
 priv fn try_lock_sql(key: str) -> sql.Query {
-    sql"SELECT pg_try_advisory_xact_lock(hashtextextended($key, 0))"
+    // A program constant written as text: bound, it would travel as `int8`, and the two-key
+    // form takes `int4`s.
+    let class = sql.frag(JOB_LOCK_CLASS)
+    sql"SELECT pg_try_advisory_xact_lock($class, hashtext($key))"
 }
 
 /// PostgreSQL only: the live claims of `key` (claimed, lease not run out).
@@ -461,7 +494,8 @@ priv fn extend_sql(dialect: sql.Dialect, claim: Claim, lease: std.time.Duration)
     let lease_ns = lease_ns_of(lease)
     let id = claim.id.raw
     let token = claim.token
-    sql"UPDATE vein_jobs SET lease_until = $now + $lease_ns WHERE id = $id AND token = $token AND state = 'claimed'"
+    let still = now_sql(dialect)
+    sql"UPDATE vein_jobs SET lease_until = $now + $lease_ns WHERE id = $id AND token = $token AND state = 'claimed' AND lease_until >= $still"
 }
 
 priv fn checkpoint_sql(dialect: sql.Dialect, claim: Claim, cursor: [u8]) -> sql.Query {

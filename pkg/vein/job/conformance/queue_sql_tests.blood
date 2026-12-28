@@ -10,7 +10,7 @@ priv fn sqlite_statements() -> Vec<str> {
         "DELETE FROM vein_jobs WHERE id = ? AND token = ? AND state = 'claimed'",
         "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ?, lease_until = NULL, last_error = ?, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE CAST(strftime('%s','now') AS INTEGER) * 1000000000 END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = ? AND token = ? AND state = 'claimed'",
         "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = ?, failed_at = CAST(strftime('%s','now') AS INTEGER) * 1000000000, dedup_key = NULL WHERE id = ? AND token = ? AND state = 'claimed'",
-        "UPDATE vein_jobs SET lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = ? AND token = ? AND state = 'claimed'",
+        "UPDATE vein_jobs SET lease_until = CAST(strftime('%s','now') AS INTEGER) * 1000000000 + ? WHERE id = ? AND token = ? AND state = 'claimed' AND lease_until >= CAST(strftime('%s','now') AS INTEGER) * 1000000000",
         "UPDATE vein_jobs SET cursor = ? WHERE id = ? AND token = ? AND state = 'claimed'",
     ]
 }
@@ -25,7 +25,7 @@ priv fn postgres_statements() -> Vec<str> {
         "DELETE FROM vein_jobs WHERE id = $1 AND token = $2 AND state = 'claimed'",
         "UPDATE vein_jobs SET state = CASE WHEN attempts < max_attempts THEN 'ready' ELSE 'failed' END, run_at = (extract(epoch from clock_timestamp()) * 1000000000)::bigint + $1, lease_until = NULL, last_error = $2, failed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE (extract(epoch from clock_timestamp()) * 1000000000)::bigint END, dedup_key = CASE WHEN attempts < max_attempts THEN dedup_key ELSE NULL END WHERE id = $3 AND token = $4 AND state = 'claimed'",
         "UPDATE vein_jobs SET state = 'failed', lease_until = NULL, last_error = $1, failed_at = (extract(epoch from clock_timestamp()) * 1000000000)::bigint, dedup_key = NULL WHERE id = $2 AND token = $3 AND state = 'claimed'",
-        "UPDATE vein_jobs SET lease_until = (extract(epoch from clock_timestamp()) * 1000000000)::bigint + $1 WHERE id = $2 AND token = $3 AND state = 'claimed'",
+        "UPDATE vein_jobs SET lease_until = (extract(epoch from clock_timestamp()) * 1000000000)::bigint + $1 WHERE id = $2 AND token = $3 AND state = 'claimed' AND lease_until >= (extract(epoch from clock_timestamp()) * 1000000000)::bigint",
         "UPDATE vein_jobs SET cursor = $1 WHERE id = $2 AND token = $3 AND state = 'claimed'",
     ]
 }
@@ -40,7 +40,7 @@ priv fn postgres_candidate(skipped: str) -> str {
 /// key's running count read after it, and the take.
 priv fn postgres_claim_statements() -> Vec<str> {
     [
-        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
+        "SELECT pg_try_advisory_xact_lock(1986686818, hashtext($1))",
         "SELECT COUNT(*) FROM vein_jobs WHERE concurrency_key = $1 AND state = 'claimed' AND lease_until >= (extract(epoch from clock_timestamp()) * 1000000000)::bigint",
         "UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = (extract(epoch from clock_timestamp()) * 1000000000)::bigint + $1 WHERE id = $2 RETURNING id, token, payload, attempts, max_attempts, cursor",
     ]
@@ -271,7 +271,7 @@ test "the whole PostgreSQL claim is one transaction" {
     }
 }
 
-test "a keyed candidate whose lock is not granted is skipped, and the next candidate leaves it out" {
+test "a keyed candidate whose lock is not granted is skipped, and the next candidate leaves out its key" {
     provide { Skewed.Clock, sql.Recorder(.Postgres), Queue.Db } {
         sql.RecorderCtrl.push_rows(candidate_row(7, .Some("report-7")))
         sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(false)))
@@ -279,20 +279,53 @@ test "a keyed candidate whose lock is not granted is skipped, and the next candi
         assert got.is_none()
         let sent = recorded_statements()
         assert sent.len() == 3
-        assert sent[2].text == postgres_candidate(" AND j.id NOT IN ($3)")
-        assert sent[2].params == [sql.Val.Text("default"), sql.Val.Text("mail"), sql.Val.Int(7)]
+        assert sent[2].text == postgres_candidate(" AND (j.concurrency_key IS NULL OR j.concurrency_key NOT IN ($3))")
+        assert sent[2].params == [sql.Val.Text("default"), sql.Val.Text("mail"), sql.Val.Text("report-7")]
     }
 }
 
-test "a keyed candidate whose key is full after the lock is not taken, and no second lock is tried" {
+test "every refused key is left out for the rest of the claim, so an unkeyed job behind them is taken" {
+    provide { Skewed.Clock, sql.Recorder(.Postgres), Queue.Db } {
+        sql.RecorderCtrl.push_rows(candidate_row(7, .Some("a")))
+        sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(false)))
+        sql.RecorderCtrl.push_rows(candidate_row(8, .Some("b")))
+        sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(false)))
+        sql.RecorderCtrl.push_rows(candidate_row(9, .None))
+        sql.RecorderCtrl.push_rows(taken_row(9))
+        let got = Queue.claim(["default", "mail"], std.time.seconds(300))?
+        assert got.is_some()
+        let sent = recorded_statements()
+        assert sent[4].text == postgres_candidate(" AND (j.concurrency_key IS NULL OR j.concurrency_key NOT IN ($3, $4))")
+        assert sent[4].params == [sql.Val.Text("default"), sql.Val.Text("mail"), sql.Val.Text("a"), sql.Val.Text("b")]
+    }
+}
+
+test "a key full after its lock is left out and the claim goes on to a job that needs no lock" {
+    provide { Skewed.Clock, sql.Recorder(.Postgres), Queue.Db } {
+        sql.RecorderCtrl.push_rows(candidate_row(7, .Some("report-7")))
+        sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(true)))
+        sql.RecorderCtrl.push_rows(one_value("count", .Int(1)))
+        sql.RecorderCtrl.push_rows(candidate_row(8, .None))
+        sql.RecorderCtrl.push_rows(taken_row(8))
+        let got = Queue.claim(["default", "mail"], std.time.seconds(300))?
+        assert got.is_some()
+        let texts = call_texts()
+        assert texts.len() == 5
+        assert texts[3] == postgres_candidate(" AND j.concurrency_key IS NULL")
+        assert recorded_statements()[4].params == [sql.Val.Int(300000000000), sql.Val.Int(8)]
+    }
+}
+
+test "after a key found full, a keyed candidate is not locked: no second lock is tried" {
     provide { Skewed.Clock, sql.Recorder(.Postgres), Queue.Db } {
         sql.RecorderCtrl.push_rows(candidate_row(7, .Some("report-7")))
         sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(true)))
         sql.RecorderCtrl.push_rows(one_value("count", .Int(1)))
         sql.RecorderCtrl.push_rows(candidate_row(8, .Some("other")))
+        sql.RecorderCtrl.push_rows(one_value("pg_try_advisory_xact_lock", .Bool(true)))
         let got = Queue.claim(["default"], std.time.seconds(300))?
         assert got.is_none()
-        assert recorded_statements().len() == 3
+        assert recorded_statements().len() == 4
     }
 }
 
