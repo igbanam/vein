@@ -93,7 +93,60 @@ threshold. Compare 1 put all four benchmarks under `wall_suspect` (ratios 1.55×
   send — `run_job` needs `AppServices`, the app's own `PasswordResetMail` needs the host, and
   `Ping` sends no mail — cost if wrong: none for `Ping`; a benchmark of the reset job would need
   the real layer.
+- Ruling 43d-bench-keys: `tools/vein-check`'s `KeysFixedOutsideTests` allows `Keys.Fixed` in a
+  file named `bench.blood` (exactly that name), as in `*_tests.blood` — a benchmark may not
+  declare `needs`, and a function other than `main` or a test may not provide
+  `std.sys.Random.Live` (refused `service_wiring`, measured), so every key a benchmark can hold
+  is a known one; `Keys.Live` over the fixed random source would pass the rule's text with the
+  same public key, which hides it instead of saying it — cost if wrong: a production file named
+  `bench.blood` could use the public key unflagged; the lead may prefer to narrow the exemption to
+  `examples/blog/bench.blood`. Tests: "Keys.Fixed in a package's benchmark file is allowed, as in
+  its tests", "Keys.Fixed in a file whose name only ends in bench is reported".
 - Ruling 43d-checksum: each benchmark answers the last answer's status (the index: status ×
   1,000 + posts listed; the job: 1 when performed) — `blood bench` compares the answer as a
   checksum, so it must not depend on the iteration count, and it proves the page was the one
   meant — cost if wrong: a change to those pages' outcome forces a re-record (exit 1, not 2).
+
+## Step 3: the fuzz tests that were cut (STATUS WP-43 items 1 and 2)
+
+B15 re-checked first, in a throwaway package outside the repository (its own `BLOOD_DB`,
+deleted): `std.enc.push_hex`, `std.sys.MemFs()`, `std.sys.Clock.Test` with `TestControl.advance`,
+a layer holding `Shared.new_mutex`, and `std.url.encode_component` each ran in a `fuzz:` test on
+the VM (5 of 5 pass). `http.serve_file` and `http.Form.parse` were checked by the tests below,
+which run them on the VM. One more refusal seen: `dbg(...)` in a tape test is a host effect
+("host effects require native execution"); the tests here do not use it.
+
+What each cut test now drives (all on the tape; each mutation below was made, watched failing,
+and restored):
+
+| Where | Was cut around | Now | Mutation caught |
+|---|---|---|---|
+| `pkg/vein/web/pipeline/fuzz_tests.blood` | `http.serve_file` under `MemFs` (drove the steps of `before_routing`) | "fuzz: before_routing never traps on arbitrary heads and bodies, files included": `before_routing` itself; half the cases try all 15 file targets (`file_targets()`: plain, climbing, escaped, decorated) under the default settings; asserts no control byte in `Location`, never the file outside the public folder, a public file's bytes only to a `GET`, and the files exist | `serve_file` rooted at `/app` instead of `config.public_dir` |
+| `pkg/vein/web/visit/fuzz_tests.blood` | the visit's lock, `Clock.Test` | "fuzz: a visit opened with its lock on an arbitrary cookie header never traps and keeps no session" (`Visit.open`, the five request layers, `close_visit`) | — (a no-trap test; its session facts are the round trip's) |
+| same | the session's seal (WP-22 deferred minor "fuzz never reaches sealing") | "fuzz: session entries the tape chose are sealed into the cookie, read back next request, and lost when it changes or expires" | the session sealed with no expiry |
+| same | `http.Form.parse` (WP-22's `form_field`) | "fuzz: form_field reads the first value of a well-formed field as http.Form.parse does" (76,962 cases agreed in 20 s) | `form_decode` keeping `+` |
+| `pkg/vein/web/params/fuzz_tests.blood` | upstream's request reader | "fuzz: a whole request reads into params or is refused 400, 413 or 414, never traps": a parsed request through `request_tree` and `params_at` | `collect_form`'s `max_keys` check removed |
+| `pkg/vein/crypto/keys_tests.blood` | sealing (native property only) | "fuzz: a seal of arbitrary bytes opens to them under a rotated ring, and never with a bit flipped" (`Keys.Live`, `Random.Fixed`) | the purpose left out of the subkey; the ring opened under its first key only |
+| `pkg/vein/crypto/messages_tests.blood` | sealing and `Clock.Test` | "fuzz: a message reads back until its expiry and not from it, and never with a bit flipped" | the expiry check skipped |
+| `pkg/vein/record/extras/fuzz_tests.blood` | the sealing path | "fuzz: a sealed value of arbitrary bytes reads back from its column under its purpose only", "fuzz: stored bytes the tape chose read as a sealed value that never opens" | the purpose left out of `Sealed`'s key and associated data |
+| `pkg/vein/mail/fuzz_tests.blood` | `std.enc.push_hex` (encode was native only) | "fuzz: encode never traps on arbitrary field text and writes only sendable messages" (the native property's draws; the property stays) | `Bcc` let through as a custom header |
+| `pkg/vein/i18n/fuzz_tests.blood` | `std.sys.MemFs` | "fuzz: a locale folder of arbitrary files loads through the file system or fails, never traps" (`Tables.load_dir` over 1 to 3 drawn files) | a trap injected in `load_dir`'s per-file loop |
+
+Two mutations survived, both behind a second guard: letting a `POST` reach the public files
+(upstream's `serve_file` answers it without the bytes) and removing `static_path`'s dot-segment
+rule (upstream's `serve_file` refuses `..` itself). `static_path`'s own fuzz test holds that rule;
+the whole-path test holds the outcome. Two facts the new tests pin about upstream's reader: it
+refuses a header only for a control byte in it, and it refuses a malformed `%` escape in a
+request target (the params test encodes `%`; malformed escapes reach the collector through the
+body).
+
+- Ruling 43d-folders: the cut `before_routing` fuzz test is replaced by the whole one (it drove a
+  subset of the same steps); every other new test sits beside the cut one, which stays (they
+  reach text upstream's reader refuses), and the native properties keep their fixed seeds — cost
+  if wrong: a few seconds more per gate run.
+- Ruling 43d-preload (item 2): `vein.record.preload` keeps its key that captures nothing.
+  Re-tried on 0.0.25 by editing it in place: a key capturing `at` is refused `view_escapes`
+  ("`kept` borrows `at`", the U10b reason), a key capturing `at` and failing `block_expand`;
+  B15's lift covers only a failing key that captures nothing, and the key needs `at`. The comment
+  at the call says so — cost if wrong: none; `keyed_parent` keeps filing a non-integer key under
+  `i64.MIN`.
