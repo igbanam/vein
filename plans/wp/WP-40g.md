@@ -41,7 +41,9 @@ caller without the password learned the limit (addendum 2, requirement 1, "nothi
 told to an unauthenticated caller"); `check_head` instead requires a `Content-Length` (411
 without, chunked refused) of at most `max_bytes` (413) after the password, the server reads no
 more than the announced length, and `take_mail` checks the body's length again — cost if wrong: a
-relay route whose cap is the configured limit (one constant).
+relay route whose cap is the configured limit (one constant). Superseded in fix round 1 by the
+lead's L-relay-cap: the route's cap is `MOST_MAIL_BYTES` (100 MiB, a public constant), the
+configured limit is still judged only after the password.
 
 Ruling: the host guard runs first on the relay's route, before the password: a request the guard
 would refuse or redirect is 403 with no `Location` (requirement 4 said where the guard would
@@ -73,7 +75,7 @@ Ruling: the routing job is enqueued with `vein.job.Queue.Db` inside `sql.InTx(tx
 the queue's own database is not in reach of the root — cost if wrong: routing jobs wait in the
 app's database until the note is followed.
 
-Ruling: `deliver_mail` answers a message that is no longer stored (swept, or never there) by
+Ruling: `deliver_inbound` (named `deliver_mail` until fix round 1) answers a message that is no longer stored (swept, or never there) by
 doing nothing; Malformed → `failed`; `Unrouted` → `unrouted`; a mailbox's failure, a store or
 database failure fail the job (retried); every settled state is logged with `op`, the row's `id`
 and the state only — requirement 6 — cost if wrong: none.
@@ -137,9 +139,46 @@ Ruling: a full app's JSON resource with rich text uses the app's own store (`vei
 in its layer's needs); only an API app gives `write` a `Blobs.Memory` of its own — a full app has
 a store, and its embeds are its files — cost if wrong: none.
 
+## Fix round 1 (after the task and security reviews)
+
+Lead rulings built: L-relay-cap, L-relay-http, L-setting-typo, and security finding 7. Routed to
+other tasks, not built here: L-pending-age (Task 8, wired by Task 7b) and L-gate8-early (Task 6b).
+Until gate 8 runs a generated mailbox app, the proof of the generated tests is the scratch runs
+recorded in the task report: `vein ci` on a full app with a mailbox and a rich text scaffold, 138
+of 138 at d28e7f9's generator, lint 0.
+
+Ruling: the mailbox's `deliver_mail` is renamed `deliver_inbound` — the mailer's file
+(`app/mailers/mail.blood`) declares a `deliver_mail` of its own, and the authentication generator
+calls it, so an app with a mailer (or authentication) and a mailbox did not load
+(`duplicate_definition`, found in a scratch app in this round) — cost if wrong: none.
+
+Ruling: the worker test of a mailbox (T1) claims the message's `Jobs.Inbound` with
+`vein.job.perform_next` and runs `Mailboxes.deliver(id)` under `Mailboxes.Live(<file>)`, on a
+SQLite file and `Blobs.Disk("storage")` in the test's `std.sys.MemFs()` under `std.sys.Host` (so
+nothing reaches the disk and nothing is left to remove); it does not call the app's `run_job`.
+`run_job` needs every service `AppServices` names, and `vein generate mailer` and `vein generate
+authentication` add `vein.mail.Delivery` and `PasswordResets` to it after the mailbox's test is
+written: a test that provides `AppServices` stops compiling when they run (a generator would break
+an app that passed). The arm in `app/jobs.blood` is held by a golden only; swapping it is a
+surviving mutation (report). The lead decides whether to add an anchor through which later
+generators keep such a test's provide list current — cost if wrong: one arm's line unproved by
+behaviour.
+
+Ruling: "the sweep runs outside a transaction" is held by behaviour: a `SweepBlobs` test layer
+fails the second blob removal, and the test checks that the rows the sweep deleted before stay
+deleted (one transaction around the sweep brings them back with their bytes gone) — a text golden
+could not tell a nested transaction from none, and the mutation that wraps the sweep in `tx_write`
+passed the earlier test — cost if wrong: none.
+
+Ruling: the number settings are checked when `MailRelay` and `Mailboxes.Live` are provided (a
+`let` of each layer), not in `mailbox_config()`, which runs on every request and every job; one
+`Warn` record per bad key, naming the key only — cost if wrong: none.
+
 ## Upstream symbols named and not in `tools/vein-upstream/symbols.blood`
 
 `http.header_in`, `http.line_end_of`, `http.PullStep`, the ops `http.Exchange.pull`,
 `pipe_chunk`, `on_upgrade`, `on_send`, `on_close` (the service is listed), the field
-`http.Request.rx`, and the test layer `std.sys.Env.Test` (in `apps/vein` tests). Users: the
+`http.Request.rx`, and the test layer `std.sys.Env.Test` (in `apps/vein` tests); from fix round 1, `std.sys.Fs.exists` and
+`std.sys.Fs.remove_tree` in the generated mailbox tests, and `std.text.into_bytes` and
+`std.bytes.Bytes.zeroize` in `apps/vein/ingress.blood`. Users: the
 generated `app/mailboxes.blood` (written by `vein.gen`) and `apps/vein`.
