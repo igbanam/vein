@@ -1,0 +1,215 @@
+namespace vein.mailbox
+
+// Behaviour table (design 11.3): what `sender`, `recipients`, `subject` and `text_body` read
+// from messages as mail carries them. Each row is a raw message and what the four readers
+// answer for it; one test per reader walks the table and names the rows it got wrong.
+
+priv struct MessageRow {
+    priv name: str
+    priv raw: str
+    /// The sender as `name <email>`, or "" for none.
+    priv sender: str
+    /// The recipients' emails, in order.
+    priv recipients: Vec<str>
+    priv subject: str
+    /// The text body, or `.None`.
+    priv text: Option<str>
+}
+
+priv fn message(name: str, raw: str, sender: str, recipients: [str], subject: str, move text: Option<str>) -> MessageRow {
+    MessageRow { name: name.clone(), raw: raw.clone(), sender: sender.clone(), recipients: [r.clone() for r in recipients], subject: subject.clone(), text }
+}
+
+/// A `To` header of `n` addresses, `r0@example.com` onwards.
+priv fn many_recipients(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("To: ")
+    for i in 0..n {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("r$i@example.com")
+    }
+    out.push_str("\r\n")
+    out.to_str() ?? ""
+}
+
+/// `r0@example.com` to `r<n-1>@example.com`.
+priv fn numbered(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n { out.push("r$i@example.com") }
+    out
+}
+
+priv fn message_rows() -> Vec<MessageRow> {
+    [
+        message(
+            "a plain message",
+            "From: Ada Lovelace <ada@example.com>\r\nTo: support@example.com\r\nSubject: Hello\r\n\r\nHi there\r\n",
+            "Ada Lovelace <ada@example.com>", ["support@example.com"], "Hello", .Some("Hi there\r\n"),
+        ),
+        message(
+            "folded headers",
+            "From: Ada\r\n <ada@example.com>\r\nTo: a@example.com,\r\n\tb@example.com\r\nSubject: one\r\n two\r\n\r\nx",
+            "Ada <ada@example.com>", ["a@example.com", "b@example.com"], "one two", .Some("x"),
+        ),
+        message(
+            "lines that end in a bare line feed",
+            "From: ada@example.com\nTo: a@example.com\nSubject: unix\n\nbody\n",
+            " <ada@example.com>", ["a@example.com"], "unix", .Some("body\n"),
+        ),
+        message(
+            "encoded words in the subject and the names",
+            "From: =?UTF-8?Q?J=C3=BCrgen?= <j@example.de>\r\nTo: =?ISO-8859-1?Q?Andr=E9?= <a@example.fr>\r\nSubject: =?UTF-8?B?R3LDvMOfZQ==?= aus =?UTF-8?Q?K=C3=B6ln?=\r\n\r\nx",
+            "Jürgen <j@example.de>", ["a@example.fr"], "Grüße aus Köln", .Some("x"),
+        ),
+        message(
+            "the envelope recipient comes before To and Cc",
+            "To: list@lists.example\r\nCc: c@example.com\r\nX-Original-To: inbox+7@app.example\r\n\r\nx",
+            "", ["inbox+7@app.example", "list@lists.example", "c@example.com"], "", .Some("x"),
+        ),
+        message(
+            "a group address gives its members",
+            "To: Team: a@example.com, \"B, C\" <b@example.com>;, d@example.com\r\n\r\nx",
+            "", ["a@example.com", "b@example.com", "d@example.com"], "", .Some("x"),
+        ),
+        message(
+            "an empty group gives nobody",
+            "To: undisclosed-recipients:;\r\n\r\nx",
+            "", [], "", .Some("x"),
+        ),
+        message(
+            "101 recipients, 100 kept",
+            "${many_recipients(101)}\r\nx",
+            "", numbered(100), "", .Some("x"),
+        ),
+        message(
+            "what is not an address is skipped",
+            "To: not-an-address, <ok@example.com>, bad@@example.com, Ada (the first) <ada@example.com>, last@example.com\r\n\r\nx",
+            "", ["ok@example.com", "last@example.com"], "", .Some("x"),
+        ),
+        message(
+            "an encoded word cannot add an address",
+            "From: =?UTF-8?Q?a=40evil.test=3E=2C_b?= <real@example.com>\r\nTo: =?UTF-8?Q?x=40evil.test=2C_y=40evil.test?=, real@example.com\r\n\r\nx",
+            "a@evil.test>, b <real@example.com>", ["real@example.com"], "", .Some("x"),
+        ),
+        message(
+            "a control byte in a decoded name becomes a space",
+            "From: =?UTF-8?Q?A=07B?= <a@example.com>\r\n\r\nx",
+            "A B <a@example.com>", [], "", .Some("x"),
+        ),
+        message(
+            "the first of two senders",
+            "From: \"Lovelace, Ada\" <ada@example.com>, b@example.com\r\n\r\nx",
+            "Lovelace, Ada <ada@example.com>", [], "", .Some("x"),
+        ),
+        message(
+            "the first of two From headers and of two Subject headers",
+            "From: a@example.com\r\nFrom: b@example.com\r\nSubject: first\r\nSubject: second\r\n\r\nx",
+            " <a@example.com>", [], "first", .Some("x"),
+        ),
+        message(
+            "a sender that is not an address",
+            "From: nobody\r\nTo: a@example.com\r\nTo: b@example.com\r\n\r\nx",
+            "", ["a@example.com", "b@example.com"], "", .Some("x"),
+        ),
+        message(
+            "a multipart/alternative body gives its text part",
+            "Content-Type: multipart/alternative; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>rich</p>\r\n--b1\r\nContent-Type: Text/Plain; charset=utf-8\r\n\r\nplain text\r\n--b1--\r\n",
+            "", [], "", .Some("plain text"),
+        ),
+        message(
+            "an HTML-only message has no text body",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<p>rich</p>",
+            "", [], "", .None,
+        ),
+        message(
+            "a multipart message with no text part has no text body",
+            "Content-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>rich</p>\r\n--b1\r\nContent-Type: application/pdf\r\n\r\n%PDF\r\n--b1--\r\n",
+            "", [], "", .None,
+        ),
+        message(
+            "a text attachment is not the body, a nested text part is",
+            "Content-Type: multipart/mixed; boundary=b1\r\n\r\n--b1\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\n\r\nnotes\r\n--b1\r\nContent-Type: multipart/alternative; boundary=b2\r\n\r\n--b2\r\nContent-Type: text/plain\r\n\r\nnested\r\n--b2--\r\n--b1--\r\n",
+            "", [], "", .Some("nested"),
+        ),
+        message(
+            "a quoted-printable body in ISO-8859-1",
+            "Content-Type: text/plain; format=flowed; charset=\"ISO-8859-1\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9",
+            "", [], "", .Some("café"),
+        ),
+        message(
+            "a base64 body",
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n",
+            "", [], "", .Some("hello"),
+        ),
+        message(
+            "bytes that are not UTF-8 become U+FFFD",
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\na=FFb",
+            "", [], "", .Some("a\u{FFFD}b"),
+        ),
+        message(
+            "no headers at all",
+            "\r\njust a body",
+            "", [], "", .Some("just a body"),
+        ),
+    ]
+}
+
+/// The row's message parsed as a mailbox does, or `.None` when it does not parse.
+priv fn parsed(r: MessageRow) -> Option<vein.mime.Entity> {
+    match try vein.mime.parse_entity(std.bytes.of_str(r.raw), Config {}.limits) {
+        .Ok(e) => .Some(e),
+        .Err(_) => .None,
+    }
+}
+
+priv fn emails(all: [vein.mail.Address]) -> Vec<str> {
+    [a.email.clone() for a in all]
+}
+
+test "every row of the message table parses" {
+    let wrong: Vec<str> = []
+    for r in message_rows() {
+        if parsed(r) is .None { wrong.push(r.name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "every row of the message table gives its sender" {
+    let wrong: Vec<str> = []
+    for r in message_rows() {
+        let .Some(e) = parsed(r) else { continue }
+        let got = match sender(e) {
+            .Some(a) => "${a.name} <${a.email}>",
+            .None => "",
+        }
+        if got != r.sender { wrong.push(r.name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "every row of the message table gives its recipients" {
+    let wrong: Vec<str> = []
+    for r in message_rows() {
+        let .Some(e) = parsed(r) else { continue }
+        if emails(recipients(e)) != r.recipients { wrong.push(r.name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "every row of the message table gives its subject" {
+    let wrong: Vec<str> = []
+    for r in message_rows() {
+        let .Some(e) = parsed(r) else { continue }
+        if subject(e) != r.subject { wrong.push(r.name.clone()) }
+    }
+    assert wrong == []
+}
+
+test "every row of the message table gives its text body" {
+    let wrong: Vec<str> = []
+    for r in message_rows() {
+        let .Some(e) = parsed(r) else { continue }
+        if text_body(e) != r.text { wrong.push(r.name.clone()) }
+    }
+    assert wrong == []
+}

@@ -1,6 +1,17 @@
 namespace vein.mailbox
 
-// Taking a message in (contracts 28, ruling W4-12).
+// Taking a message in (contracts 28, ruling W4-12). The bytes come from the network before any
+// session exists, so the order is: bound the size, judge the header block, and only then store.
+//
+// Only the header block is parsed here, and by `vein.mime`'s own reader: the block (at most
+// `limits.max_header_bytes` and its blank line) is handed to `vein.mime.parse_entity` behind two
+// header lines that make the entity a plain 7bit leaf, so the parser reads the block and nothing
+// else decides the outcome. `vein.mime` reads a repeated `Content-Type` or
+// `Content-Transfer-Encoding` as its first occurrence (its documented rule), so the message's
+// own cannot make the entity a multipart or pick a decoder. A body that will not parse (a
+// missing delimiter, an unknown transfer encoding, nesting too deep) is therefore stored, and
+// the app's job meets `Malformed` when it asks for the entity: sloppy mail is kept for a person
+// to look at, not bounced.
 
 /// What `accept` answers: a message stored now, or one a relay had delivered before.
 pub enum Accepted {
@@ -10,21 +21,179 @@ pub enum Accepted {
     Known(Inbound)
 }
 
+/// The record and the name a message's blob is attached under.
+priv const BLOB_RECORD: str = "vein.mailbox"
+priv const BLOB_NAME: str = "raw"
+
+/// The longest `Message-ID` kept as a row's key, in bytes: the longest line RFC 5322 allows.
+/// The key is indexed, and an index entry has a size limit on PostgreSQL.
+priv const MESSAGE_ID_MAX: u64 = 998
+
+/// The two header lines put before a message's header block when it is judged: they make the
+/// entity `vein.mime` reads a leaf whose body is taken as it is.
+priv const LEAF_HEADERS: str = "Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n"
+
+/// How many headers `LEAF_HEADERS` holds.
+priv const LEAF_HEADER_COUNT: u64 = 2
+
 /// Takes one raw message in. In order: over `config.max_bytes` fails `TooLarge`; the header block
 /// is parsed under `config.limits` (`Malformed`); the bytes are stored with
 /// `vein.storage.store("message.eml", "application/octet-stream", raw)`; the row is inserted
-/// `pending` and the blob attached as `("vein.mailbox", id, "raw")`. When a row with the same
-/// message id and checksum exists, it answers `Known` with that row and purges the blob it just
-/// stored. A message with no `Message-ID` header is keyed by its checksum. Nothing of the message
-/// is logged (target `vein.mailbox`: `op`, `id`, `state`, `bytes`).
+/// `pending` and the blob attached as `("vein.mailbox", id, "raw")`, both or neither. When a row
+/// with the same message id and checksum exists, it answers `Known` with that row and purges the
+/// blob it just stored (that one only). Nothing is stored before both checks pass.
+///
+/// A message is keyed by the first `Message-ID` header's value. One with no such header, an empty
+/// one, one longer than 998 bytes or one holding a control byte is keyed by its checksum instead.
+/// More bytes than `vein.storage.store` takes (100 MiB) is `TooLarge` too.
+///
+/// A failure after the blob is stored (`Database`) removes that blob again, best effort; what is
+/// left is an unattached blob, which `vein.storage.sweep_unattached` removes. A spare blob that
+/// cannot be purged on `Known` is logged and left to the same sweep: the answer is still `Known`.
+///
+/// Nothing of the message is logged (target `vein.mailbox`: `op`, `id`, `state`, `bytes`): one
+/// `Info` record for `New` (`op=accept`), for `Known` (`op=known`), and for a refusal
+/// (`op=too_large`, `op=malformed`); one `Warn` record for a spare blob left behind (`op=purge`).
 ///
 /// It runs in the caller's transaction when one is provided (`sql.InTx`), so the app enqueues its
 /// routing job with the row, for `New` only. A crash between the blob and the row leaves an
 /// unattached blob, which `vein.storage.sweep_unattached` removes.
-// pending: WP-40
 pub fn accept(raw: [u8], config: Config = Config {}) -> Accepted
     needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error }
 {
-    assert false
-    fail .TooLarge
+    let bytes = raw.len()
+    if bytes > config.max_bytes {
+        note_refusal("too_large", bytes)
+        fail .TooLarge
+    }
+    let named = match try message_id_in(raw, config.limits) {
+        .Ok(id) => id,
+        .Err(e) => {
+            note_refusal("malformed", bytes)
+            fail .Malformed(e)
+        },
+    }
+    let blob = match try vein.storage.store("message.eml", "application/octet-stream", raw) {
+        .Ok(b) => b,
+        .Err(.TooLarge) => {
+            note_refusal("too_large", bytes)
+            fail .TooLarge
+        },
+        .Err(e) => fail .Storage(e),
+    }
+    let message_id = named ?? blob.checksum.clone()
+    let now = std.sys.Clock.wall().ns
+    match try written_row(message_id, blob, now) {
+        .Err(e) => {
+            discard(blob)
+            fail .Database(e)
+        },
+        .Ok(.Some(row)) => {
+            let m = inbound_from(row)?
+            std.Log.log(.Info, LOG_TARGET, "message stored", [.Str("op", "accept"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
+            .New(m)
+        },
+        .Ok(.None) => {
+            let known = match try select_known_sql(message_id, blob.checksum).query_opt<Stored>() {
+                .Ok(.Some(row)) => row,
+                .Ok(.None) => {
+                    // The row that refused ours was deleted before it could be read.
+                    discard(blob)
+                    fail .Database(.NotFound)
+                },
+                .Err(e) => {
+                    discard(blob)
+                    fail .Database(e)
+                },
+            }
+            let m = inbound_from(known)?
+            if (try vein.storage.purge(blob)) is .Err(_) {
+                std.Log.log(.Warn, LOG_TARGET, "spare blob not removed", [.Str("op", "purge"), .Int("id", m.id)])
+            }
+            std.Log.log(.Info, LOG_TARGET, "message already stored", [.Str("op", "known"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
+            .Known(m)
+        },
+    }
+}
+
+/// Records a message refused before anything was stored: its size and why, nothing else.
+priv fn note_refusal(op: str, bytes: u64) needs { std.Log } {
+    std.Log.log(.Info, LOG_TARGET, "message refused", [.Str("op", op), .Uint("bytes", bytes)])
+}
+
+/// Writes the row for `blob` and its attachment together: as a transaction of their own, or as
+/// a savepoint of the caller's. No row when the key is taken.
+priv fn written_row(message_id: str, blob: vein.storage.Blob, now: i64) -> Option<Stored>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { insert_attached(message_id, blob, now)? }
+    }?
+}
+
+/// Inserts the row for `blob` and attaches the blob to it; no row when the key is taken.
+priv fn insert_attached(message_id: str, blob: vein.storage.Blob, now: i64) -> Option<Stored>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let row = insert_message_sql(message_id, blob.checksum, blob.id, state_text(.Pending), now).returning_opt<Stored>()?
+    if row is .Some(r) {
+        // `attach` fails with nothing but a database error.
+        vein.storage.attach(BLOB_RECORD, r.id, BLOB_NAME, blob) catch {
+            vein.storage.Error.Database(e) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+    row
+}
+
+/// Removes a blob this call stored and could not keep: its rows and bytes, or, when the rows
+/// cannot be reached (a transaction that has failed), the bytes alone. Best effort: the caller
+/// reports the failure that brought it here, and bytes that could not be removed either are
+/// one `Warn` record (`op=purge`, no id: there is no row).
+priv fn discard(blob: vein.storage.Blob) needs { vein.storage.Blobs, sql.Db, std.Log } {
+    if (try vein.storage.purge(blob)) is .Err(_) {
+        vein.storage.Blobs.remove(blob.key) catch {
+            _ => std.Log.log(.Warn, LOG_TARGET, "stored blob not removed", [.Str("op", "purge")]),
+        }
+    }
+}
+
+/// The message's key from its header block: the first `Message-ID` header's value when it can
+/// be one, else `.None`. Fails as `vein.mime` does for a header block it will not read:
+/// `TooLarge` over `limits.max_header_bytes`, `BadHeader` for a line that is not a header.
+/// Reads at most the header block and its blank line, whatever the message's size.
+priv fn message_id_in(raw: [u8], limits: vein.mime.Limits) -> Option<str> fails { vein.mime.Error } {
+    // A first line that continues nothing would continue the leaf headers put before it.
+    if !raw.is_empty() && is_blank(byte_of(raw, 0)) { fail .BadHeader }
+    let block = std.u64.saturating_add(limits.max_header_bytes, 2)
+    let take = if raw.len() < block { raw.len() } else { block }
+    let head = std.bytes.Bytes.with_capacity(LEAF_HEADERS.len() + take)
+    head.push_str(LEAF_HEADERS)
+    head.push_bytes(part_of(raw, 0, take))
+    let reading = vein.mime.Limits {
+        max_bytes: head.len(),
+        max_parts: limits.max_parts,
+        max_depth: limits.max_depth,
+        max_header_bytes: std.u64.saturating_add(limits.max_header_bytes, LEAF_HEADERS.len()),
+    }
+    let entity = vein.mime.parse_entity(head.view_of(), reading)?
+    let seen: u64 = 0
+    for h in entity.headers {
+        seen += 1
+        if seen > LEAF_HEADER_COUNT && std.text.eq_ignore_ascii_case(h.name, "message-id") {
+            return if is_key_text(h.value) { .Some(h.value.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Whether a `Message-ID` value can be a row's key: 1 to 998 bytes and no control byte (a NUL
+/// is refused by PostgreSQL's text, and a longer value by its index).
+priv fn is_key_text(value: str) -> bool {
+    if value.is_empty() || value.len() > MESSAGE_ID_MAX { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
 }

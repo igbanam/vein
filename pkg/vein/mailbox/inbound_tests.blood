@@ -1,0 +1,248 @@
+namespace vein.mailbox
+
+// Reading and settling a stored message (contracts 28; W4-13, W4-15).
+
+test "load answers the stored message" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let stored = inbound_of(accept(fixture())?)
+        let m = load(stored.id)?
+        assert m.id == stored.id
+        assert m.message_id == FIXTURE_ID
+        assert m.state == .Pending
+        assert m.received_at == stored.received_at
+    }
+}
+
+test "load fails NotFound when there is no such message" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        assert (try load(41)) is .Err(.NotFound)
+    }
+}
+
+test "load fails Database for a state nobody wrote" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        let blob = a_blob()?
+        let _ = sql.exec("INSERT INTO vein_inbound_messages (message_id, checksum, blob_id, state, received_at) VALUES ('m', 'c', ?, 'lost', 0)", [.Int(blob)])?
+        assert (try load(1)) is .Err(.Database(.Decode))
+    }
+}
+
+test "the raw bytes are the ones the relay sent" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        assert inbound_of(accept(fixture())?).raw()? == fixture()
+    }
+}
+
+test "the entity is the message parsed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let e = inbound_of(accept(fixture())?).entity()?
+        assert subject(e) == "Quarterly figures enclosed"
+        assert text_body(e) == .Some("Please find them below.\r\n")
+    }
+}
+
+test "the entity is parsed within the limits given" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        let tight = Config { limits: vein.mime.Limits { max_header_bytes: 16 } }
+        assert (try m.entity(tight)) is .Err(.Malformed(.TooLarge))
+    }
+}
+
+test "the raw bytes of a message nobody stored fail NotFound" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, CountedBlobs(false, false) } {
+        tables()?
+        let ghost = Inbound { id: 41, message_id: "m", state: .Pending, received_at: 0 }
+        assert (try ghost.raw()) is .Err(.NotFound)
+    }
+}
+
+test "the raw bytes fail Storage when the store has lost them" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        for b in vein.storage.attached("vein.mailbox", m.id, "raw")? { vein.storage.Blobs.remove(b.key)? }
+        assert (try m.raw()) is .Err(.Storage(.NotFound))
+    }
+}
+
+// Settling.
+
+test "a settled message has the state given" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Unrouted)?
+        assert load(m.id)?.state == .Unrouted
+    }
+}
+
+test "the four states are stored as their four names" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        let (first, _) = row_state(m.id)?
+        let names: Vec<str> = [first]
+        for s in [State.Failed, State.Unrouted, State.Delivered] {
+            settle(m.id, s)?
+            let (name, _) = row_state(m.id)?
+            names.push(name)
+        }
+        assert names == ["pending", "failed", "unrouted", "delivered"]
+    }
+}
+
+test "settling records the wall clock's time" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        settle(m.id, .Delivered)?
+        let at = row_state(m.id)?.1 ?? 0
+        assert at >= 90_000_000_000 && at < 91_000_000_000
+    }
+}
+
+test "a pending message has no settling time" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        assert row_state(m.id)?.1 == .None
+    }
+}
+
+test "a delivered message stays delivered" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Delivered)?
+        settle(m.id, .Failed)?
+        assert load(m.id)?.state == .Delivered
+    }
+}
+
+test "a delivered message keeps the time it was delivered at" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Delivered)?
+        let first = row_state(m.id)?.1
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        settle(m.id, .Unrouted)?
+        assert row_state(m.id)?.1 == first
+    }
+}
+
+test "a failed message can be delivered by a later try" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Failed)?
+        settle(m.id, .Delivered)?
+        assert load(m.id)?.state == .Delivered
+    }
+}
+
+test "settling a failed message as pending takes its settling time away" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Failed)?
+        settle(m.id, .Pending)?
+        assert row_state(m.id)? == ("pending", .None)
+    }
+}
+
+test "settling a message that does not exist fails NotFound" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        assert (try settle(41, .Delivered)) is .Err(.NotFound)
+    }
+}
+
+test "settling a delivered message again does not fail" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let m = inbound_of(accept(fixture())?)
+        settle(m.id, .Delivered)?
+        assert (try settle(m.id, .Delivered)) is .Ok(_)
+    }
+}
+
+// The statements, per dialect. Every value is a bound parameter.
+
+/// Every statement of this package, as the recorder saw it, in the order below.
+priv fn sent(dialect: sql.Dialect) -> Vec<str> {
+    provide { sql.Recorder(dialect) } {
+        let _ = try insert_message_sql("m", "c", 7, "pending", 0).returning_opt<Stored>()
+        let _ = try select_known_sql("m", "c").query_opt<Stored>()
+        let _ = try select_message_sql(7).query_opt<Stored>()
+        let _ = try settle_sql(7, "delivered", .Some(0), "delivered").exec()
+        let _ = try select_swept_sql("pending", 0, 500).query_as<SweptId>()
+        let _ = try delete_swept_sql(7, "pending", 0).exec()
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, .. } => out.push(text.clone()),
+                .Exec { sql: text, .. } => out.push(text.clone()),
+                .Query { sql: text, .. } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the mailbox statements are pinned for sqlite" {
+    assert sent(.Sqlite) == [
+        "INSERT INTO vein_inbound_messages (message_id, checksum, blob_id, state, received_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (message_id, checksum) DO NOTHING RETURNING id, message_id, state, received_at",
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE message_id = ? AND checksum = ?",
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE id = ?",
+        "UPDATE vein_inbound_messages SET state = ?, settled_at = ? WHERE id = ? AND state <> ?",
+        "SELECT id FROM vein_inbound_messages WHERE state <> ? AND settled_at IS NOT NULL AND settled_at < ? ORDER BY settled_at, id LIMIT ?",
+        "DELETE FROM vein_inbound_messages WHERE id = ? AND state <> ? AND settled_at IS NOT NULL AND settled_at < ?",
+    ]
+}
+
+test "the mailbox statements are pinned for postgres" {
+    assert sent(.Postgres) == [
+        "INSERT INTO vein_inbound_messages (message_id, checksum, blob_id, state, received_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (message_id, checksum) DO NOTHING RETURNING id, message_id, state, received_at",
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE message_id = $1 AND checksum = $2",
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE id = $1",
+        "UPDATE vein_inbound_messages SET state = $1, settled_at = $2 WHERE id = $3 AND state <> $4",
+        "SELECT id FROM vein_inbound_messages WHERE state <> $1 AND settled_at IS NOT NULL AND settled_at < $2 ORDER BY settled_at, id LIMIT $3",
+        "DELETE FROM vein_inbound_messages WHERE id = $1 AND state <> $2 AND settled_at IS NOT NULL AND settled_at < $3",
+    ]
+}
+
+/// The statements a whole life of one message sends, storage's included, as texts.
+priv fn life(dialect: sql.Dialect) -> Vec<str> {
+    provide { std.sys.Clock.Fixed, sql.Recorder(dialect) } {
+        let _ = try load(7)
+        let _ = try settle(7, .Delivered)
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, .. } => out.push(text.clone()),
+                .Exec { sql: text, .. } => out.push(text.clone()),
+                .Query { sql: text, .. } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "load and settle send the pinned statements and no other" {
+    assert life(.Sqlite) == [
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE id = ?",
+        "UPDATE vein_inbound_messages SET state = ?, settled_at = ? WHERE id = ? AND state <> ?",
+        "SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE id = ?",
+    ]
+}
