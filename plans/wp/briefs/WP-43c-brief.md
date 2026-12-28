@@ -1,0 +1,62 @@
+# WP-43c brief: Task 9: the security audit against design 10.1 (WP-43c)
+
+Task 9 of wave 4 (`docs/superpowers/plans/2026-12-27-vein-wave-4.md`; its text is below). Branch `w4/wp-43c`, worktree `../vein.worktrees/wp-43c`, cut from `wave-4` (prefix `w4`). Merged `--no-ff` by the lead. Group D: the audit (read-only) starts after Tasks 5, 7 and 8 have merged; **its fix wave starts when Tasks 6b and 10 have merged** (it may touch anything).
+
+## Read first, in order
+
+1. `AGENTS.md` and `plans/wp/briefs/COMMON.md` ("Wave 4 conventions").
+2. This brief.
+3. Your rows in `plans/STATUS.md`: WP-43c, and the design row WP-43.
+4. `docs/design/2026-12-24-vein-design.md`: **10.1 (the bullets the audit is made against)**, 10.2, 10.3, 9.3, 9.6, D1 to D12.
+5. `plans/wp/ledger.md`: "Wave 4 (lead)": W4-37; the security reviews already made (the "Task n" sections of wave 3 and the final reviews of waves 1 to 3b), so that a finding already ruled is named as such.
+6. `plans/wp/STATE.md`, section 7 (the LEAD items and their reasons).
+7. `docs/design/2026-12-24-vein-contracts.md`: 4 (`vein.crypto`), 5 (`vein.html`, "How the scan reads and matches"), 17 (`vein.mail.Message`), 24, 25, 26.
+8. Your note `plans/wp/WP-43c.md` (the findings): create it in your first commit. Do not edit the ledger, STATUS or STATE.
+
+## The task (the plan's text)
+
+**Files:** read-only audit first (`plans/wp/WP-43c.md`, the findings); then fixes where the findings point; `apps/vein/check_cmd.blood` and `tools/vein-check/rules.blood` for the checks; `tools/vein-upstream/baseline.blood`.
+
+- **Step 1 (the audit):** three auditors on the most capable model, read-only, one bullet group each over the whole of `pkg`, `apps` and the generated app texts: (a) escaping and the markup gate, redirects, host and proxy headers; (b) SQL, secrets and logs, tool invocations; (c) parsers of untrusted input (limits, a fuzz or property test, a large-input test for each) and traps reachable from untrusted values. Each also reads, line by line, the packages that never had a security reviewer: inflect, i18n, zone, the kernel (credentials, settings, secrets), model, cache core, the generator plans, the template compiler, the DOM parser, schema and migrations, assets, the job core and extras, testing, turbo, the cable and cache adapters, `vein dev`, the generators. Output: findings with severity, file and line, and the 10.1 bullet.
+- **Step 2 (two checks the design promises, tests first):** `vein check` and `vein_check` flag `sql.unsafe_raw` and a `sql.frag` whose argument is not a literal (`SqlRaw`), with `// vein:trusted <reason>` as the way out; the keyed-crypto rule follows `use` aliases (a fixture with an alias).
+- **Step 3:** every Critical and Important finding is fixed test-first in one fix wave; Minor ones are fixed or recorded with a reason. The remaining routed items land here: `MasterKey`'s wipe-on-drop comment made true; design 9.6 corrected for `ValidateAttrs` and the `vein check` flag for `Message.html` (W4-37), test first; `tools/vein-upstream`'s baseline keeps a service's operations (`parse_signatures` reads the lines `blood show --sig` prints without `pub`), with the baseline re-recorded.
+- **Step 4:** a scoped re-review of the fix wave; gates 1 to 7 on every touched folder. Commit.
+
+## How this task runs
+
+`impl-common.md` says an implementer never dispatches subagents, and Step 1 names three auditors: the lead dispatches them (three strong sessions, the cap) and you are one of them or the fix-wave implementer, as your dispatch says. The audit writes findings only; it changes no file but the note. The fix wave is one implementer round with its own review.
+
+The fix wave edits the design (9.6) through the lead: put the corrected text under "Contract text for the lead" unless your dispatch gives you the file. `plans/upstream/baseline-0.0.25.json` is re-recorded by the lead at merge (P48) unless the dispatch gives it to you.
+
+## Rulings that bind this task (quoted)
+
+- **W4-37**: Decided small items (settings lists by the owner's answer to OQ-2: follow Blood). `provide` and `try` leave `vein.gen`'s reserved words (they compile on 0.0.25). The design's `db console` rows say "not available; use the database's own client". The duplicated token readers in the tools stay (the tools are standalone on purpose) and `vein.Error.Settings { issues }` keeps its shape (a rename changes a public variant for style alone): both items are closed. `ValidateAttrs` gets no `with:` option: design 9.6 is corrected to what exists (a rule of your own is written in the model's `validate` function). `vein.mail.Message.html` stays `Option<str>` (a message is stored as JSON on the queue) and `vein check` flags a `Message` literal or assignment that sets `html` outside `vein.*`, pointing at `with_html` (W2D-6).
+- **W4-38**: Not done in this wave, and said so in the known limits (the list is in the ledger). A finding that is one of these is recorded as a known limit, not as a new finding.
+- Global Constraints (the audit's yardstick, beside design 10.1): markup only through the gate; `raw_trusted` only where the ledger allows it (`vein.html.Builder.finish`, `vein.dom`'s sanitiser); every URL Vein writes into an attribute through a URL hole (W2D-3, W3-32); SQL values only as bound parameters, identifiers through `sql.ident`, no `sql.unsafe_raw`, `sql.frag` only with literal text; keyed cryptography only through `vein.crypto`; secrets are `std.Redacted<str>`; no secret, token, signed reference, password, message id, subject or address in an error value, a log field or a message; child processes take argument arrays, a timeout and an environment with no `*_MASTER_KEY`; no trap reachable from untrusted input; every parser of untrusted input has limits, a fuzz or property test and a large-input test.
+
+## Named risks you pin
+
+- The audit is only as good as its coverage: the note lists every package and generated text read and by whom, so a package nobody read is visible.
+- `SqlRaw` must not flag the literal forms Vein itself uses (`sql.frag("…")` with a literal) and must flag a `sql.frag` of a variable, a concatenation and a formatted string; the way out needs a reason, as `// vein:trusted` does for markup.
+- Following `use` aliases must not weaken the rule for the unaliased form (the existing fixtures still fail).
+- The `Message.html` flag points at `with_html` and does not fire inside `vein.*`.
+
+## STATUS items routed to this task (row WP-43 and STATE 7; numbered as the report's table numbers them)
+
+1. **H12b, STATE 7 LEAD item:** "keyed-crypto rule and `use` aliases: no `.blood` file in `pkg`, `apps`, `tools` or `examples` has a `use` line today, so no alias evades `check_source` yet … read `use` lines and follow aliases, with a fixture." Where: `tools/vein-check/rules.blood:165` (`check_source`), `:181`. Step 2.
+2. **H12d, STATE 7 LEAD item:** "baseline of non-`pub` service operations: `blood show --sig` prints a service's operations without `pub` and `parse_signatures` keeps only `pub` lines, so the pinned baseline cannot hold their signatures." Where: `tools/vein-upstream/baseline.blood:87` (`parse_signatures`); contracts 25's three "service operations" rows name what the baseline cannot record today. Step 3.
+3. **STATE 7, WP-11 brief:** "`MasterKey` wipe-on-drop comment." Where: `pkg/vein/crypto/master_key.blood:3` ("Linear: consume it with `MasterKey.wipe`"), `:75`. Step 3: the comment made true.
+4. **STATE 7, WP-11 brief (the other half): "`MasterKey.from_secret` derivation (HKDF-SHA-256 planned, P54)".** The plan gives this half to no step (Task 1 raised it to the lead). Where: `pkg/vein/crypto/master_key.blood`. Until the lead rules, treat it as an audit question for group (b): say what derives the key from a secret today, whether that is a finding against design 10.1 or 9.3, and its severity. Do not build a derivation without a ruling (it changes what an existing `config/master.key` means).
+5. **STATE 7, WP-18 brief:** "`ValidateAttrs` `with:` (design 9.6 promises it; only a comment today)." Decided by W4-37: no `with:` option. Where: `docs/design/2026-12-24-vein-design.md`, section 9.6 (it names `validate: path.to.fn`; read it against `pkg/vein/model/` and correct it to what exists). Step 3.
+6. **STATE 7, the W2D-6 follow-up:** "`vein.mail` `Message.html: Option<str>` is not typed as `html.Html` … type it as `html.Html` or flag it in `vein check`." Decided by W4-37: the flag. Where: `pkg/vein/mail/message.blood:13` (the field), `:27` (`with_html`), `apps/vein/check_cmd.blood` (the scan). Step 3.
+7. **Design 10.1's promised checks (Step 2):** `sql.unsafe_raw` and a non-literal `sql.frag`. Where: `apps/vein/check_cmd.blood`, `tools/vein-check/rules.blood` (no `SqlRaw` rule exists today).
+
+Closed by ruling, for your information (do not reopen): H12a, the wrapped-error style of `vein.Error.Settings` (`pkg/vein/errors.blood:5`), and H12c, the duplicated token readers (`tools/vein-check/manifest.blood:133`, `rules.blood:307`, and `tools/vein-upstream`'s own), both by W4-37.
+
+## Review
+
+The fix wave gets a scoped re-review (Step 4) and, where it touches the markup gate, SQL or secrets, the second, security-focused reviewer.
+
+## Gates and report
+
+Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every folder the fix wave touches. Report as `impl-common.md` says, with: the findings table (severity, file and line, the 10.1 bullet, fixed or recorded and why); the coverage list; "What users see" (the two new `vein check` findings and their way out, the `Message.html` flag); "Contract text for the lead" (design 9.6; contracts 5 or 22 for the new checks; contracts 25 for the baseline).
