@@ -234,25 +234,34 @@ priv fn bare_calls() -> Vec<str> {
 /// line that starts `namespace html` followed by its end, a space or `.` (an app namespace that
 /// shadows the package; H13a). `code` is one line, without a counted trusted marker.
 priv fn flagged_text(code: str) -> Option<str> {
+    match flagged_at(code) {
+        .Some((call, _)) => .Some(call),
+        .None => .None,
+    }
+}
+
+/// `flagged_text` with the offset in `code` where the text it names starts.
+priv fn flagged_at(code: str) -> Option<(str, u64)> {
     for call in builder_calls() {
-        if code.contains(call) {
-            return .Some(call.clone())
+        let at = code.find_from(call, 0) ?? code.len()
+        if at < code.len() {
+            return .Some((call.clone(), at))
         }
     }
     for call in bare_calls() {
-        if holds_bare(code, call) {
-            return .Some(call.clone())
+        if bare_at(code, call) is .Some(at) {
+            return .Some((call.clone(), at))
         }
     }
     let trimmed = code.trim()
     let word = "namespace html"
     if trimmed.starts_with(word) {
         if trimmed.len() == word.len() {
-            return .Some(word)
+            return .Some((word, 0))
         }
         let next = trimmed.byte(word.len())
         if next == ' ' || next == '.' || next == '\t' {
-            return .Some(word)
+            return .Some((word, 0))
         }
     }
     .None
@@ -261,22 +270,27 @@ priv fn flagged_text(code: str) -> Option<str> {
 /// Whether `call` occurs in `text` at a place where the byte before it is not `.`, `"` or an
 /// identifier byte (or where it starts `text`). Linear in `text` for each start of `call`.
 priv fn holds_bare(text: str, call: str) -> bool {
+    bare_at(text, call).is_some()
+}
+
+/// The first place `holds_bare` finds `call` in `text`.
+priv fn bare_at(text: str, call: str) -> Option<u64> {
     let from: u64 = 0
     while from < text.len() {
         let at = text.find_from(call, from) ?? text.len()
         if at >= text.len() {
-            return false
+            return .None
         }
         if at == 0 {
-            return true
+            return .Some(0)
         }
         let before = text.byte(at - 1)
         if before != '.' && before != '"' && !is_identifier_byte(before) {
-            return true
+            return .Some(at)
         }
         from = at + 1
     }
-    false
+    .None
 }
 
 /// An ASCII letter, digit or `_`.
@@ -356,12 +370,53 @@ priv fn judge_lines(lines: Vec<(str, str)>, mut scan: MarkupScan) {
             scan.findings.push("${l.at}`// vein:trusted` needs a reason after it (ruling H19)")
             continue
         }
-        let .Some(call) = flagged_text(l.text) else { continue }
-        match l.reason {
-            .Some(why) => scan.trusted.push("${l.at}${printable(why)}"),
-            .None => scan.findings.push("${l.at}calls `$call`; only generated views (gen/) may write literal markup (ruling P61)"),
+        // Every minting text on the line is judged: a marker covers only the physical lines a
+        // text lies on, so a covered one does not hide another.
+        let found = all_flagged(l.text)
+        if found.is_empty() { continue }
+        let open: Option<str> = .None
+        let why: Option<str> = .None
+        for (call, at) in found {
+            match reason_over(l, at, at + call.len()) {
+                .Some(r) => { if why is .None { why = .Some(r.clone()) } },
+                .None => { if open is .None { open = .Some(call.clone()) } },
+            }
+        }
+        match open {
+            .Some(call) => scan.findings.push("${l.at}calls `$call`; only generated views (gen/) may write literal markup (ruling P61)"),
+            .None => scan.trusted.push("${l.at}${printable(why ?? "")}"),
         }
     }
+}
+
+/// Every minting text in `code` with where it starts: each occurrence of each of
+/// `builder_calls`, each bare occurrence of `bare_calls`, and `namespace html` (`flagged_at`'s
+/// rules). In `flagged_at`'s order of kinds, so the first is what `flagged_text` names.
+priv fn all_flagged(code: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let first = flagged_at(code)
+    let .Some((name, at)) = first else { return out }
+    out.push((name.clone(), at))
+    for call in builder_calls() {
+        let from: u64 = 0
+        while from < code.len() {
+            let i = code.find_from(call, from) ?? code.len()
+            if i >= code.len() { break }
+            if !(i == at && call == name) { out.push((call.clone(), i)) }
+            from = i + 1
+        }
+    }
+    for call in bare_calls() {
+        let from: u64 = 0
+        while from < code.len() {
+            let j = code.find_from(call, from) ?? code.len()
+            if j >= code.len() { break }
+            let bare = j == 0 || (code.byte(j - 1) != '.' && code.byte(j - 1) != '"' && !is_identifier_byte(code.byte(j - 1)))
+            if bare && !(j == at && call == name) { out.push((call.clone(), j)) }
+            from = j + 1
+        }
+    }
+    out
 }
 
 /// The literal-markup scan (rulings P61, H13, H13a, H19, H20): only generated views (`gen/`) and

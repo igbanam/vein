@@ -27,6 +27,15 @@ priv fn built_rows() -> Vec<(str, str)> {
         ("let p = sql.query_opt<Post>(text, [])?", "sql.query_opt"),
         ("let q = sql.begin(0, 0).lit(order)", ".lit"),
         ("let q = sql . frag (text)", "sql.frag"),
+        // Split after the dot, and a trailing comment before the continuation (security review 2).
+        ("let q = sql.\n    frag(text)", "sql.frag"),
+        ("let q = sql // a note\n    .frag(text)", "sql.frag"),
+        // The other sinks of the ruling (security review minor 4).
+        ("let out = sql.Db.run(tx, .Exec, text, [], 0)?", "sql.Db.run"),
+        ("sql.Db.exec_script(text)?", "sql.Db.exec_script"),
+        ("sql.Db.exec(text, [])?", "sql.Db.exec"),
+        ("let op = sql.BatchOp { kind: .Exec, sql: text, params: [] }", "sql.BatchOp"),
+        ("let op = sql.BatchOp { kind: .Exec, sql: \"DELETE FROM t WHERE id = $${id}\", params: [] }", "sql.BatchOp"),
     ]
 }
 
@@ -42,6 +51,10 @@ priv fn literal_rows() -> Vec<str> {
         "let q = sql\"SELECT * FROM posts WHERE id = $${id}\"",
         "let n = mysql.exec(text)",
         "let price = \"$$5\"",
+        "let out = sql.Db.run(tx, .Exec, \"DELETE FROM t WHERE done\", [.Int(1)], 0)?",
+        "sql.Db.exec_script(\"PRAGMA foreign_keys = OFF\")?",
+        "let op = sql.BatchOp { kind: .Exec, sql: \"DELETE FROM t WHERE id = ?\", params: [.Int(id)] }",
+        "let s = \"a // b\"",
     ]
 }
 
@@ -108,6 +121,27 @@ test "a statement let through by a marker is listed with its reason" {
     }
 }
 
+test "a marker covers only the physical line that holds the sink" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = wrap(sql.frag(\"SELECT 1\")) // vein:trusted fixed\n    .and(sql.frag(x))")? == [sql_finding("sql.frag")]
+    }
+}
+
+test "a marker on either line of a split sink lets it through" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = sql\n    .frag(order) // vein:trusted order is one of three constants")? == []
+    }
+}
+
+test "a // inside a string does not end the code before a sink" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = pair(\"a // b\", sql.frag(text))")? == [sql_finding("sql.frag")]
+    }
+}
+
 test "a built statement in a test file is not a finding" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
@@ -122,7 +156,7 @@ test "vein.crypto.Keys.Fixed outside tests is a finding" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
         put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
-        assert code_scan("/app")?.findings == ["main.blood:2: provides `vein.crypto.Keys.Fixed`, whose key is public; provide it only in *_tests.blood or bench.blood"]
+        assert code_scan("/app")?.findings == ["main.blood:2: provides `vein.crypto.Keys.Fixed`, whose key is public; provide it only in *_tests.blood or the app root's bench.blood"]
     }
 }
 
@@ -142,11 +176,35 @@ test "vein.crypto.Keys.Fixed in a test file is not a finding" {
     }
 }
 
-test "vein.crypto.Keys.Fixed in bench.blood is not a finding" {
+test "vein.crypto.Keys.Fixed in the app root's bench.blood is not a finding" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
-        put("/app/bench/bench.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        put("/app/bench.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
         assert code_scan("/app")?.findings == []
+    }
+}
+
+test "vein.crypto.Keys.Fixed in a bench.blood below the root is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/bench.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "vein.crypto.Keys.Fixed split after its dot is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys.\n    Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "vein.crypto.Keys.Fixed split over a trailing comment is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys // the key\n    .Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
     }
 }
 
@@ -175,6 +233,27 @@ test "a Message literal over several lines that sets html is a finding at its ht
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         anchored_app()?
         assert scanned("let m = vein.mail.Message {\n    to: [a],\n    html: .Some(body),\n}")? == [html_finding(4)]
+    }
+}
+
+test "an html field spaced before its colon is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message { to: [a], html : .Some(raw) }")? == [html_finding(2)]
+    }
+}
+
+test "a Message literal whose brace opens on the next line is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message\n{\n    html: .Some(raw),\n}")? == [html_finding(4)]
+    }
+}
+
+test "an anonymous literal typed vein.mail.Message that sets html is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m: vein.mail.Message = .{ to: [a], html: .Some(raw) }")? == [html_finding(2)]
     }
 }
 
