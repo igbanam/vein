@@ -851,3 +851,27 @@ Recorded for the owner; none needs Vein code.
   lint[unused_needs] (zzf.idle): ...`; 0.0.25: `zzf/a.blood:3:1: advice lint[unused_needs]
   (zzf.idle): ...`. Not friction: `vein check` can now point a lint finding in a compiled view at
   its template (ledger B12).
+
+## `sql.pg` reads PostgreSQL 18's `ON DELETE RESTRICT` refusal as `Constraint`, not `ForeignKeyViolation` (wave 4, WP-3A)
+
+Ready to file.
+
+- Blood 0.0.25, first-party `sql.pg` (`convert.blood`, `map_sqlstate`); PostgreSQL 19.0 and 15.20
+  (`postgres:19`, `postgres:15` from Docker Hub), run by `tools/vein-pg` on 2026-12-28.
+- Reproduction: `CREATE TABLE posts (id BIGINT PRIMARY KEY)`, `CREATE TABLE tags (post_id BIGINT
+  NOT NULL REFERENCES posts (id) ON DELETE RESTRICT)`, a post and a tag naming it, then `DELETE
+  FROM posts WHERE id = $1` through `sql.pg.Pooled`. PostgreSQL 15 answers SQLSTATE 23503
+  (`foreign_key_violation`), which `sql.pg` maps to `sql.Error.ForeignKeyViolation`. PostgreSQL 19
+  answers SQLSTATE 23001 (`restrict_violation`: "update or delete on table "posts" violates
+  RESTRICT setting of foreign key constraint "tags_post_id_fkey" on table "tags""; PostgreSQL 18
+  moved `RESTRICT` to this code), which `sql.pg` maps by its `23*` rule to
+  `sql.Error.Constraint`. A `NO ACTION` key still answers 23503 on both.
+- Wanted: `23001` read as `ForeignKeyViolation` (it is a foreign key refusing the change), so a
+  caller sees the same `sql.Error` on every supported server; the README's SQLSTATE table names it.
+- Vein: `vein.record.destroy` and `Relation.delete_all` read `Constraint` from a `DELETE` as
+  `ForeignKeyViolation` (a delete meets no check or unique constraint), so contracts 11's promise
+  holds on both servers (`pkg/vein/record/writes.blood`, `deleted`; tests "a destroy refused as a
+  constraint is a refusal for a reference", "a delete_all refused as a constraint is a refusal for
+  a reference"; `tools/vein-pg` check `record.relations`). Vein's migrations write `ON DELETE
+  RESTRICT` by default (`ReferenceOptions`), so every app on PostgreSQL 18 or later meets it.
+- Ruling: 3A-restrict (`plans/wp/WP-3A.md`).

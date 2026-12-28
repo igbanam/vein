@@ -1,0 +1,283 @@
+/// The `vein.record` checks: relations (every row of the relation conformance table), writes,
+/// associations, the migration DSL and migrator, `structure()`, `check_schema`, `check_times`,
+/// `lock()`, `insert_all`/`upsert_all` and unique-index discovery (Step 2), and the grouped count
+/// and batches (Step 3, ruling W4-35).
+namespace vein_pg
+
+/// A post: a lock, a unique slug, no timestamps.
+@derive(sql.Table, vein.record.Model, vein.model.Named)
+@sql.Table(name: "posts")
+@vein.record.Model(timestamps: false, lock: true, unique: "index_posts_on_slug:slug")
+pub struct Post {
+    pub id: i64
+    pub title: str
+    pub slug: str
+    pub views: i64
+    pub lock_version: i64
+}
+
+@derive(vein.record.Draft, vein.model.Validate)
+pub struct PostDraft {
+    pub title: str
+    pub slug: str
+    pub views: i64
+}
+
+@derive(sql.Patch, vein.model.Validate)
+pub struct PostPatch {
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub slug: std.FieldPatch<str> = .Unchanged
+}
+
+/// A tag on a post, with timestamps.
+@derive(sql.Table, vein.record.Model, vein.model.Named)
+@sql.Table(name: "tags")
+pub struct Tag {
+    pub id: i64
+    pub post_id: i64
+    pub name: str
+    @sql.Table(sql_type: "BIGINT")
+    pub created_at: vein.record.Time
+    @sql.Table(sql_type: "BIGINT")
+    pub updated_at: vein.record.Time
+}
+
+@derive(vein.record.Draft, vein.model.Validate)
+pub struct TagDraft {
+    pub post_id: i64
+    pub name: str
+}
+
+/// A join row between a post and a tag (`has_many_through`).
+@derive(sql.Table, Copy)
+@sql.Table(name: "taggings")
+pub struct Tagging {
+    pub id: i64
+    pub post_id: i64
+    pub tag_id: i64
+}
+
+/// A note owned by a row of any kind (`has_many_as`).
+@derive(sql.Table)
+@sql.Table(name: "notes")
+pub struct Note {
+    pub id: i64
+    pub owner_kind: str
+    pub owner_id: i64
+    pub body: str
+}
+
+/// The tables the record checks use, made with the migration DSL.
+priv fn record_migrations() -> Vec<vein.record.Migration> {
+    [
+        vein.record.Migration.new(1, "create_posts").create_table("posts") { mut t =>
+            t.text("title", vein.record.ColumnOptions { null: false })
+            t.text("slug", vein.record.ColumnOptions { null: false, unique: true })
+            t.integer("views", vein.record.ColumnOptions { null: false, default_expr: "0" })
+            t.lock_version()
+        },
+        vein.record.Migration.new(2, "create_tags").create_table("tags") { mut t =>
+            t.references("posts")
+            t.text("name", vein.record.ColumnOptions { null: false })
+            t.timestamps()
+        },
+        vein.record.Migration.new(3, "create_taggings_and_notes")
+            .create_table("taggings") { mut t =>
+                t.references("posts")
+                t.references("tags")
+            }
+            .create_table("notes") { mut t =>
+                t.text("owner_kind", vein.record.ColumnOptions { null: false })
+                t.integer("owner_id", vein.record.ColumnOptions { null: false })
+                t.text("body", vein.record.ColumnOptions { null: false })
+            },
+    ]
+}
+
+/// Applies `record_migrations`.
+priv fn make_record_tables() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    let ran = vein.record.migrate(record_migrations()) catch { e => fail record_fail("migrate", e) }
+    expect(ran == 3, "migrate ran $ran migrations, not 3")?
+}
+
+/// Three posts (`a`/1, `a`/3, `b`/5) and two tags on the first.
+priv fn seed_posts() -> Vec<Post> needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    let out: Vec<Post> = []
+    for (title, slug, views) in [("a", "s1", 1i64), ("a", "s2", 3i64), ("b", "s3", 5i64)] {
+        let p: Post = vein.record.create<Post, PostDraft>(PostDraft { title: title.clone(), slug: slug.clone(), views }) catch {
+            e => fail record_fail("create a post", e)
+        }
+        out.push(p)
+    }
+    let first = out.get_cloned(0).map { move p => p.id } ?? 0
+    for name in ["x", "y"] {
+        let _: Tag = vein.record.create<Tag, TagDraft>(TagDraft { post_id: first, name: name.clone() }) catch {
+            e => fail record_fail("create a tag", e)
+        }
+    }
+    out
+}
+
+// -- record.relations ---------------------------------------------------------------------
+
+/// Every row of `pkg/vein/record/conformance/relation_sql_tests.blood`, run on the server with
+/// its answer checked, plus `ids`, `each_batch` and the associations.
+pub fn check_record_relations(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { relations_body()? }
+}
+
+priv fn relations_body() needs { sql.Db, sql.pg.Pg, std.sys.Clock, std.sys.Random } fails { Error } {
+    make_record_tables()?
+    let posts = seed_posts()?
+    let first_id = posts.get_cloned(0).map { move p => p.id } ?? 0
+    let title = sql.Col.new<str>("posts", "title") catch { e => fail sql_fail("column", e) }
+    let views = sql.Col.new<i64>("posts", "views") catch { e => fail sql_fail("column", e) }
+    let id = sql.Col.new<i64>("posts", "id") catch { e => fail sql_fail("column", e) }
+
+    let n = all_posts_len(vein.record.all<Post>(), "Load")?
+    expect(n == 3, "Load answered $n rows")?
+    n = all_posts_len(vein.record.all<Post>().filter(sql.eq(title, "a")), "FilterLoad")?
+    expect(n == 2, "FilterLoad answered $n rows")?
+    n = all_posts_len(vein.record.all<Post>().filter(sql.eq(title, "a")).filter(sql.gt(views, 1i64)), "TwoFiltersLoad")?
+    expect(n == 1, "TwoFiltersLoad answered $n rows")?
+    let ordered = vein.record.all<Post>().order(sql.asc(title)).order(sql.desc(id)).load() catch { e => fail record_fail("TwoOrdersLoad", e) }
+    expect((ordered.get_cloned(0).map { move p => p.slug } ?? "") == "s2", "TwoOrdersLoad put the wrong row first")?
+    n = all_posts_len(vein.record.all<Post>().limit(5).offset(10), "LimitOffsetLoad")?
+    expect(n == 0, "LimitOffsetLoad answered $n rows")?
+    n = all_posts_len(vein.record.all<Post>().limit(1).offset(1), "LimitOffsetLoad (1, 1)")?
+    expect(n == 1, "LimitOffsetLoad (1, 1) answered $n rows")?
+    n = all_posts_len(vein.record.all<Post>().offset(1), "OffsetLoad")?
+    expect(n == 2, "OffsetLoad answered $n rows")?
+    let distinct_q = vein.record.all<Post>().distinct().select_columns(sql.ident("title")).to_query()
+    let distinct: Vec<str> = sql.column<str>(distinct_q) catch { e => fail sql_fail("DistinctColumnsLoad", e) }
+    expect(distinct.len() == 2, "DistinctColumnsLoad answered ${distinct.len()} titles")?
+    // JoinsGroupLoad: grouped by the primary key, PostgreSQL accepts the whole row.
+    let pk_group = id.of("posts")
+    n = all_posts_len(vein.record.all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).group(pk_group), "JoinsGroupLoad by key")?
+    expect(n == 1, "JoinsGroupLoad by key answered $n rows")?
+    // JoinsGroupLoad as recorded (grouped by title): PostgreSQL refuses a whole row grouped by
+    // another column (SQLSTATE 42803), as `Relation.group` documents.
+    let by_title = try vein.record.all<Post>().joins(sql.frag("JOIN tags ON tags.post_id = posts.id")).group(sql.ident("title")).load()
+    expect(by_title.is_err(), "JoinsGroupLoad grouped by title was accepted")?
+    let first = vein.record.all<Post>().first() catch { e => fail record_fail("First", e) }
+    expect((first.map { move p => p.id } ?? 0) == first_id, "First answered another row")?
+    let ofirst = vein.record.all<Post>().order(sql.asc(title)).first() catch { e => fail record_fail("OrderedFirst", e) }
+    expect((ofirst.map { move p => p.title } ?? "") == "a", "OrderedFirst answered another row")?
+    let c = vein.record.all<Post>().count() catch { e => fail record_fail("Count", e) }
+    expect(c == 3, "Count answered $c")?
+    c = vein.record.all<Post>().limit(2).count() catch { e => fail record_fail("LimitedCount", e) }
+    expect(c == 2, "LimitedCount answered $c")?
+    let ex = vein.record.all<Post>().exists() catch { e => fail record_fail("Exists", e) }
+    expect(ex, "Exists answered false")?
+    let titles = vein.record.all<Post>().pluck(title) catch { e => fail record_fail("Pluck", e) }
+    expect(titles.len() == 3, "Pluck answered ${titles.len()}")?
+    let s = vein.record.all<Post>().sum(views) catch { e => fail record_fail("Sum", e) }
+    expect(s == 9, "Sum answered $s")?
+    let lo = vein.record.all<Post>().min(views) catch { e => fail record_fail("Min", e) }
+    expect(lo == .Some(1), "Min answered another value")?
+    let hi = vein.record.all<Post>().max(views) catch { e => fail record_fail("Max", e) }
+    expect(hi == .Some(5), "Max answered another value")?
+    let avg = vein.record.all<Post>().average(views) catch { e => fail record_fail("Average", e) }
+    expect(avg == .Some(3.0), "Average answered another value")?
+    let ids = vein.record.all<Post>().ids() catch { e => fail record_fail("ids", e) }
+    expect(ids.len() == 3, "ids answered ${ids.len()}")?
+    let seen: u64 = 0
+    let batches: u64 = 0
+    vein.record.all<Post>().each_batch(2) { rows =>
+        seen += rows.len()
+        batches += 1
+    } catch { e => fail record_fail("each_batch", e) }
+    expect(seen == 3 && batches == 2, "each_batch gave $seen rows in $batches batches")?
+    associations_body(first_id)?
+    let up = vein.record.all<Post>().filter(sql.eq(title, "a")).update_all(sql"views = views + 1") catch { e => fail record_fail("UpdateAll", e) }
+    expect(up == 2, "UpdateAll changed $up rows")?
+    // A referenced row refuses its delete (`ON DELETE RESTRICT`): `destroy` and `delete_all`
+    // answer `Database(.ForeignKeyViolation)` (contracts 11), whichever SQLSTATE the server sent.
+    let referenced = vein.record.all<Post>().filter(sql.eq(id, first_id)).first() catch { e => fail record_fail("reload", e) }
+    let .Some(row) = referenced else { fail failed("the referenced post was not there to destroy") }
+    let refused = try vein.record.destroy<Post>(row)
+    let said = refused_text(refused)
+    expect(said == "Database(Error.ForeignKeyViolation)", "destroy of a referenced row answered $said${server_said()}")?
+    let refused_all = try vein.record.all<Post>().filter(sql.eq(id, first_id)).delete_all()
+    expect(refused_all.err() is .Some(.Database(.ForeignKeyViolation)), "delete_all of a referenced row did not answer ForeignKeyViolation${server_said()}")?
+    let _ = vein.record.all<Tagging>().delete_all() catch { e => fail record_fail("DeleteAll on taggings", e) }
+    let _ = vein.record.all<Tag>().delete_all() catch { e => fail record_fail("DeleteAll on tags", e) }
+    let gone = vein.record.all<Post>().filter(sql.eq(title, "a")).delete_all() catch { e => fail record_fail("DeleteAll", e) }
+    expect(gone == 2, "DeleteAll removed $gone rows")?
+}
+
+// -- record.grouped -----------------------------------------------------------------------
+
+/// Grouped `count` and `each_batch` (ruling W4-35): over the three seeded posts grouped by title
+/// (`a` twice, `b` once), `count` answers the two groups, and `each_batch` walks one row per
+/// group, the one with the smallest key, in batches of one; with a condition, only the groups
+/// left after it.
+pub fn check_record_grouped(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { grouped_body()? }
+}
+
+priv fn grouped_body() needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_record_tables()?
+    let posts = seed_posts()?
+    let views = sql.Col.new<i64>("posts", "views") catch { e => fail sql_fail("column", e) }
+    let groups = vein.record.all<Post>().group(sql.ident("title")).count() catch { e => fail record_fail("a grouped count", e) }
+    expect(groups == 2, "a grouped count answered $groups")?
+    let filtered = vein.record.all<Post>().filter(sql.gt(views, 2i64)).group(sql.ident("title")).count() catch { e => fail record_fail("a filtered grouped count", e) }
+    expect(filtered == 2, "a filtered grouped count answered $filtered")?
+    let seen: Vec<i64> = []
+    let batches: u64 = 0
+    vein.record.all<Post>().group(sql.ident("title")).each_batch(1) { rows =>
+        for r in rows { seen.push(r.id) }
+        batches += 1
+    } catch { e => fail record_fail("a grouped each_batch", e) }
+    let first = posts.get_cloned(0).map { move p => p.id } ?? 0
+    let third = posts.get_cloned(2).map { move p => p.id } ?? 0
+    expect(seen == [first, third], "a grouped each_batch walked ${seen.len()} rows in $batches batches")?
+}
+
+/// What a write answered, as text.
+priv fn refused_text(r: Result<(), vein.record.Error>) -> str {
+    match r {
+        .Ok(_) => "success",
+        .Err(e) => record_text(e),
+    }
+}
+
+/// How many rows `r` loads.
+priv fn all_posts_len(r: vein.record.Relation<Post>, what: str) -> u64 needs { sql.Db, sql.pg.Pg } fails { Error } {
+    let rows = r.load() catch { e => fail record_fail(what, e) }
+    rows.len()
+}
+
+/// `belongs_to`, `has_many`, `has_one`, `preload`, `has_many_as` and `has_many_through` on the
+/// seeded rows (`first_id` has two tags).
+priv fn associations_body(first_id: i64) needs { sql.Db, sql.pg.Pg, std.sys.Clock, std.sys.Random } fails { Error } {
+    let post_fk = sql.Col.new<i64>("tags", "post_id") catch { e => fail sql_fail("column", e) }
+    let owner: Post = vein.record.belongs_to<Post>(first_id) catch { e => fail record_fail("belongs_to", e) }
+    expect(owner.id == first_id, "belongs_to answered another row")?
+    let tags = vein.record.has_many<Tag>(post_fk, first_id).count() catch { e => fail record_fail("has_many", e) }
+    expect(tags == 2, "has_many counted $tags")?
+    let one: Option<Tag> = vein.record.has_one<Tag>(post_fk, first_id) catch { e => fail record_fail("has_one", e) }
+    expect(one.is_some(), "has_one answered none")?
+    let loaded = vein.record.preload<Tag>(post_fk, [first_id]) catch { e => fail record_fail("preload", e) }
+    let got = match loaded.get_view(first_id) {
+        .Some(v) => v.len(),
+        .None => 0,
+    }
+    expect(got == 2, "preload loaded $got tags")?
+    let tag_id = (one.map { move t => t.id }) ?? 0
+    let _ = sql"INSERT INTO taggings (post_id, tag_id) VALUES (${first_id}, ${tag_id})".exec() catch { e => fail sql_fail("seed a tagging", e) }
+    let _ = sql"INSERT INTO notes (owner_kind, owner_id, body) VALUES ('posts', ${first_id}, 'n')".exec() catch { e => fail sql_fail("seed a note", e) }
+    let owner_fk = sql.Col.new<i64>("taggings", "post_id") catch { e => fail sql_fail("column", e) }
+    let target_fk = sql.Col.new<i64>("taggings", "tag_id") catch { e => fail sql_fail("column", e) }
+    let through = vein.record.has_many_through<Tag, Tagging>(owner_fk, target_fk, first_id).count() catch { e => fail record_fail("has_many_through", e) }
+    expect(through == 1, "has_many_through counted $through")?
+    let kind = sql.Col.new<str>("notes", "owner_kind") catch { e => fail sql_fail("column", e) }
+    let oid = sql.Col.new<i64>("notes", "owner_id") catch { e => fail sql_fail("column", e) }
+    let notes = vein.record.has_many_as<Note>(kind, oid, "posts", first_id).count() catch { e => fail record_fail("has_many_as", e) }
+    expect(notes == 1, "has_many_as counted $notes")?
+}

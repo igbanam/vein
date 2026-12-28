@@ -111,14 +111,62 @@ priv fn render_select<T: sql.Table>(r: Relation<T>, columns: sql.Query, form: Of
     b.finish()
 }
 
-// `SELECT COUNT(*) FROM (<the relation, unordered, selecting the primary key>) AS vein_sub`.
+// `MIN("table"."pk") AS vein_id`: the key a group of a grouped relation stands for (ruling W4-35).
+priv fn group_key<T: sql.Table>() -> sql.Query {
+    let b = sql.begin(0, 8)
+    b.lit("MIN(")
+    b.push_query(pk_of<T>())
+    b.lit(") AS vein_id")
+    b.finish()
+}
+
+// `SELECT COUNT(*) FROM (<the relation, unordered, selecting the primary key>) AS vein_sub`; a
+// grouped relation selects each group's smallest key instead (`group_key`), so it counts the
+// groups on both dialects (ruling W4-35).
 priv fn render_count<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
     let inner = relation_copy(r)
     inner.orders = []
+    let key = if r.groups.is_empty() { pk_of<T>() } else { group_key<T>() }
     let b = sql.begin(0, 32)
     b.lit("SELECT COUNT(*) FROM (")
-    b.push_query(render_select(inner, pk_of<T>(), form))
+    b.push_query(render_select(inner, key, form))
     b.lit(") AS vein_sub")
+    b.finish()
+}
+
+// The keys a grouped relation stands for, one per group (its smallest): the relation unordered
+// and unlimited, selecting `group_key` (ruling W4-35).
+priv fn render_group_keys<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
+    let inner = relation_copy(r)
+    inner.orders = []
+    inner.limit = .None
+    inner.offset = .None
+    render_select(inner, group_key<T>(), form)
+}
+
+// One page of a grouped relation's keys: `SELECT vein_sub.vein_id FROM (<group keys>) AS vein_sub
+// [WHERE vein_sub.vein_id > after] ORDER BY vein_sub.vein_id ASC LIMIT size`.
+priv fn render_group_page<T: sql.Table>(r: Relation<T>, after: Option<i64>, size: u64, form: OffsetForm) -> sql.Query {
+    let b = sql.begin(0, 32)
+    b.lit("SELECT vein_sub.vein_id FROM (")
+    b.push_query(render_group_keys(r, form))
+    b.lit(") AS vein_sub")
+    if after is .Some(last) {
+        b.lit(" WHERE vein_sub.vein_id > ")
+        b.val(last)
+    }
+    b.lit(" ORDER BY vein_sub.vein_id ASC LIMIT ")
+    b.val(std.num.min(size, LARGEST).to_i64())
+    b.finish()
+}
+
+// `"table"."pk" IN (<group keys>)`.
+priv fn pk_in_groups<T: sql.Table>(r: Relation<T>, form: OffsetForm) -> sql.Query {
+    let b = sql.begin(0, 16)
+    b.push_query(pk_of<T>())
+    b.lit(" IN (")
+    b.push_query(render_group_keys(r, form))
+    b.lit(")")
     b.finish()
 }
 

@@ -1,0 +1,100 @@
+/// The PostgreSQL run (ruling W4-31; WP-3A): `blood run vein_pg.main -- --url <postgres url>
+/// [-k <name>]... [--list]` runs named checks against a real server, each in a schema of its own
+/// that it creates and drops, and prints `ok` or `FAIL` per check, then a summary naming the
+/// server's version (`SHOW server_version`, ruling W4-6). It exits 0 when every selected check
+/// passed, 1 when one failed (or none matched `-k`), and 2 with `blocked: no server` when `--url`
+/// is absent, or for a usage error.
+///
+/// The URL carries a password: it is kept as a `std.Redacted<str>`, never printed, and every
+/// failure message has it replaced by `<password>` before it is printed.
+namespace vein_pg
+
+/// Runs the tool on this process's arguments and answers its exit status. Signals are the test
+/// layer: the only reader is `job.recurring`'s scheduler, which a check stops by injecting
+/// `SIGTERM`; a real signal still ends the process as usual. Logs go to the check that reads
+/// them (`std.Log.Null` elsewhere).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Signals.Test, std.Log.Null } {
+            run(std.os.args())
+        }
+    }
+}
+
+/// `main` without the process: parses `args`, then lists the checks or runs them.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, std.sys.Signals, std.sys.Signals.TestControl, std.sys.Process, std.sys.Env, std.Log } {
+    let options = parse_args(args) catch {
+        e => {
+            say("vein_pg: ${message_of(e)}")
+            return EXIT_BLOCKED
+        }
+    }
+    if options.list {
+        for c in all_checks() {
+            say(check_name(c))
+        }
+        return EXIT_OK
+    }
+    let .Some(url) = options.url else {
+        say(BLOCKED_LINE)
+        return EXIT_BLOCKED
+    }
+    let raw_url: str = url.expose().to_owned()
+    let secret = passwords_of(raw_url)
+    let version = match try server_version(url) {
+        .Ok(v) => v,
+        .Err(e) => {
+            say(result_line("server.reach", .Failed { why: message_of(e) }, secret))
+            return EXIT_FAILED
+        },
+    }
+    say("vein_pg: PostgreSQL ${printable(version)}")
+    if refuses_version(version) {
+        // An unsupported server: no check runs against it.
+        say(result_line("server.version", .Failed { why: "PostgreSQL ${printable(version)} is older than $OLDEST_MAJOR, the oldest Vein supports; no check ran" }, secret))
+        return EXIT_FAILED
+    }
+    let ran: u64 = 0
+    let passed: u64 = 0
+    let skipped: u64 = 0
+    for c in all_checks() {
+        let name = check_name(c)
+        if !selected(name, options.only) {
+            continue
+        }
+        let outcome: Outcome = match try run_in_schema(c, url, options.container) {
+            .Ok(note) => .Passed { note },
+            .Err(.Skipped { why }) => .Skipped { why: why.clone() },
+            .Err(e) => .Failed { why: message_of(e) },
+        }
+        match outcome {
+            .Passed { .. } => {
+                ran += 1
+                passed += 1
+            },
+            .Failed { .. } => ran += 1,
+            .Skipped { .. } => skipped += 1,
+        }
+        say(result_line(name, outcome, secret))
+    }
+    say(summary_line(passed, ran, skipped, version))
+    if ran == 0 || passed != ran { EXIT_FAILED } else { EXIT_OK }
+}
+
+/// The text of an `Error`.
+pub fn message_of(e: Error) -> str {
+    match e {
+        .Usage { message } => message.clone(),
+        .Failed { message } => message.clone(),
+        .Skipped { why } => why.clone(),
+    }
+}
+
+/// Writes one line to standard output.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("vein_pg: standard output: ${kind.message()}")
+    }
+}

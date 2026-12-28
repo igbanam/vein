@@ -32,11 +32,10 @@ pub fn Relation.first<T: sql.Table + sql.Row>(r: Relation<T>) -> Option<T> needs
 }
 
 /// The number of rows the relation matches: `SELECT COUNT(*) FROM (<the relation, unordered,
-/// selecting the primary key>) AS vein_sub`, one shape for distinct, group and limit alike.
-///
-/// A relation with `group` selects the primary key under `GROUP BY`, which PostgreSQL rejects
-/// (SQLite answers arbitrary rows); count or batch a grouped relation through a subquery of your
-/// own.
+/// selecting the primary key>) AS vein_sub`, one shape for distinct and limit alike. A relation
+/// with `group` is the number of groups: the subquery selects each group's smallest key
+/// (`MIN(pk) AS vein_id`), which both dialects accept, and a limit then limits groups (ruling
+/// W4-35).
 pub fn Relation.count<T: sql.Table>(r: Relation<T>) -> i64 needs { sql.Db } fails { Error } {
     if r.none {
         return 0
@@ -119,9 +118,9 @@ pub fn Relation.average<T: sql.Table>(r: Relation<T>, column: sql.Col<i64>) -> O
 /// under concurrent writes a batch may hold more than `size` rows (a row inserted between the
 /// two queries), but no row is skipped or repeated.
 ///
-/// A relation with `group` selects the primary key under `GROUP BY`, which PostgreSQL rejects
-/// (SQLite answers arbitrary rows); batch a grouped relation through a subquery of your
-/// own.
+/// A relation with `group` walks one row per group, the one with the smallest key: the keys are
+/// read from the grouped relation as a subquery and the rows by those keys, without its joins,
+/// groups or distinct; both dialects answer the same rows (ruling W4-35).
 ///
 /// `size` is chosen by the developer, never taken from a request; a huge size loads that many
 /// keys at once.
@@ -132,6 +131,9 @@ pub fn Relation.each_batch<T: sql.Table + sql.Row>(r: Relation<T>, size: u64, ea
     }
     let form = offset_form()?
     let wanted = if size == 0 { 1 } else { std.num.min(size, LARGEST) }
+    if !r.groups.is_empty() {
+        return grouped_batches(r, wanted, form, each)?
+    }
     loop (after: Option<i64> = .None) {
         let keys = relation_copy(r)
         keys.orders = [pk_ascending<T>()]
@@ -176,16 +178,50 @@ pub fn Relation.update_all<T: sql.Table>(r: Relation<T>, move set: sql.Query) ->
     if changed < 0 { 0 } else { changed.to_u64() }
 }
 
+// `each_batch` over a grouped relation (ruling W4-35): one row per group, the one with the
+// smallest key. Each batch reads the next keys from the grouped relation as a subquery (`SELECT
+// vein_sub.vein_id FROM (SELECT MIN(pk) AS vein_id ... GROUP BY ...) AS vein_sub WHERE vein_id >
+// last ORDER BY vein_id LIMIT size`), then the rows up to the last of them whose key is one of
+// the groups' (`pk IN (<the same subquery>)`), without the relation's joins, groups or distinct.
+priv fn grouped_batches<T: sql.Table + sql.Row>(r: Relation<T>, wanted: u64, form: OffsetForm, each: [T] -> () from { each } fails E)
+    needs { sql.Db } fails { Error, E } {
+    loop (after: Option<i64> = .None) {
+        let ids: Vec<i64> = db_value(try sql.column<i64>(render_group_page(r, after, wanted, form)))?
+        let .Some(high) = ids.get_cloned(ids.len().saturating_sub(1)) else { break }
+        let rows = relation_copy(r)
+        rows.joins = []
+        rows.groups = []
+        rows.distinct = false
+        rows.orders = [pk_ascending<T>()]
+        rows.limit = .None
+        rows.offset = .None
+        rows.conditions = []
+        if after is .Some(last) {
+            rows.conditions.push(pk_after<T>(last))
+        }
+        rows.conditions.push(pk_up_to<T>(high))
+        rows.conditions.push(pk_in_groups(r, form))
+        let batch: Vec<T> = db_value(try render_select(rows, default_columns(r), form).query_as<T>())?
+        each(batch)?
+        if ids.len() < wanted {
+            break
+        }
+        continue(.Some(high))
+    }
+}
+
 /// Runs `DELETE FROM <table>` over the rows the relation's conditions match and answers how
 /// many went. Refuses (`Error.Database(.Usage)`) a relation with joins, group, limit, offset or
-/// distinct. A relation with no condition deletes every row, as in Rails.
+/// distinct. A relation with no condition deletes every row, as in Rails. A foreign key that
+/// refuses the delete is `Error.Database(.ForeignKeyViolation)` on every supported server, as
+/// in `destroy`.
 pub fn Relation.delete_all<T: sql.Table>(r: Relation<T>) -> u64 needs { sql.Db } fails { Error } {
     refuse_shaped_write(r)?
     if r.none {
         return 0
     }
     let _ = offset_form()?
-    let changed = db_value(try render_delete(r).exec())?
+    let changed = deleted(try render_delete(r).exec())?
     if changed < 0 { 0 } else { changed.to_u64() }
 }
 

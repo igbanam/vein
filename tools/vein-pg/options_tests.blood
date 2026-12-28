@@ -1,0 +1,249 @@
+namespace vein_pg
+
+test "no arguments ask for nothing and name no server" {
+    assert parse_args([])?.url is .None
+}
+
+test "--url keeps the url it is given" {
+    let got = match parse_args(["--url", "postgres://u:pw@127.0.0.1:5449/postgres"])?.url {
+        .Some(u) => u.expose().to_owned(),
+        .None => "",
+    }
+    assert got == "postgres://u:pw@127.0.0.1:5449/postgres"
+}
+
+test "-k may be given more than once" {
+    assert parse_args(["-k", "job", "-k", "cable"])?.only == ["job", "cable"]
+}
+
+test "--list asks for the names only" {
+    assert parse_args(["--list"])?.list
+}
+
+test "--container names the server's container" {
+    assert parse_args(["--container", "vein-w4-pg19"])?.container == .Some("vein-w4-pg19")
+}
+
+test "an unknown argument is a usage error" {
+    assert (try parse_args(["--verbose"])).is_err()
+}
+
+test "--url without a value is a usage error" {
+    assert (try parse_args(["--url"])).is_err()
+}
+
+test "-k followed by another flag is a usage error" {
+    assert (try parse_args(["-k", "--list"])).is_err()
+}
+
+test "--url given twice is a usage error" {
+    assert (try parse_args(["--url", "postgres://a@h/d", "--url", "postgres://b@h/d"])).is_err()
+}
+
+test "--container given twice is a usage error" {
+    assert (try parse_args(["--container", "a", "--container", "b"])).is_err()
+}
+
+test "a usage error does not repeat the url's password" {
+    let message = match try parse_args(["--url", "postgres://u:sekrit@h/d", "--url", "postgres://u:sekrit@h/d"]) {
+        .Err(e) => message_of(e),
+        _ => "",
+    }
+    assert !message.contains("sekrit")
+}
+
+/// The message of the usage error `args` give, or `""` when they parse.
+priv fn usage_of(args: Vec<str>) -> str {
+    match try parse_args(args) {
+        .Err(e) => message_of(e),
+        .Ok(_) => "",
+    }
+}
+
+test "a url written with an equals sign is a usage error that does not repeat it" {
+    let message = usage_of(["--url=postgres://u:sekrit@h/d"])
+    assert message != "" && !message.contains("sekrit")
+}
+
+test "a url given without --url is a usage error that does not repeat it" {
+    let message = usage_of(["postgres://u:sekrit@h/d"])
+    assert message != "" && !message.contains("sekrit")
+}
+
+test "-k followed by a url written with an equals sign does not repeat it" {
+    let message = usage_of(["-k", "--url=postgres://u:sekrit@h/d"])
+    assert message != "" && !message.contains("sekrit")
+}
+
+test "a url after -k and its value is a usage error that does not repeat it" {
+    let message = usage_of(["-k", "job", "postgres://u:sekrit@h/d"])
+    assert message != "" && !message.contains("sekrit")
+}
+
+test "a usage error names the position of the argument it did not understand" {
+    assert usage_of(["-k", "job", "postgres://u:sekrit@h/d"]).contains("argument 3")
+}
+
+test "every check runs when no -k is given" {
+    assert selected("job.claim", [])
+}
+
+test "a check runs when its name contains a -k text" {
+    assert selected("job.claim", ["claim"])
+}
+
+test "a check whose name contains no -k text does not run" {
+    assert !selected("job.claim", ["cable"])
+}
+
+test "a passing check prints ok and its name" {
+    assert result_line("server.select_one", .Passed { note: "" }, ["pw"]) == "ok   server.select_one"
+}
+
+test "a passing check that measured something prints it after its name" {
+    assert result_line("cable.pg_notify", .Passed { note: "read 3 ms after" }, []) == "ok   cable.pg_notify: read 3 ms after"
+}
+
+test "a failing check prints FAIL, its name and why" {
+    assert result_line("server.select_one", .Failed { why: "refused" }, ["pw"]) == "FAIL server.select_one: refused"
+}
+
+test "a skipped check prints skip, its name and why" {
+    assert result_line("cable.pg_server_restart", .Skipped { why: "needs --container" }, []) == "skip cable.pg_server_restart: needs --container"
+}
+
+test "a failing check's message never shows the password" {
+    let line = result_line("server.version", .Failed { why: "could not open postgres://u:hunter2@h/d" }, ["hunter2"])
+    assert !line.contains("hunter2")
+}
+
+test "a failing check's message marks where the password was" {
+    let line = result_line("server.version", .Failed { why: "u:hunter2@h" }, ["hunter2"])
+    assert line.contains("u:<password>@h")
+}
+
+test "a passing check's note never shows the password" {
+    let line = result_line("n", .Passed { note: "hunter2" }, ["hunter2"])
+    assert line == "ok   n: <password>"
+}
+
+test "a failing check's message hides the password as written and decoded" {
+    let line = result_line("n", .Failed { why: "a%40b and a@b" }, passwords_of("postgres://u:a%40b@h/d"))
+    assert line == "FAIL n: <password> and <password>"
+}
+
+test "the password is found in a url" {
+    assert passwords_of("postgres://u:hunter2@127.0.0.1:5449/postgres") == ["hunter2"]
+}
+
+test "a url without a password has none to hide" {
+    assert passwords_of("postgres://u@h/d").is_empty()
+}
+
+test "a pool url sets the schema, a connect timeout and the application name" {
+    assert url_for("postgres://u@h/d", "vein_pg_x") == "postgres://u@h/d?connect_timeout=5&application_name=vein_pg&options=-c%20search_path%3Dvein_pg_x"
+}
+
+test "a pool url keeps the query the url already has" {
+    assert url_for("postgres://u@h/d?sslmode=disable", "") == "postgres://u@h/d?sslmode=disable&connect_timeout=5&application_name=vein_pg"
+}
+
+test "a check's schema is its name with only letters, digits and underscores" {
+    assert schema_of("job.claim-two") == "vein_pg_job_claim_two"
+}
+
+test "every check has a name of its own" {
+    let names: Vec<str> = []
+    for c in all_checks() {
+        assert !names.contains(check_name(c))
+        names.push(check_name(c))
+    }
+}
+
+test "every check's name is a group and a part" {
+    for c in all_checks() {
+        assert check_name(c).contains(".")
+    }
+}
+
+test "only the restart check needs the server's container" {
+    let needing: Vec<str> = []
+    for c in all_checks() {
+        if needs_container(c) { needing.push(check_name(c)) }
+    }
+    assert needing == ["cable.pg_server_restart"]
+}
+
+test "an empty password hides nothing" {
+    assert hide("abc", "") == "abc"
+}
+
+test "a failing check's message is cut to its limit" {
+    let long = "x".repeat(MESSAGE_MAX + 50)
+    let line = result_line("n", .Failed { why: long }, [])
+    assert line.len() == "FAIL n: ".len() + MESSAGE_MAX
+}
+
+test "a failing check's message stays on one line" {
+    assert result_line("n", .Failed { why: "a\nb" }, []) == "FAIL n: a?b"
+}
+
+test "the major version is the digits server_version starts with" {
+    assert major_of("19.0 (Debian 19.0-2.pgdg13+1)") == 19
+}
+
+test "a two-part version reads its major" {
+    assert major_of("15.20") == 15
+}
+
+test "a beta version reads its major" {
+    assert major_of("16beta1") == 16
+}
+
+test "a version that starts with no digit reads as zero" {
+    assert major_of("devel") == 0
+}
+
+test "a version of endless digits reads as zero, not a trap" {
+    assert major_of("9".repeat(40)) == 0
+}
+
+test "a server older than 15 stops the run" {
+    assert refuses_version("14.12")
+}
+
+test "a server of 15 or later is run against" {
+    assert !refuses_version("15.20") && !refuses_version("19.0 (Debian 19.0-2.pgdg13+1)")
+}
+
+test "a server reporting no major stops the run" {
+    assert refuses_version("devel")
+}
+
+test "a claimed payload's key is read" {
+    assert key_of("{\"K\":\"report-7\"}") == "report-7"
+}
+
+test "a payload of another shape has no key" {
+    assert key_of("{\"J\":\"x\"}") == "" && key_of("\"}") == "" && key_of("") == ""
+}
+
+test "a payload over its limit has no key" {
+    assert key_of("{\"K\":\"${"k".repeat(300)}\"}") == ""
+}
+
+test "the summary names the server's version" {
+    assert summary_line(3, 4, 0, "15.20") == "3 of 4 checks passed on PostgreSQL 15.20"
+}
+
+test "the summary counts the skipped checks" {
+    assert summary_line(3, 3, 1, "19.0") == "3 of 3 checks passed (1 skipped) on PostgreSQL 19.0"
+}
+
+test "a child process gets no master key" {
+    assert !passed_to_child("BLOG_MASTER_KEY")
+}
+
+test "a child process gets an ordinary variable" {
+    assert passed_to_child("PATH")
+}

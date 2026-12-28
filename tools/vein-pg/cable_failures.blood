@@ -1,0 +1,419 @@
+/// `vein.cable.pg.PubSub` inside a caller's transaction and when its connections fail (Step 5,
+/// Review Focus 4; the doc of `pkg/vein/cable/pg/pubsub.blood`, contracts 20).
+namespace vein_pg
+
+/// How long a caller's transaction holds after it published: 600 ms.
+priv const HOLD_NS: u64 = 600_000_000
+
+/// The name of the session that `LISTEN`s, read from `pg_stat_activity`.
+priv const LISTENING: str = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN %'"
+
+// -- cable.pg_in_transaction --------------------------------------------------------------
+
+/// Publishing inside a caller's transaction (contracts 20's three unconfirmed sentences):
+/// (1) the topic's advisory lock is held until the caller commits: a second publisher on the
+/// same topic, from elsewhere, waits for that commit; (2) the `NOTIFY` is sent before the
+/// caller's commit, so a reader woken by it finds nothing and the message arrives by the reader's
+/// 1 s sweep. Answers both waits.
+pub fn check_cable_pg_in_tx(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_cable_table()? }
+    // (1) the lock.
+    let published = std.sync.Atomic.new(0u64)
+    let committed = std.sync.Atomic.new(0u64)
+    let url: str = ctx.url.expose().to_owned()
+    let (uh, up) = (url.clone(), url.clone())
+    let (sh, sp) = (ctx.schema.clone(), ctx.schema.clone())
+    let (h, p) = scope {
+        let h = fork { publish_and_hold(uh, sh, "t", published, committed)? }
+        let p = fork { publish_after(up, sp, "t", published)? }
+        (h.join(), p.join())
+    }
+    if h is .Err(e) { fail e }
+    let second_done: u64 = match p {
+        .Ok(at) => at,
+        .Err(e) => fail e,
+    }
+    let commit_at = committed.load(.SeqCst)
+    let waited_ms = std.u64.saturating_sub(second_done, published.load(.SeqCst)) / 1_000_000
+    expect(second_done >= commit_at, "the second publisher finished ${std.u64.saturating_sub(commit_at, second_done) / 1_000_000} ms before the caller committed: the lock was not held to the commit")?
+    // (2) the notification.
+    let reader_ready = std.sync.Atomic.new(0u64)
+    let published2 = std.sync.Atomic.new(0u64)
+    let committed2 = std.sync.Atomic.new(0u64)
+    let (uh2, ur) = (url.clone(), url.clone())
+    let (sh2, sr) = (ctx.schema.clone(), ctx.schema.clone())
+    let (h2, r) = scope {
+        let r = fork { read_until(ur, sr, "u", reader_ready)? }
+        let h2 = fork { wait_then_publish_and_hold(uh2, sh2, "u", reader_ready, published2, committed2)? }
+        (h2.join(), r.join())
+    }
+    if h2 is .Err(e) { fail e }
+    let seen_at: u64 = match r {
+        .Ok(at) => at,
+        .Err(e) => fail e,
+    }
+    let commit2 = committed2.load(.SeqCst)
+    expect(seen_at >= commit2, "the reader read the message before the caller committed")?
+    let after_commit_ms = std.u64.saturating_sub(seen_at, commit2) / 1_000_000
+    let after_publish_ms = std.u64.saturating_sub(seen_at, published2.load(.SeqCst)) / 1_000_000
+    expect(after_publish_ms < 2_000, "the reader read the message $after_publish_ms ms after the publish")?
+    "a second publisher waited $waited_ms ms for the caller's commit; a reader read the message $after_commit_ms ms after the commit ($after_publish_ms ms after the publish)"
+}
+
+/// In a write transaction of its own: publishes on `topic`, stamps `published`, holds
+/// `HOLD_NS`, commits, stamps `committed`.
+priv fn publish_and_hold(url: str, schema: str, topic: str, published: std.sync.Atomic<u64>, committed: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    provide { sql.pg.Pooled(pool) } {
+        let tx = sql.Db.begin(.Immediate) catch { e => fail sql_fail("begin", e) }
+        let sent = try {
+            provide { sql.InTx(tx) } {
+                provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+                    vein.cable.PubSub.publish(topic, std.bytes.of_str("in-tx")) catch { e => fail cable_fail("publish in a transaction", e) }
+                }
+            }
+        }
+        published.store(std.sys.Clock.now(), .SeqCst)
+        if sent is .Err(e) {
+            // The publish's failure is the one to report; the rollback only tidies up.
+            let _ = (try sql.Db.rollback(tx)).ok()
+            fail e
+        }
+        std.sys.Clock.sleep(std.time.nanos(HOLD_NS))
+        sql.Db.commit(tx) catch { e => fail sql_fail("commit", e) }
+        committed.store(std.sys.Clock.now(), .SeqCst)
+    }
+}
+
+/// Waits until `published` is stamped, publishes on `topic` from a layer of its own, and
+/// answers when its publish returned.
+priv fn publish_after(url: str, schema: str, topic: str, published: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while published.load(.SeqCst) == 0 && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            vein.cable.PubSub.publish(topic, std.bytes.of_str("second")) catch { e => fail cable_fail("the second publish", e) }
+        }
+    }
+    std.sys.Clock.now()
+}
+
+/// Waits for the reader, then does what `publish_and_hold` does.
+priv fn wait_then_publish_and_hold(url: str, schema: str, topic: str, ready: std.sync.Atomic<u64>, published: std.sync.Atomic<u64>, committed: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while ready.load(.SeqCst) == 0 && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+    publish_and_hold(url, schema, topic, published, committed)?
+}
+
+/// A reader on a layer of its own: reads `topic` once (listening), marks `ready`, then polls
+/// every 10 ms until it has a message; answers when it read one.
+priv fn read_until(url: str, schema: str, topic: str, ready: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            let got: Vec<vein.cable.Polled> = []
+            let cursor = vein.cable.PubSub.poll(topic, 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+            ready.store(1, .SeqCst)
+            while std.sys.Clock.now() < deadline {
+                let _ = vein.cable.PubSub.poll(topic, cursor, mut got) catch { e => fail cable_fail("poll", e) }
+                if !got.is_empty() {
+                    return std.sys.Clock.now()
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }
+    fail failed("the reader never read the message")
+}
+
+// -- cable.pg_trim_retry ------------------------------------------------------------------
+
+/// "The 100th publish's trim retries without a double store" (contracts 20, lead ruling
+/// 34a-trim): a trigger makes every delete from `vein_cable_messages` fail, and a row older than
+/// 24 hours waits to be trimmed. The 100th publish's trim fails, which on PostgreSQL aborts its
+/// transaction; the message is stored again without the trim. Done twice: the 100th publish on
+/// its own, and the 200th inside a caller's transaction (a savepoint of it), which then commits.
+/// Each of those messages is stored exactly once.
+pub fn check_cable_pg_trim_retry(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move cable_pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        // Each refusal draws from a sequence first: `nextval` is not rolled back with the
+        // refused trim, so the sequence counts the refusals.
+        sql.exec_script("CREATE SEQUENCE vein_pg_refusals; CREATE FUNCTION vein_pg_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''vein_pg_refusals''); RAISE EXCEPTION ''vein_pg: deletes refused''; END'; CREATE TRIGGER vein_pg_no_delete BEFORE DELETE ON vein_cable_messages FOR EACH ROW EXECUTE FUNCTION vein_pg_refuse_delete();") catch { e => fail sql_fail("the refusing trigger", e) }
+        let _ = sql"INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ('old', '\\x00'::bytea, 0)".exec() catch { e => fail sql_fail("an old row", e) }
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            for i in 0..100 {
+                vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish m$i", e) }
+            }
+            for i in 100..199 {
+                vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish m$i", e) }
+            }
+            let tx = sql.Db.begin(.Immediate) catch { e => fail sql_fail("begin", e) }
+            let sent = try {
+                provide { sql.InTx(tx) } {
+                    vein.cable.PubSub.publish("t", std.bytes.of_str("m199")) catch { e => fail cable_fail("the 200th publish, in a transaction", e) }
+                }
+            }
+            if sent is .Err(e) {
+                // The publish's failure is the one to report; the rollback only tidies up.
+                let _ = (try sql.Db.rollback(tx)).ok()
+                fail e
+            }
+            sql.Db.commit(tx) catch { e => fail sql_fail("commit the caller's transaction", e) }
+        }
+        let hundredth = sql"SELECT count(*) FROM vein_cable_messages WHERE payload = convert_to('m99', 'UTF8')".scalar<i64>() catch { e => fail sql_fail("count m99", e) }
+        let two_hundredth = sql"SELECT count(*) FROM vein_cable_messages WHERE payload = convert_to('m199', 'UTF8')".scalar<i64>() catch { e => fail sql_fail("count m199", e) }
+        let all = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 't'".scalar<i64>() catch { e => fail sql_fail("count all", e) }
+        let refusals = sql"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM vein_pg_refusals".scalar<i64>() catch { e => fail sql_fail("count refusals", e) }
+        let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+        expect(refusals == 2 && old == 1, "the trigger refused $refusals trims (2 expected) and $old old rows stayed")?
+        expect(hundredth == 1, "the 100th message is stored $hundredth times")?
+        expect(two_hundredth == 1, "the 200th message (in a caller's transaction) is stored $two_hundredth times")?
+        expect(all == 200, "$all messages are stored, not 200")?
+    }
+}
+
+// -- cable.pg_lost_listener ---------------------------------------------------------------
+
+/// A lost listening connection (contracts 20, lead ruling 34c-relisten: "a lost connection is
+/// tried again at once"): a reader listens; its listening session is ended from the server
+/// (`pg_terminate_backend`); the reader's next polls find it lost and listen again, and a message
+/// published after that is read before the 1 s sweep. Answers how long the reader took to listen
+/// again and to read.
+pub fn check_cable_pg_lost_listener(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let reader_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move reader_pool)
+    let writer_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move writer_pool)
+    let admin_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move admin_pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, reader_pool) } {
+            let got: Vec<vein.cable.Polled> = []
+            let cursor = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+            let (before, ended) = provide { sql.pg.Pooled(admin_pool) } {
+                let n = sql.scalar<i64>(LISTENING, []) catch { e => fail sql_fail("count listeners", e) }
+                let k = sql"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN %'".scalar<i64>() catch { e => fail sql_fail("end the listener", e) }
+                (n, k)
+            }
+            expect(before == 1 && ended == 1, "$before sessions listened and $ended were ended")?
+            let lost_at = std.sys.Clock.now()
+            let back_at: u64 = 0
+            while std.sys.Clock.now() < lost_at + 5_000_000_000 {
+                let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("poll after the loss", e) }
+                let n = provide { sql.pg.Pooled(admin_pool) } {
+                    sql.scalar<i64>(LISTENING, []) catch { e => fail sql_fail("count listeners", e) }
+                }
+                if n == 1 {
+                    back_at = std.sys.Clock.now()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            expect(back_at > 0, "the reader did not listen again within 5 s of losing its connection")?
+            let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("a poll after listening again", e) }
+            let read_at = std.sys.Clock.now()
+            std.sys.Clock.sleep(std.time.millis(100))
+            publish_elsewhere(writer_pool, "t", "after")?
+            let published_at = std.sys.Clock.now()
+            let seen_at: u64 = 0
+            while std.sys.Clock.now() < read_at + 900_000_000 {
+                let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("poll", e) }
+                if !got.is_empty() {
+                    seen_at = std.sys.Clock.now()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            expect(seen_at > 0, "after listening again the message was not read before the sweep")?
+            "listened again ${std.u64.saturating_sub(back_at, lost_at) / 1_000_000} ms after the loss; read a message ${std.u64.saturating_sub(seen_at, published_at) / 1_000_000} ms after its publish"
+        }
+    }
+}
+
+// -- cable.pg_server_restart --------------------------------------------------------------
+
+/// The server stopped and started while a reader listens (Review Focus 4; needs `--container`):
+/// a reader polls every 100 ms while the tool runs `docker restart` on the server's container.
+/// The longest single poll is measured (the stall), and how long after the server answers again
+/// the reader listens again; that must be within the documented back-off (an attempt every 5 s
+/// after a failure, doubling to 60 s).
+pub fn check_cable_pg_restart(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.Log } fails { Error } {
+    let .Some(container) = ctx.container else { fail .Skipped { why: "needs --container <name of the server's container>" } }
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_cable_table()? }
+    let restarted = std.sync.Atomic.new(0u64)
+    let url: str = ctx.url.expose().to_owned()
+    let ur = url.clone()
+    let sr = ctx.schema.clone()
+    // `docker` runs on this thread: a forked task may not start a process.
+    let (d, r) = scope {
+        let r = fork { poll_through(ur, sr, restarted)? }
+        let d = try restart_container(container, restarted)
+        (d, r.join())
+    }
+    if d is .Err(e) { fail e }
+    let (longest, relisten, failures) = match r {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    expect(relisten <= 60_000_000_000 + 15_000_000_000, "the reader listened again ${relisten / 1_000_000} ms after the server came back")?
+    "longest poll ${longest / 1_000_000} ms; $failures polls failed while it was down; listened again ${relisten / 1_000_000} ms after the server answered"
+}
+
+/// Runs `docker restart <container>` (a child with an argument array, a 2-minute budget, and no
+/// `*_MASTER_KEY` in its environment), waits until the server answers, and stamps `restarted`.
+priv fn restart_container(container: str, restarted: std.sync.Atomic<u64>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    docker(["restart", container.clone()], 120_000_000_000)?
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (try docker(["exec", container.clone(), "pg_isready", "-q"], 10_000_000_000)).is_ok() {
+            restarted.store(std.sys.Clock.now(), .SeqCst)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail failed("the server did not answer within a minute of its restart")
+}
+
+/// A reader polling every 100 ms until it listens again after `restarted` is stamped: the longest
+/// poll, how long after the stamp it listened again, and how many polls failed.
+priv fn poll_through(url: str, schema: str, restarted: std.sync.Atomic<u64>) -> (u64, u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let longest: u64 = 0
+    let failures: u64 = 0
+    let deadline = std.sys.Clock.now() + 150_000_000_000
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            let got: Vec<vein.cable.Polled> = []
+            let cursor = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+            while std.sys.Clock.now() < deadline {
+                let started = std.sys.Clock.now()
+                if (try vein.cable.PubSub.poll("t", cursor, mut got)).is_err() {
+                    failures += 1
+                }
+                let took = std.u64.saturating_sub(std.sys.Clock.now(), started)
+                if took > longest { longest = took }
+                let back = restarted.load(.SeqCst)
+                // While the server comes back, a failed count is "not listening yet".
+                if back > 0 && (try listeners(url, schema)) is .Ok(1) {
+                    return (longest, std.u64.saturating_sub(std.sys.Clock.now(), back), failures)
+                }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+    fail failed("the reader did not listen again within 150 s")
+}
+
+/// How many sessions `LISTEN` on the server, through a pool of its own.
+priv fn listeners(url: str, schema: str) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        sql.scalar<i64>(LISTENING, []) catch { e => fail sql_fail("count listeners", e) }
+    }
+}
+
+// -- cable.pg_server_unreachable ----------------------------------------------------------
+
+/// An address no packet reaches (TEST-NET-1, RFC 5737): a connect to it waits out its timeout.
+priv const UNREACHABLE: str = "postgres://vein_pg@192.0.2.1:5432/postgres"
+
+/// The known limit contracts 20 asks WP-3A to measure: "one attempt per back-off window still
+/// waits for the connect to fail, up to the pool's connect limit, inside that tick". The reader's
+/// listening pool points at an address no packet reaches, with `sql.pg`'s default connect
+/// timeout (what a generated app's `sql.pg.Pool.open_url` gets: 10 s); its table reads go to the
+/// real server. The first poll tries to listen and stalls; polls inside the back-off window do
+/// not; the first poll after the 5 s window stalls again. Answers the three times.
+pub fn check_cable_pg_unreachable(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = match try sql.pg.Pool.open_url(UNREACHABLE) {
+        .Ok(p) => p,
+        .Err(e) => fail failed("could not open the unreachable pool: $e"),
+    }
+    defer sql.pg.Pool.close(move cable_pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            let got: Vec<vein.cable.Polled> = []
+            let t0 = std.sys.Clock.now()
+            let cursor = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+            let first = std.u64.saturating_sub(std.sys.Clock.now(), t0)
+            let t1 = std.sys.Clock.now()
+            let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("a poll in the window", e) }
+            let inside = std.u64.saturating_sub(std.sys.Clock.now(), t1)
+            std.sys.Clock.sleep(std.time.millis(5_100))
+            let t2 = std.sys.Clock.now()
+            let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("a poll after the window", e) }
+            let after = std.u64.saturating_sub(std.sys.Clock.now(), t2)
+            expect(inside < 500_000_000, "a poll inside the back-off window took ${inside / 1_000_000} ms")?
+            "first poll ${first / 1_000_000} ms (one listen attempt); inside the back-off window ${inside / 1_000_000} ms; first poll after the 5 s window ${after / 1_000_000} ms"
+        }
+    }
+}
+
+// -- docker -------------------------------------------------------------------------------
+
+/// Runs `docker args...` with this process's environment less every `*_MASTER_KEY`, its output
+/// captured, stopped after `budget_ns`; fails unless it exits 0.
+priv fn docker(args: Vec<str>, budget_ns: u64) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command("docker")
+    cmd.args = args.clone()
+    cmd.env = .Some(child_environment())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = budget_ns
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else { fail failed("docker could not run") }
+    if output.timed_out || output.status != (std.sys.Exit.Code { code: 0 }) {
+        fail failed("docker ${args.get_cloned(0) ?? ""} did not succeed: ${printable(output.stderr)}")
+    }
+}
+
+/// This process's environment for a child, without any variable whose name ends `_MASTER_KEY`.
+priv fn child_environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if passed_to_child(key) {
+            out.push("$key=$value")
+        }
+    }
+    out
+}
+
+/// Whether a child gets the variable `key`: not an empty name, not a master key.
+pub fn passed_to_child(key: str) -> bool {
+    !key.is_empty() && !key.ends_with("_MASTER_KEY")
+}

@@ -1,0 +1,222 @@
+/// The `vein.cache.db` checks (Steps 2 and 6) and the 0.4.0 release notes' statements (Step 6).
+namespace vein_pg
+
+/// Makes `vein_cache_entries` with `vein.cache.db.schema_sql`.
+priv fn make_cache_table() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    sql.exec_script(vein.cache.db.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.cache.db.schema_sql", e) }
+}
+
+// -- cache.store --------------------------------------------------------------------------
+
+/// Every statement of `vein.cache.db.Store`: `write` (the upsert), `read` (and the delete of an
+/// expired row it meets), `remove` (and of an expired row: false), `increment` (the `FOR UPDATE`
+/// read, the insert of a missing key, the update of an existing one), the clean-up every 256th
+/// write runs (expired rows, a bounded `LIMIT`), and `clear`.
+pub fn check_cache_store(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cache_table()?
+        provide { vein.cache.db.Store } { cache_body()? }
+    }
+}
+
+priv fn cache_body() needs { vein.cache.Store, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    vein.cache.Store.write("a", std.bytes.of_str("one"), .None)
+    let got = vein.cache.Store.read("a")
+    expect(got == .Some(std.bytes.of_str("one")), "a written value did not read back")?
+    vein.cache.Store.write("a", std.bytes.of_str("two"), .Some(std.time.seconds(60)))
+    expect(vein.cache.Store.read("a") == .Some(std.bytes.of_str("two")), "an overwritten value did not read back")?
+    vein.cache.Store.write("short", std.bytes.of_str("x"), .Some(std.time.millis(50)))
+    std.sys.Clock.sleep(std.time.millis(120))
+    expect(vein.cache.Store.read("short").is_none(), "an expired value read back")?
+    let left = sql"SELECT count(*) FROM vein_cache_entries WHERE key = 'short'".scalar<i64>() catch { e => fail sql_fail("count short", e) }
+    expect(left == 0, "reading an expired value left its row")?
+    vein.cache.Store.write("short", std.bytes.of_str("x"), .Some(std.time.millis(50)))
+    std.sys.Clock.sleep(std.time.millis(120))
+    expect(!vein.cache.Store.remove("short"), "removing an expired value answered true")?
+    expect(vein.cache.Store.remove("a"), "removing a value answered false")?
+    expect(vein.cache.Store.increment("n", 2, .None) == 2, "a first increment did not start at its step")?
+    expect(vein.cache.Store.increment("n", 3, .None) == 5, "a second increment did not add")?
+    // The 256th write cleans up expired rows first.
+    vein.cache.Store.write("old", std.bytes.of_str("x"), .Some(std.time.millis(10)))
+    std.sys.Clock.sleep(std.time.millis(30))
+    for i in 0..260 {
+        vein.cache.Store.write("w$i", std.bytes.of_str("v"), .None)
+    }
+    let old = sql"SELECT count(*) FROM vein_cache_entries WHERE key = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+    expect(old == 0, "the clean-up left an expired row")?
+    vein.cache.Store.clear()
+    let rows = sql"SELECT count(*) FROM vein_cache_entries".scalar<i64>() catch { e => fail sql_fail("count rows", e) }
+    expect(rows == 0, "clear left $rows rows")?
+}
+
+// -- cache.concurrent_create --------------------------------------------------------------
+
+/// How many connections increment at once.
+priv const INCREMENTERS: u64 = 16
+
+/// How many increments each makes.
+priv const INCREMENTS_EACH: u64 = 10
+
+/// "16 connections incrementing one missing key: the count is exact" (Step 6): sixteen
+/// connections, each with a pool of its own, start together on a key that does not exist yet and
+/// each add 1 ten times. The count read back is 160, and no increment failed open.
+pub fn check_cache_concurrent_create(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_cache_table()? }
+    let ready = std.sync.Atomic.new(0u64)
+    let url: str = ctx.url.expose().to_owned()
+    let outcomes = incrementers(INCREMENTERS, url, ctx.schema, ready)?
+    let count = provide { sql.pg.Pooled(pool) } {
+        sql"SELECT value FROM vein_cache_entries WHERE key = 'hits'".scalar<Vec<u8>>() catch { e => fail sql_fail("read the count", e) }
+    }
+    let text = std.text.from_utf8_lossy(count.view_of())
+    let failed_open: u64 = 0
+    for o in outcomes { failed_open += o }
+    expect(text == "${INCREMENTERS * INCREMENTS_EACH}", "the count is $text, not ${INCREMENTERS * INCREMENTS_EACH} ($failed_open increments failed open)")?
+}
+
+/// Runs `n` incrementers at once, each in a task of its own (one is forked per level, the rest
+/// by the level below, so all `n` run together); what each answered.
+priv fn incrementers(n: u64, url: str, schema: str, ready: std.sync.Atomic<u64>) -> Vec<u64> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    if n == 0 {
+        return []
+    }
+    let u = url.clone()
+    let s = schema.clone()
+    let (mine, rest) = scope {
+        let t = fork { increment_alone(u, s, ready)? }
+        let below = try incrementers(n - 1, url, schema, ready)
+        (t.join(), below)
+    }
+    let out = rest?
+    out.push(mine?)
+    out
+}
+
+/// One connection: waits for the others, then increments `hits` `INCREMENTS_EACH` times; how
+/// many answered 1 after the first (an increment that failed open answers its step).
+priv fn increment_alone(url: str, schema: str, ready: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let _ = ready.fetch_add(1, .SeqCst)
+    while ready.load(.SeqCst) < INCREMENTERS {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let suspicious: u64 = 0
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.cache.db.Store } {
+            for _ in 0..INCREMENTS_EACH {
+                let n = vein.cache.Store.increment("hits", 1, .None)
+                if n == 1 {
+                    suspicious += 1
+                }
+            }
+        }
+    }
+    // One increment of all of them may truly answer 1: the first.
+    suspicious
+}
+
+// -- release_notes.0_4_0 ------------------------------------------------------------------
+
+/// `vein_jobs` as Vein 0.1.0 to 0.3.0 made it on PostgreSQL (`git show v0.3.0:pkg/vein/job/db.blood`).
+priv const JOBS_0_3_0: str = """
+    CREATE TABLE vein_jobs (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        queue TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        run_at BIGINT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL,
+        dedup_key TEXT,
+        state TEXT NOT NULL DEFAULT 'ready',
+        token BIGINT NOT NULL DEFAULT 0,
+        lease_until BIGINT,
+        cursor BYTEA,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at BIGINT NOT NULL,
+        failed_at BIGINT
+    );
+    CREATE INDEX vein_jobs_claim ON vein_jobs (queue, state, priority, id);
+    CREATE UNIQUE INDEX vein_jobs_dedup_key ON vein_jobs (dedup_key) WHERE dedup_key IS NOT NULL;
+    """
+
+/// The PostgreSQL statements of `plans/wp/release-notes-0.4.0.md` (its second `sql` block),
+/// copied as they are there.
+priv const NOTES_0_4_0: str = """
+    ALTER TABLE vein_jobs ADD COLUMN concurrency_key TEXT;
+    ALTER TABLE vein_jobs ADD COLUMN concurrency_limit INTEGER;
+    CREATE INDEX vein_jobs_concurrency ON vein_jobs (concurrency_key, state) WHERE concurrency_key IS NOT NULL;
+    CREATE TABLE vein_recurring_runs (
+        task TEXT NOT NULL,
+        fire_at BIGINT NOT NULL,
+        PRIMARY KEY (task, fire_at)
+    );
+    CREATE INDEX vein_recurring_runs_fire_at ON vein_recurring_runs (fire_at);
+    CREATE TABLE vein_job_outbox (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        payload TEXT NOT NULL,
+        options TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    );
+    """
+
+/// The 0.4.0 upgrade statements on a 0.3.0 queue holding a job: they run, the old job is still
+/// claimed and completed, a keyed job with no limit (a row the upgrade left) counts as limit 1,
+/// and the upgraded tables match what `vein.job.schema_sql` makes (`structure()` of both).
+pub fn check_release_notes_0_4_0(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let upgraded = provide { sql.pg.Pooled(pool) } {
+        sql.exec_script(JOBS_0_3_0) catch { e => fail sql_fail("the 0.3.0 table", e) }
+        let _ = sql"INSERT INTO vein_jobs (queue, payload, run_at, max_attempts, created_at) VALUES ('default', '{\"Old\":{}}', 0, 5, 0)".exec() catch { e => fail sql_fail("an old job", e) }
+        sql.exec_script(NOTES_0_4_0) catch { e => fail sql_fail("the 0.4.0 upgrade statements", e) }
+        let _ = sql"INSERT INTO vein_jobs (queue, payload, run_at, max_attempts, created_at, concurrency_key) VALUES ('default', '{\"Keyed\":{}}', 0, 5, 0, 'k'), ('default', '{\"Keyed\":{}}', 0, 5, 0, 'k')".exec() catch { e => fail sql_fail("keyed jobs with no limit", e) }
+        provide { vein.job.Queue.Db } {
+            let old = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim the old job", e) }
+            let .Some(o) = old else { fail failed("the old job was not claimed") }
+            expect(o.payload == "{\"Old\":{}}", "the first claim was not the old job")?
+            vein.job.Queue.complete(o.claim) catch { e => fail job_fail("complete the old job", e) }
+            let first = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim a keyed job", e) }
+            expect(first.is_some(), "a keyed job with no limit was not claimed")?
+            let second = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim the second keyed job", e) }
+            expect(second.is_none(), "a second job of a key with no limit was claimed while the first ran")?
+        }
+        vein.record.structure() catch { e => fail record_fail("structure of the upgraded schema", e) }
+    }
+    let fresh_schema = "${ctx.schema}_fresh"
+    let fresh = open_pool(ctx.url, fresh_schema)?
+    defer sql.pg.Pool.close(move fresh)
+    let id = sql.ident(fresh_schema)
+    let made = provide { sql.pg.Pooled(fresh) } {
+        let _ = sql"CREATE SCHEMA $id".exec() catch { e => fail sql_fail("make the fresh schema", e) }
+        let text = try {
+            sql.exec_script(vein.job.schema_sql(.Postgres))?
+            vein.record.structure() catch { _ => fail sql.Error.Internal }
+        }
+        let _ = sql"DROP SCHEMA $id CASCADE".exec() catch { e => fail sql_fail("drop the fresh schema", e) }
+        match text {
+            .Ok(t) => t,
+            .Err(e) => fail sql_fail("the fresh schema", e),
+        }
+    }
+    expect(columns_only(upgraded) == columns_only(made), "the upgraded tables differ from what schema_sql makes")?
+}
+
+/// `structure()` text without the column order inside each table: the upgrade adds the two
+/// concurrency columns last, `schema_sql` puts them before `state`.
+priv fn columns_only(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split(", ") { parts.push(p.replace(")", "").replace("CREATE TABLE ", "").clone()) }
+        parts.sort_by { a, b => std.text.cmp(a, b) }
+        out.push(std.text.join(parts, ","))
+    }
+    out.sort_by { a, b => std.text.cmp(a, b) }
+    out
+}

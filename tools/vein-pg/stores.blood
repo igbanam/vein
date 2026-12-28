@@ -1,0 +1,364 @@
+/// The `vein.storage`, `vein.richtext` and `vein.mailbox` checks (Step 2): their tables, made
+/// with each package's `schema_sql(.Postgres)`, and every statement their operations send.
+namespace vein_pg
+
+/// Makes `vein_blobs`, `vein_attachments` and `vein_variant_records`.
+priv fn make_storage_tables() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    sql.exec_script(vein.storage.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.storage.schema_sql", e) }
+}
+
+/// The text of a `vein.storage.Error`.
+priv fn storage_text(e: vein.storage.Error) -> str {
+    match e {
+        .Database(d) => "Database($d)",
+        _ => "another vein.storage error",
+    }
+}
+
+/// `Failed` for a `vein.storage.Error` met while doing `what`.
+priv fn storage_fail(what: str, e: vein.storage.Error) -> Error needs { sql.pg.Pg } {
+    let said = if e is .Database(_) { server_said() } else { "" }
+    .Failed { message: "$what: ${storage_text(e)}$said" }
+}
+
+// -- storage.blobs ------------------------------------------------------------------------
+
+/// `store` (the insert with `RETURNING`), `attach` twice (`ON CONFLICT DO NOTHING`), `attached`
+/// (the join), `detach`, `purge` (variant records, attachments, the blob's `DELETE ...
+/// RETURNING`), and the cascade the PostgreSQL tables declare.
+pub fn check_storage_blobs(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } { blobs_body()? }
+    }
+}
+
+priv fn blobs_body() needs { vein.storage.Blobs, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_storage_tables()?
+    let b = vein.storage.store("a.txt", "text/plain", std.bytes.of_str("hello")) catch { e => fail storage_fail("store", e) }
+    expect(b.id > 0 && b.byte_size == 5 && b.content_type == "text/plain", "store answered another blob")?
+    vein.storage.attach("posts", 1, "cover", b) catch { e => fail storage_fail("attach", e) }
+    vein.storage.attach("posts", 1, "cover", b) catch { e => fail storage_fail("attach again", e) }
+    let got = vein.storage.attached("posts", 1, "cover") catch { e => fail storage_fail("attached", e) }
+    expect(got.len() == 1 && (got.get_cloned(0).map { move x => x.id } ?? 0) == b.id, "attached answered ${got.len()} blobs")?
+    vein.storage.detach("posts", 1, "cover") catch { e => fail storage_fail("detach", e) }
+    let none = vein.storage.attached("posts", 1, "cover") catch { e => fail storage_fail("attached after detach", e) }
+    expect(none.is_empty(), "detach left ${none.len()} blobs")?
+    vein.storage.attach("posts", 2, "cover", b) catch { e => fail storage_fail("attach for purge", e) }
+    vein.storage.purge(b) catch { e => fail storage_fail("purge", e) }
+    let blobs = sql"SELECT count(*) FROM vein_blobs".scalar<i64>() catch { e => fail sql_fail("count blobs", e) }
+    let links = sql"SELECT count(*) FROM vein_attachments".scalar<i64>() catch { e => fail sql_fail("count links", e) }
+    expect(blobs == 0 && links == 0, "purge left $blobs blobs and $links links")?
+    // The PostgreSQL tables cascade: a blob deleted by hand takes its attachments with it.
+    let c = vein.storage.store("c.txt", "text/plain", std.bytes.of_str("c")) catch { e => fail storage_fail("store c", e) }
+    vein.storage.attach("posts", 3, "cover", c) catch { e => fail storage_fail("attach c", e) }
+    let cid = c.id
+    let _ = sql"DELETE FROM vein_blobs WHERE id = ${cid}".exec() catch { e => fail sql_fail("delete a blob by hand", e) }
+    let cascaded = sql"SELECT count(*) FROM vein_attachments".scalar<i64>() catch { e => fail sql_fail("count links after", e) }
+    expect(cascaded == 0, "deleting a blob left $cascaded attachments")?
+}
+
+// -- richtext.content ---------------------------------------------------------------------
+
+/// `write` (the upsert with `ON CONFLICT ... DO UPDATE ... RETURNING`), a second `write` of the
+/// same record and name (one row), an embed kept and attached, `read`, `to_text` (the blob read),
+/// the attachment counts over `vein_attachments`, and `remove` (`DELETE ... RETURNING`).
+pub fn check_richtext_content(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } { richtext_body()? }
+    }
+}
+
+/// The text of a `vein.richtext.Error`.
+priv fn richtext_text(e: vein.richtext.Error) -> str {
+    match e {
+        .Database(d) => "Database($d)",
+        .Markup(_) => "Markup",
+        .Storage(s) => "Storage(${storage_text(s)})",
+        .NotFound => "NotFound",
+    }
+}
+
+priv fn richtext_fail(what: str, e: vein.richtext.Error) -> Error needs { sql.pg.Pg } {
+    .Failed { message: "$what: ${richtext_text(e)}${server_said()}" }
+}
+
+priv fn richtext_body() needs { vein.storage.Blobs, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_storage_tables()?
+    sql.exec_script(vein.richtext.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.richtext.schema_sql", e) }
+    let pic = vein.storage.store("p.txt", "text/plain", std.bytes.of_str("picture")) catch { e => fail storage_fail("store", e) }
+    let tag = vein.richtext.embed_tag(pic)
+    let first = vein.richtext.write("posts", 1, "body", "<p>one</p>$tag") catch { e => fail richtext_fail("write", e) }
+    let second = vein.richtext.write("posts", 1, "body", "<p>two</p>$tag") catch { e => fail richtext_fail("write again", e) }
+    expect(first.id == second.id, "a second write made another row")?
+    let rows = sql"SELECT count(*) FROM vein_rich_texts".scalar<i64>() catch { e => fail sql_fail("count rows", e) }
+    expect(rows == 1, "two writes left $rows rows")?
+    let links = sql"SELECT count(*) FROM vein_attachments WHERE record = 'vein.richtext'".scalar<i64>() catch { e => fail sql_fail("count links", e) }
+    expect(links == 1, "the embed is attached $links times")?
+    let read = vein.richtext.read("posts", 1, "body") catch { e => fail richtext_fail("read", e) }
+    let body = match read {
+        .Some(c) => c.body.clone(),
+        .None => "",
+    }
+    expect(body.contains("two"), "read answered another body")?
+    let text = vein.richtext.to_text(second)
+    expect(text.contains("two") && text.contains("[p.txt]"), "to_text answered `${printable(text)}`")?
+    // The embed is dropped, and its attachment with it.
+    let _ = vein.richtext.write("posts", 1, "body", "<p>three</p>") catch { e => fail richtext_fail("write without the embed", e) }
+    let dropped = sql"SELECT count(*) FROM vein_attachments WHERE record = 'vein.richtext'".scalar<i64>() catch { e => fail sql_fail("count links after", e) }
+    expect(dropped == 0, "the dropped embed is still attached $dropped times")?
+    vein.richtext.remove("posts", 1, "body") catch { e => fail richtext_fail("remove", e) }
+    let gone = vein.richtext.read("posts", 1, "body") catch { e => fail richtext_fail("read after remove", e) }
+    expect(gone.is_none(), "remove left the row")?
+}
+
+// -- mailbox ------------------------------------------------------------------------------
+
+/// A message with a `Message-ID`, as a relay would hand it over.
+priv fn message() -> Vec<u8> {
+    std.bytes.of_str("From: a@example.com\r\nTo: inbox@example.com\r\nSubject: hi\r\nMessage-ID: <one@example.com>\r\n\r\nhello\r\n")
+}
+
+/// The text of a `vein.mailbox.Error`.
+priv fn mailbox_text(e: vein.mailbox.Error) -> str {
+    match e {
+        .Database(d) => "Database($d)",
+        .Storage(s) => "Storage(${storage_text(s)})",
+        .Malformed(_) => "Malformed",
+        .Unrouted => "Unrouted",
+        .Unauthorized => "Unauthorized",
+        .TooLarge => "TooLarge",
+        .NotFound => "NotFound",
+    }
+}
+
+priv fn mailbox_fail(what: str, e: vein.mailbox.Error) -> Error needs { sql.pg.Pg } {
+    .Failed { message: "$what: ${mailbox_text(e)}${server_said()}" }
+}
+
+/// Makes the storage tables, then `vein_inbound_messages` and its index.
+priv fn make_mailbox_tables() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    make_storage_tables()?
+    sql.exec_script(vein.mailbox.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.mailbox.schema_sql", e) }
+}
+
+/// Every statement of `pkg/vein/mailbox/schema.blood`: `accept` (the insert with `ON CONFLICT DO
+/// NOTHING ... RETURNING`; again for the same bytes, the read by message id and checksum),
+/// `accept_then`, `load` (the read by id), `settle` (its conditional update, a delivered message
+/// staying delivered), and `sweep` (the select with a bound `LIMIT`, the count over
+/// `vein_attachments`, the delete).
+pub fn check_mailbox_messages(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } { mailbox_body()? }
+    }
+}
+
+priv fn mailbox_body() needs { vein.storage.Blobs, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock, std.Log } fails { Error } {
+    make_mailbox_tables()?
+    let first = vein.mailbox.accept(message()) catch { e => fail mailbox_fail("accept", e) }
+    let .New(m) = first else { fail failed("a first delivery was not New") }
+    let again = vein.mailbox.accept(message()) catch { e => fail mailbox_fail("accept again", e) }
+    expect(again is .Known(_), "a second delivery was not Known")?
+    let blobs = sql"SELECT count(*) FROM vein_blobs".scalar<i64>() catch { e => fail sql_fail("count blobs", e) }
+    expect(blobs == 1, "two deliveries left $blobs blobs")?
+    let loaded = vein.mailbox.load(m.id) catch { e => fail mailbox_fail("load", e) }
+    expect(loaded.state == .Pending, "a new message is not pending")?
+    let other = std.bytes.of_str("From: b@example.com\r\nSubject: two\r\n\r\nno id\r\n")
+    let then_ran = vein.mailbox.accept_then(other, vein.mailbox.Config {}) { tx, inbound => mark_follow_up(tx, inbound)? } catch { e => fail mailbox_fail("accept_then", e) }
+    expect(then_ran is .New(_), "accept_then of a new message was not New")?
+    let changed = vein.mailbox.settle(m.id, .Delivered) catch { e => fail mailbox_fail("settle", e) }
+    expect(changed, "settle answered false")?
+    let kept = vein.mailbox.settle(m.id, .Failed) catch { e => fail mailbox_fail("settle a delivered message", e) }
+    expect(!kept, "a delivered message was settled again")?
+    std.sys.Clock.sleep(std.time.millis(20))
+    let swept = vein.mailbox.sweep(vein.mailbox.Config { retention: std.time.seconds(0) }) catch { e => fail mailbox_fail("sweep", e) }
+    expect(swept == 1, "sweep removed $swept messages")?
+    let left = sql"SELECT count(*) FROM vein_inbound_messages".scalar<i64>() catch { e => fail sql_fail("count messages", e) }
+    expect(left == 1, "sweep left $left messages (the pending one should stay)")?
+}
+
+/// What an app's `then` would do: one write in the message's transaction.
+priv fn mark_follow_up(tx: u64, m: vein.mailbox.Inbound) needs { sql.Db } fails { vein.mailbox.Error } {
+    let id = m.id
+    provide { sql.InTx(tx) } {
+        let _ = sql"SELECT ${id}::bigint".exec() catch { e => fail vein.mailbox.Error.Database(e) }
+    }
+}
+
+// -- mailbox.same_moment ------------------------------------------------------------------
+
+/// "Two deliveries of the same message at the same moment" (the mailbox's security review):
+/// two connections take the same bytes in with `accept_then`, each holding its transaction open
+/// 300 ms in `then`, both starting together. Under READ COMMITTED (PostgreSQL's default) one row
+/// stays and one answer is `New`, the other `Known`.
+pub fn check_mailbox_same_moment(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let (news, knowns, rows, failures) = same_moment(ctx, "")?
+    expect(failures == "", "a delivery failed: $failures")?
+    expect(news == 1 && knowns == 1, "the two deliveries answered $news New and $knowns Known")?
+    expect(rows == 1, "the two deliveries left $rows rows")?
+}
+
+/// `sql.pg` starts every write transaction `READ COMMITTED` (`BEGIN ISOLATION LEVEL READ
+/// COMMITTED`, whatever the server's or the session's default), so `accept_then` always runs at
+/// that level: on a connection whose `default_transaction_isolation` is `repeatable read`, a
+/// write transaction still reads `read committed`.
+pub fn check_mailbox_write_isolation(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(ctx.url, "${ctx.schema}%20-c%20default_transaction_isolation%3Drepeatable%5C%20read")?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        let session = sql"SELECT current_setting('default_transaction_isolation')".scalar<str>() catch { e => fail sql_fail("read the session default", e) }
+        expect(session == "repeatable read", "the session default is `$session`")?
+        let got = try {
+            sql.tx_write { mut t =>
+                t.scalar<str>(sql"SELECT current_setting('transaction_isolation')")?
+            }?
+        }
+        match got {
+            .Ok(level) => expect(level == "read committed", "a write transaction runs `$level`")?,
+            .Err(e) => fail sql_fail("read the isolation level", e),
+        }
+    }
+}
+
+/// The same two deliveries under REPEATABLE READ, which `accept_then` cannot run at: each is
+/// `accept` inside a caller's write transaction that sets `REPEATABLE READ` before its first
+/// statement and holds 300 ms after `accept`. The first commits `New`; the second's snapshot is
+/// older than that commit, so its insert meets a row it cannot see: PostgreSQL refuses it with a
+/// serialization failure (SQLSTATE 40001, `sql.Error.Busy`), the caller's transaction rolls back,
+/// and one row stays. A relay that retries a 500 then gets `Known`; the retry is checked here too.
+pub fn check_mailbox_same_moment_rr(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_mailbox_tables()? }
+    let ready = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let (one, two) = scope {
+        let a = fork { deliver_repeatable(url_a, schema_a, ready)? }
+        let b = fork { deliver_repeatable(url_b, schema_b, ready)? }
+        (a.join(), b.join())
+    }
+    let words: Vec<str> = []
+    for r in [one, two] {
+        match r {
+            .Ok(w) => words.push(w.clone()),
+            .Err(e) => words.push(message_of(e)),
+        }
+    }
+    words.sort_by { a, b => std.text.cmp(a, b) }
+    let (rows, retried) = provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            let n = sql"SELECT count(*) FROM vein_inbound_messages".scalar<i64>() catch { e => fail sql_fail("count messages", e) }
+            let again = vein.mailbox.accept(message()) catch { e => fail mailbox_fail("the retry", e) }
+            (n, again is .Known(_))
+        }
+    }
+    let seen = std.text.join(words, ", ")
+    expect(rows == 1, "under REPEATABLE READ the deliveries left $rows rows ($seen)")?
+    expect(words.contains("New"), "under REPEATABLE READ no delivery was New ($seen)")?
+    expect(words.contains("Database(Error.Busy) (SQLSTATE 40001: could not serialize access due to concurrent update)"), "under REPEATABLE READ the second delivery answered: $seen")?
+    expect(retried, "a retry after the deliveries was not Known")?
+}
+
+/// One delivery as `accept` in a caller's REPEATABLE READ transaction, holding 300 ms before
+/// its commit. Answers `New`, `Known` or the failure's text.
+priv fn deliver_repeatable(url: str, schema: str, ready: std.sync.Atomic<u64>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let _ = ready.fetch_add(1, .SeqCst)
+    while ready.load(.SeqCst) < 2 {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            let got = try {
+                sql.tx_write { mut t =>
+                    provide { sql.InTx(t.id()) } {
+                        let _ = sql"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ".exec()?
+                        let answer = vein.mailbox.accept(message()) catch {
+                            vein.mailbox.Error.Database(e) => fail e,
+                            _ => fail sql.Error.Internal,
+                        }
+                        let _ = sql"SELECT pg_sleep(0.3)".exec()?
+                        if answer is .New(_) { "New" } else { "Known" }
+                    }
+                }?
+            }
+            match got {
+                .Ok(w) => w,
+                .Err(e) => "Database($e)${server_said()}",
+            }
+        }
+    }
+}
+
+/// Runs the two deliveries with `extra` appended to each connection's `options`: how many
+/// answered `New` and `Known`, how many rows stayed, and the failures, as text.
+priv fn same_moment(ctx: Ctx, extra: str) -> (u64, u64, i64, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_mailbox_tables()? }
+    let ready = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = "${ctx.schema}$extra"
+    let schema_b = schema_a.clone()
+    let (one, two) = scope {
+        let a = fork { deliver(url_a, schema_a, ready)? }
+        let b = fork { deliver(url_b, schema_b, ready)? }
+        (a.join(), b.join())
+    }
+    let news: u64 = 0
+    let knowns: u64 = 0
+    let failures = ""
+    for r in [one, two] {
+        match r {
+            .Ok(word) => {
+                if word == "New" { news += 1 }
+                if word == "Known" { knowns += 1 }
+                if word != "New" && word != "Known" { failures.push("$word; ") }
+            },
+            .Err(e) => failures.push("${message_of(e)}; "),
+        }
+    }
+    let rows = provide { sql.pg.Pooled(pool) } {
+        sql"SELECT count(*) FROM vein_inbound_messages".scalar<i64>() catch { e => fail sql_fail("count messages", e) }
+    }
+    (news, knowns, rows, failures)
+}
+
+/// One delivery on a pool of its own (its `schema` may carry more session settings): waits for
+/// the other, then `accept_then` with a `then` that holds the transaction 300 ms. Answers `New`,
+/// `Known` or the failure's text.
+priv fn deliver(url: str, schema: str, ready: std.sync.Atomic<u64>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let _ = ready.fetch_add(1, .SeqCst)
+    while ready.load(.SeqCst) < 2 {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            let got = try vein.mailbox.accept_then(message(), vein.mailbox.Config {}) { tx, inbound => hold(tx, inbound)? }
+            match got {
+                .Ok(.New(_)) => "New",
+                .Ok(.Known(_)) => "Known",
+                .Err(e) => "${mailbox_text(e)}${server_said()}",
+            }
+        }
+    }
+}
+
+/// Holds the message's transaction open 300 ms.
+priv fn hold(tx: u64, m: vein.mailbox.Inbound) needs { sql.Db } fails { vein.mailbox.Error } {
+    provide { sql.InTx(tx) } {
+        let _ = sql"SELECT pg_sleep(0.3)".exec() catch { e => fail vein.mailbox.Error.Database(e) }
+    }
+}

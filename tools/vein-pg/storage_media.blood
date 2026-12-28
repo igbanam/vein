@@ -1,0 +1,144 @@
+/// The rest of `vein.storage`'s statements (Step 2): variants, preview records and direct
+/// uploads.
+namespace vein_pg
+
+/// A 1-by-1 PNG.
+priv fn png() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 248, 207, 80, 15, 0, 3, 134, 1, 128, 90, 52, 125, 107, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+// -- storage.variants ---------------------------------------------------------------------
+
+/// `variant` of a stored PNG: the first call records it (`INSERT ... ON CONFLICT (blob_id,
+/// digest) DO NOTHING RETURNING id`), the second reads the record (the join on
+/// `vein_variant_records`), and `purge` of the source removes the variant with it.
+pub fn check_storage_variants(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } { variants_body()? }
+    }
+}
+
+priv fn variants_body() needs { vein.storage.Blobs, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    sql.exec_script(vein.storage.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.storage.schema_sql", e) }
+    let source = vein.storage.store("dot.png", "image/png", png()) catch { e => fail storage_fail("store", e) }
+    let spec = vein.storage.Variant { width: 1, height: 1 }
+    let first = vein.storage.variant(source, spec) catch { e => fail storage_fail("variant", e) }
+    let again = vein.storage.variant(source, spec) catch { e => fail storage_fail("variant again", e) }
+    expect(first.id == again.id && first.id != source.id, "the second variant was not the recorded one")?
+    let records = sql"SELECT count(*) FROM vein_variant_records".scalar<i64>() catch { e => fail sql_fail("count records", e) }
+    expect(records == 1, "two variants left $records records")?
+    vein.storage.purge(source) catch { e => fail storage_fail("purge", e) }
+    let left = sql"SELECT count(*) FROM vein_variant_records".scalar<i64>() catch { e => fail sql_fail("count records after", e) }
+    expect(left == 0, "purge left $left variant records")?
+}
+
+// -- storage.previews ---------------------------------------------------------------------
+
+/// A previewer whose every still times out.
+priv layer Slow.Previewer: vein.storage.Previewer {
+    fn still(data: [u8], content_type: str) -> Vec<u8> fails { vein.storage.Error } {
+        fail .Timeout
+    }
+    fn analyze(data: [u8], content_type: str) -> vein.storage.Metadata fails { vein.storage.Error } {
+        fail .Timeout
+    }
+}
+
+/// A preview whose still times out is recorded as failed (one record naming the blob itself);
+/// the next `preview` answers from that record, which stays as it was; a record more than an
+/// hour old is deleted and a new one made when the previewer is asked again.
+pub fn check_storage_previews(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]), Slow.Previewer } { previews_body()? }
+    }
+}
+
+priv fn previews_body() needs { vein.storage.Blobs, vein.storage.Previewer, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    sql.exec_script(vein.storage.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.storage.schema_sql", e) }
+    let film = vein.storage.store("film.pdf", "application/pdf", std.bytes.of_str("%PDF-1.7 x")) catch { e => fail storage_fail("store", e) }
+    let spec = vein.storage.Variant { width: 10, height: 10 }
+    let first = try vein.storage.preview(film, spec)
+    expect(first.err() is .Some(.Timeout), "a preview whose still timed out did not fail Timeout")?
+    let recorded: Vec<i64> = sql.column<i64>(sql"SELECT id FROM vein_variant_records WHERE blob_id = variant_id") catch { e => fail sql_fail("read the record", e) }
+    expect(recorded.len() == 1, "a timed-out still left ${recorded.len()} failure records")?
+    let second = try vein.storage.preview(film, spec)
+    expect(second.err() is .Some(.Timeout), "a recorded timeout did not answer Timeout")?
+    let kept: Vec<i64> = sql.column<i64>(sql"SELECT id FROM vein_variant_records WHERE blob_id = variant_id") catch { e => fail sql_fail("read the record again", e) }
+    expect(kept == recorded, "a preview answered from the record changed it")?
+    let _ = sql"UPDATE vein_variant_records SET created_at = 0".exec() catch { e => fail sql_fail("age the record", e) }
+    let third = try vein.storage.preview(film, spec)
+    expect(third.err() is .Some(.Timeout), "a preview after the record's hour did not fail Timeout")?
+    let renewed: Vec<i64> = sql.column<i64>(sql"SELECT id FROM vein_variant_records WHERE blob_id = variant_id AND created_at > 0") catch { e => fail sql_fail("read the new record", e) }
+    expect(renewed.len() == 1 && renewed != recorded, "an hour-old record was not replaced")?
+}
+
+// -- storage.uploads ----------------------------------------------------------------------
+
+/// The bytes the upload sends.
+priv const UPLOADED: str = "hello, direct upload"
+
+/// A direct upload through `Files.Live` (W3-29): the request for a target records the blob
+/// (`direct_upload`), the disk upload reads it by key and records its stored type (`SELECT ...
+/// WHERE key`, `UPDATE vein_blobs SET content_type`), and the signed id the reply carries reads
+/// the blob back (`blob_from_signed`).
+pub fn check_storage_uploads(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.storage.Blobs.Memory, vein.crypto.Keys.Live([vein.crypto.MasterKey.generate()]) } {
+            provide { vein.storage.Files.Live } {
+                provide { vein.storage.Files.Http.App } { uploads_body()? }
+            }
+        }
+    }
+}
+
+priv fn uploads_body() needs { http.App, vein.crypto.Keys, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    sql.exec_script(vein.storage.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.storage.schema_sql", e) }
+    let sum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(UPLOADED)))
+    let ask = "{\"filename\":\"hello.txt\",\"content_type\":\"text/plain\",\"byte_size\":${UPLOADED.len()},\"checksum\":\"$sum\"}"
+    let target = http.call(.Post, "/direct_uploads", "Content-Type: application/json\r\n", ask)
+    expect(target.status == 200, "the request for a target answered ${target.status}")?
+    let reply = body_text(target)
+    let url = json_field(reply, ["upload", "url"])
+    let signed = json_field(reply, ["signed_id"])
+    let marker = "/disk/"
+    let at = match try url.find(marker) {
+        .Ok(i) => i + marker.len(),
+        .Err(_) => fail failed("the target is not a disk upload: ${printable(url)}"),
+    }
+    let token = url[at..url.len()]
+    let put = http.call(.Put, "/disk/$token", "Content-Type: text/plain\r\n", UPLOADED)
+    expect(put.status >= 200 && put.status < 300, "the disk upload answered ${put.status}")?
+    let blob = vein.storage.blob_from_signed(signed) catch { e => fail storage_fail("blob_from_signed", e) }
+    expect(blob.byte_size == UPLOADED.len().to_i64() && blob.content_type == "text/plain", "the uploaded blob reads back as another")?
+}
+
+/// The text of a response's body.
+priv fn body_text(r: http.Response) -> str {
+    match r.body {
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+/// The text at `path` in the JSON `text`; empty when there is none.
+priv fn json_field(text: str, path: [str]) -> str {
+    let doc = (try std.json.Doc.parse(text)).ok() ?? std.json.Doc.new()
+    text_at(doc.root(), path, 0)
+}
+
+/// The text at `path`, from its `at`th name on, under `node`; empty when there is none.
+priv fn text_at(node: std.json.DocNode, path: [str], at: u64) -> str {
+    if at >= path.len() {
+        return node.as_str() ?? ""
+    }
+    let name = path[at].clone()
+    let .Some(next) = node.get(name) else { return "" }
+    text_at(next, path, at + 1)
+}
