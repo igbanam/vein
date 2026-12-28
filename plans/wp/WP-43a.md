@@ -213,6 +213,22 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   `pipeline/finish_tests.blood` — cost if wrong: none for buffered routes (the server never
   buffers more than it was told).
 
+### L-lint-json (the generated `blood-lint.json`'s app-wide allowances)
+
+- Closed, not narrowed. Evidence: `blood lint -h` on 0.0.25: `blood-lint.json` holds `allow`
+  (rule codes to disable), `affine`, `lexicon`, `cache_keys`, for the whole manifest root; there
+  is no per-file or per-item scope and no item attribute (none in the toolchain's sources). With
+  the two allowances removed, `blood lint` in the scratch full app (scaffold, authentication,
+  channel, mailbox) and the scratch API app (scaffold, authentication) reports only advice-level
+  findings, all on generated stubs whose declared `needs`/`fails` are the contract for code the
+  developer writes: `seed()` in `db/seeds.blood` (`sql.Db`, `std.sys.Clock`, `vein.crypto.Keys`,
+  `vein.record.Error`; both apps), `<Mailbox>.receive` in `app/mailboxes/<name>.blood`
+  (`sql.Db`, `std.sys.Clock`, `vein.storage.Blobs`, `vein.job.Error`) and the mailbox test helper
+  `queued_messages` (`std.sys.Clock`, `std.Log`). Dropping those rows would make the stubs say
+  less than the code meant to go in them needs. Ruling 43a-lint-json: the allowances stay
+  app-wide until Blood can scope them — cost if wrong: an app's own function with an unused
+  `needs` row goes unflagged.
+
 ### Step 10 (Task 21's two tests; PF-3)
 
 - Ruling 43a-csrf-put: the generated app test "an upload of 8,388,609 bytes without the csrf token
