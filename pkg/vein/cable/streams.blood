@@ -249,7 +249,7 @@ priv fn pump_topic(mut cursors: Cursors, topic: str, start: u64, poll: bool, mut
         }
     }
     for (conn, after) in served {
-        let (taken, refused) = catch_up(topic, conn, after, live)
+        let (taken, refused) = catch_up(mut cursors, topic, conn, after, live)
         count += taken
         if refused { cursors.resting.push((conn, topic.clone())) }
     }
@@ -283,9 +283,11 @@ priv fn publish_batch(topic: str, batch: Vec<Polled>) -> u64 needs { http.SseHub
 /// after the last message the hub took (lead rulings 34a-refused, L1). When nothing came back
 /// from behind `live`, `PubSub.head` confirms the store answers before the stream rejoins the
 /// hub; a failed head (a Redis back-off window, say) leaves it in the backlog at `after`, not
-/// logged, since the store logs its own failures (lead ruling L3). Answers how many messages the
-/// hub took and whether it refused one.
-priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
+/// logged, since the store logs its own failures (lead ruling L3). That head is one of the tick's
+/// 16 (`HEADS_PER_TICK`): when they are spent the stream waits in the backlog at `after` for a
+/// later tick (WP-43b, the parked minor), so a tick asks at most 16 heads in all. Answers how
+/// many messages the hub took and whether it refused one.
+priv fn catch_up(mut cursors: Cursors, topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
     let out: Vec<Polled> = []
     let end = match try PubSub.poll(topic, after, mut out) {
         .Ok(n) => n,
@@ -308,12 +310,20 @@ priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, 
     }
     if n > 0 && end < live {
         let _ = Listeners.watch(conn, topic, .Some(end))
-    } else if n == 0 && after < live && (try PubSub.head(topic)).is_err() {
+    } else if n == 0 && after < live && !head_answers(mut cursors, topic) {
         let _ = Listeners.watch(conn, topic, .Some(after))
     } else {
         let _ = http.SseHub.subscribe(conn, topic)
     }
     (n, false)
+}
+
+/// Whether `PubSub.head(topic)` answers, asked as one of the tick's heads: `false` when the tick
+/// has none left (nothing is asked) or the head fails.
+priv fn head_answers(mut cursors: Cursors, topic: str) -> bool needs { PubSub } {
+    if cursors.heads_left == 0 { return false }
+    cursors.heads_left -= 1
+    (try PubSub.head(topic)).is_ok()
 }
 
 /// An SSE frame for `payload` with event id `cursor`; bytes that are not UTF-8 become U+FFFD.
