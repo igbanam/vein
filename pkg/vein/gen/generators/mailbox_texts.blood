@@ -98,9 +98,12 @@ priv fn mailbox_settings_checked() -> u64 needs { vein.Secrets, std.Log } {
 /// `Retry-After: 1` while two bodies are being taken in). Then the message is stored with its
 /// routing job (`Jobs.Inbound`) in one transaction: 204, also for a message stored before (no
 /// second job). A message whose header block does not parse is 422; a store or database failure
-/// 500, which a relay retries. No reply carries anything of the message.
+/// 500, which a relay retries. No reply carries anything of the message. Every relay reply is
+/// finished by `vein.web.finish_early`: the security headers and one `vein.web.request` record
+/// (method, path, status, request id; never the `Authorization` header or anything of the
+/// message).
 pub layer MailRelay(config: vein.web.Config): http.Exchange
-    needs { http.Exchange, vein.Secrets, sql.Db, vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.Log }
+    needs { http.Exchange, vein.Secrets, sql.Db, vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.Log }
 {
     /// The message bodies being taken in: each one's request id and when it began.
     let taking: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> = std.sync.Shared.new_mutex([])
@@ -118,9 +121,9 @@ pub layer MailRelay(config: vein.web.Config): http.Exchange
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id != RELAY_ROUTE { return http.Exchange.check_head(meta, req) }
-        if relay_refusal(req, config, mailbox_config()) is .Some(refused) { return .Reply(refused) }
+        if relay_refusal(req, config, mailbox_config()) is .Some(refused) { return .Reply(vein.web.finish_early(req, refused, config)) }
         let took = taking.with_mutex { mut held => took_relay_slot(mut held, meta) }
-        if !took { return .Reply(http.Response.status(503).with_header("Retry-After", "1")) }
+        if !took { return .Reply(vein.web.finish_early(req, http.Response.status(503).with_header("Retry-After", "1"), config)) }
         .Proceed
     }
 
@@ -128,7 +131,7 @@ pub layer MailRelay(config: vein.web.Config): http.Exchange
         if meta.route_id != RELAY_ROUTE { return http.Exchange.handle(meta, mut req, body) }
         let reply = take_mail(req, config, mailbox_config())
         taking.with_mutex { mut held => gave_back_relay_slot(mut held, meta) }
-        http.Outcome.Reply(reply)
+        http.Outcome.Reply(vein.web.finish_early(req, reply, config))
     }
 
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -426,7 +429,9 @@ priv fn mailboxes_tests_text(app: str) -> str {
     out.push(relay_test("a relay request with a session cookie and no password is refused", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let cookie = header_value(server.get(\"/\"), \"Set-Cookie\").split(\";\").get_cloned(0) ?? \"\"\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Cookie\", cookie).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n"))
     out.push(relay_test("a refused password is asked for again with the basic challenge", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert header_value(server.call(req), \"WWW-Authenticate\") == \"Basic realm=\\\"vein.mailbox\\\"\"\n"))
     let logged = relay_provide(RelayLayers { log: "RelayLog" })
-    out.push(relay_test("a refused password is logged as one warning naming nothing but the refusal", logged, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        let _ = head_status(lines)?\n        assert RelayLines.lines() == [\"Level.Warn vein.mailbox relay refused op=refused\"]\n"))
+    out.push(relay_test("a refused password is logged as one warning naming nothing but the refusal", logged, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        let _ = head_status(lines)?\n        let mailbox_lines: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.mailbox \")]\n        assert mailbox_lines == [\"Level.Warn vein.mailbox relay refused op=refused\"]\n"))
+    out.push(relay_test("a refused relay request writes one request record and never its authorization", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.web.request \")]\n        assert records.len() == 1\n        assert (records.get_cloned(0) ?? \"\").contains(\"method=POST path=/vein/mailbox/relay status=401\")\n        assert !RelayLines.lines().any { l => l.contains(\"Basic\") || l.contains(\"wrong\") }\n"))
+    out.push(relay_test("a message taken in writes one request record with its 204", logged, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.web.request \")]\n        assert records.len() == 1\n        assert (records.get_cloned(0) ?? \"\").contains(\"method=POST path=/vein/mailbox/relay status=204\")\n"))
     out.push(relay_test("no log line of a message taken in and routed names its id, its addresses, its subject or the password", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        let named = RelayLines.lines().any { l => l.contains(\"relay-test@example.com\") || l.contains(\"ada@example.com\") || l.contains(\"Hello\") || l.contains(RELAY_PASSWORD) }\n        assert !named\n"))
     out.push(relay_test("a password one byte short is refused", usual, "        ready()?\n        let short = std.text.get_view(RELAY_PASSWORD, 0, RELAY_PASSWORD.len() - 1) ?? \"\"\n        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(short)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
     out.push(relay_test("no relay message is taken while the password is unset", relay_provide(RelayLayers { secrets: "[]" }), "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 401\n"))

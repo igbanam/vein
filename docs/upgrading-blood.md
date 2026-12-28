@@ -143,6 +143,10 @@ Run every command from the repository root (or any folder under it), with
    the old and the new toolchain's own folder (`~/.blood/toolchains/v<version>` first on `PATH`).
    The acceptance tool's host and adapters packages pin it too (`HOST_TOOLCHAIN` in
    `tools/vein-accept/steps.blood`), as do the generated and the example's `Dockerfile`. The
+   generated `Dockerfile` also runs Blood's installer only when its SHA-256 is
+   `vein.gen.BLOOD_INSTALLER_SHA256` (`pkg/vein/gen/new_app.blood`, beside `VEIN_TOOLCHAIN`): read
+   `tools/install/install.sh` at the new tag, record its `sha256sum` there, and re-record the
+   golden texts that quote it (`pkg/vein/gen/generators/deploy/files_tests.blood`). The
    spikes under `tools/vein-upstream/spikes/` pin the
    toolchain they were measured on and are left as they are.
 

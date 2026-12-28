@@ -136,3 +136,39 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   blood command (check, test) goes in that RUN with &&: in a later RUN it fails, errno 18." — why:
   ruling 39-linux-second-command, the lead's call made in the brief — cost if wrong: one line.
   The API apps' digests are re-recorded for it; the example's `Dockerfile` is listed missing 2.
+
+### Step 7 (the process root, uploads, the installer)
+
+- Ruling 43a-root-records: every reply the generated root answers itself goes through
+  `vein.web.finish_early` (no new seam): `check_head`'s upload refusals (404, 411, 422, 503), the
+  cable's refusals (`root_outcome`: a `.Reply` from `vein.cable.upgrade` or `vein.cable.answer`),
+  and every `MailRelay` answer (its `check_head` refusals and its `handle` reply, 204 included).
+  Each gets one `Info` record on `vein.web.request` and the security headers. Masks: the upload
+  token by `logged_path`, the stream's `s` by `logged_params`, the socket's `token` by the
+  default `filter_parameters` ("token"); headers are never logged, so the relay's
+  `Authorization` is not; nothing of a message is. An accepted upgrade (101) or stream writes no
+  record (it would be written before it ends). `MailRelay` gains `std.sys.Random` in its `needs`
+  (`finish_early` draws a request id when the client sends none) — why: STATUS WP-43 H22,
+  contracts 24 — cost if wrong: one record per refused probe of these paths, like any page.
+- Ruling 43a-slot: `UPLOAD_SLOT_NS` becomes `upload_slot_ns()`, twice
+  `http.ServerConfig {}.config.idle_ms` in nanoseconds (the server settings `vein.web.serve` binds
+  with; two minutes today) — why: H20; a const cannot read a struct default — cost if wrong:
+  none. `RELAY_SLOT_NS` (mailbox, Task 5) keeps its literal two minutes: not routed here.
+- Ruling 43a-quota: upload targets are counted for the signed-in user when the session's
+  `user_id` (written by `vein generate authentication`) is 1 to 20 decimal digits, under the key
+  `vein.web.rate:vein.storage.direct_uploads:user:<id>`, in the same `vein.cache.Store` and hour;
+  otherwise per client through `vein.web.rate_limit` as before. 429 with `Retry-After: 3600` —
+  why: H15; the session is signed, and `user:` keeps the two counters apart (an address never
+  starts with it) — cost if wrong: an app whose sign-in keeps another session key counts per
+  client, as before.
+- Ruling 43a-installer: `vein.gen.BLOOD_INSTALLER_SHA256` (beside `VEIN_TOOLCHAIN`) is
+  `274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3`, the SHA-256 of
+  `https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh` (28,821
+  bytes, fetched 2026-12-28, twice, same sum). The generated `Dockerfile` runs `sha256sum -c
+  --status` on the downloaded script before `sh` runs it; a mismatch prints "error: Blood's
+  installer at v0.0.25 is not the script vein 0.6.0 checked; read the new one before you change
+  the SHA-256 above" and fails the build (both branches run with `sh` here). The pin-move list
+  of `docs/upgrading-blood.md` step 6 names the constant. The deploy files' key-shape guard now
+  ignores that one sum. The script still downloads the toolchain itself (its own checks are
+  upstream's) — cost if wrong: a re-tagged installer stops every image build until the sum
+  moves.
