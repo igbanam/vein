@@ -178,3 +178,32 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   `vein.job.enqueue`'s payload limit; 250 KiB does. The limit is not raised; `deliver`'s doc
   says so. What users see: a queued mail's attachments fit only up to about 250 KiB in all
   (`Encoding` past it); send larger ones with `vein.mail.deliver` directly.
+
+## Item 9: secrets (B-6, B-7, B-8)
+
+- B-6: `apps/vein/secrets.blood` wipes the master key's hex text after writing it (`defer
+  wipe_text`, `ingress.blood`'s), and also the key's hex read back and the plain
+  `secret_key_base` line in `write_credentials`. No test can observe a freed buffer; this is
+  held by review (stated).
+- Ruling (B-7, the parent): the plain folders live in `<temp>/vein-credentials` (the ruling's
+  "under the user's temporary folder"), made 0700 the first time; before each edit it must be a
+  folder (not a link: `stat_os` does not follow it) and its mode must give a group and others
+  nothing, else the edit stops with a message and writes nothing; the stale sweep lists only it
+  — why: `std.sys.Stat` has no owner field (read with `blood show std.sys.Stat` on 0.0.25: kind,
+  len, modified, inode, mode, dev, changed, nlink), so ownership cannot be checked; a parent
+  another user made 0700 is one this user cannot write into (the edit fails, nothing leaks),
+  and one with open bits is refused; the app's `tmp/` was not chosen because `/tmp/` is in a
+  generated `--api` app's `.gitignore` only for full apps (`deploy_files.blood:129`), so a
+  killed edit's plain file could be committed there — cost if wrong: on a shared `/tmp` another
+  local user can stop `credentials edit` (not read it) by making `/tmp/vein-credentials`
+  first; the message says to remove it (macOS gives each user a temporary folder of its own).
+- B-8: `tools/vein-release` checks the installer between the download and `sh`: `docker exec
+  <c> sha256sum /tmp/install.sh` must print exactly `<vein.gen.BLOOD_INSTALLER_SHA256>
+  /tmp/install.sh` (an expected output, the tool's own `child_expecting`).
+- Ruling (B-8, the form): `sha256sum` with an expected output instead of `sha256sum -c` — why:
+  `-c` reads its line from a pipe or a file, which needs a shell or a file written into the
+  container; the tool's steps are argument arrays — cost if wrong: none (the same digest of the
+  same file, the same refusal).
+- What users see: `vein credentials edit` writes its plain file under
+  `<temporary folder>/vein-credentials/` (made 0700) and refuses to run when that folder is not
+  a private folder.
