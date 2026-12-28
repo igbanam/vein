@@ -174,6 +174,24 @@ Ruling: the number settings are checked when `MailRelay` and `Mailboxes.Live` ar
 `let` of each layer), not in `mailbox_config()`, which runs on every request and every job; one
 `Warn` record per bad key, naming the key only — cost if wrong: none.
 
+The lead ruled on the stop (L-job-arm): no anchor and no `jobs work --once`; the arm in
+`app/jobs.blood` is held by gate 8, which a later task makes post a relay message to a generated
+app and run its worker until the message is delivered.
+
+## Fix round 2
+
+Ruling: the worker tests through `Mailboxes.Live` (routed, stored bytes gone, and now the sweep
+job) are written for SQLite apps only; a PostgreSQL app's mailbox test file ends with one comment
+line saying the worker's path through `Mailboxes.Live` needs the app's server and is proved by
+running the app — the lead's resolution of the re-review's Important 1 — cost if wrong: none.
+
+Ruling: a mailbox name is refused when any name its own files declare (its type, and its test
+file's `<NAME>_MESSAGE` and `<NAME>_MESSAGE_ELSEWHERE`) equals a name the shared files declare;
+those names are read from the shared files' texts (`mailbox_shared_names`), so a name added to
+them later is guarded with no list to keep. The second constant was `<NAME>_ELSEWHERE_MESSAGE`;
+with it, the mailboxes `Support` and `SupportElsewhere` would have declared the same constant —
+cost if wrong: none.
+
 ## Upstream symbols named and not in `tools/vein-upstream/symbols.blood`
 
 `http.header_in`, `http.line_end_of`, `http.PullStep`, the ops `http.Exchange.pull`,
