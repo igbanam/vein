@@ -105,3 +105,34 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   where it was pinned and imported — why: STATUS WP-43 H10 — cost if wrong: every page of an app
   with a channel loads the channel's module (it did once the developer followed the old notes).
   The example's two files are listed as not having the anchors yet (missing 1 each).
+- Ruling 43a-411: the generated `Site.Root.check_head` answers 411 to an upload-route request with
+  a verified token and no `Content-Length` (a chunked `PUT`), before its body; the token is
+  checked first (a forged one is still 404, so a 411 says nothing about a bad token) — why:
+  STATUS WP-43 H14 — cost if wrong: an uploader that streams with chunked encoding must send the
+  length (the upload script and every browser `fetch` of a `Blob` send it). Generated test "a
+  chunked upload with no length is answered 411 before its body".
+- Not done, H23 (`vein dev` waits for the server's drain on Ctrl-C). Evidence: `vein dev` does not
+  catch `SIGINT` today; both it and the server (same process group) get it, and `vein dev` dies
+  at once. Catching it needs `std.sys.Signals` (`blood show --sig std.sys.Signals`: `open`,
+  `try_recv`; the layer `Signals.Live` needs `std.sys.Process`) in `dev_command`'s `needs`,
+  which means the same in `in_app` and `dispatch` and a provide in `run_stamped`, all in
+  `apps/vein/main.blood`, which this task does not hold. Waiting for the server needs more: it is
+  detached (`std.sys.IoChild.detach`), so nothing can reap it, and `std.sys.Process` has only
+  `run_status`, `self_path`, `pid`, `kill`, `ignore_sigpipe`, `exit` (no wait on a pid; `kill(pid,
+  0)` cannot see a zombie exit). A way that needs no wait: after `Servers.stop(pid)`, read
+  `server.log` until the server's `stopped` record (it writes one, WP-DRAIN), within the drain
+  budget plus a margin. Left for the holder of `main.blood`.
+- Not done, H9 (a distinct close for an expired cable identity token). Evidence: the browser's
+  `WebSocket` does not expose a refused handshake's status, so the reason can only travel as a
+  frame `{"op":"close","reason":"expired","reconnect":false}` on an accepted socket.
+  `vein.crypto.verify` does tell `Expired` from `BadSignature` (signature checked first, so an
+  expired token is authentic), so `identity_in_query` could answer `Expired`; but the upgrade can
+  only hand the connection to `Sockets` (`expect(conn, identity) -> bool`, `adopt`), and a socket
+  that must be sent a close op at once needs a new `Sockets` operation or an `expect` that takes
+  that state, in `pkg/vein/cable/sockets.blood` (Task 8's file, PF-2/PF-3) and contracts 20 (a
+  seam no ruling grants). `vein_cable.js` already stops on `reconnect: false`; telling the page
+  (an event a layout can turn into "reload") would be its only change. Left with this evidence.
+- Ruling 43a-docker-line: the generated `Dockerfile` gains, right after the build line, "# Another
+  blood command (check, test) goes in that RUN with &&: in a later RUN it fails, errno 18." — why:
+  ruling 39-linux-second-command, the lead's call made in the brief — cost if wrong: one line.
+  The API apps' digests are re-recorded for it; the example's `Dockerfile` is listed missing 2.

@@ -338,17 +338,14 @@ pub layer Site.Root(config: vein.web.Config): http.Exchange
 
     /// Runs before a body is read. The upload route goes on only with a disk-upload token that
     /// verifies (else 404), and only when the length it announces is the one the token allows
-    /// (else 422), so no request buffers a body its token does not allow; and only while fewer
-    /// than `MOST_UPLOADS_AT_ONCE` upload bodies are being taken in (else 503 with `Retry-After:
-    /// 1`). A chunked `PUT` with no `Content-Length` passes the length check: the route's plan
-    /// still caps it at `MOST_UPLOAD_BYTES`, and `vein.storage.Files.disk_upload` checks its
-    /// length and checksum.
+    /// (else 422; with no `Content-Length` at all, a chunked `PUT`, 411), so no request buffers a
+    /// body its token does not allow; and only while fewer than `MOST_UPLOADS_AT_ONCE` upload
+    /// bodies are being taken in (else 503 with `Retry-After: 1`).
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id != DISK_UPLOAD_ROUTE { return .Proceed }
         let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }
-        if req.header("Content-Length") is .Some(length) {
-            if length.trim() != "$allowed" { return .Reply(http.Response.status(422)) }
-        }
+        let .Some(length) = req.header("Content-Length") else { return .Reply(http.Response.status(411)) }
+        if length.trim() != "$allowed" { return .Reply(http.Response.status(422)) }
         let took = uploading.with_mutex { mut held => took_upload_slot(mut held, meta) }
         if !took {
             return .Reply(http.Response.status(503).with_header("Retry-After", "1"))
@@ -1313,6 +1310,40 @@ priv const APP_TESTS_TEXT: str = """
             assert got is .Some(_)
             let .Some(req) = move got else { return }
             assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Reply(_)
+        }
+    }
+
+    /// The request `<method> <target>` sent chunked (`Transfer-Encoding: chunked`, no
+    /// `Content-Length`), its body `body` in one chunk, as the server reads its head.
+    priv fn chunked_request(method: str, target: str, body: str) -> Option<http.Request> {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("$$method $$target HTTP/1.1\\r\\nHost: localhost\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n")
+        rx.push_str("$${std.text.fmt_hex_u64(body.len(), 1)}\\r\\n$$body\\r\\n0\\r\\n\\r\\n")
+        let scan: u64 = 0
+        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: 1_024 }
+        if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+            return .Some(http.Request.from_wire(req, move rx))
+        }
+        .None
+    }
+
+    test "a chunked upload with no length is answered 411 before its body" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            ready()?
+            let target = disk_upload_url(5)
+            let got = chunked_request("PUT", target, "hello")
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            let verdict = http.Exchange.check_head(root_route(.Put, target)?.0, req)
+            assert verdict is .Reply(r) && r.status == 411
         }
     }
 
