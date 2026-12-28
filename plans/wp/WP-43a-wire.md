@@ -99,14 +99,21 @@ candidates looked at, and so at most 10,000 files removed, a night; the record s
 when the cap stopped it with a full batch — why: L-sweep-cursor asks for a cap; one call can take
 about 40 minutes in the worst case (contracts 19), so 20 calls bound a night — cost if wrong: an
 app that orphans more than 10,000 files a day falls behind (it shows as `more=true` every night).
-**Starvation (for the lead):** the next night starts again from `after = 0`, so if more than 10,000
-unattached candidates older than the grace period are *held* at the lowest ids (an app's own
-foreign key to `vein_blobs`, counted `kept`; or files whose removal keeps failing without three
-failures in a row), every night's 20 calls are spent on them and the orphans behind them are never
-reached. Proposed remedy, not built (it needs a ruling): keep the night's last `after` (a
-one-row table, or the recurring task's payload), start the next night there, and wrap to 0 when a
-walk ends short of the cap; or count the held ones and stop treating them as candidates (a
-package change, contracts 19).
+**Starvation, ruled by the lead (L-walk-limit):** no cursor is kept between nights this wave; a
+stated limit: a night looks at 10,000 candidates from the lowest id; an app holding more than
+10,000 files by its own references to `vein_blobs` (not through attachments) that are older than
+its orphans reaches no orphan until it raises `MOST_SWEEP_ROUNDS` (a constant in its own generated
+`app/storage_sweep.blood`) or attaches through `vein.storage`; the night's record shows it (`kept`
+near `examined`, `more=true`) — why: Vein's own attachments go through `vein_attachments`, never
+held this way, and a stored cursor needs a table or a durable store the worker does not have —
+cost if wrong: such an app's orphaned files stay until its developer reads the log line. The
+generated comment on `MOST_SWEEP_ROUNDS` and the doc of `walk_unattached` say so (fix round 1).
+
+Ruling 43aw-more-on-stop (fix round 1, from the task review): a walk whose last call examined
+fewer than `batch` reports `more=true` when that call's `failed` is at least 3 (a stop on three
+failures in a row: later files were never looked at), else `more=false` — why: the record must not
+say "done" when it stopped early — cost if wrong: a short final batch with three non-consecutive
+failures also says `more=true` (harmless: the next night looks again).
 
 Ruling 43aw-never-fails: `StorageSweeps.sweep()`, `ExpiredSessions.trim()` and `sweep_mail` never
 fail the job: each step is caught, a failure is logged at `Warn` with its kind, and the next night
