@@ -16,6 +16,12 @@ pub enum Rule {
     /// A file under `pkg/` declares a namespace or item outside its package's name, which Blood
     /// refuses once the package is fetched (owner decision F4).
     ForeignNamespace,
+    /// `sql.unsafe_raw`, or `sql.frag` of anything but one plain string literal, without a
+    /// reasoned `// vein:trusted` (design 10.1, ruling L-sqlraw-scope).
+    SqlRaw,
+    /// `vein.mailbox.authorized` does not compare the user and the password through
+    /// `vein.crypto.secure_eq`, both before it answers, with no `==` (WP-43c, Addendum 2).
+    MailboxSecureEq,
 }
 
 /// One broken rule, at a repository-relative `path`.
@@ -167,11 +173,11 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
     if path.starts_with("pkg/vein/crypto/") { return out }
     let unkeyed = unkeyed_crypto()
     let keyed_hash = keyed_hashes()
-    let line_no: u64 = 0
-    let mode: u8 = 0
-    for line in text.lines() {
-        line_no += 1
-        let code = code_of(line, false, mut mode)
+    // Code lines as `logical_lines` reads them (ruling L-scan-dots): `std . crypto . x` and a
+    // path split before a `.` read whole, reported at the first line.
+    for l in logical_lines(text) {
+        let line_no = l.no
+        let code = l.code.clone()
         for prefix in ["std.crypto.", "std.hash."] {
             for used in uses_after(code, prefix) {
                 let keyed = if prefix == "std.crypto." { !unkeyed.contains(used.clone()) } else { keyed_hash.contains(used.clone()) }
@@ -182,6 +188,275 @@ pub fn check_source(path: str, text: str) -> Vec<Finding> {
                 }
             }
         }
+    }
+    out
+}
+
+/// One line of code as the text rules read it (ruling L-scan-dots).
+priv struct LogicalLine {
+    /// The number of its first physical line.
+    no: u64
+    /// Its code, string contents blanked (`code_of`), normalised.
+    code: str
+    /// The same code with the strings kept, normalised alike (same length as `code`).
+    kept: str
+    /// The reason of a counted `// vein:trusted <reason>` marker on any of its physical lines.
+    reason: Option<str>
+}
+
+/// The code lines of `text`: each physical line read with `code_of` (comments dropped, string
+/// contents blanked in `code`, kept in `kept`), normalised (`normalised_pair`: runs of spaces and
+/// tabs become one space, the space on either side of a `.` and before a `(` goes, the ends are
+/// trimmed); a line whose code is then empty is no code line; a line whose code starts with `.`
+/// joins the code line before it, the comment and blank lines between skipped. Linear.
+priv fn logical_lines(text: str) -> Vec<LogicalLine> {
+    let out: Vec<LogicalLine> = []
+    let mode: u8 = 0
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let kept_mode = mode
+        let raw_code = code_of(line, false, mut mode)
+        let raw_kept = code_of(line, true, mut kept_mode)
+        let (code, kept) = normalised_pair(raw_code, raw_kept)
+        if code.is_empty() { continue }
+        let reason = trusted_reason(line)
+        if code.starts_with(".") && !out.is_empty() {
+            let prev = out.pop() ?? LogicalLine { no: line_no, code: "", kept: "", reason: .None }
+            let joined_code = prev.code.clone()
+            joined_code.push(code)
+            let joined_kept = prev.kept.clone()
+            joined_kept.push(kept)
+            out.push(LogicalLine { no: prev.no, code: joined_code, kept: joined_kept, reason: if prev.reason is .Some(r) { .Some(r.clone()) } else { reason } })
+        } else {
+            out.push(LogicalLine { no: line_no, code, kept, reason })
+        }
+    }
+    out
+}
+
+/// `code` and `kept` (one line from `code_of`, equal lengths) normalised together: a byte is
+/// white space when it is a space or a tab in both (string contents are kept as they are); runs
+/// of it become one space, which goes when it is next to a `.` or before a `(`, and the ends are
+/// trimmed. Lines of different lengths come back unchanged.
+priv fn normalised_pair(code: str, kept: str) -> (str, str) {
+    if code.len() != kept.len() { return (code.clone(), kept.clone()) }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let blank = false
+    let last: u8 = '.'
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        let k = kept.byte(i)
+        if (c == ' ' || c == '\t') && (k == ' ' || k == '\t') {
+            blank = true
+            continue
+        }
+        if blank {
+            if c != '.' && c != '(' && last != '.' {
+                a.push(' ')
+                b.push(' ')
+            }
+            blank = false
+        }
+        a.push(c)
+        b.push(k)
+        last = c
+    }
+    (std.text.from_utf8_lossy(a), std.text.from_utf8_lossy(b))
+}
+
+/// The text after `//` that makes a trusted marker (rulings H19, H20).
+priv const TRUSTED_MARKER: str = " vein:trusted"
+
+/// The reason of a counted `// vein:trusted <reason>` marker on `line`, as `vein check` counts
+/// it (`veincli.trusted_marker_at`): the last `//` on the line, after an even number of
+/// unescaped `"`, followed by ` vein:trusted`, a space or a tab, and a reason. `None` without a
+/// marker or with nothing after it.
+priv fn trusted_reason(line: str) -> Option<str> {
+    let n = line.len()
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i + 1 < n {
+        if line.byte(i) == '/' && line.byte(i + 1) == '/' {
+            last = .Some(i)
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let .Some(at) = last else { return .None }
+    let rest = line[at + 2..n].clone()
+    if !rest.starts_with(TRUSTED_MARKER) { return .None }
+    let after = TRUSTED_MARKER.len()
+    if after >= rest.len() { return .None }
+    let c = rest.byte(after)
+    if c != ' ' && c != '\t' { return .None }
+    let quotes: u64 = 0
+    let j: u64 = 0
+    while j < at {
+        let q = line.byte(j)
+        if q == '\\' {
+            j += 2
+            continue
+        }
+        if q == '"' { quotes += 1 }
+        j += 1
+    }
+    if quotes % 2 != 0 { return .None }
+    let why = rest[after..rest.len()].trim()
+    if why.is_empty() { .None } else { .Some(why) }
+}
+
+/// The way out a `SqlRaw` finding names.
+priv const SQL_WAY_OUT: str = "bind values with sql\"...\" holes or end the line with `// vein:trusted <reason>` (design 10.1)"
+
+/// `SqlRaw` in Vein's own tree (design 10.1, ruling L-sqlraw-scope): `sql.unsafe_raw` named at
+/// all, and `sql.frag` whose first argument is not one plain string literal (a `"…"` with no
+/// interpolation, ending the argument), each unless its code line carries a reasoned
+/// `// vein:trusted`. Code lines as `logical_lines` reads them; comments and strings are not code.
+/// Vein's other statements come from recorded functions (`sql"…"` holes), so `sql.exec` and the
+/// rest are an app's rule (`vein check`), not this one.
+pub fn check_sql(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for l in logical_lines(text) {
+        if l.reason is .Some(_) { continue }
+        if names_path(l.code, "sql.unsafe_raw") {
+            out.push(finding(.SqlRaw, path, "line ${l.no} calls sql.unsafe_raw; $SQL_WAY_OUT"))
+        }
+        if frag_built(l.code, l.kept) {
+            out.push(finding(.SqlRaw, path, "line ${l.no} passes sql.frag text that is not one plain string literal; $SQL_WAY_OUT"))
+        }
+    }
+    out
+}
+
+/// Whether `code` names `path` whole: no identifier byte or `.` before it, no identifier byte
+/// after it.
+priv fn names_path(code: str, path: str) -> bool {
+    let from: u64 = 0
+    while from < code.len() {
+        let at = std.text.find_from(code, path, from) ?? code.len()
+        if at >= code.len() { return false }
+        from = at + 1
+        if at > 0 && (is_ident_byte(code.byte(at - 1)) || code.byte(at - 1) == '.') { continue }
+        let end = at + path.len()
+        if end < code.len() && is_ident_byte(code.byte(end)) { continue }
+        return true
+    }
+    false
+}
+
+/// Whether `code` holds a `sql.frag` (a whole path) that is not a call of one plain string
+/// literal, judged on `kept` at the same offsets.
+priv fn frag_built(code: str, kept: str) -> bool {
+    let name = "sql.frag"
+    let from: u64 = 0
+    while from < code.len() {
+        let at = std.text.find_from(code, name, from) ?? code.len()
+        if at >= code.len() { return false }
+        from = at + 1
+        if at > 0 && (is_ident_byte(code.byte(at - 1)) || code.byte(at - 1) == '.') { continue }
+        let open = at + name.len()
+        if open < code.len() && is_ident_byte(code.byte(open)) { continue }
+        if open >= kept.len() || kept.byte(open) != '(' { return true }
+        if !plain_literal(kept, open + 1) { return true }
+    }
+    false
+}
+
+/// Whether the argument at `at` of `kept` (after spaces) is one plain string literal: `"…"`, not
+/// `"""`, with no `${` and no `$` before a letter or `_` (`$$` is a dollar sign), followed by
+/// `,` or `)`.
+priv fn plain_literal(kept: str, at: u64) -> bool {
+    let i = at
+    while i < kept.len() && kept.byte(i) == ' ' { i += 1 }
+    if i >= kept.len() || kept.byte(i) != '"' || starts_at(kept, i, "\"\"\"") { return false }
+    i += 1
+    while i < kept.len() {
+        let c = kept.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < kept.len() {
+            let d = kept.byte(i + 1)
+            if d == '$' {
+                i += 2
+                continue
+            }
+            if d == '{' || d == '_' || (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') { return false }
+        }
+        if c == '"' { break }
+        i += 1
+    }
+    if i >= kept.len() { return false }
+    i += 1
+    while i < kept.len() && kept.byte(i) == ' ' { i += 1 }
+    i < kept.len() && (kept.byte(i) == ',' || kept.byte(i) == ')')
+}
+
+/// The file `check_relay` reads.
+priv const RELAY_PATH: str = "pkg/vein/mailbox/relay.blood"
+
+/// `MailboxSecureEq` (WP-43c brief, Addendum 2): in `pkg/vein/mailbox/relay.blood`,
+/// `pub fn authorized(` (to the `}` that closes it at the line's start) compares the user with
+/// `vein.crypto.secure_eq(user, …)` and the password with `vein.crypto.secure_eq(password, …)`,
+/// has no `==` and no `return` after the first comparison, and answers `user_ok && password_ok`
+/// (both compared before either answer is used). Any other file has no finding. The comparison's
+/// time cannot be tested, so the text is held.
+pub fn check_relay(path: str, text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if path != RELAY_PATH { return out }
+    let body: Vec<str> = []
+    let inside = false
+    let closed = false
+    let mode: u8 = 0
+    for line in text.lines() {
+        let code = code_of(line, false, mut mode)
+        if line.starts_with("pub fn authorized(") { inside = true }
+        if !inside { continue }
+        if line == "}" {
+            closed = true
+            break
+        }
+        body.push(code)
+    }
+    if !closed {
+        out.push(finding(.MailboxSecureEq, path, "pub fn authorized( was not found; the rule holds it to vein.crypto.secure_eq"))
+        return out
+    }
+    let first: Option<u64> = .None
+    let user = false
+    let password = false
+    let answer = ""
+    let i: u64 = 0
+    for code in body {
+        i += 1
+        if code.contains("vein.crypto.secure_eq(user,") {
+            user = true
+            if first is .None { first = .Some(i) }
+        }
+        if code.contains("vein.crypto.secure_eq(password,") {
+            password = true
+            if first is .None { first = .Some(i) }
+        }
+        if code.contains("==") {
+            out.push(finding(.MailboxSecureEq, path, "authorized compares with == (line $i of its body); compare with vein.crypto.secure_eq"))
+        }
+        if first is .Some(f) && i > f && names_path(code, "return") {
+            out.push(finding(.MailboxSecureEq, path, "authorized returns after its first comparison (line $i of its body); make both before either answer is used"))
+        }
+        if !code.trim().is_empty() { answer = code.trim() }
+    }
+    if !user {
+        out.push(finding(.MailboxSecureEq, path, "authorized does not compare the user with vein.crypto.secure_eq(user, …)"))
+    }
+    if !password {
+        out.push(finding(.MailboxSecureEq, path, "authorized does not compare the password with vein.crypto.secure_eq(password, …)"))
+    }
+    if answer != "user_ok && password_ok" {
+        out.push(finding(.MailboxSecureEq, path, "authorized answers `$answer`, not `user_ok && password_ok`"))
     }
     out
 }

@@ -1,0 +1,233 @@
+namespace veincli
+
+// The code rules of `vein check` (design 10.1): a statement built from text (ruling
+// L-sqlraw-scope), the public test key outside tests (ruling L-fixed-keys), and a mail's HTML set
+// without `with_html` (W4-37). They read the app's own `.blood` files outside `gen/` but its
+// manifest and its `*_tests.blood` files, as code lines (`code_lines`, ruling L-scan-dots). A
+// text lint, like the markup scan: a match inside a string literal counts, and a reasoned
+// `// vein:trusted <reason>` at the end of a line lets that line through (listed). Blood 0.0.25
+// has no `use` or `import`, so a path is always written whole.
+
+/// What the code rules found: their findings, and one `path:line: reason` per code line a
+/// reasoned trusted marker let through.
+priv struct CodeScan {
+    findings: Vec<str>
+    trusted: Vec<str>
+}
+
+/// The calls that make a statement from text: flagged when their first argument is not one
+/// plain string literal (`plain_literal_at`). `.lit` is a query builder's (`sql.begin(…).lit`);
+/// the markup scan flags it as well.
+priv fn statement_sinks() -> Vec<str> {
+    ["sql.frag", "sql.exec_script", "sql.exec", "sql.query_as", "sql.query_one", "sql.query_opt"]
+}
+
+/// The way out every code finding names.
+priv const WAY_OUT: str = "end the line with `// vein:trusted <reason>`"
+
+/// The code rules over the app at `root` (`code_rules_of` on each file).
+priv fn code_scan(root: str) -> CodeScan needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let scan = CodeScan { findings: [], trusted: [] }
+    for rel in blood_files(root)? {
+        if rel == "package.blood" || rel.ends_with("_tests.blood") {
+            continue
+        }
+        let text = std.sys.Fs.read_text(std.path.join(root, rel)) catch {
+            std.sys.IoError { kind, path } => fail io_error(rel, std.sys.IoError { kind, path }),
+            std.Malformed { .. } => continue,
+        }
+        code_rules_of(rel, text, mut scan)
+    }
+    scan
+}
+
+/// The code rules over one file at `rel` (relative to the app). A code line with a reasoned
+/// trusted marker gives no finding; it is listed in `trusted` when a rule would have named it.
+priv fn code_rules_of(rel: str, text: str, mut scan: CodeScan) {
+    let keys_allowed = rel == "bench.blood" || rel.ends_with("/bench.blood")
+    // The brace depth inside a `vein.mail.Message { … }` literal being read, if any.
+    let message: Option<u64> = .None
+    for l in code_lines(numbered_lines(printable(rel), text)) {
+        if l.unreasoned { continue }
+        let found = statement_findings(l.text)
+        if !keys_allowed && names_whole(l.text, "vein.crypto.Keys.Fixed") {
+            found.push("provides `vein.crypto.Keys.Fixed`, whose key is public; provide it only in *_tests.blood or bench.blood")
+        }
+        if sets_message_html(l.text, mut message) {
+            found.push("sets the `html` of a `vein.mail.Message` directly; build the message and call `with_html(view)`, so its markup comes from the vein.html gate (W4-37)")
+        }
+        if found.is_empty() { continue }
+        match l.reason {
+            .Some(why) => scan.trusted.push("${l.at}${printable(why)}"),
+            .None => {
+                for f in found { scan.findings.push("${l.at}$f") }
+            },
+        }
+    }
+}
+
+/// The statement findings of one code line: `sql.unsafe_raw` named at all, and each sink of
+/// `statement_sinks` (and `.lit`) whose first argument is not one plain string literal. At most
+/// one finding per sink name.
+priv fn statement_findings(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if names_whole(code, "sql.unsafe_raw") {
+        out.push("calls `sql.unsafe_raw`; bind values with sql\"...\" holes, or $WAY_OUT (design 10.1)")
+    }
+    for sink in statement_sinks() {
+        if built_call(code, sink, true) {
+            out.push("passes `$sink` text that is not one plain string literal; bind values with sql\"...\" holes, or $WAY_OUT (design 10.1)")
+        }
+    }
+    if built_call(code, ".lit", false) {
+        out.push("passes `.lit` text that is not one plain string literal; bind values with sql\"...\" holes, or $WAY_OUT (design 10.1)")
+    }
+    out
+}
+
+/// Whether `code` holds a use of `name` (with `rooted`, one that starts a path: the byte before
+/// it is no identifier byte and no `.`) that is not a call of one plain string literal: called
+/// with another first argument, or named without a call. A `<…>` type argument after the name
+/// is skipped. A longer name (`sql.execute`) is not this one.
+priv fn built_call(code: str, name: str, rooted: bool) -> bool {
+    let from: u64 = 0
+    while from < code.len() {
+        let at = code.find_from(name, from) ?? code.len()
+        if at >= code.len() { return false }
+        from = at + 1
+        if rooted && at > 0 {
+            let before = code.byte(at - 1)
+            if is_identifier_byte(before) || before == '.' { continue }
+        }
+        let next = at + name.len()
+        if next < code.len() && is_identifier_byte(code.byte(next)) { continue }
+        let open = after_type_arguments(code, next)
+        if open >= code.len() || code.byte(open) != '(' { return true }
+        if !plain_literal_at(code, open + 1) { return true }
+    }
+    false
+}
+
+/// The offset after a `<…>` type argument starting at `at` (nested `<` counted), or `at` when
+/// none starts there.
+priv fn after_type_arguments(code: str, at: u64) -> u64 {
+    if at >= code.len() || code.byte(at) != '<' { return at }
+    let depth: u64 = 0
+    let i = at
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '<' { depth += 1 }
+        if c == '>' {
+            depth = depth.saturating_sub(1)
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    code.len()
+}
+
+/// Whether the argument starting at `at` (after spaces) is one plain string literal: a `"…"`
+/// (not `"""`, not raw) with no interpolation (`${`, or `$` before a letter or `_`; `$$` is a
+/// dollar sign), ending the argument (a `,` or `)` follows it).
+priv fn plain_literal_at(code: str, at: u64) -> bool {
+    let i = at
+    while i < code.len() && code.byte(i) == ' ' { i += 1 }
+    if i >= code.len() || code.byte(i) != '"' { return false }
+    if i + 2 < code.len() && code.byte(i + 1) == '"' && code.byte(i + 2) == '"' { return false }
+    i += 1
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < code.len() {
+            let d = code.byte(i + 1)
+            if d == '$' {
+                i += 2
+                continue
+            }
+            if d == '{' || d == '_' || (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') { return false }
+        }
+        if c == '"' { break }
+        i += 1
+    }
+    if i >= code.len() { return false }
+    i += 1
+    while i < code.len() && code.byte(i) == ' ' { i += 1 }
+    i < code.len() && (code.byte(i) == ',' || code.byte(i) == ')')
+}
+
+/// Whether `code` names `path` whole: the byte before it is no identifier byte and no `.`, and
+/// the byte after it is no identifier byte.
+priv fn names_whole(code: str, path: str) -> bool {
+    let from: u64 = 0
+    while from < code.len() {
+        let at = code.find_from(path, from) ?? code.len()
+        if at >= code.len() { return false }
+        from = at + 1
+        if at > 0 {
+            let before = code.byte(at - 1)
+            if is_identifier_byte(before) || before == '.' { continue }
+        }
+        let next = at + path.len()
+        if next < code.len() && is_identifier_byte(code.byte(next)) { continue }
+        return true
+    }
+    false
+}
+
+/// Whether the code line `code` sets a `vein.mail.Message`'s `html`: an assignment `.html =`
+/// (not `==`), or an `html:` field directly inside a `vein.mail.Message { … }` literal. `message`
+/// carries the brace depth of a literal left open from line to line (braces in strings count:
+/// a lint).
+priv fn sets_message_html(code: str, mut message: Option<u64>) -> bool {
+    let found = assigns_html(code)
+    let i: u64 = 0
+    while i < code.len() {
+        if message is .None {
+            let at = code.find_from("vein.mail.Message", i) ?? code.len()
+            if at >= code.len() { break }
+            let open = at + "vein.mail.Message".len()
+            let j = open
+            if j < code.len() && code.byte(j) == ' ' { j += 1 }
+            i = open
+            if j < code.len() && code.byte(j) == '{' && names_whole(bytes_between(code, at, open), "vein.mail.Message") {
+                message = .Some(1)
+                i = j + 1
+            }
+            continue
+        }
+        let depth = message ?? 0
+        let c = code.byte(i)
+        if c == '{' { message = .Some(depth + 1) }
+        if c == '}' { message = if depth <= 1 { .None } else { .Some(depth - 1) } }
+        if depth == 1 && starts_field(code, i, "html:") { found = true }
+        i += 1
+    }
+    found
+}
+
+/// Whether `field` starts at `at` of `code` as a field name (the byte before is no identifier
+/// byte and no `.`).
+priv fn starts_field(code: str, at: u64, field: str) -> bool {
+    if !bytes_between(code, at, code.len()).starts_with(field) { return false }
+    if at == 0 { return true }
+    let before = code.byte(at - 1)
+    !is_identifier_byte(before) && before != '.'
+}
+
+/// Whether `code` assigns to a field named `html` (`x.html = …`, not `==`).
+priv fn assigns_html(code: str) -> bool {
+    let from: u64 = 0
+    while from < code.len() {
+        let at = code.find_from(".html", from) ?? code.len()
+        if at >= code.len() { return false }
+        from = at + 1
+        let i = at + ".html".len()
+        if i < code.len() && is_identifier_byte(code.byte(i)) { continue }
+        if i < code.len() && code.byte(i) == ' ' { i += 1 }
+        if i < code.len() && code.byte(i) == '=' && !(i + 1 < code.len() && code.byte(i + 1) == '=') { return true }
+    }
+    false
+}

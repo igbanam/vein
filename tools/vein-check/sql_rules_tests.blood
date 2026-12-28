@@ -1,0 +1,134 @@
+namespace vein_check
+
+// The text rules read code normalised (ruling L-scan-dots, finding B-2); `SqlRaw` in Vein's own
+// tree (ruling L-sqlraw-scope); `MailboxSecureEq`, which holds `vein.mailbox.authorized` to
+// `vein.crypto.secure_eq` (WP-43c brief, Addendum 2).
+
+
+test "the two new rules print their names" {
+    assert [rule_name(Rule.SqlRaw), rule_name(Rule.MailboxSecureEq)] == ["SqlRaw", "MailboxSecureEq"]
+}
+
+// -- Keyed crypto, spread or split (B-2) --------------------------------------------------
+
+test "a keyed crypto path split before its dot is reported" {
+    assert rules_in(check_source("pkg/vein/web/visit.blood", "let m = std.crypto\n    .hmac_sha256(k, d)")) == [Rule.KeyedCrypto]
+}
+
+test "a keyed crypto path spread round its dots is reported" {
+    assert rules_in(check_source("pkg/vein/web/visit.blood", "let m = std . crypto . hmac_sha256(k, d)")) == [Rule.KeyedCrypto]
+}
+
+test "a keyed crypto path split over a comment line is reported at its first line" {
+    let found = check_source("pkg/vein/web/visit.blood", "let m = std.crypto\n    // keyed\n    .hmac_sha256(k, d)")
+    assert [f.detail.clone() for f in found] == ["line 1 uses std.crypto.hmac_sha256; keyed crypto belongs in vein.crypto"]
+}
+
+test "an unkeyed digest split before its dot is still allowed" {
+    assert check_source("pkg/vein/assets/digest.blood", "let d = std.crypto\n    .sha256(bytes)").is_empty()
+}
+
+test "the unspread keyed crypto call is still reported" {
+    assert rules_in(check_source("pkg/vein/web/visit.blood", "let m = std.crypto.hmac_sha256(key, data)")) == [Rule.KeyedCrypto]
+}
+
+// -- SqlRaw (L-sqlraw-scope: in Vein's tree, sql.unsafe_raw and a non-literal sql.frag) ------
+
+test "sql.unsafe_raw is reported" {
+    assert rules_in(check_sql("pkg/vein/record/render.blood", "let q = sql.unsafe_raw(\"SELECT 1\")")) == [Rule.SqlRaw]
+}
+
+test "sql.frag of a name is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let class = sql.frag(JOB_LOCK_CLASS)")) == [Rule.SqlRaw]
+}
+
+test "sql.frag of a concatenation is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let q = sql.frag(\"SELECT \" + cols)")) == [Rule.SqlRaw]
+}
+
+test "sql.frag of an interpolated string is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let q = sql.frag(\"SELECT $${cols}\")")) == [Rule.SqlRaw]
+}
+
+test "sql.frag of a string naming a variable after a dollar sign is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let q = sql.frag(\"SELECT $$cols\")")) == [Rule.SqlRaw]
+}
+
+test "sql.frag spread round its dot is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let q = sql . frag (cols)")) == [Rule.SqlRaw]
+}
+
+test "sql.frag split before its dot is reported" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let q = sql\n    .frag(cols)")) == [Rule.SqlRaw]
+}
+
+test "sql.frag of one plain string literal is not reported" {
+    assert check_sql("pkg/vein/job/db.blood", "let q = sql.frag(\"CAST(strftime('%s','now') AS INTEGER) * 1000000000\")").is_empty()
+}
+
+test "sql.frag of the empty literal is not reported" {
+    assert check_sql("pkg/vein/job/db.blood", "        sql.frag(\"\")").is_empty()
+}
+
+test "sql.frag named in a comment or a string is not reported" {
+    assert check_sql("pkg/vein/record/relation.blood", "/// never build one with `sql.frag`\nsymbol(\"sql.frag\", [x]) // sql.frag(x)").is_empty()
+}
+
+test "a reasoned trusted marker lets sql.frag of a constant through" {
+    assert check_sql("pkg/vein/job/db.blood", "let class = sql.frag(JOB_LOCK_CLASS) // vein:trusted a constant integer").is_empty()
+}
+
+test "a trusted marker without a reason lets nothing through" {
+    assert rules_in(check_sql("pkg/vein/job/db.blood", "let class = sql.frag(JOB_LOCK_CLASS) // vein:trusted")) == [Rule.SqlRaw]
+}
+
+test "the SqlRaw finding names its line and the way out" {
+    let found = check_sql("pkg/vein/job/db.blood", "\nlet class = sql.frag(JOB_LOCK_CLASS)")
+    assert [f.detail.clone() for f in found] == ["line 2 passes sql.frag text that is not one plain string literal; bind values with sql\"...\" holes or end the line with `// vein:trusted <reason>` (design 10.1)"]
+}
+
+test "sql.exec of built text is not Vein's rule (an app's)" {
+    assert check_sql("pkg/vein/record/schema/migrator.blood", "let _ = sql.exec(text, [])?").is_empty()
+}
+
+// -- MailboxSecureEq (Addendum 2) ---------------------------------------------------------
+
+/// `authorized` as `pkg/vein/mailbox/relay.blood` writes it, with `body` as its last lines.
+priv fn relay_with(body: str) -> str {
+    "namespace vein.mailbox\n\n/// Doc.\npub fn authorized(authorization: Option<str>, config: Config) -> bool {\n    let .Some(header) = authorization else { return false }\n    if colon >= credentials.len() { return false }\n    let user = std.crypto.sha256(part_of(credentials, 0, colon))\n    let password = std.crypto.sha256(part_of(credentials, colon + 1, credentials.len()))\n$body}\n\npriv fn other() -> bool { a == b }\n"
+}
+
+/// The two comparisons and the answer, as written today.
+priv const COMPARED: str = "    let user_ok = vein.crypto.secure_eq(user, std.crypto.sha256(std.bytes.of_str(RELAY_USER)))\n    let password_ok = vein.crypto.secure_eq(password, std.crypto.sha256(std.bytes.of_str(secret)))\n    user_ok && password_ok\n"
+
+test "authorized as written holds the rule" {
+    assert check_relay("pkg/vein/mailbox/relay.blood", relay_with(COMPARED)).is_empty()
+}
+
+test "the rule reads only the relay's file" {
+    assert check_relay("pkg/vein/mailbox/headers.blood", "pub fn x() -> bool { a == b }\n").is_empty()
+}
+
+test "a relay without authorized breaks the rule" {
+    assert rules_in(check_relay("pkg/vein/mailbox/relay.blood", "namespace vein.mailbox\n")) == [Rule.MailboxSecureEq]
+}
+
+test "a user compared with == breaks the rule" {
+    let body = "    let user_ok = user == std.crypto.sha256(std.bytes.of_str(RELAY_USER))\n    let password_ok = vein.crypto.secure_eq(password, std.crypto.sha256(std.bytes.of_str(secret)))\n    user_ok && password_ok\n"
+    assert rules_in(check_relay("pkg/vein/mailbox/relay.blood", relay_with(body))).contains(Rule.MailboxSecureEq)
+}
+
+test "a password not compared through secure_eq breaks the rule" {
+    let body = "    let user_ok = vein.crypto.secure_eq(user, std.crypto.sha256(std.bytes.of_str(RELAY_USER)))\n    let password_ok = password.len() > 0\n    user_ok && password_ok\n"
+    assert rules_in(check_relay("pkg/vein/mailbox/relay.blood", relay_with(body))) == [Rule.MailboxSecureEq]
+}
+
+test "an answer between the two comparisons breaks the rule" {
+    let body = "    let user_ok = vein.crypto.secure_eq(user, std.crypto.sha256(std.bytes.of_str(RELAY_USER)))\n    if !user_ok { return false }\n    let password_ok = vein.crypto.secure_eq(password, std.crypto.sha256(std.bytes.of_str(secret)))\n    user_ok && password_ok\n"
+    assert rules_in(check_relay("pkg/vein/mailbox/relay.blood", relay_with(body))) == [Rule.MailboxSecureEq]
+}
+
+test "an answer that is not both results breaks the rule" {
+    let body = "    let user_ok = vein.crypto.secure_eq(user, std.crypto.sha256(std.bytes.of_str(RELAY_USER)))\n    let password_ok = vein.crypto.secure_eq(password, std.crypto.sha256(std.bytes.of_str(secret)))\n    password_ok\n"
+    assert rules_in(check_relay("pkg/vein/mailbox/relay.blood", relay_with(body))) == [Rule.MailboxSecureEq]
+}

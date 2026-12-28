@@ -54,3 +54,46 @@ writes nothing and `vein.turbo.broadcast` fails for it; `pub fn vein.cable.publi
 - PostgreSQL: the cap's statement ran on a real `postgres:19` (19.0) through
   `tools/vein-pg`'s `cable.db` check, extended (1,150 publishes, 1,000 kept, the oldest kept is
   `m150`); all ten `cable.*` checks passed there (one skipped: needs `--container`).
+
+## Item 2: the checks (Step 2)
+
+- L-scan-dots built in both scanners: `apps/vein/code_lines.blood` (`normalised`, `code_lines`)
+  for the markup scan and the new code rules; `tools/vein-check/rules.blood` (`normalised_pair`,
+  `logical_lines`) for the keyed-crypto rule and `SqlRaw`. Runs of spaces and tabs become one
+  space; the space next to a `.` and before a `(` goes; a line starting with `.` joins the code
+  line before it (comment and blank lines between skipped); a finding names the first line.
+- Ruling: in `vein_check`, a byte counts as white space only when it is blank both in the code
+  with strings blanked and in the code with strings kept — why: the two copies must stay the same
+  length and a string's own text must never be cut — cost if wrong: none (string text is not code).
+- Ruling: a reasoned trusted marker on any physical line of a joined code line covers it — why:
+  the marker sits at a line's end, and either line of a split path is where an author puts it —
+  cost if wrong: a marker on a continuation line also covers the head line's other calls.
+- Ruling (L-sqlraw-scope, the literal): "a plain string literal free of `${`" also refuses `$name`
+  (`$` before a letter or `_`; `$$` is a dollar sign), since Blood interpolates `$name` too — why:
+  `"… WHERE id = $id"` is as built as `${id}` — cost if wrong: none found in any tree.
+- Ruling (the code rules' scope): `vein check`'s new code rules (statements built from text,
+  `Keys.Fixed`, `Message.html`) read the app's non-test `.blood` files (outside `gen/`, not the
+  manifest) — why: the generated scaffold tests and the blog's own tests call
+  `sql.exec_script("… ${_older.id}")` (B-9, part 2's), so every scaffolded app would fail its
+  check until part 2 lands, and no request reaches a test — cost if wrong: a built statement in a
+  test file passes unflagged. ASK THE LEAD to confirm (or to widen once B-9 is fixed).
+- Ruling (`Message.html`): the flag fires on an `html:` field directly inside a
+  `vein.mail.Message { … }` literal (tracked across lines by brace depth) and on any `.html =`
+  assignment (not `==`); a reasoned `// vein:trusted` is the way out — why: the ruling names no
+  way out, and an app's own struct with a field `html` would otherwise fail its check with no
+  recourse — cost if wrong: an app can mark the line instead of using `with_html`.
+- `.lit(` with a built argument is both a markup finding (as before) and a code finding.
+- `Keys.Fixed`: no way out; allowed in `*_tests.blood` and a file named `bench.blood`.
+- The `secure_eq` rule is a `vein_check` rule, `MailboxSecureEq` (`check_relay`), on every gate
+  run; it holds what the five file-reading tests held (both comparisons through
+  `vein.crypto.secure_eq`, no `==`, no `return` after the first comparison, the answer
+  `user_ok && password_ok`), so those five tests are removed from
+  `pkg/vein/mailbox/relay_tests.blood` (they depended on running from the repository's root).
+- The "keyed-crypto rule follows `use` aliases" item CLOSES: Blood 0.0.25 has neither `use` nor
+  `import`. Probes: auditor B (`use std.crypto as c` refused at load: "Blood has no `use`: write a
+  name's full path where you use it"; `import std.crypto as c` refused too) and auditor A (`use
+  html as h` refused the same way); `task-9-audit-a.md` Coverage, `task-9-audit-b.md` Coverage.
+- `SqlRaw` reads every non-test `.blood` file of the tree (tools included); the three
+  `sql.frag(JOB_LOCK_CLASS)` lines carry `// vein:trusted a constant integer`.
+- H12d: `parse_signatures` keeps an unindented `fn …` line (an operation asked for alone); the
+  baseline itself is the lead's to re-record at the exit.
