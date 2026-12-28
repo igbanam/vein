@@ -418,9 +418,12 @@ priv fn dated_back() needs { sql.Db, sql.pg.Pg } fails { Error } {
 
 // -- storage.held_by_foreign_key (WP-43b fix round 1, L-sweep-continue) --------------------
 
-/// A blob an app's own table refers to through a plain foreign key (`users.avatar_blob_id`) is
-/// kept by `sweep_unattached` (the delete fails `ForeignKeyViolation`), and the free blob behind
-/// it goes: `{removed: 1, kept: 1, failed: 0}`.
+/// Blobs an app's own tables refer to (a plain key, `users.avatar_blob_id`, refused as
+/// `ForeignKeyViolation`; a RESTRICT key, `posts.cover_blob_id`, refused as `Constraint` on
+/// PostgreSQL 18 and later) are kept by `sweep_unattached`, and the free blob behind them goes.
+/// With `limit` 2 and three held blobs ahead of the free one, the cursor walks past them (ruling
+/// L-sweep-cursor): the first call examines 2 and keeps 2; the second, after its `last`,
+/// examines the third held blob and the free one and removes it; the walk ends there.
 pub fn check_storage_held_by_foreign_key(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let pool = ctx_pool(ctx)?
     defer sql.pg.Pool.close(move pool)
@@ -432,13 +435,18 @@ pub fn check_storage_held_by_foreign_key(ctx: Ctx) needs { std.sys.Net, std.sys.
             sql.exec_script("CREATE TABLE users (id BIGINT PRIMARY KEY, avatar_blob_id BIGINT REFERENCES vein_blobs (id)); CREATE TABLE posts (id BIGINT PRIMARY KEY, cover_blob_id BIGINT REFERENCES vein_blobs (id) ON DELETE RESTRICT);") catch { e => fail sql_fail("an app's tables", e) }
             let held = vein.storage.store("avatar.png", "text/plain", std.bytes.of_str("a")) catch { e => fail storage_fail("store held", e) }
             let cover = vein.storage.store("cover.png", "text/plain", std.bytes.of_str("c")) catch { e => fail storage_fail("store cover", e) }
+            let other = vein.storage.store("other.png", "text/plain", std.bytes.of_str("o")) catch { e => fail storage_fail("store other", e) }
             let free = vein.storage.store("free.txt", "text/plain", std.bytes.of_str("f")) catch { e => fail storage_fail("store free", e) }
-            let (hid, cid) = (held.id, cover.id)
+            let (hid, cid, oid) = (held.id, cover.id, other.id)
             let _ = sql"INSERT INTO users (id, avatar_blob_id) VALUES (1, ${hid})".exec() catch { e => fail sql_fail("a user", e) }
-            let _ = sql"INSERT INTO posts (id, cover_blob_id) VALUES (1, ${cid})".exec() catch { e => fail sql_fail("a post", e) }
+            let _ = sql"INSERT INTO posts (id, cover_blob_id) VALUES (1, ${cid}), (2, ${oid})".exec() catch { e => fail sql_fail("two posts", e) }
             dated_back()?
-            let swept = vein.storage.sweep_unattached(std.time.seconds(0)) catch { e => fail storage_fail("sweep", e) }
-            expect(swept == (vein.storage.Swept { removed: 1, kept: 2, failed: 0 }), "the sweep answered ${std.text.show(swept)}")?
+            let first = vein.storage.sweep_unattached(std.time.seconds(0), 2) catch { e => fail storage_fail("sweep", e) }
+            expect(first == (vein.storage.Swept { removed: 0, kept: 2, failed: 0, last: cid, examined: 2 }), "the first call answered ${std.text.show(first)}")?
+            let second = vein.storage.sweep_unattached(std.time.seconds(0), 2, first.last) catch { e => fail storage_fail("sweep after", e) }
+            expect(second == (vein.storage.Swept { removed: 1, kept: 1, failed: 0, last: free.id, examined: 2 }), "the second call answered ${std.text.show(second)}")?
+            let third = vein.storage.sweep_unattached(std.time.seconds(0), 2, second.last) catch { e => fail storage_fail("sweep at the end", e) }
+            expect(third.examined == 0 && third.last == second.last, "the walk did not end: ${std.text.show(third)}")?
             let left = vein.storage.find(held.id) catch { e => fail storage_fail("find held", e) }
             let gone = vein.storage.find(free.id) catch { e => fail storage_fail("find free", e) }
             expect(left is .Some(_) && gone is .None, "the held blob or the free one is not where it should be")?
@@ -650,7 +658,7 @@ priv fn sweep_timed(url: str, schema: str, attached: std.sync.Atomic<u64>) -> st
         }
     }
     let ms = std.u64.saturating_sub(std.sys.Clock.now(), begun) / 1_000_000
-    if s == (vein.storage.Swept { removed: 0, kept: 0, failed: 1 }) && ms >= 4_500 && ms <= 6_500 { "failed 1 in time" } else { "answered ${std.text.show(s)} after $ms ms" }
+    if s.removed == 0 && s.kept == 0 && s.failed == 1 && ms >= 4_500 && ms <= 6_500 { "failed 1 in time" } else { "answered ${std.text.show(s)} after $ms ms" }
 }
 
 /// One race on blob `id`: a writer attaches it inside a transaction held 300 ms; 100 ms after

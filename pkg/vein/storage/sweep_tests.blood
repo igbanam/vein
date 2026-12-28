@@ -45,6 +45,11 @@ priv fn failed_still_recorded(blob: Blob) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO vein_variant_records (blob_id, digest, variant_id, created_at) VALUES (?, 'preview:still:failed:integrity', ?, 0)", [sql.int(blob.id), sql.int(blob.id)])?
 }
 
+/// What a clean-up removed, kept and failed, without where it stopped.
+priv fn counts(s: Swept) -> (u64, u64, u64) {
+    (s.removed, s.kept, s.failed)
+}
+
 /// A store whose `remove` always fails, as an unreachable bucket does.
 priv layer Stuck.Blobs: Blobs needs { Blobs } {
     fn remove(key: str) fails { Error } {
@@ -242,7 +247,7 @@ test "purge_if_unattached keeps a blob attached after a sweep found it free" {
     provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
-        let seen = select_unattached_sql(std.i64.MAX, 10).query_as<Blob>()?
+        let seen = select_unattached_sql(std.i64.MAX, 0, 10).query_as<Blob>()?
         attach("posts", 1, "cover", a)?
         assert seen.len() == 1
         assert !purge_if_unattached(seen.get_cloned(0) ?? a)?
@@ -302,7 +307,7 @@ test "a blob whose removal fails keeps its row and is counted as failed" {
         tables()?
         let _ = kept_file("a.txt")?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 0, kept: 0, failed: 1 }
+        assert counts(sweep_unattached(day())?) == (0, 0, 1)
         assert count("vein_blobs")? == 1
     }
 }
@@ -317,7 +322,7 @@ test "an unremovable blob at the lowest id does not hold back the two behind it"
         let c = kept_file("c.txt")?
         Poison.mark(bad.key)
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 2, kept: 0, failed: 1 }
+        assert counts(sweep_unattached(day())?) == (2, 0, 1)
         assert !Blobs.exists(b.key)?
         assert !Blobs.exists(c.key)?
         assert Blobs.exists(bad.key)?
@@ -336,7 +341,7 @@ test "three failures in a row stop the call, with what went before them" {
         Poison.mark(y.key)
         Poison.mark(z.key)
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 1, kept: 0, failed: 3 }
+        assert counts(sweep_unattached(day())?) == (1, 0, 3)
         assert Blobs.exists(e.key)?
     }
 }
@@ -353,7 +358,7 @@ test "two failures in a row, then a success, do not stop the call" {
         Poison.mark(y.key)
         Poison.mark(z.key)
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 2, kept: 0, failed: 3 }
+        assert counts(sweep_unattached(day())?) == (2, 0, 3)
     }
 }
 
@@ -366,7 +371,7 @@ test "a blob an app's own table refers to is kept, and the next goes" {
         let free = kept_file("free.txt")?
         let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (1, ?)", [sql.int(held.id)])?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 1, kept: 1, failed: 0 }
+        assert counts(sweep_unattached(day())?) == (1, 1, 0)
         assert Blobs.exists(held.key)?
         assert !Blobs.exists(free.key)?
     }
@@ -394,7 +399,111 @@ test "a blob an app's RESTRICT key refers to is kept on SQLite too" {
         let held = kept_file("avatar.png")?
         let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (1, ?)", [sql.int(held.id)])?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == Swept { removed: 0, kept: 1, failed: 0 }
+        assert counts(sweep_unattached(day())?) == (0, 1, 0)
+    }
+}
+
+test "a held blob resets the failure run: fail, fail, held, fail does not stop the call" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Poison.Memory, Poisoned.Blobs } {
+        tables()?
+        let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+        sql.exec_script("CREATE TABLE users (id INTEGER PRIMARY KEY, avatar_blob_id INTEGER REFERENCES vein_blobs (id));")?
+        let x = kept_file("x.txt")?
+        let y = kept_file("y.txt")?
+        let held = kept_file("held.png")?
+        let z = kept_file("z.txt")?
+        let e = kept_file("e.txt")?
+        let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (1, ?)", [sql.int(held.id)])?
+        Poison.mark(x.key)
+        Poison.mark(y.key)
+        Poison.mark(z.key)
+        std.sys.Clock.Test.advance(past_day())
+        let s = sweep_unattached(day())?
+        assert s.failed == 3
+        assert s.kept == 1
+        assert !Blobs.exists(e.key)?
+    }
+}
+
+test "a refusal at commit by a deferred key is counted failed, not kept" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+        sql.exec_script("CREATE TABLE users (id INTEGER PRIMARY KEY, avatar_blob_id INTEGER REFERENCES vein_blobs (id) DEFERRABLE INITIALLY DEFERRED);")?
+        let held = kept_file("avatar.png")?
+        let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (1, ?)", [sql.int(held.id)])?
+        std.sys.Clock.Test.advance(past_day())
+        let s = sweep_unattached(day())?
+        assert s.failed == 1
+        assert s.kept == 0
+        assert count("vein_blobs")? == 1
+    }
+}
+
+// The cursor (ruling L-sweep-cursor): held blobs are walked past, not met again.
+
+/// Three blobs an app's table holds, with the lowest ids, then one free blob.
+priv fn three_held_one_free() -> Blob needs { Blobs, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, vein.crypto.Keys } fails { Error } {
+    let _ = sql.exec("PRAGMA foreign_keys = ON", []) catch { e => fail .Database(e) }
+    sql.exec_script("CREATE TABLE users (id INTEGER PRIMARY KEY, avatar_blob_id INTEGER REFERENCES vein_blobs (id));") catch { e => fail .Database(e) }
+    for i in 1i64..4 {
+        let h = kept_file("held$i.png")?
+        let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (?, ?)", [sql.int(i), sql.int(h.id)]) catch { e => fail .Database(e) }
+    }
+    let free = kept_file("free.txt")?
+    std.sys.Clock.Test.advance(past_day())
+    free
+}
+
+test "held blobs fill a call's places, and the call answers where it stopped" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = three_held_one_free()?
+        assert sweep_unattached(day(), 2)? == Swept { removed: 0, kept: 2, failed: 0, last: 2, examined: 2 }
+    }
+}
+
+test "a second call after where the first stopped reaches and removes the free blob behind the held ones" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let free = three_held_one_free()?
+        let first = sweep_unattached(day(), 2)?
+        let second = sweep_unattached(day(), 2, first.last)?
+        assert second == Swept { removed: 1, kept: 1, failed: 0, last: free.id, examined: 2 }
+        assert !Blobs.exists(free.key)?
+    }
+}
+
+test "a call after every id examines none and answers its own cursor" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = three_held_one_free()?
+        assert sweep_unattached(day(), 2, 99)? == Swept { removed: 0, kept: 0, failed: 0, last: 99, examined: 0 }
+    }
+}
+
+test "a loop while a call examines its limit ends: limit plus one held blobs take two calls" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+        sql.exec_script("CREATE TABLE users (id INTEGER PRIMARY KEY, avatar_blob_id INTEGER REFERENCES vein_blobs (id));")?
+        for i in 1i64..4 {
+            let h = kept_file("held$i.png")?
+            let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (?, ?)", [sql.int(i), sql.int(h.id)])?
+        }
+        std.sys.Clock.Test.advance(past_day())
+        let calls: u64 = 0
+        let after: i64 = 0
+        let examined: Vec<u64> = []
+        while calls < 10 {
+            let s = sweep_unattached(day(), 2, after)?
+            calls += 1
+            examined.push(s.examined)
+            assert s.examined == 0 || s.last > after
+            after = s.last
+            if s.examined < 2 { break }
+        }
+        assert examined == [2, 1]
     }
 }
 
@@ -596,7 +705,7 @@ priv fn sweep_texts(dialect: sql.Dialect) -> Vec<str> {
 
 test "the sweep's statements are pinned for sqlite" {
     assert sweep_texts(.Sqlite) == [
-        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < ? AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT ?",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < ? AND b.id > ? AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT ?",
         "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = ? ORDER BY v.id",
         "DELETE FROM vein_blobs WHERE id = ? AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = ?) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = ? AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = ? AND p.blob_id <> p.variant_id) RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
         "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
@@ -605,7 +714,7 @@ test "the sweep's statements are pinned for sqlite" {
 
 test "the sweep's statements are pinned for postgres, with the lock first" {
     assert sweep_texts(.Postgres) == [
-        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < $1 AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT $2",
+        "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < $1 AND b.id > $2 AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT $3",
         "SET LOCAL lock_timeout = '5s'",
         "SELECT id FROM vein_blobs WHERE id = $1 FOR UPDATE",
         "SELECT id FROM vein_blobs WHERE id IN (SELECT variant_id FROM vein_variant_records WHERE blob_id = $1) ORDER BY id FOR UPDATE",
@@ -756,7 +865,7 @@ test "a key folder that cannot be listed is counted as failed, and the others ar
     provide { std.sys.MemFs, Refusing.Fs, std.sys.Clock.Test } {
         file_at("$GOOD_PATH.3.tmp", ago(past_day()))?
         file_at("storage/zz/09/zz09zzzzzzzzzzzzzzzzzzzzzzzz.7.tmp", ago(past_day()))?
-        assert sweep_disk_tmp("storage", day()) == Swept { removed: 1, kept: 0, failed: 1 }
+        assert counts(sweep_disk_tmp("storage", day())) == (1, 0, 1)
     }
 }
 
@@ -770,13 +879,13 @@ test "a negative grace period never takes a file stamped after now" {
 test "a temporary file younger than the grace period is counted as kept" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         file_at("$GOOD_PATH.3.tmp", ago(std.time.seconds(60)))?
-        assert sweep_disk_tmp("storage", day()) == Swept { removed: 0, kept: 1, failed: 0 }
+        assert counts(sweep_disk_tmp("storage", day())) == (0, 1, 0)
     }
 }
 
 test "a root that does not exist is nothing to do, not a failure" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        assert sweep_disk_tmp("nowhere", day()) == Swept { removed: 0, kept: 0, failed: 0 }
+        assert counts(sweep_disk_tmp("nowhere", day())) == (0, 0, 0)
     }
 }
 

@@ -133,9 +133,13 @@ PostgreSQL 19 and 15.
   check or unique constraint — why: without it every RESTRICT-held blob would be `failed` on
   PostgreSQL 19 nightly (measured: `storage.held_by_foreign_key` answered `{1, 1, 1}` on 19 with the
   arm removed) — cost if wrong: a real constraint failure on that delete would be read as held.
-- Ruling 43b-held-limit: a blob a reference holds is selected again by every call and takes one of
-  the `limit` places each time; more than `limit` such blobs (500 by default) would leave no place
-  for free ones — cost if wrong: such an app's sweep stalls; the count of `kept` shows it.
+- Ruling 43b-held-limit: withdrawn; replaced by the lead's ruling L-sweep-cursor (fix round 2):
+  `sweep_unattached(older_than, limit = 500, after = 0)` examines at most `limit` candidates with
+  `id > after` and answers `last` (the highest id examined, or `after`) and `examined`; a caller
+  walks the table with `after = last` while `examined == limit`, so held blobs are walked past.
+- Fix round 2: a foreign key refusing at the commit (a `DEFERRABLE INITIALLY DEFERRED` key, after
+  the bytes were removed) makes `purge_if_unattached` fail `Database(Transaction)`, counted
+  `failed` by the sweep, not `kept`; the doc says the row comes back without its bytes.
 - Grace floors: `sweep_unattached` reads `older_than` below two hours as two hours
   (`MIN_GRACE_NS`, held to at least twice `uploads.blood`'s `UPLOAD_SECONDS` by a test);
   `vein.mailbox.sweep` and `expire_pending` read a retention below one day as one day

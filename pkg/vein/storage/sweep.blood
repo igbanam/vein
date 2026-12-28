@@ -43,7 +43,9 @@ pub fn find(id: i64) -> Option<Blob> needs { sql.Db } fails { Error } {
 /// A row elsewhere that refers to the blob through a plain foreign key (an app's own
 /// `avatar_blob_id`, a mailbox message whose attachment was detached) makes the delete fail
 /// `Database(ForeignKeyViolation)` where the database enforces foreign keys (PostgreSQL; SQLite
-/// with `PRAGMA foreign_keys = ON`); nothing is deleted.
+/// with `PRAGMA foreign_keys = ON`); nothing is deleted. A key declared `DEFERRABLE INITIALLY
+/// DEFERRED` refuses only at the commit, after the bytes were removed: the call fails
+/// `Database(Transaction)` and the blob's row comes back without its bytes.
 ///
 /// Never call it inside a caller's transaction (`sql.InTx`): the bytes would be removed before
 /// the caller's commit.
@@ -60,7 +62,11 @@ pub fn purge_if_unattached(blob: Blob) -> bool needs { Blobs, sql.Db } fails { E
         Error.Timeout => fail Error.Timeout,
         Error.Database(e) => fail Error.Database(e),
         Error.Signature(e) => fail Error.Signature(e),
-        // What is left is the transaction's own failure (begin or commit).
+        // What is left is the transaction's own failure (begin or commit). A foreign key
+        // refusing at the commit (a deferred key) came after the bytes were removed: it is not a
+        // reference that kept the blob, so it is not passed on as one.
+        sql.Error.ForeignKeyViolation => fail Error.Database(sql.Error.Transaction),
+        sql.Error.Constraint => fail Error.Database(sql.Error.Transaction),
         e => fail Error.Database(e),
     }
     gone > 0
@@ -104,20 +110,32 @@ priv struct LockedId {
     priv id: i64
 }
 
-/// What a clean-up did: what it removed, what it found held and left (something refers to it,
-/// or it is younger than the grace period), and what it failed to remove (ruling
-/// L-sweep-continue).
+/// What a clean-up did (rulings L-sweep-continue, L-sweep-cursor).
+///
+/// - `removed`: what it removed, rows and bytes.
+/// - `kept`: for `sweep_unattached`, a candidate it left because it was attached meanwhile, was
+///   already gone, or is held by a reference (a foreign key's refusal): three things, and a
+///   permanent hold cannot be told from a passing one; for `sweep_disk_tmp`, a temporary file
+///   younger than the grace period.
+/// - `failed`: what it could not remove (or, for `sweep_disk_tmp`, a folder or file it could not
+///   read).
+/// - `last`: for `sweep_unattached`, the highest blob id this call examined, or the `after` it
+///   was given when it examined none; 0 for `sweep_disk_tmp`.
+/// - `examined`: how many candidates the call took from its batch (`sweep_unattached`), or how
+///   many temporary files it looked at (`sweep_disk_tmp`).
 @derive(Copy, Eq, Show)
 pub struct Swept {
     pub removed: u64
     pub kept: u64
     pub failed: u64
+    pub last: i64
+    pub examined: u64
 }
 
 /// The shortest grace period `sweep_unattached` uses: two hours. A direct upload's row is made
-/// before its bytes, and its upload target and token are valid for one hour
-/// (`UPLOAD_SECONDS` in `uploads.blood`); a row removed sooner would let the browser's upload land as bytes no
-/// row names (ruling L-grace-floor).
+/// before its bytes, and its upload target and token are valid for one hour (`UPLOAD_SECONDS`
+/// in `uploads.blood`); a row removed sooner would let the browser's upload land as bytes no row
+/// names (ruling L-grace-floor).
 priv const MIN_GRACE_NS: i64 = 7_200_000_000_000
 
 /// How many failures in a row stop `sweep_unattached`: three (an outage; and on SQLite each
@@ -126,8 +144,12 @@ priv const FAILURES_IN_A_ROW: u64 = 3
 
 /// Removes blobs nothing refers to: rows of `vein_blobs` with no attachment (to them or to one
 /// of their variants) that are not a variant of another blob, created more than `older_than`
-/// ago, each with its variants and all their bytes (through `purge_if_unattached`). At most
-/// `limit` blobs a call, oldest id first. A blob attached to a record stays, as does one rich
+/// ago, each with its variants and all their bytes (through `purge_if_unattached`). One call
+/// examines at most `limit` candidates whose id is above `after`, oldest id first, and answers
+/// in `last` the highest id it examined (`after` when it examined none) and in `examined` how many
+/// (ruling L-sweep-cursor). Ids strictly rise, so a caller that wants the whole table calls again
+/// with `after = last` while `examined == limit`, and blobs a reference holds are walked past,
+/// not met again, within that walk. A blob attached to a record stays, as does one rich
 /// text embeds (attached under `"vein.richtext"`), one that holds a mailbox message
 /// (`"vein.mailbox"`), and every variant of a blob that stays. `older_than` is the grace period an
 /// upload has to be attached in, counted from the blob's creation, and it also covers a
@@ -136,10 +158,12 @@ priv const FAILURES_IN_A_ROW: u64 = 3
 /// (ruling L-grace-floor). The temporary files of `Blobs.Disk` are `sweep_disk_tmp`'s.
 ///
 /// It goes on past a blob it cannot remove (ruling L-sweep-continue): a blob a foreign key holds
-/// (`ForeignKeyViolation`), or one attached meanwhile, is counted `kept`; any other failure of one
-/// blob is counted `failed` and the next is tried; after three failures in a row the call stops
-/// and answers what it did. It fails only when it cannot read the batch. A blob held by a foreign
-/// key is selected again by every call and takes one of the `limit` places each time.
+/// (its delete refused: `ForeignKeyViolation`, or `Constraint`), one attached meanwhile, or one
+/// already gone is counted `kept`; any other failure of one blob is counted `failed` and the next
+/// is tried; after three failures in a row the call stops and answers what it did. It fails only
+/// when it cannot read the batch. A foreign key declared `DEFERRABLE INITIALLY DEFERRED` refuses
+/// at the commit, after the bytes were removed: that blob is counted `failed`, and its row comes
+/// back without its bytes (`purge_if_unattached` answers `Database(Transaction)`).
 ///
 /// What it costs (ruling L-sweep-lock): each removal runs `purge_if_unattached`, so on SQLite
 /// the write lock is held while one blob's bytes are removed, up to 90 s with a failing remote
@@ -156,14 +180,19 @@ priv const FAILURES_IN_A_ROW: u64 = 3
 /// a failed write are always found (bytes with no row are not); that clean-up is prompt during a
 /// storage outage; that a reference the app keeps to a blob outside `vein_attachments` protects
 /// it.
-pub fn sweep_unattached(older_than: std.time.Duration, limit: u64 = 500) -> Swept needs { Blobs, sql.Db, std.sys.Clock } fails { Error } {
+pub fn sweep_unattached(older_than: std.time.Duration, limit: u64 = 500, after: i64 = 0) -> Swept
+    needs { Blobs, sql.Db, std.sys.Clock } fails { Error }
+{
     let grace = if older_than.ns < MIN_GRACE_NS { MIN_GRACE_NS } else { older_than.ns }
     let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, grace)
     let most: i64 = if limit > std.i64.MAX.to_u64() { std.i64.MAX } else { limit.to_i64() }
-    let due = select_unattached_sql(cutoff, most).query_as<Blob>() catch { e => fail .Database(e) }
-    let out = Swept { removed: 0, kept: 0, failed: 0 }
+    let batch = select_unattached_sql(cutoff, after, most)
+    let due = batch.query_as<Blob>() catch { e => fail .Database(e) }
+    let out = Swept { removed: 0, kept: 0, failed: 0, last: after, examined: 0 }
     let in_a_row: u64 = 0
     for b in due {
+        out.examined += 1
+        out.last = b.id
         match try purge_if_unattached(b) {
             .Ok(true) => {
                 out.removed += 1
@@ -211,11 +240,13 @@ priv fn held_by_reference(e: Error) -> bool {
 /// followed or removed, so nothing outside `root` is reached. A negative `older_than` is read as
 /// zero. A write in progress keeps its temporary file for milliseconds: any grace period of a
 /// minute or more leaves it alone.
-pub fn sweep_disk_tmp(root: str, older_than: std.time.Duration) -> Swept needs { std.sys.Fs, std.sys.Clock } {
+pub fn sweep_disk_tmp(root: str, older_than: std.time.Duration) -> Swept
+    needs { std.sys.Fs, std.sys.Clock }
+{
     let grace = if older_than.ns < 0 { 0 } else { older_than.ns }
     let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, grace)
     let base = disk_base(root)
-    let out = Swept { removed: 0, kept: 0, failed: 0 }
+    let out = Swept { removed: 0, kept: 0, failed: 0, last: 0, examined: 0 }
     let (firsts, root_failed) = key_folders(base, true)
     out.failed += root_failed
     for first in firsts {
@@ -278,6 +309,7 @@ priv fn stale_tmp_removed(dir: str, cutoff: i64, mut out: Swept) needs { std.sys
         if e.kind != .File || !is_tmp_name(e.name) {
             continue
         }
+        out.examined += 1
         let path = "$dir${e.name}"
         // `stat` reads the entry itself (`lstat`): a link put there since the listing is skipped.
         let .Ok(st) = try std.sys.Fs.stat(path) else {
