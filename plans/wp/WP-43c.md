@@ -152,3 +152,15 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   cost if wrong: none (both run in gate 1; the tape half in gate 4).
 - What users see: `vein.zone.Error.UnknownZone { name }` and the `vein.zone` warning's `zone`
   field carry at most 64 bytes of the name, control characters as spaces.
+
+## Items 6 and 7: missing test kinds (C-5) and the outbox clamp (C-7)
+
+- `pkg/vein/mime/sniff_fuzz_tests.blood`: `fuzz: sniff never traps and answers only a listed
+  type`, and a large-input test (two mebibytes of comment openings). `sniff` needed no change.
+- `pkg/vein/job/outbox/options_fuzz_tests.blood`: `fuzz: any stored options text reads as
+  options or as the defaults` (never above an int4), `fuzz: options read back as they were
+  written` (the round trip, every number within what `enqueue` accepts).
+- C-7: `options_decode` clamps `max_attempts` and the concurrency limit to 2,147,483,647; test:
+  a row holding `4000000000` is pushed with 2,147,483,647 and the row behind it moves too
+  (SQLite: the push itself would not fail there; the clamped value is asserted on the job row).
+- What users see: none (a hand-written outbox row above an int4 is relayed with the int4 most).
