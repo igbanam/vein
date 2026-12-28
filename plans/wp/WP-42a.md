@@ -8,8 +8,8 @@ The rule as a writer meets it is in `docs/website.md`, "Code samples".
 
 ## What the tests hold
 
-- Every `<pre>` on the site whose `<code>` has `data-lang="blood"` or `"vein-template"` (103
-  today), the `blood` fence of `README.md`, every `blood` fence of a `README.md` under `pkg`,
+- Every `<pre>` on the site whose `<code>` has `data-lang="blood"` or `"vein-template"` (117
+  after fix round 1: 82 held, 35 unchecked), the `blood` fence of `README.md`, every `blood` fence of a `README.md` under `pkg`,
   `apps`, `tools`, and of `skills/vein/*.md` when it exists: each names a source and is a slice
   of it (W4-26, W4-27).
 - Every `tag: "v…"` in `README.md`, `site/docs/installation/index.html` and the design; the
@@ -21,13 +21,19 @@ The rule as a writer meets it is in `docs/website.md`, "Code samples".
 
 ## Rulings
 
-- Ruling: the slice rule matches part by part — a sample is cut at its elision lines; each part
-  must stand in the source as adjacent lines, the parts in order without overlap, each part
-  behind one indent of its own (blanks only), blank lines matching blank lines, trailing blanks
-  not counted — why: W4-27 says "found in the source in order … no other line may differ", and
-  a sample cut from an indented block must match "after removing the common indent" — cost if
-  wrong: a sample whose two parts sit at different depths in the source matches although its
-  relative indent across the elision is not the source's.
+- Ruling (changed in fix round 1, on the lead's resolution of the review's first finding): the
+  slice rule matches part by part behind one indent for the whole sample — a sample is cut at
+  its elision lines; each part must stand in the source as adjacent lines, the parts in order
+  without overlap; every source line is the same indent (blanks only) and then the sample line;
+  blank lines match blank lines; trailing blanks never count on either side. The indent is one
+  of those the sample's first real line stands behind in the source, each tried — why: W4-27
+  "no other line may differ"; a part re-nested in the source must fail — cost if wrong: one
+  sample (landing demo 08) had to show its first part four columns in.
+- Ruling (fix round 1): a code block whose `figcaption` names a file ending `.blood` or `.vein`
+  and whose `<code>` has no `data-lang` is a failure (`unlabelled_code`) — why: a block is a
+  sample by its `data-lang`, so one without it was held by nothing (the review's second
+  finding) — cost if wrong: a block with no caption, or a caption that names no file, can still
+  be added unmarked; the test cannot tell such a block from command output.
 - Ruling: an elision is a line that is exactly `// ...` or `<%# ... %>` once trimmed; a comment
   that says more (`// ... the rest is omitted`) is an ordinary line — why: W4-27 "a sample line
   holding only `// ...`" — cost if wrong: the four such comments the site had are now bare
@@ -56,14 +62,13 @@ The rule as a writer meets it is in `docs/website.md`, "Code samples".
   written, no network — cost if wrong: a sample of `package.lock` or of the credentials could
   not be `generated:` (none is).
 - Ruling: the site's unchecked samples have a ceiling in the test (`SITE_UNCHECKED_CEILING`,
-  37 today); the README, the package READMEs and the skill are printed and counted, with the
+  35 after fix round 1); the README, the package READMEs and the skill are printed and counted, with the
   README pinned at none — why: the brief asks that the count "cannot grow unseen", and a line
   printed by a passing test is seen only with `--show-output` — cost if wrong: a branch that
   adds an honest illustration must raise one constant.
-- Ruling: a sample has one source; a sample that quotes two files is `unchecked` with that as
-  its reason — why: W4-26 gives `data-sample` one `<kind>:<where>`, and splitting a `<pre>` is
-  a change to the page that this task was not given — cost if wrong: three samples (jobs,
-  live-updates, testing) stay unheld until the lead splits them.
+- Ruling: a sample has one source; code from two files is two samples — why: W4-26 gives
+  `data-sample` one `<kind>:<where>` — cost if wrong: none now: the three two-file samples
+  (jobs, live-updates, testing) were split in fix round 1, on the lead's grant.
 - Ruling: the upgrade page's four Blood samples are `unchecked` ("an upgrade step for an older
   app, as that version's release notes give it") although two of them match what the generator
   writes today — why: an upgrade step is a record of what was run; holding it to today's

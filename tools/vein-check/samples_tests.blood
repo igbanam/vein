@@ -110,6 +110,64 @@ test "an attribute whose name only ends in data-sample names nothing" {
     assert marked_at(samples_in_html(page), 0) == .None
 }
 
+test "attributes in single quotes are read as those in double quotes are" {
+    let page = "<pre data-sample='repo:pkg/a.blood'><code data-lang='blood'>let a = 1</code></pre>"
+    assert marked_at(samples_in_html(page), 0) == .Some("repo:pkg/a.blood")
+}
+
+test "a single-quoted value may hold a double quote" {
+    let page = "<pre data-sample='unchecked:the \"design\"'><code data-lang=\"blood\">let a = 1</code></pre>"
+    assert marked_at(samples_in_html(page), 0) == .Some("unchecked:the \"design\"")
+}
+
+test "an attribute whose quote never closes is not read" {
+    assert samples_in_html("<pre><code data-lang='blood>let a = 1</code></pre>").is_empty()
+}
+
+// unlabelled_code: a code block captioned as a Blood or template file must say its language.
+
+test "a code block captioned as a template file with no data-lang is a fault naming the page and the caption" {
+    let page = "<h1>x</h1>\n<figure class=\"code-block\"><figcaption>app/views/posts/show.html.vein</figcaption><pre data-copy><code>&lt;h1&gt;</code></pre></figure>"
+    assert unlabelled_code("p.html", page) == ["p.html:2: the code block captioned `app/views/posts/show.html.vein` names a .blood or .vein file and its code has no data-lang, so no test holds it"]
+}
+
+test "a code block captioned as a Blood file with no data-lang is a fault" {
+    let page = "<figure><figcaption>examples/blog · <b>app/site.blood</b> (shortened)</figcaption>\n<pre><code>fn a() {}</code></pre></figure>"
+    assert unlabelled_code("p.html", page) == ["p.html:1: the code block captioned `examples/blog · app/site.blood (shortened)` names a .blood or .vein file and its code has no data-lang, so no test holds it"]
+}
+
+test "a captioned code block that says its language is no fault" {
+    let page = "<figure><figcaption>app/site.blood</figcaption><pre><code data-lang=\"blood\">fn a() {}</code></pre></figure>"
+    assert unlabelled_code("p.html", page).is_empty()
+}
+
+test "a code block captioned as another kind of file is no fault" {
+    let page = "<figure><figcaption>config/ci.toml</figcaption><pre><code>a = 1</code></pre></figure>"
+    assert unlabelled_code("p.html", page).is_empty()
+}
+
+test "a caption that only mentions blood is no fault" {
+    let page = "<figure><figcaption>run with blood test</figcaption><pre><code>blood test</code></pre></figure>"
+    assert unlabelled_code("p.html", page).is_empty()
+}
+
+test "a caption whose figure holds no code is not charged with the next figure's" {
+    let page = "<figure><figcaption>app/site.blood</figcaption><img src=\"a.png\"></figure><figure><pre><code>a = 1</code></pre></figure>"
+    assert unlabelled_code("p.html", page).is_empty()
+}
+
+test "a page cut inside a caption has no such fault" {
+    assert unlabelled_code("p.html", "<figure><figcaption>app/site.blo").is_empty()
+}
+
+test "a page of a hundred thousand captions is read in one pass" {
+    let big = std.bytes.Bytes.new()
+    for _ in 0..100_000u64 {
+        big.push_str("<figure><figcaption>a.vein</figcaption><pre><code>x</code></pre></figure>\n")
+    }
+    assert unlabelled_code("p.html", big.into_str_lossy()).len() == 100_000
+}
+
 test "a code block in another language is not a sample" {
     assert samples_in_html("<pre><code data-lang=\"toml\">a = 1</code></pre>").is_empty()
 }
@@ -157,6 +215,7 @@ test "fuzz: reading the samples of any page never traps" (seed: u64, mut t: std.
     let noise = if t.bool() { t.utf8(200) } else { std.text.from_utf8_lossy(t.bytes(200)) }
     let lead: Vec<str> = ["<pre", "<pre data-sample=\"", "<pre><code data-lang=\"blood\">", "<code data-lang=\"vein-template\"", "</code>", "&", "&#", "```blood\n", "<!-- sample: ", ""]
     let text = "${lead.get_cloned(t.uint_span(0, 9)) ?? ""}$noise\n${lead.get_cloned(t.uint_span(0, 9)) ?? ""}$noise${lead.get_cloned(t.uint_span(0, 9)) ?? ""}"
+    let _ = unlabelled_code("p.html", "<figcaption>$text</figcaption>$text")
     let found = samples_in_html(text).len() + samples_in_markdown(text).len()
     assert found <= text.len()
 }
@@ -364,6 +423,40 @@ test "a sample whose inner indent differs from its source does not match" {
 
 test "a sample line that is only the end of a source line does not match" {
     assert slice_mismatch(["title.clone()"], ["    post.title.clone()"]) == .Some(0)
+}
+
+/// A source with a block nested inside a function, for the tests of the one indent.
+priv const NESTED_SOURCE: str = """
+fn publish() {
+    let ready = true
+    if ready {
+        announce()
+    }
+}
+"""
+
+test "a later part the source nests deeper than the sample shows does not match, answering its line" {
+    assert slice_mismatch(["fn publish() {", "    // ...", "    announce()", "// ...", "}"], text_lines(NESTED_SOURCE)) == .Some(2)
+}
+
+test "a later part the sample shows deeper than the source has it does not match" {
+    assert slice_mismatch(["fn publish() {", "// ...", "        let ready = true"], text_lines(NESTED_SOURCE)) == .Some(2)
+}
+
+test "a sample cut whole from a nested block matches: every part is behind the same indent" {
+    assert slice_mismatch(["let ready = true", "// ...", "    announce()", "}"], text_lines(NESTED_SOURCE)) == .None
+}
+
+test "a sample that keeps the source's nesting across an elision matches" {
+    assert slice_mismatch(["fn publish() {", "    // ...", "        announce()", "    // ...", "}"], text_lines(NESTED_SOURCE)) == .None
+}
+
+test "when the first part stands at two depths the one the later parts agree with is taken" {
+    assert slice_mismatch(["close()", "// ...", "done()"], ["close()", "    close()", "    done()"]) == .None
+}
+
+test "a blank line between parts takes no indent of its own" {
+    assert slice_mismatch(["let ready = true", "// ...", "", "    announce()"], ["fn publish() {", "    let ready = true", "", "        announce()"]) == .None
 }
 
 test "a first line found nowhere answers zero" {

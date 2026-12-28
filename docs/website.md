@@ -368,11 +368,25 @@ The scripts, all for an app named `blog`:
 | `mailer` | `new`, then `vein generate mailer Welcome hello` |
 | `job` | `new`, then `vein generate job Cleanup` |
 
+A code block that shows Blood or a template must say so: a block whose `figcaption` names a
+file ending `.blood` or `.vein` and whose `<code>` has no `data-lang` fails the test, because
+without the attribute it would be no sample and nothing would hold it. Attribute values may be
+in double or single quotes.
+
 The slice rule: a sample must be a slice of its source. After the HTML escapes and the indent
 all its lines share are removed, the sample's lines must stand in the source as they are, next
 to each other and in order. You may leave out lines at the head and the tail, and anywhere you
 put a line that holds only `// ...` (in a template, `<%# ... %>`): that line stands for any run
-of source lines. Nothing else may differ. So:
+of source lines. Nothing else may differ. Two things about white space:
+
+- one indent holds for the whole sample. You may move the whole sample left (cut it out of a
+  nested block and drop the block's indent), but every line keeps its depth against the others,
+  across a `// ...` too: a line the source nests eight columns deeper than the sample's first
+  line is eight columns deeper in the sample;
+- white space at the end of a line never counts, in the sample or in the source. This is meant:
+  an editor that trims a line's end must not fail a page.
+
+So:
 
 - copy, do not retype: a renamed variable, a joined line or a rewritten comment fails;
 - where you drop lines in the middle, put `// ...` there, and nothing after the dots (a comment
