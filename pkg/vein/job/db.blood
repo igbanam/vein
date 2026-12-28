@@ -14,15 +14,16 @@ namespace vein.job
 ///
 /// Concurrency limits (ruling W3-10): the claim skips a job whose concurrency key already has its
 /// limit of live claims (claimed, lease not run out). On SQLite the one statement is atomic under
-/// the database's write lock. On PostgreSQL the claim runs in a transaction that first takes
-/// `pg_advisory_xact_lock` on a 64-bit hash (`hashtextextended`) of every candidate job's key, in
-/// hash order; the locks go with the transaction. Limits of this design (ruling D45; the
-/// statements are recorded, not yet run against a server, WP-3A): the locks cover only the keys
-/// that exist when the lock statement runs, so a key whose first job appears between that
-/// statement and the claim statement is not serialised and two claims can both take a limit-1
-/// key; and every distinct open key is locked on every claim, so many open keys cost many locks
-/// per claim (lock table pressure) and claims on them queue behind one another. WP-3A
-/// restructures the claim.
+/// the database's write lock. On PostgreSQL (ruling W4-34) the claim is one transaction: it reads
+/// the next open job, row-locked with `SKIP LOCKED`; a job with a key is taken only under
+/// `pg_try_advisory_xact_lock` on a 64-bit hash (`hashtextextended`) of its own key, with the
+/// key's live claims counted after the lock is granted. A job whose key's lock another claim
+/// holds is skipped for the next (at most eight per claim); a key found at its limit after its
+/// lock was granted ends the claim with none, so that job waits one poll. A claim therefore holds
+/// at most one advisory lock and never waits for one, and a key's live claims stay within its
+/// limit however its jobs appear meanwhile (run on PostgreSQL 15 and 19 by `tools/vein-pg`: two
+/// workers, one key at limit 1, 200 jobs; WP-3A). Two keys whose hashes collide share a lock,
+/// which only makes their claims skip each other now and then.
 ///
 /// The failed set: `failed` answers at most 100 jobs; `revive` makes a failed job ready now with
 /// its attempts at 0 and its reason cleared (its saved cursor is kept, so a resumable job
@@ -157,16 +158,54 @@ priv fn db_claim(queues: [str], lease: std.time.Duration) -> Option<Claimed> nee
     }
 }
 
-/// One claim statement. On PostgreSQL it runs in a write transaction after the advisory locks
-/// on every candidate concurrency key; elsewhere it is one atomic statement.
+/// One claim. On SQLite it is one atomic statement. On PostgreSQL it is one write transaction
+/// (ruling W4-34): the next open candidate, row-locked with `SKIP LOCKED`; an unkeyed candidate
+/// is taken at once; for a keyed one `pg_try_advisory_xact_lock` on its own key alone, then the
+/// key's live claims counted after the lock (a fresh snapshot, READ COMMITTED, so every claim
+/// committed by the lock's last holder is seen), and the candidate is taken while that count is
+/// under its limit. A candidate whose lock is not granted is skipped and the next one read, up to
+/// `CANDIDATES_PER_CLAIM`; a key found full after its lock was granted ends the claim with none
+/// (no second lock is tried). So a claim holds at most one advisory lock, and no key's claims
+/// can pass its limit however keys appear meanwhile.
 priv fn claim_row(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> Option<ClaimRow> needs { sql.Db } fails { sql.Error } {
     if !(dialect is .Postgres) {
         return claim_sql(dialect, queues, lease).returning_opt<ClaimRow>()?
     }
     sql.tx_write { mut t =>
-        let _ = t.exec(lock_keys_sql(queues))?
-        t.returning_opt<ClaimRow>(claim_sql(dialect, queues, lease))?
+        let skipped: Vec<i64> = []
+        while skipped.len() < CANDIDATES_PER_CLAIM {
+            let found: Option<CandidateRow> = t.query_opt<CandidateRow>(candidate_sql(queues, skipped))?
+            let .Some(c) = found else {
+                return .None
+            }
+            let .Some(key) = c.concurrency_key else {
+                return t.returning_opt<ClaimRow>(take_sql(c.id, lease))?
+            }
+            let granted: bool = t.scalar<bool>(try_lock_sql(key))?
+            if !granted {
+                skipped.push(c.id)
+                continue
+            }
+            let live: i64 = t.scalar<i64>(live_claims_sql(key))?
+            let limit: i64 = c.concurrency_limit ?? 1
+            if live >= limit {
+                return .None
+            }
+            return t.returning_opt<ClaimRow>(take_sql(c.id, lease))?
+        }
+        .None
     }?
+}
+
+/// The most candidates one PostgreSQL claim reads before it answers none: each candidate whose
+/// key's lock is held elsewhere costs one more.
+priv const CANDIDATES_PER_CLAIM: u64 = 8
+
+@derive(sql.Row)
+priv struct CandidateRow {
+    priv id: i64
+    priv concurrency_key: Option<str>
+    priv concurrency_limit: Option<i64>
 }
 
 @derive(sql.Row)
@@ -273,10 +312,13 @@ priv fn utf8_len(c: u32) -> u64 {
     }
 }
 
-/// The database's clock in nanoseconds since the Unix epoch, as SQL.
+/// The database's clock in nanoseconds since the Unix epoch, as SQL. On PostgreSQL it is
+/// `clock_timestamp()`, the time the statement runs: `now()` is the time its transaction began,
+/// which in a claim that waited would date a lease, or test one, by a time already past (ruling
+/// W4-33).
 priv fn now_sql(dialect: sql.Dialect) -> sql.Query {
     match dialect {
-        .Postgres => sql.frag("(extract(epoch from now()) * 1000000000)::bigint"),
+        .Postgres => sql.frag("(extract(epoch from clock_timestamp()) * 1000000000)::bigint"),
         _ => sql.frag("CAST(strftime('%s','now') AS INTEGER) * 1000000000"),
     }
 }
@@ -308,17 +350,15 @@ priv fn open_sql(now: sql.Query) -> sql.Query {
     sql"((j.state = 'ready' AND j.run_at <= $now) OR (j.state = 'claimed' AND j.lease_until < $now))"
 }
 
+/// The one-statement claim of every dialect but PostgreSQL (whose claim is `claim_row`'s
+/// transaction), atomic under SQLite's write lock.
 priv fn claim_sql(dialect: sql.Dialect, queues: [str], lease: std.time.Duration) -> sql.Query {
     let now = now_sql(dialect)
     let names = sql.list(queues)
     let lease_ns = lease_ns_of(lease)
     let open = open_sql(now_sql(dialect))
     let busy = busy_sql(now_sql(dialect))
-    let lock = match dialect {
-        .Postgres => sql.frag(" FOR UPDATE OF j SKIP LOCKED"),
-        _ => sql.frag(""),
-    }
-    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = (SELECT j.id FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1)) ORDER BY j.priority, j.id LIMIT 1$lock) RETURNING id, token, payload, attempts, max_attempts, cursor"
+    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = (SELECT j.id FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1)) ORDER BY j.priority, j.id LIMIT 1) RETURNING id, token, payload, attempts, max_attempts, cursor"
 }
 
 /// The live claims per concurrency key (claimed, lease not run out), as a derived table
@@ -328,14 +368,39 @@ priv fn busy_sql(now: sql.Query) -> sql.Query {
     sql"(SELECT c.concurrency_key AS busy_key, COUNT(*) AS busy FROM vein_jobs c WHERE c.concurrency_key IS NOT NULL AND c.state = 'claimed' AND c.lease_until >= $now GROUP BY c.concurrency_key)"
 }
 
-/// PostgreSQL only: takes a transaction-scoped advisory lock on the 64-bit hash of every
-/// concurrency key among the jobs the claim may take, in hash order (PostgreSQL evaluates the
-/// volatile select list after the sort). It does not cover a key that appears after this
-/// statement runs, and it locks every open key (ruling D45; see `Queue.Db`).
-priv fn lock_keys_sql(queues: [str]) -> sql.Query {
+/// PostgreSQL only: the next open job on `queues` (the claim's order and its hold-back of keys
+/// already at their limit), leaving out `skipped`, row-locked for this transaction and skipping
+/// rows another claim holds.
+priv fn candidate_sql(queues: [str], skipped: [i64]) -> sql.Query {
     let names = sql.list(queues)
     let open = open_sql(now_sql(.Postgres))
-    sql"SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM (SELECT DISTINCT j.concurrency_key AS k FROM vein_jobs j WHERE j.queue IN $names AND j.concurrency_key IS NOT NULL AND $open) keys ORDER BY hashtextextended(k, 0)"
+    let busy = busy_sql(now_sql(.Postgres))
+    let left_out = if skipped.is_empty() {
+        sql.frag("")
+    } else {
+        let ids = sql.list(skipped)
+        sql" AND j.id NOT IN $ids"
+    }
+    sql"SELECT j.id, j.concurrency_key, j.concurrency_limit FROM vein_jobs j LEFT JOIN $busy b ON b.busy_key = j.concurrency_key WHERE j.queue IN $names AND $open AND (j.concurrency_key IS NULL OR COALESCE(b.busy, 0) < COALESCE(j.concurrency_limit, 1))$left_out ORDER BY j.priority, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+}
+
+/// PostgreSQL only: tries the transaction-scoped advisory lock on the 64-bit hash of `key`,
+/// without waiting; whether it was granted.
+priv fn try_lock_sql(key: str) -> sql.Query {
+    sql"SELECT pg_try_advisory_xact_lock(hashtextextended($key, 0))"
+}
+
+/// PostgreSQL only: the live claims of `key` (claimed, lease not run out).
+priv fn live_claims_sql(key: str) -> sql.Query {
+    let now = now_sql(.Postgres)
+    sql"SELECT COUNT(*) FROM vein_jobs WHERE concurrency_key = $key AND state = 'claimed' AND lease_until >= $now"
+}
+
+/// PostgreSQL only: takes job `id` (already row-locked by this transaction) for `lease`.
+priv fn take_sql(id: i64, lease: std.time.Duration) -> sql.Query {
+    let now = now_sql(.Postgres)
+    let lease_ns = lease_ns_of(lease)
+    sql"UPDATE vein_jobs SET state = 'claimed', token = token + 1, attempts = attempts + 1, lease_until = $now + $lease_ns WHERE id = $id RETURNING id, token, payload, attempts, max_attempts, cursor"
 }
 
 priv fn failed_sql(dialect: sql.Dialect, most: u64, after: Option<Id>) -> sql.Query {
