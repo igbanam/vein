@@ -89,3 +89,49 @@ Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every t
 ## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
 
 - Ruling L-sample-owner: a task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only, nothing else on the page) — why: the sample test is a gate on every branch — cost if wrong: site edits outside the lead's hands, limited to quoted code. `blood test tools/vein-check` is a gate on your branch.
+
+## Addendum 3 (lead, 2026-12-28; overrides the text above where they differ)
+
+This addendum IS the brief for **Task 7b (`WP-43a-wire`)**: the plan's Task 7 Step 8, taken out of Task 7 by ruling L-cable-config. It is dispatched after Task 7 (WP-43a) has merged; Task 8 (WP-43b) merged at f18ff63. **Task 7's own merge will add to this addendum** (what it changed in the generators that 7b builds on); read the last addendum of this file before you start. You hold `pkg/vein/gen/` alone (after Task 7, before Task 6b); `apps/vein/` only if a step below needs it. Contracts 19, 20 and 28 (as written in records pass 2, part one) are the seams; the ledger's "Task 8 (WP-43b, …)" and "Task 5 (WP-40g, …)" entries hold the rulings quoted here.
+
+**The seams, exactly as they are on the trunk (check them with `blood show` before you write a call):**
+
+```blood
+// pkg/vein/storage/sweep.blood
+pub fn find(id: i64) -> Option<Blob> needs { sql.Db } fails { Error }
+pub fn purge_if_unattached(blob: Blob) -> bool needs { Blobs, sql.Db } fails { Error }
+@derive(Copy, Eq, Show)
+pub struct Swept { pub removed: u64, pub kept: u64, pub failed: u64, pub last: i64, pub examined: u64 }
+pub fn sweep_unattached(older_than: std.time.Duration, limit: u64 = 500, after: i64 = 0) -> Swept
+    needs { Blobs, sql.Db, std.sys.Clock } fails { Error }
+pub fn sweep_disk_tmp(root: str, older_than: std.time.Duration) -> Swept needs { std.sys.Fs, std.sys.Clock }
+// pkg/vein/mailbox/sweep.blood
+pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.Db, std.sys.Clock } fails { Error }
+pub fn expire_pending(config: Config = Config {}) -> u64 needs { sql.Db, std.sys.Clock } fails { Error }
+// pkg/vein/cable
+pub layer PubSub.DbWith(config: Config): PubSub needs { sql.Db, std.sys.Clock, std.Log }
+pub layer PubSub.MemoryWith(config: Config): PubSub needs { std.sys.Clock }
+// vein.cable.Config { pub retention: std.time.Duration = std.time.seconds(86_400) }
+// vein.cable.pg.Config { pub channel: str = "vein_cable", pub retention: std.time.Duration = std.time.seconds(86_400) }
+// vein.cable.redis.Config { …, pub retention: std.time.Duration = std.time.seconds(86_400) }
+```
+
+The floors are held by the packages as private constants (ruling L-grace-floor): `vein.storage`'s `MIN_GRACE_NS = 7_200_000_000_000` (two hours: `sweep_unattached` reads a grace below it, negative included, as two hours) and `vein.mailbox`'s `MIN_RETENTION_NS = 86_400_000_000_000` (one day: `sweep` and `expire_pending` read a retention below it as one day). `Swept`'s fields: `removed` (what went); `kept` (for `sweep_unattached`: attached meanwhile, already gone, or held by a reference — an app's own foreign key, plain or RESTRICT; for `sweep_disk_tmp`: a temporary file younger than the grace period); `failed` (any other failure; for `sweep_disk_tmp` a folder or file it could not list, stat or remove); `last` (the highest blob id examined, or `after` when none; 0 for `sweep_disk_tmp`); `examined` (candidates taken; temporary files looked at).
+
+**What 7b wires into generated apps:**
+
+1. **The nightly clean-up job** (new full apps; an app with a mailbox runs the storage sweep too). The order on one night is: `vein.mailbox.expire_pending`, `vein.mailbox.sweep`, `vein.storage.sweep_unattached`, then `vein.storage.sweep_disk_tmp` (only when the app stores on disk, `Blobs.Disk("storage")`; its root is the app's `storage`). The mailbox's two calls belong to the mailbox's generated `sweep_mail` (`app/mailboxes.blood`, written by `vein generate mailbox`; `expire_pending` goes before its `sweep`), and the storage calls to the new `StorageSweep` job; keep that order across the two jobs (for example, the `StorageSweep` task scheduled after `mailbox_sweep`'s 03:30 UTC) and say in your note how it is kept. The rules (from Task 8's integrity review, "FOR TASK 7b", and rulings L-sweep-continue, L-sweep-lock, L-sweep-cursor):
+   - grace 24 hours (`std.time.seconds(86_400)`); a configured grace under two hours is refused at start (not silently raised: the package's floor is a last guard, not the app's setting);
+   - never inside a transaction, the job runner's own included (no `sql.tx_write`/`sql.InTx` around any of these calls; `purge_if_unattached` removes bytes inside its own transaction);
+   - each call caught separately: one failing does not skip the next;
+   - no immediate retry (on SQLite a removal holds the write lock up to 90 s with a failing remote store);
+   - `sweep_unattached` is walked with the cursor: call again with `after = last` while `examined == limit`, with a cap on rounds (name the cap in your note); a stop on three failures in a row leaves `examined` below `limit` and ends the walk;
+   - log each count (`Swept`'s fields; the mailbox's counts) and each failure's kind, never a key, a file name or a message id (contracts 24);
+   - the worker's store as L-worker-store has it: the job's service opens the app's database itself and provides `vein.storage.Blobs.Disk("storage")`, with a comment for apps on another store (the arm for the mailbox is `Mailboxes.Live`; follow its shape);
+   - L-job-arm: no new anchor and no `jobs work --once`; the job arm line in `app/jobs.blood` may be held by gate 8 (Task 6b) rather than by a generated test calling `run_job`, which stops compiling when later generators extend `AppServices`. As Task 5 did, a SQLite app's generated test may run the job's text through its own live layer on a file database; a PostgreSQL app's says in one comment line that it is proved by running the app;
+   - L-recurring-anchor: `# vein:recurring` stays the last line of `config/recurring.toml`; a new app's text gains the task above it.
+2. **The API-session trim** (new `--api` apps): a nightly trim of expired session rows, by the same rules (outside a transaction, logged count, no immediate retry).
+3. **The commented retention block** in `config/app.toml`: `cable.retention_hours`, `jobs.failed_retention_days`, `jobs.runs_retention_days`, `mailbox.retention_days`, each read into its package's `Config` (`vein.cable.Config`, `vein.cable.pg.Config`, `vein.job.ScheduleConfig`, `vein.mailbox.Config`); a value that is not a whole number follows L-setting-typo (one `Warn` at start naming the key, never the value; the default is used); remember the floors above.
+4. **The cable layer given its configuration**: `PubSub.DbWith(config)` with the app's `vein.cable.Config` in place of `PubSub.Db` (and `vein.cable.pg.PubSub` given `vein.cable.pg.Config { retention }` in a PostgreSQL full app). `PubSub.Db` and `PubSub.Memory` stay in the packages unchanged (L-cable-config); `examples/blog` is the lead's.
+
+Tests first, as `impl-common.md` says; every guard mutated. The plan's Step 8 text (above, "The task") still holds where this addendum does not change it.
