@@ -1,0 +1,513 @@
+/// The code samples of the documentation and the rule that holds each one to its source
+/// (rulings W4-26, W4-27), and the versions the install recipes name (W4-28). Everything here is
+/// pure: the tests in `docs_tests.blood` read the pages and produce the sources.
+namespace vein_check
+
+/// The largest page or document the sample tests read, in bytes. A larger one is a fault, not a
+/// longer read.
+priv const MAX_PAGE_BYTES: u64 = 8_388_608
+
+/// The most lines a sample may have. A longer one is a fault.
+priv const MAX_SAMPLE_LINES: u64 = 400
+
+/// The folders a `repo:` source may name a file in (W4-26).
+priv const SAMPLE_FOLDERS: [str; 4] = ["pkg", "apps", "examples", "tools"]
+
+/// The line that stands for any run of source lines in a Blood sample (W4-27).
+priv const BLOOD_ELISION: str = "// ..."
+
+/// The line that stands for any run of source lines in a template sample (W4-27).
+priv const TEMPLATE_ELISION: str = "<%# ... %>"
+
+/// The language a sample is marked with.
+@derive(Copy, Eq, Show)
+priv enum SampleLang { Blood, Template }
+
+/// One code sample of a page or a Markdown document.
+priv struct Sample {
+    /// The 1-based line its `<pre>` tag, or its opening fence, is on.
+    priv line: u64
+    priv lang: SampleLang
+    /// What the page says its source is: the `<pre>`'s `data-sample`, or the comment line above
+    /// the fence. `.None` when it says nothing.
+    priv marked: Option<str>
+    /// Its lines, with escapes and markup removed, the common indent removed and the blank lines
+    /// at either end dropped.
+    priv lines: Vec<str>
+}
+
+/// Where a sample says it comes from (W4-26).
+///
+/// - `Repo`: a file of the repository, by its root-relative path.
+/// - `Generated`: a file that one of the fixed generator scripts of `docs_tests.blood` writes.
+/// - `Unchecked`: an illustration no source holds; the reason is required.
+/// - `Refused`: the page names no source, or one that cannot be read as any of the three.
+@derive(Eq, Show)
+priv enum Origin {
+    Repo { path: str }
+    Generated { script: str, path: str }
+    Unchecked { reason: str }
+    Refused { why: str }
+}
+
+/// Whether `b` is a space, a tab, a line feed, a carriage return or a form feed.
+priv fn is_blank_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+/// Whether `path` is a plain relative path: not empty, no leading `/`, no backslash, no `:`, no
+/// control byte, and no part that is empty, `.` or `..`.
+priv fn is_plain_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == '\\' || b == ':' { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// Whether `path` is a plain path to something inside one of `SAMPLE_FOLDERS`.
+priv fn is_sample_path(path: str) -> bool {
+    if !is_plain_path(path) { return false }
+    let parts = path.split("/")
+    let first = parts.get_cloned(0) ?? ""
+    parts.len() > 1 && (for folder in SAMPLE_FOLDERS { if folder == first { break true } } else { false })
+}
+
+/// Reads what a sample names as its source: `repo:<path>`, `generated:<script>:<path>` or
+/// `unchecked:<reason>`. A `repo:` path must be plain and under `pkg`, `apps`, `examples` or
+/// `tools`, so that it cannot leave the repository; a `generated:` path must be plain; an
+/// `unchecked:` reason must not be blank. Anything else is `Refused` with why.
+priv fn origin_of(marked: Option<str>) -> Origin {
+    let .Some(text) = marked else { return .Refused { why: "names no source" } }
+    let named = text.trim()
+    if named.starts_with("repo:") {
+        let path = named[5..named.len()].trim()
+        if !is_sample_path(path) { return .Refused { why: "the path is not a plain path under pkg, apps, examples or tools" } }
+        return .Repo { path: path }
+    }
+    if named.starts_with("generated:") {
+        let rest = named[10..named.len()].trim()
+        let colon = std.text.find(rest, ":") ?? rest.len()
+        if colon == 0 || colon >= rest.len() { return .Refused { why: "generated needs a script and a plain path" } }
+        let script = rest[0..colon].trim()
+        let path = rest[colon + 1..rest.len()].trim()
+        if script.is_empty() || !is_plain_path(path) { return .Refused { why: "generated needs a script and a plain path" } }
+        return .Generated { script: script, path: path }
+    }
+    if named.starts_with("unchecked:") {
+        let reason = named[10..named.len()].trim()
+        if reason.is_empty() { return .Refused { why: "unchecked needs its reason" } }
+        return .Unchecked { reason: reason }
+    }
+    .Refused { why: "its kind is not repo, generated or unchecked" }
+}
+
+/// The escapes a page's text may hold, each with the text it stands for.
+priv fn escapes() -> Vec<(str, str)> {
+    [("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&hellip;", "…"), ("&nbsp;", " ")]
+}
+
+/// `body` as the text a reader sees: every tag (`<` to the next `>`) dropped and every escape of
+/// `escapes` replaced. A `<` that never closes and an `&` that starts no known escape stay as
+/// they are. One pass.
+priv fn shown_text(body: str) -> str {
+    let table = escapes()
+    let out = std.text.with_capacity(body.len())
+    let at: u64 = 0
+    while at < body.len() {
+        let next = std.text.find_byte_from(body, at, |c: u8| -> bool { c == '<' || c == '&' }) ?? body.len()
+        out.push(body[at..next])
+        if next >= body.len() { break }
+        if body.byte(next) == '<' {
+            let close = std.text.find_from(body, ">", next) ?? body.len()
+            if close >= body.len() {
+                out.push(body[next..body.len()])
+                break
+            }
+            at = close + 1
+            continue
+        }
+        let taken: u64 = 0
+        for (escape, shown) in table {
+            if taken == 0 && std.text.matches_at(body, next, escape) {
+                out.push(shown)
+                taken = escape.len()
+            }
+        }
+        if taken == 0 {
+            out.push("&")
+            taken = 1
+        }
+        at = next + taken
+    }
+    out
+}
+
+/// The number of spaces and tabs `line` starts with.
+priv fn indent_of(line: str) -> u64 {
+    std.text.skip_bytes(line, 0, |c: u8| -> bool { c == ' ' || c == '\t' })
+}
+
+/// `text` as a sample's lines: each without its trailing blanks, the blank lines at either end
+/// dropped, and the indent every other line shares removed.
+priv fn sample_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = [std.text.trim_end(l) for l in text.split("\n")]
+    let first: u64 = lines.len()
+    let last: u64 = 0
+    let common: u64 = std.u64.MAX
+    let i: u64 = 0
+    for line in lines {
+        if !line.is_empty() {
+            if first == lines.len() { first = i }
+            last = i
+            common = std.num.min(common, indent_of(line))
+        }
+        i += 1
+    }
+    let out: Vec<str> = []
+    let k: u64 = 0
+    for line in lines {
+        if k >= first && k <= last {
+            out.push(if line.is_empty() { "" } else { line[common..line.len()].clone() })
+        }
+        k += 1
+    }
+    out
+}
+
+/// The value of the attribute `name` in the tag text `tag` (from its `<` to before its `>`), with
+/// its escapes replaced: the text between `name="` and the next `"`, where a blank comes before
+/// the name. `.None` when the tag has no such attribute. Only double-quoted values are read.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let needle = "$name=\""
+    let from: u64 = 0
+    while from < tag.len() {
+        let at = std.text.find_from(tag, needle, from) ?? tag.len()
+        if at >= tag.len() { return .None }
+        let start = at + needle.len()
+        if at > 0 && is_blank_byte(tag.byte(at - 1)) {
+            let end = std.text.find_from(tag, "\"", start) ?? tag.len()
+            if end >= tag.len() { return .None }
+            return .Some(shown_text(tag[start..end]))
+        }
+        from = start
+    }
+    .None
+}
+
+/// The language the `<code>` tag text `tag` is marked with, when it is a sample's.
+priv fn sample_lang(tag: str) -> Option<SampleLang> {
+    match attribute(tag, "data-lang") {
+        .Some("blood") => .Some(.Blood),
+        .Some("vein-template") => .Some(.Template),
+        _ => .None,
+    }
+}
+
+/// Whether the tag that opens at `at` in `text` is named `name` (`<pre` followed by a blank or
+/// `>`, not `<prefix`). `at` is the index of its `<`.
+priv fn is_tag_at(text: str, at: u64, name: str) -> bool {
+    if !std.text.matches_at(text, at, name) { return false }
+    let after = at + name.len()
+    if after >= text.len() { return false }
+    let b = text.byte(after)
+    b == '>' || is_blank_byte(b)
+}
+
+/// Every sample of the HTML page `text`: each `<pre>` whose first child is a `<code>` with
+/// `data-lang="blood"` or `data-lang="vein-template"` (W4-26), in page order. The sample's source
+/// is the `<pre>`'s `data-sample`.
+///
+/// One pass over the page. A page cut inside a tag holds no sample from there on; a page cut
+/// inside a sample's text still shows that sample, with the text it has. Never traps.
+priv fn samples_in_html(text: str) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    let counted: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_from(text, "<pre", at) ?? text.len()
+        if open >= text.len() { break }
+        if !is_tag_at(text, open, "<pre") {
+            at = open + 4
+            continue
+        }
+        let pre_end = std.text.find_from(text, ">", open) ?? text.len()
+        if pre_end >= text.len() { break }
+        let code = std.text.skip_bytes(text, pre_end + 1, |c: u8| -> bool { is_blank_byte(c) })
+        if !is_tag_at(text, code, "<code") {
+            at = pre_end + 1
+            continue
+        }
+        let code_end = std.text.find_from(text, ">", code) ?? text.len()
+        if code_end >= text.len() { break }
+        let .Some(lang) = sample_lang(text[code..code_end]) else {
+            at = code_end + 1
+            continue
+        }
+        let body_end = std.text.find_from(text, "</code", code_end + 1) ?? text.len()
+        line += std.text.count(text[counted..open], "\n")
+        counted = open
+        out.push(Sample { line: line, lang: lang, marked: attribute(text[open..pre_end], "data-sample"), lines: sample_lines(shown_text(text[code_end + 1..body_end])) })
+        at = body_end
+    }
+    out
+}
+
+/// The language the fence line `line` (trimmed) opens a sample in: `.Some` for a fence whose
+/// info word is `blood` or `vein-template`.
+priv fn fence_lang(line: str) -> Option<SampleLang> {
+    if !line.starts_with("```") { return .None }
+    let info = line[3..line.len()].trim()
+    if info == "blood" { return .Some(.Blood) }
+    if info == "vein-template" { return .Some(.Template) }
+    .None
+}
+
+/// What the comment line `line` (trimmed) names as the source of the fence below it:
+/// `<!-- sample: <kind>:<where> -->`. `.None` for any other line.
+priv fn comment_source(line: str) -> Option<str> {
+    if !line.starts_with("<!-- sample:") || !line.ends_with("-->") || line.len() < 15 { return .None }
+    .Some(line[12..line.len() - 3].trim())
+}
+
+/// Every sample of the Markdown document `text`: each fenced block opened by a line of three
+/// backquotes and the word `blood` or `vein-template` (W4-26), in order. The sample's source is
+/// the comment line `<!-- sample: <kind>:<where> -->` directly above the fence; a comment with a
+/// line between it and the fence names nothing.
+///
+/// One pass. A fence ends at the next line that starts with three backquotes; one that never
+/// closes still shows its sample. Never traps.
+priv fn samples_in_markdown(text: str) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    let above = ""
+    let inside = false
+    let lang: Option<SampleLang> = .None
+    let opened: u64 = 0
+    let marked: Option<str> = .None
+    let body: Vec<str> = []
+    let number: u64 = 0
+    for raw in text.split("\n") {
+        number += 1
+        let line = raw.trim()
+        if inside {
+            if line.starts_with("```") {
+                if lang is .Some(l) {
+                    out.push(Sample { line: opened, lang: l, marked: std.mem.take(mut marked), lines: sample_lines(std.text.join(std.mem.take(mut body), "\n")) })
+                }
+                inside = false
+                above = ""
+            } else {
+                body.push(raw.clone())
+            }
+            continue
+        }
+        if line.starts_with("```") {
+            inside = true
+            lang = fence_lang(line)
+            opened = number
+            marked = comment_source(above)
+            body = []
+            continue
+        }
+        above = line
+    }
+    if inside {
+        if lang is .Some(l) {
+            out.push(Sample { line: opened, lang: l, marked: marked, lines: sample_lines(std.text.join(body, "\n")) })
+        }
+    }
+    out
+}
+
+/// Whether the sample line `line` is an elision: `// ...` or `<%# ... %>` and nothing else.
+priv fn is_elision(line: str) -> bool {
+    let t = line.trim()
+    t == BLOOD_ELISION || t == TEMPLATE_ELISION
+}
+
+/// How many lines of `part`, from its first, stand in `source` from line `at` on: each source
+/// line, without its trailing blanks, is the sample line with one indent in front, the same for
+/// the whole part, and a blank sample line is a blank source line.
+priv fn lines_matching(part: [str], source: [str], at: u64) -> u64 {
+    let indent: Option<str> = .None
+    let n: u64 = 0
+    for want in part {
+        let row = at.saturating_add(n)
+        if row >= source.len() { return n }
+        let got = std.text.trim_end(source[row])
+        if want.is_empty() {
+            if !got.is_empty() { return n }
+        } else if indent is .Some(lead) {
+            if got.len() != lead.len().saturating_add(want.len()) || !got.starts_with(lead) || !got.ends_with(want) { return n }
+        } else {
+            if got.len() < want.len() || !got.ends_with(want) { return n }
+            let lead = got[0..got.len() - want.len()].clone()
+            if indent_of(lead) != lead.len() { return n }
+            indent = .Some(lead)
+        }
+        n += 1
+    }
+    n
+}
+
+/// The slice rule (W4-27): whether the lines of `sample` are a slice of `source`.
+///
+/// The sample is cut into parts at its elision lines (`// ...`, `<%# ... %>`). Each part must
+/// stand in the source as a run of adjacent lines, the parts in order and without overlap; lines
+/// may be missing from the source's head and tail and where an elision stands, nowhere else. A
+/// part matches a run when each source line, less its trailing blanks, is the sample line behind
+/// one indent that is the same for the whole part (so a sample cut from an indented block
+/// matches with its common indent removed), and blank lines match blank lines.
+///
+/// `.None` when it is a slice. Otherwise the index in `sample` of the first line that differs:
+/// for the first part that stands nowhere after the part before it, the line after the longest
+/// run of its lines that does stand there. A sample with no line besides elisions answers 0.
+priv fn slice_mismatch(sample: [str], source: [str]) -> Option<u64> {
+    let from: u64 = 0
+    let start: u64 = 0
+    let parts: u64 = 0
+    let part: Vec<str> = []
+    let index: u64 = 0
+    for line in sample {
+        if is_elision(line) {
+            if !part.is_empty() {
+                let .Some(next) = part_end(part, source, from) else { return .Some(start + best_run(part, source, from)) }
+                from = next
+                parts += 1
+                part.clear()
+            }
+            start = index + 1
+        } else {
+            part.push(line.clone())
+        }
+        index += 1
+    }
+    if !part.is_empty() {
+        let .Some(_) = part_end(part, source, from) else { return .Some(start + best_run(part, source, from)) }
+        parts += 1
+    }
+    if parts == 0 { return .Some(0) }
+    .None
+}
+
+/// The source line after the first run at or after `from` where the whole of `part` stands;
+/// `.None` when it stands nowhere there.
+priv fn part_end(part: [str], source: [str], from: u64) -> Option<u64> {
+    let at = from
+    while at.saturating_add(part.len()) <= source.len() {
+        if lines_matching(part, source, at) == part.len() { return .Some(at + part.len()) }
+        at += 1
+    }
+    .None
+}
+
+/// The longest run of `part`'s first lines that stands in `source` at or after `from`.
+priv fn best_run(part: [str], source: [str], from: u64) -> u64 {
+    let best: u64 = 0
+    let at = from
+    while at < source.len() {
+        best = std.num.max(best, lines_matching(part, source, at))
+        at += 1
+    }
+    best
+}
+
+/// A fault of one sample, as the tests print it: the page, the sample's line on it, the
+/// sample's first line and what is wrong.
+priv fn fault_text(page: str, sample: Sample, detail: str) -> str {
+    let first = sample.lines.get_cloned(0) ?? ""
+    "$page:${sample.line}: the sample starting `$first`: $detail"
+}
+
+/// Holds `sample` to the lines of the source it names (`named`, as the page writes it): `.None`
+/// when it is a slice of `source`, otherwise the fault, naming the first sample line that
+/// differs. A sample of more than `MAX_SAMPLE_LINES` lines is a fault unread.
+priv fn sample_fault(page: str, sample: Sample, named: str, source: [str]) -> Option<str> {
+    if sample.lines.len() > MAX_SAMPLE_LINES {
+        return .Some(fault_text(page, sample, "has more than $MAX_SAMPLE_LINES lines"))
+    }
+    let .Some(at) = slice_mismatch(sample.lines, source) else { return .None }
+    let line = sample.lines.get_cloned(at) ?? ""
+    .Some(fault_text(page, sample, "line ${at + 1} is not in $named where the lines before it are: `$line`"))
+}
+
+/// The fault of a document of `bytes` bytes that is too large to read for samples
+/// (`MAX_PAGE_BYTES`); `.None` when it may be read.
+priv fn size_fault(page: str, bytes: u64) -> Option<str> {
+    if bytes <= MAX_PAGE_BYTES { return .None }
+    .Some("$page: more than $MAX_PAGE_BYTES bytes, so its samples were not read")
+}
+
+/// Every tag a text names in the recipe's way: the text between `tag: "` and the next `"`, for
+/// each `tag: "` in `text`, in order. One whose quote never closes on its line is not read.
+priv fn tags_named(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let from: u64 = 0
+        while from < line.len() {
+            let at = std.text.find_from(line, "tag: \"", from) ?? line.len()
+            if at >= line.len() { break }
+            let start = at + 6
+            let end = std.text.find_from(line, "\"", start) ?? line.len()
+            if end >= line.len() { break }
+            out.push(line[start..end].clone())
+            from = end + 1
+        }
+    }
+    out
+}
+
+/// What is wrong with the tags `text` (the file `file`) names, for Vein `version`: one fault for
+/// each `tag: "..."` that is not `v<version>`, and one when the text names no tag at all.
+priv fn version_faults(file: str, text: str, version: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tags = tags_named(text)
+    if tags.is_empty() { out.push("$file names no tag: \"v...\" at all") }
+    for tag in tags {
+        if tag != "v$version" { out.push("$file names tag $tag where this version's is v$version") }
+    }
+    out
+}
+
+/// Whether `line` is `vein ` followed by a version: digits and dots, at least one digit.
+priv fn is_about_line(line: str) -> bool {
+    if !line.starts_with("vein ") || line.len() < 6 { return false }
+    for i in 5..line.len() {
+        let b = line.byte(i)
+        if !(std.text.is_ascii_digit(b) || b == '.') { return false }
+    }
+    true
+}
+
+/// What the page `page` says `vein about` prints: the lines of its first code block whose first
+/// line is `vein <version>`, each with its markup and escapes removed. Empty when the page has
+/// no such block.
+priv fn about_lines(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for raw in page.split("\n") {
+        let line = shown_text(raw).trim()
+        if !inside && !is_about_line(line) { continue }
+        inside = true
+        out.push(line)
+        if raw.contains("</code") { break }
+    }
+    out
+}
+
+/// What the Markdown text `text` says `vein about` prints: the text between the backquotes after
+/// `` `vein about` prints ``. `.None` when it does not say.
+priv fn about_quoted(text: str) -> Option<str> {
+    let lead = "`vein about` prints `"
+    let at = std.text.find(text, lead) ?? text.len()
+    if at >= text.len() { return .None }
+    let start = at + lead.len()
+    let end = std.text.find_from(text, "`", start) ?? text.len()
+    if end >= text.len() { return .None }
+    .Some(text[start..end].clone())
+}
