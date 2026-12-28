@@ -17,11 +17,18 @@ namespace vein.richtext
 /// - Guarantee: every element of the output is in `policy()` or is one of the two figures. The
 ///   body is trusted for nothing: one edited by hand in the table to hold a `<script>`, or
 ///   Vein's own figure, comes out as `vein.dom.sanitize` writes it (no script, no `class`).
-/// - A reference is never written to the page. Neither is anything else a body puts on or inside
-///   a `vein-embed`.
+/// - No element `render` writes carries a reference: a `vein-embed` is never written, and a
+///   `ref` attribute is written on no element at all (`<p ref="R">` renders as `<p>`). Neither
+///   is anything else a body puts on or inside a `vein-embed`. (Text is text: a reference a
+///   writer typed between two tags is shown as the characters it is.)
 /// - It reads at most 64 blob rows (one statement for each of the first 64 different references
 ///   that verify), whatever the body holds, and never the blobs' bytes. When the database fails
 ///   while it reads, the body is shown without its embeds.
+/// - It writes at most 256 figures, each under 3 KiB, so the output is at most the body's size
+///   and 768 KiB more. `write` stores no body of more than 256 embed elements; a body that holds
+///   more (one edited by hand in the table) is shown without any of its embeds.
+/// - It does not ask whose a blob is: that an embed's file belongs to its content is kept by
+///   `write`, the only writer of the table.
 /// - `config.limits` is not used: a body `vein.dom` refuses at its default limits (which `write`
 ///   never stores) is written as text, as `vein.dom.sanitize` writes it.
 pub fn render(content: Content, config: Config = Config {}) -> html.Html needs { sql.Db, std.sys.Clock, vein.crypto.Keys } {
@@ -51,24 +58,96 @@ priv fn is_image(content_type: str) -> bool {
 }
 
 /// The content as plain text: the text of the body with one line break between block elements
-/// and `[F]` for an embed, `F` being the embedded blob's file name. An embed whose reference does
-/// not verify or whose blob is gone writes nothing. The file name is read from the blob's row,
-/// so it needs what `render` needs.
+/// and `[F]` for an embed, `F` being the embedded blob's file name with every C0 control byte
+/// (0x00 to 0x1F) and DEL (0x7F) written as one space, so a file's name can start no new line and
+/// send no escape sequence. An embed whose reference does not verify or whose blob is gone
+/// writes nothing. The file name is read from the blob's row, so it needs what `render` needs.
 ///
-/// The result is plain text, not markup (a file named `<b>.txt` gives `[<b>.txt]`): write it
-/// through normal escaping. It reads at most 64 blob rows, as `render` does, and is `""` for a
-/// body `vein.dom` refuses at its default limits.
+/// - The result is plain text, not markup (a file named `<b>.txt` gives `[<b>.txt]`): write it
+///   through normal escaping.
+/// - It is never `""` for a body `write` stores unless that body holds no text and no embed: the
+///   text it builds on the way is no longer than the body. It is `""` for a body `vein.dom`
+///   refuses at its default limits, which `write` never stores.
+/// - It reads at most 64 blob rows, as `render` does. A body of more than 256 embed elements
+///   (which `write` never stores) gives its text with no file name at all; so does a database
+///   that fails while it reads.
+/// - A file name is put in after the text is made, at a place kept for it by a random mark drawn
+///   for this call (`vein.crypto.token`), so text a writer typed is never taken for such a place.
 pub fn to_text(content: Content) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys } {
     // A refused body is no text at all: `sanitize_embeds` would hand it back escaped, and
     // `plain_text` would then give its markup out as if it were what the writer said.
     let .Ok(d) = try vein.dom.parse_fragment(content.body) else { return "" }
-    let found = (try embedded_among(references_in(d))).ok() ?? []
-    let pairs: Vec<(str, html.Html)> = []
-    for embed in found {
-        let name = embed.blob.filename.clone()
-        pairs.push((embed.reference.clone(), vein.html"[${name}]"))
+    let found: Vec<Embedded> = if embed_elements(d) > MAX_EMBED_ELEMENTS {
+        []
+    } else {
+        (try embedded_among(verified_among(references_in(d)))).ok() ?? []
     }
-    // The name is escaped by the gate here and decoded again by `plain_text`, so it arrives as
-    // the text it is and can open no element on the way.
-    vein.dom.plain_text(vein.dom.sanitize_embeds(content.body, policy(), EMBED_TAG, EMBED_ATTR, pairs).as_str())
+    if found.is_empty() {
+        return vein.dom.plain_text(vein.dom.sanitize_embeds(content.body, policy(), EMBED_TAG, EMBED_ATTR, []).as_str())
+    }
+    // Each embed is first written as a short place (the mark, the embed's number, `;`), shorter
+    // than the embed element it stands for, so the text handed to `plain_text` is never longer
+    // than the body and is never refused for its size. A name written there directly could be:
+    // escaped, 256 names of 255 bytes add hundreds of kilobytes to a body already at the limit.
+    let mark = vein.crypto.token()
+    let pairs: Vec<(str, html.Html)> = []
+    let number: u64 = 0
+    for embed in found {
+        let place = "$mark$number;"
+        pairs.push((embed.reference.clone(), vein.html"${place}"))
+        number += 1
+    }
+    let text = vein.dom.plain_text(vein.dom.sanitize_embeds(content.body, policy(), EMBED_TAG, EMBED_ATTR, pairs).as_str())
+    with_names(text, mark, found)
+}
+
+/// `text` with each place `<mark><number>;` written as `[F]`, `F` being the shown name of the
+/// embed of that number. One pass over the text.
+priv fn with_names(text: str, mark: str, found: Vec<Embedded>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for part in text.split(mark) {
+        if first {
+            first = false
+            out.push_str(part)
+            continue
+        }
+        // After a mark: at most three digits (there are at most 64 embeds), then `;`.
+        let number: u64 = 0
+        let at: u64 = 0
+        while at < part.len() && at < 3 && part.byte(at) >= '0' && part.byte(at) <= '9' {
+            // Three digits at most, so 999 at most; the saturating forms keep it checked.
+            number = std.u64.saturating_add(std.u64.saturating_mul(number, 10), (part.byte(at) - '0').to_u64())
+            at += 1
+        }
+        let whole = at > 0 && at < part.len() && part.byte(at) == ';'
+        if whole && found.get_view(number) is .Some(embed) {
+            out.push_byte('[')
+            out.push_str(shown_name(embed.blob.filename))
+            out.push_byte(']')
+            // `at` is below `part.len()` here, so what follows the `;` starts inside the part.
+            let rest = std.u64.saturating_add(at, 1)
+            out.push_str_range(part, rest, std.u64.saturating_sub(part.len(), rest))
+        } else {
+            // Not a place this call made (the mark is random, so this does not happen): the text
+            // is kept and nothing is put in.
+            out.push_str(part)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A file's name as `to_text` writes it: every C0 control byte and DEL is one space. Only ASCII
+/// bytes are replaced, by an ASCII byte, so the text stays UTF-8.
+priv fn shown_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..name.len() {
+        let b = name.byte(k)
+        if b < 0x20 || b == 0x7F {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
 }

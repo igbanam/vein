@@ -307,13 +307,202 @@ test "a render sends no statement for references that do not verify" {
     assert statements_for(repeated(tag_for("v1.AAAA.AAAA"), 1_000)) == 0
 }
 
-test "a render sends one statement for a reference repeated a thousand times" {
+test "a render sends one statement for a reference repeated two hundred times" {
     let tag = provide { vein.crypto.Keys.Fixed } { tag_for(signed_as_embed("7")) }
-    assert statements_for(repeated(tag, 1_000)) == 1
+    assert statements_for(repeated(tag, 200)) == 1
 }
 
-test "a render sends at most sixty-four statements, whatever the body holds" {
-    assert statements_for(verified_tags(500)) == 64
+test "a render sends at most sixty-four statements for a body of two hundred files" {
+    assert statements_for(verified_tags(200)) == 64
+}
+
+test "a render sends no statement for a body of more than two hundred and fifty-six embed elements" {
+    let tag = provide { vein.crypto.Keys.Fixed } { tag_for(signed_as_embed("7")) }
+    assert statements_for(repeated(tag, 257)) == 0
+    assert statements_for(verified_tags(500)) == 0
+}
+
+// The element cap at render (ruling L-embed-cap): `write` stores no body of more than 256 embed
+// elements, and a body edited by hand to hold more renders none of them.
+
+test "a hand-edited body of a thousand embeds of one file renders at most two hundred and fifty-six figures" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let _ = write("posts", 1, "body", embed_tag(blob))?
+        let _ = sql"UPDATE vein_rich_texts SET body = ${repeated(embed_tag(blob), 1_000)}".exec()?
+        let .Some(edited) = read("posts", 1, "body")? else { fail Error.NotFound }
+        let out = render(edited).into_str()
+        assert times_in(out, "<figure") <= 256
+        // Over the cap none is written: the page holds no figure at all.
+        assert out == ""
+    }
+}
+
+test "a hand-edited body of two hundred and fifty-seven embeds renders none and two hundred and fifty-six render all" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert times_in(render(content_of(repeated(embed_tag(blob), 256))).into_str(), "<figure class=\"embed\">") == 256
+        assert times_in(render(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}")).into_str(), "<figure") == 0
+        assert render(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}")).as_str() == "<p>a</p>"
+    }
+}
+
+/// The longest figure `render` can write: 3,072 bytes. A file name keeps at most 255 bytes; in
+/// `alt` each is at most 6 bytes (`&quot;`), in the path at most 3 (`%22`); a token is under 128
+/// bytes; the markup around them is 59. 255 * 6 + 255 * 3 + 128 + 59 = 2,482.
+priv const FIGURE_BOUND: u64 = 3_072
+
+test "the render of a body at the element cap with a file named in 255 quotes is under 256 figures of 3,072 bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image(repeated("\"", 255))?
+        let content = write("posts", 1, "body", repeated(embed_tag(blob), 256))?
+        let out = render(content).into_str()
+        assert times_in(out, "<figure class=\"embed\">") == 256
+        assert out.len() <= 256 * FIGURE_BOUND
+        // Exactly 256 times the one figure, which is itself under the bound.
+        let one = render(content_of(embed_tag(blob))).into_str()
+        assert one.len() <= FIGURE_BOUND
+        assert out.len() == 256 * one.len()
+    }
+}
+
+test "the render of a full body is under the body and 256 figures of 3,072 bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file(repeated("&", 255))?
+        let tags = repeated(embed_tag(blob), 256)
+        // Text up to the 4 MiB limit, then the embeds.
+        let markup = "${repeated("x", 4_194_304 - tags.len())}$tags"
+        let content = write("posts", 1, "body", markup)?
+        assert content.body.len() == 4_194_304
+        let out = render(content).into_str()
+        assert times_in(out, "<figure class=\"embed\">") == 256
+        assert out.len() <= 4_194_304 + 256 * FIGURE_BOUND
+    }
+}
+
+test "to_text of a body at the element cap with a file named in 255 quotes is not empty" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let name = repeated("\"", 255)
+        let blob = image(name)?
+        let content = write("posts", 1, "body", repeated(embed_tag(blob), 256))?
+        assert to_text(content) == repeated("[$name]", 256)
+    }
+}
+
+test "to_text of a full body with 256 embeds of a long-named file is not empty" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let name = repeated("&", 255)
+        let blob = text_file(name)?
+        let tags = repeated(embed_tag(blob), 256)
+        let content = write("posts", 1, "body", "${repeated("x", 4_194_304 - tags.len())}$tags")?
+        let text = to_text(content)
+        assert text.len() == 4_194_304 - tags.len() + 256 * 257
+        assert text.ends_with("[$name]")
+    }
+}
+
+test "to_text of a hand-edited body of more than 256 embed elements writes the text and no file name" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert to_text(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}<p>b</p>")) == "a\nb"
+    }
+}
+
+test "to_text writes a control character of a file name as a space" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("x]\r\nBcc: a@b\u{1b}[2Jy\u{7f}\tz.txt")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}")?
+        assert to_text(content) == "a\n[x]  Bcc: a@b [2Jy  z.txt]"
+    }
+}
+
+test "the name to_text writes holds no C0 control byte and no DEL" {
+    let all = std.bytes.Bytes.new()
+    for b in 0u64..128 {
+        all.push_byte(b.to_u8())
+    }
+    let shown = shown_name(all.into_str_lossy())
+    assert shown.len() == 128
+    for k in 0..shown.len() {
+        let c = shown.byte(k)
+        assert c >= 0x20 && c != 0x7F
+    }
+    assert shown_name("a\u{0}b") == "a b"
+    assert shown_name("naïve.txt") == "naïve.txt"
+}
+
+test "text a writer types that looks like a place kept for a file name stays as typed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>0; [0] 1;</p>${embed_tag(blob)}<p>0;</p>")?
+        assert to_text(content) == "0; [0] 1;\n[cover.png]\n0;"
+    }
+}
+
+// The reference attribute (ruling L-ref-attr).
+
+test "a ref on another element is neither stored nor rendered" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let reference = embed_ref(blob)
+        let content = write("posts", 1, "body", "<p ref=\"$reference\">x</p><a href=\"/y\" ref=\"$reference\">z</a>")?
+        assert content.body == "<p>x</p><a href=\"/y\">z</a>"
+        assert embedded_ids(content.id)?.len() == 0
+        let edited = content_of("<p ref=\"$reference\">x</p>${embed_tag(blob)}")
+        let page = render(edited).into_str()
+        assert !page.contains(reference)
+        assert page == "<p>x</p>${image_figure(blob, hour())}"
+        assert to_text(edited) == "x\n[cover.png]"
+    }
+}
+
+/// How many elements of `markup` carry a `ref` attribute or are a `vein-embed`.
+priv fn reference_holders(markup: str) -> u64 {
+    let .Ok(d) = try vein.dom.parse_fragment(markup, vein.dom.Limits { max_bytes: std.u64.MAX }) else { return 1 }
+    let with_ref = (try d.select("[ref]")).ok() ?? []
+    let embeds = (try d.select("vein-embed")).ok() ?? []
+    with_ref.len() + embeds.len()
+}
+
+test "property: no element render writes carries a ref, whatever the body holds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let file = text_file("notes.txt")?
+        let tags: Vec<str> = [embed_tag(picture), embed_tag(file), "<p ref=\"${embed_ref(picture)}\">", "<b ref='${embed_ref(file)}'>"]
+        let reached: u64 = 0
+        for i in 0u64..1_000 {
+            let t = std.tape.fresh(0x4343_0000 + i)
+            let body = body_draw(mut t, tags)
+            if reference_holders(body) > 0 {
+                reached += 1
+            }
+            let out = render(content_of(body)).into_str()
+            assert (body.clone(), reference_holders(out)) == (body.clone(), 0)
+        }
+        // The draws do put references on elements.
+        assert reached > 300
+    }
+}
+
+test "a reference a writer types as text is text on the page, not an attribute" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let reference = embed_ref(image("cover.png")?)
+        let page = render(content_of("<p>$reference</p>")).into_str()
+        assert page == "<p>$reference</p>"
+        assert reference_holders(page) == 0
+    }
 }
 
 test "a render writes nothing" {
