@@ -1,0 +1,714 @@
+namespace vein_accept
+
+// Performing the later steps (`more_steps.blood`): the PostgreSQL server's databases and rows,
+// a server exercised with relay posts, forms and a broadcast, and a worker read until its log
+// says what it did. The server's URL holds a password: it reaches nothing but `sql.pg` in this
+// process and the app's `.env` (mode 0600); no title, message or child argument holds it. The
+// relay's password is read from the app's own `credentials fetch` into this process's memory
+// and sent in the request's `Authorization` header only.
+
+/// The services a later step needs.
+pub bundle LiveServices = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Dns,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+}
+
+/// How long a worker step waits for its log: three minutes (a scheduled task waits for the next
+/// minute, then the worker polls).
+priv const WORKER_BUDGET_NS: u64 = 180_000_000_000
+
+/// How long a broadcast may take to arrive on the open stream: 15 seconds (a quiet stream is
+/// read once a second).
+priv const BROADCAST_BUDGET_NS: u64 = 15_000_000_000
+
+/// The longest relay password read: 1 KiB.
+priv const MOST_PASSWORD_BYTES: u64 = 1024
+
+/// The keys of the two stored files `Fixture.OrphanFiles` writes (28 characters of `[a-z0-9]`,
+/// as `vein.storage.Blobs.Disk` names a file; no bytes are written for them).
+priv const OLD_FILE_KEY: str = "veinacceptoldfile00000000001"
+priv const YOUNG_FILE_KEY: str = "veinacceptyoungfile000000001"
+
+/// The digests of the two sessions `Fixture.Sessions` writes.
+priv const OLD_SESSION_DIGEST: str = "vein-accept-old-session"
+priv const LIVE_SESSION_DIGEST: str = "vein-accept-live-session"
+
+/// Nanoseconds in a day.
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+/// The run of a later step for real; `url` is `--postgres-url`'s.
+priv fn perform_more(step: Step, url: Option<std.Redacted<str>>) -> Outcome needs { LiveServices } {
+    let no_server = Outcome { passed: false, output: "no --postgres-url" }
+    match step.action {
+        .Blocked { why } => Outcome { passed: false, output: "blocked: $why" },
+        .CreateDatabase { name } => if url is .Some(u) { create_database(u, name) } else { no_server },
+        .WriteEnv { app_dir, database } => if url is .Some(u) { write_env(app_dir, u, database) } else { no_server },
+        .VeinUntil { vein, cwd, args, store, until, most } => vein_until(vein, cwd, args, store, until, most),
+        .AppFails { app_dir, app, args, expect } => app_fails(app_dir, app, args, expect),
+        .Live { app_dir, app, prepare, checks } => live_run(app_dir, app, prepare, checks, url),
+        .Worker { app_dir, app, schedule, until } => worker_run(app_dir, app, schedule, until),
+        .SqlFixture { database, fixture } => if url is .Some(u) { sql_fixture(u, database, fixture) } else { no_server },
+        .SqlCount { database, count, expect } => if url is .Some(u) { sql_count(u, database, count, expect) } else { no_server },
+        _ => Outcome { passed: false, output: "not a later step" },
+    }
+}
+
+/// `url` with its path naming the database `database` (its query kept): the part after the
+/// first `/` that follows `://` and the authority, up to `?`, is replaced; `url` unchanged when it
+/// has no `://`. Never fails: the URL is the user's own.
+priv fn url_naming(url: str, database: str) -> str {
+    let .Ok(scheme) = try url.find("://") else { return url.clone() }
+    let start = scheme + 3
+    let end_authority = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' {
+            end_authority = i
+            break
+        }
+    }
+    let head = std.text.get_view(url, 0, end_authority) ?? ""
+    let query_at = match try std.text.find_from(url, "?", end_authority) {
+        .Ok(q) => q,
+        .Err(_) => url.len(),
+    }
+    let query = std.text.get_view(url, query_at, url.len()) ?? ""
+    "$head/$database$query"
+}
+
+/// The URL of the database `database` on the server `url`, redacted.
+priv fn database_url(url: std.Redacted<str>, database: str) -> std.Redacted<str> {
+    let raw: str = url.expose().to_owned()
+    std.Redacted.new(url_naming(raw, database).clone())
+}
+
+/// Runs `statement` on the server's own database (the one `url` names), outside a transaction.
+priv fn admin_exec(url: std.Redacted<str>, statement: sql.Query) -> Option<str> needs { LiveServices } {
+    let pool = sql.pg.Pool.open_url(url.expose()) catch {
+        e => return .Some("could not open a pool on the server: $e")
+    }
+    defer sql.pg.Pool.close(move pool)
+    let done = try {
+        provide { sql.pg.Pooled(pool) } { let _ = statement.exec()? }
+    }
+    if done is .Err(e) {
+        return .Some(server_failure(pool, e))
+    }
+    .None
+}
+
+/// `e` and the server's SQLSTATE on `pool`, if it gave one; never the URL.
+priv fn server_failure(pool: sql.pg.Pool, e: sql.Error) -> str {
+    match sql.pg.Pool.last_server_error(pool) {
+        .Some(s) => "$e (SQLSTATE ${printable(s.code)}: ${printable(s.message)})",
+        .None => "$e",
+    }
+}
+
+/// `CREATE DATABASE name`, after dropping one of that name an earlier run left.
+priv fn create_database(url: std.Redacted<str>, name: str) -> Outcome needs { LiveServices } {
+    let id = sql.ident(name)
+    if admin_exec(url, sql"DROP DATABASE IF EXISTS $id WITH (FORCE)") is .Some(why) {
+        return Outcome { passed: false, output: "DROP DATABASE IF EXISTS $name: $why" }
+    }
+    if admin_exec(url, sql"CREATE DATABASE $id") is .Some(why) {
+        return Outcome { passed: false, output: "CREATE DATABASE $name: $why" }
+    }
+    Outcome { passed: true, output: "created the database $name" }
+}
+
+/// Drops the database `name` (with `FORCE`, so open connections do not hold it); what was done.
+priv fn drop_database(url: std.Redacted<str>, name: str) -> Outcome needs { LiveServices } {
+    let id = sql.ident(name)
+    match admin_exec(url, sql"DROP DATABASE IF EXISTS $id WITH (FORCE)") {
+        .Some(why) => Outcome { passed: false, output: "DROP DATABASE $name: $why" },
+        .None => Outcome { passed: true, output: "dropped the database $name" },
+    }
+}
+
+/// The `.env` line naming the database at `url`.
+priv fn env_text(url: std.Redacted<str>) -> std.Redacted<str> {
+    std.Redacted.new("DATABASE__URL=${url.expose()}\n")
+}
+
+/// Writes `app_dir/.env` with mode 0600, replacing it whole: `DATABASE__URL` for the database
+/// `database` on the server `url`.
+priv fn write_env(app_dir: str, url: std.Redacted<str>, database: str) -> Outcome needs { std.sys.Fs } {
+    let path = std.path.join(app_dir, ".env")
+    let text = env_text(database_url(url, database))
+    let written = try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text.expose()))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    }
+    if written is .Err(std.sys.IoError { kind, .. }) {
+        return Outcome { passed: false, output: "could not write $path: ${kind.message()}" }
+    }
+    Outcome { passed: true, output: "wrote $path (mode 0600) for the database $database" }
+}
+
+/// `vein ARGS...` until its output holds `until`, at most `most` times; fails on a run that fails.
+priv fn vein_until(vein: str, cwd: str, args: Vec<str>, store: str, until: str, most: u64) -> Outcome needs { std.sys.Env, std.sys.Process } {
+    let lines: Vec<str> = []
+    for n in 0..most {
+        let out = run_child(vein, args, cwd, false, store)
+        lines.push(out.output.trim().clone())
+        if !out.passed {
+            return Outcome { passed: false, output: std.text.join(lines, "\n") }
+        }
+        if out.output.contains(until) {
+            lines.push("(${n + 1} runs)")
+            return Outcome { passed: true, output: std.text.join(lines, "\n") }
+        }
+    }
+    lines.push("(stopped after $most runs without `$until`)")
+    Outcome { passed: false, output: std.text.join(lines, "\n") }
+}
+
+/// Runs `APP_DIR/APP ARGS...` in `APP_DIR`; passes when it ends with a status other than 0 and
+/// its standard error holds `expect`. The output is its standard error.
+priv fn app_fails(app_dir: str, app: str, args: Vec<str>, expect: str) -> Outcome needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(std.path.join(app_dir, app))
+    cmd.args = args.clone()
+    cmd.cwd = app_dir.clone()
+    cmd.env = .Some(child_environment(false, .None))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = STEP_BUDGET_NS
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else { return Outcome { passed: false, output: "$app could not run" } }
+    let text = output.stderr.clone()
+    if output.timed_out {
+        text.push("\n(stopped after ${STEP_BUDGET_NS / NS_PER_SECOND} s)")
+        return Outcome { passed: false, output: text }
+    }
+    if exited_zero(output.status) {
+        text.push("\n(ended with exit status 0, expected a failure)")
+        return Outcome { passed: false, output: text }
+    }
+    if !text.contains(expect) {
+        text.push("\n(the message does not say `$expect`)")
+        return Outcome { passed: false, output: text }
+    }
+    text.push("(ended with ${exit_text(output.status)})")
+    Outcome { passed: true, output: text }
+}
+
+/// The relay password the app's own `credentials fetch mailbox.ingress_password` prints, read
+/// into this process's memory only; `.None` when it cannot be had. Its output is never kept.
+priv fn relay_password(app_dir: str, app: str) -> Option<std.Redacted<str>> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(std.path.join(app_dir, app))
+    cmd.args = ["credentials", "fetch", "mailbox.ingress_password"]
+    cmd.cwd = app_dir.clone()
+    cmd.env = .Some(child_environment(false, .None))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60_000_000_000
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else { return .None }
+    if !exited_zero(output.status) { return .None }
+    let password = output.stdout.trim()
+    if password.is_empty() || password.len() > MOST_PASSWORD_BYTES { return .None }
+    .Some(std.Redacted.new(password.clone()))
+}
+
+/// The relay request for `RELAY_MESSAGE` with `password` (user `relay`), redacted: it holds the
+/// password, base64 in its `Authorization` header.
+priv fn relay_request(password: std.Redacted<str>) -> std.Redacted<str> {
+    let credentials = std.enc.base64_str(std.bytes.of_str("relay:${password.expose()}"), .Standard)
+    std.Redacted.new("POST /vein/mailbox/relay HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: message/rfc822\r\nContent-Length: ${RELAY_MESSAGE.len()}\r\nAuthorization: Basic $credentials\r\nConnection: close\r\n\r\n$RELAY_MESSAGE")
+}
+
+/// Sends `request` to `127.0.0.1:port` and reads the whole response (at most `MAX_KEPT` bytes)
+/// until the server closes the connection or `REQUEST_BUDGET_NS` passes.
+priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(REQUEST_BUDGET_NS)
+    let fd = connect_local(port)?
+    let got = try {
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let into = std.bytes.Bytes.new()
+        read_until(fd, mut into, deadline, "")?
+        into.to_str() ?? ""
+    }
+    std.sys.Net.close(move fd) ?? ()
+    got?
+}
+
+/// A connection to `127.0.0.1:port`.
+priv fn connect_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: port }
+    std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: (REQUEST_BUDGET_NS / NS_PER_SECOND).to_i64(), nsec: 0 }))?
+}
+
+/// Reads from `fd` (non-blocking) into `into` until the peer closes it, `into` holds `mark`
+/// (when not empty), `MAX_KEPT` bytes have come, or `deadline` passes (`TimedOut`; with a `mark`
+/// the reading only stops).
+priv fn read_until(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64, mark: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if into.len() >= MAX_KEPT { return }
+        if !mark.is_empty() && (into.to_str() ?? "").contains(mark) { return }
+        let read = try { std.sys.Net.recv_upto(fd, mut into, MAX_KEPT - into.len())? }
+        match read {
+            .Ok(0) => return,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= deadline {
+                    if !mark.is_empty() { return }
+                    fail std.sys.IoError { kind: .TimedOut, path: "" }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS.to_i64() })
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// The `name=value` parts of every `Set-Cookie` line of a response's head, joined with `; `.
+priv fn cookies_of(response: str) -> str {
+    let head = response.split("\r\n\r\n").get_cloned(0) ?? ""
+    let out: Vec<str> = []
+    for line in head.split("\r\n") {
+        if !std.text.ascii_lower_str(line).starts_with("set-cookie:") { continue }
+        let value = (std.text.get_view(line, 11, line.len()) ?? "").trim()
+        let pair = value.split(";").get_cloned(0) ?? ""
+        if !pair.is_empty() { out.push(pair.clone()) }
+    }
+    std.text.join(out, "; ")
+}
+
+/// The `value` of the first `authenticity_token` input in `body`: printable ASCII, at most 512
+/// bytes; `.None` when there is none.
+priv fn token_of(body: str) -> Option<str> {
+    let after = body.split("name=\"authenticity_token\" value=\"")
+    let rest = after.get_cloned(1) ?? ""
+    if after.len() < 2 { return .None }
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '"' { return .Some(out.into_str_lossy()) }
+        if b < 0x21 || b >= 0x7f || out.len() >= 512 { return .None }
+        out.push_byte(b)
+    }
+    .None
+}
+
+/// `text` percent-encoded for a form body: letters, digits and `-._~` as they are, every other
+/// byte `%XX`.
+priv fn form_encoded(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0f).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The form body: the token first, then `fields`, each `name=value` form-encoded.
+priv fn form_body(token: str, fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = ["authenticity_token=${form_encoded(token)}"]
+    for f in fields {
+        parts.push("${form_encoded(f.0)}=${form_encoded(f.1)}")
+    }
+    std.text.join(parts, "&")
+}
+
+/// A `GET path` request carrying `cookie` (none when empty).
+priv fn get_with_cookie(path: str, cookie: str) -> str {
+    let line = if cookie.is_empty() { "" } else { "Cookie: $cookie\r\n" }
+    "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\n${line}Connection: close\r\n\r\n"
+}
+
+/// A form `POST path` request with `body` and `cookie`.
+priv fn post_form(path: str, body: str, cookie: str) -> str {
+    let line = if cookie.is_empty() { "" } else { "Cookie: $cookie\r\n" }
+    "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.len()}\r\n${line}Connection: close\r\n\r\n$body"
+}
+
+/// The `Live` step: starts the server (with `--prepare` when `prepare`), waits for its
+/// `listening` record, runs each check in order, then sends `SIGTERM` and expects exit status 0.
+priv fn live_run(app_dir: str, app: str, prepare: bool, checks: Vec<Check>, url: Option<std.Redacted<str>>) -> Outcome needs { LiveServices } {
+    let needs_relay = false
+    for c in checks {
+        if c is .Relay { needs_relay = true }
+    }
+    let password: Option<std.Redacted<str>> = if needs_relay { relay_password(app_dir, app) } else { .None }
+    if needs_relay && password.is_none() {
+        return Outcome { passed: false, output: "`$app credentials fetch mailbox.ingress_password` gave no password" }
+    }
+    let cmd = std.sys.command(std.path.join(app_dir, app))
+    let args: Vec<str> = ["serve"]
+    if prepare { args.push("--prepare") }
+    for a in ["--addr", "127.0.0.1", "--port", "0"] { args.push(a.clone()) }
+    cmd.args = args
+    cmd.cwd = app_dir.clone()
+    cmd.env = .Some(child_environment(false, .None))
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "$app serve could not start: ${kind.message()}" }
+    }
+    let log = std.bytes.Bytes.new()
+    let report: Vec<str> = []
+    let problem = run_checks(mut child, mut log, checks, password, url, mut report)
+    if problem is .Some(p) {
+        child.abort()
+        report.push(p)
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    stop_child(move child, mut log, app, mut report)
+}
+
+/// Sends `SIGTERM` to `child`, waits `STOP_BUDGET_NS` for exit status 0 and keeps the rest of its
+/// log; the outcome with `report` and the log.
+priv fn stop_child(move child: std.sys.IoChild, mut log: std.bytes.Bytes, app: str, mut report: Vec<str>) -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let pid = child.pid().to_u64()
+    let started = std.sys.Clock.now()
+    let signalled = try { std.sys.Process.kill(pid, std.os.SIGTERM)? }
+    if signalled is .Err(_) {
+        child.abort()
+        report.push("SIGTERM could not be sent")
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    let waited = try { child.wait_within(STOP_BUDGET_NS)? }
+    let exit = match waited {
+        .Ok(.Some(e)) => e,
+        _ => {
+            child.abort()
+            report.push("$app did not exit within ${STOP_BUDGET_NS / NS_PER_SECOND} s of SIGTERM and was killed")
+            return Outcome { passed: false, output: with_log(report, log) }
+        },
+    }
+    let rest = try { child.close()? }
+    if rest is .Ok(output) {
+        push_kept(mut log, output.stderr)
+    }
+    let took = duration_text(std.sys.Clock.now().saturating_sub(started))
+    if !exited_zero(exit) {
+        report.push("$app ended with ${exit_text(exit)} after SIGTERM, expected exit status 0")
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    report.push("SIGTERM: exit status 0 after $took")
+    Outcome { passed: true, output: with_log(report, log) }
+}
+
+/// Waits for the port, then runs each check; a line per check goes to `report`. Answers the
+/// first problem, or `.None`.
+priv fn run_checks(mut child: std.sys.IoChild, mut log: std.bytes.Bytes, checks: Vec<Check>, password: Option<std.Redacted<str>>, url: Option<std.Redacted<str>>, mut report: Vec<str>) -> Option<str> needs { LiveServices } {
+    let .Some(port) = await_port(mut child, mut log) else {
+        return .Some("no `vein.web.serve` `listening` record with a port within ${START_BUDGET_NS / NS_PER_SECOND} s")
+    }
+    report.push("listening on 127.0.0.1:$port")
+    let previous = ""
+    for c in checks {
+        drain_stderr(mut child, mut log)
+        let started = std.sys.Clock.now()
+        let answer: Result<str, str> = match c {
+            .Get(p) => get_check(port, p, previous),
+            .Relay => relay_check(port, password),
+            .Broadcast { database } => broadcast_check(port, previous, database, url),
+            .Form { page, action, fields } => form_check(port, page, action, fields),
+            .Logged { text } => {
+                drain_stderr(mut child, mut log)
+                if (log.to_str() ?? "").contains(text) { .Ok("") } else { .Err("the server's log does not say `$text`") }
+            },
+        }
+        match answer {
+            .Ok(text) => {
+                report.push("${check_title(c)}: ok (${duration_text(std.sys.Clock.now().saturating_sub(started))})")
+                if c is .Get(_) { previous = text.clone() }
+            },
+            .Err(why) => return .Some(why),
+        }
+    }
+    .None
+}
+
+/// A `GET` probe (with `src_of`, its target is read from `previous`); the response, or why not.
+priv fn get_check(port: u16, p: Probe, previous: str) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let target = p.path.clone()
+    if !p.src_of.is_empty() {
+        let .Some(found) = src_of(response_body(previous), p.src_of) else {
+            return .Err("the previous response holds no `<${p.src_of}` with a path in its `src`")
+        }
+        target = found
+    }
+    let response = try { fetch(port, target, p.head_only)? }
+    let .Ok(text) = response else { return .Err("GET ${p.path} failed") }
+    if probe_failure(p, text) is .Some(why) {
+        return .Err("$why; ${response_head(text)}")
+    }
+    .Ok(text)
+}
+
+/// The relay check: `relay_request` answered 204.
+priv fn relay_check(port: u16, password: Option<std.Redacted<str>>) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let .Some(p) = password else { return .Err("no relay password") }
+    let request = relay_request(p)
+    let response = try { exchange(port, request.expose())? }
+    let .Ok(text) = response else { return .Err("POST /vein/mailbox/relay failed") }
+    if response_status(text) != .Some(204) {
+        return .Err("POST /vein/mailbox/relay: ${response_head(text)}, expected 204")
+    }
+    .Ok("")
+}
+
+/// The form check: the page's token and cookie, then the post: a redirect.
+priv fn form_check(port: u16, page: str, action: str, fields: Vec<(str, str)>) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let got = try { exchange(port, get_with_cookie(page, ""))? }
+    let .Ok(form) = got else { return .Err("GET $page failed") }
+    if response_status(form) != .Some(200) { return .Err("GET $page: ${response_head(form)}") }
+    let .Some(token) = token_of(response_body(form)) else { return .Err("GET $page: no authenticity_token in its form") }
+    let cookie = cookies_of(form)
+    let posted = try { exchange(port, post_form(action, form_body(token, fields), cookie))? }
+    let .Ok(answer) = posted else { return .Err("POST $action failed") }
+    let status = response_status(answer) ?? 0
+    if status < 300 || status > 399 {
+        return .Err("POST $action: ${response_head(answer)}, expected a redirect")
+    }
+    .Ok("")
+}
+
+/// The broadcast check: the signed stream of `previous`'s `<turbo-stream-source>` opened, its
+/// head read (200, an event stream), `BROADCAST_MARK` published on `posts` through
+/// `vein.cable.pg.PubSub` over the app's database `database`, then read on the stream.
+priv fn broadcast_check(port: u16, previous: str, database: str, url: Option<std.Redacted<str>>) -> Result<str, str> needs { LiveServices } {
+    let .Some(server) = url else { return .Err("no --postgres-url") }
+    let .Some(path) = src_of(response_body(previous), "turbo-stream-source") else {
+        return .Err("the previous response holds no `<turbo-stream-source` with a path in its `src`")
+    }
+    let opened = try { connect_local(port)? }
+    let .Ok(fd) = opened else { return .Err("could not connect for the stream") }
+    let result = stream_and_publish(fd, path, database_url(server, database))
+    std.sys.Net.close(move fd) ?? ()
+    result
+}
+
+/// See `broadcast_check`: on the open connection `fd`.
+priv fn stream_and_publish(fd: std.os.Fd, path: str, url: std.Redacted<str>) -> Result<str, str> needs { LiveServices } {
+    let into = std.bytes.Bytes.new()
+    let head = try {
+        std.sys.Net.send(fd, std.bytes.of_str(request_text(path)))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        read_until(fd, mut into, std.sys.Clock.now().saturating_add(REQUEST_BUDGET_NS), "\r\n\r\n")?
+    }
+    if head is .Err(_) { return .Err("the stream did not answer") }
+    let text = into.to_str() ?? ""
+    if response_status(text) != .Some(200) || !has_head_line(text, "content-type: text/event-stream") {
+        return .Err("the stream answered ${response_head(text)}")
+    }
+    if publish_mark(url) is .Some(why) { return .Err("the broadcast was not published: $why") }
+    let read = try { read_until(fd, mut into, std.sys.Clock.now().saturating_add(BROADCAST_BUDGET_NS), BROADCAST_MARK)? }
+    if read is .Err(_) { return .Err("the stream failed while waiting for the broadcast") }
+    if !(into.to_str() ?? "").contains(BROADCAST_MARK) {
+        return .Err("the broadcast did not arrive within ${BROADCAST_BUDGET_NS / NS_PER_SECOND} s")
+    }
+    .Ok("")
+}
+
+/// Publishes `BROADCAST_MARK` on the topic `posts` through `vein.cable.pg.PubSub` on the
+/// database at `url`, as another process of the app would; why not, or `.None`.
+priv fn publish_mark(url: std.Redacted<str>) -> Option<str> needs { LiveServices } {
+    let pool = sql.pg.Pool.open_url(url.expose()) catch { e => return .Some("$e") }
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = sql.pg.Pool.open_url(url.expose()) catch { e => return .Some("$e") }
+    defer sql.pg.Pool.close(move cable_pool)
+    let sent = try {
+        provide { std.Log.Null, sql.pg.Pooled(pool) } {
+            provide { vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool) } {
+                vein.cable.PubSub.publish("posts", std.bytes.of_str("<p>$BROADCAST_MARK</p>"))?
+            }
+        }
+    }
+    if sent is .Err(_) { return .Some("vein.cable.PubSub.publish failed") }
+    .None
+}
+
+/// The `Worker` step: `APP jobs work` (and `APP jobs schedule` when `schedule`) until, for each
+/// entry of `until`, a line of the worker's log holds all its words, within `WORKER_BUDGET_NS`;
+/// then `SIGTERM` to both, each to exit with status 0.
+priv fn worker_run(app_dir: str, app: str, schedule: bool, until: Vec<Vec<str>>) -> Outcome needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let worker = match spawn_app(app_dir, app, ["jobs", "work"]) {
+        .Ok(c) => c,
+        .Err(why) => return Outcome { passed: false, output: why },
+    }
+    let log = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now().saturating_add(WORKER_BUDGET_NS)
+    if !schedule {
+        let found = false
+        while !found && std.sys.Clock.now() < deadline {
+            found = worker_said(mut worker, mut log, until)
+        }
+        return worker_end(move worker, mut log, app, found)
+    }
+    let scheduler = match spawn_app(app_dir, app, ["jobs", "schedule"]) {
+        .Ok(c) => c,
+        .Err(why) => {
+            worker.abort()
+            return Outcome { passed: false, output: why }
+        },
+    }
+    let schedule_log = std.bytes.Bytes.new()
+    let found = false
+    while !found && std.sys.Clock.now() < deadline {
+        found = worker_said(mut worker, mut log, until)
+        drain_stderr(mut scheduler, mut schedule_log)
+    }
+    let report: Vec<str> = []
+    let stopped = stop_child(move scheduler, mut schedule_log, "$app jobs schedule", mut report)
+    let worked = worker_end(move worker, mut log, app, found)
+    Outcome { passed: worked.passed && stopped.passed, output: "${worked.output}\n--- jobs schedule ---\n${stopped.output}" }
+}
+
+/// Reads the worker's log for up to 200 ms; whether it now says every entry of `until`.
+priv fn worker_said(mut worker: std.sys.IoChild, mut log: std.bytes.Bytes, until: Vec<Vec<str>>) -> bool needs { std.sys.Clock } {
+    if log.len() < MAX_KEPT {
+        let read = try { worker.read_stderr_within(mut log, 200_000_000)? }
+        if read is .Ok(0) {
+            // The worker closed its log (it ended): wait a little, so the loop does not spin.
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        }
+    }
+    log_has_all(log.to_str() ?? "", until)
+}
+
+/// Ends a worker step: stops the worker when its log said what was waited for (`found`), else
+/// kills it and fails.
+priv fn worker_end(move worker: std.sys.IoChild, mut log: std.bytes.Bytes, app: str, found: bool) -> Outcome needs { std.sys.Process, std.sys.Clock } {
+    let report: Vec<str> = []
+    if !found {
+        worker.abort()
+        report.push("the worker's log did not say it within ${WORKER_BUDGET_NS / NS_PER_SECOND} s")
+        return Outcome { passed: false, output: with_log(report, log) }
+    }
+    report.push("the worker's log says it")
+    stop_child(move worker, mut log, "$app jobs work", mut report)
+}
+
+/// Starts `APP_DIR/APP ARGS...` in `APP_DIR` with its standard error captured; why not.
+priv fn spawn_app(app_dir: str, app: str, args: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(std.path.join(app_dir, app))
+    cmd.args = args.clone()
+    cmd.cwd = app_dir.clone()
+    cmd.env = .Some(child_environment(false, .None))
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    match try std.sys.spawn_io(cmd, options) {
+        .Ok(c) => .Ok(c),
+        .Err(std.sys.IoError { kind, .. }) => .Err("$app ${std.text.join(args, " ")} could not start: ${kind.message()}"),
+    }
+}
+
+/// Whether, for each entry of `until`, one line of `log` holds every word of it.
+priv fn log_has_all(log: str, until: Vec<Vec<str>>) -> bool {
+    let lines = log.split("\n")
+    for words in until {
+        let seen = for l in lines {
+            if holds_every(l, words) { break true }
+        } else {
+            false
+        }
+        if !seen { return false }
+    }
+    true
+}
+
+/// Whether `line` holds every one of `words`.
+priv fn holds_every(line: str, words: Vec<str>) -> bool {
+    for w in words {
+        if !line.contains(w) { return false }
+    }
+    true
+}
+
+/// A row of one count.
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    priv n: i64
+}
+
+/// A row of one id.
+@derive(Copy, sql.Row)
+priv struct IdRow {
+    priv id: i64
+}
+
+/// Writes `fixture` into the database `database` (bound values only).
+priv fn sql_fixture(url: std.Redacted<str>, database: str, fixture: Fixture) -> Outcome needs { LiveServices } {
+    let pool = sql.pg.Pool.open_url(database_url(url, database).expose()) catch {
+        e => return Outcome { passed: false, output: "could not open a pool on $database: $e" }
+    }
+    defer sql.pg.Pool.close(move pool)
+    let now = std.sys.Clock.wall().ns
+    let done = try {
+        provide { sql.pg.Pooled(pool) } {
+            match fixture {
+                .OrphanFiles => {
+                    let old = std.i64.saturating_sub(now, 2 * NS_PER_DAY)
+                    let old_key = OLD_FILE_KEY
+                    let young_key = YOUNG_FILE_KEY
+                    let sum = "0000000000000000000000000000000000000000000000000000000000000000"
+                    let _ = sql"INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ($old_key, 'old.txt', 'text/plain', 0, $sum, $old)".exec()?
+                    let _ = sql"INSERT INTO vein_blobs (key, filename, content_type, byte_size, checksum, created_at) VALUES ($young_key, 'young.txt', 'text/plain', 0, $sum, $now)".exec()?
+                },
+                .Sessions => {
+                    let old = std.i64.saturating_sub(now, 31 * NS_PER_DAY)
+                    let email = "trim@example.com"
+                    let digest = "not a password digest"
+                    let user = sql"INSERT INTO users (email, password_digest, created_at, updated_at) VALUES ($email, $digest, $now, $now) RETURNING id".returning_one<IdRow>()?
+                    let uid = user.id
+                    let old_digest = OLD_SESSION_DIGEST
+                    let live_digest = LIVE_SESSION_DIGEST
+                    let _ = sql"INSERT INTO sessions (user_id, token_digest, created_at, updated_at) VALUES ($uid, $old_digest, $old, $old)".exec()?
+                    let _ = sql"INSERT INTO sessions (user_id, token_digest, created_at, updated_at) VALUES ($uid, $live_digest, $now, $now)".exec()?
+                },
+            }
+        }
+    }
+    if done is .Err(e) {
+        return Outcome { passed: false, output: server_failure(pool, e) }
+    }
+    Outcome { passed: true, output: "written" }
+}
+
+/// Counts `count` on the database `database`; passes when it is `expect`.
+priv fn sql_count(url: std.Redacted<str>, database: str, count: Count, expect: i64) -> Outcome needs { LiveServices } {
+    let pool = sql.pg.Pool.open_url(database_url(url, database).expose()) catch {
+        e => return Outcome { passed: false, output: "could not open a pool on $database: $e" }
+    }
+    defer sql.pg.Pool.close(move pool)
+    let got = try {
+        provide { sql.pg.Pooled(pool) } {
+            match count {
+                .OldFile => {
+                    let k = OLD_FILE_KEY
+                    sql"SELECT COUNT(*) AS n FROM vein_blobs WHERE key = $k".query_one<CountRow>()?
+                },
+                .YoungFile => {
+                    let k = YOUNG_FILE_KEY
+                    sql"SELECT COUNT(*) AS n FROM vein_blobs WHERE key = $k".query_one<CountRow>()?
+                },
+                .OldSession => {
+                    let d = OLD_SESSION_DIGEST
+                    sql"SELECT COUNT(*) AS n FROM sessions WHERE token_digest = $d".query_one<CountRow>()?
+                },
+                .LiveSession => {
+                    let d = LIVE_SESSION_DIGEST
+                    sql"SELECT COUNT(*) AS n FROM sessions WHERE token_digest = $d".query_one<CountRow>()?
+                },
+            }
+        }
+    }
+    match got {
+        .Ok(row) => Outcome { passed: row.n == expect, output: "counted ${row.n}, expected $expect" },
+        .Err(e) => Outcome { passed: false, output: server_failure(pool, e) },
+    }
+}

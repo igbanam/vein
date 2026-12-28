@@ -35,8 +35,11 @@ pub fn main() -> u8 {
 /// is read first (`head_commit`). Before the folder is made, this tool's own folders older than a
 /// day in the system's temporary folder are removed (`sweep_temps`). The folder is named first
 /// and removed after the run, passing or failing, unless `--keep` (`cleanup`, lead ruling W2B-7).
-priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+priv fn accept(args: Vec<str>) -> u8 needs { LiveServices, std.sys.Stdio } {
     let options = parse_args(args) catch {
+        e => return report(e)
+    }
+    let postgres = postgres_url(options) catch {
         e => return report(e)
     }
     let workspace = find_workspace() catch {
@@ -53,7 +56,7 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         say(note)
     }
     if options.dry_run {
-        print_plan(plan(options.pin, workspace, "<tmp>", head))
+        print_plan(full_plan(options.pin, workspace, "<tmp>", head, postgres.is_some(), "<run>"))
         return 0
     }
     let base = temp_base(workspace) catch {
@@ -65,8 +68,15 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     }
     say("vein_accept: temporary folder $tmp")
     say(mode_line(options.pin, workspace, head))
-    let status = provide { Perform.Live } {
-        run_steps(plan(options.pin, workspace, tmp, head), options.verbose)
+    if postgres.is_some() {
+        say("vein_accept: the PostgreSQL steps run on the server --postgres-url names (its URL is not shown)")
+    }
+    let steps = full_plan(options.pin, workspace, tmp, head, postgres.is_some(), run_of(tmp))
+    let status = provide { Perform.Live(postgres) } {
+        run_steps(steps, options.verbose)
+    }
+    if postgres is .Some(url) {
+        drop_databases(url, steps, options.keep)
     }
     let removed = match cleanup(options.keep) {
         .Keep => {
@@ -86,6 +96,51 @@ priv fn accept(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         say("vein_accept: every step passed")
     }
     result
+}
+
+/// The URL `--postgres-url` gave, or the first line of the file `--postgres-url-file` names
+/// (trimmed); `.None` for neither. A file that cannot be read, or holds no line, is `Failed`
+/// naming the file, never its text.
+priv fn postgres_url(options: Options) -> Option<std.Redacted<str>> needs { std.sys.Fs } fails { Error } {
+    if options.postgres is .Some(url) {
+        return .Some(std.Redacted.new(url.expose().to_owned()))
+    }
+    let .Some(path) = options.postgres_file else { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail .Failed { message: "could not read the file --postgres-url-file names (${printable(path)})" }
+    }
+    let line = (text.split("\n").get_cloned(0) ?? "").trim()
+    if line.is_empty() {
+        fail .Failed { message: "the file --postgres-url-file names (${printable(path)}) holds no URL on its first line" }
+    }
+    .Some(std.Redacted.new(line.clone()))
+}
+
+/// The run's name in its databases' names: the temporary folder's `<pid>-<clock>` with `_` for
+/// `-`, or `run` when the folder is not one of this tool's.
+priv fn run_of(tmp: str) -> str {
+    let name = (std.path.file_name(tmp) ?? "").clone()
+    if !name.starts_with(TEMP_PREFIX) { return "run" }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in TEMP_PREFIX.len()..name.len() {
+        let b = name.byte(i)
+        out.push_byte(if b == '-' { '_' } else { b })
+    }
+    out.into_str_lossy()
+}
+
+/// Drops each database a `CreateDatabase` step of `steps` names, saying so, or with `keep`
+/// says they are kept. A drop that fails is said and left.
+priv fn drop_databases(url: std.Redacted<str>, steps: Vec<Step>, keep: bool) needs { LiveServices, std.sys.Stdio } {
+    for s in steps {
+        let .CreateDatabase { name } = s.action else { continue }
+        if keep {
+            say("vein_accept: --keep: the database $name is kept on the server (drop it when done)")
+            continue
+        }
+        let out = drop_database(url, name)
+        say("vein_accept: ${out.output}")
+    }
 }
 
 /// The run's exit status: the steps' `status` when one failed; otherwise 1 when the temporary
@@ -344,16 +399,16 @@ priv fn make_temp(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys
     tmp
 }
 
-/// Performs steps for real.
-priv layer Perform.Live: Perform needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+/// Performs steps for real; the PostgreSQL steps on the server `postgres` names.
+priv layer Perform.Live(postgres: Option<std.Redacted<str>>): Perform needs { LiveServices } {
     fn step(step: Step) -> Outcome {
-        perform_live(step)
+        perform_live(step, postgres)
     }
 }
 
 /// See `Perform.Live`. Every child gets `child_environment` and `STEP_BUDGET_NS`; `blood` and
-/// `vein` children get their step's store.
-priv fn perform_live(step: Step) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+/// `vein` children get their step's store. The later steps go to `perform_more`.
+priv fn perform_live(step: Step, postgres: Option<std.Redacted<str>>) -> Outcome needs { LiveServices } {
     match step.action {
         .WriteHost { dir, url, pin } => write_host(dir, url, pin),
         .WriteAdapters { dir, url, pin } => write_adapters(dir, url, pin),
@@ -362,6 +417,7 @@ priv fn perform_live(step: Step) -> Outcome needs { std.sys.Fs, std.sys.Env, std
         .VeinCi { vein, cwd, store } => run_child_env(vein, ["ci"], cwd, path_first(child_environment(false, .Some(store.clone())), std.path.parent(vein) ?? ".")),
         .Serve { app_dir, app, probes } => serve_step(app_dir, app, probes, child_environment(false, .None)),
         .Edit { path, find, replace } => edit_file(path, find, replace),
+        _ => perform_more(step, postgres),
     }
 }
 
