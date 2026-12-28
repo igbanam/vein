@@ -85,3 +85,15 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
 - The generated `config/app.toml` comment (and `examples/blog/config/app.toml`, which equals it)
   says "A list set in a later layer replaces the earlier list whole." The API apps' three plan
   digests are re-recorded for that line (the tests are renamed "the ones last recorded").
+
+### Step 6 (small items)
+
+- Ruling 43a-reserved: `provide` and `try` leave `reserved_words` (W4-37). Checked on 0.0.25 in a
+  scratch package outside the repository, then pinned in `names_tests.blood` (which compiles in
+  gate 1): a struct field and its reads, a parameter, a `let` and its reads, a method and its
+  call, a service operation and its call inside `provide`, a variant's field, and (scratch only)
+  a namespace segment `kwprobe.try`/`kwprobe.provide`. `is` stays (reading it is still refused).
+  The comment in `reserved.blood` is rewritten: the old one said the words were found as
+  `syntax_error` on 0.0.22 and 0.0.23 in both positions, which was not true of `is` on 0.0.23.
+  — cost if wrong: a generator accepts a name that does not compile; the scratch apps' `vein ci`
+  with a scaffold field `try` and `provide` is the end-to-end proof (report).
