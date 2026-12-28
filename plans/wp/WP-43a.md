@@ -66,3 +66,22 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   `finish` taking the pattern), which no ruling grants — cost if wrong: a log reader that keyed on
   `route` (always `""`) loses an empty field; adding the seam later puts it back with a value.
   `vein.error`'s `route` (the logged path, `vein.web.record`) is unchanged.
+
+### Step 5 (settings lists, OQ-2)
+
+- Ruling 43a-lists: `vein.settings` gathers its five sources as layers and lays each over the
+  ones below before the loader merges them: a TOML array (an empty one too) is recorded as a list
+  at its dotted key, and a later layer's list removes every pair at or under that key from the
+  layers below; a later layer that sets a key where a layer below had a list (a variable
+  `BLOG_WEB__HOSTS=x,y`) removes that list too. Tables still merge key by key, and a variable
+  naming one item (`BLOG_WEB__HOSTS__1`) still replaces that item alone — why: OQ-2, "a list set
+  in a later layer replaces the earlier one", for the sources Vein flattens itself — cost if
+  wrong: an app that set a list in `[default]` and part of it in an environment's section now
+  gets the later list whole (named under "What users see").
+- Ruling 43a-list-setting: `list_setting` (generated `main.blood`, `examples/blog/main.blood`) is
+  unchanged: once the layers replace lists whole, reading the text at the key first and then the
+  items `key.0`, `key.1` … gives the four answers the rewritten tests ask for — why: no behaviour
+  of the reader is wrong; its text is held byte for byte to the example's — cost if wrong: none.
+- The generated `config/app.toml` comment (and `examples/blog/config/app.toml`, which equals it)
+  says "A list set in a later layer replaces the earlier list whole." The API apps' three plan
+  digests are re-recorded for that line (the tests are renamed "the ones last recorded").
