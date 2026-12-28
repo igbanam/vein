@@ -48,22 +48,23 @@ priv const FILES_MOUNT_TEXT: str = r#"
 @http.mount(path: "/vein/files")
 fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response"#
 
-/// `Site.Live`'s need for the files, and for the per-client limit on upload targets (ruling
-/// 31b-quota: the request's client and the cache that counts).
-priv const FILES_NEEDS_TEXT: str = "vein.storage.Files, vein.web.Current, vein.cache.Store,"
+/// `Site.Live`'s need for the files, and for the limit on upload targets (ruling 31b-quota, then
+/// STATUS WP-43 H15: the signed-in user from the session, else the request's client, and the
+/// cache that counts).
+priv const FILES_NEEDS_TEXT: str = "vein.storage.Files, vein.web.Current, vein.web.Session, vein.cache.Store,"
 
 /// `Site.Live`'s mount of the files: reads, and the two direct-upload operations (W3-29), the
-/// first limited per client (ruling 31b-quota).
+/// first limited per signed-in user, else per client (`upload_target_counted`).
 priv const FILES_IMPL_TEXT: str = r#"
 // The files answer reads and the two steps of a direct upload (`POST /vein/files/direct_uploads`,
 // `PUT /vein/files/disk/{token}`; their routes take no other path). Every other method answers
 // 404. Both writes pass through the visit, so they need the session's CSRF token. Each request
-// for an upload target records a blob row, so a client may ask for `UPLOAD_TARGETS_PER_HOUR` an
-// hour (429 with `Retry-After` past it; counted in the cache by client address).
+// for an upload target records a blob row, so a signed-in user, or else a client, may ask for
+// `UPLOAD_TARGETS_PER_HOUR` an hour (429 with `Retry-After` past it; `upload_target_counted`).
 fn files(mut r: http.At<vein.storage.Files.Http.Routes>) -> http.Response {
     match r.method() {
         .Get | .Head | .Put => vein.storage.Files.Http.handle(mut r),
-        .Post => match try vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600)) {
+        .Post => match try upload_target_counted() {
             .Ok(_) => vein.storage.Files.Http.handle(mut r),
             .Err(http.Answered { answer }) => answer,
         },
@@ -287,23 +288,59 @@ priv const DISK_UPLOAD_PREFIX: str = "/vein/files/disk/"
 priv const DISK_UPLOAD_ROUTE: u32 = 0xF11E
 priv const MOST_UPLOAD_BYTES: u64 = 104_857_600
 
-/// How many upload targets (`POST /vein/files/direct_uploads`) one client may ask for an hour,
-/// and the cache key they are counted under. Each target records a blob row that only WP-43's
-/// clean-up removes if the upload never happens, so the limit bounds the rows a client can make.
-/// With no trusted proxy configured every client shares one count (`vein.web.rate_limit`).
+/// How many upload targets (`POST /vein/files/direct_uploads`) one signed-in user, or else one
+/// client, may ask for an hour, and the cache key they are counted under. Each target records a
+/// blob row that only the storage clean-up removes if the upload never happens, so the limit
+/// bounds the rows one can make. A client with no signed-in user is counted by address; with no
+/// trusted proxy configured every such client shares one count (`vein.web.rate_limit`).
 priv const UPLOAD_TARGETS_PER_HOUR: u64 = 60
 priv const UPLOAD_TARGETS_KEY: str = "vein.storage.direct_uploads"
+
+/// The session key that names the signed-in user (`vein generate authentication` writes it).
+priv const SIGNED_IN_KEY: str = "user_id"
+
+/// Counts one upload target (STATUS WP-43 H15). When the session's `user_id` is a decimal id (1
+/// to 20 digits, the shape `vein generate authentication` writes), the count is that user's, on
+/// every address; otherwise it is the client address's (`vein.web.rate_limit`; with no trusted
+/// proxy, one count for every such client). A signed-in user's count is separate from the
+/// signed-out count of the same address. The user's key copies `vein.web.rate_limit`'s shape
+/// (`vein.web.rate:<key>:` then `user:<id>` where the address would be; a test in `vein.web`
+/// pins that shape). Past `UPLOAD_TARGETS_PER_HOUR` in the hour it fails with a 429 and
+/// `Retry-After: 3600`.
+priv fn upload_target_counted() needs { vein.web.Session, vein.web.Current, vein.cache.Store } fails { http.Answered } {
+    let user = vein.web.Session.get(SIGNED_IN_KEY) ?? ""
+    if !is_user_id(user) {
+        vein.web.rate_limit(UPLOAD_TARGETS_KEY, UPLOAD_TARGETS_PER_HOUR, std.time.seconds(3_600))?
+        return
+    }
+    let count = vein.cache.Store.increment("vein.web.rate:${UPLOAD_TARGETS_KEY}:user:$user", 1, .Some(std.time.seconds(3_600)))
+    if count > 0 && count.to_u64() > UPLOAD_TARGETS_PER_HOUR {
+        fail http.Answered { answer: http.Response.status(429).with_header("Retry-After", "3600") }
+    }
+}
+
+/// Whether `text` is a user id as the session keeps it: 1 to 20 decimal digits.
+priv fn is_user_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 20 { return false }
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
 
 /// The most upload bodies the process takes in at once. At this Blood version a body is held in
 /// memory before `vein.storage.Files.disk_upload` sees it, so each costs up to `MOST_UPLOAD_BYTES`;
 /// one more is answered 503 with `Retry-After: 1` before its body is read.
 priv const MOST_UPLOADS_AT_ONCE: u64 = 4
 
-/// How long an upload keeps its slot at most, in nanoseconds (two minutes). The server gives a
-/// whole request 60 seconds to arrive (`http.Config.idle_ms`) and calls neither `on_send` nor
-/// `on_close` for one that fails mid-body, so a slot held longer belongs to an upload that is
-/// done or gone, and the next upload takes it back.
-priv const UPLOAD_SLOT_NS: u64 = 120_000_000_000
+/// How long an upload keeps its slot at most, in nanoseconds: twice the time the server gives a
+/// whole request to arrive (`http.Config.idle_ms` of the server settings `vein.web.serve` binds
+/// with, 60 seconds; so two minutes). The server calls neither `on_send` nor `on_close` for a
+/// request that fails mid-body, so a slot held longer belongs to an upload that is done or gone,
+/// and the next upload takes it back.
+priv fn upload_slot_ns() -> u64 {
+    http.ServerConfig {}.config.idle_ms.saturating_mul(2_000_000)
+}
 
 /// The id of the cable's socket route (`vein.cable.SOCKET_PATH`, an upgrade) on the root router.
 priv const SOCKET_ROUTE: u32 = 0x50CE
@@ -316,9 +353,11 @@ priv const SOCKET_ORIGINS: [str; 0] = []
 /// The process root (design 7): answers the cable's event streams (`vein.cable.STREAM_PATH`) and
 /// WebSocket upgrades (`vein.cable.SOCKET_PATH`), which outlive a request, and hands every other
 /// request to `Site.Web`. `config` is the site's: the host check and the HTTPS redirect
-/// (`vein.web.guard`) hold for the cable's routes as for every page. A request the guard refuses
-/// is logged by `vein.web.finish_early`, which masks the stream's `s` and the socket's `token`;
-/// the root writes no other log line.
+/// (`vein.web.guard`) hold for the cable's routes as for every page. Every reply the root answers
+/// itself (a guard refusal, a refused upgrade or stream, an upload refused before its body) is
+/// finished by `vein.web.finish_early`: the security headers and one `vein.web.request` record,
+/// which masks the upload's token, the stream's `s` and the socket's `token`. An accepted socket
+/// or stream writes no record.
 pub layer Site.Root(config: vein.web.Config): http.Exchange
     needs { http.App, http.SseHub, vein.crypto.Keys, vein.cable.Listeners, vein.cable.Sockets, std.sys.Clock, std.sys.Random, std.Log }
 {
@@ -338,31 +377,28 @@ pub layer Site.Root(config: vein.web.Config): http.Exchange
 
     /// Runs before a body is read. The upload route goes on only with a disk-upload token that
     /// verifies (else 404), and only when the length it announces is the one the token allows
-    /// (else 422), so no request buffers a body its token does not allow; and only while fewer
-    /// than `MOST_UPLOADS_AT_ONCE` upload bodies are being taken in (else 503 with `Retry-After:
-    /// 1`). A chunked `PUT` with no `Content-Length` passes the length check: the route's plan
-    /// still caps it at `MOST_UPLOAD_BYTES`, and `vein.storage.Files.disk_upload` checks its
-    /// length and checksum.
+    /// (else 422; with no `Content-Length` at all, a chunked `PUT`, 411), so no request buffers a
+    /// body its token does not allow; and only while fewer than `MOST_UPLOADS_AT_ONCE` upload
+    /// bodies are being taken in (else 503 with `Retry-After: 1`).
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id != DISK_UPLOAD_ROUTE { return .Proceed }
-        let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(http.Response.status(404)) }
-        if req.header("Content-Length") is .Some(length) {
-            if length.trim() != "$allowed" { return .Reply(http.Response.status(422)) }
-        }
+        let .Some(allowed) = vein.storage.disk_upload_bytes(upload_token(req)) else { return .Reply(vein.web.finish_early(req, http.Response.status(404), config)) }
+        let .Some(length) = req.header("Content-Length") else { return .Reply(vein.web.finish_early(req, http.Response.status(411), config)) }
+        if length.trim() != "$allowed" { return .Reply(vein.web.finish_early(req, http.Response.status(422), config)) }
         let took = uploading.with_mutex { mut held => took_upload_slot(mut held, meta) }
         if !took {
-            return .Reply(http.Response.status(503).with_header("Retry-After", "1"))
+            return .Reply(vein.web.finish_early(req, http.Response.status(503).with_header("Retry-After", "1"), config))
         }
         .Proceed
     }
 
-    /// The host check and the HTTPS redirect first (`vein.web.guard`; a refusal is finished and
-    /// logged by `vein.web.finish_early`), then a socket upgrade (the origin, the handshake and the
-    /// identity token are checked there), then a cable stream, then the site.
+    /// The host check and the HTTPS redirect first (`vein.web.guard`), then a socket upgrade (the
+    /// origin, the handshake and the identity token are checked there), then a cable stream, then
+    /// the site. A reply of the root's own is finished by `vein.web.finish_early` (`root_outcome`).
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }
-        if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
-        if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+        if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return root_outcome(req, answer, config) }
+        if vein.cable.answer(meta, req) is .Some(stream) { return root_outcome(req, stream, config) }
         http.Outcome.Reply(http.App.handle(mut req))
     }
 
@@ -386,6 +422,18 @@ pub layer Site.Root(config: vein.web.Config): http.Exchange
     }
 }
 
+/// `outcome`, the cable's answer to `req`: a reply (a refusal) is finished by
+/// `vein.web.finish_early`, which writes its `vein.web.request` record with the socket's `token`
+/// and the stream's `s` masked; an upgrade or a stream goes on as it is.
+priv fn root_outcome(req: http.Request, move outcome: http.Outcome, config: vein.web.Config) -> http.Outcome
+    needs { std.sys.Clock, std.sys.Random, std.Log }
+{
+    match move outcome {
+        .Reply(reply) => http.Outcome.Reply(vein.web.finish_early(req, reply, config)),
+        other => other,
+    }
+}
+
 /// Gives back the slot in `held` of the upload `meta`, if it holds one (any other request holds
 /// none).
 priv fn gave_back_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) {
@@ -393,10 +441,11 @@ priv fn gave_back_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta)
     held.retain { slot => slot.0 != meta.request_id }
 }
 
-/// Takes a slot in `held` for the upload `meta`: first every slot older than `UPLOAD_SLOT_NS` is
+/// Takes a slot in `held` for the upload `meta`: first every slot older than `upload_slot_ns()` is
 /// dropped, then `false` when `MOST_UPLOADS_AT_ONCE` remain.
 priv fn took_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> bool {
-    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < UPLOAD_SLOT_NS }
+    let most = upload_slot_ns()
+    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < most }
     if held.len() >= MOST_UPLOADS_AT_ONCE { return false }
     held.push((meta.request_id, meta.start_ns))
     true
@@ -763,6 +812,10 @@ priv const APP_TESTS_TEXT: str = """
             let home = b.get("/")
             assert home.status == 200
             assert vein.testing.select(home, "meta[name=csrf-token]").count() == 1
+            // The page never hands its nonce to Turbo (it would put it on inserted scripts); the
+            // policy allows the progress bar's style by its hash instead.
+            assert vein.testing.select(home, "meta[name=csp-nonce]").count() == 0
+            assert (home.header("Content-Security-Policy") ?? "").contains("style-src 'self' 'sha256-")
         }
     }
 
@@ -1008,6 +1061,25 @@ priv const APP_TESTS_TEXT: str = """
             ready()?
             let body = "a".repeat(8_388_609)
             assert http.call(.Put, upload_url_for(body), visit_headers(), body).status == 204
+        }
+    }
+
+    // Task 21's security review (STATUS WP-43 H11): the upload route's larger body limit does not
+    // lift the CSRF check. A large body with a valid upload token and the session, but no
+    // `X-CSRF-Token`, is refused 422, and the same upload with the token then goes through.
+    test "an upload of 8,388,609 bytes without the csrf token is refused 422 and the token still works" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let body = "a".repeat(8_388_609)
+            let url = upload_url_for(body)
+            assert http.call(.Put, url, cookie_header(), body).status == 422
+            assert http.call(.Put, url, visit_headers(), body).status == 204
         }
     }
 
@@ -1309,6 +1381,40 @@ priv const APP_TESTS_TEXT: str = """
             assert got is .Some(_)
             let .Some(req) = move got else { return }
             assert http.Exchange.check_head(root_route(.Put, target)?.0, req) is .Reply(_)
+        }
+    }
+
+    /// The head of the request `<method> <target>` sent chunked (`Transfer-Encoding: chunked`, no
+    /// `Content-Length`), as `check_head` sees it: before any of its body.
+    priv fn chunked_request(method: str, target: str) -> Option<http.Request> {
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("$$method $$target HTTP/1.1\\r\\nHost: localhost\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n")
+        let scan: u64 = 0
+        let limits = http.ConnLimits { max_head: 65_536, max_headers: 64 }
+        if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
+            let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }
+            return .Some(http.Request.from_wire(wire, move rx))
+        }
+        .None
+    }
+
+    test "a chunked upload with no length is answered 411 before its body" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            ready()?
+            let target = disk_upload_url(5)
+            let got = chunked_request("PUT", target)
+            assert got is .Some(_)
+            let .Some(req) = move got else { return }
+            let verdict = http.Exchange.check_head(root_route(.Put, target)?.0, req)
+            assert verdict is .Reply(r) && r.status == 411
         }
     }
 
@@ -1715,6 +1821,171 @@ priv const APP_TESTS_TEXT: str = """
         assert Channels.receive(incoming) == [vein.cable.Outgoing.Reject { reason: "unknown channel" }]
     }
 
+    // The root's own answers are logged like every page (STATUS WP-43 H22): one `vein.web.request`
+    // record each, with the upload's token, the socket's `token` and the stream's `s` masked.
+
+    /// What the tests read back from `RootLog`.
+    priv service RootLines {
+        /// Every record so far, one line each: level, target, message and the fields.
+        fn lines() -> Vec<str>
+    }
+
+    /// A log that keeps every record as a line (`RootLines`).
+    priv layer RootLog: std.Log, RootLines {
+        let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+        fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+        fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+            let line = "$${std.text.show(level)} $$target $$msg"
+            for f in fields {
+                match f {
+                    .Str(k, v) => line.push(" $$k=$$v"),
+                    .Int(k, v) => line.push(" $$k=$$v"),
+                    .Uint(k, v) => line.push(" $$k=$$v"),
+                    .Float(k, v) => line.push(" $$k=$$v"),
+                    .Bool(k, v) => line.push(" $$k=$$v"),
+                }
+            }
+            kept.with_mutex { all => all.push(line.clone()) }
+        }
+
+        fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+            .None
+        }
+
+        fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+            let _ = open.into_parts()
+        }
+
+        fn lines() -> Vec<str> {
+            kept.with_mutex { all => all.clone() }
+        }
+    }
+
+    /// The `vein.web.request` records `RootLog` holds, one line each.
+    priv fn request_records() -> Vec<str> needs { RootLines } {
+        let out: Vec<str> = []
+        for l in RootLines.lines() {
+            if l.contains(" vein.web.request ") { out.push(l.clone()) }
+        }
+        out
+    }
+
+    test "an upload the root refuses before its body writes one request record, its token masked" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RootLog,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            let server = http.TestServer.new()?
+            let req = http.TestReq.put("/vein/files/disk/forged-token").header("Content-Length", "5").body_text("hello")
+            assert server.call(req).status == 404
+            let records = request_records()
+            assert records.len() == 1
+            assert (records.get_cloned(0) ?? "").contains("method=PUT path=/vein/files/disk/[FILTERED] status=404")
+            assert !(records.get_cloned(0) ?? "").contains("forged-token")
+        }
+    }
+
+    test "a socket upgrade the root refuses writes one request record, its token masked" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RootLog,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            let server = http.TestServer.new()?
+            let upgrade = http.TestReq.get("$${vein.cable.SOCKET_PATH}?token=secret-token").header("Origin", "http://evil.example").header("Upgrade", "websocket").header("Connection", "Upgrade").header("Sec-WebSocket-Version", "13").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Protocol", "vein-cable-v1")
+            assert server.call(upgrade).status == 403
+            let records = request_records()
+            assert records.len() == 1
+            assert (records.get_cloned(0) ?? "").contains("status=403")
+            assert (records.get_cloned(0) ?? "").contains("params=token=[FILTERED]")
+            assert !(records.get_cloned(0) ?? "").contains("secret-token")
+        }
+    }
+
+    test "a cable stream the root refuses writes one request record, its stream name masked" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RootLog,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            let server = http.TestServer.new()?
+            let refused = server.get("$${vein.cable.STREAM_PATH}?s=forged-stream")
+            assert refused.status >= 400
+            let records = request_records()
+            assert records.len() == 1
+            assert (records.get_cloned(0) ?? "").contains("status=$${refused.status}")
+            assert (records.get_cloned(0) ?? "").contains("params=s=[FILTERED]")
+            assert !(records.get_cloned(0) ?? "").contains("forged-stream")
+        }
+    }
+
+    // Upload targets are counted for the signed-in user when there is one, else for the client
+    // (STATUS WP-43 H15).
+
+    test "a signed-in user's upload targets are counted for the user, apart from the client's" {
+        provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+            vein.web.Session.set(SIGNED_IN_KEY, "7")
+            for _ in 0..UPLOAD_TARGETS_PER_HOUR {
+                upload_target_counted()?
+            }
+            assert (try upload_target_counted()).is_err()
+            let _ = vein.web.Session.remove(SIGNED_IN_KEY)
+            assert (try upload_target_counted()).is_ok()
+        }
+    }
+
+    test "a signed-in user's upload targets are counted under the user's own key" {
+        provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+            vein.web.Session.set(SIGNED_IN_KEY, "7")
+            upload_target_counted()?
+            assert vein.cache.Store.increment("vein.web.rate:vein.storage.direct_uploads:user:7", 0, .None) == 1
+        }
+    }
+
+    test "upload targets with no signed-in user are counted for the client" {
+        provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+            for _ in 0..UPLOAD_TARGETS_PER_HOUR {
+                upload_target_counted()?
+            }
+            assert (try upload_target_counted()).is_err()
+        }
+    }
+
+    test "one past the limit for a signed-in user is answered 429 with retry-after" {
+        provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+            vein.web.Session.set(SIGNED_IN_KEY, "7")
+            for _ in 0..UPLOAD_TARGETS_PER_HOUR {
+                upload_target_counted()?
+            }
+            let refused = try upload_target_counted()
+            assert refused is .Err(http.Answered { answer }) && answer.status == 429 && answer.header("Retry-After") == .Some("3600")
+        }
+    }
+
+    test "a user id is one to twenty decimal digits" {
+        assert is_user_id("7") && is_user_id("1".repeat(20))
+        assert !is_user_id("") && !is_user_id("1".repeat(21)) && !is_user_id("7x") && !is_user_id("-7")
+    }
+
+    test "an upload slot lasts twice the time the server gives a whole request" {
+        assert upload_slot_ns() == http.ServerConfig {}.config.idle_ms * 2_000_000
+    }
+
     """
 
 priv const LAYOUT_TEXT: str = r#"<%@ params(page: vein.view.Page, title: str, content: html.Html) %>
@@ -1725,6 +1996,7 @@ priv const LAYOUT_TEXT: str = r#"<%@ params(page: vein.view.Page, title: str, co
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title><%= title %></title>
+<link rel="icon" href="/favicon.svg">
 <%= vein.view.csrf_meta_tags(page) %>
 <%= vein.view.stylesheet_link_tag("application.css") %>
 <%= vein.view.javascript_importmap_tags(page) %>

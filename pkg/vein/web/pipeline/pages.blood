@@ -63,6 +63,92 @@ priv fn error_code(status: u16) -> str {
     }
 }
 
+// A JSON body that does not decode (STATE 7, W3-24, "JSON-field 422"; ruling 43a-json-422).
+// Upstream's derived handler answers it 422 with its own problem (`application/problem+json`:
+// `title`, `status`, `detail` with the byte offset, `field`, `expected`, `found`); design 9.18
+// promises one stable shape for every 422, so `finish` answers that shape instead.
+
+/// The most bytes of upstream's problem that are read: 4 KiB.
+priv const MOST_PROBLEM_BYTES: u64 = 4_096
+
+/// The longest field name the stable problem names: 128 bytes.
+priv const MOST_PROBLEM_FIELD: u64 = 128
+
+/// What is read of upstream's problem: the field that did not decode, when it names one.
+@derive(std.Json)
+priv struct UpstreamProblem {
+    priv field: Option<str> = .None
+}
+
+/// `reply`, when it is upstream's 422 problem for a JSON body, as design 9.18's stable shape:
+/// `{"status":422,"code":"invalid","message":"The record is invalid.","errors":{"<field>":
+/// ["errors.invalid"]}}`, the shape a record's own errors have, when the problem names a field
+/// (`plain_field`); else `{"status":422,"code":"invalid_json","message":"The request body is not
+/// valid JSON.","errors":{}}`. Upstream's `detail`, offset and the types it saw are dropped. Any
+/// other reply is returned as it is. Reads at most `MOST_PROBLEM_BYTES` of the body; never traps.
+priv fn with_stable_problem(move reply: http.Response) -> http.Response {
+    if reply.status != 422 || !is_problem_json(reply.content_type) {
+        return reply
+    }
+    let field = problem_field(reply.body)
+    reply.content_type = "application/json"
+    reply.body = http.Body.Text(stable_problem(field))
+    reply
+}
+
+/// Whether `content_type` is `application/problem+json`, in any letter case and with any
+/// parameters.
+priv fn is_problem_json(content_type: str) -> bool {
+    let semi = content_type.find(";") ?? content_type.len()
+    lower(piece(content_type, 0, semi).trim()) == "application/problem+json"
+}
+
+/// The field upstream's problem `body` names, when the body is at most `MOST_PROBLEM_BYTES`,
+/// decodes, and the name is plain (`plain_field`).
+priv fn problem_field(body: http.Body) -> Option<str> {
+    let text: str = match body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_slice(b) ?? "",
+        _ => "",
+    }
+    if text.is_empty() || text.len() > MOST_PROBLEM_BYTES {
+        return .None
+    }
+    let .Ok(problem) = try std.json.decode<UpstreamProblem>(text) else { return .None }
+    let .Some(field) = problem.field else { return .None }
+    if !plain_field(field) {
+        return .None
+    }
+    .Some(field)
+}
+
+/// Whether `name` is 1 to `MOST_PROBLEM_FIELD` bytes of ASCII letters, digits, `_`, `.`, `[` and
+/// `]` (a field path such as `items[0].name`), so it is safe to send back.
+priv fn plain_field(name: str) -> bool {
+    if name.is_empty() || name.len() > MOST_PROBLEM_FIELD {
+        return false
+    }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '[' || b == ']'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The stable 422 for `field` (or for a body that is not JSON at all).
+priv fn stable_problem(field: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    match field {
+        .Some(name) => {
+            out.push_str("{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{")
+            std.json.push_str(mut out, name)
+            out.push_str(":[\"errors.invalid\"]}}")
+        },
+        .None => out.push_str("{\"status\":422,\"code\":\"invalid_json\",\"message\":\"The request body is not valid JSON.\",\"errors\":{}}"),
+    }
+    out.into_str_lossy()
+}
+
 /// The JSON `message` and page title for an error status.
 priv fn error_message(status: u16) -> str {
     match status {
