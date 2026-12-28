@@ -80,7 +80,8 @@ priv fn publish_and_hold(url: str, schema: str, topic: str, published: std.sync.
         }
         published.store(std.sys.Clock.now(), .SeqCst)
         if sent is .Err(e) {
-            let _ = try sql.Db.rollback(tx)
+            // The publish's failure is the one to report; the rollback only tidies up.
+            let _ = (try sql.Db.rollback(tx)).ok()
             fail e
         }
         std.sys.Clock.sleep(std.time.nanos(HOLD_NS))
@@ -174,7 +175,8 @@ pub fn check_cable_pg_trim_retry(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std
                 }
             }
             if sent is .Err(e) {
-                let _ = try sql.Db.rollback(tx)
+                // The publish's failure is the one to report; the rollback only tidies up.
+                let _ = (try sql.Db.rollback(tx)).ok()
                 fail e
             }
             sql.Db.commit(tx) catch { e => fail sql_fail("commit the caller's transaction", e) }
@@ -263,11 +265,11 @@ pub fn check_cable_pg_restart(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns,
     provide { sql.pg.Pooled(pool) } { make_cable_table()? }
     let restarted = std.sync.Atomic.new(0u64)
     let url: str = ctx.url.expose().to_owned()
-    let (ur, ua) = (url.clone(), url.clone())
-    let (sr, sa) = (ctx.schema.clone(), ctx.schema.clone())
+    let ur = url.clone()
+    let sr = ctx.schema.clone()
     // `docker` runs on this thread: a forked task may not start a process.
     let (d, r) = scope {
-        let r = fork { poll_through(ur, sr, ua, sa, restarted)? }
+        let r = fork { poll_through(ur, sr, restarted)? }
         let d = try restart_container(container, restarted)
         (d, r.join())
     }
@@ -298,7 +300,7 @@ priv fn restart_container(container: str, restarted: std.sync.Atomic<u64>) needs
 
 /// A reader polling every 100 ms until it listens again after `restarted` is stamped: the longest
 /// poll, how long after the stamp it listened again, and how many polls failed.
-priv fn poll_through(url: str, schema: str, admin_url: str, admin_schema: str, restarted: std.sync.Atomic<u64>) -> (u64, u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+priv fn poll_through(url: str, schema: str, restarted: std.sync.Atomic<u64>) -> (u64, u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
     let pool = open_pool(std.Redacted.new(url.clone()), schema)?
     defer sql.pg.Pool.close(move pool)
     let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
@@ -318,7 +320,8 @@ priv fn poll_through(url: str, schema: str, admin_url: str, admin_schema: str, r
                 let took = std.u64.saturating_sub(std.sys.Clock.now(), started)
                 if took > longest { longest = took }
                 let back = restarted.load(.SeqCst)
-                if back > 0 && listeners(admin_url, admin_schema) == 1 {
+                // While the server comes back, a failed count is "not listening yet".
+                if back > 0 && (try listeners(url, schema)) is .Ok(1) {
                     return (longest, std.u64.saturating_sub(std.sys.Clock.now(), back), failures)
                 }
                 std.sys.Clock.sleep(std.time.millis(100))
@@ -328,12 +331,12 @@ priv fn poll_through(url: str, schema: str, admin_url: str, admin_schema: str, r
     fail failed("the reader did not listen again within 150 s")
 }
 
-/// How many sessions `LISTEN` on the server, through a pool of its own; 0 when it cannot tell.
-priv fn listeners(url: str, schema: str) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let pool = open_pool(std.Redacted.new(url.clone()), schema) catch { _ => return 0 }
+/// How many sessions `LISTEN` on the server, through a pool of its own.
+priv fn listeners(url: str, schema: str) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
     defer sql.pg.Pool.close(move pool)
     provide { sql.pg.Pooled(pool) } {
-        sql.scalar<i64>(LISTENING, []) catch { _ => 0 }
+        sql.scalar<i64>(LISTENING, []) catch { e => fail sql_fail("count listeners", e) }
     }
 }
 
