@@ -928,3 +928,29 @@ Ready to file (a reduced reproduction outside Vein still to be made).
   which builds (ruling 43aw-work-beside, `plans/wp/WP-43a-wire.md`). No repository gate builds a
   generated app in release (`vein ci` runs `check` and `test`), so Task 6b's gate 8 builds the app
   after every generator to catch a return.
+
+## `pg` 0.0.25 has no read deadline on a query (wave 4, WP-43c-2)
+
+Filed upstream by the owner (2026-12-28): https://github.com/anomalyco/blood/issues/10933.
+
+- Blood 0.0.25, `pg` (the fetched source, `package.lock` hash `854971af…`). A query's reply is
+  read by `conn_read_exact` → `transport_read_some`, which blocks in `recv` with no timeout
+  (`pg.TcpTransport.read_some` is a blocking `recv_upto`); only connect and startup run under
+  `connect_timeout_ms` (`compute_deadline_ns(config.connect_timeout_ms)` in `conn.blood`, the
+  `*_deadline` readers in `conn/io.blood`).
+- A caller cannot add one: `pg.connect_with_stream` takes the concrete `TcpTransport` (not a
+  trait), `std.sys.Net` has no socket options (no `SO_RCVTIMEO`, no keep-alive), and
+  `sql.pg.Pool` has no connector hook. `PoolConfig.test_on_checkout` sends `SELECT 1`, which
+  blocks the same way; `pg.Conn.check_idle` drains only what already arrived; a server-side
+  `statement_timeout` cannot fire on a paused server.
+- Effect: a hung server (one that keeps the socket open and says nothing: a paused process, a
+  network partition) blocks the caller for ever. Measured: Vein's generated server on PostgreSQL
+  15.20 under `docker pause` answered nothing, `/up` included, for the whole pause (13 and 7
+  minutes in Task 6b; three cases traced with `sample` stacks in fix part 2's Step A: the cable's
+  pump on the request pool, a new stream's `head`, and any request that reads the database),
+  and recovered at once on `docker unpause`. A server that refuses connections is not affected.
+- Asked: a read timeout in `pg.Config` (or a per-query deadline in `sql.pg`) that fails the
+  query with a timeout error and discards the connection.
+- Vein: no workaround in 0.6.0; a known limit (ruling L-db-hang-limit; contracts 20, the site's
+  deployment and live-updates pages, the release notes). Step A's measurements:
+  `plans/wp/WP-43c-2.md`, "Item 13, Step A".

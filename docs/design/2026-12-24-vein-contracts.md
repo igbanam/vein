@@ -332,7 +332,8 @@ pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 /// with `MasterKey.wipe` or moves it into `Keys.Live`, which wipes it as the layer is built
 /// (ruling P56). The ring `Keys.Live` keeps (one 32-byte HKDF extract per key) and the per-call
 /// subkeys are plain bytes for the layer's life, not wiped when it ends (wave 4, WP-43c: a stated
-/// limit). The kernel wipes the master key's hex text once read (L-random-seam).
+/// limit). The `vein` tool wipes the master key's hex text once it has written or read it
+/// (`apps/vein/secrets.blood`, L-random-seam); the kernel's `master_key` does not (Task 11).
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
@@ -534,6 +535,11 @@ line by line with `// vein:trusted <reason>` (H19, H20, design 10.1). Vein's own
   a raw string before a marker flips it; both copies agree, and this fails closed except under
   deliberate evasion. A `//` line inside a multi-line string is
   skipped as a comment. Both are author-only evasions of their own check.
+- Character literals in the code rules' reading (wave 4, WP-43c-2, part 1's re-review minor (a)):
+  `apps/vein/code_lines.blood`'s `without_comment` reads a character literal (`'x'`, `'\x'`, and
+  a longer escape up to its closing quote, at most 12 bytes) as one token: its quote opens no
+  string, so a `'\"'` before a trailing `//` comment no longer keeps the comment, and a sink
+  after it is a finding again.
 
 Tests (H4, H6):
 
@@ -1106,7 +1112,7 @@ pub struct Config {
     pub hosts: Vec<str> = []                         // allowed Host values; empty allows any (serve warns beyond loopback)
     pub force_tls: bool = false
     pub trusted_proxies: Vec<str> = []
-    pub session_cookie: str = "_session"
+    pub session_cookie: str = "_session"             // generated apps: `web.session_cookie`; production `__Host-<app>_session` (L-host-cookie)
     pub session_ttl: std.time.Duration = std.time.seconds(1_209_600)   // 14 days
     pub csrf_exempt_prefixes: Vec<str> = []
     pub filter_parameters: Vec<str> = ["password", "token", "secret", "key", "email"]
@@ -1275,6 +1281,11 @@ pub const METHOD_FIELD: str = "_method"
 pub struct Upload { pub filename: str, pub content_type: str, pub bytes: Vec<u8> }
 @derive(Copy)
 pub struct ParamLimits { pub max_depth: u64 = 8, pub max_keys: u64 = 1_000, pub max_bytes: u64 = 8_388_608 }
+// A body is refused past the smaller of two limits (wave 4, ruling L-params-limit-2, which replaces
+// L-params-limit's 1 MiB default; audit finding C-6): the route's, which the server checks first
+// (`http.Config.max_body`, 1 MiB, which `serve` keeps, unless the route's `http.RoutePolicy` raises
+// `max_body`), and `max_bytes` (8 MiB unless lowered). A route that takes more than 8 MiB raises
+// both, or opens the visit with `Visit.open_within`. No app changes behaviour.
 @deriver(vein.web.derive_params)
 pub trait Params { fn decode(tree: ParamTree, path: str, mut issues: Vec<str>) -> Self }
 pub struct ParamTree { priv ... }
@@ -1289,7 +1300,11 @@ pub fn halt(move reply: http.Response) -> http.Answered                         
 pub fn fresh(etag: str, modified: Option<std.time.Timestamp>) -> Option<http.Response> needs { Current }
 pub fn rate_limit(key: str, limit: u64, per: std.time.Duration) needs { vein.cache.Store, Current } fails { http.Answered }
 /// A file from under `root`, with ranges and conditional requests, over upstream's
-/// `http.serve_file`; refuses traversal.
+/// `http.serve_file`; refuses traversal. Every reply but the refused-path 404 (bare) carries
+/// `Content-Security-Policy: default-src 'none'; sandbox` and `nosniff` (wave 4, audit finding A-8);
+/// its six inline types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `text/plain`,
+/// `application/pdf`) stay, any other is `attachment`. The type comes from the file name, so it is
+/// for the app's own files; user uploads go through `vein.storage`.
 pub fn send_file(root: str, relative: str, req: http.Request) -> http.Response needs { std.sys.Fs }
 
 /// Run the server for the provided root `http.Exchange`, honouring signals (ruling S4).
@@ -1331,8 +1346,11 @@ pub fn routes_openapi(contract: http.ApiContract, title: str, version: str) -> s
 its address at `Info`, and at `Warn` when `config.diagnostics` is on and the address is not
 loopback; the generated `main` logs the environment. Upstream gives an app no peer address
 (ruling P78, `plans/upstream.md`): with `trusted_proxies` empty, forwarded headers are ignored,
-`Current.remote_addr()` is `""` and the scheme is `http`; with it non-empty, `X-Forwarded-For` is
-read right to left skipping trusted entries and `X-Forwarded-Proto` is believed. Method override
+`Current.remote_addr()` is `""` and the scheme is `http`; with it non-empty, every `X-Forwarded-For`
+line is read (name in any ASCII case), joined in order, right to left skipping trusted entries, and
+the scheme is the last value of the last `X-Forwarded-Proto` line (wave 4, ruling L-proxy-lines,
+audit findings A-1 and A-5); more than 4,096 bytes of either's lines together reads as no address
+and plain HTTP. Method override
 reads `_method` (`METHOD_FIELD`) from a POST body, URL-encoded or multipart, within the parameter
 limits (ruling P77).
 
@@ -2573,8 +2591,14 @@ while its reader holds less than `max(64 KiB, max_message_bytes + 14)` bytes, so
 insert, `PubSub.Db`, `PubSub.DbWith` and `vein.cable.pg.PubSub` (through `store_message`) delete
 the topic's rows behind its newest 1,000: `DELETE FROM vein_cable_messages WHERE topic = $1 AND id
 <= (SELECT id FROM vein_cable_messages WHERE topic = $2 ORDER BY id DESC LIMIT 1 OFFSET $3)`, 1,000
-bound; it runs on every publish (the 100th-publish counter spans topics). A failed cap is logged
-`Warn` (`op: "cap"`) and the message kept; inside a PostgreSQL transaction it fails the publish.
+bound; it runs on every publish (the 100th-publish counter spans topics). A failed cap (wave 4,
+WP-43c-2, part 1's re-review minor (d); both layers' docs say so): `PubSub.Db` and `PubSub.DbWith`
+log `Warn` (`op: "cap"`) and the message is still stored, on SQLite and on PostgreSQL outside a
+caller's transaction; inside a caller's PostgreSQL transaction (`sql.InTx`) the failed statement
+aborts it and the caller's commit fails (the message goes with the rest of its work).
+`vein.cable.pg.PubSub` runs the cap inside the publish's own transaction, so a failed cap logs the
+`Warn`, fails the publish (`Backend`) and stores nothing (the 100th publish's retry runs the cap
+again).
 `PubSub.Db` on PostgreSQL inside `sql.InTx`: the cap's `DELETE` row-locks a topic's oldest rows
 until commit, so two transactions broadcasting on one topic wait on each other, and two on two
 topics in opposite orders can deadlock (`vein.cable.pg.PubSub` is not affected).
@@ -2625,6 +2649,38 @@ topic's lock is held to the caller's commit (a publisher elsewhere waited the wh
 failed 100th publish stores the message once, in a caller's transaction too (a double store needs
 a commit whose reply was lost, which was not reproduced). Every 100th publish trims rows older
 than `vein.cable.pg.Config.retention` (24 h) through `store_message`.
+
+Known limit, a PostgreSQL server that hangs (wave 4, ruling L-db-hang-limit, which closes
+L-db-hang; Task 6b's measured outage; upstream https://github.com/anomalyco/blood/issues/10933,
+`plans/upstream.md`): "A PostgreSQL server that stops answering without refusing connections (a
+hung server, a network partition) stalls the app's server: Blood 0.0.25's `pg` has no read
+deadline, so a query waits until the database answers, and the worker that runs it answers
+nothing meanwhile, its health check `/up` included. While a page follows a live update the
+cable's pump queries every second, so this begins at once; otherwise it begins with the first
+request that reads the database. It ends the moment the database answers again. A database that
+refuses connections does not stall the server: requests that need it fail at once (500), `/up`
+keeps answering, and while a page follows a live update the cable logs its store's failures (at
+most once per 5 to 60 seconds per operation and topic, below)." Measured in fix part 2's Step A
+(PostgreSQL 15.20, `docker pause`, one worker, `sample` stacks): the one blocking call is
+`pg.conn_read_exact` → `pg.TcpTransport.read_some` → `read(2)` on the app's request pool, reached
+from `Site.Tick` → `vein.cable.pump_topic` → `vein.cable.pg.PubSub.poll` (a stream open, then the
+pause), from `vein.cable.first_cursor` → `PubSub.head` (a stream opened during the pause), and
+from any request that reads the database (`GET /posts`, no stream). No code change in 0.6.0:
+0.0.25 offers no bound, and a thread for the cable alone would leave the first database request
+stalling the worker anyway. Measured with `docker stop` (refused connections, a stream open):
+`/up` 200 throughout (slowest 11 ms), `GET /posts` 500 in 0.7 ms, and the server whole once the
+database is back.
+
+Store failures in the pump are logged sparingly (wave 4, ruling L-cable-warn-rate): a `PubSub`
+failure of the pump (`poll`, `head`, a socket's `publish`) is logged `Warn` on `vein.cable`
+(`pub/sub failed`, `op`, `topic`, `failures`) at most once per window per operation and topic:
+the first at once, then once per window of 50 ticks doubling to 600 (5 to 60 seconds at a 100 ms
+tick; `WARN_WINDOW_TICKS`, `WARN_WINDOW_MAX_TICKS` in `streams.blood`), each with the failures since
+the last record, this one included; a success writes those still held and ends the count, so the
+next failure is written at once. At most 1,000 operation and topic pairs are counted
+(`WARN_TRACKED_MAX`); past them a failure is written every time. The window is counted in ticks,
+not by the clock. Measured (`docker stop`, 96 s, PostgreSQL 15.20): 6 `op=poll` records
+(`failures` 1, 50, 100, 200, 400, then 205 at recovery), where there were 827 in 84 s before.
 
 `vein.cable.redis.PubSub` keeps one sorted set `{<prefix><topic>}` and one never-expiring counter
 `{<prefix><topic>}:seq` per topic (a Redis Cluster hash tag: one slot per topic, 34c-hashtag);
@@ -3419,6 +3475,53 @@ password through `vein.crypto.secure_eq`, with no `==`, `!=` or `.eq(` on either
 after the first comparison, and answers `user_ok && password_ok`); its `KeysFixedOutsideTests`
 exempts a file named exactly `bench.blood` (WP-43d).
 
+Wave 4 (WP-43c-2, Task 9's fix wave part 2; rulings L-host-cookie, L-params-limit-2,
+L-check-boundary, L-cable-budget, L-topic-split, and the audit findings A-3, A-8, A-9, B-5, B-9).
+In every generated app:
+- **`web.session_cookie`.** `Settings` gains `@config.Config(key: "web.session_cookie") pub
+  session_cookie: str = "_session"`, and `web_config` sets `session_cookie:
+  settings.session_cookie.clone()`. A full app's `config/app.toml` `[production]` sets
+  `web.session_cookie = "__Host-<app>_session"` with a comment that says what the prefix does and
+  "Keep web.force_tls on with it: a browser drops a __Host- cookie sent over plain HTTP.";
+  development and test set nothing (`_session`). An API app's `Settings` reads the key too (one
+  shared `main.blood` text) but its `config/app.toml` names no session cookie. `run` refuses to
+  start, after `retention_issues`, when `cookie_name_issues(settings.session_cookie)` is not empty:
+  `the settings are not valid: web.session_cookie: a cookie name of 1 to 256 letters, digits and
+  the marks an HTTP token allows` (empty, over 256 bytes, or a byte outside RFC 9110's `tchar`:
+  `is_token_byte`; the key, never the value). `vein.web` writes the cookie `Path=/`, no `Domain`,
+  `Secure` over TLS or with `force_tls`, as the prefix needs (contracts 12).
+- **`.gitignore`** lists `.env*` after `config/master.key` (full and API apps; B-5).
+- **The scaffold's index-order test** writes `let _ = sql"UPDATE <table> SET created_at =
+  created_at + 3600000000000 WHERE id = ${_older.id}".exec()?` (a bound parameter), not
+  `sql.exec_script` with interpolation (B-9).
+- **`vein generate authentication`** (full apps): `Passwords.Live`'s `edit` reply and `update`'s
+  422 reply (the form shown again after a refused password, with the still-valid token) go
+  through one helper, `reset_page`, which adds `Referrer-Policy: no-referrer` and
+  `Cache-Control: no-store` (A-9); two generated tests hold the 422's headers. The reset job's
+  `send_reset_mail` logs `Info` `<app>.passwords: reset mail sent to_count=1` after the mail is
+  handed to delivery (contracts 24).
+- **The mail preview's HTML part** (`MailPreviews.html_part` in `app/mailers/previews.blood`) is
+  answered with `Content-Security-Policy: sandbox` (`finish` keeps a policy already set;
+  L-check-boundary, A-3); each mailer's generated tests gain "the <action> mail's preview shows its
+  html part under a sandbox policy".
+- **The 2 MiB form test**: `app/app_tests.blood` gains "a form of 2 MiB is refused with 413, as the
+  server's 1 MiB limit refuses it", run through `http.TestServer` with `Site.Root` (through
+  `http.call` the visit's 8 MiB would let it pass); `body_limit`'s doc in `app/site.blood` states
+  L-params-limit-2's smaller-of-two rule.
+- **The relay's message slot** is `relay_slot_ns()`, twice `http.ServerConfig {}.config.idle_ms`
+  (two minutes), as `upload_slot_ns()` is; a generated relay test holds it.
+- **`vein generate channel`**: the `received` doc says a `Broadcast` reaches only the sockets
+  following that channel stream, never a page's live updates (`vein.cable.CHANNEL_TOPIC_PREFIX`,
+  L-topic-split), is stored for `cable.retention_hours` (a topic's newest 1,000 at most) and counts
+  against each socket's 64 KiB a second (L-cable-budget), and that server code reaches the
+  channel's followers with `vein.cable.publish_to_channel(stream, data)` and a page with
+  `vein.turbo.broadcast`.
+- **`vein check`** reads a character literal as one token (contracts 5).
+- **`vein credentials edit`**: see its paragraph below (L-cred-parent as completed by part 2).
+- **`vein_accept --keep`** after a run with `--postgres-url` says that the PostgreSQL apps' `.env`
+  files in the kept folder hold the server's password; gate 8's two worker steps of the password
+  reset also wait for `reset mail sent` (`reset_sent_words`).
+
 Wave 3 (WP-38a, Task 10). The tool's `Command` (private to `veincli`) gains
 `Dev(DevArgs { port: u16 = 3000 })`, `Assets(AssetsCommand { Build, Clean(CleanArgs { keep: u64 = 2 }) })`,
 `Credentials(CredentialsCommand { Show, Edit })` (the tool's own enum, not the app binary's `vein.CredentialsCommand`
@@ -3434,8 +3537,18 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
   server costs the whole 30 s wait; a later crash is not detected; a second `vein dev` in the same app is not
   locked; a `SIGKILL`ed `vein dev` orphans its server; each restart leaves one zombie until `vein dev` ends
   (0.0.23 cannot wait on a detached pid). Servers go through the `Servers` service (`Servers.Live` in `main.blood`).
-- **`vein credentials edit`.** The plain file is `<temp>/vein-credentials-<16 hex>/credentials.toml`: the
-  folder mode 0700, the file 0600 (`CreateNew`). The saved text is checked with `vein.key_ring` before
+- **`vein credentials edit`.** The plain file is
+  `<base>/vein-credentials/vein-credentials-<16 hex>/credentials.toml` (wave 4, ruling L-cred-parent,
+  completed by WP-43c-2; replaces wave 3's `<temp>/vein-credentials-<16 hex>/`): `<base>` is
+  `$XDG_RUNTIME_DIR` when it is set and is a private folder of this user's, else `$HOME/.cache`;
+  never a shared temporary folder. `$HOME` is never made (a missing one refuses: "set
+  XDG_RUNTIME_DIR (to a folder only you can enter) or HOME; nothing was written"); `$HOME/.cache`
+  is made alone, mode 0700, when missing; one that is a link, is not a folder, or that a group or
+  others can write (`0o022`) is refused, naming the path and what to set; the parent
+  `vein-credentials` is made 0700 and refused when it is a link, not a folder, or not private. A
+  layer that tracks no mode answers 0, read as private. Run it as yourself, never as root with
+  another user's environment (`sudo -E`: no owner is checked, so that user's `XDG_RUNTIME_DIR`
+  passes and its owner can read the plain text). The folder mode 0700, the file 0600 (`CreateNew`). The saved text is checked with `vein.key_ring` before
   `credentials_save`; on a refusal the issue is printed (keys, never values) and the editor opens again on the
   same text; unchanged text aborts without saving (exit 1), as do a failing editor and the 20th refusal. An
   unchanged first text writes nothing and succeeds. `config/credentials.enc` is untouched on every failure.
@@ -3443,7 +3556,7 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
   (`Streams.Terminal`: `spawn_io`, stdio inherited, no process group of its own, no budget, `IoChild.wait`)
   because a `Process.run_status` child gets stdin from `/dev/null` and a budgeted child leads its own
   group. The plain file is zeroed and its folder removed on every exit after the folder is made;
-  folders `vein-credentials-*` older than 24 h are swept at the start (the owner cannot be checked at 0.0.23;
+  folders `vein-credentials-*` older than 24 h in the plain parent, and only there, are swept at the start (the owner cannot be checked at 0.0.23;
   an editor left open more than a day can lose its folder to another `edit`). Editor swap and backup
   files are removed but not zeroed: use `EDITOR="vim -n"`.
 - **Child environments (PF-18).** `Child.master_keys: MasterKeys { Withheld, VeinOnly }`. No `*_MASTER_KEY`
@@ -3522,11 +3635,12 @@ know the route).
 | `vein.mail.deliver` | Info | `to_count`, `transport`, `outcome` (no `subject` from wave 4: ruling L-mail-subject) |
 | `vein.zone` | Warn | `time zone not loaded; using UTC`: `zone` (the name's first 64 bytes, control characters as spaces; wave 4, C-4), `reason` |
 | `<app>.storage` (generated, wave 4, WP-43a-wire) | Info, Warn | `swept` with `op` (`sweep_unattached`: `removed`, `kept`, `failed`, `examined`, `rounds`, `more`; `sweep_disk_tmp`: `removed`, `kept`, `failed`, `examined`), at Warn when any `failed`; Warn `the clean-up of stored files stopped` (`op`, `error`: a fixed kind); Warn `… could not open the database` (`op=sweep`, `error=database`) |
+| `<app>.passwords` (generated, `vein generate authentication`; wave 4, WP-43c-2) | Info | `reset mail sent` with `to_count` (1), after the reset mail is handed to delivery; never an address, token or link (an unknown address sends no mail and writes no record) |
 | `<app>.sessions` (generated `--api` apps with authentication) | Info, Warn | `trimmed` (`op=trim`, `count`, `batches`, `more`); Warn on failure with `error=database` |
 | `<app>.mailbox` (generated) | Info, Warn | `settled` (`op=settle`, `id`, `state` as a word), `received` (`mailbox`, `id`), `swept` (`op=sweep`, `count`, `pending`; Warn when `pending > 0`), `expired` (`op=expire_pending`, `count`; WP-43a-wire); Warn with `error` (a fixed kind) for a failed expiry or sweep, Warn `op=pending` when the stuck count cannot be read; `op=settings key=<key>` for a setting that is not a whole number. Never a key, file name, token, user, message id or address |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `vein.storage.s3.Blobs` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
-| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`, and from wave 4 `cap`: the per-topic 1,000-row cap failed, L-cable-budget), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`, and from wave 4 `cap`: the per-topic 1,000-row cap failed, L-cable-budget), `topic`; the pump's `pub/sub failed` Warn (`op` `poll`, `head`, `publish`) also carries `failures` (the failures since the last record) and is written at most once per window of 5 to 60 seconds per `op` and `topic` (wave 4, L-cable-warn-rate, contracts 20); `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.mailbox` | Info, Warn | Wave 4 (W4-16; built by WP-40): `op`, `id` (the row's id, never the message id), `state`, `bytes`; nothing from the message: no address, subject, message id, header or body. `op` values: `accept` (Info; `id`, `state`, `bytes`), `known` (Info; `id`, `state`, `bytes`), `too_large` and `malformed` (Info; `bytes`), `undone` (Warn; `bytes`), `unknown` (Warn; `bytes`), `purge` (Warn; `id` when a row exists), `refused` (Warn; no other field; written by `note_refused`, ruling L-refused-log). `count` is not a field (ruling L-count): `sweep` and `settle` write no record; `sweep` answers its count to the caller, and the generated sweep job logs it |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
@@ -4073,7 +4187,8 @@ record holding the query string, filtered, and no header (never the `Authorizati
 `MailRelay` needs `std.sys.Random` (the request id). A `mailbox.max_bytes` or `mailbox.retention_days` that is set and
 no whole number is read as its default with one `Warn` record naming the key, when the relay and
 when the worker start (L-setting-typo). Its slots are given back in `handle`, `on_send` and
-`on_close`, and taken back after two minutes. It takes a message in with `accept_then(raw, config)
+`on_close`, and taken back after `relay_slot_ns()`, twice the server's idle time (two minutes; wave
+4, WP-43c-2, as the upload slot). It takes a message in with `accept_then(raw, config)
 { tx, inbound => enqueue_inbound(tx, inbound.id)? }`, the enqueue inside `provide {
 sql.InTx(tx), vein.job.Queue.Db }`; 204 for `New` and `Known`. The job (`Jobs.Inbound { id }` →
 `Mailboxes.deliver`) loads the row (gone: nothing), leaves a `delivered` one, parses the entity

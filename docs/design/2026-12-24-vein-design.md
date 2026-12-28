@@ -945,8 +945,11 @@ probes must come through the proxy. A bare 409 (a stale record) is filled from `
 **The visit.** `Visit.open` reads the request id (or makes one), the client address, the session,
 the flash and the CSRF state. Upstream gives an app no peer address (ruling P78), so with
 `trusted_proxies` empty forwarded headers are ignored, the address is `""` and the scheme is `http`;
-with it non-empty, `X-Forwarded-For` is read right to left skipping trusted entries and
-`X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while directly exposed can be
+with it non-empty, every `X-Forwarded-For` line is read, joined in order, right to left skipping
+trusted entries, and the scheme is the last value of the last `X-Forwarded-Proto` line, so a proxy
+that adds its own line or value after a client's is the one believed (wave 4, ruling
+L-proxy-lines); more than 4,096 bytes of either's lines together reads as no address and plain
+`http`. An app that sets `trusted_proxies` while directly exposed can be
 lied to; the generated deploy config sits behind a proxy (D2). `Visit.open_within(req, config,
 max_body)` is `open` with its own 413 limit for a route that caps its body differently (the
 generated disk-upload `PUT`, 9.12); only the 413 reads `max_body` (WP-FIX17).
@@ -1217,6 +1220,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   `Visit.open_within(req, config, body_limit(req, config))`, so the visit's own 413 is 100 MiB for
   `PUT /vein/files/disk/{token}` and `params.max_bytes` (8 MiB) for every other request; the CSRF
   body reader and `params` keep the 8 MiB limit, so an upload body is never parsed as a form.
+  The server checks a route's own limit first (`http.Config.max_body`, 1 MiB, unless the route's
+  policy raises it), so a body is refused past the smaller of the two (wave 4, ruling
+  L-params-limit-2: the default stays 8 MiB; no app changes behaviour).
   `Form.file_field` takes attributes like `text_field` (pass `data-direct-upload-url`), the full
   app's `Site.Web` needs `vein.storage.Blobs` and `vein.storage.Previewer` (test lists provide
   `Previewer.None`), and the script's cable counterpart reads its token at every connect (9.13).
@@ -1244,7 +1250,14 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   most 64 topics and asks at most 16 heads per tick, round-robin (L2, L6); a message and an
   unsubscribe reach a channel with the stream the server confirmed (L5); the script reopens the
   socket when the page's token changes (L4). Signed stream names and 12-hour tokens cannot be
-  revoked short of key rotation, and the event streams and sockets share one topic namespace.
+  revoked short of key rotation. The event streams and sockets no longer share one topic
+  namespace: a channel's stream is the topic `vein.cable.CHANNEL_TOPIC_PREFIX` + its name (wave 4,
+  ruling L-topic-split, contracts 20). Known limit (wave 4, ruling L-db-hang-limit): on PostgreSQL,
+  a server that hangs without refusing connections stalls the app's server, `/up` included, until
+  it answers again, because Blood 0.0.25's `pg` has no read deadline (contracts 20; upstream
+  https://github.com/anomalyco/blood/issues/10933); a server that refuses connections stalls
+  nothing, and the pump's store failures are logged at most once per 5 to 60 seconds per operation
+  and topic (L-cable-warn-rate).
   `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
@@ -1364,7 +1377,9 @@ As built (WP-38c):
   "<id>:<mark>", expires 15 minutes from the send)`, bound to the user and to the password mark
   (the first 16 hex of the SHA-256 of the digest), so a link works once. It mails
   `SITE_URL/passwords/edit?token=...` through the mailer (`vein.mail.smtp.Delivery` in
-  production). `GET /passwords/edit` answers `Referrer-Policy: no-referrer`. A new password is 12
+  production). `GET /passwords/edit`, and the form shown again after a refused new password
+  (422), answer `Referrer-Policy: no-referrer` and `Cache-Control: no-store` (wave 4, audit A-9);
+  a sent reset mail is logged by its count alone (`<app>.passwords`). A new password is 12
   to 1,024 bytes on reset and signs other sessions out; `User.register` leaves password policy to
   the caller.
 - **`--api` apps.** Bearer tokens: 30 days, stored as SHA-256, `POST /session` answers 201
@@ -1549,6 +1564,16 @@ match it against the peer (upstream gives the app none, P78): the app's port mus
 only through kamal-proxy, which Kamal's defaults give, and `serve` logs a `Warn` at start
 otherwise; CIDR matching is WP-43's.
 
+Wave 4 (WP-43c-2): a new full app's production names the session cookie `__Host-<app>_session`
+(`web.session_cookie`; ruling L-host-cookie), which needs `web.force_tls` on, and its
+`.gitignore` lists `.env*`. Known limit for a PostgreSQL deployment (ruling L-db-hang-limit;
+contracts 20, upstream https://github.com/anomalyco/blood/issues/10933): a PostgreSQL server that
+stops answering without refusing connections (a hung server, a network partition) stalls the
+app's server, its health check `/up` included, from the first query (at once while a page follows
+a live update) until the database answers again; Blood 0.0.25's `pg` has no read deadline. A
+database that refuses connections stalls nothing: requests that need it fail at once (500) and
+`/up` keeps answering.
+
 ### 9.18 API-only apps
 
 `vein new NAME --api` writes an app meant to be paired with a separate frontend (D12).
@@ -1605,13 +1630,18 @@ exists for free, for service-to-service calls and for tests.
   - Its real boundary (wave 4, ruling L-check-boundary): the sealed type guards what goes through
     `vein.web.html` and `vein.turbo`, not every reply. A hand-written `http.Response` with a
     `text/html` body, or a raw `PubSub.publish` of stream markup, needs no flagged item and passes
-    `vein check`; no flag is added this wave. (The mail preview's HTML-part reply is to gain
-    `Content-Security-Policy: sandbox` in the fix wave's part 2, not merged at this writing.)
+    `vein check`; no flag is added this wave. The type seals what `vein.web.html`, `vein.turbo`
+    and the view helpers send as markup; it does not seal an `http.Response` an app writes with a
+    `text/html` content type, or bytes it publishes with `vein.cable.PubSub.publish`: neither
+    needs a flagged item, and `vein check` does not flag them. Vein's own one such reply, the
+    generated mail preview's HTML part, is sent under `Content-Security-Policy: sandbox` (WP-43c-2),
+    and `vein.web.send_file` sends every file under `default-src 'none'; sandbox` (audit A-8).
   - How lines are read (wave 4, ruling L-scan-dots): trailing `//` comments are stripped (outside
     strings), runs of white space collapse, the space beside a `.` and before `(` or `:` goes, a
     line starting with `.` or `{` joins the one before and a line ending with `.` is joined by
     the next, in Blood files and template code tags alike; a `// vein:trusted <reason>` covers
     only its own physical line. Blood 0.0.25 has no `use` or `import`, so no alias can hide a path.
+    A character literal (`'x'`, `'\x'`) is one token: its quote opens no string (WP-43c-2).
   - The `raw_trusted` allow-list of the yardstick (ruling L-view-raw): the eleven uses in
     `vein.view` (reviewed in wave 2a and found sound again by the wave 4 audit) stay as they are;
     they are named in the ledger ("Task 9 audit") and re-checked when `vein.view` changes.
@@ -1635,7 +1665,9 @@ exists for free, for service-to-service calls and for tests.
   developer's environment without any `*_MASTER_KEY`. `vein credentials edit` writes the plain
   text under `$XDG_RUNTIME_DIR/vein-credentials` (when that folder is private) or
   `$HOME/.cache/vein-credentials`, made 0700, never in a shared temporary folder (ruling
-  L-cred-parent).
+  L-cred-parent); `$HOME` is never made, and a `$HOME/.cache` that is a link, not a folder, or
+  writable by a group or others is refused (WP-43c-2). Run it as yourself, never as root with
+  another user's environment (`sudo -E`).
 
 ### 10.2 Data integrity
 
@@ -1664,7 +1696,10 @@ personal data documents its retention setting and its deletion path.
 ### 10.4 Concurrency and process model
 
 Upstream's server runs one reactor, and a handler that blocks on PostgreSQL blocks every
-connection (F10). Version 1 behaviour:
+connection (F10). Wave 4 measured the worst case (ruling L-db-hang-limit, a known limit in 0.6.0):
+a PostgreSQL server that hangs without refusing connections blocks the worker that queries it, `/up`
+included, until it answers, because Blood 0.0.25's `pg` has no read deadline (contracts 20;
+https://github.com/anomalyco/blood/issues/10933). Version 1 behaviour:
 
 - The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
   queries are in-process calls.
