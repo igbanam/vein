@@ -1,0 +1,171 @@
+// The app's benchmarks (design 10.7; ruling W4-39): `blood bench examples/blog` runs them, and
+// the release candidate's verify compares them with the baselines in `plans/bench/`.
+//
+// Each benchmark provides what it needs itself, in memory, as the app's tests do
+// (`app/test_layers.blood`): an in-memory SQLite database with the migrations applied, an
+// in-memory file system, fixed keys, clock and random source. No port is opened: a request goes
+// through `Site.Web` by `http.call`, the same pipeline `serve` hands a request to (the guards, the
+// visit, the request layers, the router, the controller, the view, the finish and the log, here
+// into `std.Log.Null`). A benchmark provides the std layers and a function holding those services
+// provides the rest: Blood refuses a function other than `main` or a test that provides a layer
+// together with the std layer it needs (`plans/upstream.md`, WP-36).
+//
+// Each answers a value that does not depend on how many times it ran (`blood bench` compares it
+// with the baseline's as a checksum): the last answer's status, and for the index the number of
+// posts it listed. When the example changes what one of these pages does, say so here and
+// re-record the baselines (`plans/bench/README.md`).
+namespace blog
+
+/// The posts the index benchmark lists.
+priv const BENCH_POSTS: u64 = 50
+
+/// The page a web benchmark asks for.
+@derive(Copy)
+priv enum BenchPage {
+    /// `GET /`, the home page.
+    Home
+    /// `GET /posts/{id}`, one stored post.
+    Post
+    /// `GET /posts`, `BENCH_POSTS` stored posts.
+    Index
+}
+
+/// A plain route: `GET /`, the home page. The whole pipeline and the layout with its CSRF meta
+/// tag, and no database read. It answers the status (200).
+pub fn bench_plain_route(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null } {
+        on_site(mut b, .Home)
+    }
+}
+
+/// A database-backed page: `GET /posts/{id}`, one stored post. It reads the post and its cover's
+/// attachment, asks who is signed in (nobody: the request has no session), and renders the post
+/// page in the layout. It answers the status (200).
+pub fn bench_database_page(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null } {
+        on_site(mut b, .Post)
+    }
+}
+
+/// A 50-row index view: `GET /posts` with 50 stored posts, loaded in one query and each rendered
+/// by the `post` partial. It answers the status times 1,000 plus the posts listed (200,050).
+pub fn bench_index_of_50(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null } {
+        on_site(mut b, .Index)
+    }
+}
+
+/// A job round trip: `Jobs.Ping` enqueued inside a committed transaction (`enqueue_in`), then
+/// claimed, decoded and performed by `run_job` (one step) and completed by the worker's own
+/// `vein.job.perform_next`, on the app's in-memory database. It answers 1 when the last round
+/// performed its job.
+pub fn bench_job_round_trip(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Fixed, std.Log.Null } {
+        job_rounds(mut b)
+    }
+}
+
+/// The web settings the benchmarks run under: the app's defaults with `localhost` (the host
+/// `http.call` sends) as the only host, plain `http://`, and the tests' query budget.
+priv fn bench_config() -> vein.web.Config {
+    let c = web_config(Settings {}, config.Snapshot.new())
+    c.hosts = ["localhost"]
+    c.force_tls = false
+    c.query_budget = 100
+    c
+}
+
+/// Times `page` through `Site.Web`, with the database ready and the posts it needs stored; 0
+/// when they cannot be (the checksum then differs from the baseline's).
+priv fn on_site(mut b: std.perf.Bencher, page: BenchPage) -> u64
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.Log }
+{
+    let measured: Option<u64> = try {
+        provide {
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(bench_config()),
+        } {
+            let answer: u64 = 0
+            let .Some(path) = stored_for(page) else { return 0 }
+            while b.step() {
+                let r = http.call(.Get, path)
+                answer = if page is .Index {
+                    r.status.to_u64() * 1_000 + occurrences(measured_text(r), "id=\"post_")
+                } else {
+                    r.status.to_u64()
+                }
+            }
+            answer
+        }
+    }
+    measured ?? 0
+}
+
+/// Applies the migrations, writes the not-found page (as `ready` does in the app's tests) and
+/// stores what `page` shows; answers the page's path, or `None` when a step fails.
+priv fn stored_for(page: BenchPage) -> Option<str> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.Log } {
+    let prepared: Option<str> = try {
+        let _ = vein.record.migrate(migrations())?
+        std.sys.Fs.make_dir_all("public")?
+        std.sys.Fs.write("public/404.html", std.bytes.of_str("<!doctype html>\n<h1>Not found</h1>\n"))?
+        match page {
+            .Home => "/",
+            .Post => {
+                let post = Post.create(PostDraft { title: "Measured", body: "Body text" })?
+                "/posts/${post.id}"
+            },
+            .Index => {
+                for i in 0..BENCH_POSTS {
+                    let _ = Post.create(PostDraft { title: "Post $i", body: "Body text" })?
+                }
+                "/posts"
+            },
+        }
+    }
+    prepared
+}
+
+/// The text of a response's body (`""` for a body that is not text).
+priv fn measured_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(bytes) => std.text.from_utf8_slice(bytes) ?? "",
+        _ => "",
+    }
+}
+
+/// How many times `needle` occurs in `hay`.
+priv fn occurrences(hay: str, needle: str) -> u64 {
+    hay.split(needle).len().saturating_sub(1)
+}
+
+/// The mail sender, for the jobs benchmark: the `Ping` job it runs sends no mail, so a send here
+/// is a failure (the app's own layer, `PasswordResetMail`, needs the host).
+priv layer PasswordResets.Unsent: PasswordResets {
+    fn send(email: str) fails { vein.job.Error } {
+        fail vein.job.Error.Failed { message: "the benchmarks send no mail" }
+    }
+}
+
+/// Times job round trips on an in-memory database with the migrations applied; 0 when it cannot
+/// be made ready.
+priv fn job_rounds(mut b: std.perf.Bencher) -> u64 needs { std.sys.Clock, std.Log } {
+    let measured: Option<u64> = try {
+        provide { sql.sqlite.Memory, vein.Secrets.Memory([]), vein.mail.Delivery.Memory, PasswordResets.Unsent } {
+            let performed: u64 = 0
+            let ready = try vein.record.migrate(migrations())
+            if ready.is_err() { return 0 }
+            while b.step() {
+                let queued = try sql.tx_write { mut t => enqueue_in(t, Jobs.Ping)? }
+                let ran = provide { vein.job.Queue.Db } {
+                    try vein.job.perform_next(["default"], std.time.seconds(60), run_job)
+                }
+                performed = if queued.is_ok() && ran is .Ok(true) { 1 } else { 0 }
+            }
+            performed
+        }
+    }
+    measured ?? 0
+}
