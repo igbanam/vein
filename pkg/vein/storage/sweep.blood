@@ -1,16 +1,223 @@
 namespace vein.storage
 
-// The clean-up of what nothing refers to (contracts 19, ruling W4-41; built by WP-43b).
+// The clean-up of what nothing refers to (contracts 19, ruling W4-41; built by WP-43b): the blobs
+// nothing holds (`sweep_unattached`, through `purge_if_unattached`) and the temporary files a
+// crashed `Blobs.Disk` write left (`sweep_disk_tmp`, ruling L-tmp). Deleting what users stored
+// cannot be undone, so every function here takes only what nothing holds, and the "nothing holds
+// it" condition is part of the statement that deletes.
 
-/// Removes blobs nothing refers to: rows of `vein_blobs` with no attachment and no variant
-/// parent, created more than `older_than` ago, each with its bytes; and, on `Blobs.Disk`, the
-/// `*.tmp` files a crash left that are older than it. At most `limit` blobs a call; answers how
-/// many blobs went. A blob attached to a record stays, as does one rich text embeds (attached
-/// under `"vein.richtext"`), one that holds a mailbox message (`"vein.mailbox"`), and every
-/// variant of a blob that stays. `older_than` is the grace period an upload has to be attached
-/// in: a blob one second younger stays.
-// pending: WP-43
+/// The blob with id `id`, or `.None` when there is no such row.
+pub fn find(id: i64) -> Option<Blob> needs { sql.Db } fails { Error } {
+    select_blob_sql(id).query_opt<Blob>() catch { e => fail .Database(e) }
+}
+
+/// Purges `blob` (its row, its variants' rows and records, and all their bytes) only when
+/// nothing refers to it, and answers whether it did. Nothing refers to it when no attachment
+/// names it or one of its variants, and it is not a variant of another blob (a failed-preview
+/// record of its own does not count). The condition and the delete of its row are one statement
+/// (`DELETE ... WHERE NOT EXISTS ...`), so an attachment made meanwhile is never lost with it
+/// (ruling L-sweep-shared):
+///
+/// - On PostgreSQL the transaction first locks the blob's row and its variants' rows
+///   (`SELECT ... FOR UPDATE`). An attachment being written by another transaction holds a key
+///   lock on the blob's row: the purge waits for that transaction, and its delete then reads the
+///   attachment it committed and keeps the blob. A transaction that attaches after the lock
+///   waits for the purge, and when the purge took the blob its insert fails (foreign key): it
+///   never leaves an attachment to a row that is gone. Without the lock, the delete would wait on
+///   the key lock, then delete, and the cascade of `vein_attachments` would take the new
+///   attachment with it.
+/// - On SQLite the write transaction holds the database's write lock throughout.
+///
+/// The bytes are removed inside that transaction, after the rows are deleted and before the
+/// commit: when a removal fails, the transaction is rolled back and the failure passed on, so
+/// the blob's row stays for the next sweep and no bytes are left without a row. Bytes already
+/// gone are not an error. A commit that fails after the bytes went leaves a row with no bytes
+/// (what a direct upload never finished leaves too), which the next sweep removes. On SQLite the
+/// write lock is held while `Blobs` removes the bytes (with `vein.storage.s3.Blobs`, up to its
+/// retries' 90 s).
+///
+/// Never call it inside a caller's transaction (`sql.InTx`): the bytes would be removed before
+/// the caller's commit.
+pub fn purge_if_unattached(blob: Blob) -> bool needs { Blobs, sql.Db } fails { Error } {
+    let id = blob.id
+    let gone: u64 = sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { purge_free(id)? }
+    } catch {
+        Error.NotFound => fail Error.NotFound,
+        Error.Io => fail Error.Io,
+        Error.TooLarge => fail Error.TooLarge,
+        Error.Integrity => fail Error.Integrity,
+        Error.Unavailable { tool } => fail Error.Unavailable { tool },
+        Error.Timeout => fail Error.Timeout,
+        Error.Database(e) => fail Error.Database(e),
+        Error.Signature(e) => fail Error.Signature(e),
+        // What is left is the transaction's own failure (begin or commit).
+        e => fail Error.Database(e),
+    }
+    gone > 0
+}
+
+/// The body of `purge_if_unattached`, inside its write transaction: answers how many blob rows
+/// went (0 when something refers to blob `id`, or it is gone).
+priv fn purge_free(id: i64) -> u64 needs { Blobs, sql.Db } fails { Error } {
+    if sql.Db.dialect() == .Postgres {
+        let _ = lock_blob_sql(id).query_as<LockedId>() catch { e => fail .Database(e) }
+    }
+    let variants = variants_of_sql(id).query_as<Blob>() catch { e => fail .Database(e) }
+    let found = delete_free_blob_sql(id).returning_opt<Blob>() catch { e => fail .Database(e) }
+    let .Some(row) = found else { return 0 }
+    let deleted: Vec<Blob> = [row]
+    // The rows the delete leaves on SQLite (PostgreSQL cascades the blob's own records).
+    let _ = delete_variant_records_sql(id).exec() catch { e => fail .Database(e) }
+    for v in variants {
+        let _ = delete_variant_records_sql(v.id).exec() catch { e => fail .Database(e) }
+        let _ = delete_attachments_sql(v.id).exec() catch { e => fail .Database(e) }
+        let gone = delete_blob_sql(v.id).returning_opt<Blob>() catch { e => fail .Database(e) }
+        if gone is .Some(r) {
+            deleted.push(r)
+        }
+    }
+    for d in deleted {
+        match try Blobs.remove(d.key) {
+            .Ok(_) => {},
+            .Err(.NotFound) => {},
+            .Err(e) => fail e,
+        }
+    }
+    deleted.len()
+}
+
+/// The id a lock statement answers.
+@derive(sql.Row, Copy)
+priv struct LockedId {
+    priv id: i64
+}
+
+/// Removes blobs nothing refers to: rows of `vein_blobs` with no attachment (to them or to one
+/// of their variants) that are not a variant of another blob, created more than `older_than`
+/// ago, each with its variants and all their bytes (through `purge_if_unattached`). At most
+/// `limit` blobs a call, oldest id first; answers how many blobs went. A blob attached to a
+/// record stays, as does one rich text embeds (attached under `"vein.richtext"`), one that holds
+/// a mailbox message (`"vein.mailbox"`), and every variant of a blob that stays. `older_than` is
+/// the grace period an upload has to be attached in, and it also covers a transaction that is
+/// attaching a blob and has not committed yet: a blob one second younger stays. A negative
+/// `older_than` is read as zero. The temporary files of `Blobs.Disk` are `sweep_disk_tmp`'s.
+///
+/// A failure stops the call and is passed on; what went before it stays gone. Never call it
+/// inside a caller's transaction.
 pub fn sweep_unattached(older_than: std.time.Duration, limit: u64 = 500) -> u64 needs { Blobs, sql.Db, std.sys.Clock } fails { Error } {
-    assert false
-    0
+    let grace = if older_than.ns < 0 { 0 } else { older_than.ns }
+    let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, grace)
+    let most: i64 = if limit > std.i64.MAX.to_u64() { std.i64.MAX } else { limit.to_i64() }
+    let due = select_unattached_sql(cutoff, most).query_as<Blob>() catch { e => fail .Database(e) }
+    let swept: u64 = 0
+    for b in due {
+        if purge_if_unattached(b)? {
+            swept += 1
+        }
+    }
+    swept
+}
+
+/// Removes the temporary files a crashed `Blobs.Disk(root)` write left: files named
+/// `<key>.<n>.tmp` in its key folders (`<root>/<2>/<2>/`) whose modification time is more than
+/// `older_than` ago, and answers how many went (ruling L-tmp). A file younger than that stays,
+/// as does every file whose name is not of that form (a stored blob's own file included). Only
+/// folders of two characters of `[a-z0-9]` are entered, and only entries the listing calls
+/// folders: a symbolic link, to a folder or a file, is never followed or removed, so nothing
+/// outside `root` is reached. A folder or file that cannot be read is skipped; this function
+/// fails nothing. A negative `older_than` is read as zero. A write in progress keeps its
+/// temporary file for milliseconds: any grace period of a minute or more leaves it alone.
+pub fn sweep_disk_tmp(root: str, older_than: std.time.Duration) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let grace = if older_than.ns < 0 { 0 } else { older_than.ns }
+    let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, grace)
+    let base = disk_base(root)
+    let removed: u64 = 0
+    for first in key_folders(base) {
+        for second in key_folders(first) {
+            removed += stale_tmp_removed(second, cutoff)
+        }
+    }
+    removed
+}
+
+/// The folder `Blobs.Disk(root)` keeps its key folders in, with a `/` to add a name to.
+priv fn disk_base(root: str) -> str {
+    let base = trimmed_root(root)
+    if base.is_empty() {
+        if root.starts_with("/") { "/" } else { "" }
+    } else {
+        "$base/"
+    }
+}
+
+/// The key folders in `dir` (`dir` empty or ending `/`): entries the listing calls folders
+/// whose name is two characters of `[a-z0-9]`, each as a path ending `/`.
+priv fn key_folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let at = if dir.is_empty() { "." } else { dir.clone() }
+    let entries = std.sys.Fs.list(at) ?? []
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir && is_key_folder(e.name) {
+            out.push("$dir${e.name}/")
+        }
+    }
+    out
+}
+
+/// Whether `name` is two characters of `[a-z0-9]`.
+priv fn is_key_folder(name: str) -> bool {
+    name.len() == 2 && is_key_byte(name.byte(0)) && is_key_byte(name.byte(1))
+}
+
+/// Whether `b` is one of `[a-z0-9]`.
+priv fn is_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Removes the temporary files in the key folder `dir` (ending `/`) last modified before
+/// `cutoff`; answers how many went.
+priv fn stale_tmp_removed(dir: str, cutoff: i64) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let removed: u64 = 0
+    for e in entries {
+        if e.kind != .File || !is_tmp_name(e.name) {
+            continue
+        }
+        let path = "$dir${e.name}"
+        // `stat` reads the entry itself (`lstat`): a link put there since the listing is skipped.
+        let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+        if st.kind != .File || st.modified.ns >= cutoff {
+            continue
+        }
+        if (try std.sys.Fs.remove(path)).is_ok() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Whether `name` is a temporary name `Blobs.Disk` writes: `<key>.<n>.tmp`, a key `is_key`
+/// accepts and a decimal number of 1 to 20 digits.
+priv fn is_tmp_name(name: str) -> bool {
+    // 28 for the key, 1 for each dot, 3 for `tmp`: at least 34 bytes, at most 53.
+    if name.len() < 34 || name.len() > 53 || !name.ends_with(".tmp") {
+        return false
+    }
+    let key = std.bytes.Bytes.new()
+    for i in 0..28 {
+        key.push_byte(name.byte(i))
+    }
+    if !is_key(key.to_str() ?? "") || name.byte(28) != '.' {
+        return false
+    }
+    // The digits sit between the key's dot and `.tmp`.
+    let end = name.len() - 4
+    for i in 29..end {
+        let b = name.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
 }
