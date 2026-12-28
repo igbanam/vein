@@ -20,7 +20,7 @@ pub fn mailbox_packages() -> Vec<str> {
 /// or bare), its name up to the first `.`, `(`, `:`, `<`, `{` or space.
 priv fn mailbox_shared_names() -> Vec<str> {
     let out: Vec<str> = []
-    let texts = [with_app_name(MAILBOXES_TEXT, "blog"), mailboxes_tests_text("blog")]
+    let texts = [with_app_name(MAILBOXES_TEXT.replace("__MAILBOX_LAYER__", SQLITE_MAILBOX_LAYER), "blog"), mailboxes_tests_text("blog")]
     for text in texts {
         for line in text.split("\n") {
             let .Some(name) = declared_name(line) else { continue }
@@ -100,8 +100,8 @@ priv fn mailbox_plan(app: str, name: str, pattern: str, version: i64, database: 
     let edits: Vec<Edit> = []
     let notes: Vec<str> = []
     if first {
-        files.push(File { path: "app/mailboxes.blood", contents: with_app_name(MAILBOXES_TEXT.replace("__MAIL_TASK_BODY__", mail_task_body(database)), package) })
-        files.push(File { path: "app/mailboxes_tests.blood", contents: mailboxes_tests_text(package) })
+        files.push(File { path: "app/mailboxes.blood", contents: with_app_name(MAILBOXES_TEXT.replace("__MAILBOX_LAYER__", mailbox_layer(database)).replace("__MAIL_TASK_BODY__", mail_task_body(database)), package) })
+        files.push(File { path: "app/mailboxes_tests.blood", contents: mailbox_layer_in_tests(mailboxes_tests_text(package), database) })
     }
     files.push(File { path: "app/mailboxes/$snake.blood", contents: mailbox_text(package, names, pattern) })
     files.push(File { path: "app/mailboxes/${snake}_tests.blood", contents: mailbox_tests_text(package, names, pattern, database) })
@@ -110,7 +110,11 @@ priv fn mailbox_plan(app: str, name: str, pattern: str, version: i64, database: 
         edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A message the relay delivered, to route to its mailbox (`Mailboxes`, app/mailboxes.blood).\nInbound { id: i64 }\n/// The nightly clean-up of settled messages (`Mailboxes`).\nMailboxSweep\n" })
         edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".Inbound { id } => Mailboxes.deliver(id)?,\n.MailboxSweep => Mailboxes.sweep()?,\n" })
         edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "Mailboxes,\n" })
-        edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).\nMailboxes.Live(settings.database.clone()),\n" })
+        let live = match database {
+            .Sqlite => "Mailboxes.Live(settings.database.clone()),\n",
+            .Postgresql => "Mailboxes.Live,\n",
+        }
+        edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).\n$live" })
         edits.push(Edit { path: "main.blood", anchor: "// vein:roots", insert: ROOTS_INSERT, optional: true })
         edits.push(migrations_edit(version))
         edits.push(Edit { path: "config/recurring.toml", anchor: "# vein:recurring", insert: "[[task]]\nname = \"mailbox_sweep\"\ncron = \"30 3 * * *\"\njob = \"MailboxSweep\"\n\n", optional: true })
@@ -190,6 +194,78 @@ priv fn sample_address(pattern: str) -> str {
     "$local@$filled"
 }
 
+/// `Mailboxes.Live` and the head of `mail_task_in` for the app's engine: SQLite gives the layer the
+/// database file's path; on PostgreSQL the layer reads the URL itself (`database_url`,
+/// `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn mailbox_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_MAILBOX_LAYER,
+        .Postgresql => POSTGRESQL_MAILBOX_LAYER,
+    }
+}
+
+/// `app/mailboxes_tests.blood`'s `tests` for the app's engine: on PostgreSQL the worker's layer
+/// takes no database (it reads the app's URL when a job runs; the test only provides it).
+priv fn mailbox_layer_in_tests(tests: str, database: Database) -> str {
+    match database {
+        .Sqlite => tests.clone(),
+        .Postgresql => tests.replace("Mailboxes.Live(\"unopened.sqlite3\")", "Mailboxes.Live"),
+    }
+}
+
+/// `Mailboxes.Live` in a SQLite app.
+priv const SQLITE_MAILBOX_LAYER: str = r#"/// `Mailboxes` for the app's lifetime (`main.blood`, at `// vein:layers`): each job opens the
+/// app's database (`database`, the `database` setting) and the app's stored files itself.
+pub layer Mailboxes.Live(database: str): Mailboxes needs { HostServices, std.Log, vein.Secrets } {
+    /// The settings are checked once, when the worker starts.
+    let bad_settings: u64 = mailbox_settings_checked()
+
+    fn deliver(id: i64) fails { vein.job.Error } {
+        mail_task_in(database, .Deliver { id }, mailbox_config())?
+    }
+
+    fn sweep() fails { vein.job.Error } {
+        mail_task_in(database, .Sweep, mailbox_config())?
+    }
+}
+
+/// A job of inbound mail.
+@derive(Copy)
+priv enum MailTask {
+    Deliver { id: i64 }
+    Sweep
+}
+
+/// Runs `task` over the database `database` and the app's stored files.
+priv fn mail_task_in(database: str, task: MailTask, mail: vein.mailbox.Config) needs { HostServices, std.Log } fails { vein.job.Error } {"#
+
+/// `Mailboxes.Live` in a PostgreSQL app.
+priv const POSTGRESQL_MAILBOX_LAYER: str = r#"/// `Mailboxes` for the app's lifetime (`main.blood`, at `// vein:layers`): each job opens the
+/// app's database (its URL from `database_url`, which holds the password and stays redacted) and
+/// the app's stored files itself.
+pub layer Mailboxes.Live: Mailboxes needs { HostServices, std.Log, vein.Secrets } {
+    /// The settings are checked once, when the worker starts.
+    let bad_settings: u64 = mailbox_settings_checked()
+
+    fn deliver(id: i64) fails { vein.job.Error } {
+        mail_task_in(database_url(), .Deliver { id }, mailbox_config())?
+    }
+
+    fn sweep() fails { vein.job.Error } {
+        mail_task_in(database_url(), .Sweep, mailbox_config())?
+    }
+}
+
+/// A job of inbound mail.
+@derive(Copy)
+priv enum MailTask {
+    Deliver { id: i64 }
+    Sweep
+}
+
+/// Runs `task` over the database at `database` and the app's stored files.
+priv fn mail_task_in(database: std.Redacted<str>, task: MailTask, mail: vein.mailbox.Config) needs { HostServices, std.Log } fails { vein.job.Error } {"#
+
 /// The body of `mail_task_in` for the app's engine (ruling L-worker-store): SQLite opens the
 /// file the `database` setting names, PostgreSQL a pool on its URL, closed after; both provide
 /// the app's stored files on disk, as `serve_site` does.
@@ -197,7 +273,7 @@ priv fn mail_task_body(database: Database) -> str {
     let store = "    // The app's stored files: an app that moves them to another store changes it here and in serve_site.\n"
     match database {
         .Sqlite => "${store}    let done = try {\n        provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(\"storage\") } { try mail_task(task, mail) }\n    }\n    match done {\n        .Ok(.Ok(_)) => {},\n        .Ok(.Err(e)) => fail e,\n        .Err(e) => fail vein.job.Error.Database(e),\n    }\n",
-        .Postgresql => "    let pool = sql.pg.Pool.open_url(database) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${store}    provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(\"storage\") } { mail_task(task, mail)? }\n",
+        .Postgresql => "    let pool = sql.pg.Pool.open_url(database.expose()) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${store}    provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(\"storage\") } { mail_task(task, mail)? }\n",
     }
 }
 

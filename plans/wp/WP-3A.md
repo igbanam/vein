@@ -1,7 +1,7 @@
 # WP-3A: PostgreSQL on a real server (wave 4)
 
 Shared by Task 6a (WP-3A-a: the packages and `tools/vein-pg`) and Task 6b (WP-3A-b: generated
-PostgreSQL apps). This part is Task 6a's.
+PostgreSQL apps). Task 6a's part comes first; Task 6b's is at the end ("Task 6b (WP-3A-b)").
 
 ## Task 6a (WP-3A-a)
 
@@ -237,3 +237,217 @@ this task:
 
 Fix round 1 runs: 42 of 42 checks passed on PostgreSQL 19.0 and on 15.20 (exit 0, `--container`
 given; `job.lease_clock` gone, four checks added).
+
+## Task 6b (WP-3A-b)
+
+Branch `w4/wp-3a-b`, worktree `../vein.worktrees/w4-wp-3a-b`, cut from `wave-4` at 15e4345 (after
+Task 7b). Brief `plans/wp/briefs/WP-3A-b-brief.md` with addenda 2 and 3 and the lead's dispatch
+(L-gate8-early, L-job-arm, L-db-url, the relay password, the Task 7b statements, the build after
+every generator).
+
+### Read
+
+`AGENTS.md`; `COMMON.md` ("Wave 4 conventions"); the brief and its addenda; ledger "Wave 4
+(lead)" (W4-6, W4-17, W4-25, W4-31; the entries of Tasks 6a, 5, 8, 7; L-gate8-early, L-job-arm,
+L-relay-http, rr-park-2); contracts 18, 19, 20, 22, 23, 28; `plans/wp/WP-43a-wire.md` (Task 7b:
+43aw-work-beside, 43aw-trim); `plans/wp/WP-39.md`. Signatures checked with `blood show --sig` at
+0.0.25 in the worktree: `vein.Secrets.get(key) -> Option<std.Redacted<str>>`, `config.Value for
+std.Redacted<str>`, `sql.pg.Pool.open_url(url: str)`, `sql.pg.Pool.open(config: PoolConfig)`,
+`sql.pg.PoolConfig { pg, max_size, … }`, `pg.Config.from_url(url) -> Config fails { Error }`
+(`connect_timeout_ms` defaults to 10,000), `sql.pg.Pool.last_server_error(p) ->
+Option<pg.ServerError>` (`code`), `std.enc.base64_str(bytes, .Standard)`, `sql.Error` (`Copy`, no
+text: a failure names no part of the URL).
+
+### What changed in generated apps
+
+1. **L-db-url (the database URL is a secret).** In a PostgreSQL app `Settings` has no field for
+   `database.url` or `queue.database.url`. `main.blood` reads them through `vein.Secrets`:
+   `database_url() -> std.Redacted<str>` (else `DEFAULT_DATABASE_URL`,
+   `postgres://postgres@localhost/<app>`, the old field's default), `queue_apart() -> bool`
+   (`queue.database.url` set and not empty) and `queue_database_url() -> std.Redacted<str>`. Every
+   pool is opened with `sql.pg.Pool.open_url(<redacted>.expose())`, the only place a URL is a
+   `str`. The worker layers (`StorageSweeps.Live(grace)`, `PasswordResetMail`,
+   `ExpiredSessions.Live`, `Mailboxes.Live`) take no URL: each reads `database_url()` when a job
+   runs and hands it on as `database: std.Redacted<str>`. The functions with the database's
+   services (`__DB_NEEDS__`) need `vein.Secrets` too; every caller already runs inside the
+   app-lifetime `provide` that holds it. SQLite apps are byte for byte as before (the doc comment
+   of `queue_database` moved into the SQLite token's text, so the output is unchanged; the SQLite
+   digests did not move, only the API PostgreSQL one).
+2. **rr-park-2 (the cable's own pool).** A full PostgreSQL app opens the cable's pool with
+   `sql.pg.Pool.open(cable_pool_config(database_url())?)`: `pg.Config.from_url(url.expose())`,
+   `connect_timeout_ms = CABLE_CONNECT_TIMEOUT_MS` (5,000), `sql.pg.PoolConfig { pg: config,
+   max_size: 1 }`.
+3. **What `serve --prepare` and the `db` commands say on PostgreSQL** (Step 2):
+   `describe_reached(e, pool)` reads the server's SQLSTATE from the pool:
+   - 3D000: `the database database.url names does not exist: create it once (createdb, or CREATE
+     DATABASE as a user allowed to), then start again` (was `database error Error.Internal`);
+   - 28P01 or 28000: `the server refused the user or the password database.url gives` (was
+     `database error Error.Connection`);
+   - a connection failure with no server answer: `cannot reach the PostgreSQL server database.url
+     names: is it running, and are its host and port right?` (was `database error
+     Error.Connection`);
+   - anything else: the old text and ` (SQLSTATE <code>)`.
+4. **The mailbox's `settled` record** writes `state=delivered` (and `pending`, `unrouted`,
+   `failed`); it wrote `state=state.delivered` (seen on the first real worker run).
+
+### The acceptance tool (gate 8)
+
+`blood run vein_accept.main [-- --postgres-url URL | --postgres-url-file PATH]` (plus the old
+options). 79 steps: the 26 as before (`plan` is unchanged, so its titles are byte for byte the
+old ones; only the `N/M` total moved from 26 to 79), 7 SQLite steps after them, 46 PostgreSQL
+steps. Without a server each PostgreSQL step prints `blocked  N/79  <title>  (no --postgres-url)`,
+is not performed and does not fail the run; the run ends `vein_accept: 46 steps blocked (no
+--postgres-url), not run and not passed` and `every step that ran passed; the PostgreSQL steps are
+blocked (give --postgres-url to run them)`. `--plan` marks them `(blocked: no --postgres-url)`.
+
+- The URL: a `std.Redacted<str>`; never printed, never in a title, never an argument of a child.
+  `--postgres-url-file` reads it from a file's first line, so it is not in `ps` either (used for
+  every run here). A usage error never repeats an argument that names `postgres` or holds `://` or
+  `@`. It reaches `sql.pg` in the tool (the run's databases, rows and the broadcast) and the apps
+  through `<app>/.env`, written with mode 0600 (`DATABASE__URL=…`; development reads `.env`).
+- The relay password: `<app> credentials fetch mailbox.ingress_password`, run by the tool with its
+  output captured into memory (never kept in a step's output), sent only in the request's
+  `Authorization: Basic` header over loopback; `web.force_tls` is the development default (off), so
+  plain HTTP is taken in (L-relay-http).
+- Each run makes its own databases, `vein_accept_<pid>_<clock>_pgblog` and `…_pgblogapi`
+  (`DROP DATABASE IF EXISTS … WITH (FORCE)` then `CREATE DATABASE`), and drops them at the end,
+  passed or failed (kept with `--keep`).
+- New dependencies of the tool (not a package; no row of contracts 1): `sql`, `sql.pg`,
+  `vein.cable`, `vein.cable.pg` (as `tools/vein-pg` has); capabilities `.Random`, `.Scheduler`
+  added.
+
+### Rulings
+
+Ruling 6b-layers-read-the-url: on PostgreSQL the worker layers take no URL argument and read
+`database_url()` themselves — why: a layer's arguments are evaluated where it is provided, in
+`run`'s app-lifetime `provide`, and `vein.Secrets` is provided in that same list, so an argument
+cannot call it; reading it in the layer keeps the URL `Redacted` with no second reader of the
+settings — cost if wrong: the layers' signatures differ by engine, and an app made before 0.6.0
+must add `database_url()` (upgrade step below) before `vein generate mailbox` or `vein generate
+authentication` works in it on PostgreSQL. (A `Settings` field typed `std.Redacted<str>` would
+also have worked, `config.Value` is implemented for it; the ruling names `vein.Secrets`.)
+
+Ruling 6b-cable-pg-config: the cable pool's config is built with `pg.Config.from_url`, `pg` being
+`sql.pg`'s own dependency, named without a direct dependency (Blood 0.0.25 resolves it in an app
+that has `sql.pg`; `vein check` and `vein build` pass) — why: `sql.pg` has no way to give a pool a
+size from a URL, and `max_size: 1` is the ruling — cost if wrong: a Blood that stops resolving a
+dependency's dependency needs `pg` in the generated manifest (a change to design 5's list, the
+owner's), or `open_url` with `connect_timeout=5` in the URL and the default size.
+
+Ruling 6b-describe-reached: `serve --prepare` and `db` on PostgreSQL say the SQLSTATE's reason
+in words (3D000, 28P01/28000, no answer) — why: Step 2's "a message a user can act on"; `sql.Error`
+is `Internal` for a missing database — cost if wrong: a stale `last_server_error` from an earlier
+call on the same pool could be named (each command opens a fresh pool).
+
+Ruling 6b-broadcast-publisher: gate 8's broadcast is published by the tool through
+`vein.cable.pg.PubSub` on the app's database, a second process, while the app's server holds the
+signed stream open — why: a generated controller cannot publish (`Site.Web`'s needs have no
+`vein.cable.PubSub`, and adding it breaks the app's own tests); a second process is what a worker
+would be — cost if wrong: publishing from inside a request is not exercised (the same layer).
+
+Ruling 6b-schedule-every-minute: the clean-ups are run by `jobs schedule` with their task's cron
+edited to every minute, and `jobs work` — why: it runs the real task names of
+`config/recurring.toml` through the scheduler, with no copy of the app's `Jobs` in the tool — cost
+if wrong: up to a minute's wait per clean-up step.
+
+Ruling 6b-blocked-passes: blocked steps are not failures; the exit status stays 0 and the count is
+said — why: "reported `blocked`" (the brief) on a machine with no server, while the 33 that can
+run still gate — cost if wrong: a reader of the exit status alone does not see that 46 did not run.
+
+Ruling 6b-env-file: the apps get the run's database URL from `.env` (mode 0600), not an
+environment entry — why: a process's environment can be listed by its user; the file is the app's
+own setting — cost if wrong: none; production apps read it from the credentials or the variable.
+
+### Steps on the servers, and their results
+
+Gate 8 at 9163eac (the code; the last commit changes only the no-server run's final line and
+these notes), each run alone, the tool from the worktree store:
+
+- PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1), `vein-w4-pg19` on 127.0.0.1:5449: 79 of 79 `ok`, exit
+  0, both databases dropped, the temporary folder removed.
+- PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1), `vein-w4-pg15` on 127.0.0.1:5445: 79 of 79 `ok`,
+  exit 0.
+- No server: 33 `ok`, 46 `blocked`, exit 0.
+- The logs of both server runs hold neither the server's password nor the relay's (`grep -F`: 0).
+
+What the PostgreSQL steps proved, on both servers: `vein new --database postgresql`, scaffold, job,
+mailer, authentication, mailbox and a `rich_text` scaffold generated into one app; `db migrate` (8
+migrations: the storage and job migrations' multi-statement `up`), `db rollback` until `0
+migrations rolled back` (each split `down`, routed item A2), `db migrate` again, `db seed` (a user
+registered); `vein ci` and `vein build` after every generator (no `UseUninit`, 43aw-work-beside
+holds); the server: `/up`, the cable stream without a token 404, `/posts`, the signed stream
+opened and a broadcast published through `vein.cable.pg` arriving on it (routed item A13), a relay
+message 204, a password-reset form 3xx, a post 3xx, a rich-text article 3xx; `jobs work` until
+`pgblog.mailbox: settled op=settle state=delivered` (the `Jobs.Inbound` arm through
+`Mailboxes.Live`, L-job-arm) and `job performed job=PasswordReset … outcome=ok` (the reset job
+opening its own pool in the worker, routed item A1); `StorageSweep` and the session trim (below);
+`serve --prepare` on a database that does not exist (exit 1, the message above) and on the one that
+exists (`prepared migrations=0`, `/up`). The `--api` app: new, scaffold, authentication, migrate,
+rollback to none, migrate, check, test, build, `/up`.
+
+Task 7b's statements, run on both servers: two stored files nothing is attached to (`created_at`
+two days ago and now), `storage_sweep` at every minute, `jobs schedule` and `jobs work` until
+`pgblog.storage: swept op=sweep_unattached removed=1 … failed=0`; then the old file's row is gone
+(count 0) and the young one's is kept (count 1). In the `--api` app a user with two sessions
+(`created_at` 31 days ago and now), `session_trim` at every minute, until `pgblogapi.sessions:
+trimmed op=trim count=1`; the old session is gone, the live one kept. The trim's `DELETE … LIMIT
+$batch` with `batch` an `i64` bound parameter is accepted by PostgreSQL 19.0 and 15.20.
+
+`tools/vein-pg` at this branch's head (the packages are those of the trunk): 50 of 50 on
+PostgreSQL 19.0 and on 15.20 (`--container` given).
+
+### A finding for the lead (packages, not this task's): a database that stops answering stalls the server
+
+Measured by hand on PostgreSQL 15.20 with a scratch full PostgreSQL app (this branch's generated
+text, the cable pool of item 2), `docker pause vein-w4-pg15` to make the server stop answering
+without refusing connections:
+
+1. A signed stream open (the cable listening), then the pause: every `GET /up` timed out at 20 s
+   for the whole 13 minutes of the pause; no `vein.cable` record was written; `/up` answered in
+   0.5 ms the moment the server was unpaused.
+2. The pause first, then a stream opened: `WARN vein.cable: cable backend failed op=listen
+   store=pg` 5 s after it (the 5 s connect timeout of item 2 works), yet every `GET /up` still
+   timed out at 15 s for the 7 minutes measured; at once after the unpause.
+3. No stream open: the pause made no difference (`/up` under 1 ms throughout).
+
+So while PostgreSQL does not answer (a network partition, a hung server, not a refused
+connection), a server with a listened stream answers nothing, `/up` included, though the cable's
+own connect is bounded. Something on the tick's path waits without a bound: in 1, the listening
+connection already open; in 2, apparently the stream's reads through the app's request pool (whose
+connect timeout is `sql.pg`'s 10 s, retried every tick). It is in `vein.cable.pg`/`vein.cable` or
+upstream (`pg` has no read timeout), not in generated text; not fixed here. Task 6a's measurement
+(a stalled poll once per back-off window) holds for a server that refuses connections; this case
+was not measured before.
+
+### Upgrade note (an app made before 0.6.0 on PostgreSQL)
+
+The app keeps working as it is; these hand steps make its URL a secret, and are needed before
+`vein generate mailbox` or `vein generate authentication --api` is run in it (their files call
+`database_url()`):
+
+1. In `main.blood`'s `Settings`, delete the `database` field (`@config.Config(key:
+   "database.url")`) and the `queue_database` field (`@config.Config(key: "queue.database.url")`)
+   with its two doc lines. `config/app.toml`, the credentials and `<APP>_DATABASE__URL` keep
+   their `database.url`.
+2. Replace the function `queue_database(settings)` with the four items of a new app's
+   `main.blood`: `DEFAULT_DATABASE_URL`, `database_url()`, `queue_apart()`,
+   `queue_database_url()` (and `describe_reached` for the new messages).
+3. Write `sql.pg.Pool.open_url(database_url().expose())?` for each
+   `sql.pg.Pool.open_url(settings.database)?`; `let queue_pool =
+   sql.pg.Pool.open_url(queue_database_url().expose())?` for the two lines `let queue =
+   queue_database(settings)` and `let queue_pool = sql.pg.Pool.open_url(queue)?`; and
+   `!queue_apart()` for each `settings.queue_database.is_empty()`.
+4. Add `vein.Secrets` to the `needs` of every function whose `needs` lists `std.sys.TlsRoots`
+   (`prepare`, `database`, `seed_database`, `work_jobs`, `work_beside`, `schedule_jobs`,
+   `relay_jobs`, `relay_once`, `relay_batch`, `failed_jobs`, `act_on_failed`).
+5. With authentication: in `app/controllers/passwords.blood` make the layer `pub layer
+   PasswordResetMail: PasswordResets needs { HostServices, std.Log, vein.mail.Delivery,
+   vein.Secrets }` calling `send_with_database(email, database_url())`, make that function's
+   parameter `database: std.Redacted<str>` and its open `sql.pg.Pool.open_url(database.expose())`;
+   in `main.blood` write `PasswordResetMail,` for `PasswordResetMail(settings.database.clone()),`.
+6. Optional, a full app's cable pool (rr-park-2): write `let cable_pool =
+   sql.pg.Pool.open(cable_pool_config(database_url())?)?` for `let cable_pool =
+   sql.pg.Pool.open_url(settings.database)?` and copy `CABLE_CONNECT_TIMEOUT_MS` and
+   `cable_pool_config` from a new app.
+
+Then `vein check`. Not run on a real 0.5.0 app here (Task 13's upgrade pass).

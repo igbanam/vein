@@ -1,0 +1,245 @@
+namespace vein_accept
+
+// The steps after the first 26 (Task 6b): the full SQLite app's mailbox and rich text, then the
+// PostgreSQL steps, `blocked` without a server.
+
+/// The whole plan in the default mode, without (`postgres` false) or with a server.
+priv fn whole_plan(postgres: bool) -> Vec<Step> {
+    full_plan(.None, "/w", "/t", HEAD_ID, postgres, "7_9")
+}
+
+/// The titles of `steps` from the 1-based `from` on.
+priv fn titles_from(steps: Vec<Step>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for s in steps {
+        i += 1
+        if i >= from { out.push(s.title.clone()) }
+    }
+    out
+}
+
+/// How many of `steps` are blocked.
+priv fn blocked_count(steps: Vec<Step>) -> u64 {
+    let n: u64 = 0
+    for s in steps {
+        if s.action is .Blocked { .. } { n += 1 }
+    }
+    n
+}
+
+// Arguments
+
+test "--postgres-url gives the server's url" {
+    assert options_of(["--postgres-url", "postgres://u:p@127.0.0.1:5449/postgres"])?.postgres.is_some()
+}
+
+test "--postgres-url keeps the url as given" {
+    let url = options_of(["--postgres-url", "postgres://u:p@127.0.0.1:5449/postgres"])?.postgres ?? std.Redacted.new("")
+    assert url.expose() == "postgres://u:p@127.0.0.1:5449/postgres"
+}
+
+test "--postgres-url-file gives the file holding the url" {
+    assert options_of(["--postgres-url-file", "/s/pg.url"])?.postgres_file == .Some("/s/pg.url")
+}
+
+test "--postgres-url and --postgres-url-file together are a usage error" {
+    assert usage_error(["--postgres-url", "postgres://h/d", "--postgres-url-file", "/s/pg.url"])
+}
+
+test "--postgres-url given twice is a usage error" {
+    assert usage_error(["--postgres-url", "postgres://h/d", "--postgres-url", "postgres://h/e"])
+}
+
+test "--postgres-url without its value is a usage error" {
+    assert usage_error(["--postgres-url"])
+}
+
+test "no argument gives no server" {
+    assert options_of([])?.postgres.is_none()
+}
+
+test "an unknown argument holding a url is not repeated in the message" {
+    let message = match try parse_args(["--postgres-url=postgres://u:secretword@h/d"]) {
+        .Err(.Usage { message }) => message,
+        _ => "",
+    }
+    assert !message.contains("secretword")
+}
+
+test "an unknown argument holding a url is still a usage error" {
+    assert usage_error(["--postgres-url=postgres://u:secretword@h/d"])
+}
+
+test "an unknown argument holding no url is named" {
+    let message = match try parse_args(["--frobnicate"]) {
+        .Err(.Usage { message }) => message,
+        _ => "",
+    }
+    assert message.contains("--frobnicate")
+}
+
+test "the usage line names the server's options" {
+    assert USAGE.contains("[--postgres-url URL | --postgres-url-file PATH]")
+}
+
+// The plan
+
+test "the whole plan begins with the 26 steps' titles" {
+    let first: Vec<str> = []
+    for t in titles_from(whole_plan(false), 1) {
+        if first.len() < 26 { first.push(t.clone()) }
+    }
+    assert first == local_titles()
+}
+
+test "the full sqlite app grows a mailbox and a rich-text scaffold after the 26 steps" {
+    let expected: Vec<str> = [
+        "blog: vein generate mailbox Support support@*",
+        "blog: vein generate scaffold Article title:str body:rich_text",
+        "blog: vein db migrate",
+        "blog: vein ci (config/ci.toml: vein check, vein test)",
+        "blog: vein build",
+        "blog: serve --addr 127.0.0.1 --port 0; GET /up, POST /vein/mailbox/relay with the relay's password (204), POST /passwords with the form of /passwords/new (3xx), POST /articles with the form of /articles/new (3xx); SIGTERM",
+        "blog: jobs work until the log has `blog.mailbox: settled op=settle state=delivered` and `job performed job=PasswordReset outcome=ok`; SIGTERM",
+    ]
+    let got: Vec<str> = []
+    for t in titles_from(whole_plan(false), 27) {
+        if got.len() < 7 { got.push(t.clone()) }
+    }
+    assert got == expected
+}
+
+test "the full sqlite app is built after every generator has run" {
+    assert titles_from(whole_plan(false), 31).get_cloned(0) == .Some("blog: vein build")
+}
+
+test "without a server every postgresql step is blocked" {
+    assert blocked_count(whole_plan(false)) == 46
+}
+
+test "with a server no step is blocked" {
+    assert blocked_count(whole_plan(true)) == 0
+}
+
+test "with a server the plan has the same steps as without" {
+    assert titles(whole_plan(true)) == titles(whole_plan(false))
+}
+
+test "a blocked step says why" {
+    let last = whole_plan(false).get_cloned(78) ?? Step { title: "", action: .Blocked { why: "" } }
+    assert last.action == .Blocked { why: "no --postgres-url" }
+}
+
+test "the postgresql full app is made on postgresql" {
+    assert titles(whole_plan(true)).contains("pgblog: vein new pgblog --database postgresql --vein-path /w")
+}
+
+test "the postgresql full app's migrations are rolled back to none and applied again" {
+    let t: Vec<str> = []
+    for title in titles_from(whole_plan(true), 46) {
+        if t.len() < 3 { t.push(title.clone()) }
+    }
+    assert t == ["pgblog: vein db migrate", "pgblog: vein db rollback, again until no migration is left", "pgblog: vein db migrate"]
+}
+
+test "the rollback runs until no migration is left" {
+    let step = whole_plan(true).get_cloned(46) ?? Step { title: "", action: .Blocked { why: "" } }
+    assert step.action == .VeinUntil { vein: "/t/bin/vein", cwd: "/t/apps/pgblog", args: ["db", "rollback"], store: "/t/stores/pgblog", until: "0 migrations rolled back", most: 50 }
+}
+
+test "each postgresql app has a database of its own, named for the run" {
+    let names: Vec<str> = []
+    for s in whole_plan(true) {
+        if s.action is .CreateDatabase { name } { names.push(name.clone()) }
+    }
+    assert names == ["vein_accept_7_9_pgblog", "vein_accept_7_9_pgblogapi"]
+}
+
+test "the postgresql full app's server checks a broadcast on its own database" {
+    let found = false
+    for s in whole_plan(true) {
+        if s.action is .Live { checks, .. } && checks.contains(.Broadcast { database: "vein_accept_7_9_pgblog" }) { found = true }
+    }
+    assert found
+}
+
+test "the stored files' sweep runs on the server and the old file goes" {
+    assert titles(whole_plan(true)).contains("pgblog: on the server: the file uploaded two days ago is gone")
+}
+
+test "the session trim runs on the server and the old session goes" {
+    assert titles(whole_plan(true)).contains("pgblogapi: on the server: the session given 31 days ago is gone")
+}
+
+test "serve --prepare is tried on a database that does not exist" {
+    let found = false
+    for s in whole_plan(true) {
+        if s.action is .AppFails { expect, .. } && expect == "does not exist: create it once" { found = true }
+    }
+    assert found
+}
+
+test "serve --prepare is tried on the database that exists" {
+    assert titles(whole_plan(true)).contains("pgblog: serve --prepare --addr 127.0.0.1 --port 0; the log says `prepared migrations=0`, GET /up; SIGTERM")
+}
+
+test "the storage sweep's task is made to run every minute" {
+    let step = every_minute("/a", "pgblog", ("storage_sweep", "0 4 * * *"))
+    assert step.action == .Edit { path: "/a/config/recurring.toml", find: "name = \"storage_sweep\"\ncron = \"0 4 * * *\"\n", replace: "name = \"storage_sweep\"\ncron = \"* * * * *\"\n" }
+}
+
+test "a database is named for the run and the app" {
+    assert database_name("7_9", "pgblog") == "vein_accept_7_9_pgblog"
+}
+
+// Running
+
+test "a blocked step is not performed" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(whole_plan(false), false)
+        assert Perform.ScriptedControl.performed().len() == 33
+    }
+}
+
+test "blocked steps do not fail the run" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        assert run_steps(whole_plan(false), false) == 0
+    }
+}
+
+test "a blocked step is printed blocked" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(whole_plan(false), false)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("blocked  79/79  pgblogapi: on the server: the session given now is kept  (no --postgres-url)")
+    }
+}
+
+test "the run says how many steps were blocked" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Perform.Scripted(0) } {
+        run_steps(whole_plan(false), false)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("vein_accept: 46 steps blocked (no --postgres-url), not run and not passed")
+    }
+}
+
+test "the dry run marks a blocked step" {
+    provide { std.sys.Stdio.Capture } {
+        print_plan(whole_plan(false))
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("79/79  pgblogapi: on the server: the session given now is kept  (blocked: no --postgres-url)")
+    }
+}
+
+test "the dry run's first 26 lines name the 26 steps over the whole plan" {
+    provide { std.sys.Stdio.Capture } {
+        print_plan(whole_plan(false))
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("26/79  blogapi: serve --addr 127.0.0.1 --port 0; GET /up; SIGTERM\n27/79  blog: vein generate mailbox Support support@*\n")
+    }
+}
+
+test "a run's databases are named for its temporary folder" {
+    assert run_of("/tmp/vein-accept-123-456") == "123_456"
+}
+
+test "a folder that is not this tool's names the run run" {
+    assert run_of("/tmp/other") == "run"
+}
