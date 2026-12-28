@@ -97,3 +97,26 @@ writes nothing and `vein.turbo.broadcast` fails for it; `pub fn vein.cable.publi
   `sql.frag(JOB_LOCK_CLASS)` lines carry `// vein:trusted a constant integer`.
 - H12d: `parse_signatures` keeps an unindented `fn …` line (an operation asked for alone); the
   baseline itself is the lead's to re-record at the exit.
+
+## Item 3: `vein.dom` limits (C-2, C-9) and the form attributes (A-11)
+
+- `Limits` gains `max_nodes: u64 = 100_000` and `max_attributes: u64 = 256`, both `TooLarge`.
+- Ruling: the node count is checked before each token (one token adds at most two nodes), so the
+  tables hold at most `max_nodes + 2` before the refusal; the attribute count is checked in the
+  tokenizer before it reads the next attribute, and counts attributes as written (a repeated
+  name each time), so no tag ever collects more than the limit — why: the memory C-2 measured
+  (2 million bare attributes on one tag) is spent while reading, before any later check — cost
+  if wrong: a tag repeating one name 257 times is refused although it keeps one attribute.
+- The sanitiser's second read of its own output lifts the bytes, the nodes and the attributes
+  (`own_output()`; ruling on C-9 question 1); no input found tells the two apart, so this is not
+  mutation-checked (stated).
+- `vein.richtext.held` takes the smaller of each of the four fields and the default.
+- `form formmethod formtarget formenctype formnovalidate` join `NEVER_KEPT_ATTRS`; `Policy`'s
+  doc names them.
+- Six large-input tests that exceeded 100,000 nodes now say what holds: the parse tests lift the
+  node limit (they hold the reader linear), the sanitize and `plain_text` ones read a list of
+  49,000 items and a list past the limit (as text / empty), and rich text's "four mebibytes of
+  markup are stored" stores 32,768 paragraphs of 128 bytes (65,536 nodes).
+- What users see: a rich-text body (or any `sanitize` input) with more than 100,000 nodes or a
+  tag with more than 256 attributes is refused by `vein.richtext.write` (`Markup(TooLarge)`) and
+  written as escaped text by `sanitize`.
