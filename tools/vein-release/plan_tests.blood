@@ -14,7 +14,7 @@ priv fn usage_of(args: Vec<str>) -> str {
 }
 
 priv fn where_host() -> Where {
-    Where { workspace: "/src/vein", tmp: "/tmp/r", out: "/out/dist", head: HEAD, version: "1.2.3", toolchain: "0.0.9", tar: .Bsd }
+    Where { workspace: "/src/vein", tmp: "/tmp/r", out: "/out/dist", head: HEAD, version: "1.2.3", toolchain: "0.0.9", tar: .Bsd, run: "7-9" }
 }
 
 priv fn titles(steps: Vec<Step>) -> str {
@@ -398,7 +398,176 @@ test "the sums file of an empty folder is empty" {
 // Containers.
 
 test "a container is named for the wave, the target and its part" {
-    assert container_name(.LinuxX86_64, "build") == "vein-w4-release-linux-x86_64-build"
+    assert container_name(.LinuxX86_64, "7-9", "build") == "vein-w4-release-linux-x86_64-7-9-build"
+}
+
+test "two runs of one target never share a container name" {
+    assert container_name(.LinuxArm64, "7-9", "build") != container_name(.LinuxArm64, "7-10", "build") && container_name(.LinuxArm64, "7-9", "try") != container_name(.LinuxArm64, "7-10", "try")
+}
+
+test "every container a Linux plan names is this run's" {
+    let mine = true
+    for line in commands(linux_steps(.LinuxArm64)) {
+        if line.contains("vein-w4-release-") && !line.contains("vein-w4-release-linux-arm64-7-9-") {
+            mine = false
+        }
+    }
+    assert mine
+}
+
+test "the plans of two runs name no container in common" {
+    let other = where_host()
+    other.run = "8-1"
+    other.tmp = "/tmp/s"
+    let theirs = match try plan_linux(other, .LinuxArm64) {
+        .Ok(steps) => commands(steps),
+        .Err(_) => [],
+    }
+    let shared = theirs.is_empty()
+    for line in theirs {
+        if line.contains("-7-9-") {
+            shared = true
+        }
+    }
+    assert !shared
+}
+
+test "a run's id is digits and dashes" {
+    assert is_run_id("71234-99887766")
+}
+
+test "a run's id with a space is refused" {
+    assert !is_run_id("7 9")
+}
+
+test "a run's id that could be read as an option is refused" {
+    assert !is_run_id("-7")
+}
+
+test "an empty run id is refused" {
+    assert !is_run_id("")
+}
+
+test "the Linux plan refuses a run id that is not one" {
+    let w = where_host()
+    w.run = "x; rm"
+    assert (try plan_linux(w, .LinuxArm64)) is .Err(.Failed { .. })
+}
+
+// The output folder belongs to one release.
+
+priv const OTHER: str = "fedcba9876543210fedcba9876543210fedcba98"
+
+priv fn refusal(folder: Folder) -> str {
+    match folder {
+        .Refused { message } => message.clone(),
+        _ => "",
+    }
+}
+
+test "the record is one line: the version and the full commit" {
+    assert record_text("1.2.3", HEAD) == "vein 1.2.3 0123456789abcdef0123456789abcdef01234567\n"
+}
+
+test "the record's name is not an archive's" {
+    assert !is_archive_name(RECORD_NAME)
+}
+
+test "a record is read back as its version and commit" {
+    assert parse_record(record_text("1.2.3", HEAD)) == .Some(("1.2.3", HEAD))
+}
+
+test "a record with a short commit is not a record" {
+    assert parse_record("vein 1.2.3 0123456789ab\n") == .None
+}
+
+test "a record with a second line is not a record" {
+    assert parse_record("vein 1.2.3 $HEAD\nvein 1.2.4 $OTHER\n") == .None
+}
+
+test "a record with a fourth word is not a record" {
+    assert parse_record("vein 1.2.3 $HEAD extra\n") == .None
+}
+
+test "a record that does not start with vein is not a record" {
+    assert parse_record("blood 1.2.3 $HEAD\n") == .None
+}
+
+test "an empty file is not a record" {
+    assert parse_record("") == .None
+}
+
+test "an empty folder is fresh" {
+    assert folder_decision("/out/dist", .None, [], "1.2.3", HEAD) == .Fresh
+}
+
+test "a folder with the same record is accepted" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "SHA256SUMS", "vein-1.2.3-linux-arm64.tar.gz"], "1.2.3", HEAD) == .Same
+}
+
+test "a folder whose record names another commit is refused" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", OTHER)), [RECORD_NAME], "1.2.3", HEAD) is .Refused { .. }
+}
+
+test "the refusal for another commit names the folder and both commits" {
+    let message = refusal(folder_decision("/out/dist", .Some(record_text("1.2.3", OTHER)), [RECORD_NAME], "1.2.3", HEAD))
+    assert message.contains("/out/dist") && message.contains(HEAD) && message.contains(OTHER)
+}
+
+test "a folder whose record names another version is refused" {
+    assert refusal(folder_decision("/out/dist", .Some(record_text("1.2.2", HEAD)), [RECORD_NAME], "1.2.3", HEAD)).contains("vein 1.2.2")
+}
+
+test "a folder with archives and no record is refused" {
+    assert refusal(folder_decision("/out/dist", .None, ["vein-1.2.3-linux-arm64.tar.gz", "SHA256SUMS"], "1.2.3", HEAD)).contains("no release-record.txt")
+}
+
+test "a folder with a record and an unrelated file is accepted" {
+    assert folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "notes.txt", ".DS_Store"], "1.2.3", HEAD) == .Same
+}
+
+test "a folder with no record and only unrelated files is fresh" {
+    assert folder_decision("/out/dist", .None, ["notes.txt"], "1.2.3", HEAD) == .Fresh
+}
+
+test "a folder whose record cannot be read is refused" {
+    assert refusal(folder_decision("/out/dist", .Some("vein\n"), [RECORD_NAME], "1.2.3", HEAD)).contains("release-record.txt")
+}
+
+test "a folder with the same record and an archive of another version is refused" {
+    assert refusal(folder_decision("/out/dist", .Some(record_text("1.2.3", HEAD)), [RECORD_NAME, "vein-1.2.2-linux-arm64.tar.gz"], "1.2.3", HEAD)).contains("vein-1.2.2-linux-arm64.tar.gz")
+}
+
+test "a refusal prints the record's control bytes as question marks" {
+    assert !refusal(folder_decision("/out/dist", .Some("vein 1\u{1b}2 $OTHER\n"), [RECORD_NAME], "1.2.3", HEAD)).contains("\u{1b}")
+}
+
+// Paths are checked before anything is made.
+
+test "plain workspace and temporary paths pass the check" {
+    assert (try check_paths("/src/vein", "/tmp/vein-release-7-9")) is .Ok(_)
+}
+
+test "a temporary path that is not plain fails the check" {
+    assert (try check_paths("/src/vein", "/tmp/my folder/vein-release-7-9")) is .Err(.Failed { .. })
+}
+
+test "a workspace path that is not plain fails the check" {
+    assert (try check_paths("/src/ve\"in", "/tmp/vein-release-7-9")) is .Err(.Failed { .. })
+}
+
+test "a run's temporary folder is named for the run" {
+    assert temp_path("/tmp", "7-9") == "/tmp/vein-release-7-9"
+}
+
+// Git is asked with the path after `--`.
+
+test "git is asked whether it ignores a path with the path after two dashes" {
+    assert ignore_args("/src/vein", "/src/vein/dist") == ["-C", "/src/vein", "check-ignore", "-q", "--", "/src/vein/dist"]
+}
+
+test "a licence is read from the commit, not the working files" {
+    assert show_args("/src/vein", HEAD, "vendor/hotwire/LICENSE-turbo") == ["-C", "/src/vein", "show", "0123456789abcdef0123456789abcdef01234567:vendor/hotwire/LICENSE-turbo"]
 }
 
 test "a container starts from debian:trixie-slim for its platform with BLOOD_CPU=generic" {
@@ -456,7 +625,7 @@ test "the host plan runs about, new, check and test with the unpacked vein" {
 
 test "the host plan publishes the archive last" {
     let steps = host_steps()
-    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-macos-arm64.tar.gz", out: "/out/dist" })
+    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-macos-arm64.tar.gz", out: "/out/dist", version: "1.2.3", commit: HEAD })
 }
 
 test "the host plan refuses a workspace path that is not plain" {
@@ -477,39 +646,39 @@ test "the Linux plan's host package names the clone inside the container" {
 
 test "the Linux plan gives the clone to root in the build container before blood reads it" {
     let steps = linux_steps(.LinuxArm64)
-    assert place_of(steps, "vein-w4-release-linux-arm64-build chown -R root:root /src") < place_of(steps, "vein-w4-release-linux-arm64-build blood pkg lock")
+    assert place_of(steps, "vein-w4-release-linux-arm64-7-9-build chown -R root:root /src") < place_of(steps, "vein-w4-release-linux-arm64-7-9-build blood pkg lock")
 }
 
 test "the Linux plan gives the clone to root in the fresh container before vein reads it" {
     let steps = linux_steps(.LinuxArm64)
-    assert place_of(steps, "vein-w4-release-linux-arm64-try chown -R root:root /src") < place_of(steps, "new shop --vein-path /src")
+    assert place_of(steps, "vein-w4-release-linux-arm64-7-9-try chown -R root:root /src") < place_of(steps, "new shop --vein-path /src")
 }
 
 test "the Linux plan builds inside the build container" {
     let steps = linux_steps(.LinuxX86_64)
-    assert has_command(steps, "docker exec -w /work/host vein-w4-release-linux-x86_64-build blood build veinhost.main --release -o /work/vein")
+    assert has_command(steps, "docker exec -w /work/host vein-w4-release-linux-x86_64-7-9-build blood build veinhost.main --release -o /work/vein")
 }
 
 test "the Linux plan compares the stamp inside the build container" {
     let steps = linux_steps(.LinuxArm64)
-    assert has_action(steps, .Child { program: "docker", args: ["exec", "-w", "/work/empty", "vein-w4-release-linux-arm64-build", "/work/vein", "about"], cwd: "/tmp/r", env: [], expect: .Some("vein 1.2.3\nblood toolchain 0.0.9\nnot in an app (no package.blood here)\nbuild 0123456789ab linux-arm64\n") })
+    assert has_action(steps, .Child { program: "docker", args: ["exec", "-w", "/work/empty", "vein-w4-release-linux-arm64-7-9-build", "/work/vein", "about"], cwd: "/tmp/r", env: [], expect: .Some("vein 1.2.3\nblood toolchain 0.0.9\nnot in an app (no package.blood here)\nbuild 0123456789ab linux-arm64\n") })
 }
 
 test "the Linux plan removes the build container before it starts the fresh one" {
     let steps = linux_steps(.LinuxArm64)
-    assert place_of(steps, "docker rm -f vein-w4-release-linux-arm64-build") < place_of(steps, "--name vein-w4-release-linux-arm64-try")
+    assert place_of(steps, "docker rm -f vein-w4-release-linux-arm64-7-9-build") < place_of(steps, "--name vein-w4-release-linux-arm64-7-9-try")
 }
 
 test "the Linux plan runs about, new, check and test with the unpacked vein in the fresh container" {
     let steps = linux_steps(.LinuxArm64)
-    let at = "docker exec -w /work/apps vein-w4-release-linux-arm64-try /work/vein-1.2.3-linux-arm64/vein"
-    let shop = "docker exec -w /work/apps/shop vein-w4-release-linux-arm64-try /work/vein-1.2.3-linux-arm64/vein"
+    let at = "docker exec -w /work/apps vein-w4-release-linux-arm64-7-9-try /work/vein-1.2.3-linux-arm64/vein"
+    let shop = "docker exec -w /work/apps/shop vein-w4-release-linux-arm64-7-9-try /work/vein-1.2.3-linux-arm64/vein"
     assert has_command(steps, "$at about") && has_command(steps, "$at new shop --vein-path /src") && has_command(steps, "$shop check") && has_command(steps, "$shop test")
 }
 
 test "the Linux plan publishes the archive last, after the fresh container's run" {
     let steps = linux_steps(.LinuxArm64)
-    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-linux-arm64.tar.gz", out: "/out/dist" })
+    assert action_at(steps, steps.len().saturating_sub(1)) == .Some(.Publish { archive: "/tmp/r/vein-1.2.3-linux-arm64.tar.gz", out: "/out/dist", version: "1.2.3", commit: HEAD })
 }
 
 test "the Linux plan refuses a temporary folder that is not plain" {

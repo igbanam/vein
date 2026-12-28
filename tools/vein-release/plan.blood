@@ -346,13 +346,16 @@ priv enum Action {
     /// Writes the host package into `dir`: `host_manifest(url, commit, …)` and
     /// `host_main(commit, target)`.
     WriteHost { dir: str, url: str, commit: str, target: Target }
-    /// Makes the archive's folder `dir` with the three licences from `workspace` and the read-me.
+    /// Makes the archive's folder `dir` with the three licences as the commit `commit` of
+    /// `workspace` holds them (`git show`, never the working files) and the read-me.
     Stage { workspace: str, dir: str, target: Target, commit: str }
     /// `program args...` in `cwd`, with `env` (`KEY=value`) added to the child's environment.
     /// With `expect`, its standard output must be exactly that text.
     Child { program: str, args: Vec<str>, cwd: str, env: Vec<str>, expect: Option<str> }
-    /// Copies the archive into the output folder `out` and rewrites its `SHA256SUMS`.
-    Publish { archive: str, out: str }
+    /// Copies the archive into the output folder `out`, which must be empty of archives or hold
+    /// the record of this `version` and `commit` (`folder_decision`), writes the record when the
+    /// folder is fresh, and rewrites its `SHA256SUMS`.
+    Publish { archive: str, out: str, version: str, commit: str }
 }
 
 /// One step of a run: the line printed for it, and what it does.
@@ -377,6 +380,128 @@ priv struct Where {
     /// `vein.gen.VEIN_TOOLCHAIN`.
     toolchain: str
     tar: Tar
+    /// What is unique to this run (`<pid>-<clock>`): in its temporary folder's name and in the
+    /// names of its containers, so two runs never touch each other's.
+    run: str
+}
+
+/// A run's id: digits and dashes, starting with a digit (it is written into container names).
+priv fn is_run_id(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The name every temporary folder of this tool starts with (`vein-release-<run>`).
+priv const TEMP_PREFIX: str = "vein-release-"
+
+/// The temporary folder of the run `run` in `base`.
+priv fn temp_path(base: str, run: str) -> str {
+    std.path.join(base, "$TEMP_PREFIX$run")
+}
+
+/// Fails unless `workspace` and `tmp` are plain absolute paths (`is_plain_path`). Both are
+/// written into the host package or a container command; the check is made before the temporary
+/// folder exists, so a refusal leaves nothing behind.
+priv fn check_paths(workspace: str, tmp: str) fails { Error } {
+    if !is_plain_path(workspace) || !is_plain_path(tmp) {
+        fail .Failed { message: "the workspace and the temporary folder must be plain absolute paths (letters, digits and / . _ + -): ${printable(workspace)}, ${printable(tmp)}" }
+    }
+}
+
+/// `git` arguments that ask whether `path` is ignored in `workspace`; the path follows `--`, so
+/// it is never read as an option.
+priv fn ignore_args(workspace: str, path: str) -> Vec<str> {
+    ["-C", workspace.clone(), "check-ignore", "-q", "--", path.clone()]
+}
+
+/// `git` arguments that print the file `path` as the commit `commit` of `workspace` holds it.
+priv fn show_args(workspace: str, commit: str, path: str) -> Vec<str> {
+    ["-C", workspace.clone(), "show", "$commit:$path"]
+}
+
+/// The file in an output folder that says which release its archives belong to. Its name is
+/// not an archive's, so it is never listed in `SHA256SUMS` and is not an artefact to upload.
+priv const RECORD_NAME: str = "release-record.txt"
+
+/// A release: the version and the full commit its archives are built from.
+priv struct Release {
+    version: str
+    commit: str
+}
+
+/// The record's one line: `vein <version> <commit>`.
+priv fn record_text(version: str, commit: str) -> str {
+    "vein $version $commit\n"
+}
+
+/// The version and commit of a record: exactly `vein <version> <commit>` and at most one line
+/// feed, the commit a commit id; `.None` for anything else.
+priv fn parse_record(text: str) -> Option<(str, str)> {
+    let line = text.strip_suffix("\n") ?? text
+    let words = line.split(" ")
+    if words.len() != 3 || (words.get_cloned(0) ?? "") != "vein" {
+        return .None
+    }
+    let version = words.get_cloned(1) ?? ""
+    let commit = words.get_cloned(2) ?? ""
+    if version.is_empty() || printable(version) != version || !is_commit_id(commit) {
+        return .None
+    }
+    .Some((version, commit))
+}
+
+/// What an output folder is to a run.
+@derive(Eq)
+priv enum Folder {
+    /// No record and no archive: this run binds it to its release.
+    Fresh
+    /// Its record names this run's version and commit.
+    Same
+    /// It belongs to another release, or cannot be told to belong to this one.
+    Refused { message: str }
+}
+
+/// Whether the run building `version` at `commit` may publish into the folder `out`, given its
+/// record's text (`.None` when it has none) and the names of its files: one folder holds the
+/// archives of one release, so that `SHA256SUMS` and an upload of the folder never mix an
+/// archive left by a run at another commit or version with this run's. Refused: a record that
+/// names another version or commit, or cannot be read; an archive with no record; an archive not
+/// named for `version`. Other files do not matter.
+priv fn folder_decision(out: str, record: Option<str>, names: Vec<str>, version: str, commit: str) -> Folder {
+    let archives: Vec<str> = []
+    for n in names {
+        if is_archive_name(n) {
+            archives.push(n.clone())
+        }
+    }
+    let this = "this run builds vein $version at commit $commit"
+    let way_out = "use another folder, or empty this one"
+    let .Some(text) = record else {
+        if archives.is_empty() {
+            return .Fresh
+        }
+        return .Refused { message: "the output folder ${printable(out)} holds ${archives.len()} archives (${printable(archives.get_cloned(0) ?? "")}) and no $RECORD_NAME, so it cannot be told which commit they were built from; $this: $way_out" }
+    }
+    let .Some((v, c)) = parse_record(text) else {
+        return .Refused { message: "the output folder ${printable(out)} has a $RECORD_NAME that is not `vein <version> <commit>`; $this: $way_out" }
+    }
+    if v != version || c != commit {
+        return .Refused { message: "the output folder ${printable(out)} holds the archives of vein $v at commit $c; $this: $way_out" }
+    }
+    for a in archives {
+        if !a.starts_with("vein-$version-") {
+            return .Refused { message: "the output folder ${printable(out)} holds ${printable(a)}, which is not an archive of vein $version; $this: $way_out" }
+        }
+    }
+    .Same
 }
 
 priv fn child(title: str, program: str, move args: Vec<str>, cwd: str, move env: Vec<str>) -> Step {
@@ -406,9 +531,7 @@ priv fn pack_steps(w: Where, target: Target) -> Vec<Step> {
 /// is unpacked in `tmp/try`, where the unpacked `vein` runs `about`, `new`, `check` and `test` on
 /// a new app (its store `tmp/stores/try`); only then is the archive published.
 priv fn plan_host(w: Where, target: Target) -> Vec<Step> fails { Error } {
-    if !is_plain_path(w.workspace) || !is_plain_path(w.tmp) {
-        fail .Failed { message: "the workspace and the temporary folder must be plain absolute paths (letters, digits and / . _ + -): ${printable(w.workspace)}, ${printable(w.tmp)}" }
-    }
+    check_paths(w.workspace, w.tmp)?
     let root = archive_root(w.version, target)
     let host = std.path.join(w.tmp, "host")
     let stage = std.path.join(std.path.join(w.tmp, "stage"), root)
@@ -434,7 +557,7 @@ priv fn plan_host(w: Where, target: Target) -> Vec<Step> fails { Error } {
     steps.push(child("try: vein new shop --vein-path ${w.workspace}", vein, ["new", "shop", "--vein-path", w.workspace.clone()], try_dir, [try_store.clone()]))
     steps.push(child("try: vein check", vein, ["check"], shop, [try_store.clone()]))
     steps.push(child("try: vein test", vein, ["test"], shop, [try_store]))
-    steps.push(Step { title: "publish: ${archive_name(w.version, target)} and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone() } })
+    steps.push(Step { title: "publish: ${archive_name(w.version, target)} and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone(), version: w.version.clone(), commit: w.head.clone() } })
     steps
 }
 
@@ -449,9 +572,10 @@ priv const PACKAGES: [str; 5] = ["ca-certificates", "curl", "clang", "lld", "git
 /// The clone of the workspace inside a container.
 priv const SRC: str = "/src"
 
-/// A container's name: `vein-w4-release-<target>-<part>` (wave 4's rule for containers).
-priv fn container_name(target: Target, part: str) -> str {
-    "vein-w4-release-${slug(target)}-$part"
+/// A container's name: `vein-w4-release-<target>-<run>-<part>` (wave 4's rule for containers,
+/// and the run's id, so two runs of one target never share a name).
+priv fn container_name(target: Target, run: str, part: str) -> str {
+    "vein-w4-release-${slug(target)}-$run-$part"
 }
 
 /// `docker` arguments that start the container `name` for `target`'s platform, doing nothing
@@ -513,9 +637,7 @@ priv fn plan_linux(w: Where, target: Target) -> Vec<Step> fails { Error } {
     if platform(target).is_empty() {
         fail .Failed { message: "${slug(target)} is not a Linux target" }
     }
-    if !is_plain_path(w.workspace) || !is_plain_path(w.tmp) {
-        fail .Failed { message: "the workspace and the temporary folder must be plain absolute paths (letters, digits and / . _ + -): ${printable(w.workspace)}, ${printable(w.tmp)}" }
-    }
+    check_paths(w.workspace, w.tmp)?
     let root = archive_root(w.version, target)
     let name = archive_name(w.version, target)
     let host = std.path.join(w.tmp, "host")
@@ -523,8 +645,11 @@ priv fn plan_linux(w: Where, target: Target) -> Vec<Step> fails { Error } {
     let stage = std.path.join(std.path.join(w.tmp, "stage"), root)
     let archive = std.path.join(w.tmp, name)
     let about = about_text(w.version, w.toolchain, w.head, target)
-    let build = container_name(target, "build")
-    let fresh = container_name(target, "try")
+    if !is_run_id(w.run) {
+        fail .Failed { message: "the run's id is not digits and dashes: ${printable(w.run)}" }
+    }
+    let build = container_name(target, w.run, "build")
+    let fresh = container_name(target, w.run, "try")
     let vein = "/work/$root/vein"
     let steps: Vec<Step> = [
         child("source: git clone the workspace", "git", ["clone", "--quiet", "--no-hardlinks", "file://${w.workspace}", src.clone()], w.tmp, []),
@@ -554,7 +679,7 @@ priv fn plan_linux(w: Where, target: Target) -> Vec<Step> fails { Error } {
     steps.push(in_container("$fresh: vein check", fresh, "/work/apps/shop", [vein.clone(), "check"], w.tmp))
     steps.push(in_container("$fresh: vein test", fresh, "/work/apps/shop", [vein, "test"], w.tmp))
     steps.push(child("$fresh: docker rm -f", "docker", ["rm", "-f", fresh.clone()], w.tmp, []))
-    steps.push(Step { title: "publish: $name and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone() } })
+    steps.push(Step { title: "publish: $name and SHA256SUMS into ${w.out}", action: .Publish { archive: archive, out: w.out.clone(), version: w.version.clone(), commit: w.head.clone() } })
     steps
 }
 

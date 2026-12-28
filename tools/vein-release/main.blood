@@ -16,8 +16,8 @@ priv const LINUX_BUDGET_NS: u64 = 7_200_000_000_000
 /// How long `git`, `tar --version` and removing a container may take: one minute.
 priv const SHORT_BUDGET_NS: u64 = 60_000_000_000
 
-/// The name every temporary folder of this tool starts with (`vein-release-<pid>-<clock>`).
-priv const TEMP_PREFIX: str = "vein-release-"
+/// The largest record `check_folder` reads: 4 KiB (a record is one short line).
+priv const MAX_RECORD_BYTES: u64 = 4096
 
 /// The variables a child never gets from this process: where `blood` keeps its store, whether it
 /// reads `file://` sources, and which CPU it builds for (a step that needs one sets it).
@@ -36,8 +36,11 @@ pub fn main() -> u8 {
 /// Parses `args` (without the program name), then prints the plan (`--plan`) or runs it in a new
 /// temporary folder outside the workspace: 0 when every step passed, 1 when one failed or the run
 /// could not be prepared, 2 for a usage error. The workspace must be clean (`clean_tree`): the
-/// archive is the commit its stamp names. The temporary folder and, for `linux`, the two
-/// containers are removed after the run, passing or failing, unless `--keep`.
+/// archive is the commit its stamp names. The output folder must be empty of archives or belong
+/// to this version and commit (`check_folder`), which is checked before anything is built. The
+/// temporary folder and, for `linux`, this run's two containers (named for the run; no other
+/// run's are touched) are removed after the run, passing or failing, unless `--keep`. A run that
+/// is interrupted removes nothing: its first lines name what it would have removed.
 priv fn release(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let options = parse_args(args) catch {
         e => return report(e)
@@ -58,19 +61,24 @@ priv fn release(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         return 0
     }
     say("vein_release: ${archive_name(w.version, target)} from ${w.workspace} at commit ${w.head}")
+    let made = try std.sys.Fs.create_dir_mode(w.tmp, 0o700)
+    if made is .Err(std.sys.IoError { kind, .. }) {
+        return report(.Failed { message: "could not create ${w.tmp}: ${kind.message()}" })
+    }
     say("vein_release: temporary folder ${w.tmp}")
     let linux = options.mode != .Host
+    let containers = "${container_name(target, w.run, "build")} and ${container_name(target, w.run, "try")}"
     if linux {
-        remove_containers(target, w.tmp)
+        say("vein_release: containers $containers (if this run is interrupted, remove them and the temporary folder by hand)")
     }
     let budget = if linux { LINUX_BUDGET_NS } else { HOST_BUDGET_NS }
     let status = run_steps(steps, options.verbose, budget)
     if options.keep {
-        say("vein_release: --keep: the temporary folder ${w.tmp} is kept${if linux { ", and so are the containers vein-w4-release-${slug(target)}-build and -try, when they exist" } else { "" }} (remove them when done)")
+        say("vein_release: --keep: the temporary folder ${w.tmp} is kept${if linux { ", and so are the containers $containers, when they exist" } else { "" }} (remove them when done)")
         return status
     }
     if linux {
-        remove_containers(target, w.tmp)
+        remove_containers(target, w.run, w.tmp)
     }
     let removed = remove_folder(w.tmp)
     if status == 0 && removed {
@@ -82,7 +90,9 @@ priv fn release(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
 
 /// Everything a run needs before its first step: the workspace, its clean committed HEAD, the
 /// output folder (refused inside the workspace unless Git ignores it there), this machine's
-/// `tar`, the target, and, unless `--plan`, the temporary folder.
+/// `tar`, the target and the plan. Nothing is made here: the temporary folder is only named
+/// (`temp_path`), so a refusal (a dirty tree, an output folder that belongs to another release,
+/// a path that is not plain) leaves nothing behind.
 priv fn prepare(options: Options) -> (Vec<Step>, Where, Target) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     let workspace = find_workspace()?
     let head = head_commit(workspace)?
@@ -98,8 +108,11 @@ priv fn prepare(options: Options) -> (Vec<Step>, Where, Target) needs { std.sys.
         .Linux { target } => target,
         .Host => host_target(std.os.target(), std.os.host_cpu()) ?? fail .Failed { message: "this machine is not one of the three targets (macos-arm64, linux-arm64, linux-x86_64)" },
     }
-    let tmp = if options.dry_run { "/tmp/vein-release" } else { make_temp(workspace)? }
-    let w = Where { workspace: workspace, tmp: tmp, out: out, head: head, version: vein.gen.VEIN_VERSION, toolchain: vein.gen.VEIN_TOOLCHAIN, tar: tar_here() }
+    check_folder(out, vein.gen.VEIN_VERSION, head)?
+    let run = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let tmp = temp_path(temp_base(workspace)?, run)
+    check_paths(workspace, tmp)?
+    let w = Where { workspace: workspace, tmp: tmp, out: out, head: head, version: vein.gen.VEIN_VERSION, toolchain: vein.gen.VEIN_TOOLCHAIN, tar: tar_here(), run: run }
     let steps = match options.mode {
         .Host => plan_host(w, target)?,
         .Linux { .. } => plan_linux(w, target)?,
@@ -152,7 +165,7 @@ priv fn perform(step: Step, budget_ns: u64) -> Outcome needs { std.sys.Fs, std.s
         .WriteHost { dir, url, commit, target } => write_host(dir, url, commit, target),
         .Stage { workspace, dir, target, commit } => stage(workspace, dir, target, commit),
         .Child { program, args, cwd, env, expect } => run_child(program, args, cwd, env, expect, budget_ns),
-        .Publish { archive, out } => publish(archive, out),
+        .Publish { archive, out, version, commit } => publish(archive, out, Release { version: version.clone(), commit: commit.clone() }),
     }
 }
 
@@ -176,14 +189,44 @@ priv fn write_host(dir: str, url: str, commit: str, target: Target) -> Outcome n
     Outcome { passed: true, output: "wrote $dir/package.blood and $dir/main.blood:\n$manifest\n$main_text" }
 }
 
-/// Makes the archive's folder `dir` with the three licences copied from `workspace` (`LICENCES`)
-/// and `README.txt` (`readme_text`). The binary is put there by a later step.
-priv fn stage(workspace: str, dir: str, target: Target, commit: str) -> Outcome needs { std.sys.Fs } {
+/// Reads the three licences (`LICENCES`) as the commit `commit` of `workspace` holds them
+/// (`git show <commit>:<path>`: the archive is the commit, whatever the working files are by
+/// now), then `stage_files`.
+priv fn stage(workspace: str, dir: str, target: Target, commit: str) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let licences: Vec<(str, str)> = []
+    for (name, source) in LICENCES {
+        let .Some(text) = stdout_of("git", show_args(workspace, commit, source)) else {
+            return Outcome { passed: false, output: "`git show` did not print $source at commit $commit" }
+        }
+        licences.push((name.clone(), text))
+    }
+    stage_files(dir, licences, target, commit)
+}
+
+/// The standard output of `program args...` when it exits 0 within a minute, and nothing of its
+/// standard error; `.None` otherwise.
+priv fn stdout_of(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(child_environment([]))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = SHORT_BUDGET_NS
+    let ran = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(output) = ran else { return .None }
+    if output.timed_out || !exited_zero(output.status) {
+        return .None
+    }
+    .Some(output.stdout.clone())
+}
+
+/// Makes the archive's folder `dir` with `licences` (each a file's name and its text) and
+/// `README.txt` (`readme_text`). The binary is put there by a later step.
+priv fn stage_files(dir: str, licences: Vec<(str, str)>, target: Target, commit: str) -> Outcome needs { std.sys.Fs } {
     let staged = try {
         std.sys.Fs.make_dir_all(dir)?
-        for (name, source) in LICENCES {
-            let bytes = std.sys.Fs.read(std.path.join(workspace, source))?
-            write_public(std.path.join(dir, name), bytes.view_of())?
+        for (name, text) in licences {
+            write_public(std.path.join(dir, name), std.bytes.of_str(text))?
         }
         write_public(std.path.join(dir, "README.txt"), std.bytes.of_str(readme_text(vein.gen.VEIN_VERSION, vein.gen.VEIN_TOOLCHAIN, target, commit)))?
     }
@@ -193,15 +236,67 @@ priv fn stage(workspace: str, dir: str, target: Target, commit: str) -> Outcome 
     Outcome { passed: true, output: "staged LICENSE, LICENSE-turbo, LICENSE-stimulus and README.txt in $dir" }
 }
 
+/// What the folder `out` is to a run building `version` at `commit` (`folder_decision` over its
+/// record and the names of its files); a folder that is not there is fresh. Reads only.
+priv fn folder_state(out: str, version: str, commit: str) -> Folder needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list(out)? }
+    let .Ok(entries) = listed else {
+        let there = std.sys.Fs.exists(out) ?? true
+        if there {
+            return .Refused { message: "the output folder ${printable(out)} cannot be read" }
+        }
+        return .Fresh
+    }
+    let names: Vec<str> = []
+    let recorded = false
+    for entry in entries {
+        if entry.name == RECORD_NAME {
+            recorded = true
+        }
+        if entry.kind == .File {
+            names.push(entry.name.clone())
+        }
+    }
+    if !recorded {
+        return folder_decision(out, .None, names, version, commit)
+    }
+    let held = try { std.sys.Fs.read_regular_bounded_nofollow(std.path.join(out, RECORD_NAME), MAX_RECORD_BYTES)? }
+    let text = match held {
+        .Ok(bytes) => bytes.to_str() ?? "",
+        .Err(_) => "",
+    }
+    folder_decision(out, .Some(text), names, version, commit)
+}
+
+/// Fails when the folder `out` does not belong to this `version` and `commit` (`folder_state`):
+/// the check a run makes before it builds anything.
+priv fn check_folder(out: str, version: str, commit: str) needs { std.sys.Fs } fails { Error } {
+    if folder_state(out, version, commit) is .Refused { message } {
+        fail .Failed { message: message }
+    }
+}
+
 /// Copies `archive` into the folder `out` (made when missing), then rewrites `out/SHA256SUMS`
-/// from every archive there (`sums_text`), and answers the archive's size and sum.
-priv fn publish(archive: str, out: str) -> Outcome needs { std.sys.Fs } {
+/// from every archive there (`sums_text`), and answers the archive's size and sum. The folder is
+/// asked again whether it belongs to this `version` and `commit` (`folder_state`; it was asked
+/// before the build, which may have taken an hour): refused, nothing is written; fresh, its
+/// record is written first. So every archive summed is one of this release.
+priv fn publish(archive: str, out: str, release: Release) -> Outcome needs { std.sys.Fs } {
+    let version = release.version.clone()
+    let commit = release.commit.clone()
     let name = std.path.file_name(archive) ?? ""
     if !is_archive_name(name) {
         return Outcome { passed: false, output: "not an archive name: ${printable(name)}" }
     }
+    let state = folder_state(out, version, commit)
+    if state is .Refused { message } {
+        return Outcome { passed: false, output: message.clone() }
+    }
     let done = try {
         std.sys.Fs.make_dir_all(out)?
+        if state == .Fresh {
+            write_public(std.path.join(out, RECORD_NAME), std.bytes.of_str(record_text(version, commit)))?
+        }
         let bytes = std.sys.Fs.read(archive)?
         let size = bytes.len()
         write_public(std.path.join(out, name), bytes.view_of())?
@@ -334,11 +429,11 @@ priv fn inherited(key: str) -> bool {
     true
 }
 
-/// Removes the two containers of `target`, whether or not they exist: before a run (one left by
-/// a run that was interrupted would hold the name) and after it.
-priv fn remove_containers(target: Target, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Removes the two containers of the run `run` for `target`, whether or not they still exist,
+/// after the run. Their names hold the run's id, so no other run's container is ever removed.
+priv fn remove_containers(target: Target, run: str, cwd: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     for part in ["build", "try"] {
-        let _ = run_child("docker", ["rm", "-f", container_name(target, part)], cwd, [], .None, SHORT_BUDGET_NS)
+        let _ = run_child("docker", ["rm", "-f", container_name(target, run, part)], cwd, [], .None, SHORT_BUDGET_NS)
     }
 }
 
@@ -386,7 +481,7 @@ priv fn clean_tree(workspace: str) needs { std.sys.Fs, std.sys.Env, std.sys.Proc
 
 /// Whether Git ignores `path` in `workspace` (`git check-ignore -q` exits 0).
 priv fn ignored(workspace: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    asked("git", ["-C", workspace.clone(), "check-ignore", "-q", path.clone()]).passed
+    asked("git", ignore_args(workspace, path)).passed
 }
 
 /// This machine's `tar` (`tar_flavor` of `tar --version`); `Other` when it cannot be asked.
@@ -415,20 +510,16 @@ priv fn find_workspace() -> str needs { std.sys.Fs } fails { Error } {
     fail .Failed { message: "no workspace.blood at or above this folder; run the tool from inside the Vein workspace" }
 }
 
-/// A new folder `vein-release-<pid>-<clock>` (mode 0700) in the system's temporary folder,
-/// resolved; refused when that is inside `workspace`.
-priv fn make_temp(workspace: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+/// The system's temporary folder, resolved; refused when it is inside `workspace`. A run's own
+/// folder (`temp_path`, mode 0700) is made in it by `release`, after every check has passed.
+priv fn temp_base(workspace: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch {
         std.sys.IoError { kind, .. } => fail .Failed { message: "the temporary folder cannot be resolved: ${kind.message()}" }
     }
     if inside_workspace(base, workspace) {
         fail .Failed { message: "the temporary folder $base is inside the workspace" }
     }
-    let tmp = std.path.join(base, "$TEMP_PREFIX${std.sys.Process.pid()}-${std.sys.Clock.now()}")
-    std.sys.Fs.create_dir_mode(tmp, 0o700) catch {
-        std.sys.IoError { kind, .. } => fail .Failed { message: "could not create $tmp: ${kind.message()}" }
-    }
-    tmp
+    base
 }
 
 /// A process ended with exit status 0.
