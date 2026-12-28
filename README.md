@@ -57,8 +57,11 @@ Making the list of posts update in every open window comes down to two lines. Th
 
 and the model broadcasts each new post, inside the transaction that stores it:
 
+<!-- sample: repo:examples/blog/app/models/post.blood -->
 ```blood
-vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post)))
+vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post))) catch {
+    _ => fail sql.Error.Internal,
+}
 ```
 
 The post and its broadcast are written together or not at all, and a page that lost its
