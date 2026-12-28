@@ -213,6 +213,143 @@ test "after a commit that failed the database takes the next message" {
     }
 }
 
+// A commit whose failure does not say what happened (ruling L-commit-unknown): a database
+// double fails the first commit it is asked for, in one of three ways.
+
+/// How `Flaky.Db` fails its first commit.
+@derive(Copy, Eq)
+priv enum Commit {
+    /// The commit took effect, and then the failure was reported (the connection was lost
+    /// after the server committed).
+    TookEffect
+    /// The transaction was rolled back, and the failure reported.
+    DidNot
+    /// The commit took effect, the failure was reported, and every read after it fails too.
+    CannotTell
+}
+
+priv layer Flaky.Db(how: Commit): sql.Db needs { sql.Db } {
+    let failed: Shared<Mutex<bool>> = Shared.new_mutex(false)
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let already: bool = failed.with_mutex { f =>
+            let was = f
+            f = true
+            was
+        }
+        if already { return sql.Db.commit(tx_id)? }
+        if how is .DidNot { sql.Db.rollback(tx_id)? } else { sql.Db.commit(tx_id)? }
+        fail .Connection
+    }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let blind: bool = failed.with_mutex { f => f }
+        if blind && how is .CannotTell { fail .Connection }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    ..
+}
+
+/// Takes the fixture in through a database whose first commit fails as `how` says; answers
+/// what `accept_then` answered, as a word.
+priv fn through_flaky(how: Commit) -> str
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log }
+{
+    provide { Flaky.Db(how) } {
+        match try taken_then(fixture(), false) {
+            .Ok(.New(_)) => "new",
+            .Ok(.Known(_)) => "known",
+            .Err(.Database(.Connection)) => "database: connection",
+            .Err(_) => "another failure",
+        }
+    }
+}
+
+test "a commit that took effect though it reported a failure answers New" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.TookEffect) == "new"
+    }
+}
+
+test "a commit that took effect keeps the row, what the follow-up wrote, and the bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert count("vein_inbound_messages")? == 1
+        assert count("marks")? == 1
+        assert load(1)?.raw()? == fixture()
+    }
+}
+
+test "after a commit that took effect, the relay's retry is known and the message can still be read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert !is_new(taken_then(fixture(), false)?)
+        assert load(1)?.raw()? == fixture()
+        assert Held.held() == 1
+    }
+}
+
+test "a commit that took effect is one Info record with op=accept, and nothing is undone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert Lines.lines() == ["Level.Info vein.mailbox message stored op=accept id=1 state=pending bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a commit that did not take effect passes the failure on" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.DidNot) == "database: connection"
+    }
+}
+
+test "a commit that did not take effect leaves no row, no blob row and no bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.DidNot)
+        assert count("vein_inbound_messages")? == 0
+        assert count("vein_blobs")? == 0
+        assert Held.held() == 0
+    }
+}
+
+test "a commit nobody can tell the outcome of passes the failure on" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.CannotTell) == "database: connection"
+    }
+}
+
+test "a commit nobody can tell the outcome of keeps the bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert Held.held() == 1
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "after a commit nobody could tell the outcome of, the message that was committed can be read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert load(1)?.raw()? == fixture()
+    }
+}
+
+test "a commit nobody can tell the outcome of is one Warn record with op=unknown and its size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert Lines.lines() == ["Level.Warn vein.mailbox commit outcome unknown: bytes kept op=unknown bytes=${FIXTURE.len()}"]
+    }
+}
+
 // The checks before anything is stored are `accept`'s.
 
 test "a message that is too large fails TooLarge and the follow-up is not run" {

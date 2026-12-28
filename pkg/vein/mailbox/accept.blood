@@ -88,12 +88,25 @@ pub fn accept(raw: [u8], config: Config = Config {}) -> Accepted
 ///
 /// It does what `accept` does (the same checks in the same order, the same key, the same
 /// records). Then, for `New`: it opens a write transaction, inserts the row and the attachment,
-/// calls `then(tx, inbound)` and commits. `tx` is that transaction's id: `then` writes through
-/// `provide { sql.InTx(tx) } { ... }`. When `then` fails, or the commit fails, or the row cannot
-/// be written, the transaction is rolled back, the blob this call stored is removed again (its
-/// row and its bytes), one `Warn` record is written (`op=undone`, `bytes`), and the failure is
-/// passed on: `then`'s as it is, the database's as `Database`. No bytes outlive a failure. For
-/// `Known`, `then` is not called and nothing is written but the record.
+/// calls `then(tx, inbound)` and commits. When the transaction cannot be opened, the row cannot
+/// be written or `then` fails, nothing was committed: the transaction is rolled back, the blob
+/// this call stored is removed again (its row and its bytes), one `Warn` record is written
+/// (`op=undone`, `bytes`), and the failure is passed on: `then`'s as it is, the database's as
+/// `Database`. For `Known`, `then` is not called and nothing is written but the record.
+///
+/// When the commit itself fails, it may still have taken effect, so the row is read (this
+/// message id and checksum). The row is there: the commit took effect, the bytes stay and the
+/// answer is `New` (what `then` wrote was in that transaction). The row is not there: the bytes
+/// are removed and the failure passed on, as above. The read fails too: the bytes stay (an
+/// unattached blob for `vein.storage.sweep_unattached` if the row is not there after all), one
+/// `Warn` record is written (`op=unknown`, `bytes`), and the failure is passed on as
+/// `Database`. Bytes that a committed row may name are never removed.
+///
+/// `tx` is the transaction's id, and what `then` may do with it has two limits. `then` writes
+/// through `provide { sql.InTx(tx) } { ... }`: a write made without it goes outside the
+/// transaction, is not rolled back with the message, and on SQLite waits for the lock this
+/// transaction holds. And `then` must never commit or roll back the transaction itself: both
+/// are this function's.
 ///
 /// The transaction is this function's: do not call it inside one of your own (it would be a
 /// savepoint of yours, and your rollback would leave the stored bytes behind). `then` should do
@@ -123,7 +136,32 @@ pub fn accept_then(raw: [u8], config: Config, then: (u64, Inbound) -> () from { 
         .Some(stored) => {
             let m = inbound_from(stored)?
             then(tx, m)?
-            sql.Db.commit(tx) catch { e => fail .Database(e) }
+            if (try sql.Db.commit(tx)) is .Err(e) {
+                // A commit that reports a failure may still have taken effect (the answer was
+                // lost, not the commit). Whatever is left of the transaction is rolled back,
+                // and the row is read: bytes that a committed row may name are never removed.
+                let _ = (try sql.Db.rollback(tx)).ok()
+                open = false
+                match try select_known_sql(taken.message_id, taken.blob.checksum).query_opt<Stored>() {
+                    .Ok(.Some(found)) => {
+                        // The row is there: the commit took effect, and `then`'s writes with it.
+                        settled = true
+                        let kept = inbound_from(found)?
+                        note_stored(kept, bytes)
+                        return .New(kept)
+                    },
+                    // The row is not there: nothing was committed, and the `defer` takes the
+                    // blob back.
+                    .Ok(.None) => fail .Database(e),
+                    .Err(_) => {
+                        // Nobody can tell: the bytes stay, as an unattached blob for
+                        // `vein.storage.sweep_unattached` if the row is not there after all.
+                        settled = true
+                        std.Log.log(.Warn, LOG_TARGET, "commit outcome unknown: bytes kept", [.Str("op", "unknown"), .Uint("bytes", bytes)])
+                        fail .Database(e)
+                    },
+                }
+            }
             open = false
             settled = true
             note_stored(m, bytes)
