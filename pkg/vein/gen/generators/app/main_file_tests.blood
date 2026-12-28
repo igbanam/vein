@@ -152,6 +152,81 @@ test "every pool a postgresql text opens from a url is given an exposed redacted
     assert found == []
 }
 
+/// Whether `line` (trimmed) is one where a PostgreSQL text may expose a redacted value: a pool
+/// opened from a URL, the cable pool's configuration read from one, the check that the queue's
+/// URL is set, a number read through the secrets (`mailbox.max_bytes`), and `credentials fetch`,
+/// which prints the one value asked for (Kamal's secrets).
+priv fn is_allowed_expose(line: str) -> bool {
+    line.contains("sql.pg.Pool.open_url(") && line.contains(".expose())")
+        || line.starts_with("let config = pg.Config.from_url(url.expose()) catch {")
+        || line.contains("is .Some(url) { !url.expose().is_empty() } else { false }")
+        || line.contains("std.num.parse_u64(text.expose().trim())")
+        || line == "say(value.expose())"
+}
+
+/// How many times `line` calls `expose(`, in either form: `x.expose()` or `std.Redacted.expose(x)`
+/// (`Redacted.expose(`).
+priv fn exposes_in(line: str) -> u64 {
+    line.split("expose(").len().saturating_sub(1)
+}
+
+/// The lines of `text` that expose a redacted value where `is_allowed_expose` does not allow it,
+/// or more than once on one line (an allowed line exposes exactly once).
+priv fn disallowed_exposes(name: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let l = line.trim()
+        let n = exposes_in(l)
+        if n > 0 && (n != 1 || !l.contains(".expose()") || !is_allowed_expose(l)) { out.push("$name: $l") }
+    }
+    out
+}
+
+/// Whether a settings key names a connection string: `url` in any case, `uri` or `dsn`.
+priv fn key_names_a_url(key: str) -> bool {
+    let k = std.text.lower(key)
+    k.contains("url") || k.contains("uri") || k.contains("dsn")
+}
+
+test "no postgresql text exposes a redacted value but where a pool is opened" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        for f in disallowed_exposes(t.0, t.1) { found.push(f.clone()) }
+    }
+    assert found == []
+}
+
+test "a url held as plain text after exposing it is refused by the expose check" {
+    assert disallowed_exposes("x", "    let url: str = database_url().expose()\n") == ["x: let url: str = database_url().expose()"]
+}
+
+test "a url exposed in the function form is refused by the expose check" {
+    assert disallowed_exposes("x", "    let url = std.Redacted.expose(database_url())\n") == ["x: let url = std.Redacted.expose(database_url())"]
+}
+
+test "an allowed line that exposes twice is refused by the expose check" {
+    let line = "let pool = sql.pg.Pool.open_url(database_url().expose()) // also queue_database_url().expose()"
+    assert disallowed_exposes("x", line) == ["x: $line"]
+}
+
+test "a settings key naming a url, a uri or a dsn in any case is caught" {
+    assert key_names_a_url("database.URL")
+    assert key_names_a_url("cable.uri")
+    assert key_names_a_url("pg.dsn")
+    assert !key_names_a_url("web.hosts")
+}
+
+test "no postgresql text's settings have a field whose key names a url" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        for line in t.1.split("\n") {
+            let l = line.trim()
+            if l.starts_with("@config.Config(key: \"") && key_names_a_url(l) { found.push("${t.0}: $l") }
+        }
+    }
+    assert found == []
+}
+
 test "every postgresql worker text carries the url as a redacted value" {
     let found: Vec<str> = []
     for t in url_worker_texts() {

@@ -148,7 +148,9 @@ pub layer MailPreviews.Live: MailPreviews needs { vein.web.Csrf, vein.web.Flash,
     fn html_part(mailer: str, action: str) -> http.Response {
         if !vein.web.Current.diagnostics() { return http.Response.status(404) }
         let .Some(preview) = preview_named("$mailer/$action") else { return http.Response.status(404) }
-        http.Response.text(200, preview.html).with_content_type("text/html; charset=utf-8")
+        // A mail's HTML is shown as the mail carries it, so it runs nothing and submits nothing
+        // here: `sandbox` puts it in an origin of its own, with no script and no forms.
+        http.Response.text(200, preview.html).with_content_type("text/html; charset=utf-8").with_header("Content-Security-Policy", "sandbox")
     }
 }
 "#
@@ -454,7 +456,10 @@ priv fn took_upload_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> b
 /// The most body bytes the visit lets `req` carry: `MOST_UPLOAD_BYTES` on the upload route (a
 /// `PUT` to `DISK_UPLOAD_PREFIX` and one token segment, which `Site.Root` caps at that size and
 /// `vein.storage.Files.disk_upload` checks against its token), `config.params.max_bytes`, the
-/// limit of every form and parameter, everywhere else.
+/// limit of every form and parameter, everywhere else. A body is refused past the smaller of
+/// this and the route's own limit, which the server checks first (1 MiB unless the route's
+/// `http.RoutePolicy` raises `max_body`): a route raised past `config.params.max_bytes` (8 MiB
+/// unless lowered) needs that raised too.
 priv fn body_limit(req: http.Request, config: vein.web.Config) -> u64 {
     if req.method() is .Put && !upload_token(req).is_empty() { return MOST_UPLOAD_BYTES }
     config.params.max_bytes
@@ -908,6 +913,23 @@ priv const APP_TESTS_TEXT: str = """
         }
     }
 
+    test "a session cookie name the browser takes passes the settings check" {
+        assert cookie_name_issues("__Host-blog_session") == ""
+    }
+
+    test "an empty session cookie name is refused at start, by its key" {
+        assert cookie_name_issues("").starts_with("web.session_cookie: ")
+    }
+
+    test "a session cookie name with a space or a semicolon is refused at start" {
+        assert cookie_name_issues("a b") != ""
+        assert cookie_name_issues("a;b") != ""
+    }
+
+    test "the session cookie check never repeats the name it refuses" {
+        assert !cookie_name_issues("secret name").contains("secret")
+    }
+
     test "the mail previews are not found without diagnostics" {
         provide {
             std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -1097,7 +1119,8 @@ priv const APP_TESTS_TEXT: str = """
     }
 
     // The upload route takes the 100 MiB its root route allows; every other request keeps the
-    // parameter limit (8 MiB by default), and the visit answers 413 past it.
+    // parameter limit (8 MiB by default), and the visit answers 413 past it; the server's own
+    // 1 MiB refuses a body sooner on every route whose policy does not raise it.
 
     test "an upload of 8,388,609 bytes to the upload route is stored" {
         provide {
@@ -1171,6 +1194,25 @@ priv const APP_TESTS_TEXT: str = """
         } {
             ready()?
             assert http.call(.Post, "/", visit_headers(), "a".repeat(8_388_609)).status == 413
+        }
+    }
+
+    // Through the server, whose own body limit (1 MiB unless a route's policy raises it) refuses
+    // a body before the visit's (8 MiB unless lowered) is reached.
+    test "a form of 2 MiB is refused with 413, as the server's 1 MiB limit refuses it" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
+            Site.Web(test_config()), Site.Root(test_config()),
+        } {
+            ready()?
+            let server = http.TestServer.new()?
+            let req = http.TestReq.post("/").header("Content-Type", "application/x-www-form-urlencoded").body_text("a".repeat(2_097_152))
+            assert server.call(req).status == 413
         }
     }
 

@@ -78,12 +78,26 @@ pub struct Cursors {
     priv retry: Map<str, (u64, u64)>
     /// Event streams whose push the hub refused last tick, with their topic: they skip a turn.
     priv resting: Vec<(http.ConnId, str)>
+    /// Store failures being counted (ruling L-cable-warn-rate), by `op topic`: the tick from
+    /// which the next record is written, the window in ticks, and the failures held since the
+    /// last record.
+    priv warned: Map<str, (u64, u64, u64)>
 }
 
 /// No topic read yet.
 pub fn Cursors.new() -> Cursors {
-    Cursors { positions: [], tick: 0, heads_left: 0, retry: Map.new(), resting: [] }
+    Cursors { positions: [], tick: 0, heads_left: 0, retry: Map.new(), resting: [], warned: Map.new() }
 }
+
+/// The first window between two records of one failing operation on one topic, in ticks (5
+/// seconds at a 100 ms tick); it doubles after each record while the failures go on, up to
+/// `WARN_WINDOW_MAX_TICKS` (60 seconds), as the PostgreSQL adapter's listen back-off does.
+priv const WARN_WINDOW_TICKS: u64 = 50
+priv const WARN_WINDOW_MAX_TICKS: u64 = 600
+
+/// The most operation-and-topic pairs counted at once; a failure of a pair past them is written
+/// every time, as before the ruling.
+priv const WARN_TRACKED_MAX: u64 = 1_000
 
 /// The most `PubSub.head` calls one tick makes for topics or streams read for the first time
 /// (lead ruling L6).
@@ -121,10 +135,11 @@ priv fn first_cursor_of(mut c: Cursors, key: str, topic: str) -> Option<u64> nee
     match try PubSub.head(topic) {
         .Ok(h) => {
             let _ = c.retry.remove(key)
+            warn_recovered(mut c, "head", topic)
             .Some(h)
         },
         .Err(_) => {
-            warn_failure("head", topic)
+            warn_failure(mut c, "head", topic)
             let wait = if backoff == 0 { 2 } else { std.num.min<u64>(std.u64.saturating_mul(backoff, 2), HEAD_BACKOFF_MAX) }
             let _ = c.retry.remove(key)
             c.retry.insert(key.clone(), (std.u64.saturating_add(c.tick, wait), wait))
@@ -259,8 +274,9 @@ priv fn pump_topic(mut cursors: Cursors, topic: str, start: u64, poll: bool, mut
             .Ok(n) => {
                 live = n
                 count += publish_batch(topic, out)
+                warn_recovered(mut cursors, "poll", topic)
             },
-            .Err(_) => warn_failure("poll", topic),
+            .Err(_) => warn_failure(mut cursors, "poll", topic),
         }
     }
     for (conn, after) in served {
@@ -305,9 +321,12 @@ priv fn publish_batch(topic: str, batch: Vec<Polled>) -> u64 needs { http.SseHub
 priv fn catch_up(mut cursors: Cursors, topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
     let out: Vec<Polled> = []
     let end = match try PubSub.poll(topic, after, mut out) {
-        .Ok(n) => n,
+        .Ok(n) => {
+            warn_recovered(mut cursors, "poll", topic)
+            n
+        },
         .Err(_) => {
-            warn_failure("poll", topic)
+            warn_failure(mut cursors, "poll", topic)
             let _ = Listeners.watch(conn, topic, .Some(after))
             return (0, false)
         },
@@ -351,9 +370,54 @@ priv fn text_of(payload: [u8]) -> str {
     std.text.from_utf8_lossy(payload)
 }
 
-/// Logs a `PubSub` failure; the topic is a stream name, never a token.
-priv fn warn_failure(op: str, topic: str) needs { std.Log } {
-    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic)])
+/// Logs a `PubSub` failure of `op` on `topic` (a stream name, never a token) at most once per
+/// window (ruling L-cable-warn-rate): the first failure is written at once; failures within the
+/// window that follows are counted, and the first failure at or after its end writes one record
+/// whose `failures` is the failures since the last record, this one included; the window then
+/// doubles, up to `WARN_WINDOW_MAX_TICKS`. A store that fails every tick so writes about one
+/// record a minute per operation and topic, not one a tick.
+priv fn warn_failure(mut c: Cursors, op: str, topic: str) needs { std.Log } {
+    let key = "$op $topic"
+    let state: Option<(u64, u64, u64)> = match c.warned.get_view(key) {
+        .Some(w) => .Some((w.0, w.1, w.2)),
+        .None => .None,
+    }
+    match state {
+        .None => {
+            write_failure(op, topic, 1)
+            if c.warned.len() < WARN_TRACKED_MAX {
+                c.warned.insert(key, (std.u64.saturating_add(c.tick, WARN_WINDOW_TICKS), WARN_WINDOW_TICKS, 0))
+            }
+        },
+        .Some((due, window, held)) => {
+            if c.tick < due {
+                c.warned.insert(key, (due, window, std.u64.saturating_add(held, 1)))
+                return
+            }
+            write_failure(op, topic, std.u64.saturating_add(held, 1))
+            let next = std.num.min<u64>(std.u64.saturating_mul(window, 2), WARN_WINDOW_MAX_TICKS)
+            c.warned.insert(key, (std.u64.saturating_add(c.tick, next), next, 0))
+        },
+    }
+}
+
+/// Ends the count of `op` on `topic` after a success: failures held since the last record are
+/// written (so none goes unreported), and the next failure is written at once.
+priv fn warn_recovered(mut c: Cursors, op: str, topic: str) needs { std.Log } {
+    if c.warned.is_empty() { return }
+    let key = "$op $topic"
+    let held: Option<u64> = match c.warned.get_view(key) {
+        .Some(w) => .Some(w.2),
+        .None => .None,
+    }
+    let .Some(n) = held else { return }
+    let _ = c.warned.remove(key)
+    if n > 0 { write_failure(op, topic, n) }
+}
+
+/// The record of `failures` failures of `op` on `topic`.
+priv fn write_failure(op: str, topic: str, failures: u64) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic), .Uint("failures", failures)])
 }
 
 /// The cursor a stream asks to resume after: its `Last-Event-ID` when that is a `u64`.
