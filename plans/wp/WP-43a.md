@@ -191,3 +191,16 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   (`application/json`) and other statuses are untouched. A fuzz test and two mutations hold it —
   why: "in the shape a form's errors have" (the brief) and design 9.18 — cost if wrong: a client
   that read upstream's `detail` loses it.
+- Not done, `Params` for `vein.record.Time`. Evidence: Blood refuses an impl unless its package
+  owns the trait or the type (the orphan rule; ledger WP-24: "an app impl for a std type would be
+  an orphan anyway"). `Params` is `vein.web`'s and `Time` is `vein.record`'s; contracts 1 gives
+  neither package the other as a dependency (`vein.web` lists `vein.crypto`, `vein.mime`,
+  `vein.i18n`, `vein.cache`, `vein.html`, `vein.assets`, `http`, `html`), and the bridge
+  `vein.web.record` owns neither. Doing it needs a dependency-graph change (the lead's, contracts
+  1) or a `Time` of `vein.web`'s own. Generated drafts keep a time as `i64` nanoseconds, as today.
+- Ruling 43a-no-assets: `pub fn vein.web.before_routing_without_assets(mut req, config) ->
+  Option<http.Response> needs { std.sys.Fs, std.sys.Clock }`: `before_routing`'s steps with step 4
+  looking only under `public_dir`. The generated API `Site.Web` calls it, so its site names no
+  `vein.assets` (it provided `Manifest.Embedded([])` before) — why: STATE 7, W3-24 ("an
+  assets-free `before_routing` for API apps"); a new function, `before_routing` itself unchanged
+  — cost if wrong: one function in contracts 12 (text for the lead). API digests re-recorded.
