@@ -35,3 +35,17 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   be listed at all — cost if wrong: one branch in the checker; the lead copies the file in
   Task 13 and takes the entry off.
 - The layout (1 line) and the four error pages (1 line each) are listed as not yet copied.
+
+### Step 3 (a PNG over 16 MiB, W4-41)
+
+- Ruling 43a-png: a source whose bytes start with the PNG signature and are over 16,777,216
+  bytes fails `TooLarge` in `variant_bytes`, after the 50 MiB check and before `image.decode`;
+  exactly 16,777,216 bytes is decoded; a source that is not a PNG is not held to it — why: W4-41
+  — cost if wrong: a PNG over 16 MiB that `image` could decode gets no variant.
+- Measured on 0.0.25 (evidence for the upstream entry, which stays open): a noise PNG that
+  `image.png_encode` writes at 2,111×2,111 RGBA (17,828,823 bytes) and at 2,048² (16,780,612
+  bytes) DOES decode, while the browser pass's `ffmpeg` PNGs over about 16 MiB (4,096-byte IDAT
+  chunks) do not. So the upstream limit is not the file size alone; W4-41's check is
+  conservative (it refuses some PNGs that would decode). A PNG followed by any trailing zero
+  bytes never decodes (100 bytes to 16 MiB tried). The tests use those facts: the 17 MiB one
+  would decode, so its `TooLarge` proves the check runs first.
