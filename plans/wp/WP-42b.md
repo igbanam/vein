@@ -39,3 +39,27 @@ headings test does not read them: a tool is not a package an app fetches.
   personal data lives — cost if wrong: one more section.
 - Ruling 42b-skill-size: the skill's 16 KiB is held by a test (`SKILL_MAX_BYTES`) — why: W4-30
   and the brief's named risk — cost if wrong: none.
+
+## Second stop (after Task 9's fix part 2 merged, `wave-4` at ad8a841)
+
+Trunk merged at 30b1355 (no conflict). The four drafted READMEs (`vein.web`, `vein.gen`,
+`vein.cable`, `apps/vein`) and `vein.cable.pg`'s database-hang paragraph are now true to the
+merged code; the generated `AGENTS.md` names the skill; the `serve --prepare` sentence is fixed
+(the lead's L-prepare-sentence: yes).
+
+- Ruling 42b-skill-address: a new app's `AGENTS.md` names the skill of the Vein version that wrote
+  it, `VEIN_REPOSITORY` (less `.git`) at `blob/v${VEIN_VERSION}/skills/vein/SKILL.md`, whatever
+  source the app fetches Vein from — why: the text is this version's; a tag before 0.6.0 has no
+  skill, and a revision, a local folder or another URL has no address to name reliably — cost if
+  wrong: an app pinned to a later tag reads this version's skill until its `AGENTS.md` is
+  regenerated.
+- Ruling 42b-skill-one-line: the skill is one line of its own after "Read this first." — why: the
+  dispatch's one line, and the example's tolerance rises by exactly 1 — cost if wrong: a long line
+  in a Markdown file.
+- Ruling 42b-prepare-sqlite-same: the SQLite texts of `main.blood` and `AGENTS.md` stay byte for
+  byte as they were; only PostgreSQL's change — why: the sentence is true on SQLite, and the
+  example (SQLite) and the full SQLite app's digest need no change — cost if wrong: none.
+- Ruling 42b-hang-readme: the database-hang limit is in `vein.web`'s README (beside
+  `vein.cable.pg`'s), in the same words — why: what stalls is `vein.web`'s serving worker and its
+  `/up`, whatever package runs the query; `vein.record` has no server — cost if wrong: a reader of
+  `vein.record` only finds it through the deployment page.
