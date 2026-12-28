@@ -1,0 +1,260 @@
+namespace vein.richtext
+
+// The table and the statements `write`, `read`, `remove`, `render` and `to_text` send, per
+// dialect, recorded once from a first run (listed in plans/wp/WP-41.md). A change to a statement
+// fails these tests. Every value travels as a bound parameter.
+
+test "the sqlite schema is the table of the contract" {
+    let want = """
+    CREATE TABLE vein_rich_texts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        record TEXT NOT NULL,
+        record_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (record, record_id, name)
+    );
+    """
+    assert schema_sql(.Sqlite) == want
+}
+
+test "the postgres schema is the table of the contract" {
+    let want = """
+    CREATE TABLE vein_rich_texts (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        record TEXT NOT NULL,
+        record_id BIGINT NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE (record, record_id, name)
+    );
+    """
+    assert schema_sql(.Postgres) == want
+}
+
+test "any other dialect gets sqlite's schema" {
+    assert schema_sql(.Mysql) == schema_sql(.Sqlite)
+}
+
+test "the sqlite schema runs on sqlite beside the storage tables" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "the table refuses a second row for one record and name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        tables()?
+        let _ = sql"INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES ('posts', 1, 'body', 'a', 0, 0)".exec()?
+        let again = try sql"INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES ('posts', 1, 'body', 'b', 0, 0)".exec()
+        assert again.is_err()
+    }
+}
+
+/// One statement as the recorder saw it.
+priv struct Sent {
+    priv text: str
+    priv params: Vec<sql.Val>
+}
+
+/// The row the upsert answers.
+priv fn content_row() -> sql.Rows {
+    sql.Rows { columns: ["id", "body", "updated_at"], items: [sql.Record { vals: [.Int(5), .Text("<p>a</p>"), .Int(0)] }] }
+}
+
+/// The row a blob lookup answers.
+priv fn blob_row() -> sql.Rows {
+    sql.Rows {
+        columns: ["id", "key", "filename", "content_type", "byte_size", "checksum", "created_at"]
+        items: [sql.Record { vals: [.Int(7), .Text("k"), .Text("cover.png"), .Text("image/png"), .Int(3), .Text("c"), .Int(0)] }]
+    }
+}
+
+/// The answer to "how many attachments does this blob have that are not this content's?".
+priv fn none_counted() -> sql.Rows {
+    sql.Rows { columns: ["n"], items: [sql.Record { vals: [.Int(0)] }] }
+}
+
+/// Every statement sent by a first write with one embed, a rewrite of it, a read, a remove, a
+/// render and a to_text, in that order.
+priv fn sent_by_each_operation(dialect: sql.Dialect) -> Vec<Sent> {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, vein.storage.Blobs.Memory, sql.Recorder(dialect) } {
+        let tag = tag_for(signed_as_embed("7"))
+        // A first write, all in one transaction: the content has no row; the blob's lookup; its
+        // attachments counted (every one is another's); the upsert, the detach and the attach.
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [] })
+        sql.RecorderCtrl.push_rows(blob_row())
+        sql.RecorderCtrl.push_rows(none_counted())
+        sql.RecorderCtrl.push_rows(content_row())
+        let _ = try write("posts", 1, "body", "<p>a</p>$tag")
+        // A rewrite: the content's id is 5, so the count leaves this content's own attachment out.
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(5)] }] })
+        sql.RecorderCtrl.push_rows(blob_row())
+        sql.RecorderCtrl.push_rows(none_counted())
+        sql.RecorderCtrl.push_rows(content_row())
+        let _ = try write("posts", 1, "body", "<p>a</p>$tag")
+        // read.
+        sql.RecorderCtrl.push_rows(content_row())
+        let _ = try read("posts", 1, "body")
+        // remove: the delete answers the row's id, then the detach.
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(5)] }] })
+        let _ = try remove("posts", 1, "body")
+        // render and to_text: the blob's lookup each.
+        sql.RecorderCtrl.push_rows(blob_row())
+        let _ = render(Content { id: 5, body: tag.clone(), updated_at: 0 })
+        sql.RecorderCtrl.push_rows(blob_row())
+        let _ = to_text(Content { id: 5, body: tag.clone(), updated_at: 0 })
+        let out: Vec<Sent> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .Exec { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .Query { sql: text, params } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxReturning { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxExec { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                .TxQuery { sql: text, params, .. } => out.push(Sent { text: text.clone(), params: params.clone() }),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+priv fn texts(dialect: sql.Dialect) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sent_by_each_operation(dialect) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+priv fn sqlite_statements() -> Vec<str> {
+    [
+        "SELECT id FROM vein_rich_texts WHERE record = ? AND record_id = ? AND name = ?",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
+        "SELECT COUNT(*) AS n FROM vein_attachments WHERE blob_id = ?",
+        "INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (record, record_id, name) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at RETURNING id, body, updated_at",
+        "DELETE FROM vein_attachments WHERE record = ? AND record_id = ? AND name = ?",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT id FROM vein_rich_texts WHERE record = ? AND record_id = ? AND name = ?",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
+        "SELECT COUNT(*) AS n FROM vein_attachments WHERE blob_id = ? AND NOT (record = ? AND record_id = ? AND name = ?)",
+        "INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (record, record_id, name) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at RETURNING id, body, updated_at",
+        "DELETE FROM vein_attachments WHERE record = ? AND record_id = ? AND name = ?",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT id, body, updated_at FROM vein_rich_texts WHERE record = ? AND record_id = ? AND name = ?",
+        "DELETE FROM vein_rich_texts WHERE record = ? AND record_id = ? AND name = ? RETURNING id",
+        "DELETE FROM vein_attachments WHERE record = ? AND record_id = ? AND name = ?",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = ?",
+    ]
+}
+
+priv fn postgres_statements() -> Vec<str> {
+    [
+        "SELECT id FROM vein_rich_texts WHERE record = $1 AND record_id = $2 AND name = $3",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
+        "SELECT COUNT(*) AS n FROM vein_attachments WHERE blob_id = $1",
+        "INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (record, record_id, name) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at RETURNING id, body, updated_at",
+        "DELETE FROM vein_attachments WHERE record = $1 AND record_id = $2 AND name = $3",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT id FROM vein_rich_texts WHERE record = $1 AND record_id = $2 AND name = $3",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
+        "SELECT COUNT(*) AS n FROM vein_attachments WHERE blob_id = $1 AND NOT (record = $2 AND record_id = $3 AND name = $4)",
+        "INSERT INTO vein_rich_texts (record, record_id, name, body, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (record, record_id, name) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at RETURNING id, body, updated_at",
+        "DELETE FROM vein_attachments WHERE record = $1 AND record_id = $2 AND name = $3",
+        "INSERT INTO vein_attachments (record, record_id, name, blob_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (record, record_id, name, blob_id) DO NOTHING",
+        "SELECT id, body, updated_at FROM vein_rich_texts WHERE record = $1 AND record_id = $2 AND name = $3",
+        "DELETE FROM vein_rich_texts WHERE record = $1 AND record_id = $2 AND name = $3 RETURNING id",
+        "DELETE FROM vein_attachments WHERE record = $1 AND record_id = $2 AND name = $3",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
+        "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
+    ]
+}
+
+test "the rich text statements are pinned for sqlite" {
+    assert texts(.Sqlite) == sqlite_statements()
+}
+
+test "the rich text statements are pinned for postgres" {
+    assert texts(.Postgres) == postgres_statements()
+}
+
+test "the upsert binds the record, the name, the sanitised body and the clock" {
+    let sent = sent_by_each_operation(.Postgres)
+    let upsert = sent.get_cloned(3) ?? Sent { text: "", params: [] }
+    let tag = provide { vein.crypto.Keys.Fixed } { tag_for(signed_as_embed("7")) }
+    assert upsert.params == [sql.Val.Text("posts"), sql.Val.Int(1), sql.Val.Text("body"), sql.Val.Text("<p>a</p>$tag"), sql.Val.Int(0), sql.Val.Int(0)]
+}
+
+test "the embeds are attached under vein.richtext, the content's id and embeds" {
+    let sent = sent_by_each_operation(.Postgres)
+    let attach = sent.get_cloned(5) ?? Sent { text: "", params: [] }
+    assert attach.params == [sql.Val.Text("vein.richtext"), sql.Val.Int(5), sql.Val.Text("embeds"), sql.Val.Int(7), sql.Val.Int(0)]
+}
+
+test "for a content with no row every attachment of the blob is another's" {
+    let sent = sent_by_each_operation(.Postgres)
+    let counted = sent.get_cloned(2) ?? Sent { text: "", params: [] }
+    assert counted.params == [sql.Val.Int(7)]
+}
+
+test "for a stored content only its own embeds attachment is not another's" {
+    let sent = sent_by_each_operation(.Postgres)
+    let counted = sent.get_cloned(8) ?? Sent { text: "", params: [] }
+    assert counted.params == [sql.Val.Int(7), sql.Val.Text("vein.richtext"), sql.Val.Int(5), sql.Val.Text("embeds")]
+}
+
+test "remove detaches the embeds of the row it deleted" {
+    let sent = sent_by_each_operation(.Postgres)
+    let detach = sent.get_cloned(14) ?? Sent { text: "", params: [] }
+    assert detach.params == [sql.Val.Text("vein.richtext"), sql.Val.Int(5), sql.Val.Text("embeds")]
+}
+
+test "a blob is looked up by the id its reference names" {
+    let sent = sent_by_each_operation(.Postgres)
+    let lookup = sent.get_cloned(1) ?? Sent { text: "", params: [] }
+    assert lookup.params == [sql.Val.Int(7)]
+}
+
+/// The calls the recorder saw, without the dialect lookups.
+priv fn database_calls() -> Vec<sql.RecordedCall> needs { sql.RecorderCtrl } {
+    let out: Vec<sql.RecordedCall> = []
+    for call in sql.RecorderCtrl.calls() {
+        if !(call is .Dialect) {
+            out.push(call.clone())
+        }
+    }
+    out
+}
+
+test "write puts the row and its attachments in one transaction" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, vein.storage.Blobs.Memory, sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(content_row())
+        let _ = try write("posts", 1, "body", "<p>a</p>")
+        let calls = database_calls()
+        assert calls.len() == 4
+        assert calls[0] is .Begin { .. }
+        assert calls[1] is .TxReturning { .. }
+        assert calls[2] is .TxExec { .. }
+        assert calls[3] is .Commit { .. }
+    }
+}
+
+test "remove deletes the row and its attachments in one transaction" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(5)] }] })
+        let _ = try remove("posts", 1, "body")
+        let calls = database_calls()
+        assert calls.len() == 4
+        assert calls[0] is .Begin { .. }
+        assert calls[1] is .TxReturning { .. }
+        assert calls[2] is .TxExec { .. }
+        assert calls[3] is .Commit { .. }
+    }
+}
