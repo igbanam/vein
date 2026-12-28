@@ -192,9 +192,9 @@ names the bytes it has; `disk_fuzz_tests.blood`); `vein.html` `push_range`
   — why: `std.sys.Stat` has no owner field (read with `blood show std.sys.Stat` on 0.0.25: kind,
   len, modified, inode, mode, dev, changed, nlink), so ownership cannot be checked; a parent
   another user made 0700 is one this user cannot write into (the edit fails, nothing leaks),
-  and one with open bits is refused; the app's `tmp/` was not chosen because `/tmp/` is in a
-  generated `--api` app's `.gitignore` only for full apps (`deploy_files.blood:129`), so a
-  killed edit's plain file could be committed there — cost if wrong: on a shared `/tmp` another
+  and one with open bits is refused; the app's `tmp/` was not chosen because only a full app's
+  generated `.gitignore` lists `/tmp/` (`deploy_files.blood:129`; an `--api` app's does not), so
+  a killed edit's plain file could be committed there — cost if wrong: on a shared `/tmp` another
   local user can stop `credentials edit` (not read it) by making `/tmp/vein-credentials`
   first; the message says to remove it (macOS gives each user a temporary folder of its own).
 - B-8: `tools/vein-release` checks the installer between the download and `sh`: `docker exec
