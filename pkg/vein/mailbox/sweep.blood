@@ -13,13 +13,21 @@ priv struct SweptId {
 
 /// Deletes every settled message (`delivered`, `unrouted`, `failed`) whose `settled_at` is older
 /// than `config.retention`, each with its blob, at most 500 a call (oldest first), and answers
-/// how many went. A `pending` message is never swept, however old. A retention below zero is
-/// read as zero.
+/// how many messages went. A `pending` message is never swept, however old. A retention below
+/// zero is read as zero.
 ///
-/// For each message the row and its attachment are deleted in one transaction, and the blob
-/// (its rows and bytes) is purged after it. A failure in between leaves an unattached blob,
-/// which `vein.storage.sweep_unattached` removes; it fails this call (`Storage`), and the next
-/// call goes on with the messages that are left. Nothing is logged (the seam has no `std.Log`).
+/// For each message the row and its own attachment (`("vein.mailbox", id, "raw")`) are deleted
+/// in one transaction; the blob (its rows and bytes) is purged after it, and only when nothing
+/// else is attached to it. A blob the app attached to a record of its own stays, with that
+/// attachment and its bytes: the message is gone and counted, the blob is now the app's.
+///
+/// A failure between the transaction and the purge leaves an unattached blob, which
+/// `vein.storage.sweep_unattached` removes; it fails this call (`Storage`, or `Database` when
+/// the database refused), and the next call goes on with the messages that are left.
+///
+/// Never call it inside a transaction (`sql.InTx`): it removes bytes before the caller's
+/// commit, and a rollback would bring the rows back without their bytes. Nothing is logged
+/// (the seam has no `std.Log`).
 pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.Db, std.sys.Clock } fails { Error } {
     let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
     let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, keep)
@@ -32,32 +40,57 @@ pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.
     swept
 }
 
-/// Deletes message `id` and its blob if the message is still due; answers whether it went.
+/// What the transaction of one message found.
+priv enum Swept {
+    /// The message was no longer due (settled back to pending, or already gone).
+    Kept
+    /// The row and its attachment are deleted; these blobs have no attachment left.
+    Gone { free: Vec<i64> }
+}
+
+/// Deletes message `id` and, when nothing else holds it, its blob; answers whether the message
+/// went.
 priv fn sweep_one(id: i64, pending: str, cutoff: i64) -> bool needs { vein.storage.Blobs, sql.Db } fails { Error } {
-    let blobs = vein.storage.attached(BLOB_RECORD, id, BLOB_NAME) catch {
-        vein.storage.Error.Database(e) => fail .Database(e),
-        e => fail .Storage(e),
-    }
-    let gone: bool = sql.tx_write { mut t =>
-        provide { sql.InTx(t.id()) } { delete_detached(id, pending, cutoff)? }
+    let blobs = vein.storage.attached(BLOB_RECORD, id, BLOB_NAME) catch { e => fail storage_failure(e) }
+    let ids: Vec<i64> = [b.id for b in blobs]
+    let found: Swept = sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { delete_detached(id, ids, pending, cutoff)? }
     } catch {
         e => fail .Database(e)
     }
-    if !gone { return false }
+    let .Gone { free } = found else { return false }
     for b in blobs {
-        vein.storage.purge(b) catch { e => fail .Storage(e) }
+        if free.contains(b.id) {
+            vein.storage.purge(b) catch { e => fail storage_failure(e) }
+        }
     }
     true
 }
 
 /// Deletes the row of message `id` if it is still settled and older than `cutoff`, and with it
-/// the link to its blob. The row goes first: it refers to the blob's row.
-priv fn delete_detached(id: i64, pending: str, cutoff: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if delete_swept_sql(id, pending, cutoff).exec()? == 0 { return false }
+/// the link to its blob; then answers which of `blobs` nothing is attached to any more. The row
+/// goes first: it refers to the blob's row.
+priv fn delete_detached(id: i64, blobs: [i64], pending: str, cutoff: i64) -> Swept needs { sql.Db } fails { sql.Error } {
+    if delete_swept_sql(id, pending, cutoff).exec()? == 0 { return .Kept }
     // `detach` fails with nothing but a database error.
     vein.storage.detach(BLOB_RECORD, id, BLOB_NAME) catch {
         vein.storage.Error.Database(e) => fail e,
         _ => fail sql.Error.Internal,
     }
-    true
+    let free: Vec<i64> = []
+    for blob_id in blobs {
+        // Read in the transaction that deleted this message's own link: what is counted is
+        // what others hold.
+        if count_links_sql(blob_id).query_one<LinkCount>()?.links == 0 { free.push(blob_id) }
+    }
+    .Gone { free }
+}
+
+/// A `vein.storage` failure as this package's: the database's refusals are `Database`, like
+/// every other of this package, and the rest `Storage`.
+priv fn storage_failure(move e: vein.storage.Error) -> Error {
+    match e {
+        .Database(inner) => .Database(inner),
+        other => .Storage(other),
+    }
 }

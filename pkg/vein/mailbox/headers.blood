@@ -20,12 +20,17 @@ priv const RECIPIENTS_MAX: u64 = 100
 /// limit): a longer piece is skipped without being copied.
 priv const ADDRESS_TEXT_MAX: u64 = 1_024
 
+/// The deepest comments may nest in an address header; deeper, the header gives no address.
+priv const COMMENT_DEPTH_MAX: u64 = 8
+
 /// The deepest nesting `text_body` follows. `vein.mime.parse_entity` never builds a deeper
 /// entity; one built by hand is read this deep and no further.
 priv const WALK_DEPTH_MAX: u64 = 100
 
 /// The first address of the first `From` header, or `.None` when there is none or
 /// `vein.mail.Address.parse` refuses it. Encoded words in the display name are decoded.
+/// `From` is whatever the sender wrote: it is forgeable, and proves nothing about who sent the
+/// message.
 pub fn sender(e: vein.mime.Entity) -> Option<vein.mail.Address> {
     let value = header_value(e, "from")?
     let found: Vec<vein.mail.Address> = []
@@ -33,12 +38,17 @@ pub fn sender(e: vein.mime.Entity) -> Option<vein.mail.Address> {
     found.try_pop()
 }
 
-/// Whom the message is for: the addresses of every `X-Original-To` header first (a relay names
-/// the envelope recipient there), then of every `To`, then of every `Cc`, at most 100 in all;
-/// an address `vein.mail.Address.parse` refuses (a comment in parentheses, a non-ASCII or
-/// bracketed domain, more than 1 KiB) is skipped. A group (`Team: a@x.example, b@x.example;`)
-/// gives its members. Encoded words in display names are decoded; a control byte a name decodes
-/// to becomes a space. An address named twice is answered twice.
+/// Whom the message says it is for: the addresses of every `X-Original-To` header first (a
+/// relay names the envelope recipient there), then of every `To`, then of every `Cc`, at most
+/// 100 in all; an address `vein.mail.Address.parse` refuses (a non-ASCII or bracketed domain,
+/// more than 1 KiB) is skipped. A group (`Team: a@x.example, b@x.example;`) gives its members.
+/// A comment in parentheses never gives an address; comments nested more than 8 deep make their
+/// header give none, and a header that ends inside a comment gives only the addresses complete
+/// before it. Encoded words in display names are decoded; a control byte a name decodes to
+/// becomes a space. An address named twice is answered twice.
+///
+/// This is what the message says, for the app to read. All of it can be written by the sender:
+/// route on `routing_recipients`, not on this.
 pub fn recipients(e: vein.mime.Entity) -> Vec<vein.mail.Address> {
     let out: Vec<vein.mail.Address> = []
     for name in ["x-original-to", "to", "cc"] {
@@ -48,6 +58,36 @@ pub fn recipients(e: vein.mime.Entity) -> Vec<vein.mail.Address> {
         }
     }
     out
+}
+
+/// The envelope recipient as the relay recorded it: the first address of the FIRST
+/// `X-Original-To` header, and nothing else. `.None` when the message has no such header or its
+/// first one holds no address `vein.mail.Address.parse` accepts; a later `X-Original-To` is
+/// never read.
+///
+/// It is the relay's word only when the relay sets `X-Original-To` itself, before every other
+/// header, and removes any that arrived with the message. Without that, the sender wrote it.
+pub fn envelope_recipient(e: vein.mime.Entity) -> Option<vein.mail.Address> {
+    let value = header_value(e, "x-original-to")?
+    let found: Vec<vein.mail.Address> = []
+    read_addresses(value, 1, mut found)
+    found.try_pop()
+}
+
+/// What routing reads (`is_for(routing_recipients(e), pattern)`): the envelope recipient alone
+/// when there is one, otherwise `recipients(e)`. So a message the relay stamped is routed by the
+/// address it was delivered to, and a second `X-Original-To`, a `To` or a `Cc` the sender wrote
+/// routes nothing.
+///
+/// Every header named here can be written by the sender unless the relay sets `X-Original-To`
+/// itself and removes any that arrived. An address is a name, never a credential: that a
+/// message reached a mailbox says nothing about who sent it or what they may do. `sender` is
+/// forgeable.
+pub fn routing_recipients(e: vein.mime.Entity) -> Vec<vein.mail.Address> {
+    match envelope_recipient(e) {
+        .Some(a) => [a],
+        .None => recipients(e),
+    }
 }
 
 /// The first `Subject` header with encoded words decoded, or `""`. It is the sender's text:
@@ -76,44 +116,77 @@ priv fn header_value(e: vein.mime.Entity, name: str) -> Option<str> {
 
 /// Adds the addresses of one header value to `out`, until `out` holds `max`.
 ///
-/// A list is split at `,` and `;` outside a quoted string and outside `<...>`; a `:` outside
-/// both ends a group's name, which is dropped. Each piece goes to `vein.mail.Address.parse`
-/// as it was sent; a refused piece is skipped.
+/// A list is split at `,` and `;` outside a quoted string, outside `<...>` and outside a
+/// comment; a `:` outside all three ends a group's name, which is dropped. Each piece goes to
+/// `vein.mail.Address.parse` as it was sent, less its comments; a refused piece is skipped.
+///
+/// A comment is `( ... )` outside a quoted string (RFC 5322): comments nest, and a backslash
+/// inside one takes the next byte with it. A comment is read as one space, so it never gives an
+/// address and never joins what stands on its two sides; a mail server reads the same header
+/// the same way. A header that ends inside a comment gives the addresses that were complete
+/// before the piece the comment opened in, and no other. Comments nested deeper than
+/// `COMMENT_DEPTH_MAX` make the whole header give no address. A `)` with no comment open stays
+/// in its piece, which `vein.mail.Address.parse` then refuses.
 priv fn read_addresses(value: str, max: u64, mut out: Vec<vein.mail.Address>) {
     let data = std.bytes.of_str(value)
     let n = data.len()
-    let start: u64 = 0
+    // What `out` held before this header: the header gives all its addresses or, nested too
+    // deep, none.
+    let base = out.len()
+    // The piece being read, without its comments.
+    let piece = std.bytes.Bytes.new()
     let quoted = false
     let angled = false
+    let depth: u64 = 0
     let i: u64 = 0
     while i < n {
         if out.len() >= max { return }
         let c = byte_of(data, i)
-        if quoted {
-            // A backslash takes the next byte with it.
-            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
-        } else if c == '"' {
-            quoted = true
-        } else if c == '<' {
-            angled = true
-        } else if c == '>' {
-            angled = false
+        if depth > 0 {
+            // Inside a comment nothing is kept. A backslash takes the next byte with it.
+            if c == '\\' {
+                i += 1
+            } else if c == '(' {
+                depth += 1
+                if depth > COMMENT_DEPTH_MAX {
+                    out.truncate(base)
+                    return
+                }
+            } else if c == ')' {
+                depth -= 1
+            }
+        } else if quoted {
+            piece.push_byte(c)
+            if c == '\\' {
+                i += 1
+                if i < n { piece.push_byte(byte_of(data, i)) }
+            } else if c == '"' {
+                quoted = false
+            }
+        } else if c == '(' {
+            depth = 1
+            // One space for the comment, and one for a run of them, so that comments cannot
+            // push an address past the length `vein.mail.Address.parse` reads.
+            if !piece.is_empty() && byte_of(piece.view_of(), piece.len() - 1) != ' ' { piece.push_byte(' ') }
         } else if (c == ',' || c == ';') && !angled {
-            take_address(data, start, i, mut out)
-            start = i + 1
+            take_address(piece.view_of(), mut out)
+            piece.clear()
         } else if c == ':' && !angled {
-            start = i + 1
+            piece.clear()
+        } else {
+            if c == '"' { quoted = true } else if c == '<' { angled = true } else if c == '>' { angled = false }
+            piece.push_byte(c)
         }
         i += 1
     }
-    if out.len() < max { take_address(data, start, n, mut out) }
+    // A header that ends inside a comment ends there: the piece it opened in is not read.
+    if depth == 0 && out.len() < max { take_address(piece.view_of(), mut out) }
 }
 
-/// Parses `data[from..to]` as one address and adds it to `out` when it is one.
-priv fn take_address(data: [u8], from: u64, to: u64, mut out: Vec<vein.mail.Address>) {
-    let piece = part_of(data, from, to)
+/// Parses `piece` as one address and adds it to `out` when it is one.
+priv fn take_address(piece: [u8], mut out: Vec<vein.mail.Address>) {
     if piece.is_empty() || piece.len() > ADDRESS_TEXT_MAX { return }
-    // The piece is cut at ASCII bytes of valid text, so it is valid text.
+    // The piece is the header's text cut at ASCII bytes, so it is valid text.
     let text = std.text.from_utf8_lossy(piece)
     match try vein.mail.Address.parse(text) {
         .Ok(a) => out.push(vein.mail.Address { email: a.email, name: shown_name(a.name) }),

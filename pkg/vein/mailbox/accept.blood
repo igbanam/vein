@@ -55,10 +55,100 @@ priv const LEAF_HEADER_COUNT: u64 = 2
 /// `Info` record for `New` (`op=accept`), for `Known` (`op=known`), and for a refusal
 /// (`op=too_large`, `op=malformed`); one `Warn` record for a spare blob left behind (`op=purge`).
 ///
-/// It runs in the caller's transaction when one is provided (`sql.InTx`), so the app enqueues its
-/// routing job with the row, for `New` only. A crash between the blob and the row leaves an
-/// unattached blob, which `vein.storage.sweep_unattached` removes.
+/// For a caller with nothing to keep with the message. A caller that must write something with
+/// it (the app's root, which enqueues the routing job) uses `accept_then`, not this inside a
+/// transaction of its own: `accept` does run in a caller's transaction when one is provided
+/// (`sql.InTx`), but if that transaction later fails, the rows go and the stored bytes stay,
+/// with no row to name them, so no sweep can ever find them. A crash between the blob and the
+/// row leaves an unattached blob, which `vein.storage.sweep_unattached` removes.
 pub fn accept(raw: [u8], config: Config = Config {}) -> Accepted
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error }
+{
+    let bytes = raw.len()
+    let taken = intake(raw, config)?
+    let now = std.sys.Clock.wall().ns
+    match try written_row(taken.message_id, taken.blob, now) {
+        .Err(e) => {
+            discard(taken.blob)
+            fail .Database(e)
+        },
+        .Ok(.Some(row)) => {
+            let m = inbound_from(row)?
+            note_stored(m, bytes)
+            .New(m)
+        },
+        .Ok(.None) => .Known(known(taken.message_id, taken.blob, bytes)?),
+    }
+}
+
+/// Takes one raw message in and, for a message that is new, runs `then` inside the transaction
+/// that writes its row and attachment: the message and what `then` writes are kept together or
+/// not at all. The app enqueues its routing job in `then`, so a message is never stored without
+/// its job, and a message delivered three times is one row and one job.
+///
+/// It does what `accept` does (the same checks in the same order, the same key, the same
+/// records). Then, for `New`: it opens a write transaction, inserts the row and the attachment,
+/// calls `then(tx, inbound)` and commits. `tx` is that transaction's id: `then` writes through
+/// `provide { sql.InTx(tx) } { ... }`. When `then` fails, or the commit fails, or the row cannot
+/// be written, the transaction is rolled back, the blob this call stored is removed again (its
+/// row and its bytes), one `Warn` record is written (`op=undone`, `bytes`), and the failure is
+/// passed on: `then`'s as it is, the database's as `Database`. No bytes outlive a failure. For
+/// `Known`, `then` is not called and nothing is written but the record.
+///
+/// The transaction is this function's: do not call it inside one of your own (it would be a
+/// savepoint of yours, and your rollback would leave the stored bytes behind). `then` should do
+/// only what must be kept with the message; the write transaction is open while it runs.
+pub fn accept_then(raw: [u8], config: Config, then: (u64, Inbound) -> () from { then } fails E) -> Accepted
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error, E }
+{
+    let bytes = raw.len()
+    let taken = intake(raw, config)?
+    let now = std.sys.Clock.wall().ns
+    // From here on, leaving this function by any way but its two answers undoes what it did:
+    // the transaction first (the purge needs the database's write lock), then the blob.
+    let tx: u64 = 0
+    let open = false
+    let settled = false
+    defer {
+        if open { let _ = (try sql.Db.rollback(tx)).ok() }
+        if !settled { undo(taken.blob, bytes) }
+    }
+    tx = sql.Db.begin(.Immediate) catch { e => fail .Database(e) }
+    open = true
+    let row = match try inserted_in(tx, taken.message_id, taken.blob, now) {
+        .Ok(r) => r,
+        .Err(e) => fail .Database(e),
+    }
+    match row {
+        .Some(stored) => {
+            let m = inbound_from(stored)?
+            then(tx, m)?
+            sql.Db.commit(tx) catch { e => fail .Database(e) }
+            open = false
+            settled = true
+            note_stored(m, bytes)
+            .New(m)
+        },
+        .None => {
+            // Nothing was written: the key is taken.
+            let _ = (try sql.Db.rollback(tx)).ok()
+            open = false
+            // `known` removes the spare blob itself, whatever it answers.
+            settled = true
+            .Known(known(taken.message_id, taken.blob, bytes)?)
+        },
+    }
+}
+
+/// What the checks and the store leave: the blob that holds the message and the row's key.
+priv struct Intake {
+    priv blob: vein.storage.Blob
+    priv message_id: str
+}
+
+/// The part of taking a message in that comes before its row: the size, the header block, the
+/// store. Nothing is stored unless both checks pass; each refusal is one record.
+priv fn intake(raw: [u8], config: Config) -> Intake
     needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error }
 {
     let bytes = raw.len()
@@ -73,47 +163,64 @@ pub fn accept(raw: [u8], config: Config = Config {}) -> Accepted
             fail .Malformed(e)
         },
     }
-    let blob = match try vein.storage.store("message.eml", "application/octet-stream", raw) {
-        .Ok(b) => b,
-        .Err(.TooLarge) => {
+    let blob = vein.storage.store("message.eml", "application/octet-stream", raw) catch {
+        vein.storage.Error.TooLarge => {
             note_refusal("too_large", bytes)
             fail .TooLarge
         },
-        .Err(e) => fail .Storage(e),
+        e => fail storage_failure(e),
     }
     let message_id = named ?? blob.checksum.clone()
-    let now = std.sys.Clock.wall().ns
-    match try written_row(message_id, blob, now) {
+    Intake { blob, message_id }
+}
+
+/// The row already stored under this key, once the spare blob `blob` is purged. The spare is
+/// removed whatever the answer: a failure to read the row discards it too.
+priv fn known(message_id: str, blob: vein.storage.Blob, bytes: u64) -> Inbound
+    needs { vein.storage.Blobs, sql.Db, std.Log } fails { Error }
+{
+    let row = match try select_known_sql(message_id, blob.checksum).query_opt<Stored>() {
+        .Ok(.Some(found)) => found,
+        .Ok(.None) => {
+            // The row that refused ours was deleted before it could be read.
+            discard(blob)
+            fail .Database(.NotFound)
+        },
         .Err(e) => {
             discard(blob)
             fail .Database(e)
         },
-        .Ok(.Some(row)) => {
-            let m = inbound_from(row)?
-            std.Log.log(.Info, LOG_TARGET, "message stored", [.Str("op", "accept"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
-            .New(m)
-        },
-        .Ok(.None) => {
-            let known = match try select_known_sql(message_id, blob.checksum).query_opt<Stored>() {
-                .Ok(.Some(row)) => row,
-                .Ok(.None) => {
-                    // The row that refused ours was deleted before it could be read.
-                    discard(blob)
-                    fail .Database(.NotFound)
-                },
-                .Err(e) => {
-                    discard(blob)
-                    fail .Database(e)
-                },
-            }
-            let m = inbound_from(known)?
-            if (try vein.storage.purge(blob)) is .Err(_) {
-                std.Log.log(.Warn, LOG_TARGET, "spare blob not removed", [.Str("op", "purge"), .Int("id", m.id)])
-            }
-            std.Log.log(.Info, LOG_TARGET, "message already stored", [.Str("op", "known"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
-            .Known(m)
+    }
+    let m = match try inbound_from(row) {
+        .Ok(found) => found,
+        .Err(e) => {
+            discard(blob)
+            fail e
         },
     }
+    if (try vein.storage.purge(blob)) is .Err(_) {
+        std.Log.log(.Warn, LOG_TARGET, "spare blob not removed", [.Str("op", "purge"), .Int("id", m.id)])
+    }
+    std.Log.log(.Info, LOG_TARGET, "message already stored", [.Str("op", "known"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
+    m
+}
+
+/// Records a message stored as new: the row's id, its state and its size.
+priv fn note_stored(m: Inbound, bytes: u64) needs { std.Log } {
+    std.Log.log(.Info, LOG_TARGET, "message stored", [.Str("op", "accept"), .Int("id", m.id), .Str("state", state_text(m.state)), .Uint("bytes", bytes)])
+}
+
+/// Takes back a blob `accept_then` stored for a message it could not keep, and records it.
+priv fn undo(blob: vein.storage.Blob, bytes: u64) needs { vein.storage.Blobs, sql.Db, std.Log } {
+    discard(blob)
+    std.Log.log(.Warn, LOG_TARGET, "message not kept", [.Str("op", "undone"), .Uint("bytes", bytes)])
+}
+
+/// Inserts the row for `blob` and its attachment inside transaction `tx`.
+priv fn inserted_in(tx: u64, message_id: str, blob: vein.storage.Blob, now: i64) -> Option<Stored>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    provide { sql.InTx(tx) } { insert_attached(message_id, blob, now)? }
 }
 
 /// Records a message refused before anything was stored: its size and why, nothing else.

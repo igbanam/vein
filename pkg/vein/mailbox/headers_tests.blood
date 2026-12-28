@@ -89,6 +89,123 @@ priv fn emails_of(all: [vein.mail.Address]) -> Vec<str> {
     [a.email.clone() for a in all]
 }
 
+// Comments (ruling L-comments).
+
+/// An entity with one `To` header.
+priv fn to_header(value: str) -> vein.mime.Entity {
+    vein.mime.Entity { headers: [vein.mime.Header { name: "To", value: value.clone() }], content: .Leaf { body: [] } }
+}
+
+test "an address inside a comment is not a recipient" {
+    assert emails_of(recipients(to_header("(x,victim@target.example,y) real@other.example"))) == ["real@other.example"]
+}
+
+test "a comment between a name and its address is passed over" {
+    assert emails_of(recipients(to_header("Ada (the first) <ada@example.com>"))) == ["ada@example.com"]
+}
+
+test "a comment inside an address makes it no address" {
+    assert recipients(to_header("ada(c)lovelace@example.com")).is_empty()
+}
+
+test "a closing parenthesis with no comment open makes its piece no address" {
+    assert emails_of(recipients(to_header("a) b@example.com, c@example.com"))) == ["c@example.com"]
+}
+
+test "100,000 opening parentheses give nobody" {
+    let value = std.bytes.Bytes.new()
+    value.push_str("a@example.com, ")
+    for _ in 0..100_000 { value.push_byte('(') }
+    value.push_str(" b@example.com")
+    assert recipients(to_header(value.to_str() ?? "")).is_empty()
+}
+
+test "100,000 comments in a row are passed over" {
+    let value = std.bytes.Bytes.new()
+    for _ in 0..100_000 { value.push_str("()") }
+    value.push_str(" b@example.com")
+    assert emails_of(recipients(to_header(value.to_str() ?? ""))) == ["b@example.com"]
+}
+
+// The envelope recipient and what routing reads (ruling L-routing).
+
+/// The reviewer's message: the relay's `X-Original-To` first, then one the sender wrote.
+priv fn two_envelopes() -> vein.mime.Entity {
+    vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "X-Original-To", value: "public@app.example" },
+            vein.mime.Header { name: "Received", value: "by relay" },
+            vein.mime.Header { name: "X-Original-To", value: "internal@app.example" },
+            vein.mime.Header { name: "To", value: "other@app.example" },
+            vein.mime.Header { name: "Cc", value: "internal@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+}
+
+/// A message with no `X-Original-To`.
+priv fn no_envelope() -> vein.mime.Entity {
+    vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "To", value: "a@app.example" },
+            vein.mime.Header { name: "Cc", value: "b@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+}
+
+test "the envelope recipient is the first address of the first X-Original-To" {
+    assert email_of(envelope_recipient(two_envelopes())) == "public@app.example"
+}
+
+/// The email of an address that may not be there, or "".
+priv fn email_of(found: Option<vein.mail.Address>) -> str {
+    match found {
+        .Some(a) => a.email.clone(),
+        .None => "",
+    }
+}
+
+test "the envelope recipient is the first address when the header names two" {
+    let e = vein.mime.Entity { headers: [vein.mime.Header { name: "x-original-to", value: "one@app.example, two@app.example" }], content: .Leaf { body: [] } }
+    assert email_of(envelope_recipient(e)) == "one@app.example"
+}
+
+test "there is no envelope recipient without an X-Original-To" {
+    assert envelope_recipient(no_envelope()) is .None
+}
+
+test "a first X-Original-To that holds no address gives no envelope recipient, whatever a later one says" {
+    let e = vein.mime.Entity {
+        headers: [
+            vein.mime.Header { name: "X-Original-To", value: "nobody" },
+            vein.mime.Header { name: "X-Original-To", value: "internal@app.example" },
+        ],
+        content: .Leaf { body: [] },
+    }
+    assert envelope_recipient(e) is .None
+}
+
+test "routing reads the envelope recipient alone when there is one" {
+    assert emails_of(routing_recipients(two_envelopes())) == ["public@app.example"]
+}
+
+test "a second X-Original-To does not route a message to its address" {
+    assert !is_for(routing_recipients(two_envelopes()), "internal@app.example")
+}
+
+test "the envelope recipient routes the message" {
+    assert is_for(routing_recipients(two_envelopes()), "public@app.example")
+}
+
+test "recipients still answers every address the message names" {
+    assert emails_of(recipients(two_envelopes())) == ["public@app.example", "internal@app.example", "other@app.example", "internal@app.example"]
+}
+
+test "routing reads To and Cc when there is no X-Original-To" {
+    assert emails_of(routing_recipients(no_envelope())) == ["a@app.example", "b@app.example"]
+}
+
 /// A `text/plain` leaf holding `text`.
 priv fn text_leaf(text: str) -> vein.mime.Entity {
     vein.mime.Entity { headers: [vein.mime.Header { name: "Content-Type", value: "text/plain" }], content: .Leaf { body: std.bytes.of_str(text) } }
@@ -129,8 +246,11 @@ test "a Content-Type of text/plainer is not text" {
 
 /// A piece of header syntax, or raw bytes.
 priv fn draw_header_piece(mut t: std.Tape, mut out: std.bytes.Bytes) {
-    let k = t.pick(24)
-    if k == 0 { out.push_str("From: ") }
+    let k = t.pick(27)
+    if k == 24 { out.push_str("(") }
+    else if k == 25 { out.push_str(")") }
+    else if k == 26 { out.push_str("(c@omment.example, ") }
+    else if k == 0 { out.push_str("From: ") }
     else if k == 1 { out.push_str("To: ") }
     else if k == 2 { out.push_str("Cc: ") }
     else if k == 3 { out.push_str("X-Original-To: ") }
@@ -205,6 +325,42 @@ test "fuzz: any header value gives at most the addresses asked for" (seed: u64, 
     let found: Vec<vein.mail.Address> = []
     read_addresses(value, max, mut found)
     assert found.len() <= max
+}
+
+/// Header text with no parenthesis and no backslash: what a comment may hold without ending.
+priv fn draw_comment_text(mut t: std.Tape) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = t.uint_span(0, 12)
+    for _ in 0..n {
+        let k = t.pick(8)
+        if k == 0 { out.push_str("victim@target.example") }
+        else if k == 1 { out.push_str(", ") }
+        else if k == 2 { out.push_str("<") }
+        else if k == 3 { out.push_str(">") }
+        else if k == 4 { out.push_str("\"") }
+        else if k == 5 { out.push_str(": ") }
+        else if k == 6 { out.push_str("; ") }
+        else {
+            for c in t.bytes(8) {
+                if c != '(' && c != ')' && c != '\\' { out.push_byte(c) }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "fuzz: whatever a comment holds, it gives no address" (seed: u64, mut t: std.Tape) {
+    let inside = draw_comment_text(mut t)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses("a@example.com, ($inside) real@other.example", 100, mut found)
+    assert emails_of(found) == ["a@example.com", "real@other.example"]
+}
+
+test "fuzz: a header that ends inside a comment gives only what came before the piece it opened in" (seed: u64, mut t: std.Tape) {
+    let inside = draw_comment_text(mut t)
+    let found: Vec<vein.mail.Address> = []
+    read_addresses("a@example.com, b@example.com ($inside", 100, mut found)
+    assert emails_of(found) == ["a@example.com"]
 }
 
 test "fuzz: any Content-Type is judged without a trap" (seed: u64, mut t: std.Tape) {

@@ -177,13 +177,63 @@ test "a blob whose bytes cannot be removed fails Storage, and its message is alr
     }
 }
 
+// A blob the app attached to a record of its own (ruling L-sweep-shared).
+
+/// Stores and settles the fixture, attaches its blob to ticket 7 as well, and sweeps past the
+/// retention; answers how many messages went.
+priv fn swept_with_a_ticket() -> u64
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, vein.crypto.Keys, std.Log } fails { Error }
+{
+    let m = settled(.Delivered)?
+    let blobs = vein.storage.attached("vein.mailbox", m.id, "raw") catch { e => fail .Storage(e) }
+    for b in blobs {
+        vein.storage.attach("tickets", 7, "original", b) catch { e => fail .Storage(e) }
+    }
+    std.sys.Clock.Test.advance(past_retention())
+    sweep()?
+}
+
+test "a message whose blob a ticket is attached to is still swept and counted" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        assert swept_with_a_ticket()? == 1
+        assert count("vein_inbound_messages")? == 0
+    }
+}
+
+test "the ticket's attachment outlives the message" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = swept_with_a_ticket()?
+        assert vein.storage.attached("tickets", 7, "original")?.len() == 1
+    }
+}
+
+test "the bytes a ticket is attached to outlive the message" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = swept_with_a_ticket()?
+        assert Held.held() == 1
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "the message's own attachment is gone though the blob stays" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables()?
+        let _ = swept_with_a_ticket()?
+        assert count("vein_attachments")? == 1
+        assert vein.storage.attached("vein.mailbox", 1, "raw")?.is_empty()
+    }
+}
+
 test "a blob whose rows cannot be deleted is left unattached, for the storage sweep to take" {
     provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
         tables()?
         let _ = settled(.Delivered)?
         std.sys.Clock.Test.advance(past_retention())
         sql.exec_script("CREATE TRIGGER keep_blobs BEFORE DELETE ON vein_blobs BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
-        assert (try sweep()) is .Err(.Storage(.Database(_)))
+        assert (try sweep()) is .Err(.Database(_))
         assert count("vein_inbound_messages")? == 0
         assert count("vein_blobs")? == 1
         assert count("vein_attachments")? == 0
