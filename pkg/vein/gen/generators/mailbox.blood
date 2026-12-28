@@ -1,0 +1,215 @@
+namespace vein.gen
+
+// `vein generate mailbox NAME PATTERN` (design 9.11; W4-17 as the lead ruled it: L-relay-root,
+// L-recurring-anchor, L-first-only, L-route-mail, L-worker-store, L-pattern-source).
+//
+// The texts below are the generated files with `__APP__` for the app's package name and
+// `__MAIL_TASK_BODY__` for the body that opens the app's database by engine. They are raw
+// strings: what stands in them is what the generated file holds.
+
+/// The packages a mailbox needs that a new app does not have: `vein.mailbox`, and `vein.mime`,
+/// whose `Entity` a mailbox receives. The `vein` tool adds them to `package.blood` with
+/// `package_text`.
+pub fn mailbox_packages() -> Vec<str> {
+    ["vein.mailbox", "vein.mime"]
+}
+
+/// The type names the first mailbox's files declare: a mailbox may not take one.
+priv fn mailbox_type_names() -> Vec<str> {
+    ["MailRelay", "Mailboxes", "MailTask", "Waiting", "MessageId", "RelayKeys", "RelayLog", "RelayLines"]
+}
+
+/// The longest pattern a mailbox takes (W4-14).
+priv const MOST_PATTERN_BYTES: u64 = 320
+
+/// The plan for a mailbox in a full app: `app/mailboxes/<snake>.blood` declaring `pub struct
+/// <Type> {}` and `<Type>.receive`, its test, and its arm in `route_mail` at
+/// `// vein:mailbox-arms`. The first mailbox of the app (`first`) also writes what every mailbox
+/// shares: `app/mailboxes.blood` (the relay `MailRelay`, the settings, `route_mail`, the worker's
+/// `Mailboxes`), its tests and the inbound mail migration at `version`, and edits `app/jobs.blood`
+/// (`Inbound { id: i64 }`, `MailboxSweep` and their arms), `main.blood` (`Mailboxes` at
+/// `// vein:services`, `Mailboxes.Live(...)` at `// vein:layers`, `MailRelay(web)` at
+/// `// vein:roots`), `db/migrations.blood` and `config/recurring.toml` (the nightly sweep at
+/// `# vein:recurring`); the last two anchors are optional, for an app made before 0.6.0.
+/// `database` is the app's engine: the worker's layer opens the app's database itself.
+///
+/// Refused with `BadName { name }`: a bad app name, a name `names_of` refuses, a type the app
+/// declares or the shared file declares; with `BadName { name: "<version>" }` a version
+/// `check_version` refuses (first mailbox only); with `BadField { text: pattern }` a pattern
+/// `is_mail_pattern` refuses.
+priv fn mailbox_plan(app: str, name: str, pattern: str, version: i64, database: Database, first: bool) -> Plan fails { Error } {
+    let package = app_name(app)?
+    let names = names_of(name)?
+    if app_type_names().contains(names.type_name) || mailbox_type_names().contains(names.type_name) {
+        fail .BadName { name: name.clone() }
+    }
+    if first {
+        check_version(version)?
+    }
+    if !is_mail_pattern(pattern) {
+        fail .BadField { text: pattern.clone() }
+    }
+    let t = names.type_name.clone()
+    let snake = names.singular.clone()
+    let files: Vec<File> = []
+    let edits: Vec<Edit> = []
+    let notes: Vec<str> = []
+    if first {
+        files.push(File { path: "app/mailboxes.blood", contents: with_app_name(MAILBOXES_TEXT.replace("__MAIL_TASK_BODY__", mail_task_body(database)), package) })
+        files.push(File { path: "app/mailboxes_tests.blood", contents: mailboxes_tests_text(package) })
+    }
+    files.push(File { path: "app/mailboxes/$snake.blood", contents: mailbox_text(package, t, snake, pattern) })
+    files.push(File { path: "app/mailboxes/${snake}_tests.blood", contents: mailbox_tests_text(package, t, snake, pattern) })
+    if first {
+        files.push(File { path: "db/migrate/${version}_create_vein_inbound_messages.blood", contents: with_app_name(INBOUND_MIGRATION_TEXT.replace("__VERSION__", "$version"), package) })
+        edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A message the relay delivered, to route to its mailbox (`Mailboxes`, app/mailboxes.blood).\nInbound { id: i64 }\n/// The nightly clean-up of settled messages (`Mailboxes`).\nMailboxSweep\n" })
+        edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".Inbound { id } => Mailboxes.deliver(id)?,\n.MailboxSweep => Mailboxes.sweep()?,\n" })
+        edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "Mailboxes,\n" })
+        edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).\nMailboxes.Live(settings.database.clone()),\n" })
+        edits.push(Edit { path: "main.blood", anchor: "// vein:roots", insert: "MailRelay(web),\n", optional: true })
+        edits.push(migrations_edit(version))
+        edits.push(Edit { path: "config/recurring.toml", anchor: "# vein:recurring", insert: "[[task]]\nname = \"mailbox_sweep\"\ncron = \"30 3 * * *\"\njob = \"MailboxSweep\"\n\n", optional: true })
+    }
+    edits.push(Edit { path: "app/mailboxes.blood", anchor: "// vein:mailbox-arms", insert: "if vein.mailbox.is_for(vein.mailbox.routing_recipients(entity), \"$pattern\") { return $t.receive(inbound, entity)? }\n" })
+    if first {
+        notes.push("run `vein db migrate` to create the inbound mail table")
+        notes.push("a relay delivers each message as POST /vein/mailbox/relay with Content-Type: message/rfc822, the raw message as the body and Authorization: Basic of relay:<mailbox.ingress_password>; post to an https:// URL, or to loopback, and let only the relay reach that path")
+        notes.push("the relay should set X-Original-To to the envelope recipient before every other header and remove any that arrived: routing reads it alone when it is there")
+        notes.push("mailbox.max_bytes (25 MiB unless set, at most 100 MiB) and mailbox.retention_days (30 unless set) can be set in config/app.toml")
+        notes.push("`jobs work` routes each message and `jobs schedule` runs the nightly sweep (config/recurring.toml, mailbox_sweep)")
+        notes.push("the relay's routing jobs go to the queue in the app's database (enqueue_inbound in app/mailboxes.blood); if you set queue.database, change it to vein.job.Queue.Outbox and run `jobs relay`")
+    }
+    notes.push("$t.receive (app/mailboxes/$snake.blood) must be idempotent: a retried job can hand it the same message again")
+    Plan { files, edits, notes }
+}
+
+/// Whether `pattern` may route mail and be written into generated source (W4-14, ruling
+/// L-pattern-source): at most 320 bytes; ASCII letters, digits and `. _ + - * @` only, so it
+/// can neither end nor escape the string literal it becomes; exactly one `@`, with a side before
+/// and after it; no empty piece between dots on either side; at most two `*`; on the domain
+/// side a `*` only as the whole domain or as the whole first label (`*@*.example.com`, never
+/// `*@*example.com`). Linear in the pattern; never traps.
+priv fn is_mail_pattern(pattern: str) -> bool {
+    if pattern.is_empty() || pattern.len() > MOST_PATTERN_BYTES {
+        return false
+    }
+    let ats: u64 = 0
+    let stars: u64 = 0
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        let ok = std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '.' || b == '_' || b == '+' || b == '-' || b == '*' || b == '@'
+        if !ok { return false }
+        if b == '@' { ats += 1 }
+        if b == '*' { stars += 1 }
+    }
+    if ats != 1 || stars > 2 {
+        return false
+    }
+    let sides = pattern.split("@")
+    let local = sides.get_cloned(0) ?? ""
+    let domain = sides.get_cloned(1) ?? ""
+    if !dotted_pieces_full(local) || !dotted_pieces_full(domain) {
+        return false
+    }
+    if !domain.contains("*") || domain == "*" {
+        return true
+    }
+    let labels = domain.split(".")
+    if (labels.get_cloned(0) ?? "") != "*" { return false }
+    let rest_has_star = false
+    let k: u64 = 0
+    for label in labels {
+        if k > 0 && label.contains("*") { rest_has_star = true }
+        k += 1
+    }
+    !rest_has_star
+}
+
+/// Whether `side` is not empty and has no empty piece between its dots.
+priv fn dotted_pieces_full(side: str) -> bool {
+    if side.is_empty() { return false }
+    for piece in side.split(".") {
+        if piece.is_empty() { return false }
+    }
+    true
+}
+
+/// An address `pattern` matches, for the mailbox's test: each `*` of the local part is
+/// `someone`; a domain that is `*` is `example.com`, and a first label `*` is `mail`.
+priv fn sample_address(pattern: str) -> str {
+    let sides = pattern.split("@")
+    let local = (sides.get_cloned(0) ?? "").replace("*", "someone")
+    let domain = sides.get_cloned(1) ?? ""
+    let filled = if domain == "*" { "example.com" } else { domain.replace("*", "mail") }
+    "$local@$filled"
+}
+
+/// The body of `mail_task_in` for the app's engine (ruling L-worker-store): SQLite opens the
+/// file the `database` setting names, PostgreSQL a pool on its URL, closed after; both provide
+/// the app's stored files on disk, as `serve_site` does.
+priv fn mail_task_body(database: Database) -> str {
+    let store = "    // The app's stored files: an app that moves them to another store changes it here and in serve_site.\n"
+    match database {
+        .Sqlite => "${store}    let done = try {\n        provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(\"storage\") } { try mail_task(task, mail) }\n    }\n    match done {\n        .Ok(.Ok(_)) => {},\n        .Ok(.Err(e)) => fail e,\n        .Err(e) => fail vein.job.Error.Database(e),\n    }\n",
+        .Postgresql => "    let pool = sql.pg.Pool.open_url(database) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${store}    provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(\"storage\") } { mail_task(task, mail)? }\n",
+    }
+}
+
+// The mailbox's file.
+priv fn mailbox_text(app: str, t: str, snake: str, pattern: str) -> str {
+    let one = snake.replace("_", " ")
+    let out = "// The $one mailbox, written by `vein generate mailbox`.\nnamespace $app\n\n"
+    out.push("/// The $one mailbox: `route_mail` hands it each message one of whose routing recipients\n")
+    out.push("/// matches `$pattern`.\n@derive(Copy)\npub struct $t {}\n\n")
+    out.push("/// Receives one message. `inbound` is its stored row (`inbound.id`, `inbound.message_id`) and\n")
+    out.push("/// `entity` the parsed message: everything read from it (`vein.mailbox.sender`, `subject`,\n")
+    out.push("/// `text_body`, `recipients`, its headers and parts) is the sender's text, never a credential.\n")
+    out.push("/// A retried job can hand the same message here again: make what this writes idempotent (keyed\n")
+    out.push("/// by `inbound.id`, say). A failure fails the job, which the worker retries; the message is\n")
+    out.push("/// settled `delivered` once this returns.\n")
+    out.push("pub fn $t.receive(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)\n")
+    out.push("    needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log }\n")
+    out.push("    fails { vein.job.Error }\n{\n")
+    out.push("    // Do the mailbox's work here, for example with `vein.mailbox.text_body(entity)`.\n")
+    out.push("    let _ = entity\n")
+    out.push("    std.Log.log(.Info, \"$app.mailbox\", \"received\", [.Str(\"mailbox\", \"$snake\"), .Int(\"id\", inbound.id)])\n}\n")
+    out
+}
+
+// The mailbox's test file: a relay message for an address the pattern matches is routed and
+// settled `delivered`, and its job run again leaves it so.
+priv fn mailbox_tests_text(app: str, t: str, snake: str, pattern: str) -> str {
+    let one = snake.replace("_", " ")
+    let address = sample_address(pattern)
+    let constant = "${env_prefix(snake)}MESSAGE"
+    let out = "namespace $app\n\n// The $one mailbox under test: a message the relay delivers for `$address`, which\n"
+    out.push("// `$pattern` matches, is routed and settled `delivered`; the same job run again does nothing.\n\n")
+    out.push("/// A message for `$address`, as a relay delivers it.\n")
+    out.push("priv const $constant: str = \"From: ada@example.com\\r\\nX-Original-To: $address\\r\\nTo: $address\\r\\nMessage-ID: <$snake-test@example.com>\\r\\nSubject: Hello\\r\\n\\r\\nHello.\\r\\n\"\n\n")
+    out.push("test \"a relay message for the $one mailbox is received and settled delivered\" {\n")
+    out.push(usual_relay_provide())
+    out.push("        ready()?\n        let server = http.TestServer.new()?\n")
+    out.push("        let _ = server.call(relay_post($constant))\n")
+    out.push("        let ids = queued_messages()?\n")
+    out.push("        for id in ids { deliver_mail(id, mailbox_config())? }\n")
+    out.push("        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Delivered\n    }\n}\n\n")
+    out.push("test \"a $one message's job run again leaves it delivered\" {\n")
+    out.push(usual_relay_provide())
+    out.push("        ready()?\n        let server = http.TestServer.new()?\n")
+    out.push("        let _ = server.call(relay_post($constant))\n")
+    out.push("        let ids = queued_messages()?\n")
+    out.push("        for id in ids {\n            deliver_mail(id, mailbox_config())?\n            deliver_mail(id, mailbox_config())?\n        }\n")
+    out.push("        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Delivered\n    }\n}\n")
+    out
+}
+
+priv const INBOUND_MIGRATION_TEXT: str = r#"// Creates the inbound mail table, written by `vein generate mailbox`.
+namespace __APP__
+
+/// Creates `vein_inbound_messages` (`vein.mailbox.schema_sql`): one row per message a relay
+/// delivered, naming its stored bytes in `vein_blobs`, so it comes after the stored files'
+/// migration.
+pub fn migration___VERSION__() -> vein.record.Migration needs { sql.Db } {
+    vein.record.Migration.new(__VERSION__, "create_vein_inbound_messages").execute(vein.mailbox.schema_sql(sql.Db.dialect()), "DROP TABLE vein_inbound_messages")
+}
+"#

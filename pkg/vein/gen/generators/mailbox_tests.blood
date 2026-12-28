@@ -1,0 +1,450 @@
+namespace vein.gen
+
+// The mailbox generator (W4-17 as ruled: L-relay-root, L-recurring-anchor, L-first-only,
+// L-route-mail, L-worker-store, L-pattern-source): what `vein generate mailbox Support
+// "support@*"` writes in the full app `blog`, the edits it makes, what a second mailbox adds, and
+// what it refuses.
+
+/// The inbound mail migration's version in these tests.
+priv const MAILBOX_VERSION: i64 = 20261228120000
+
+/// The first mailbox's plan; empty if refused.
+priv fn first_mailbox() -> Plan {
+    mailbox("blog", "Support", "support@*", MAILBOX_VERSION) ?? plan_empty()
+}
+
+/// A second mailbox's plan; empty if refused.
+priv fn second_mailbox() -> Plan {
+    mailbox("blog", "Billing", "*@billing.example.com", MAILBOX_VERSION, .Sqlite, false) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn mail_text(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// The inserts of `plan`'s edits at `anchor` in `path`, in order.
+priv fn mail_inserts(plan: Plan, path: str, anchor: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.edits {
+        if e.path == path && e.anchor == anchor { out.push(e.insert.clone()) }
+    }
+    out
+}
+
+/// Whether the edit at `anchor` in `path` is optional (an older app may lack the anchor).
+priv fn mail_edit_optional(plan: Plan, path: str, anchor: str) -> bool {
+    for e in plan.edits {
+        if e.path == path && e.anchor == anchor { return e.optional }
+    }
+    false
+}
+
+/// Whether `mailbox` refuses `pattern` as `BadField { text: pattern }`.
+priv fn pattern_refused(pattern: str) -> bool {
+    match try mailbox("blog", "Support", pattern, MAILBOX_VERSION) {
+        .Err(.BadField { text }) => text == pattern,
+        _ => false,
+    }
+}
+
+/// Whether `mailbox` refuses the name `name` as `BadName { name }`.
+priv fn mailbox_name_refused(name: str) -> bool {
+    match try mailbox("blog", name, "support@*", MAILBOX_VERSION) {
+        .Err(.BadName { name: n }) => n == name,
+        _ => false,
+    }
+}
+
+/// The files of a new full app `blog` with `plans` applied in order, as `vein generate` does:
+/// each file written, each edit applied to the text so far (an optional edit whose anchor is
+/// missing left out). `.None` when anything is refused.
+priv fn app_with(plans: [Plan]) -> Option<Vec<File>> {
+    let base = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace }) ?? plan_empty()
+    let files: Vec<File> = [File { path: f.path.clone(), contents: f.contents.clone() } for f in base.files]
+    for plan in plans {
+        for f in plan.files {
+            for g in files {
+                if g.path == f.path && g.contents != f.contents { return .None }
+            }
+            if !(files.any { g => g.path == f.path }) { files.push(File { path: f.path.clone(), contents: f.contents.clone() }) }
+        }
+        for e in plan.edits {
+            let found = false
+            for g in mut files {
+                if g.path == e.path {
+                    found = true
+                    let next = try apply_edit(g.contents, e)
+                    match next {
+                        .Ok(t) => g.contents = t,
+                        .Err(_) => if !e.optional { return .None },
+                    }
+                }
+            }
+            if !found && !e.optional { return .None }
+        }
+    }
+    .Some(files)
+}
+
+/// The text of `path` among `files`; empty when it is not there.
+priv fn file_text(files: Vec<File>, path: str) -> str {
+    for f in files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// How many times `part` stands in `text`.
+priv fn times_in(text: str, part: str) -> u64 {
+    if part.is_empty() { return 0 }
+    text.split(part).len().saturating_sub(1)
+}
+
+/// Where `part` first stands in `text`; the text's length when it does not.
+priv fn place_of(text: str, part: str) -> u64 {
+    (try text.find(part)).ok() ?? text.len()
+}
+
+test "the first mailbox writes the shared file, its tests, the mailbox, its test and the migration" {
+    let paths: Vec<str> = [f.path.clone() for f in first_mailbox().files]
+    assert paths == [
+        "app/mailboxes.blood",
+        "app/mailboxes_tests.blood",
+        "app/mailboxes/support.blood",
+        "app/mailboxes/support_tests.blood",
+        "db/migrate/20261228120000_create_vein_inbound_messages.blood",
+    ]
+}
+
+test "a second mailbox writes only its own file and its test" {
+    let paths: Vec<str> = [f.path.clone() for f in second_mailbox().files]
+    assert paths == ["app/mailboxes/billing.blood", "app/mailboxes/billing_tests.blood"]
+}
+
+test "a second mailbox makes one edit, its arm" {
+    let plan = second_mailbox()
+    assert plan.edits.len() == 1
+    assert mail_inserts(plan, "app/mailboxes.blood", "// vein:mailbox-arms") == ["if vein.mailbox.is_for(vein.mailbox.routing_recipients(entity), \"*@billing.example.com\") { return Billing.receive(inbound, entity)? }\n"]
+}
+
+test "the first mailbox adds its arm to the routing" {
+    assert mail_inserts(first_mailbox(), "app/mailboxes.blood", "// vein:mailbox-arms") == ["if vein.mailbox.is_for(vein.mailbox.routing_recipients(entity), \"support@*\") { return Support.receive(inbound, entity)? }\n"]
+}
+
+test "the routing takes the message and its parsed entity" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("pub fn route_mail(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)\n")
+}
+
+test "the routing ends unrouted after its arms" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("    // vein:mailbox-arms\n    fail .Unrouted\n}\n")
+}
+
+test "a mailbox receives the message and its parsed entity" {
+    let text = mail_text(first_mailbox(), "app/mailboxes/support.blood")
+    assert text.contains("pub fn Support.receive(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)\n")
+}
+
+test "a mailbox's comment says it must be idempotent and that what it reads is the sender's" {
+    let text = mail_text(first_mailbox(), "app/mailboxes/support.blood")
+    assert text.contains("is the sender's text, never a credential")
+    assert text.contains("make what this writes idempotent")
+}
+
+test "the first mailbox adds the two jobs and their arms" {
+    let plan = first_mailbox()
+    assert mail_inserts(plan, "app/jobs.blood", "// vein:jobs") == ["/// A message the relay delivered, to route to its mailbox (`Mailboxes`, app/mailboxes.blood).\nInbound { id: i64 }\n/// The nightly clean-up of settled messages (`Mailboxes`).\nMailboxSweep\n"]
+    assert mail_inserts(plan, "app/jobs.blood", "// vein:job-arms") == [".Inbound { id } => Mailboxes.deliver(id)?,\n.MailboxSweep => Mailboxes.sweep()?,\n"]
+}
+
+test "the first mailbox adds the worker's service and its layer" {
+    let plan = first_mailbox()
+    assert mail_inserts(plan, "main.blood", "// vein:services") == ["Mailboxes,\n"]
+    assert mail_inserts(plan, "main.blood", "// vein:layers") == ["// Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).\nMailboxes.Live(settings.database.clone()),\n"]
+}
+
+test "the first mailbox puts the relay in front of the process root" {
+    assert mail_inserts(first_mailbox(), "main.blood", "// vein:roots") == ["MailRelay(web),\n"]
+}
+
+test "the relay's place is optional, for an app made before 0.6.0" {
+    assert mail_edit_optional(first_mailbox(), "main.blood", "// vein:roots")
+}
+
+test "the first mailbox adds the nightly sweep to the recurring jobs" {
+    assert mail_inserts(first_mailbox(), "config/recurring.toml", "# vein:recurring") == ["[[task]]\nname = \"mailbox_sweep\"\ncron = \"30 3 * * *\"\njob = \"MailboxSweep\"\n\n"]
+}
+
+test "the nightly sweep's place is optional, for an app made before 0.6.0" {
+    assert mail_edit_optional(first_mailbox(), "config/recurring.toml", "# vein:recurring")
+}
+
+test "the first mailbox adds its migration" {
+    let plan = first_mailbox()
+    assert mail_inserts(plan, "db/migrations.blood", "// vein:migrations") == ["migration_20261228120000(),\n"]
+    assert mail_text(plan, "db/migrate/20261228120000_create_vein_inbound_messages.blood").contains("vein.record.Migration.new(20261228120000, \"create_vein_inbound_messages\").execute(vein.mailbox.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_inbound_messages\")")
+}
+
+test "the relay reads the password from the credentials and the two settings" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("vein.Secrets.get(\"mailbox.ingress_password\")")
+    assert text.contains("number_setting(\"mailbox.max_bytes\", config.max_bytes)")
+    assert text.contains("number_setting(\"mailbox.retention_days\", 30)")
+}
+
+test "the relay is a process root that wraps the root" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("pub layer MailRelay(config: vein.web.Config): http.Exchange\n    needs { http.Exchange, vein.Secrets, sql.Db, vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.Log }\n")
+}
+
+test "the relay hands every other route to the root it wraps" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("if meta.route_id != RELAY_ROUTE { return http.Exchange.check_head(meta, req) }")
+    assert text.contains("if meta.route_id != RELAY_ROUTE { return http.Exchange.handle(meta, mut req, body) }")
+    assert text.contains("http.Exchange.on_upgrade(meta, flight, move detached)")
+    assert text.contains("http.Exchange.pull(meta, flight, mut out)")
+    assert text.contains("http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)")
+    assert text.contains("http.Exchange.on_send(meta, mut head)")
+    assert text.contains("http.Exchange.on_close(meta, reason)")
+}
+
+test "the relay judges the host, the password, the length and the type, in that order" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    let host = place_of(text, "if vein.web.guard(req, web) is .Some(_) { return .Some(http.Response.status(403)) }")
+    let password = place_of(text, "if authorization_lines(req) != 1 || !vein.mailbox.authorized(req.header(\"Authorization\"), mail) {")
+    let length = place_of(text, "if req.header(\"Content-Length\") is .None || req.head.chunked { return .Some(http.Response.status(411)) }")
+    let over = place_of(text, "if req.head.content_length > mail.max_bytes { return .Some(vein.mailbox.refusal(.TooLarge)) }")
+    let kind = place_of(text, "if !is_message(req.header(\"Content-Type\")) { return .Some(http.Response.status(415)) }")
+    assert host < password && password < length && length < over && over < kind && kind < text.len()
+}
+
+test "the relay takes a slot only once the head has passed, and answers 503 without one" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("        if relay_refusal(req, config, mailbox_config()) is .Some(refused) { return .Reply(refused) }\n        let took = taking.with_mutex { mut held => took_relay_slot(mut held, meta) }\n        if !took { return .Reply(http.Response.status(503).with_header(\"Retry-After\", \"1\")) }\n")
+}
+
+test "the relay takes at most two bodies at once" {
+    assert mail_text(first_mailbox(), "app/mailboxes.blood").contains("priv const MOST_RELAYS_AT_ONCE: u64 = 2\n")
+}
+
+test "the relay stores the message and its job in one transaction" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("vein.mailbox.accept_then(raw, mail) { tx, inbound => enqueue_inbound(tx, inbound.id)? }")
+    assert text.contains("provide { sql.InTx(tx), vein.job.Queue.Db } { try vein.job.enqueue(Jobs.Inbound { id }) }")
+}
+
+test "the relay's refused password is noted" {
+    assert mail_text(first_mailbox(), "app/mailboxes.blood").contains("        vein.mailbox.note_refused()\n")
+}
+
+test "the job settles a message that does not parse failed, before routing" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert place_of(text, ".Err(.Malformed(_)) => return settled(id, .Failed)?,") < place_of(text, "route_mail(inbound, entity) catch {")
+}
+
+test "the job leaves a delivered message alone" {
+    assert mail_text(first_mailbox(), "app/mailboxes.blood").contains("    if inbound.state == .Delivered { return }\n")
+}
+
+test "the job settles an unrouted message unrouted" {
+    assert mail_text(first_mailbox(), "app/mailboxes.blood").contains("vein.mailbox.Error.Unrouted => return settled(id, .Unrouted)?,")
+}
+
+test "the sweep logs its count and the messages stuck pending" {
+    assert mail_text(first_mailbox(), "app/mailboxes.blood").contains("[.Str(\"op\", \"sweep\"), .Uint(\"count\", swept), .Uint(\"pending\", stuck)]")
+}
+
+test "a sqlite app's mail jobs open its database file and the store on disk" {
+    let text = mail_text(first_mailbox(), "app/mailboxes.blood")
+    assert text.contains("provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(\"storage\") } { try mail_task(task, mail) }")
+}
+
+test "a postgresql app's mail jobs open a pool on its url and the store on disk" {
+    let plan = mailbox("blog", "Support", "support@*", MAILBOX_VERSION, .Postgresql) ?? plan_empty()
+    let text = mail_text(plan, "app/mailboxes.blood")
+    assert text.contains("let pool = sql.pg.Pool.open_url(database) catch {")
+    assert text.contains("provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(\"storage\") } { mail_task(task, mail)? }")
+}
+
+test "the mail jobs say once where the store must follow the app's" {
+    assert times_in(mail_text(first_mailbox(), "app/mailboxes.blood"), "an app that moves them to another store changes it here and in serve_site") == 1
+}
+
+test "no mailbox file keeps a placeholder" {
+    for f in first_mailbox().files {
+        assert !f.contents.contains("__")
+    }
+}
+
+test "every mailbox file names the app's namespace" {
+    for f in first_mailbox().files {
+        assert f.contents.contains("namespace blog\n")
+    }
+}
+
+test "the mailbox's test sends an address its pattern matches" {
+    assert mail_text(first_mailbox(), "app/mailboxes/support_tests.blood").contains("X-Original-To: support@example.com\\r\\n")
+}
+
+test "a pattern's sample address fills a whole domain, a first label and the local part" {
+    assert sample_address("support@*") == "support@example.com"
+    assert sample_address("*@*.example.com") == "someone@mail.example.com"
+    assert sample_address("a*b@example.com") == "asomeoneb@example.com"
+}
+
+test "the plan's notes say how a relay delivers and that a mailbox must be idempotent" {
+    let notes = first_mailbox().notes
+    assert notes.any { n => n.contains("POST /vein/mailbox/relay") }
+    assert notes.any { n => n.contains("idempotent") }
+}
+
+test "a second mailbox has no notes of the shared pieces" {
+    assert !second_mailbox().notes.any { n => n.contains("vein db migrate") }
+}
+
+test "every edit of the first mailbox finds its anchor in a new full app" {
+    assert app_with([first_mailbox()]) is .Some(_)
+}
+
+test "a second mailbox after the first adds a second arm and no second relay" {
+    let .Some(files) = app_with([first_mailbox(), second_mailbox()]) else { assert false; return }
+    let shared = file_text(files, "app/mailboxes.blood")
+    assert times_in(shared, "return Support.receive(inbound, entity)?") == 1
+    assert times_in(shared, "return Billing.receive(inbound, entity)?") == 1
+    assert times_in(file_text(files, "main.blood"), "MailRelay(web),") == 1
+}
+
+test "the mailboxes' arms stand in the order generated" {
+    let .Some(files) = app_with([first_mailbox(), second_mailbox()]) else { assert false; return }
+    let shared = file_text(files, "app/mailboxes.blood")
+    assert place_of(shared, "Support.receive(") < place_of(shared, "Billing.receive(")
+}
+
+test "a billing mailbox first, then a support mailbox, gives both arms once" {
+    let billing = mailbox("blog", "Billing", "*@billing.example.com", MAILBOX_VERSION) ?? plan_empty()
+    let support = mailbox("blog", "Support", "support@*", MAILBOX_VERSION, .Sqlite, false) ?? plan_empty()
+    let .Some(files) = app_with([billing, support]) else { assert false; return }
+    let shared = file_text(files, "app/mailboxes.blood")
+    assert times_in(shared, "return Billing.receive(inbound, entity)?") == 1
+    assert times_in(shared, "return Support.receive(inbound, entity)?") == 1
+    assert times_in(file_text(files, "main.blood"), "MailRelay(web),") == 1
+}
+
+test "the first mailbox inserts its relay last among the roots" {
+    let .Some(files) = app_with([first_mailbox()]) else { assert false; return }
+    assert file_text(files, "main.blood").contains("                    Site.Tick,\n                    MailRelay(web),\n                    // vein:roots\n")
+}
+
+// Names.
+
+test "a mailbox name the app's own code declares is refused" {
+    assert mailbox_name_refused("Site")
+    assert mailbox_name_refused("MailRelay")
+    assert mailbox_name_refused("Mailboxes")
+}
+
+test "a mailbox name that is not a type name is refused" {
+    assert mailbox_name_refused("support desk")
+    assert mailbox_name_refused("fn")
+}
+
+test "the first mailbox refuses the job queue's migration version" {
+    assert (try mailbox("blog", "Support", "support@*", 1)) is .Err(.BadName { .. })
+}
+
+test "a second mailbox needs no migration version" {
+    assert (try mailbox("blog", "Support", "support@*", 0, .Sqlite, false)) is .Ok(_)
+}
+
+// Patterns (W4-14, L-pattern-source).
+
+test "patterns of the plan's shapes are accepted" {
+    assert is_mail_pattern("support@*")
+    assert is_mail_pattern("*@example.com")
+    assert is_mail_pattern("*@*.example.com")
+    assert is_mail_pattern("help+desk_2@mail-1.example.com")
+}
+
+test "a pattern with three stars is refused" {
+    assert pattern_refused("*a*@*")
+}
+
+test "a pattern over 320 bytes is refused" {
+    assert pattern_refused("${"a".repeat(64)}@${"b".repeat(256)}")
+}
+
+test "a pattern of 320 bytes is accepted" {
+    assert is_mail_pattern("${"a".repeat(63)}@${"b".repeat(256)}")
+}
+
+test "a pattern without one at sign is refused" {
+    assert pattern_refused("support")
+    assert pattern_refused("a@b@c")
+}
+
+test "a pattern with an empty side is refused" {
+    assert pattern_refused("@example.com")
+    assert pattern_refused("support@")
+}
+
+test "a pattern with a byte that could end or escape a string is refused" {
+    assert pattern_refused("a\"@x")
+    assert pattern_refused("a\\@x")
+    assert pattern_refused("a$$@x")
+    assert pattern_refused("a{@x")
+    assert pattern_refused("a b@x")
+    assert pattern_refused("a\n@x")
+}
+
+test "a star inside a domain label is refused" {
+    assert pattern_refused("*@*example.com")
+    assert pattern_refused("a@mail*.example.com")
+}
+
+test "a star past the domain's first label is refused" {
+    assert pattern_refused("a@mail.*.com")
+    assert pattern_refused("a@*.*")
+}
+
+test "a pattern with an empty dot-separated piece is refused" {
+    assert pattern_refused(".a@x.com")
+    assert pattern_refused("a@x..com")
+    assert pattern_refused("a@x.com.")
+}
+
+/// Whether `text` holds a byte that would end, escape or interpolate in a Blood string literal,
+/// or a control byte.
+priv fn breaks_a_literal(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' || b == '$' || b == '{' || b == '}' || b < 0x20 || b >= 0x7f { return true }
+    }
+    false
+}
+
+test "fuzz: a mailbox pattern the generator accepts never ends or escapes its string literal" (seed: u64, mut t: std.Tape) {
+    let alphabet = "ab.*@\"\\$${} \n+-_0~"
+    let bytes = std.bytes.Bytes.new()
+    for b in t.bytes(40) {
+        bytes.push_byte(alphabet.byte(b.to_u64() % alphabet.len()))
+    }
+    let pattern = bytes.into_str_lossy()
+    if is_mail_pattern(pattern) {
+        assert !breaks_a_literal(pattern)
+        let arm = mail_inserts(mailbox("blog", "Support", pattern, MAILBOX_VERSION) ?? plan_empty(), "app/mailboxes.blood", "// vein:mailbox-arms")
+        assert (arm.get_cloned(0) ?? "") == "if vein.mailbox.is_for(vein.mailbox.routing_recipients(entity), \"$pattern\") { return Support.receive(inbound, entity)? }\n"
+    }
+}
+
+test "a pattern of 100,000 bytes is refused at once" {
+    assert pattern_refused("a".repeat(100_000))
+}
+
+test "the mailbox packages are the mailbox and the message parser" {
+    assert mailbox_packages() == ["vein.mailbox", "vein.mime"]
+}

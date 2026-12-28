@@ -1,0 +1,67 @@
+namespace veincli
+
+/// The credential a relay's password is kept under (W4-17): `vein generate mailbox` writes it,
+/// the app's `mailbox_config` reads it.
+priv const INGRESS_KEY: str = "mailbox.ingress_password"
+
+/// What a credentials text holds of the relay's password.
+@derive(Copy, Eq, Show)
+priv enum IngressState {
+    /// A line sets `mailbox.ingress_password`.
+    Present
+    /// No line does, and no `[mailbox]` table stands in the way.
+    Absent
+    /// A `[mailbox]` (or `[mailbox.…]`) table: a dotted key above it would clash.
+    Table
+}
+
+/// What `ensure_ingress_password` did.
+@derive(Copy, Eq, Show)
+priv enum Ingress { Written, Kept }
+
+/// Gives the app at `root` the relay's password when its credentials have none: 32 bytes from
+/// the OS random source as 64 lower-case hex digits, as `mailbox.ingress_password` on the first
+/// line of the credentials, sealed with the app's master key (`vein.master_key`). Credentials
+/// that already set it are left as they are (`Kept`). Refused, with nothing written: no master
+/// key, credentials that do not open, credentials with a `[mailbox]` table (`Failed`: add the
+/// key with `vein credentials edit`), and a new text the kernel would refuse (`vein.key_ring`).
+/// The password is wiped from memory once sealed; it is never printed, logged or put in an error.
+priv fn ensure_ingress_password(root: str) -> Ingress needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let key = vein.master_key(root) catch { e => fail kernel_error(e) }
+    defer vein.crypto.MasterKey.wipe(move key)
+    let text = vein.credentials_open(root, key) catch { e => fail kernel_error(e) }
+    match ingress_state(text) {
+        .Present => return .Kept,
+        .Table => fail .Failed { message: "config/credentials.enc has a [mailbox] table: add ingress_password to it with vein credentials edit (32 random bytes as hex)" },
+        .Absent => {},
+    }
+    let raw = random_bytes(32)?
+    let hex = std.enc.hex_str(raw)
+    wipe_bytes(mut raw)
+    let next = with_ingress_password(text, hex)
+    if credentials_issue(next) is .Some(issue) {
+        fail .Failed { message: "the credentials would not be valid with the relay's password: $issue" }
+    }
+    vein.credentials_save(root, key, next) catch { e => fail kernel_error(e) }
+    .Written
+}
+
+/// Whether the credentials `text` set the relay's password, have a `[mailbox]` table, or
+/// neither. Read line by line, blanks around a line ignored; linear in the text.
+priv fn ingress_state(text: str) -> IngressState {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("[mailbox]") || t.starts_with("[mailbox.") { return .Table }
+        if t.starts_with(INGRESS_KEY) {
+            let rest = (std.text.get_view(t, INGRESS_KEY.len(), t.len()) ?? "").trim()
+            if rest.starts_with("=") { return .Present }
+        }
+    }
+    .Absent
+}
+
+/// `text` with `mailbox.ingress_password = "<hex>"` as its first line, where a dotted key is
+/// read at the top level whatever tables follow.
+priv fn with_ingress_password(text: str, hex: str) -> str {
+    "$INGRESS_KEY = \"$hex\"\n$text"
+}
