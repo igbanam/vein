@@ -1,0 +1,72 @@
+namespace vein.web
+
+/// One drawn header value: addresses, schemes, separators and stray text, so the lines a proxy
+/// chain writes and the ones a client forges are both met.
+priv fn drawn_forwarded_value(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = ["203.0.113.9", "10.0.0.1", "6.6.6.6", "[::1]", "https", "http", "HTTPS", ", ", ",", " ", "x"]
+    let out = ""
+    let n = t.uint_span(1, 4)
+    for i in 0..n {
+        out.push(pieces.get_cloned(t.uint_span(0, pieces.len() - 1)) ?? "")
+    }
+    out
+}
+
+/// The last comma-separated value of `text`, trimmed and lower-cased: the oracle's scheme.
+priv fn last_value_oracle(text: str) -> str {
+    let parts = text.split(",")
+    let last = (parts.get_cloned(parts.len().saturating_sub(1)) ?? "").trim()
+    lower(last)
+}
+
+test "fuzz: several forwarded lines are read as one list in written order" (seed: u64, mut t: std.Tape) {
+    let trusted: Vec<str> = ["10.0.0.1"]
+    let config = Config { trusted_proxies: trusted.clone() }
+    let headers = ""
+    let fors: Vec<str> = []
+    let protos: Vec<str> = []
+    let lines = t.uint_span(0, 8)
+    for i in 0..lines {
+        let value = drawn_forwarded_value(mut t)
+        match t.uint_span(0, 3) {
+            0 => {
+                headers.push("X-Forwarded-For: $value\r\n")
+                fors.push(value.trim())
+            }
+            1 => {
+                headers.push("x-forwarded-proto: $value\r\n")
+                protos.push(value.trim())
+            }
+            2 => headers.push("Accept: $value\r\n")
+            _ => {
+                headers.push("X-Forwarded-Proto: $value\r\n")
+                protos.push(value.trim())
+            }
+        }
+    }
+    let .Some(req) = parsed_request("GET", "/", headers, "") else { return }
+    let joined = ""
+    for v in fors {
+        if !joined.is_empty() { joined.push(", ") }
+        joined.push(v)
+    }
+    let origin = origin_of(req, config)
+    assert origin.remote_addr == client_from(joined, trusted)
+    let want = if protos.is_empty() { "" } else { last_value_oracle(protos.get_cloned(protos.len() - 1) ?? "") }
+    assert origin.is_secure == (want == "https")
+}
+
+test "fuzz: the header-line reader never traps on arbitrary header text" (seed: u64, mut t: std.Tape) {
+    let name = if t.bool() { "X-Forwarded-For" } else { t.ascii(20) }
+    let headers = ""
+    let lines = t.uint_span(0, 8)
+    for i in 0..lines {
+        let line_name = if t.bool() { name.clone() } else { t.ascii(16) }
+        headers.push("$line_name: ${t.utf8(64)}\r\n")
+    }
+    if parsed_request("GET", "/", headers, "") is .Some(req) {
+        let joined = header_lines(req, name)
+        assert joined.len() <= headers.len().saturating_mul(2)
+        let _ = origin_of(req, Config { trusted_proxies: ["10.0.0.1"] })
+    }
+}
