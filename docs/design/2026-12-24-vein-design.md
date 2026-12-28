@@ -639,7 +639,11 @@ Seams and names are in the contracts document.
   one generated `Settings` struct with `@derive(config.Config)` and a function per package that
   builds that package's plain `Config` value from it (C21). Vein packages never read files or
   the environment for settings. Invalid or missing keys are reported together, with secrets
-  redacted, before the server binds.
+  redacted, before the server binds. Tables merge key by key; a list set in a later source
+  replaces the earlier list whole, and an empty list clears it (wave 4, owner OQ-2: follow Blood;
+  0.5.0 merged lists item by item). An empty `web.hosts` accepts every host, which `serve` warns
+  of at start when bound beyond loopback (ruling L-hosts-signal); an empty `web.trusted_proxies`
+  believes no forwarded header (contracts 2, 12).
 - Credentials are one TOML document sealed with AES-256-GCM through `vein.crypto`, stored as
   `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`. The
   kernel opens the file with that key directly (`vein.crypto.MasterKey.open`), because the
@@ -970,10 +974,18 @@ targets unless the host is allowed), `Format` negotiation (`Html`, `Json`, `Turb
 and rate limiting over `vein.cache.Store.increment`.
 
 **Finishing.** Writes session and flash cookies, security headers (a default
-`Content-Security-Policy` with a per-request nonce, `X-Content-Type-Options`, `Referrer-Policy`,
-`X-Frame-Options`), replaces bare 404, 422 and 500 bodies with the app's static pages for HTML
+`Content-Security-Policy` with a per-request nonce for scripts, `X-Content-Type-Options`,
+`Referrer-Policy`, `X-Frame-Options`), replaces bare 404, 422 and 500 bodies with the app's static pages for HTML
 requests, adds weak ETags, compresses with gzip or zstd from `std.compress` when the client
 accepts it, and emits one structured log record per request with sensitive parameters filtered.
+The default policy (wave 4, ruling L-csp-hash, which replaces the plan's W4-36) is `default-src
+'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'sha256-…'; base-uri 'self'`, the
+hash being that of Turbo's progress-bar style (`vein.web.TURBO_PROGRESS_BAR_CSS`,
+`TURBO_PROGRESS_BAR_STYLE_SOURCE`). Styles get no nonce and the page writes no `csp-nonce` meta:
+Turbo copies that nonce onto every script it inserts, which a browser check showed lets a
+nonce-less script in a turbo-frame response run. `form-action` is left out (apps post to other
+origins); an app may add it, and an app with its own policy must carry the bar's style source
+(contracts 12).
 
 **Errors.** `vein.web.record.reply` takes the `Result` of an action's `try` block. On failure it
 logs the error with the request id and answers `NotFound` with 404, `Invalid` with 422, `Stale`
@@ -1657,8 +1669,9 @@ the generated `main` provides `log.Stderr`). A generated app logs JSON lines (`l
 Stable targets: `vein.web.request`, `vein.record.query`,
 `vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
 `vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.i18n.missing`,
-`vein.error`; contracts section 24 lists each target's level and fields (request records carry
-`route` there, but it is empty today; hand-off WP-23). `vein.record.slow` is
+`vein.error`; contracts section 24 lists each target's level and fields (request records carry no
+`route` from wave 4, WP-43a: it was always empty; every reply the generated process root and the
+mail relay answer themselves also writes one masked request record). `vein.record.slow` is
 not in that table yet: WP-20 adds its row when it wires `sql.SlowLog` (ruling P52). Every record
 within a request carries the request id through a span. Metrics and tracing exporters
 (`metrics`, `otel`) are extension points outside the approved list until those packages mature.

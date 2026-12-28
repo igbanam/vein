@@ -258,6 +258,16 @@ its own enum is refused with `duplicate_definition` (WP-02 ruling). `cli` and `b
 The app owns `Settings` (generated, `@derive(config.Config)`) and one function per package that
 builds its `Config`, for example `Settings.web(s) -> vein.web.Config`.
 
+Settings lists (wave 4, WP-43a; owner OQ-2: follow Blood). `vein.settings` lays its sources over
+each other in order (`[default]`, the environment's section, `.env` in development, process
+variables, the credentials). Tables merge key by key. A list (a TOML array) is one value: a list
+set in a later source replaces the earlier one whole, and an empty list clears it; a key a later
+source sets where an earlier one held a list (a variable `<APP>_WEB__HOSTS=a,b`) replaces that
+list whole; a variable naming one item (`<APP>_WEB__HOSTS__1`) still replaces that item alone.
+0.5.0 merged lists item by item. What an empty list means is each setting's own: an empty
+`web.hosts` accepts every host (`serve` warns of it when bound beyond loopback, contracts 12); an
+empty `web.trusted_proxies` believes no forwarded header (it fails closed).
+
 Wave 3 (ruling W3-11; PF-0: `Failed`, `Retry` and `Discard` with `all` already existed, Task 1
 added `Schedule`, `Relay` and `prepare`). As built (Task 14, WP-38b), the generated `main` writes
 every arm (`examples/blog` answered `jobs schedule`, `jobs relay` and `serve --prepare` with
@@ -1062,7 +1072,7 @@ impl http.Status for Error                           // 400, 403, 413, 500 in th
 // A failed CSRF check is not an `Error`: `Visit.refusal` answers it with 422 (design 9.8).
 
 pub struct Config {
-    pub hosts: Vec<str> = []                         // allowed Host values; empty allows any
+    pub hosts: Vec<str> = []                         // allowed Host values; empty allows any (serve warns beyond loopback)
     pub force_tls: bool = false
     pub trusted_proxies: Vec<str> = []
     pub session_cookie: str = "_session"
@@ -1071,7 +1081,7 @@ pub struct Config {
     pub filter_parameters: Vec<str> = ["password", "token", "secret", "key", "email"]
     pub public_dir: str = "public"
     pub compress: bool = true
-    pub content_security_policy: str = "default-src 'self'; script-src 'self' 'nonce-{nonce}'"
+    pub content_security_policy: str = "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'"   // wave 4, L-csp-hash
     pub locale_sources: Vec<LocaleSource> = [.Param, .Cookie, .Header]
     pub available_locales: Vec<str> = ["en"]
     pub sessions: bool = true                        // false in API-only apps: no session, flash or CSRF
@@ -1092,6 +1102,11 @@ pub struct Config {
     /// and every `finish` step still run).
     pub health_path: str = "/up"
 }
+/// The exact text of Turbo 8.0.23's progress-bar `<style>` (`ProgressBar.defaultCSS` evaluated;
+/// 251 bytes), held to the vendored file by a `tools/vein-check` test (wave 4, L-csp-hash).
+pub const TURBO_PROGRESS_BAR_CSS: str
+/// Its `style-src` source, the SHA-256 of that text: an app with its own policy carries it.
+pub const TURBO_PROGRESS_BAR_STYLE_SOURCE: str = "'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='"
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
 
 @derive(Copy, Eq, Show)
@@ -1184,6 +1199,10 @@ pub fn catch_all(mut b: http.RouterBuilder) fails { http.RouteConflict }
 /// response to send now. `finish` adds the cross-origin headers to every other response.
 pub fn before_routing(mut req: http.Request, config: Config) -> Option<http.Response>
     needs { std.sys.Fs, std.sys.Clock, vein.assets.Manifest }
+/// `before_routing`'s steps in order, step 4 (static files) looking only under
+/// `config.public_dir`, with no `vein.assets.Manifest` (wave 4, WP-43a; API apps call it).
+pub fn before_routing_without_assets(mut req: http.Request, config: Config) -> Option<http.Response>
+    needs { std.sys.Fs, std.sys.Clock }
 /// Cookies, security headers, error pages, ETag, compression, the request log record.
 pub fn finish(move visit: Visit, move reply: http.Response, config: Config) -> http.Response
     needs { vein.crypto.Keys, std.sys.Clock, std.sys.Fs, std.Log, SessionStore }
@@ -1291,6 +1310,48 @@ for every request it handles, before the cable's stream and socket routes; a ref
 by `finish_early`, so it is logged with the stream's `s` and the socket's `token` masked (final
 review W1). `before_routing` calls `guard` as its first two steps.
 
+Wave 4 (WP-43a, Task 7; rulings L-csp-hash, which REPLACES W4-36, L-hosts-empty, L-hosts-signal).
+
+- **The default policy** is `default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src
+  'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'`; `{nonce}` is the
+  visit's nonce. It stops scripts that are not the app's files and carry no nonce, every inline
+  style but Turbo's progress bar (allowed by the hash of `TURBO_PROGRESS_BAR_CSS`, never by a
+  nonce), an injected `<base>`, and loads from other origins. It does not stop a form posting to
+  another origin: `form-action` is a known gap, left out because apps post to other origins; an
+  app that posts only to itself may add `form-action 'self'`. An app with its own
+  `content_security_policy` gets no style source by itself: it must carry
+  `TURBO_PROGRESS_BAR_STYLE_SOURCE` in `style-src` (and may add `base-uri 'self'`), or Turbo's
+  bar is refused. An app's own inline `<style>` stays refused (add its hash, or use a file). A
+  Turbo upgrade that changes the bar's CSS fails the `tools/vein-check` test that rebuilds it from
+  the vendored file, until the constant and the hash are updated.
+- **No `csp-nonce` meta, and no nonce for styles** (W4-36 planned both). Turbo copies the nonce
+  of a `csp-nonce` meta onto every script it inserts (turbo-frame responses, turbo-stream
+  templates, restored snapshots), so with the meta `script-src` stops guarding anything Turbo
+  inserts. Observed in Chromium (the lead's check, 2026-12-28): without the meta, a nonce-less
+  script in a turbo-frame response and in a turbo-stream template did not run; with a meta added
+  by hand holding the document's nonce, the frame's script ran.
+- **Early replies** (`finish_early`, for HTML): `default-src 'self'; script-src 'self'; style-src
+  'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'` (every
+  `'nonce-{nonce}'` source removed).
+- **`serve`'s start warning for an empty host list**: one `Warn` on `vein.web.serve`, "web.hosts
+  is empty, so every Host header is accepted, and the server is reachable beyond loopback"
+  (fields `setting=web.hosts`, `addr`; never a value), whenever `config.hosts` is empty and
+  `options.addr` is not loopback (`localhost`, `127.*`), in any environment. It misses one case: a
+  production server bound to loopback behind a proxy on the same host, whose empty list is just as
+  open. `ServeOptions` is unchanged. (An empty list in a later settings layer now clears the list,
+  contracts 2.)
+- **`finish` step 3**: a 422 reply of `application/problem+json` (upstream's JSON-decode problem)
+  becomes `application/json` `{"status":422,"code":"invalid","message":"The record is
+  invalid.","errors":{"<field>":["errors.invalid"]}}` when it names a field of 1 to 128 bytes of
+  `[A-Za-z0-9_.\[\]]`, else `{"status":422,"code":"invalid_json","message":"The request body is not
+  valid JSON.","errors":{}}`; at most 4 KiB of the problem is read; any other reply is untouched.
+- **`Visit.refusal`**: 413 for an unsafe method when the buffered body or the head's
+  `Content-Length` is over the limit (`config.params.max_bytes`, or `open_within`'s `max_body`).
+- **The request record** (contracts 24): no `route` field; `params` masks every `s` on the cable
+  stream path and every `token` on the cable socket path whatever `filter_parameters` holds. Every
+  reply the generated process root answers itself, and every `MailRelay` answer, is finished by
+  `finish_early` and writes one record (contracts 19, 24, 28).
+
 Request log masks (Task 16; contracts 24): `pub fn logged_path(path: str) -> str` in
 `vein.web` (public because `vein.web.record` is another package and writes the `vein.error`
 record's `route` through it). `serve` trusts `trusted_proxies` as text only (P78): a non-empty
@@ -1384,6 +1445,9 @@ pub fn button_to(label: str, action: str, method: http.Method, page: Page) -> ht
 pub fn image_tag(logical: str, attrs: Vec<(str, str)> = []) -> html.Html needs { vein.assets.Manifest }
 pub fn stylesheet_link_tag(logical: str) -> html.Html needs { vein.assets.Manifest }
 pub fn javascript_importmap_tags(page: Page) -> html.Html needs { vein.assets.Manifest }
+/// The `csrf-param` and `csrf-token` metas when the page has a token, else nothing; it never
+/// writes the nonce (no `csp-nonce` meta: Turbo would copy it onto every script it inserts;
+/// wave 4, L-csp-hash, contracts 12). Unchanged from 0.5.0.
 pub fn csrf_meta_tags(page: Page) -> html.Html
 pub fn meta_tag(name: str, content: str) -> html.Html                  // both values escaped (P69)
 pub fn dom_id<T: vein.model.Named>(id: i64, prefix: str = "") -> str
@@ -2055,11 +2119,13 @@ later (it is dropped without an error); that bytes left by a failed write are al
 with no row are not); that clean-up is prompt during a storage outage; that a reference the app
 keeps to a blob outside `vein_attachments` protects it.
 
-A PNG source over 16 MiB (wave 4, ruling W4-41; built by WP-43a, Task 7): a variant of a blob
-stored as `image/png` whose file is over 16,777,216 bytes fails `TooLarge` before it is decoded,
-because Blood's `image` package cannot decode such a file (it answers `Malformed`, which reached a
-user as `Integrity`; `plans/upstream.md`). The limit is on the file's size, not its pixels; other
-formats keep the 50 MiB source limit above.
+A PNG source over 16 MiB (wave 4, ruling W4-41; built by WP-43a, Task 7): a variant of a source
+whose bytes start with the PNG signature and are over 16,777,216 bytes fails `TooLarge` before it
+is decoded (exactly 16,777,216 bytes is decoded; the stored type is not what is judged), because
+Blood's `image` package cannot decode such a file (it answers `Malformed`, which reached a user as
+`Integrity`; `plans/upstream.md`). The limit is on the file's size, not its pixels; other formats
+keep the 50 MiB source limit above. The check is conservative: Task 7 found Blood's own 17.8 MB
+PNG decodes on 0.0.25 (the failing files were `ffmpeg`'s, with many `IDAT` chunks).
 
 `Files.show` always sends `X-Content-Type-Options: nosniff`, and `Content-Disposition: inline` only
 for `image/png`, `image/jpeg`, `image/gif`, `image/webp` and `application/pdf`; everything else,
@@ -2099,10 +2165,17 @@ pre-body gate: it answers 404 for a disk token that does not verify (`disk_uploa
 for a `Content-Length` other than the token's size, before the body, and answers 503 with
 `Retry-After: 1` when `MOST_UPLOADS_AT_ONCE` (4) upload bodies are being taken in by the process
 (final review S1); `on_send` and `on_close` give the slot back (by request id, upload route
-only), and a slot older than two minutes (`UPLOAD_SLOT_NS`, tied to `http.Config.idle_ms`) is
-taken back, because upstream calls neither hook for a request that fails mid-body; `Site.Root` needs
-`std.sys.Clock` and adds `nosniff`, `Referrer-Policy` and `X-Frame-Options` to the heads it sends
-(`Exchange.on_send`, when absent).
+only), and a slot held longer than twice the server's whole-request time is taken back
+(`upload_slot_ns()` = 2 × `http.ServerConfig {}.config.idle_ms`, two minutes; WP-43a, replacing
+the literal `UPLOAD_SLOT_NS`), because upstream calls neither hook for a request that fails
+mid-body; `Site.Root` needs `std.sys.Clock` and adds `nosniff`, `Referrer-Policy` and
+`X-Frame-Options` to the heads it sends (`Exchange.on_send`, when absent). From wave 4 (WP-43a):
+a `PUT` with a verified token and no `Content-Length` (a chunked body) answers 411 before its body
+(a forged token is still 404 first); and every reply the root answers itself (a guard refusal, a
+refused socket upgrade or stream, an upload refused before its body: 404, 411, 422, 503) is
+finished by `vein.web.finish_early` (`root_outcome` in the generated `Site.Root`) and writes one
+`vein.web.request` record with the upload token, the stream's `s` and the socket's `token`
+masked; an accepted upgrade or stream writes none.
 Task 1b declared `Files` with `@derive(http.Api)` and no layer, and Blood accepted it, so no
 fallback was needed. Every storage URL a view writes (`signed_path`, variant paths) goes through a
 URL hole of the gate; their values are relative paths of `[A-Za-z0-9._%/?=-]` with no `&`, `,` or
@@ -2244,11 +2317,15 @@ bytes exist (its seam has no `Blobs`), so a form submitted before its upload fin
 byte-less blob and `show` answers 404; checking would need `needs { Blobs, sql.Db,
 vein.crypto.Keys, std.sys.Clock }`, a seam change not made. An S3 direct upload is never sniffed,
 so its row keeps the W3-8 list type (often `application/octet-stream`, served as an attachment).
-In generated full apps `POST /vein/files/direct_uploads` is limited to 60 per hour per client
-through `vein.web.rate_limit` (`UPLOAD_TARGETS_PER_HOUR`, key `vein.storage.direct_uploads`, in
-`app/site.blood`; 429 with `Retry-After`); `Site.Live` needs `vein.web.Current, vein.cache.Store`.
-Without `web.trusted_proxies` every client shares one counter, and the memory cache counts per
-process, so set trusted proxies in production (Task 16's production config does).
+In generated full apps `POST /vein/files/direct_uploads` is limited to 60 per hour
+(`UPLOAD_TARGETS_PER_HOUR`, in `app/site.blood`): from wave 4 (WP-43a) per signed-in user when the
+session's `user_id` is 1 to 20 decimal digits (the authentication generator's shape; cache key
+`vein.web.rate:vein.storage.direct_uploads:user:<id>`, 429 with `Retry-After: 3600`), else per
+client through `vein.web.rate_limit` (key `vein.storage.direct_uploads`; 429 with `Retry-After`);
+the two counts are separate. `Site.Live` needs `vein.web.Current, vein.web.Session,
+vein.cache.Store`. Without `web.trusted_proxies` every signed-out client shares one counter, and
+the memory cache counts per process, so set trusted proxies in production (Task 16's production
+config does).
 
 The blob key is reported in `vein:upload:end`; the server accepts only the signed id
 (`blob_from_signed`, purpose `vein.storage.direct`, 1 hour). The blob row is created at step 1;
@@ -2782,6 +2859,9 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
 pub const VEIN_VERSION: str = "0.6.0"         // wave 4 (W4-1); 0.5.0 in wave 3b (B1); 0.4.0 in wave 3 (W3-1); 0.3.0 in wave 2d (H3)
 pub const VEIN_TOOLCHAIN: str = "0.0.25"      // the workspace pin; generated manifests, Dockerfile, `vein about`
+/// The SHA-256 of Blood's `tools/install/install.sh` at `v${VEIN_TOOLCHAIN}` (wave 4, WP-43a):
+/// the generated Dockerfile runs the downloaded installer only when it matches.
+pub const BLOOD_INSTALLER_SHA256: str = "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
 @derive(Eq, Show) pub enum Pin { Tag { name: str }, Rev { id: str } }
 @derive(Eq, Show) pub enum Source { Workspace, Git { url: str, pin: Pin }, Local { dir: str, rev: str } }
 pub fn Source.default() -> Source            // Git { url: VEIN_REPOSITORY, pin: Tag { name: "v${VEIN_VERSION}" } }
@@ -2893,14 +2973,17 @@ and finishes a refusal with `finish_early` (host guard and TLS redirect also for
 routes), then answers the cable stream path and registers `PUT /vein/files/disk/{token}` with a
 100 MiB `Spool` plan, whose `check_head` answers 404 for a token that does not verify
 (`vein.storage.disk_upload_bytes`) and 422 for another `Content-Length`, and 503 with `Retry-After: 1`
-past `MOST_UPLOADS_AT_ONCE` (4) bodies at once in the process, before the body (contracts 19); the
-root logs only the guard's refusals (through `finish_early`, masked; every other reply it answers
-writes no access log, and the cable token stays out of every log) and adds `nosniff`, `Referrer-Policy`
+past `MOST_UPLOADS_AT_ONCE` (4) bodies at once in the process, before the body (contracts 19; from
+wave 4 also 411 for a verified token with no `Content-Length`); every reply the root answers itself
+is finished by `finish_early` and writes one masked request record (wave 4, WP-43a: before, only
+the guard's refusals were; an accepted upgrade or stream writes none, and the cable token stays out
+of every log) and the root adds `nosniff`, `Referrer-Policy`
 and `X-Frame-Options` to the heads it sends through `Exchange.on_send`, when absent; `Site.Tick` (needs `{ vein.cable.PubSub, http.SseHub, vein.cable.Listeners, std.Log }`)
 keeps its cursors in a `Shared<Mutex<Cursors>>`. `Site.Live` forwards `GET`, `HEAD`, `POST` and
 `PUT` to `Files` (every other method is 405 from the router, with a 404 arm kept as backstop), and
-needs `vein.web.Current, vein.cache.Store` for the upload-target quota (60 per hour per client on
-`POST /vein/files/direct_uploads`, `UPLOAD_TARGETS_PER_HOUR`; contracts 19). The
+needs `vein.web.Current, vein.web.Session, vein.cache.Store` for the upload-target quota (60 per
+hour on `POST /vein/files/direct_uploads`, per signed-in user from wave 4, else per client,
+`UPLOAD_TARGETS_PER_HOUR`; contracts 19). The
 cable and storage tables are migrations 2 `create_vein_cable_messages` and 3
 `create_vein_storage_tables`, written from their `schema_sql`, after the job queue's migration 1
 `vein.job` (PF-4); the test provide lists gain `vein.storage.Blobs.Memory` and
@@ -2986,7 +3069,9 @@ holds a master key; a test checks every deploy file of all four app kinds.
 
 - *Dockerfile.* Both stages `debian:trixie-slim` (Debian 13: Blood needs Clang 16+, Debian 12
   ships 14; the build stage installs `clang lld`). Blood's installer is fetched at the toolchain
-  tag. The run stage installs `ca-certificates tzdata`, creates the system user `app` (uid 1000)
+  tag and, from wave 4 (WP-43a), run only after `sha256sum -c --status` against
+  `BLOOD_INSTALLER_SHA256` (the sum covers the installer script only, not what it downloads). The
+  run stage installs `ca-certificates tzdata`, creates the system user `app` (uid 1000)
   and runs as `USER app:app` with `VEIN_ENV=production`, `EXPOSE 3000` and `STOPSIGNAL SIGTERM`.
   The binary is `/app/<app>`; `CMD ["./<app>", "serve", "--prepare", "--addr", "0.0.0.0",
   "--port", "3000"]` (an argument array, no shell). It copies `public/`, the config files
@@ -3066,7 +3151,8 @@ Site.Web(web), Site.Root(web), Site.Tick, // vein:roots }` over lines and ends
 `mailbox(...)` writes, for the app's `first` mailbox (the `vein` tool reads whether
 `app/mailboxes.blood` exists), `app/mailboxes.blood`: the relay's process root `pub layer
 MailRelay(config: vein.web.Config): http.Exchange needs { http.Exchange, vein.Secrets, sql.Db,
-vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.Log }`, which answers `POST
+vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.Log }` (`std.sys.Random`
+added by WP-43a), which answers `POST
 vein.mailbox.RELAY_PATH` (its route's own body cap `MOST_MAIL_BYTES`, 104,857,600) and hands every
 other request, head, upgrade, pull, pipe, send and close to `Site.Root` unchanged;
 `mailbox_config()` reading `mailbox.ingress_password`, `mailbox.max_bytes` (1 to 104,857,600; the
@@ -3117,6 +3203,32 @@ files' tables first). A full app's form sends it as a `<textarea>` under the mod
 writes `vein.richtext.render`; JSON controllers take it as a string and answer it as stored and as
 `<field>_html`, an `--api` app's writes inside `provide { vein.storage.Blobs.Memory }`. Refused
 fields: `?` on `rich_text`, a name in the model's companions, a column `<field>_html`.
+
+Wave 4 (Task 7, WP-43a; rulings W4-37, L-csp-hash, L-hosts-signal).
+
+- `BLOOD_INSTALLER_SHA256` (above): the generated `Dockerfile` runs the downloaded installer only
+  after `sha256sum -c --status` against it; a mismatch fails the build with "error: Blood's
+  installer at v0.0.25 is not the script vein 0.6.0 checked; read the new one before you change the
+  SHA-256 above". The sum covers the installer script only, not the toolchain it then downloads.
+  The `Dockerfile` also has, after the build line, "# Another blood command (check, test) goes in
+  that RUN with &&: in a later RUN it fails, errno 18."
+- Reserved words: `provide` and `try` are no longer reserved (they compile on 0.0.25; `is` still
+  is).
+- `vein new` (full apps) writes `public/favicon.svg`; the layout links it on its own line after
+  `<title>`, and each error page (`public/404|409|422|500.html`) in its `<head>`: `<link
+  rel="icon" href="/favicon.svg">`. API apps get no icon.
+- The generated `config/app.toml` says "A list set in a later layer replaces the earlier list
+  whole." and, beside `web.hosts`, "An empty list accepts every host (serve warns of it when bound
+  beyond loopback)." (contracts 2 and 12).
+- The generated API `Site.Web` calls `vein.web.before_routing_without_assets` (no asset manifest).
+- The generated process root finishes every reply it answers itself with `finish_early`
+  (`root_outcome`), answers 411 to a verified upload token with no `Content-Length`, holds an
+  upload slot `upload_slot_ns()` (twice `http.ServerConfig {}.config.idle_ms`), and counts upload
+  targets per signed-in user, else per client (contracts 19); the generated `MailRelay` finishes
+  its answers the same way and needs `std.sys.Random` (contracts 28).
+- `vein generate channel` adds the page module's pin at `# vein:pins` and its import at
+  `// vein:imports` as optional edits (contracts 23); its notes say only that the module is
+  imported on every page.
 
 Wave 3 (WP-38a, Task 10). The tool's `Command` (private to `veincli`) gains
 `Dev(DevArgs { port: u16 = 3000 })`, `Assets(AssetsCommand { Build, Clean(CleanArgs { keep: u64 = 2 }) })`,
@@ -3179,7 +3291,9 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `main.blood` | `// vein:services` | mailer (and any generator adding a layer at `// vein:layers`): the service in `AppServices` |
 | `main.blood` | `// vein:models` | model, resource, scaffold, authentication (`check_times` in `db check`); optional — skipped with a note in an app made before 0.4.0 (lead ruling G3) |
 | `package.blood` | `// vein:deps`, `// vein:grants` | generators that add a package |
-| `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; Task 13). The file is written by `vein new` (full apps). `config/importmap.toml` and `assets/application.js` have no anchor: `generate channel` prints the pin and import line as notes (candidate anchors `# vein:pins` and `// vein:imports` for wave 4; WP-43a, Task 7, adds them and this table gains their rows at its merge) |
+| `app/channels.blood` | `// vein:channels`, `// vein:channel-arms` | channel (W3-17; Task 13). The file is written by `vein new` (full apps). The page module's pin and import go at the two rows below (wave 4, WP-43a) |
+| `config/importmap.toml` | `# vein:pins` | channel (WP-43a, H10): the file's last line; `generate channel` adds `"channels/<snake>" = "channels/<snake>.js"`. Written by `vein new` from 0.6.0 (full apps); optional, a `skip` line naming the line in an older app |
+| `assets/application.js` | `// vein:imports` | channel (WP-43a, H10): right after `import "vein/upload"`; `generate channel` adds `import "channels/<snake>"`. Written by `vein new` from 0.6.0 (full apps); optional, as above |
 | `app/mailboxes.blood` | `// vein:mailbox-arms` | mailbox (W4-17; Task 5): one arm per mailbox in `route_mail`, above the final `fail .Unrouted`. The file is written by the first `generate mailbox`, not by `vein new` |
 | `main.blood` | `// vein:roots` | mailbox (W4-17, L-relay-root): a process root that wraps `Site.Root` (`MailRelay(web)`), last in `serve_site`'s provide, after the root it wraps. Written by `vein new` from 0.6.0 (full apps); optional, a `skip` line in an older app |
 | `config/recurring.toml` | `# vein:recurring` | mailbox (L-recurring-anchor): the nightly `mailbox_sweep` task; the file's last line from 0.6.0 (full apps); optional |
@@ -3201,11 +3315,13 @@ Blood; regenerate or apply the two changes by hand (release notes 0.4.0).
 
 Records go through upstream's `log` package (P89); a generated `main` provides `log.Stderr`, with
 format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route` on
-`vein.web.request` and `vein.error` is empty today (hand-off WP-23).
+`vein.error` is empty today (hand-off WP-23); `vein.web.request` has no `route` field from wave 4
+(WP-43a, H24: it was always empty, and the app dispatches after the visit opens, so `finish` cannot
+know the route).
 
 | Target | Level | Fields |
 |---|---|---|
-| `vein.web.request` | Info | `method`, `path`, `route`, `status`, `duration_ms`, `request_id`, `params` (filtered); also written by `finish_early` for early replies (W2-32) |
+| `vein.web.request` | Info | `method`, `path`, `status`, `duration_ms`, `request_id`, `params` (filtered); also written by `finish_early` for early replies (W2-32), which from wave 4 covers every reply the generated process root answers itself and every `MailRelay` answer |
 | `vein.record.query` | Debug | `sql`, `duration_ms`, `rows` |
 | `vein.job.enqueue` | Info | `job`, `queue`, `id`, `run_at` |
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
@@ -3218,7 +3334,7 @@ format `.Json` in Production (JSON lines) and `.Auto` otherwise (W2B-10). `route
 | `vein.mailbox` | Info, Warn | Wave 4 (W4-16; built by WP-40): `op`, `id` (the row's id, never the message id), `state`, `bytes`; nothing from the message: no address, subject, message id, header or body. `op` values: `accept` (Info; `id`, `state`, `bytes`), `known` (Info; `id`, `state`, `bytes`), `too_large` and `malformed` (Info; `bytes`), `undone` (Warn; `bytes`), `unknown` (Warn; `bytes`), `purge` (Warn; `id` when a row exists), `refused` (Warn; no other field; written by `note_refused`, ruling L-refused-log). `count` is not a field (ruling L-count): `sweep` and `settle` write no record; `sweep` answers its count to the caller, and the generated sweep job logs it |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
-| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); WP-STOP: `stopping: finishing open requests for up to <n> s` (`stopping` with no drain; `signal`) at the first stop signal, `stopped` (`drain_ms`) when the server returns, `stopping the workers` (`signal`) in the worker parent; worker start, exit and wait failures (WP-23b). Task 16: `worker started` (`worker`, `pid`) at Info; `a worker stopped` (`pid`, `exit`) at Info for each child stopped; `a worker exited by itself; the others were stopped` (`pid`, `exit`) at Error, after which `serve` fails `IoError` `Other { code: ESRCH }`; `exit` reads `code N`, `signal N (SIGNAME)` (the eleven signals numbered alike on Linux and macOS), `signal N` or `unknown`; the real pid, never 0; a worker that cannot be signalled is logged with its pid. New Warn (`addr`): `trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address`, when `trusted_proxies` is not empty and the address is not loopback (once per worker process) |
+| `vein.web.serve` | Info, Warn, Error | `addr`, `port`, `worker` (0 for one process); WP-STOP: `stopping: finishing open requests for up to <n> s` (`stopping` with no drain; `signal`) at the first stop signal, `stopped` (`drain_ms`) when the server returns, `stopping the workers` (`signal`) in the worker parent; worker start, exit and wait failures (WP-23b). Task 16: `worker started` (`worker`, `pid`) at Info; `a worker stopped` (`pid`, `exit`) at Info for each child stopped; `a worker exited by itself; the others were stopped` (`pid`, `exit`) at Error, after which `serve` fails `IoError` `Other { code: ESRCH }`; `exit` reads `code N`, `signal N (SIGNAME)` (the eleven signals numbered alike on Linux and macOS), `signal N` or `unknown`; the real pid, never 0; a worker that cannot be signalled is logged with its pid. New Warn (`addr`): `trusted_proxies is set: forwarded headers are trusted from every peer, so only the proxy may reach this address`, when `trusted_proxies` is not empty and the address is not loopback (once per worker process). Wave 4 (L-hosts-signal): Warn `web.hosts is empty, so every Host header is accepted, and the server is reachable beyond loopback` (`setting=web.hosts`, `addr`; never a value), when `hosts` is empty and the address is not loopback |
 
 Request-log masks (Task 16, rulings 31b-logmask and 39-cable-token): `vein.web.logged_path`
 (`pub`) writes `[FILTERED]` for the token segment of a `/vein/files` path: the first segment after
@@ -3229,9 +3345,16 @@ masked), case kept; the rest of the path is kept as it came. The `s` field of th
 percent-encoding of the key; a bare `s` is replaced whole. The same masks serve `finish` and
 `finish_early`, and `vein.web.record`'s `vein.error` record writes its `route` through
 `logged_path`. The mask names `/vein/files` and `/vein/cable/stream` itself (`vein.web` does not
-depend on `vein.storage` or `vein.cable`) and follows `FILES_PATH` and `STREAM_PATH`. A reply the
-process root answers before `Site.Web` (`PUT /vein/files/disk/...` 404) writes no record at all
-(Task 12's known item), so only requests that reach `finish` or `finish_early` are masked.
+depend on `vein.storage` or `vein.cable`) and follows `FILES_PATH` and `STREAM_PATH`. From wave 4
+(WP-43a) the `token` field of the query string of `/vein/cable/socket` is masked the same way,
+whatever `filter_parameters` holds (so an app that empties the filter list still logs no socket
+token). Every reply the generated process root answers itself (a guard refusal, a refused socket
+upgrade or stream, an upload refused before its body: 404, 411, 422, 503) and every `MailRelay`
+answer (its refusals and its 204, 422 and 500 replies) is finished by `vein.web.finish_early` and
+writes one `vein.web.request` record, masked; an accepted upgrade or stream writes none. The
+relay's record carries the query string, filtered, and no header (never the `Authorization`).
+(Before wave 4 a reply the root answered before `Site.Web` wrote no record, Task 12's known
+item.)
 
 Recipient addresses, parameter values matching the filter list, and secrets never appear in
 any field. Wave 3 (Global Constraints): secrets, tokens, signed ids, stream names' signatures,
@@ -3743,7 +3866,10 @@ never reaches a caller without it. The app cannot see a request's peer (L-relay-
 `web.force_tls` on, a relay request that did not arrive as HTTPS is refused 403, also from the
 same machine; with it off, plain HTTP is taken in, so a relay posts to an `https://` address, and
 uses plain HTTP only on the same host; only the relay should reach the path, and every refused
-request writes one `Warn` line. A `mailbox.max_bytes` or `mailbox.retention_days` that is set and
+request writes one `Warn` line. From wave 4's WP-43a every relay answer (its refusals and its 204,
+422 and 500 replies) is finished by `vein.web.finish_early` and writes one `vein.web.request`
+record holding the query string, filtered, and no header (never the `Authorization`); for it
+`MailRelay` needs `std.sys.Random` (the request id). A `mailbox.max_bytes` or `mailbox.retention_days` that is set and
 no whole number is read as its default with one `Warn` record naming the key, when the relay and
 when the worker start (L-setting-typo). Its slots are given back in `handle`, `on_send` and
 `on_close`, and taken back after two minutes. It takes a message in with `accept_then(raw, config)
