@@ -6,7 +6,7 @@ namespace vein.storage
 
 /// As `blob_tests.blood`'s `Drawn.Keys` (a layer is usable only in its own file): new random bytes
 /// on every call, so two `store`s draw two keys.
-priv layer Swept.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+priv layer Turn.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
     let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
 
     fn random(n: u64) -> Vec<u8> {
@@ -54,124 +54,152 @@ priv layer Stuck.Blobs: Blobs needs { Blobs } {
     ..
 }
 
+/// Which keys `Poisoned.Blobs` refuses to remove.
+priv shareable service Poison {
+    fn mark(key: str)
+    fn has(key: str) -> bool
+}
+
+priv layer Poison.Memory: Poison {
+    let marked: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn mark(key: str) {
+        marked.with_mutex { m => m.push(key.clone()) }
+    }
+
+    fn has(key: str) -> bool {
+        marked.with_mutex { m => m.contains(key) }
+    }
+}
+
+/// A store whose `remove` fails `Io` for the keys marked, as a file with the wrong owner does.
+priv layer Poisoned.Blobs: Blobs needs { Blobs, Poison } {
+    fn remove(key: str) fails { Error } {
+        if Poison.has(key) { fail .Io }
+        Blobs.remove(key)?
+    }
+
+    ..
+}
+
 // -- what must stay ------------------------------------------------------------------------
 
 test "a blob attached to a record stays, with its bytes" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         attach("posts", 1, "cover", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert count("vein_blobs")? == 1
         assert Blobs.exists(a.key)?
     }
 }
 
 test "a blob rich text embeds stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         attach("vein.richtext", 3, "embeds", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert Blobs.exists(a.key)?
     }
 }
 
 test "a blob holding a mailbox message stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("message.eml")?
         attach("vein.mailbox", 9, "raw", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert Blobs.exists(a.key)?
     }
 }
 
 test "a variant of a kept blob stays, with its bytes" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
         variant_recorded(a, small)?
         attach("posts", 1, "cover", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert count("vein_blobs")? == 2
         assert Blobs.exists(small.key)?
     }
 }
 
 test "a blob whose variant is attached stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
         variant_recorded(a, small)?
         attach("posts", 1, "thumb", small)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert Blobs.exists(a.key)?
     }
 }
 
 test "a blob one second younger than the grace period stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         std.sys.Clock.Test.advance(std.time.seconds(86_399))
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
         assert Blobs.exists(a.key)?
     }
 }
 
 test "a blob exactly as old as the grace period stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = kept_file("a.txt")?
         std.sys.Clock.Test.advance(day())
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
     }
 }
 
 test "the sweep takes no more blobs than its limit" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = kept_file("a.txt")?
         let _ = kept_file("b.txt")?
         let c = kept_file("c.txt")?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day(), 2)? == 2
+        assert sweep_unattached(day(), 2)?.removed == 2
         assert count("vein_blobs")? == 1
         assert Blobs.exists(c.key)?
     }
 }
 
 test "a limit of zero takes nothing" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = kept_file("a.txt")?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day(), 0)? == 0
+        assert sweep_unattached(day(), 0)?.removed == 0
         assert count("vein_blobs")? == 1
     }
 }
 
 test "an attached blob does not take the place of a free one under the limit" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         let _ = kept_file("b.txt")?
         attach("posts", 1, "cover", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day(), 1)? == 1
+        assert sweep_unattached(day(), 1)?.removed == 1
     }
 }
 
 test "a variant of a kept blob does not take the place of a free one under the limit" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let small = kept_file("small.png")?
         let a = kept_file("a.png")?
@@ -179,13 +207,13 @@ test "a variant of a kept blob does not take the place of a free one under the l
         variant_recorded(a, small)?
         attach("posts", 1, "cover", a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day(), 1)? == 1
+        assert sweep_unattached(day(), 1)?.removed == 1
         assert Blobs.exists(small.key)?
     }
 }
 
 test "a blob whose variant is attached does not take the place of a free one under the limit" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
@@ -193,13 +221,13 @@ test "a blob whose variant is attached does not take the place of a free one und
         variant_recorded(a, small)?
         attach("posts", 1, "thumb", small)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day(), 1)? == 1
+        assert sweep_unattached(day(), 1)?.removed == 1
         assert Blobs.exists(a.key)?
     }
 }
 
 test "purge_if_unattached keeps an attached blob, its link and its bytes, and answers false" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         attach("posts", 1, "cover", a)?
@@ -211,7 +239,7 @@ test "purge_if_unattached keeps an attached blob, its link and its bytes, and an
 }
 
 test "purge_if_unattached keeps a blob attached after a sweep found it free" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         let seen = select_unattached_sql(std.i64.MAX, 10).query_as<Blob>()?
@@ -223,7 +251,7 @@ test "purge_if_unattached keeps a blob attached after a sweep found it free" {
 }
 
 test "purge_if_unattached keeps a blob whose variant is attached" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
@@ -237,7 +265,7 @@ test "purge_if_unattached keeps a blob whose variant is attached" {
 }
 
 test "purge_if_unattached keeps a variant of another blob" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
@@ -249,7 +277,7 @@ test "purge_if_unattached keeps a variant of another blob" {
 }
 
 test "when the bytes cannot be removed the row stays and the failure is passed on" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
         tables()?
         let a = kept_file("a.txt")?
         assert (try purge_if_unattached(a)) is .Err(.Io)
@@ -258,7 +286,7 @@ test "when the bytes cannot be removed the row stays and the failure is passed o
 }
 
 test "when a variant's bytes cannot be removed every row stays" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
@@ -269,18 +297,89 @@ test "when a variant's bytes cannot be removed every row stays" {
     }
 }
 
-test "a sweep whose removal fails stops, keeps the row and passes the failure on" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
+test "a blob whose removal fails keeps its row and is counted as failed" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Stuck.Blobs } {
         tables()?
         let _ = kept_file("a.txt")?
         std.sys.Clock.Test.advance(past_day())
-        assert (try sweep_unattached(day())) is .Err(.Io)
+        assert sweep_unattached(day())? == Swept { removed: 0, kept: 0, failed: 1 }
         assert count("vein_blobs")? == 1
     }
 }
 
+// A blob that fails every time does not stop the sweep (ruling L-sweep-continue).
+
+test "an unremovable blob at the lowest id does not hold back the two behind it" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Poison.Memory, Poisoned.Blobs } {
+        tables()?
+        let bad = kept_file("bad.txt")?
+        let b = kept_file("b.txt")?
+        let c = kept_file("c.txt")?
+        Poison.mark(bad.key)
+        std.sys.Clock.Test.advance(past_day())
+        assert sweep_unattached(day())? == Swept { removed: 2, kept: 0, failed: 1 }
+        assert !Blobs.exists(b.key)?
+        assert !Blobs.exists(c.key)?
+        assert Blobs.exists(bad.key)?
+    }
+}
+
+test "three failures in a row stop the call, with what went before them" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Poison.Memory, Poisoned.Blobs } {
+        tables()?
+        let _ = kept_file("a.txt")?
+        let x = kept_file("x.txt")?
+        let y = kept_file("y.txt")?
+        let z = kept_file("z.txt")?
+        let e = kept_file("e.txt")?
+        Poison.mark(x.key)
+        Poison.mark(y.key)
+        Poison.mark(z.key)
+        std.sys.Clock.Test.advance(past_day())
+        assert sweep_unattached(day())? == Swept { removed: 1, kept: 0, failed: 3 }
+        assert Blobs.exists(e.key)?
+    }
+}
+
+test "two failures in a row, then a success, do not stop the call" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory, Poison.Memory, Poisoned.Blobs } {
+        tables()?
+        let x = kept_file("x.txt")?
+        let y = kept_file("y.txt")?
+        let _ = kept_file("a.txt")?
+        let z = kept_file("z.txt")?
+        let _ = kept_file("e.txt")?
+        Poison.mark(x.key)
+        Poison.mark(y.key)
+        Poison.mark(z.key)
+        std.sys.Clock.Test.advance(past_day())
+        assert sweep_unattached(day())? == Swept { removed: 2, kept: 0, failed: 3 }
+    }
+}
+
+test "a blob an app's own table refers to is kept, and the next goes" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+        sql.exec_script("CREATE TABLE users (id INTEGER PRIMARY KEY, avatar_blob_id INTEGER REFERENCES vein_blobs (id));")?
+        let held = kept_file("avatar.png")?
+        let free = kept_file("free.txt")?
+        let _ = sql.exec("INSERT INTO users (id, avatar_blob_id) VALUES (1, ?)", [sql.int(held.id)])?
+        std.sys.Clock.Test.advance(past_day())
+        assert sweep_unattached(day())? == Swept { removed: 1, kept: 1, failed: 0 }
+        assert Blobs.exists(held.key)?
+        assert !Blobs.exists(free.key)?
+    }
+}
+
+test "a reading of the batch that fails is the call's failure" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, Blobs.Memory } {
+        assert (try sweep_unattached(day())) is .Err(.Database(_))
+    }
+}
+
 test "purge_if_unattached of a blob already gone answers false" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         purge(a)?
@@ -289,7 +388,7 @@ test "purge_if_unattached of a blob already gone answers false" {
 }
 
 test "purge_if_unattached removes the bytes of the stored row, not the key the caller names" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         let b = kept_file("b.txt")?
@@ -303,46 +402,46 @@ test "purge_if_unattached removes the bytes of the stored row, not the key the c
 // -- what must go --------------------------------------------------------------------------
 
 test "a free blob older than the grace period goes, with its row and its bytes" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
         assert count("vein_blobs")? == 0
         assert !Blobs.exists(a.key)?
     }
 }
 
 test "a direct upload never finished, a row with no bytes, goes" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         Blobs.remove(a.key)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
         assert count("vein_blobs")? == 0
     }
 }
 
 test "a blob detached from its record goes after the grace period" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         attach("posts", 1, "cover", a)?
         detach("posts", 1, "cover")?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
     }
 }
 
 test "a free blob's variants go with it, with their bytes and records" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.png")?
         let small = kept_file("small.png")?
         variant_recorded(a, small)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
         assert count("vein_blobs")? == 0
         assert count("vein_variant_records")? == 0
         assert !Blobs.exists(small.key)?
@@ -350,18 +449,18 @@ test "a free blob's variants go with it, with their bytes and records" {
 }
 
 test "a free blob with a failed preview record of its own goes" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.mp4")?
         failed_still_recorded(a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
         assert count("vein_variant_records")? == 0
     }
 }
 
 test "a free blob goes with foreign keys enforced" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
         let a = kept_file("a.png")?
@@ -369,22 +468,45 @@ test "a free blob goes with foreign keys enforced" {
         variant_recorded(a, small)?
         failed_still_recorded(a)?
         std.sys.Clock.Test.advance(past_day())
-        assert sweep_unattached(day())? == 1
+        assert sweep_unattached(day())?.removed == 1
         assert count("vein_blobs")? == 0
     }
 }
 
-test "a negative grace period is read as zero" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+test "a grace period below two hours is read as two hours: a blob an hour old stays" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let a = kept_file("a.txt")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_600))
+        assert sweep_unattached(std.time.seconds(600))?.removed == 0
+        assert Blobs.exists(a.key)?
+    }
+}
+
+test "a negative grace period is read as two hours" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = kept_file("a.txt")?
-        std.sys.Clock.Test.advance(std.time.seconds(1))
-        assert sweep_unattached(std.time.seconds(-86_400))? == 1
+        std.sys.Clock.Test.advance(std.time.seconds(7_199))
+        assert sweep_unattached(std.time.seconds(-86_400))?.removed == 0
+    }
+}
+
+test "the grace floor is at least twice an upload target's hour" {
+    assert MIN_GRACE_NS >= 2 * UPLOAD_SECONDS * 1_000_000_000
+}
+
+test "a short grace period takes a blob older than two hours" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        tables()?
+        let _ = kept_file("a.txt")?
+        std.sys.Clock.Test.advance(std.time.seconds(7_201))
+        assert sweep_unattached(std.time.seconds(600))?.removed == 1
     }
 }
 
 test "purge_if_unattached removes a free blob and answers true" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         assert purge_if_unattached(a)?
@@ -394,20 +516,20 @@ test "purge_if_unattached removes a free blob and answers true" {
 }
 
 test "a second sweep finds nothing left" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let _ = kept_file("a.txt")?
         let _ = kept_file("b.txt")?
         std.sys.Clock.Test.advance(past_day())
         let _ = sweep_unattached(day())?
-        assert sweep_unattached(day())? == 0
+        assert sweep_unattached(day())?.removed == 0
     }
 }
 
 // -- find ----------------------------------------------------------------------------------
 
 test "find answers the stored blob" {
-    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Swept.Keys, sql.sqlite.Memory, Blobs.Memory } {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Turn.Keys, sql.sqlite.Memory, Blobs.Memory } {
         tables()?
         let a = kept_file("a.txt")?
         assert find(a.id)? == .Some(a)
@@ -458,7 +580,9 @@ test "the sweep's statements are pinned for sqlite" {
 test "the sweep's statements are pinned for postgres, with the lock first" {
     assert sweep_texts(.Postgres) == [
         "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_blobs b WHERE b.created_at < $1 AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = b.id) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = b.id AND p.blob_id <> p.variant_id) ORDER BY b.id LIMIT $2",
-        "SELECT id FROM vein_blobs WHERE id = $1 OR id IN (SELECT variant_id FROM vein_variant_records WHERE blob_id = $2) ORDER BY id FOR UPDATE",
+        "SET LOCAL lock_timeout = '5s'",
+        "SELECT id FROM vein_blobs WHERE id = $1 FOR UPDATE",
+        "SELECT id FROM vein_blobs WHERE id IN (SELECT variant_id FROM vein_variant_records WHERE blob_id = $1) ORDER BY id FOR UPDATE",
         "SELECT b.id, b.key, b.filename, b.content_type, b.byte_size, b.checksum, b.created_at FROM vein_variant_records v JOIN vein_blobs b ON b.id = v.variant_id WHERE v.blob_id = $1 ORDER BY v.id",
         "DELETE FROM vein_blobs WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM vein_attachments a WHERE a.blob_id = $2) AND NOT EXISTS (SELECT 1 FROM vein_variant_records r WHERE r.blob_id = $3 AND r.variant_id IN (SELECT va.blob_id FROM vein_attachments va)) AND NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE p.variant_id = $4 AND p.blob_id <> p.variant_id) RETURNING id, key, filename, content_type, byte_size, checksum, created_at",
         "SELECT id, key, filename, content_type, byte_size, checksum, created_at FROM vein_blobs WHERE id = $1",
@@ -486,7 +610,7 @@ test "a temporary file younger than the grace period stays" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         let path = "$GOOD_PATH.3.tmp"
         file_at(path, ago(std.time.seconds(86_399)))?
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         assert std.sys.Fs.exists(path)?
     }
 }
@@ -494,7 +618,7 @@ test "a temporary file younger than the grace period stays" {
 test "a stored blob's own file stays, however old" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         file_at(GOOD_PATH, ago(past_day()))?
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         assert std.sys.Fs.exists(GOOD_PATH)?
     }
 }
@@ -505,7 +629,7 @@ test "a file not named as a temporary write stays, however old" {
         for n in names {
             file_at(n, ago(past_day()))?
         }
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         for n in names {
             assert std.sys.Fs.exists(n)?
         }
@@ -518,7 +642,7 @@ test "a temporary file outside the key folders stays" {
         for n in names {
             file_at(n, ago(past_day()))?
         }
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         for n in names {
             assert std.sys.Fs.exists(n)?
         }
@@ -531,7 +655,7 @@ test "a link to a folder outside the root is not followed" {
         file_at(outside, ago(past_day()))?
         std.sys.Fs.make_dir_all("storage")?
         std.sys.Fs.symlink("../elsewhere", "storage/ab")?
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         assert std.sys.Fs.exists(outside)?
     }
 }
@@ -544,7 +668,7 @@ test "a link named as a temporary file is neither followed nor removed" {
         file_at(target, ago(past_day()))?
         std.sys.Fs.make_dir_all(GOOD_DIR)?
         std.sys.Fs.symlink("../../../elsewhere/secret", "$GOOD_PATH.3.tmp")?
-        assert sweep_disk_tmp("storage", day()) == 0
+        assert sweep_disk_tmp("storage", day()).removed == 0
         assert std.sys.Fs.exists("$GOOD_PATH.3.tmp")?
         assert std.sys.Fs.exists(target)?
     }
@@ -552,7 +676,7 @@ test "a link named as a temporary file is neither followed nor removed" {
 
 test "a root that does not exist sweeps nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        assert sweep_disk_tmp("nowhere", day()) == 0
+        assert sweep_disk_tmp("nowhere", day()).removed == 0
     }
 }
 
@@ -560,7 +684,7 @@ test "a stale temporary file goes, and the blob's own file beside it stays" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         file_at(GOOD_PATH, ago(past_day()))?
         file_at("$GOOD_PATH.3.tmp", ago(past_day()))?
-        assert sweep_disk_tmp("storage", day()) == 1
+        assert sweep_disk_tmp("storage", day()).removed == 1
         assert !std.sys.Fs.exists("$GOOD_PATH.3.tmp")?
         assert std.sys.Fs.exists(GOOD_PATH)?
     }
@@ -571,7 +695,7 @@ test "every stale temporary file in every key folder goes" {
         file_at("$GOOD_PATH.1.tmp", ago(past_day()))?
         file_at("$GOOD_PATH.18446744073709551615.tmp", ago(past_day()))?
         file_at("storage/zz/09/zz09zzzzzzzzzzzzzzzzzzzzzzzz.7.tmp", ago(past_day()))?
-        assert sweep_disk_tmp("storage/", day()) == 3
+        assert sweep_disk_tmp("storage/", day()).removed == 3
     }
 }
 
@@ -579,7 +703,7 @@ test "a temporary file left by a failed write of Blobs.Disk is found under its r
     provide { std.sys.MemFs, std.sys.Clock.Test, Blobs.Disk("/srv/storage") } {
         Blobs.put(GOOD_KEY, [1], "text/plain")?
         file_at("/srv/storage/ab/cd/$GOOD_KEY.9.tmp", ago(past_day()))?
-        assert sweep_disk_tmp("/srv/storage", day()) == 1
+        assert sweep_disk_tmp("/srv/storage", day()).removed == 1
         assert Blobs.exists(GOOD_KEY)?
     }
 }
@@ -587,7 +711,46 @@ test "a temporary file left by a failed write of Blobs.Disk is found under its r
 test "a negative grace period for temporary files is read as zero" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         file_at("$GOOD_PATH.3.tmp", ago(std.time.seconds(1)))?
-        assert sweep_disk_tmp("storage", std.time.seconds(-5)) == 1
+        assert sweep_disk_tmp("storage", std.time.seconds(-5)).removed == 1
+    }
+}
+
+/// A file system that refuses to list any folder named `.../ab/cd/`, as a folder with the wrong
+/// owner after a restore does.
+priv layer Refusing.Fs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.contains("ab/cd") { fail std.sys.io(.Other { code: 13 }, "") }
+        std.sys.Fs.list(dir)?
+    }
+
+    ..
+}
+
+test "a key folder that cannot be listed is counted as failed, and the others are swept" {
+    provide { std.sys.MemFs, Refusing.Fs, std.sys.Clock.Test } {
+        file_at("$GOOD_PATH.3.tmp", ago(past_day()))?
+        file_at("storage/zz/09/zz09zzzzzzzzzzzzzzzzzzzzzzzz.7.tmp", ago(past_day()))?
+        assert sweep_disk_tmp("storage", day()) == Swept { removed: 1, kept: 0, failed: 1 }
+    }
+}
+
+test "a negative grace period never takes a file stamped after now" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        file_at("$GOOD_PATH.3.tmp", std.sys.Clock.wall().ns + 2_000_000_000)?
+        assert sweep_disk_tmp("storage", std.time.seconds(-5)).removed == 0
+    }
+}
+
+test "a temporary file younger than the grace period is counted as kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        file_at("$GOOD_PATH.3.tmp", ago(std.time.seconds(60)))?
+        assert sweep_disk_tmp("storage", day()) == Swept { removed: 0, kept: 1, failed: 0 }
+    }
+}
+
+test "a root that does not exist is nothing to do, not a failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert sweep_disk_tmp("nowhere", day()) == Swept { removed: 0, kept: 0, failed: 0 }
     }
 }
 

@@ -6,6 +6,15 @@ namespace vein.mailbox
 /// The most messages one call deletes.
 priv const SWEEP_MAX: i64 = 500
 
+/// The shortest retention `sweep` and `expire_pending` use: one day (ruling L-grace-floor). A
+/// shorter one would let a nightly job delete, or fail, a message accepted a moment ago.
+priv const MIN_RETENTION_NS: i64 = 86_400_000_000_000
+
+/// `config.retention` held to at least one day, in nanoseconds.
+priv fn kept_for(config: Config) -> i64 {
+    if config.retention.ns < MIN_RETENTION_NS { MIN_RETENTION_NS } else { config.retention.ns }
+}
+
 @derive(sql.Row, Copy)
 priv struct SweptId {
     priv id: i64
@@ -14,7 +23,7 @@ priv struct SweptId {
 /// Deletes every settled message (`delivered`, `unrouted`, `failed`) whose `settled_at` is older
 /// than `config.retention`, each with its blob, at most 500 a call (oldest first), and answers
 /// how many messages went. A `pending` message is never swept, however old. A retention below
-/// zero is read as zero.
+/// one day (negative included) is read as one day (ruling L-grace-floor).
 ///
 /// For each message the row and its own attachment (`("vein.mailbox", id, "raw")`) are deleted
 /// in one transaction; the blob (its rows and bytes) is purged after it by
@@ -32,7 +41,7 @@ priv struct SweptId {
 /// commit, and a rollback would bring the rows back without their bytes. Nothing is logged
 /// (the seam has no `std.Log`).
 pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.Db, std.sys.Clock } fails { Error } {
-    let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+    let keep = kept_for(config)
     let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, keep)
     let pending = state_text(.Pending)
     let due = select_swept_sql(pending, cutoff, SWEEP_MAX).query_as<SweptId>() catch { e => fail .Database(e) }
@@ -50,10 +59,11 @@ pub fn sweep(config: Config = Config {}) -> u64 needs { vein.storage.Blobs, sql.
 /// still processing that late is marked `failed` too; the job's own `settle` then overwrites
 /// that (a `delivered` message stays `delivered`). A message settled by a job between this
 /// call's choice and its write keeps the job's state: the update reads `pending` again on the
-/// row it takes. A retention below zero is read as zero. Nothing is logged (the seam has no
+/// row it takes. A retention below one day (negative included) is read as one day (ruling
+/// L-grace-floor). Nothing is logged (the seam has no
 /// `std.Log`).
 pub fn expire_pending(config: Config = Config {}) -> u64 needs { sql.Db, std.sys.Clock } fails { Error } {
-    let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+    let keep = kept_for(config)
     let now = std.sys.Clock.wall().ns
     let cutoff = std.i64.saturating_sub(now, keep)
     let changed = expire_pending_sql(state_text(.Failed), now, state_text(.Pending), cutoff, SWEEP_MAX).exec() catch { e => fail .Database(e) }
