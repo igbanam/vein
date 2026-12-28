@@ -1061,9 +1061,16 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   time. A fire time is pushed at most once, except that a push that fails after committing (an
   unknown outcome) is retried and may run twice; fire times missed while no scheduler ran are not
   back-filled. The outbox relay keeps the job's own key, else `vein.outbox:<id>`; run one relay
-  per outbox. On PostgreSQL the claim's advisory locks cover only the keys present when the lock
-  statement runs and lock every open key per claim: a concurrency limit can be exceeded in a narrow
-  race (documented, untested on a server; restructured in WP-3A, ruling D45).
+  per outbox. On PostgreSQL a claim is one READ COMMITTED transaction that never waits on another
+  claim and holds at most one advisory lock. A job with a concurrency key is taken only while that
+  key's live claims (claimed, lease not run out by the database's clock) are below the job's
+  limit, counted under the key's lock, however jobs and keys appear meanwhile. Every later write on
+  a claim is fenced by its token, and `extend` refuses a lease that has run out. Not promised: that
+  at most `limit` jobs of a key are executing (a worker that outlives its lease runs beside its
+  successor); that a claimable job is claimed on the first poll; anything for a `claim` called
+  inside a caller's transaction; anything for limits that differ between jobs of one key (WP-3A-a,
+  rulings W4-34, L-claim-keys, L-extend-live, L-claim-lock-space, L-claim-promise; run on
+  PostgreSQL 15 and 19; it replaces D45's lock statement; contracts 18).
 - Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
   progress; an interrupted job resumes at the saved step.
 - Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
@@ -1098,8 +1105,10 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   rulings W4-7 to W4-17; contracts 28):
   - The package gives functions, one table and a log target; the app owns the route, the job and
     the routing. There is no `http.Api` service: the ingress has no session and no CSRF token, so
-    it enters at the process root (`Site.Root`, section 7), beside the cable's routes and the
-    disk-upload route, and a package cannot name the app's `Jobs` enum.
+    it enters at the process root, and a package cannot name the app's `Jobs` enum. The generated
+    relay is a process root of its own, `MailRelay`, that wraps `Site.Root` (section 7) and hands
+    it every other request unchanged (ruling L-relay-root: the relay needs the credential, the
+    database and the file store, which `Site.Root` and the tests `vein new` writes do not have).
   - A relay sends `POST /vein/mailbox/relay` with `Content-Type: message/rfc822`, the raw message
     as the body and `Authorization: Basic` (user `relay`, the shared secret as the password). The
     secret is compared in constant time and checked, with the announced length, before the body
@@ -1120,8 +1129,10 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
     `X-Original-To` at all, since the sender writes them (rulings L-routing, L-routing-closed).
     The outcome is settled on the row (`delivered`, `unrouted`, `failed`; `settle` answers
     whether the row changed); a nightly sweep deletes settled messages older than the retention
-    (30 days by default) with their bytes, but keeps a blob something else is attached to
-    (section 10.3; ruling L-sweep-shared).
+    (30 days by default, at least one day) with their bytes, but keeps a blob something else is
+    attached to; a message still `pending` after the retention is settled `failed` and swept a
+    retention later, so a message nobody processed is kept at most twice the retention (section
+    10.3; rulings L-sweep-shared, L-pending-age, L-grace-floor).
   - `vein generate mailbox <Name> <pattern>` adds all of it to an app; `vein new` adds none.
   - Nothing from a message (an address, the subject, the message id) appears in an error value or
     a log line.
@@ -1171,7 +1182,11 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
-  never finished leaves a blob row with no bytes; clean-up is WP-43's. As built (Task 19): the disk
+  never finished leaves a blob row with no bytes, which `sweep_unattached` removes after its grace
+  period (at least two hours, counted from the upload; WP-43b, contracts 19, "Clean-up"), as it
+  removes every blob nothing refers to, and `sweep_disk_tmp` removes the temporary files a crashed
+  disk write left; bytes no row names have no deletion path (no `Blobs` operation lists keys). As
+  built (Task 19): the disk
   `PUT` is gated by its signed token before the body (`Site.Root.check_head`, `disk_upload_bytes`)
   and counts against the 256 MiB in-flight bound (503 past it); `Blobs.Disk` writes through an
   exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
