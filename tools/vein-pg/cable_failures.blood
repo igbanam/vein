@@ -159,7 +159,9 @@ pub fn check_cable_pg_trim_retry(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std
     defer sql.pg.Pool.close(move cable_pool)
     provide { sql.pg.Pooled(pool) } {
         make_cable_table()?
-        sql.exec_script("CREATE FUNCTION vein_pg_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''vein_pg: deletes refused''; END'; CREATE TRIGGER vein_pg_no_delete BEFORE DELETE ON vein_cable_messages FOR EACH ROW EXECUTE FUNCTION vein_pg_refuse_delete();") catch { e => fail sql_fail("the refusing trigger", e) }
+        // Each refusal draws from a sequence first: `nextval` is not rolled back with the
+        // refused trim, so the sequence counts the refusals.
+        sql.exec_script("CREATE SEQUENCE vein_pg_refusals; CREATE FUNCTION vein_pg_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''vein_pg_refusals''); RAISE EXCEPTION ''vein_pg: deletes refused''; END'; CREATE TRIGGER vein_pg_no_delete BEFORE DELETE ON vein_cable_messages FOR EACH ROW EXECUTE FUNCTION vein_pg_refuse_delete();") catch { e => fail sql_fail("the refusing trigger", e) }
         let _ = sql"INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ('old', '\\x00'::bytea, 0)".exec() catch { e => fail sql_fail("an old row", e) }
         provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
             for i in 0..100 {
@@ -184,6 +186,9 @@ pub fn check_cable_pg_trim_retry(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std
         let hundredth = sql"SELECT count(*) FROM vein_cable_messages WHERE payload = convert_to('m99', 'UTF8')".scalar<i64>() catch { e => fail sql_fail("count m99", e) }
         let two_hundredth = sql"SELECT count(*) FROM vein_cable_messages WHERE payload = convert_to('m199', 'UTF8')".scalar<i64>() catch { e => fail sql_fail("count m199", e) }
         let all = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 't'".scalar<i64>() catch { e => fail sql_fail("count all", e) }
+        let refusals = sql"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM vein_pg_refusals".scalar<i64>() catch { e => fail sql_fail("count refusals", e) }
+        let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+        expect(refusals == 2 && old == 1, "the trigger refused $refusals trims (2 expected) and $old old rows stayed")?
         expect(hundredth == 1, "the 100th message is stored $hundredth times")?
         expect(two_hundredth == 1, "the 200th message (in a caller's transaction) is stored $two_hundredth times")?
         expect(all == 200, "$all messages are stored, not 200")?
