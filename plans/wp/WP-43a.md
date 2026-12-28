@@ -18,6 +18,14 @@ both addenda: Step 8 is Task 7b's). Report: `.superpowers/sdd/2026-12-27-vein-wa
   value. `tools/vein-check/scripts_tests.blood` evaluates the template from the vendored file and
   holds the constant's text (read from `config.blood`) to it. Why the nonce had to go: Turbo's
   `activateScriptElement` puts `getCspNonce()` on every `<script>` of markup it inserts.
+- Ruling L-hosts-empty (lead): lists still follow Blood; `serve` writes one `Warn` on
+  `vein.web.serve` at start, "web.hosts is empty: every Host header is accepted" with
+  `setting=web.hosts`, when it runs in production and `config.hosts` is empty. `serve` did not
+  know the environment, so `ServeOptions` gains `pub production: bool = false` (additive; the
+  generated and the example's `serve` set `options.production = env == .Production`) — cost if
+  wrong: an app built before 0.6.0 that does not set it gets no warning. The generated
+  `config/app.toml` (and the example's) gains "# An empty list accepts every host (serve warns
+  of it in production)." beside `web.hosts`.
 - Ruling 43a-turbo-css-pub: `TURBO_PROGRESS_BAR_CSS` is `pub` in `vein.web` (contracts 12 text
   for the lead), so an app that writes its own policy can hash it too.
 
