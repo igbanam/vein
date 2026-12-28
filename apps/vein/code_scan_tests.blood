@@ -1,0 +1,308 @@
+namespace veincli
+
+// The code rules of `vein check` (design 10.1; rulings L-sqlraw-scope, L-fixed-keys, W4-37):
+// statements built from text, the public test key, and a mail's HTML set outside the gate.
+
+/// The findings of `code_scan` for an app whose `app/models/post.blood` is `namespace blog` and
+/// then `body`.
+priv fn scanned(body: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    put("/app/app/models/post.blood", "namespace blog\n$body\n")?
+    code_scan("/app")?.findings
+}
+
+/// One finding each sink must give at line 2, by its name.
+priv fn sql_finding(sink: str) -> str {
+    "app/models/post.blood:2: passes `$sink` text that is not one plain string literal; bind values with sql\"...\" holes, or end the line with `// vein:trusted <reason>` (design 10.1)"
+}
+
+/// Each sink with a call whose first argument is built, and the name the finding gives.
+priv fn built_rows() -> Vec<(str, str)> {
+    [
+        ("let q = sql.frag(text)", "sql.frag"),
+        ("sql.exec(\"DELETE FROM posts WHERE id = $${id}\", [])?", "sql.exec"),
+        ("sql.exec(\"DELETE FROM posts WHERE id = $$id\", [])?", "sql.exec"),
+        ("sql.exec_script(\"UPDATE posts SET n = \" + n)?", "sql.exec_script"),
+        ("let p = sql.query_as<Post>(\"SELECT * FROM posts WHERE t = '$${t}'\", [])?", "sql.query_as"),
+        ("let p = sql.query_one<Post>(text, [])?", "sql.query_one"),
+        ("let p = sql.query_opt<Post>(text, [])?", "sql.query_opt"),
+        ("let q = sql.begin(0, 0).lit(order)", ".lit"),
+        ("let q = sql . frag (text)", "sql.frag"),
+        // Split after the dot, and a trailing comment before the continuation (security review 2).
+        ("let q = sql.\n    frag(text)", "sql.frag"),
+        ("let q = sql // a note\n    .frag(text)", "sql.frag"),
+        // The other sinks of the ruling (security review minor 4).
+        ("let out = sql.Db.run(tx, .Exec, text, [], 0)?", "sql.Db.run"),
+        ("sql.Db.exec_script(text)?", "sql.Db.exec_script"),
+        ("sql.Db.exec(text, [])?", "sql.Db.exec"),
+        ("let op = sql.BatchOp { kind: .Exec, sql: text, params: [] }", "sql.BatchOp"),
+        ("let op = sql.BatchOp { kind: .Exec, sql: \"DELETE FROM t WHERE id = $${id}\", params: [] }", "sql.BatchOp"),
+    ]
+}
+
+/// Each sink with one plain string literal: not a finding.
+priv fn literal_rows() -> Vec<str> {
+    [
+        "let q = sql.frag(\"ORDER BY id\")",
+        "sql.exec(\"DELETE FROM posts WHERE done\", [])?",
+        "sql.exec_script(\"PRAGMA foreign_keys = OFF\")?",
+        "let p = sql.query_as<Post>(\"SELECT * FROM posts WHERE id = ?\", [.Int(id)])?",
+        "let p = sql.query_one<Post>(\"SELECT * FROM posts LIMIT 1\", [])?",
+        "let p = sql.query_opt<Post>(\"SELECT * FROM posts LIMIT 1\", [])?",
+        "let q = sql\"SELECT * FROM posts WHERE id = $${id}\"",
+        "let n = mysql.exec(text)",
+        "let price = \"$$5\"",
+        "let out = sql.Db.run(tx, .Exec, \"DELETE FROM t WHERE done\", [.Int(1)], 0)?",
+        "sql.Db.exec_script(\"PRAGMA foreign_keys = OFF\")?",
+        "let op = sql.BatchOp { kind: .Exec, sql: \"DELETE FROM t WHERE id = ?\", params: [.Int(id)] }",
+        "let s = \"a // b\"",
+    ]
+}
+
+/// The rows of `built_rows` judged otherwise than one finding naming the sink, as `row => got`.
+priv fn misjudged_built() -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    for row in built_rows() {
+        let got = scanned(row.0)?
+        if got != [sql_finding(row.1)] { out.push("${row.0} => ${std.text.join(got, " | ")}") }
+    }
+    out
+}
+
+/// The rows of `literal_rows` that give a finding.
+priv fn flagged_literals() -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    for row in literal_rows() {
+        let got = scanned(row)?
+        if !got.is_empty() { out.push("$row => ${std.text.join(got, " | ")}") }
+    }
+    out
+}
+
+test "each statement sink given built text is a finding naming the sink" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert misjudged_built()? == []
+    }
+}
+
+test "each statement sink given one plain string literal is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert flagged_literals()? == []
+    }
+}
+
+test "sql.unsafe_raw is a finding whatever its argument" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = sql.unsafe_raw(\"SELECT 1\")")? == ["app/models/post.blood:2: calls `sql.unsafe_raw`; bind values with sql\"...\" holes, or end the line with `// vein:trusted <reason>` (design 10.1)"]
+    }
+}
+
+test "a statement sink split before its dot is a finding at its first line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = sql\n    .frag(text)")? == [sql_finding("sql.frag")]
+    }
+}
+
+test "a reasoned trusted marker lets a built statement through" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = sql.frag(order) // vein:trusted order is one of three constants")? == []
+    }
+}
+
+test "a statement let through by a marker is listed with its reason" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/models/post.blood", "namespace blog\nlet q = sql.frag(order) // vein:trusted order is one of three constants\n")?
+        assert code_scan("/app")?.trusted == ["app/models/post.blood:2: order is one of three constants"]
+    }
+}
+
+test "a marker covers only the physical line that holds the sink" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = wrap(sql.frag(\"SELECT 1\")) // vein:trusted fixed\n    .and(sql.frag(x))")? == [sql_finding("sql.frag")]
+    }
+}
+
+test "a marker on either line of a split sink lets it through" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = sql\n    .frag(order) // vein:trusted order is one of three constants")? == []
+    }
+}
+
+test "a // inside a string does not end the code before a sink" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let q = pair(\"a // b\", sql.frag(text))")? == [sql_finding("sql.frag")]
+    }
+}
+
+test "a built statement in a test file is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/models/post_tests.blood", "namespace blog\nsql.exec_script(\"UPDATE posts SET n = $${n}\")?\n")?
+        assert code_scan("/app")?.findings == []
+    }
+}
+
+// -- The public test key (ruling L-fixed-keys) --------------------------------------------
+
+test "vein.crypto.Keys.Fixed outside tests is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings == ["main.blood:2: provides `vein.crypto.Keys.Fixed`, whose key is public; provide it only in *_tests.blood or the app root's bench.blood"]
+    }
+}
+
+test "vein.crypto.Keys.Fixed spread round its dots is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto . Keys\n    .Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "vein.crypto.Keys.Fixed in a test file is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/models/post_tests.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings == []
+    }
+}
+
+test "vein.crypto.Keys.Fixed in the app root's bench.blood is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/bench.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings == []
+    }
+}
+
+test "vein.crypto.Keys.Fixed in a bench.blood below the root is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/bench.blood", "namespace blog\nprovide { vein.crypto.Keys.Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "vein.crypto.Keys.Fixed split after its dot is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys.\n    Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "vein.crypto.Keys.Fixed split over a trailing comment is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/main.blood", "namespace blog\nprovide { vein.crypto.Keys // the key\n    .Fixed } { run() }\n")?
+        assert code_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "another name that begins Keys.Fixed is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let k = vein.crypto.Keys.FixedLength")? == []
+    }
+}
+
+// -- A mail's HTML outside the gate (W4-37) -----------------------------------------------
+
+/// The finding a `Message`'s `html` set directly gives at `line`.
+priv fn html_finding(line: u64) -> str {
+    "app/models/post.blood:$line: sets the `html` of a `vein.mail.Message` directly; build the message and call `with_html(view)`, so its markup comes from the vein.html gate (W4-37)"
+}
+
+test "a Message literal that sets html is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message { to: [a], subject: s, html: .Some(body) }")? == [html_finding(2)]
+    }
+}
+
+test "a Message literal over several lines that sets html is a finding at its html line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message {\n    to: [a],\n    html: .Some(body),\n}")? == [html_finding(4)]
+    }
+}
+
+test "an html field spaced before its colon is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message { to: [a], html : .Some(raw) }")? == [html_finding(2)]
+    }
+}
+
+test "a Message literal whose brace opens on the next line is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message\n{\n    html: .Some(raw),\n}")? == [html_finding(4)]
+    }
+}
+
+test "an anonymous literal typed vein.mail.Message that sets html is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m: vein.mail.Message = .{ to: [a], html: .Some(raw) }")? == [html_finding(2)]
+    }
+}
+
+test "an assignment to a message's html is a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("m.html = .Some(body)")? == [html_finding(2)]
+    }
+}
+
+test "a Message literal without html is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let m = vein.mail.Message { to: [a], subject: s, text: .Some(t) }.with_html(view)")? == []
+    }
+}
+
+test "reading a message's html is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let p = Preview { html: m.html.clone() ?? \"\", ok: m.html == .None }")? == []
+    }
+}
+
+test "another struct's html field is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert scanned("let p = MailPreview { name: n, html: h }")? == []
+    }
+}
+
+// -- The generated apps -------------------------------------------------------------------
+
+test "the generated files of a full app have no code finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let plan = vein.gen.app(vein.gen.AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace })?
+        for f in plan.files {
+            put("/app/${f.path}", f.contents)?
+        }
+        assert code_scan("/app")?.findings == []
+    }
+}
+
+test "the generated files of a PostgreSQL app have no code finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let plan = vein.gen.app(vein.gen.AppSpec { name: "blog", database: .Postgresql, api_only: false, vein_source: .Workspace })?
+        for f in plan.files {
+            put("/app/${f.path}", f.contents)?
+        }
+        assert code_scan("/app")?.findings == []
+    }
+}

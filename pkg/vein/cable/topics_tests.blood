@@ -1,0 +1,278 @@
+namespace vein.cable
+
+// The topic split (ruling L-topic-split): a channel's stream travels on the `PubSub` topic
+// `CHANNEL_TOPIC_PREFIX + stream`, an event stream on its own name, so a channel's `Broadcast`
+// never reaches a `<turbo-stream-source>` page and nothing the event streams carry reaches a
+// socket. The byte budget of a socket and the stall of a near-64 KiB message (ruling
+// L-cable-budget, C-3 question 8).
+
+/// Listens to `name` as an event stream on connection `slot` and reads its head (one pump).
+priv fn listen_events(slot: u32, name: str, mut events: Cursors) needs { http.SseHub, vein.crypto.Keys, Listeners, PubSub, std.Log } {
+    let _ = open(slot, name)
+    pump(mut events)
+    let _ = drained()
+}
+
+/// Subscribes socket 5 to `Chat` (confirmed on the stream `chat`) and drops what it was sent.
+priv fn join_chat(mut sockets: Cursors) needs { Script, Sockets, PubSub, Wire, std.sys.Clock, std.Log } {
+    let _ = open_socket(5)
+    subscribe(5, "a", "Chat")
+    pump_wire(mut sockets) { i => chat(i) }
+    let _ = server_frames(5)
+}
+
+test "the channel topic prefix is vein.channel:" {
+    assert CHANNEL_TOPIC_PREFIX == "vein.channel:"
+}
+
+test "a channel stream is at most the topic limit less the prefix" {
+    assert MAX_STREAM_BYTES == MAX_TOPIC - CHANNEL_TOPIC_PREFIX.len()
+}
+
+test "a channel's broadcast on chat is published on the channel's topic" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_chat(mut c)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":1}}")
+        pump_wire(mut c) { i => chat(i) }
+        assert published_on("vein.channel:chat")? == ["{\"x\":1}"]
+    }
+}
+
+test "a channel's broadcast on chat reaches no event-stream listener of chat" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let events = Cursors.new()
+        listen_events(1, "chat", mut events)
+        let c = Cursors.new()
+        join_chat(mut c)
+        send_text(5, "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":\"<turbo-stream action=remove target=posts></turbo-stream>\"}}")
+        pump_wire(mut c) { i => chat(i) }
+        pump(mut events)
+        assert drained_data() == []
+    }
+}
+
+test "a message on the event stream chat reaches its listener (the control)" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}), PubSub.Memory, std.Log.Null } {
+        let events = Cursors.new()
+        listen_events(1, "chat", mut events)
+        PubSub.publish("chat", std.bytes.of_str("{\"x\":1}"))?
+        pump(mut events)
+        assert drained_data() == ["{\"x\":1}"]
+    }
+}
+
+test "a message on the event stream chat reaches no socket following chat" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_chat(mut c)
+        PubSub.publish("chat", std.bytes.of_str("{\"from\":\"turbo\"}"))?
+        pump_wire(mut c) { i => chat(i) }
+        assert server_frames(5) == []
+    }
+}
+
+test "publish_to_channel reaches the sockets following the stream" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_chat(mut c)
+        publish_to_channel("chat", "{\"from\":\"job\"}")?
+        pump_wire(mut c) { i => chat(i) }
+        assert server_frames(5) == ["{\"op\":\"message\",\"id\":\"a\",\"data\":{\"from\":\"job\"}}"]
+    }
+}
+
+test "publish_to_channel publishes on the channel's topic, not the event stream's" {
+    provide { PubSub.Memory } {
+        publish_to_channel("chat", "{\"n\":1}")?
+        assert published_on("chat")? == []
+    }
+}
+
+test "publish_to_channel refuses data that is not a JSON object" {
+    provide { PubSub.Memory } {
+        assert (try publish_to_channel("chat", "<turbo-stream></turbo-stream>")) is .Err(.Refused)
+    }
+}
+
+test "publish_to_channel refuses an empty stream" {
+    provide { PubSub.Memory } {
+        assert (try publish_to_channel("", "{}")) is .Err(.Refused)
+    }
+}
+
+test "publish_to_channel refuses a stream past the topic limit less the prefix" {
+    provide { PubSub.Memory } {
+        assert (try publish_to_channel("s".repeat(MAX_STREAM_BYTES + 1), "{}")) is .Err(.TooLarge)
+    }
+}
+
+test "publish_to_channel takes a stream of the longest length" {
+    provide { PubSub.Memory } {
+        assert (try publish_to_channel("s".repeat(MAX_STREAM_BYTES), "{}")).is_ok()
+    }
+}
+
+test "a subscription confirmed on a stream past the limit less the prefix is refused" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Long")
+        let long = "s".repeat(MAX_STREAM_BYTES + 1)
+        pump_wire(mut c) { _ => [Outgoing.Confirm { stream: .Some(long.clone()) }] }
+        assert server_frames(5).contains("{\"op\":\"reject\",\"id\":\"a\",\"reason\":\"refused\"}")
+    }
+}
+
+test "the stream route refuses a signed name that begins with the channel prefix" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        assert status_of(1, stream_path("vein.channel:chat"), "") == 404
+    }
+}
+
+test "a refused channel-prefixed name leaves nothing listened" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Listeners.Memory(ListenerLimits {}) } {
+        let _ = status_of(1, stream_path("vein.channel:chat"), "")
+        assert Listeners.topics() == []
+    }
+}
+
+// -- The byte budget (ruling L-cable-budget) ----------------------------------------------
+
+/// A channel that answers every message with the length of its data, on `Count`.
+priv fn counting(incoming: Incoming) -> Vec<Outgoing> {
+    match incoming.received {
+        .Subscribe { .. } => [.Confirm { stream: .None }],
+        .Message { data, .. } => [.Reply { data: "{\"n\":${data.len()}}" }],
+        .Unsubscribe { .. } => [],
+    }
+}
+
+/// A message of `n` bytes in all on the subscription `a`.
+priv fn message_of(n: u64) -> str {
+    let head = "{\"op\":\"message\",\"id\":\"a\",\"data\":{\"x\":\""
+    let tail = "\"}}"
+    "$head${"x".repeat(n - head.len() - tail.len())}$tail"
+}
+
+/// How many of `frames` are the counting channel's replies.
+priv fn replies_in(frames: [str]) -> u64 {
+    let n: u64 = 0
+    for f in frames {
+        if f.starts_with("{\"op\":\"message\"") { n += 1 }
+    }
+    n
+}
+
+/// Socket 5 subscribed to `Count`, its welcome and confirm dropped. The tests then move one
+/// second on: a fresh window, since the subscribe's own bytes count against the one it was read in.
+priv fn join_count(mut c: Cursors) needs { Script, Sockets, PubSub, Wire, std.sys.Clock, std.Log } {
+    let _ = open_socket(5)
+    subscribe(5, "a", "Count")
+    pump_wire(mut c) { i => counting(i) }
+    let _ = server_frames(5)
+}
+
+test "a message that would pass the second's bytes waits for the next second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        let _ = open_socket(5)
+        subscribe(5, "a", "Count")
+        send_text(5, message_of(65_536))
+        pump_wire(mut c) { i => counting(i) }
+        assert replies_in(server_frames(5)) == 0
+    }
+}
+
+test "a socket sending 40,000-byte messages every tick hands its channel one in a second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let replies: u64 = 0
+        for _ in 0..10 {
+            send_text(5, message_of(40_000))
+            pump_wire(mut c) { i => counting(i) }
+            replies += replies_in(server_frames(5))
+            std.sys.Clock.Test.advance(std.time.millis(90))
+        }
+        assert replies == 1
+    }
+}
+
+test "the next second hands the socket's next message" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let replies: u64 = 0
+        for _ in 0..12 {
+            send_text(5, message_of(40_000))
+            pump_wire(mut c) { i => counting(i) }
+            replies += replies_in(server_frames(5))
+            std.sys.Clock.Test.advance(std.time.millis(100))
+        }
+        assert replies == 2
+    }
+}
+
+test "small messages under the byte budget all reach the channel in their second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        for _ in 0..5 { send_text(5, message_of(1_000)) }
+        pump_wire(mut c) { i => counting(i) }
+        assert replies_in(server_frames(5)) == 5
+    }
+}
+
+// Its frame is 65,550 bytes, so it arrives over two reads (two ticks).
+test "a message of the largest size reaches the channel in a fresh second" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        send_text(5, message_of(65_536))
+        let replies: u64 = 0
+        for _ in 0..3 {
+            pump_wire(mut c) { i => counting(i) }
+            replies += replies_in(server_frames(5))
+        }
+        assert replies == 1
+    }
+}
+
+// -- A message that fills a read (C-3 question 8) -----------------------------------------
+
+test "a 65,530-byte message delivered in one piece reaches its channel" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        send_text(5, message_of(65_530))
+        let replies: u64 = 0
+        for _ in 0..3 {
+            pump_wire(mut c) { i => counting(i) }
+            replies += replies_in(server_frames(5))
+        }
+        assert replies == 1
+    }
+}
+
+// A masked frame of 65,529 bytes is 65,537 on the wire (an 8-byte head): the first length whose
+// frame a 64 KiB read cannot hold whole.
+test "a 65,529-byte message delivered in one piece reaches its channel" {
+    provide { Wire.Script, Sockets.Memory(SocketLimits {}), PubSub.Memory, std.sys.Clock.Test, std.Log.Null } {
+        let c = Cursors.new()
+        join_count(mut c)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        send_text(5, message_of(65_529))
+        let replies: u64 = 0
+        for _ in 0..3 {
+            pump_wire(mut c) { i => counting(i) }
+            replies += replies_in(server_frames(5))
+        }
+        assert replies == 1
+    }
+}

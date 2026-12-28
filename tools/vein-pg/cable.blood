@@ -50,7 +50,8 @@ priv fn rising(polled: [vein.cable.Polled]) -> bool {
 
 /// `PubSub.Db` on PostgreSQL: `publish` (the insert), `poll` (in id order, at most 100), `head`,
 /// and the trim every 100th publish runs (`DELETE ... WHERE id IN (SELECT ... LIMIT)`), which
-/// removes a row older than 24 hours.
+/// removes a row older than 24 hours; then the count cap every publish runs (`DELETE ... WHERE
+/// topic = $1 AND id <= (SELECT ... OFFSET $3)`), which keeps a topic's newest 1,000.
 pub fn check_cable_db(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
     let pool = ctx_pool(ctx)?
     defer sql.pg.Pool.close(move pool)
@@ -78,6 +79,14 @@ priv fn cable_db_body() needs { vein.cable.PubSub, sql.Db, sql.pg.Pg } fails { E
     expect(head == (rest.get_cloned(49).map { move p => p.id } ?? 0), "the head is not the last message")?
     let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
     expect(old == 0, "the 100th publish did not trim the old row")?
+    // The count cap (ruling L-cable-budget): past 1,000 messages a topic keeps its newest 1,000.
+    for i in 150..1_150 {
+        vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish past the cap", e) }
+    }
+    let kept = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 't'".scalar<i64>() catch { e => fail sql_fail("count kept", e) }
+    expect(kept == 1_000, "after 1,150 publishes the topic holds $kept rows")?
+    let oldest = sql"SELECT payload FROM vein_cable_messages WHERE topic = 't' ORDER BY id LIMIT 1".scalar<Vec<u8>>() catch { e => fail sql_fail("the oldest kept", e) }
+    expect(std.text.from_utf8_lossy(oldest) == "m150", "the cap did not keep the newest 1,000")?
 }
 
 // -- cable.retention (WP-43b, L-cable-config) ----------------------------------------------

@@ -1,0 +1,105 @@
+namespace vein.cable
+
+// The count cap of `PubSub.Db` and the store step it shares with `vein.cable.pg.PubSub` (ruling
+// L-cable-budget): a topic keeps at most its 1,000 newest messages, whatever their age.
+
+/// The rows `vein_cable_messages` holds for `topic`.
+priv fn topic_rows(topic: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM vein_cable_messages WHERE topic = ?", [.Text(topic.clone())])?
+}
+
+/// The oldest payload `vein_cable_messages` holds for `topic`, as text.
+priv fn oldest_payload(topic: str) -> str needs { sql.Db } fails { sql.Error } {
+    let p = sql.scalar<Vec<u8>>("SELECT payload FROM vein_cable_messages WHERE topic = ? ORDER BY id LIMIT 1", [.Text(topic.clone())])?
+    std.text.from_utf8_lossy(p)
+}
+
+test "after 2,000 publishes to one topic PubSub.Db holds 1,000 rows of it" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        for i in 0u64..2_000 {
+            publish_text("posts", "$i")?
+        }
+        assert topic_rows("posts")? == 1_000
+    }
+}
+
+test "the cap keeps a topic's newest messages" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        for i in 0u64..1_500 {
+            publish_text("posts", "$i")?
+        }
+        assert oldest_payload("posts")? == "500"
+    }
+}
+
+test "the cap of one topic leaves another topic's messages" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("comments", "kept")?
+        for i in 0u64..1_200 {
+            publish_text("posts", "$i")?
+        }
+        assert topic_rows("comments")? == 1
+    }
+}
+
+test "PubSub.DbWith caps a topic as PubSub.Db does" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.DbWith(Config {}), std.Log.Null } {
+        fresh_cable()?
+        for i in 0u64..1_100 {
+            publish_text("posts", "$i")?
+        }
+        assert topic_rows("posts")? == 1_000
+    }
+}
+
+test "a topic under the cap keeps every message" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        for i in 0u64..999 {
+            publish_text("posts", "$i")?
+        }
+        assert topic_rows("posts")? == 999
+    }
+}
+
+/// The statements and parameters one store step (not a 100th) sends, as the recorder saw them.
+priv fn capped_calls(dialect: sql.Dialect) -> Vec<(str, Vec<sql.Val>)> {
+    provide { std.sys.Clock.Test, sql.Recorder(dialect), std.Log.Null } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(7)] }] })
+        sql.RecorderCtrl.push_exec(0)
+        let _ = try store_message("posts", [1], 3)
+        let out: Vec<(str, Vec<sql.Val>)> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Returning { sql: text, params } => out.push((text.clone(), params.clone())),
+                .Exec { sql: text, params } => out.push((text.clone(), params.clone())),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the cap follows the insert on SQLite" {
+    assert capped_calls(.Sqlite).get_cloned(1).map { move c => c.0 } == .Some("DELETE FROM vein_cable_messages WHERE topic = ? AND id <= (SELECT id FROM vein_cable_messages WHERE topic = ? ORDER BY id DESC LIMIT 1 OFFSET ?)")
+}
+
+test "the cap follows the insert on PostgreSQL" {
+    assert capped_calls(.Postgres).get_cloned(1).map { move c => c.0 } == .Some("DELETE FROM vein_cable_messages WHERE topic = $1 AND id <= (SELECT id FROM vein_cable_messages WHERE topic = $2 ORDER BY id DESC LIMIT 1 OFFSET $3)")
+}
+
+test "the cap binds the topic twice and keeps 1,000" {
+    assert capped_calls(.Sqlite).get_cloned(1).map { move c => c.1 } == .Some([sql.Val.Text("posts"), sql.Val.Text("posts"), sql.Val.Int(1_000)])
+}
+
+test "a failed cap still stores the message" {
+    provide { std.sys.Clock.Test, sql.Recorder(.Sqlite), std.Log.Null } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(9)] }] })
+        sql.RecorderCtrl.push_exec_err(.Busy)
+        let stored = try store_message("posts", [1], 3)
+        assert stored.ok() == .Some(9)
+    }
+}
