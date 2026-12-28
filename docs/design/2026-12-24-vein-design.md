@@ -677,8 +677,10 @@ comparison.
   secret only (ruling P55).
 - Every output carries a format version prefix so algorithms can change.
 - `Keys.Live` takes a list of secrets: the first signs, all verify. That is key rotation.
-- The rule, stated once: anything that uses a key or a secret, or produces security-relevant
-  randomness, goes through `vein.crypto`. Unkeyed digests (a SHA-256 of a file for an asset
+- The rule, stated once: anything that uses a key or a secret goes through `vein.crypto`.
+  Security-relevant randomness comes from the OS source (`std.sys.Random`); anything keyed goes
+  through `vein.crypto` (wave 4, ruling L-random-seam: six direct `std.sys.Random` draws exist,
+  all from the OS source, and stay where they are this wave). Unkeyed digests (a SHA-256 of a file for an asset
   name or a checksum) may use `std.crypto` or `std.hash` directly. `tools/vein-check` enforces
   the rule by a list of allowed `std.crypto` functions outside `vein.crypto`. Replacing the
   backend later means writing one new layer.
@@ -1427,6 +1429,15 @@ modes (ruling P95):
 - `--published (--vein-rev SHA | --vein-tag TAG)`: the same flow with the default `Git` source on
   GitHub (network). The owner runs it after pushing, at the wave checkpoint; agents record it as
   blocked until then.
+- `--postgres-url URL | --postgres-url-file PATH` (wave 4, WP-3A-b; ruling L-gate8-early): 79
+  steps: the 26 of before (titles byte for byte), 7 SQLite steps (a mailbox, a `rich_text`
+  scaffold, `vein ci`, `vein build`, a relay message posted and the worker run until it is
+  `delivered`, the reset mail sent), and 46 PostgreSQL steps on that server (a full and an API
+  app: migrate, roll back to none and migrate again, seed, `vein ci`, `vein build`, a broadcast
+  through `vein.cable.pg`, the relay, the forms, the clean-up job and the session trim on dated-back
+  rows, `serve --prepare` with and without the database). Without a server the PostgreSQL steps are
+  `blocked`, never `ok`, and the run exits 0; each run creates and drops its own databases
+  (`--keep` keeps them). The URL is held redacted and never echoed.
 
 **Where an app finds Vein (ruling P85).** A generated app names every Vein package as a `.Git`
 dependency on `https://github.com/igbanam/vein.git` at a tag (`v<version>`, the default) or a
@@ -1591,15 +1602,40 @@ exists for free, for service-to-service calls and for tests.
     templates with the template compiler's own tokenizer (ruling W2D-5), so it ends each tag
     where the compiler does and judges directive bodies too. A `//` line inside a multi-line string is
     skipped as a comment. Only the author of the code can write either, against their own check.
-- SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
-  non-literal input are flagged.
+  - Its real boundary (wave 4, ruling L-check-boundary): the sealed type guards what goes through
+    `vein.web.html` and `vein.turbo`, not every reply. A hand-written `http.Response` with a
+    `text/html` body, or a raw `PubSub.publish` of stream markup, needs no flagged item and passes
+    `vein check`; no flag is added this wave. (The mail preview's HTML-part reply is to gain
+    `Content-Security-Policy: sandbox` in the fix wave's part 2, not merged at this writing.)
+  - How lines are read (wave 4, ruling L-scan-dots): trailing `//` comments are stripped (outside
+    strings), runs of white space collapse, the space beside a `.` and before `(` or `:` goes, a
+    line starting with `.` or `{` joins the one before and a line ending with `.` is joined by
+    the next, in Blood files and template code tags alike; a `// vein:trusted <reason>` covers
+    only its own physical line. Blood 0.0.25 has no `use` or `import`, so no alias can hide a path.
+  - The `raw_trusted` allow-list of the yardstick (ruling L-view-raw): the eleven uses in
+    `vein.view` (reviewed in wave 2a and found sound again by the wave 4 audit) stay as they are;
+    they are named in the ledger ("Task 9 audit") and re-checked when `vein.view` changes.
+- SQL only through `sql"..."` and `sql` builders. The sinks each check sees (wave 4, ruling
+  L-sqlraw-scope): `vein check` in an app's non-test files flags `sql.unsafe_raw`, and
+  `sql.frag`, `sql.exec`, `sql.exec_script`, `sql.query_as`, `sql.query_one`, `sql.query_opt`,
+  `sql.Db.exec_script`, `sql.Db.run` (its text argument), a `sql.BatchOp { sql: … }` literal and a
+  builder's `.lit(` whose text is anything but one plain string literal (no `${…}`, no `$name`);
+  `vein_check` flags `sql.unsafe_raw` and a non-literal `sql.frag` in Vein's own tree, whose
+  statements come from named recorded functions by design. The way out is `// vein:trusted
+  <reason>` on the line; Vein's three `sql.frag(JOB_LOCK_CLASS)` lines carry one (a constant).
 - Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.
 - Every parser of untrusted input (parameters, multipart, MIME, cookies, HTML, locale tags,
   ranges) has explicit size limits, a property test and a fuzz test.
 - No indexing (`v[i]`), unchecked arithmetic or `requires` contract on values derived from a
   request. Use the fallible forms. Reviewers check this on every web-facing package.
 - Redirect targets, host headers and proxy headers are validated against configuration.
-- Tool invocations (`ffmpeg`, `pdftoppm`, `$EDITOR`, `blood`) use argument arrays.
+- Tool invocations (`ffmpeg`, `pdftoppm`, `$EDITOR`, `blood`) use argument arrays. What a
+  child's environment holds (`child_environment`; wave 4, ruling L-child-env): media tools get
+  `PATH` only; the developer-tool children (`blood`, `git`, `$EDITOR`, `vein ci` steps) get the
+  developer's environment without any `*_MASTER_KEY`. `vein credentials edit` writes the plain
+  text under `$XDG_RUNTIME_DIR/vein-credentials` (when that folder is private) or
+  `$HOME/.cache/vein-credentials`, made 0700, never in a shared temporary folder (ruling
+  L-cred-parent).
 
 ### 10.2 Data integrity
 
@@ -1686,7 +1722,11 @@ stringly errors, no sentinel values. Errors that cross into HTTP implement `http
 
 Measure first, as upstream requires. Work package WP-43 records baselines with `blood bench`
 for a plain route, a database-backed page, a 50-row index view and a job round trip, and those
-become regression gates. No optimisation lands without a profile.
+become regression gates. No optimisation lands without a profile. As built (wave 4, WP-43d):
+the four are `examples/blog/bench.blood` (`bench_plain_route`, `bench_database_page`,
+`bench_index_of_50`, `bench_job_round_trip`), compared with `--hw` against
+`plans/bench/blog.jsonl`; a baseline belongs to one machine and target, and the instruction,
+heap and copy gates are the ones to rely on (a wall-time-only alert is re-run on an idle machine).
 
 ### 10.8 Keeping up with Blood
 

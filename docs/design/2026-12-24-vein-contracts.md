@@ -328,8 +328,11 @@ namespace vein.crypto
 @derive(Copy)
 pub enum Error { BadSignature, Expired, WrongPurpose, Malformed, WeakSecret }
 
-/// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder must
-/// consume it with `MasterKey.wipe` (ruling P56).
+/// 32 bytes of key material. Not `Show`. Linear through its `Secret` field: a holder consumes it
+/// with `MasterKey.wipe` or moves it into `Keys.Live`, which wipes it as the layer is built
+/// (ruling P56). The ring `Keys.Live` keeps (one 32-byte HKDF extract per key) and the per-call
+/// subkeys are plain bytes for the layer's life, not wiped when it ends (wave 4, WP-43c: a stated
+/// limit). The kernel wipes the master key's hex text once read (L-random-seam).
 pub struct MasterKey { priv bytes: std.crypto.Secret<[u8; 32]> }
 pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { Error }
 pub fn MasterKey.generate() -> MasterKey needs { std.sys.Random }
@@ -508,6 +511,13 @@ line by line with `// vein:trusted <reason>` (H19, H20, design 10.1). Vein's own
   W2D-5). Comments and literal text are not read. A template the tokenizer refuses is a finding,
   since its code cannot be read.
   A line whose first non-blank text is `//` is skipped.
+- Normalisation (wave 4, WP-43c; rulings L-scan-dots and its completion): before matching, each
+  code line loses its trailing `//` comment (outside strings); runs of spaces and tabs become one
+  space; the space next to a `.` and before a `(` or `:` goes; a line whose first byte is then
+  `.` or `{` joins the code line before it (comment and blank lines skipped), and a line ending
+  with `.` is joined by the next. A finding names the first line. A `// vein:trusted <reason>`
+  covers only what lies on its own physical line. The same holds in template code tags. Blood
+  0.0.25 refuses `use` and `import`, so no alias can hide a path.
 - `html.build`, `html.begin` and `with_buffer` match without a following `(` (Blood's
   trailing-closure call has none).
 - A bare `html"` or `html.strict` counts only when the byte before it is not `.`, `"` or an
@@ -583,7 +593,16 @@ namespace vein.dom
 pub enum Error { TooLarge, TooDeep, BadSelector }
 
 @derive(Copy)
-pub struct Limits { pub max_bytes: u64 = 4_194_304, pub max_depth: u64 = 256 }
+pub struct Limits {
+    pub max_bytes: u64 = 4_194_304
+    pub max_depth: u64 = 256
+    /// Nodes (elements, text, comments) and attributes together, the root not counted; an
+    /// element and its attributes are charged before they are kept (wave 4, L-dom-limits,
+    /// L-dom-items). Past it: `TooLarge`.
+    pub max_nodes: u64 = 100_000
+    /// Attributes on one tag, counted as written (wave 4, L-dom-limits). Past it: `TooLarge`.
+    pub max_attributes: u64 = 256
+}
 
 pub struct Document { priv ... }
 @derive(Copy, Eq) pub struct NodeId { priv raw: u32 }
@@ -642,6 +661,18 @@ and `tr` and `caption`. Where text follows text across the start or end of one o
 one `\n` stands between; none before the first text or after the last. A `br` writes one `\n`, in
 place of a block's. Text that is only white space at such a boundary is left out; other white
 space is not collapsed. Apart from white space the result holds what `strip_tags` holds.
+
+Limits and attributes (wave 4, WP-43c; rulings L-dom-limits, L-dom-items, A-11's ruling). A
+document past `max_nodes` (nodes and attributes together) or with a tag past `max_attributes`
+fails `TooLarge`; `sanitize` answers that by writing the input as escaped text, and
+`vein.richtext.write` fails `Markup(TooLarge)`. `sanitize` reads its own first pass with bytes,
+nodes and attributes lifted (that output is bounded by what passed the first read). Measured: a
+4 MiB input dense with attributes peaks at 18.9 MB to parse (refused) and 27.4 MB to sanitise
+(written as text), where it was 181 MB. `sanitize` never keeps the attributes `style`, `srcdoc`,
+`formaction`, `srcset`, `ping`, `form`, `formmethod`, `formtarget`, `formenctype` and
+`formnovalidate`, nor any name starting `on`, whatever a policy lists (the `form*` names would
+attach a stored field or button to the page's own form, or redirect its submission).
+`vein.richtext`'s `held` limits take the smaller of each of the four fields and its default.
 
 These stay Vein's: the parser, tree, selectors, serializer and sanitiser (wave 2d, ruling H9).
 `sanitize` seals the serializer's output with `html.Html.raw_trusted`. Its text and attribute
@@ -1677,6 +1708,17 @@ pub service Delivery.MemoryControl { fn sent() -> Vec<Message>; fn clear() }
 pub fn deliver(move message: Message) needs { Delivery, std.Log } fails { Error }
 ```
 
+Wave 4 (WP-43c; rulings W4-37, L-mail-subject, C's question 6). `deliver`'s `vein.mail.deliver`
+record carries `to_count`, `transport` and `outcome`, no `subject` (a subject is personal data;
+`Delivery.Log`, the development transport, keeps its own `subject` field). `html` stays
+`Option<str>`; `vein check` flags an `html:` field in a `vein.mail.Message { … }` literal (brace on
+the same or the next line), in `let m: vein.mail.Message = .{ … }`, and a `.html =` assignment
+outside `vein.*`, pointing at `with_html`; it does not see a `.{ … }` whose type is only inferred;
+`// vein:trusted <reason>` lets its own physical line through. Queued as a job, a message is its
+JSON, an attachment's bytes up to four bytes each: under `enqueue`'s one-mebibyte payload limit,
+attachments fit up to about 250 KiB in all (a 300 KiB file fails `Encoding`; send large ones with
+`deliver` directly).
+
 ## 18. `vein.job`
 
 ```blood
@@ -1878,7 +1920,11 @@ Recurring: a fire time is pushed at most once across schedulers (the run row is 
 failed push removes it, and the same scheduler's next pass tries that fire time again while it is
 the latest due; a push that failed after committing has an unknown outcome and may run twice). Several worker processes over one database
 are the scaling path (design C23; ruling S4 ran two over one SQLite file with the one-statement
-claim: 1,000 rows, each claimed exactly once).
+claim: 1,000 rows, each claimed exactly once). Generated apps (wave 4, WP-43a-wire) pass
+`ScheduleConfig { failed_retention, runs_retention }` from the settings `jobs.failed_retention_days`
+(30) and `jobs.runs_retention_days` (7), each 1 to 3,650 days, refused at start out of range.
+`outbox_take` reads a row's stored `max_attempts` and concurrency limit clamped to `i32::MAX`, so
+one row holding a larger value no longer stops the relay on PostgreSQL (WP-43c, C-7).
 
 ## 19. `vein.storage`
 
@@ -2051,7 +2097,9 @@ gives up, up to 90 s, so a job calling it must not retry at once (ruling L-sweep
 limit; no tombstone table this wave).
 
 A row elsewhere that refers to the blob through a foreign key makes the delete fail where foreign
-keys are enforced (PostgreSQL; SQLite with `PRAGMA foreign_keys = ON`): `ForeignKeyViolation`, or
+keys are enforced (PostgreSQL, and SQLite: on 0.0.25 `sql.sqlite.Open(path, .{})` and
+`sql.sqlite.Memory` enforce foreign keys and run cascades by default, with no pragma; pinned by
+`pkg/vein/storage/foreign_keys_tests.blood`, ruling L-fk-default): `ForeignKeyViolation`, or
 `Constraint` for an `ON DELETE RESTRICT` key on PostgreSQL 18 and later (ruling 3A-restrict).
 Nothing is deleted then. A key declared `DEFERRABLE INITIALLY DEFERRED` refuses only at the
 commit, after the bytes were removed: the call fails `Database(Transaction)` and the blob's row
@@ -2105,7 +2153,9 @@ or removes a symbolic link, and leaves every other file. It fails nothing.
 **`find(id)`** answers the blob or `.None`. Bytes that no row names (a `store` whose insert and
 byte removal both failed) are found by no sweep: no `Blobs` operation lists keys. Generated full
 apps run `sweep_unattached` nightly with a 24-hour grace period, walking with the cursor, and
-`sweep_disk_tmp` when they store on disk (WP-43a-wire, Task 7b).
+`sweep_disk_tmp` when they store on disk (built by WP-43a-wire, Task 7b: the `StorageSweep` job,
+contracts 22; at most 20 calls of 500, 10,000 candidates a night from the lowest id, no place kept
+between nights, ruling L-walk-limit).
 
 What users may be promised: Vein removes a stored file only when nothing is attached to it or to
 any of its variants, and only once it is older than the grace period counted from when it was
@@ -2360,7 +2410,13 @@ branch, with no `const` alias). The script's form and style are W3-27 (`JsStyle`
 ```blood
 namespace vein.cable
 
-@derive(Copy) pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error) }
+@derive(Copy) pub enum Error { Closed, Backend, TooLarge, Signature(vein.crypto.Error), Refused }   // Refused: wave 4, L-topic-split
+
+// Wave 4 (WP-43c; ruling L-topic-split): the channel side's own topic space.
+pub const CHANNEL_TOPIC_PREFIX: str = "vein.channel:"
+/// Publishes `data` (one JSON object) to the sockets following channel stream `stream`, on the
+/// topic `CHANNEL_TOPIC_PREFIX + stream`: server code's way to reach them.
+pub fn publish_to_channel(stream: str, data: str) needs { PubSub } fails { Error }
 
 pub service PubSub {
     fn publish(topic: str, payload: [u8]) fails { Error }
@@ -2488,10 +2544,44 @@ again for 2 ticks, doubling to 64. Cost: at most 64 polls (with `PubSub.Db`, one
 each) and at most 16 heads per tick in all, plus one poll per catching-up stream; with more
 than 64 listened topics a topic is read every `ceil(topics / 64)` ticks.
 `vein.cable.pg.PubSub` and `vein.cable.redis.PubSub` are the scale path. `SseHub` writes CR, LF
-and CRLF in `data` each as a new `data:` line, so a payload cannot inject a field. The event
-streams and the WebSocket channels share `PubSub`'s one topic namespace (ruling
-shared-namespace): a channel's stream and a page's event stream with the same name see each
-other's messages (sockets skip payloads that are not JSON objects); apps name them apart.
+and CRLF in `data` each as a new `data:` line, so a payload cannot inject a field.
+
+Topics (wave 4, WP-43c; ruling L-topic-split, which REPLACES wave 3's shared-namespace ruling,
+under which a channel's `Broadcast` of client JSON reached Turbo event streams of the same name as
+markup, audit finding A-2). A channel's stream and a Turbo event stream of the same name are
+different topics. The sockets follow, poll and publish the `PubSub` topic `CHANNEL_TOPIC_PREFIX +
+stream` for every `Confirm { stream }` and `Broadcast { stream, data }`; a channel stream is 1 to
+499 bytes (512 less the prefix), and a longer confirm is rejected `refused`. An event stream reads
+the topic of its own name; `answer` refuses (404, as a bad token) a well-signed name that begins
+with the prefix; `vein.turbo.stream_from(name)` writes nothing and `vein.turbo.broadcast(name, …)`
+fails `Refused` for such a name. Names are compared as raw bytes; nothing truncates.
+`publish_to_channel(stream, data)` fails `Refused` for an empty stream or `data` that is not one
+JSON object (64 KiB, depth 32), `TooLarge` past 499 bytes, else `PubSub.publish`'s failures.
+Messages stored under the old shared names are not migrated (trimmed by age); after the upgrade an
+`EventSource` reconnecting with `Last-Event-ID` can still replay channel JSON stored before the
+deploy under a shared name, for up to the retention period (24 hours by default), so an app that
+had a channel and an event stream of one name clears `vein_cable_messages` at deploy or accepts
+that window.
+
+Budget and cap (wave 4, WP-43c; ruling L-cable-budget, audit finding C-1: one signed-in user could
+grow the table by about 5 MiB a second for 24 hours through a relaying channel). Each socket hands
+`receive` at most 64 KiB of message bytes per one-second window (at least `max_message_bytes`),
+beside the 64 messages; a message that would pass it waits in the reader and the socket is not
+read until the window ends (no close, no error; no other socket is stalled). A socket is read
+while its reader holds less than `max(64 KiB, max_message_bytes + 14)` bytes, so a message of
+65,529 to 65,536 bytes no longer stalls its own socket (C's question 8, real, fixed). After each
+insert, `PubSub.Db`, `PubSub.DbWith` and `vein.cable.pg.PubSub` (through `store_message`) delete
+the topic's rows behind its newest 1,000: `DELETE FROM vein_cable_messages WHERE topic = $1 AND id
+<= (SELECT id FROM vein_cable_messages WHERE topic = $2 ORDER BY id DESC LIMIT 1 OFFSET $3)`, 1,000
+bound; it runs on every publish (the 100th-publish counter spans topics). A failed cap is logged
+`Warn` (`op: "cap"`) and the message kept; inside a PostgreSQL transaction it fails the publish.
+`PubSub.Db` on PostgreSQL inside `sql.InTx`: the cap's `DELETE` row-locks a topic's oldest rows
+until commit, so two transactions broadcasting on one topic wait on each other, and two on two
+topics in opposite orders can deadlock (`vein.cable.pg.PubSub` is not affected).
+`vein.cable.redis.PubSub` and `PubSub.Memory` already kept 1,000. A relayed message is stored for
+the retention period; catch-up from `Last-Event-ID` reaches at most a topic's newest 1,000.
+Measured on PostgreSQL 19.0 (`vein-pg cable.`, 10 of 10; 1,150 publishes leave 1,000 rows); not
+run on 15.
 
 `PubSub.Db` (W3-6): table `vein_cable_messages (id <autoincrement key>, topic TEXT NOT NULL,
 payload BYTES NOT NULL, created_at BIGINT NOT NULL)`, index `(topic, id)`; `poll` reads at most
@@ -2578,8 +2668,9 @@ zero is read as zero) is housekeeping by wall time; cursors stay sequence number
 - `vein.cable.redis.Config.retention` (24 h) is the set's `PEXPIRE`, in whole milliseconds, at
   least one. The 1,000-message trim stays and the counters never expire.
 
-Generated apps read `cable.retention_hours` into this `Config` and provide `PubSub.DbWith`
-(WP-43a-wire, Task 7b).
+Generated full apps read `cable.retention_hours` (24, 1 to 87,600) into this `Config` and
+provide `PubSub.DbWith(vein.cable.Config { retention })` on SQLite and `vein.cable.pg.PubSub(
+vein.cable.pg.Config { retention }, cable_pool)` on PostgreSQL (built by WP-43a-wire, Task 7b).
 
 The streams are not a mounted `@derive(http.Api)` service: an `http.App` answers with a buffered
 response and cannot hold a stream open (ruling S4). The WebSocket endpoint (wave 3) uses the
@@ -2612,7 +2703,7 @@ pub struct Incoming { pub socket: u64, pub identity: Option<str>, pub id: str, p
     Unsubscribe { stream: Option<str> },           // likewise
 }
 @derive(Eq, Show) pub enum Outgoing {
-    /// to Subscribe only; the stream is a PubSub topic of 1 to 512 bytes, chosen by the program —
+    /// to Subscribe only; the stream is 1 to 499 bytes (the PubSub topic is CHANNEL_TOPIC_PREFIX + stream, wave 4), chosen by the program —
     /// built only from params the channel has checked, never copied from the client; later
     /// `Message`s and the `Unsubscribe` carry it back (L5)
     Confirm { stream: Option<str> }
@@ -3230,6 +3321,104 @@ Wave 4 (Task 7, WP-43a; rulings W4-37, L-csp-hash, L-hosts-signal).
   `// vein:imports` as optional edits (contracts 23); its notes say only that the module is
   imported on every page.
 
+Wave 4 (Task 7b, WP-43a-wire; rulings W4-41, L-cable-config, L-sweep-continue, L-sweep-lock,
+L-sweep-cursor, L-grace-floor, L-pending-age, L-worker-store, L-job-arm, L-recurring-anchor,
+L-walk-limit, 43aw-*). `vein new` (full apps) writes `app/storage_sweep.blood`: `pub service
+StorageSweeps { fn sweep() }`, and `pub layer StorageSweeps.Live(database: str, grace:
+std.time.Duration): StorageSweeps needs { HostServices, std.Log }` in a SQLite app (it opens
+`sql.sqlite.Open(database, .{})` itself) or `pub layer StorageSweeps.Live(grace:
+std.time.Duration): StorageSweeps needs { HostServices, std.Log, vein.Secrets }` in a PostgreSQL
+app (a pool on `database_url()`, closed after; Task 6b), with `vein.storage.Blobs.Disk("storage")`
+(a comment: an app on another store changes it here and in `serve_site`, and leaves the temporary
+files' sweep out); and `pub fn sweep_storage(grace, root, batch, rounds) needs { sql.Db,
+vein.storage.Blobs, std.sys.Fs, std.sys.Clock, std.Log }`, outside any transaction: the walk
+`vein.storage.sweep_unattached(grace, batch, after)` from `after = 0`, again with `after = last`
+while a call examined a whole `batch`, at most `rounds` calls (`SWEEP_BATCH = 500`,
+`MOST_SWEEP_ROUNDS = 20`: at most 10,000 candidates a night, from the lowest id, no place kept
+between nights); a call that examined fewer than `batch` ends the walk, recording `more` true when
+its `failed` is at least 3 (a stop on three failures in a row), else false; a call that fails ends
+the walk with its error's kind; then `vein.storage.sweep_disk_tmp("storage", grace)`. Each step is
+logged on `<app>.storage` (contracts 24); the job never fails (no immediate retry: the next night
+is the retry, 43aw-never-fails). Stated limit (L-walk-limit): an app holding more than 10,000 files
+by its own references to `vein_blobs` (not through attachments), older than its orphans, reaches no
+orphan until it raises `MOST_SWEEP_ROUNDS` or attaches through `vein.storage`; the record shows
+`kept` near `examined` and `more=true`. Its tests `app/storage_sweep_tests.blood` (old unattached
+removed with its bytes; young and attached kept; a crashed write's `.tmp` removed; the walk past
+failing files, its round cap, `more` after the cap and after a stop on failures; the records'
+fields, none naming a key or file name; the settings' ranges; in a SQLite app the job through
+`StorageSweeps.Live` on a file database; a PostgreSQL app's file says in one comment line that the
+worker's path needs the server). `app/jobs.blood` gains `StorageSweep` and `.StorageSweep =>
+StorageSweeps.sweep(),`; `main.blood` gains `StorageSweeps` in `AppServices` and its layer in the
+app-lifetime provide; `config/recurring.toml` the task `storage_sweep` (`0 4 * * *`, after the
+mailbox's `30 3 * * *`) above `# vein:recurring`.
+
+Every app's `Settings` gains `jobs.failed_retention_days` (30) and `jobs.runs_retention_days` (7),
+each 1 to 3,650 (`MOST_DAYS_KEPT`), given to `vein.job.schedule(tasks, schedule_config(settings))`
+as `vein.job.ScheduleConfig { failed_retention, runs_retention }` (`days_kept`); a full app's also
+`storage.sweep_grace_hours` (24, 2 to 87,600: `LEAST_SWEEP_GRACE_HOURS`, `MOST_HOURS_KEPT`) and
+`cable.retention_hours` (24, 1 to 87,600), read with `hours_kept`. `run` calls
+`retention_issues(settings)` after decoding and refuses to start with `the settings are not valid:
+<key>: from <least> to <most> <unit>` (keys joined with `; `, never a value); a value that is not a
+number is refused by the decode, as before. The cable gets its retention (contracts 20).
+`config/app.toml`'s `[default]` gains a commented retention block, each line at its default with
+its range (full apps: the four keys and `mailbox.retention_days`; `--api` apps: the two jobs'
+keys). `work_jobs` calls `work_beside(settings)` for a queue with its own database (43aw-work-beside:
+written inline, Blood 0.0.25's `blood build` refuses that nested `provide` with `UseUninit` once an
+app has one app-lifetime service more than a new app with a mailer, authentication and a mailbox;
+`plans/upstream.md`).
+
+`vein new --api` ends `config/recurring.toml` with `# vein:recurring` (43aw-api-anchor).
+`authentication(app, version, api_only: true, database)` also writes `app/session_trim.blood`
+(43aw-trim-home): `pub service ExpiredSessions { fn trim() }`, `ExpiredSessions.Live(database: str)`
+(SQLite) or `ExpiredSessions.Live` needing `vein.Secrets` (PostgreSQL), and `pub fn
+trim_sessions(batch: i64, batches: u64) needs { sql.Db, std.sys.Clock, std.Log }`: `DELETE FROM
+sessions WHERE id IN (SELECT id FROM sessions WHERE created_at <= $cutoff ORDER BY id LIMIT
+$batch)`, cutoff `now − TOKEN_SECONDS` (what `bearer_session` refuses), each statement a write of
+its own outside any transaction, until one deletes fewer than `batch`, at most `batches`
+(`TRIM_BATCH = 1_000`, `MOST_TRIM_BATCHES = 100`); logged on `<app>.sessions`; never fails the job;
+its tests; the edits `// vein:jobs` (`SessionTrim`), `// vein:job-arms`, `// vein:services`
+(`ExpiredSessions`), `// vein:layers` and the optional `# vein:recurring` (`session_trim`, `15 4 * *
+*`); the sessions migration indexes `created_at`. A full app's authentication writes no trim (its
+sessions are cookies). `mailbox(...)`'s `sweep_mail` no longer fails: it runs
+`vein.mailbox.expire_pending` (logged `expired`) then `vein.mailbox.sweep`, each caught, a failure
+logged at `Warn` with a fixed kind; `Mailboxes.sweep()` fails only when the database cannot be
+opened. Reserved names: job names `StorageSweep`, `SessionTrim`; type names `StorageSweeps`,
+`Walked`, `ExpiredSessions`, `SweepTestKeys`, `SweepTestBlobs`, `SweepTestStuckBlobs`,
+`SweepTestLines`, `SweepTestLog`, `TrimTestKeys`, `TrimTestLines`, `TrimTestLog`.
+
+Wave 4 (Task 6b, WP-3A-b; rulings L-db-url, rr-park-2, L-gate8-early, L-job-arm, 6b-*). In a
+PostgreSQL app the database URL holds the password: no `Settings` field names `database.url` or
+`queue.database.url`; `main.blood` has `DEFAULT_DATABASE_URL` (`postgres://postgres@localhost/<app>`),
+`database_url() -> std.Redacted<str> needs { vein.Secrets }`, `queue_apart() -> bool`,
+`queue_database_url() -> std.Redacted<str>`, and `describe_reached(e, pool)`; every pool is opened
+with `open_url(<redacted>.expose())`, the URL never a `str`, a log field or `Show`. The worker
+layers take no URL on PostgreSQL (`StorageSweeps.Live(grace)`, `PasswordResetMail`,
+`ExpiredSessions.Live`, `Mailboxes.Live`, each needing `vein.Secrets`). A full PostgreSQL app's
+cable pool is `sql.pg.Pool.open(cable_pool_config(database_url())?)`: one connection and a 5 s
+connect timeout (`CABLE_CONNECT_TIMEOUT_MS`), whatever the URL says (it names `pg.Config`, which
+the manifest reaches through `sql.pg`). `serve --prepare` and `db` say what went wrong on
+PostgreSQL: a missing database ("… does not exist: create it once (createdb, or CREATE DATABASE as
+a user allowed to), then start again"), a refused user or password, an unreachable server, else
+`(SQLSTATE <code>)`. The mailbox's `settled` record writes its state as a word
+(`state=delivered`). SQLite apps are unchanged.
+
+Wave 4 (WP-43c; rulings W4-37, L-sqlraw-scope, L-scan-dots, L-fixed-keys). `vein check`'s step 5
+gains the code rules, read with contracts 5's normalisation (also: a line ending with `.`, or a
+`{` line after a type path, joins): a finding for `sql.unsafe_raw`; for `sql.frag`, `sql.exec`,
+`sql.exec_script`, `sql.query_as`, `sql.query_one`, `sql.query_opt`, `sql.Db.exec_script`,
+`sql.Db.exec` or a builder's `.lit(` given anything but one plain string literal (no `${…}`, no
+`$name`); `sql.Db.run` judged on its third (text) argument; a `sql.BatchOp { … sql: … }` literal
+judged on its `sql:` value; `vein.crypto.Keys.Fixed` outside `*_tests.blood` and the app root's
+`bench.blood`; and a `vein.mail.Message`'s `html` set in a literal or by assignment (contracts 17).
+The way out is `// vein:trusted <reason>` at the end of the physical line that holds the call (not
+for `Keys.Fixed`); accepted lines are listed as `code rules: trusted at …`, with a count. Test files
+are not read by these rules. `tools/vein-check` (`vein_check`) gains `SqlRaw` (`sql.unsafe_raw`, or
+a `sql.frag` of anything but one plain literal, in any non-test `.blood` of the tree, unless the
+line carries a reason) and `MailboxSecureEq` (`vein.mailbox.authorized` compares the user and the
+password through `vein.crypto.secure_eq`, with no `==`, `!=` or `.eq(` on either, no `return`
+after the first comparison, and answers `user_ok && password_ok`); its `KeysFixedOutsideTests`
+exempts a file named exactly `bench.blood` (WP-43d).
+
 Wave 3 (WP-38a, Task 10). The tool's `Command` (private to `veincli`) gains
 `Dev(DevArgs { port: u16 = 3000 })`, `Assets(AssetsCommand { Build, Clean(CleanArgs { keep: u64 = 2 }) })`,
 `Credentials(CredentialsCommand { Show, Edit })` (the tool's own enum, not the app binary's `vein.CredentialsCommand`
@@ -3296,10 +3485,13 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `assets/application.js` | `// vein:imports` | channel (WP-43a, H10): right after `import "vein/upload"`; `generate channel` adds `import "channels/<snake>"`. Written by `vein new` from 0.6.0 (full apps); optional, as above |
 | `app/mailboxes.blood` | `// vein:mailbox-arms` | mailbox (W4-17; Task 5): one arm per mailbox in `route_mail`, above the final `fail .Unrouted`. The file is written by the first `generate mailbox`, not by `vein new` |
 | `main.blood` | `// vein:roots` | mailbox (W4-17, L-relay-root): a process root that wraps `Site.Root` (`MailRelay(web)`), last in `serve_site`'s provide, after the root it wraps. Written by `vein new` from 0.6.0 (full apps); optional, a `skip` line in an older app |
-| `config/recurring.toml` | `# vein:recurring` | mailbox (L-recurring-anchor): the nightly `mailbox_sweep` task; the file's last line from 0.6.0 (full apps); optional |
+| `config/recurring.toml` | `# vein:recurring` | mailbox (L-recurring-anchor): the nightly `mailbox_sweep` task (`30 3 * * *`); authentication in an `--api` app (WP-43a-wire): the nightly `session_trim` task (`15 4 * * *`). The file's last line from 0.6.0, in full and `--api` apps (a full app's file also holds `storage_sweep`, `0 4 * * *`, above it); optional, a `skip` line in an older app |
 
-The two 0.6.0 anchors are optional: an app made before 0.6.0 has neither, so `generate mailbox`
-writes what it can and prints one `skip` line each with the text to add. A second mailbox adds one
+The 0.6.0 anchors are optional: an app made before 0.6.0 has none, so `generate mailbox` and
+`generate authentication` (`--api`) write what they can and print one `skip` line each with the
+text to add. The `// vein:layers` inserts of mailbox, authentication and the session trim differ
+by engine (WP-3A-b, L-db-url): `X.Live(settings.database.clone())` on SQLite; `X.Live` (and
+`PasswordResetMail`) on PostgreSQL, which read the URL through `vein.Secrets`. A second mailbox adds one
 arm at `// vein:mailbox-arms` and no second relay. (W4-17's three `app/site.blood` anchors,
 `// vein:root-routes`, `// vein:root-heads` and `// vein:root-handlers`, were never written:
 L-relay-root replaced them with the one `// vein:roots`, because the relay needs the credential,
@@ -3327,10 +3519,14 @@ know the route).
 | `vein.job.perform` | Info | `job`, `queue`, `id`, `attempt`, `duration_ms`, `outcome` |
 | `vein.job.schedule` | Info | `task`, `fire_at` (RFC 3339), `outcome` (`pushed`, `already pushed`, `key held`, `push failed; run record kept`); `stopping` with `signal` (`SIGINT`, `SIGTERM`; WP-STOP) |
 | `vein.job.work` | Info | `stopping` with `signal` (`SIGINT`, `SIGTERM`), when the worker's loop reads the signal (WP-STOP) |
-| `vein.mail.deliver` | Info | `to_count`, `subject`, `transport`, `outcome` |
+| `vein.mail.deliver` | Info | `to_count`, `transport`, `outcome` (no `subject` from wave 4: ruling L-mail-subject) |
+| `vein.zone` | Warn | `time zone not loaded; using UTC`: `zone` (the name's first 64 bytes, control characters as spaces; wave 4, C-4), `reason` |
+| `<app>.storage` (generated, wave 4, WP-43a-wire) | Info, Warn | `swept` with `op` (`sweep_unattached`: `removed`, `kept`, `failed`, `examined`, `rounds`, `more`; `sweep_disk_tmp`: `removed`, `kept`, `failed`, `examined`), at Warn when any `failed`; Warn `the clean-up of stored files stopped` (`op`, `error`: a fixed kind); Warn `… could not open the database` (`op=sweep`, `error=database`) |
+| `<app>.sessions` (generated `--api` apps with authentication) | Info, Warn | `trimmed` (`op=trim`, `count`, `batches`, `more`); Warn on failure with `error=database` |
+| `<app>.mailbox` (generated) | Info, Warn | `settled` (`op=settle`, `id`, `state` as a word), `received` (`mailbox`, `id`), `swept` (`op=sweep`, `count`, `pending`; Warn when `pending > 0`), `expired` (`op=expire_pending`, `count`; WP-43a-wire); Warn with `error` (a fixed kind) for a failed expiry or sweep, Warn `op=pending` when the stuck count cannot be read; `op=settings key=<key>` for a setting that is not a whole number. Never a key, file name, token, user, message id or address |
 | `vein.cache` | Debug | `op`, `key`, `hit` |
 | `vein.storage` | Info | `op` (wave 3 adds the value `direct_upload`), `key`, `bytes`; `store`, `variant` and `preview` write no record (their seams have no `std.Log`; 31-log); `Files` logs a server-side failure at Warn with `op` (`show`, `redirect`) and `status`. `Previewer.Tools` writes one Debug record, `op: tool`, `tool`, `stderr` (the first 200 bytes, printable ASCII), for a preview tool that exits non-zero or dies by a signal (WP-32). `vein.storage.s3.Blobs` logs `Io` and `Timeout` at Warn with `op` (`put`, `get`, `get_range`, `remove`, `exists`, `url`), `status` (0 without a reply), `code` and `request_id` (S3's, kept only when `[A-Za-z0-9._-]{1,64}`); never a key, URL, header, signature or credential (WP-33) |
-| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
+| `vein.cable` | Debug | `op` (`subscribe`, `publish`, `deliver`; wave 3), `topic`, `count` (one record per topic with messages per tick; `count` = messages); Warn: `op` (`head`, `poll`, `trim`, and from wave 4 `cap`: the per-topic 1,000-row cap failed, L-cable-budget), `topic`; `vein.cable.pg.PubSub` Warn: `op` (`notify`, `listen`), `store: "pg"`, `topic` (≤64 bytes, non-printable bytes `?`; empty for `listen`); `vein.cable.redis.PubSub` Warn: `op` (`publish`, `poll`, `head`), `store: "redis"`, `error` (a fixed kind; never the URL, a key or a payload) |
 | `vein.mailbox` | Info, Warn | Wave 4 (W4-16; built by WP-40): `op`, `id` (the row's id, never the message id), `state`, `bytes`; nothing from the message: no address, subject, message id, header or body. `op` values: `accept` (Info; `id`, `state`, `bytes`), `known` (Info; `id`, `state`, `bytes`), `too_large` and `malformed` (Info; `bytes`), `undone` (Warn; `bytes`), `unknown` (Warn; `bytes`), `purge` (Warn; `id` when a row exists), `refused` (Warn; no other field; written by `note_refused`, ruling L-refused-log). `count` is not a field (ruling L-count): `sweep` and `settle` write no record; `sweep` answers its count to the caller, and the generated sweep job logs it |
 | `vein.i18n.missing` | Warn | `locale`, `key` |
 | `vein.error` | Error | `request_id`, `error`, `route`; `size` for `CookieOverflow` (WP-23b) |
@@ -3412,6 +3608,11 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 
 
 The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
+
+Wave 4 (WP-43c, H12d): the signature baseline (`tools/vein-upstream/baseline.blood`) now reads a
+service operation asked for alone (`fn std.sys.Clock.now() -> u64`, printed without `pub`), so
+the "service operations" rows above can move into the baseline once it is re-recorded (at the
+wave's exit, with the P48 symbols).
 
 ## 27. `vein.template`
 
@@ -3880,9 +4081,12 @@ sql.InTx(tx), vein.job.Queue.Db }`; 204 for `New` and `Known`. The job (`Jobs.In
 (`Unrouted` → `unrouted`) and settles `delivered` after `receive`; a mailbox must be idempotent.
 The worker's `Mailboxes.Live(database)` opens the app's database itself and provides
 `vein.storage.Blobs.Disk("storage")`, with a comment for apps on another store (L-worker-store).
-`Jobs.MailboxSweep` (nightly at 03:30 UTC) runs `sweep` outside a transaction (each message's row
-goes in its own, before its bytes, so a sweep that fails part way keeps what it deleted) and logs
-`count` and the messages `pending` for more than an hour (ruling L-count). The password is 32
+`Jobs.MailboxSweep` (nightly at 03:30 UTC) runs `expire_pending` then `sweep` outside a
+transaction (each message's row goes in its own, before its bytes, so a sweep that fails part way
+keeps what it deleted), each caught and logged (`expired` with its count; `swept` with `count` and
+the messages `pending` for more than an hour, ruling L-count; a failure at `Warn` with a fixed
+kind); the job never fails, the next night is the retry (WP-43a-wire, 43aw-never-fails). On
+PostgreSQL `Mailboxes.Live` takes no URL and reads it through `vein.Secrets` (L-db-url). The password is 32
 random bytes the `vein` tool seals into the credentials; the tool wipes the bytes, their hex text
 and both credentials texts it holds. Messages whose job has died stay `pending` until
 `expire_pending` settles them (L-pending-age; built by Task 8, wired into the nightly job by Task
