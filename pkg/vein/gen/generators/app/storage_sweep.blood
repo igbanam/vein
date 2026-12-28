@@ -43,9 +43,13 @@ namespace __APP__
 /// How many stored files one call of `vein.storage.sweep_unattached` looks at.
 priv const SWEEP_BATCH: u64 = 500
 
-/// The most calls one night makes, so at most 10,000 stored files are looked at a night; the
-/// record says `more=true` when some were left for the next night, which starts again from the
-/// first.
+/// The most calls one night makes, so at most 10,000 stored files are looked at a night, from
+/// the lowest id; the record says `more=true` when some were left for the next night, which
+/// starts again from the first (no place is kept between nights). An app holding more than
+/// 10,000 files by its own references to `vein_blobs` (not through attachments: those are never
+/// candidates), counted `kept`, and older than its orphans reaches no orphan until it raises
+/// this constant or attaches those files through `vein.storage`; the night's record shows it:
+/// `kept` near `examined`, and `more=true`.
 priv const MOST_SWEEP_ROUNDS: u64 = 20
 
 /// Where the app keeps its stored files (`vein.storage.Blobs.Disk`, as in serve_site).
@@ -112,7 +116,10 @@ priv struct Walked {
 /// Calls `vein.storage.sweep_unattached(grace, batch, after)` from `after = 0`, again with
 /// `after` the last file looked at while a call looked at a whole `batch`, for at most `rounds`
 /// calls. A call that stopped on three failures in a row looked at fewer than `batch`, so it ends
-/// the walk; a call that fails ends it too. Nothing is tried again at once.
+/// the walk, with `more` true (its failed count is at least three: later files were never looked
+/// at); a call that fails ends it too. Nothing is tried again at once. Each night starts again
+/// at `after = 0`, so files held past the grace at the lowest ids are looked at every night
+/// before any after them (`MOST_SWEEP_ROUNDS`).
 priv fn walk_unattached(grace: std.time.Duration, batch: u64, rounds: u64) -> Walked
     needs { sql.Db, vein.storage.Blobs, std.sys.Clock }
 {
@@ -133,7 +140,8 @@ priv fn walk_unattached(grace: std.time.Duration, batch: u64, rounds: u64) -> Wa
             examined: total.examined.saturating_add(swept.examined),
         }
         if swept.examined < batch {
-            return Walked { swept: total, rounds: made, more: false, error: .None }
+            // Fewer than a batch: the end of the candidates, or a stop on three failures in a row.
+            return Walked { swept: total, rounds: made, more: swept.failed >= 3, error: .None }
         }
         after = swept.last
     }
@@ -265,6 +273,24 @@ test "a walk stopped by its most rounds says more files may be left" {
         let _ = stored_test_files(5)?
         std.sys.Clock.Test.advance(std.time.seconds(86_401))
         assert walk_unattached(sweep_grace(), 2, 2).more
+    }
+}
+
+test "a walk whose first call stops on three failures in a row says more files may be left" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory, SweepTestStuckBlobs } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(5)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert walk_unattached(sweep_grace(), 5, 5).more
+    }
+}
+
+test "a walk that looked at every file says none is left" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, SweepTestKeys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = stored_test_files(3)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert !walk_unattached(sweep_grace(), 2, 5).more
     }
 }
 
@@ -414,6 +440,15 @@ priv layer SweepTestBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
         let held: bool = stuck.with_mutex { s => s.contains(key) }
         if held { fail .Io }
         vein.storage.Blobs.remove(key)?
+    }
+
+    ..
+}
+
+/// `Blobs` whose every `remove` fails: each candidate counts failed.
+priv layer SweepTestStuckBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    fn remove(key: str) fails { vein.storage.Error } {
+        fail .Io
     }
 
     ..
