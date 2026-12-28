@@ -15,10 +15,52 @@ priv fn storage_sweep_files(app: str, database: Database) -> Vec<File> {
         .Postgresql => "// The worker's path through `StorageSweeps.Live` needs the app's PostgreSQL server: it is proved by running the app.",
     }
     [
-        File { path: "app/storage_sweep.blood", contents: with_app_name(fill_line(STORAGE_SWEEP_TEXT, "__SWEEP_BODY__", sweep_body(database)), app) },
+        File { path: "app/storage_sweep.blood", contents: with_app_name(fill_line(fill_line(STORAGE_SWEEP_TEXT, "__SWEEP_LAYER__", sweep_layer(database)), "__SWEEP_BODY__", sweep_body(database)), app) },
         File { path: "app/storage_sweep_tests.blood", contents: with_app_name(fill_line(STORAGE_SWEEP_TESTS_TEXT, "__WORKER_TEST__", worker), app) },
     ]
 }
+
+/// `StorageSweeps.Live` and `storage_sweep_in` (with `__SWEEP_BODY__` to fill) for the app's
+/// engine: SQLite gives the layer the database file's path; on PostgreSQL the layer reads the
+/// URL itself (`database_url`, `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn sweep_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_SWEEP_LAYER,
+        .Postgresql => POSTGRESQL_SWEEP_LAYER,
+    }
+}
+
+/// `StorageSweeps.Live` in a SQLite app.
+priv const SQLITE_SWEEP_LAYER: str = r#"/// `StorageSweeps` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens the
+/// app's database (`database`, the `database` setting) and its stored files itself, and keeps a
+/// file for `grace` after its upload.
+pub layer StorageSweeps.Live(database: str, grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log } {
+    fn sweep() {
+        storage_sweep_in(database, grace)
+    }
+}
+
+/// Runs the clean-up over the database `database` and the app's stored files; a database that
+/// cannot be opened is logged.
+priv fn storage_sweep_in(database: str, grace: std.time.Duration) needs { HostServices, std.Log } {
+    __SWEEP_BODY__
+}"#
+
+/// `StorageSweeps.Live` in a PostgreSQL app.
+priv const POSTGRESQL_SWEEP_LAYER: str = r#"/// `StorageSweeps` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens the
+/// app's database (its URL from `database_url`, which holds the password and stays redacted) and
+/// its stored files itself, and keeps a file for `grace` after its upload.
+pub layer StorageSweeps.Live(grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log, vein.Secrets } {
+    fn sweep() {
+        storage_sweep_in(database_url(), grace)
+    }
+}
+
+/// Runs the clean-up over the database at `database` and the app's stored files; a database that
+/// cannot be opened is logged.
+priv fn storage_sweep_in(database: std.Redacted<str>, grace: std.time.Duration) needs { HostServices, std.Log } {
+    __SWEEP_BODY__
+}"#
 
 /// The body of `storage_sweep_in` for the app's engine (ruling L-worker-store): SQLite opens the
 /// file the `database` setting names, PostgreSQL a pool on its URL, closed after; both provide the
@@ -29,7 +71,7 @@ priv fn sweep_body(database: Database) -> str {
     let unopened = "std.Log.log(.Warn, \"__APP__.storage\", \"the clean-up of stored files could not open the database\", [.Str(\"op\", \"sweep\"), .Str(\"error\", \"database\")])"
     match database {
         .Sqlite => "${store}let done = try {\n    provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }\n}\nif done is .Err(_) {\n    $unopened\n}",
-        .Postgresql => "let pool = sql.pg.Pool.open_url(database) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\n${store}provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }",
+        .Postgresql => "let pool = sql.pg.Pool.open_url(database.expose()) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\n${store}provide { sql.pg.Pooled(pool), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }",
     }
 }
 
@@ -64,20 +106,7 @@ pub service StorageSweeps {
     fn sweep()
 }
 
-/// `StorageSweeps` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens the
-/// app's database (`database`, the `database` setting) and its stored files itself, and keeps a
-/// file for `grace` after its upload.
-pub layer StorageSweeps.Live(database: str, grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log } {
-    fn sweep() {
-        storage_sweep_in(database, grace)
-    }
-}
-
-/// Runs the clean-up over the database `database` and the app's stored files; a database that
-/// cannot be opened is logged.
-priv fn storage_sweep_in(database: str, grace: std.time.Duration) needs { HostServices, std.Log } {
-    __SWEEP_BODY__
-}
+__SWEEP_LAYER__
 
 /// One night's clean-up on the database and the store provided, outside any transaction (each
 /// file goes in a transaction of its own, with its bytes): the files nothing is attached to,

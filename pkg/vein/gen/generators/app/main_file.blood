@@ -28,7 +28,8 @@ priv fn main_text(app: str, database: Database) -> str {
     text = fill_line(text, "__RETENTION_CHECKS__", FULL_RETENTION_CHECKS)
     text = fill_line(text, "__HOURS_FN__", HOURS_FN_TEXT)
     text = fill_line(text, "__APP_SERVICES__", "StorageSweeps,")
-    text = fill_line(text, "__APP_LAYERS__", FULL_APP_LAYERS)
+    text = fill_line(text, "__APP_LAYERS__", full_app_layers(database))
+    text = fill_line(text, "__CABLE_FNS__", cable_fns(database))
     with_database(text, app, database)
 }
 
@@ -72,21 +73,55 @@ priv fn hours_kept(n: u64) -> std.time.Duration {
     std.time.seconds(std.num.min(n, MOST_HOURS_KEPT).to_i64() * 3_600)
 }"#
 
-/// The app-lifetime layers `vein new` gives a full app, before `// vein:layers`.
-priv const FULL_APP_LAYERS: str = r#"// The nightly clean-up of stored files (app/storage_sweep.blood).
-StorageSweeps.Live(settings.database.clone(), hours_kept(settings.sweep_grace_hours)),"#
+/// The app-lifetime layers `vein new` gives a full app on `database`, before `// vein:layers`: on
+/// PostgreSQL the sweep reads the database's URL itself (`database_url`, ruling L-db-url).
+priv fn full_app_layers(database: Database) -> str {
+    let comment = "// The nightly clean-up of stored files (app/storage_sweep.blood).\n"
+    match database {
+        .Sqlite => "${comment}StorageSweeps.Live(settings.database.clone(), hours_kept(settings.sweep_grace_hours)),",
+        .Postgresql => "${comment}StorageSweeps.Live(hours_kept(settings.sweep_grace_hours)),",
+    }
+}
+
+/// The functions only a full PostgreSQL app has: the cable's own pool (ruling rr-park-2).
+priv fn cable_fns(database: Database) -> str {
+    match database {
+        .Sqlite => "",
+        .Postgresql => CABLE_POOL_TEXT,
+    }
+}
+
+/// The cable's own pool in a full PostgreSQL app (ruling rr-park-2).
+priv const CABLE_POOL_TEXT: str = r#"
+/// How long the cable's own pool waits for a connection to the database: 5 seconds.
+priv const CABLE_CONNECT_TIMEOUT_MS: u64 = 5_000
+
+/// The cable's own pool (ruling rr-park-2): one connection, which `vein.cable.pg.PubSub` holds to
+/// LISTEN on, and a connect that gives up after `CABLE_CONNECT_TIMEOUT_MS`, so a database that
+/// cannot be reached holds the server tick that long at most, once per back-off window. `url` is
+/// exposed only to be parsed; a URL that does not parse is `Usage`.
+priv fn cable_pool_config(url: std.Redacted<str>) -> sql.pg.PoolConfig fails { sql.Error } {
+    let config = pg.Config.from_url(url.expose()) catch {
+        _ => fail .Usage,
+    }
+    config.connect_timeout_ms = CABLE_CONNECT_TIMEOUT_MS
+    sql.pg.PoolConfig { pg: config, max_size: 1 }
+}"#
 
 /// `text` (a `MAIN_TEXT` whose variant tokens are filled) with the database tokens filled and the
 /// app's name in place.
 priv fn with_database(text: str, app: str, database: Database) -> str {
     let out = fill_line(text, "__DB_SETTING__", db_setting(database))
     out = fill_line(out, "__QUEUE_DB_SETTING__", queue_db_setting(database))
+    out = fill_line(out, "__QUEUE_DB_FN__", queue_db_fn(database))
+    out = out.replace("__QUEUE_SHARED__", queue_shared(database))
     out = fill_line(out, "__QUEUE_OPEN__", queue_open(database))
     out = out.replace("__QUEUE_LAYER__", queue_layer(database))
     out = fill_line(out, "__DB_FOLDER__", db_folder(database))
     out = out.replace("__PREPARE_DOC__", prepare_doc(database))
     out = fill_line(out, "__DB_OPEN__", db_open(database))
     out = out.replace("__DB_LAYER__", db_layer(database))
+    out = out.replace("__RECORD_WHY__", record_why(database))
     out = out.replace("__DB_NEEDS__", db_needs(database))
     out = out.replace("__SEED_NEEDS__", seed_needs(database))
     out = out.replace("__DB_EXTRA__", db_extra_needs(database))
@@ -100,7 +135,7 @@ priv fn with_database(text: str, app: str, database: Database) -> str {
 priv fn cable_open(database: Database) -> str {
     match database {
         .Sqlite => "",
-        .Postgresql => "// The cable's own pool: vein.cable.pg.PubSub holds one connection of it to LISTEN on.\nlet cable_pool = sql.pg.Pool.open_url(settings.database)?\ndefer sql.pg.Pool.close(move cable_pool)",
+        .Postgresql => "// The cable's own pool: vein.cable.pg.PubSub holds its one connection to LISTEN on.\nlet cable_pool = sql.pg.Pool.open(cable_pool_config(database_url())?)?\ndefer sql.pg.Pool.close(move cable_pool)",
     }
 }
 
@@ -125,30 +160,97 @@ priv fn db_created(database: Database) -> str {
     }
 }
 
-/// The `Settings` field naming the database: a file for SQLite, a URL for PostgreSQL (set it in
-/// the credentials or `<APP>_DATABASE__URL`).
+/// The `Settings` field naming the database: a file for SQLite. A PostgreSQL URL holds the
+/// password, so it is no setting field: it is read through `vein.Secrets` (`database_url`, ruling
+/// L-db-url; set it in the credentials or `<APP>_DATABASE__URL`).
 priv fn db_setting(database: Database) -> str {
     match database {
         .Sqlite => "@config.Config(key: \"database.path\")\npub database: str = \"db/__APP__.db\"",
-        .Postgresql => "@config.Config(key: \"database.url\")\npub database: str = \"postgres://postgres@localhost/__APP__\"",
+        .Postgresql => "// The database's URL (database.url) and the queue's (queue.database.url) hold a password:\n// they are read through vein.Secrets and kept redacted (database_url, queue_database_url).",
     }
 }
 
 /// The `Settings` field naming the queue's own database (design 9.10), empty by default: the
-/// app's database holds the queue.
+/// app's database holds the queue. None for PostgreSQL (`db_setting`).
 priv fn queue_db_setting(database: Database) -> str {
     match database {
-        .Sqlite => "@config.Config(key: \"queue.database.path\")\npub queue_database: str = \"\"",
-        .Postgresql => "@config.Config(key: \"queue.database.url\")\npub queue_database: str = \"\"",
+        .Sqlite => "/// The queue's own database, when it is not the app's (empty: the app's database holds the\n/// queue). Jobs enqueued with `Queue.Outbox` reach it through `jobs relay` (design 9.10).\n@config.Config(key: \"queue.database.path\")\npub queue_database: str = \"\"",
+        .Postgresql => "",
+    }
+}
+
+/// The function naming the queue's database: for SQLite its file (`queue_database`); for
+/// PostgreSQL the app's URL and the queue's, each read through `vein.Secrets` as a
+/// `std.Redacted<str>` (`database_url`, `queue_apart`, `queue_database_url`; ruling L-db-url).
+priv fn queue_db_fn(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_QUEUE_DB_FN,
+        .Postgresql => POSTGRESQL_URL_FNS,
+    }
+}
+
+/// `queue_database` in a SQLite app.
+priv const SQLITE_QUEUE_DB_FN: str = r#"/// The queue's database: `queue.database` when it is set, else the app's own (design 9.10).
+priv fn queue_database(settings: Settings) -> str {
+    if settings.queue_database.is_empty() { settings.database.clone() } else { settings.queue_database.clone() }
+}"#
+
+/// The database URLs of a PostgreSQL app (ruling L-db-url).
+priv const POSTGRESQL_URL_FNS: str = r#"/// The app's database when `database.url` is not set: the local server's.
+priv const DEFAULT_DATABASE_URL: str = "postgres://postgres@localhost/__APP__"
+
+/// The app's database URL: `database.url` (set it in the credentials or __PREFIX__DATABASE__URL),
+/// else `DEFAULT_DATABASE_URL`. It holds the password, so it is read through `vein.Secrets` and
+/// stays redacted until a pool is opened with it.
+priv fn database_url() -> std.Redacted<str> needs { vein.Secrets } {
+    match vein.Secrets.get("database.url") {
+        .Some(url) => url,
+        .None => std.Redacted.new(DEFAULT_DATABASE_URL.clone()),
+    }
+}
+
+/// Whether the queue has a database of its own: `queue.database.url` is set and not empty.
+priv fn queue_apart() -> bool needs { vein.Secrets } {
+    if vein.Secrets.get("queue.database.url") is .Some(url) { !url.expose().is_empty() } else { false }
+}
+
+/// The queue's database URL: `queue.database.url` when it is set, else the app's (design 9.10).
+/// Redacted, as `database_url`.
+priv fn queue_database_url() -> std.Redacted<str> needs { vein.Secrets } {
+    if queue_apart() {
+        if vein.Secrets.get("queue.database.url") is .Some(url) { return url }
+    }
+    database_url()
+}
+
+/// Why a command could not use the PostgreSQL database, in words a user can act on: the server's
+/// reason when it is one the user fixes (the database does not exist; the user or the password
+/// was refused), the server that could not be reached, else `describe_record(e)` with the
+/// server's SQLSTATE when it gave one. Never the URL, which holds the password.
+priv fn describe_reached(e: vein.record.Error, pool: sql.pg.Pool) -> str {
+    if sql.pg.Pool.last_server_error(pool) is .Some(server) {
+        if server.code == "3D000" { return "the database database.url names does not exist: create it once (createdb, or CREATE DATABASE as a user allowed to), then start again" }
+        if server.code == "28P01" || server.code == "28000" { return "the server refused the user or the password database.url gives" }
+        return "${describe_record(e)} (SQLSTATE ${shown(server.code, 8)})"
+    }
+    if e is .Database(.Connection) { return "cannot reach the PostgreSQL server database.url names: is it running, and are its host and port right?" }
+    describe_record(e)
+}"#
+
+/// Whether the queue is in the app's database, as Blood text.
+priv fn queue_shared(database: Database) -> str {
+    match database {
+        .Sqlite => "settings.queue_database.is_empty()",
+        .Postgresql => "!queue_apart()",
     }
 }
 
 /// What opens the queue's database before its layer: its name (`queue`), and for PostgreSQL its
-/// pool (`queue_pool`).
+/// pool (`queue_pool`) on the redacted URL.
 priv fn queue_open(database: Database) -> str {
     match database {
         .Sqlite => "let queue = queue_database(settings)",
-        .Postgresql => "let queue = queue_database(settings)\nlet queue_pool = sql.pg.Pool.open_url(queue)?\ndefer sql.pg.Pool.close(move queue_pool)",
+        .Postgresql => "let queue_pool = sql.pg.Pool.open_url(queue_database_url().expose())?\ndefer sql.pg.Pool.close(move queue_pool)",
     }
 }
 
@@ -181,7 +283,16 @@ priv fn prepare_doc(database: Database) -> str {
 priv fn db_open(database: Database) -> str {
     match database {
         .Sqlite => "",
-        .Postgresql => "let pool = sql.pg.Pool.open_url(settings.database)?\ndefer sql.pg.Pool.close(move pool)",
+        .Postgresql => "let pool = sql.pg.Pool.open_url(database_url().expose())?\ndefer sql.pg.Pool.close(move pool)",
+    }
+}
+
+/// Why a migration or a seed failed, as Blood text over the failure `e`: on PostgreSQL in words
+/// the user can act on (`describe_reached`, which reads the server's reason from the pool).
+priv fn record_why(database: Database) -> str {
+    match database {
+        .Sqlite => "describe_record(e)",
+        .Postgresql => "describe_reached(e, pool)",
     }
 }
 
@@ -197,7 +308,7 @@ priv fn db_layer(database: Database) -> str {
 priv fn db_needs(database: Database) -> str {
     match database {
         .Sqlite => "std.sys.Fs, std.sys.Clock",
-        .Postgresql => "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots",
+        .Postgresql => "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, vein.Secrets",
     }
 }
 
@@ -264,11 +375,12 @@ priv fn fill_line(text: str, token: str, lines: str) -> str {
 /// `main.blood`, with `__APP__`, `__PREFIX__`, the database tokens (`__DB_SETTING__`,
 /// `__DB_OPEN__`, `__DB_LAYER__`, `__DB_NEEDS__`, `__SEED_NEEDS__`, `__DB_EXTRA__`,
 /// `__DB_CREATED__`,
-/// `__QUEUE_DB_SETTING__`, `__QUEUE_OPEN__`, `__QUEUE_LAYER__`, `__DB_FOLDER__`,
-/// `__PREPARE_DOC__`) and the tokens a full and an
+/// `__QUEUE_DB_SETTING__`, `__QUEUE_DB_FN__`, `__QUEUE_SHARED__`, `__QUEUE_OPEN__`,
+/// `__QUEUE_LAYER__`, `__DB_FOLDER__`, `__PREPARE_DOC__`) and the tokens a full and an
 /// API-only app fill differently (`__SETTINGS_API__`, `__WEB_API__`, `__SERVE_DOC__`,
 /// `__SERVE_SITE__`, `__SITE_DOC__`, `__SITE_PARAM__`, `__SITE_NEEDS__`, `__SITE_ARGS__`,
-/// `__SERVE_TICK__`, `__CABLE_OPEN__`, `__LIVE_LAYERS__`, `__ROOT_LAYERS__`, `__HUB_CATCH__`,
+/// `__SERVE_TICK__`, `__CABLE_OPEN__`, `__CABLE_FNS__`, `__LIVE_LAYERS__`, `__ROOT_LAYERS__`,
+/// `__HUB_CATCH__`,
 /// `__DESCRIBE_ASSETS__`, and the retention tokens `without_full_retention` names)
 /// still in it.
 priv const MAIN_TEXT: str = r#"// The process entry: the admin commands every Vein app answers (design 9.1). `__APP__ serve`,
@@ -315,8 +427,6 @@ pub struct Settings {
     @config.Config(key: "server.workers")
     pub workers: u64 = 1
     __DB_SETTING__
-    /// The queue's own database, when it is not the app's (empty: the app's database holds the
-    /// queue). Jobs enqueued with `Queue.Outbox` reach it through `jobs relay` (design 9.10).
     __QUEUE_DB_SETTING__
     @config.Config(key: "web.force_tls")
     pub force_tls: bool = false
@@ -579,7 +689,7 @@ priv fn prepare(settings: Settings) -> u8 needs { __DB_NEEDS__, std.sys.Stdio, s
         __DB_OPEN__
         provide { __DB_LAYER__ } {
             let applied = vein.record.migrate(migrations()) catch {
-                e => return failed("serve --prepare cannot migrate", describe_record(e)),
+                e => return failed("serve --prepare cannot migrate", __RECORD_WHY__),
             }
             std.Log.log(.Info, NAME, "prepared", [.Uint("migrations", applied)])
         }
@@ -602,7 +712,7 @@ priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> 
         __DB_OPEN__
         provide { __DB_LAYER__ } {
             let done = run_database(command) catch {
-                e => return failed("the database command failed", describe_record(e)),
+                e => return failed("the database command failed", __RECORD_WHY__),
             }
             if done.1 { say(done.0) } else { failed("db check", done.0) }
         }
@@ -619,7 +729,7 @@ priv fn seed_database(reset: bool, settings: Settings) -> u8 needs { __DB_NEEDS_
         let ring = key_ring() catch { e => return failed("cannot read the keys", describe_vein(e)) }
         provide { vein.crypto.Keys.Live(move ring), __DB_LAYER__ } {
             let done = run_seeds(reset) catch {
-                e => return failed("the database command failed", describe_record(e)),
+                e => return failed("the database command failed", __RECORD_WHY__),
             }
             say(done.0)
         }
@@ -667,10 +777,8 @@ priv fn counted(n: u64, what: str) -> str {
     "$n $noun $what"
 }
 
-/// The queue's database: `queue.database` when it is set, else the app's own (design 9.10).
-priv fn queue_database(settings: Settings) -> str {
-    if settings.queue_database.is_empty() { settings.database.clone() } else { settings.queue_database.clone() }
-}
+__QUEUE_DB_FN__
+__CABLE_FNS__
 
 /// `jobs work`: runs jobs until `SIGTERM` or `SIGINT`. The queue is `Queue.Db` over the queue's
 /// database; the jobs see the app's database (the same one unless `queue.database` is set).
@@ -689,7 +797,7 @@ priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
         let opened = try {
             __QUEUE_OPEN__
             provide { __QUEUE_LAYER__, vein.job.Queue.Db } {
-                if settings.queue_database.is_empty() {
+                if __QUEUE_SHARED__ {
                     try vein.job.work(vein.job.WorkerConfig {}, run_job)
                 } else {
                     // The queue stays bound to its own database; the jobs see the app's (S13).
@@ -812,7 +920,7 @@ priv fn schedule_jobs(tasks: Vec<vein.job.Recurring>, env: vein.Env, settings: S
 priv fn relay_jobs(env: vein.Env, settings: Settings) -> u8
     needs { __DB_NEEDS__, std.sys.Signals, std.sys.Stdio, std.Log }
 {
-    if settings.queue_database.is_empty() {
+    if __QUEUE_SHARED__ {
         return failed("jobs relay has nowhere to move jobs", "queue.database is not set, so the queue is in the app's database: enqueue with enqueue_in, inside the transaction")
     }
     let watcher = std.sys.Signals.open([.Term, .Int]) catch {

@@ -49,6 +49,42 @@ priv fn authentication_plan(app: str, version: i64, api_only: bool, database: Da
 /// The note every authentication plan prints about the sign-in limit it does not have.
 priv const NO_ACCOUNT_LIMIT_NOTE: str = "there is no per-account sign-in limit, by design: one would let anyone lock a user out by failing as them; the limit is per client address, so list your proxy in web.trusted_proxies, and add a second factor or a challenge where you need more"
 
+/// `PasswordResetMail` and the head of `send_with_database` for the app's engine: SQLite gives the
+/// layer the database file's path; on PostgreSQL the layer reads the URL itself (`database_url`,
+/// `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn reset_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_RESET_LAYER,
+        .Postgresql => POSTGRESQL_RESET_LAYER,
+    }
+}
+
+/// `PasswordResetMail` in a SQLite app.
+priv const SQLITE_RESET_LAYER: str = r#"/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
+/// the app's database (`database`, the `database` setting) and its keys (`key_ring`, as `serve`
+/// does), then `send_reset_mail`.
+pub layer PasswordResetMail(database: str): PasswordResets needs { HostServices, std.Log, vein.mail.Delivery } {
+    fn send(email: str) fails { vein.job.Error } {
+        send_with_database(email, database)?
+    }
+}
+
+/// `send_reset_mail` over the database `database` and the app's keys.
+priv fn send_with_database(email: str, database: str) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {"#
+
+/// `PasswordResetMail` in a PostgreSQL app.
+priv const POSTGRESQL_RESET_LAYER: str = r#"/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
+/// the app's database (its URL from `database_url`, which holds the password and stays redacted)
+/// and its keys (`key_ring`, as `serve` does), then `send_reset_mail`.
+pub layer PasswordResetMail: PasswordResets needs { HostServices, std.Log, vein.mail.Delivery, vein.Secrets } {
+    fn send(email: str) fails { vein.job.Error } {
+        send_with_database(email, database_url())?
+    }
+}
+
+/// `send_reset_mail` over the database at `database` and the app's keys.
+priv fn send_with_database(email: str, database: std.Redacted<str>) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {"#
+
 /// The body of the reset job's `send_with_database` for the app's engine: the keys are moved
 /// into `Keys.Live` first (a key ring must be consumed on every path), then SQLite opens the file
 /// the `database` setting names (an open that fails is `Database`), or PostgreSQL uses a pool
@@ -57,7 +93,7 @@ priv fn reset_db_body(database: Database) -> str {
     let ring = "    let ring = key_ring() catch {\n        _ => fail vein.job.Error.Failed { message: \"the reset mail was not sent: the keys could not be read\" },\n    }\n"
     match database {
         .Sqlite => "${ring}    let sent = try {\n        provide { vein.crypto.Keys.Live(move ring), sql.sqlite.Open(database, .{}) } { try send_reset_mail(email) }\n    }\n    match sent {\n        .Ok(.Ok(_)) => {},\n        .Ok(.Err(e)) => fail e,\n        .Err(e) => fail vein.job.Error.Database(e),\n    }\n",
-        .Postgresql => "    let pool = sql.pg.Pool.open_url(database) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${ring}    provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) } { send_reset_mail(email)? }\n",
+        .Postgresql => "    let pool = sql.pg.Pool.open_url(database.expose()) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${ring}    provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) } { send_reset_mail(email)? }\n",
     }
 }
 
@@ -87,7 +123,7 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
         users_migration_file(app, version),
         File { path: "app/controllers/authentication.blood", contents: with_auth_names("$FULL_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$FULL_AUTHENTICATION_TAIL_TEXT", app, version) },
         File { path: "app/controllers/sessions.blood", contents: with_auth_names(FULL_SESSIONS_TEXT, app, version) },
-        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT.replace("__RESET_DB_BODY__", reset_db_body(database)), app, version) },
+        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT.replace("__RESET_LAYER__", reset_layer(database)).replace("__RESET_DB_BODY__", reset_db_body(database)), app, version) },
         File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$FULL_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$FULL_TESTS_TEXT", app, version) },
         File { path: "app/views/sessions/new.html.vein", contents: with_auth_names(SESSIONS_NEW_VIEW, app, version) },
         File { path: "app/views/passwords/new.html.vein", contents: with_auth_names(PASSWORDS_NEW_VIEW, app, version) },
@@ -102,7 +138,11 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A password-reset mail to send for `email`, if a user has it (`PasswordResets`).\nPasswordReset { email: str }\n" })
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".PasswordReset { email } => PasswordResets.send(email)?,\n" })
     edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "PasswordResets,\n" })
-    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Password resets: the worker mints each link when it sends the mail.\nPasswordResetMail(settings.database.clone()),\n" })
+    let reset_mail = match database {
+        .Sqlite => "PasswordResetMail(settings.database.clone()),\n",
+        .Postgresql => "PasswordResetMail,\n",
+    }
+    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Password resets: the worker mints each link when it sends the mail.\n$reset_mail" })
     edits.push(migrations_edit(version))
     edits.push(models_edit("User"))
     edits.push(Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" })
@@ -135,7 +175,7 @@ priv fn api_authentication_plan(app: str, version: i64, database: Database) -> P
         Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" },
     ]
     for e in move site_edits("session", "Sessions", "/session") { edits.push(move e) }
-    for e in move session_trim_edits() { edits.push(move e) }
+    for e in move session_trim_edits(database) { edits.push(move e) }
     let files: Vec<File> = [
         File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
         File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
@@ -734,17 +774,7 @@ pub service PasswordResets {
     fn send(email: str) fails { vein.job.Error }
 }
 
-/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
-/// the app's database (`database`, the `database` setting) and its keys (`key_ring`, as `serve`
-/// does), then `send_reset_mail`.
-pub layer PasswordResetMail(database: str): PasswordResets needs { HostServices, std.Log, vein.mail.Delivery } {
-    fn send(email: str) fails { vein.job.Error } {
-        send_with_database(email, database)?
-    }
-}
-
-/// `send_reset_mail` over the database `database` and the app's keys.
-priv fn send_with_database(email: str, database: str) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {
+__RESET_LAYER__
 __RESET_DB_BODY__}
 
 /// The reset mail for the user whose address is `email`, delivered now; nothing for an address

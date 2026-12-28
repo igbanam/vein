@@ -14,26 +14,71 @@ priv fn session_trim_files(app: str, database: Database) -> Vec<File> {
         .Postgresql => "// The worker's path through `ExpiredSessions.Live` needs the app's PostgreSQL server: it is proved by running the app.",
     }
     [
-        File { path: "app/session_trim.blood", contents: with_app_name(fill_line(SESSION_TRIM_TEXT, "__TRIM_BODY__", trim_body(database)), app) },
+        File { path: "app/session_trim.blood", contents: with_app_name(fill_line(fill_line(SESSION_TRIM_TEXT, "__TRIM_LAYER__", trim_layer(database)), "__TRIM_BODY__", trim_body(database)), app) },
         File { path: "app/session_trim_tests.blood", contents: with_app_name(fill_line(SESSION_TRIM_TESTS_TEXT, "__WORKER_TEST__", worker), app) },
     ]
 }
 
-/// The edits that wire the trim into the `--api` app: its job and arm in `app/jobs.blood`, its
-/// service and layer in `main.blood`, and its nightly task at `# vein:recurring`, which an app
-/// made before 0.6.0 does not have (optional: the tool prints a `skip` line with the task).
-priv fn session_trim_edits() -> Vec<Edit> {
+/// The edits that wire the trim into the `--api` app on `database`: its job and arm in
+/// `app/jobs.blood`, its service and layer in `main.blood` (given the database file's path on
+/// SQLite; on PostgreSQL the layer reads the URL itself, ruling L-db-url), and its nightly task at
+/// `# vein:recurring`, which an app made before 0.6.0 does not have (optional: the tool prints a
+/// `skip` line with the task).
+priv fn session_trim_edits(database: Database) -> Vec<Edit> {
+    let layer = match database {
+        .Sqlite => "ExpiredSessions.Live(settings.database.clone()),\n",
+        .Postgresql => "ExpiredSessions.Live,\n",
+    }
     [
         Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// The nightly trim of expired sessions (`ExpiredSessions`, app/session_trim.blood).\nSessionTrim\n" },
         Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".SessionTrim => ExpiredSessions.trim(),\n" },
         Edit { path: "main.blood", anchor: "// vein:services", insert: "ExpiredSessions,\n" },
-        Edit { path: "main.blood", anchor: "// vein:layers", insert: "// The nightly trim of expired sessions (app/session_trim.blood).\nExpiredSessions.Live(settings.database.clone()),\n" },
+        Edit { path: "main.blood", anchor: "// vein:layers", insert: "// The nightly trim of expired sessions (app/session_trim.blood).\n$layer" },
         Edit { path: "config/recurring.toml", anchor: "# vein:recurring", insert: "# The nightly trim of expired sessions (app/session_trim.blood).\n[[task]]\nname = \"session_trim\"\ncron = \"15 4 * * *\"\njob = \"SessionTrim\"\n\n", optional: true },
     ]
 }
 
 /// What the `--api` authentication's notes say of the trim.
 priv const SESSION_TRIM_NOTE: str = "`jobs schedule` trims the sessions whose tokens no longer work every night (config/recurring.toml, session_trim); in an app made before 0.6.0 add the task the skip line shows"
+
+/// `ExpiredSessions.Live` and `session_trim_in` (with `__TRIM_BODY__` to fill) for the app's
+/// engine: SQLite gives the layer the database file's path; on PostgreSQL the layer reads the
+/// URL itself (`database_url`, `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn trim_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_TRIM_LAYER,
+        .Postgresql => POSTGRESQL_TRIM_LAYER,
+    }
+}
+
+/// `ExpiredSessions.Live` in a SQLite app.
+priv const SQLITE_TRIM_LAYER: str = r#"/// `ExpiredSessions` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens
+/// the app's database (`database`, the `database` setting) itself.
+pub layer ExpiredSessions.Live(database: str): ExpiredSessions needs { HostServices, std.Log } {
+    fn trim() {
+        session_trim_in(database)
+    }
+}
+
+/// Runs the trim over the database `database`; a database that cannot be opened is logged.
+priv fn session_trim_in(database: str) needs { HostServices, std.Log } {
+    __TRIM_BODY__
+}"#
+
+/// `ExpiredSessions.Live` in a PostgreSQL app.
+priv const POSTGRESQL_TRIM_LAYER: str = r#"/// `ExpiredSessions` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens
+/// the app's database (its URL from `database_url`, which holds the password and stays redacted)
+/// itself.
+pub layer ExpiredSessions.Live: ExpiredSessions needs { HostServices, std.Log, vein.Secrets } {
+    fn trim() {
+        session_trim_in(database_url())
+    }
+}
+
+/// Runs the trim over the database at `database`; a database that cannot be opened is logged.
+priv fn session_trim_in(database: std.Redacted<str>) needs { HostServices, std.Log } {
+    __TRIM_BODY__
+}"#
 
 /// The body of `session_trim_in` for the app's engine (ruling L-worker-store): SQLite opens the
 /// file the `database` setting names, PostgreSQL a pool on its URL, closed after. A database that
@@ -42,7 +87,7 @@ priv fn trim_body(database: Database) -> str {
     let unopened = "std.Log.log(.Warn, \"__APP__.sessions\", \"the trim of expired sessions could not open the database\", [.Str(\"op\", \"trim\"), .Str(\"error\", \"database\")])"
     match database {
         .Sqlite => "let done = try {\n    provide { sql.sqlite.Open(database, .{}) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }\n}\nif done is .Err(_) {\n    $unopened\n}",
-        .Postgresql => "let pool = sql.pg.Pool.open_url(database) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\nprovide { sql.pg.Pooled(pool) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }",
+        .Postgresql => "let pool = sql.pg.Pool.open_url(database.expose()) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\nprovide { sql.pg.Pooled(pool) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }",
     }
 }
 
@@ -67,18 +112,7 @@ pub service ExpiredSessions {
     fn trim()
 }
 
-/// `ExpiredSessions` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens
-/// the app's database (`database`, the `database` setting) itself.
-pub layer ExpiredSessions.Live(database: str): ExpiredSessions needs { HostServices, std.Log } {
-    fn trim() {
-        session_trim_in(database)
-    }
-}
-
-/// Runs the trim over the database `database`; a database that cannot be opened is logged.
-priv fn session_trim_in(database: str) needs { HostServices, std.Log } {
-    __TRIM_BODY__
-}
+__TRIM_LAYER__
 
 /// Deletes the sessions given `TOKEN_SECONDS` or more ago, whose tokens no longer work
 /// (`bearer_session`), oldest first: `batch` a statement, each a write of its own outside any
