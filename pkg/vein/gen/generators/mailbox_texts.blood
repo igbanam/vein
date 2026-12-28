@@ -17,10 +17,14 @@ priv const RELAY_ROUTE: u32 = 0x3A11
 /// `Retry-After: 1` before its body is read.
 priv const MOST_RELAYS_AT_ONCE: u64 = 2
 
-/// How long a message body keeps its slot at most, in nanoseconds (two minutes). The server
-/// gives a request 60 seconds to arrive and tells the root nothing of one that fails mid-body,
-/// so a slot held longer is taken back by the next message.
-priv const RELAY_SLOT_NS: u64 = 120_000_000_000
+/// How long a message body keeps its slot at most, in nanoseconds: twice the time the server
+/// gives a whole request to arrive (`http.Config.idle_ms` of the server settings `vein.web.serve`
+/// binds with, 60 seconds; so two minutes), as the upload slot is. The server tells the root
+/// nothing of a request that fails mid-body, so a slot held longer is taken back by the next
+/// message.
+priv fn relay_slot_ns() -> u64 {
+    http.ServerConfig {}.config.idle_ms.saturating_mul(2_000_000)
+}
 
 /// The largest `mailbox.max_bytes` read: what `vein.storage.store` takes (100 MiB). It is also
 /// the relay route's own body cap, which the server enforces before `MailRelay.check_head` runs:
@@ -224,10 +228,11 @@ priv fn is_message(content_type: Option<str>) -> bool {
     std.text.lower(media) == "message/rfc822"
 }
 
-/// Takes a slot in `held` for the message `meta`: every slot older than `RELAY_SLOT_NS` is
+/// Takes a slot in `held` for the message `meta`: every slot older than `relay_slot_ns()` is
 /// dropped first, then `false` when `MOST_RELAYS_AT_ONCE` remain.
 priv fn took_relay_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> bool {
-    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < RELAY_SLOT_NS }
+    let most = relay_slot_ns()
+    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < most }
     if held.len() >= MOST_RELAYS_AT_ONCE { return false }
     held.push((meta.request_id, meta.start_ns))
     true
@@ -473,6 +478,7 @@ priv fn mailboxes_tests_text(app: str) -> str {
     out.push(relay_test("a message's slot is given back when its reply is sent", usual, "${two}        let head = http.ResponseHead { status: 413 }\n        http.Exchange.on_send(relay_meta(1, 1_000)?.0, mut head)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
     out.push(relay_test("a message's slot is given back when its connection closes", usual, "${two}        http.Exchange.on_close(relay_meta(1, 1_000)?.0, .PeerClosed)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
     out.push(relay_test("a message slot held for two minutes is taken back by the next message", usual, "${two}        assert relay_verdict(3, 1_000 + 120_000_000_000)? is .Proceed\n"))
+    out.push(relay_test("a message slot is held for twice the server's idle time", usual, "        assert relay_slot_ns() == http.ServerConfig {}.config.idle_ms * 2_000_000\n"))
     let small = relay_provide(RelayLayers { secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"1000\")]" })
     out.push(relay_test("a relay head announcing more than a smaller limit is refused with 413", small, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"1001\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
     out.push(relay_test("a relay head announcing the limit goes on past the head", small, "        ready()?\n        let server = http.TestServer.new()?\n        // Taken in whole: a body of a thousand `a`s is no header block, so it is refused with 422.\n        assert server.call(relay_post(\"a\".repeat(1000))).status == 422\n"))
