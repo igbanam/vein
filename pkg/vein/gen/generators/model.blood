@@ -6,8 +6,17 @@ namespace vein.gen
 priv struct ModelSpec {
     app: str
     names: Names
+    /// The fields stored in the model's own table, in the order given.
     fields: Vec<Field>
     version: i64
+    /// The `rich_text` fields, in the order given (W4-25): no column; `vein.richtext` keeps them.
+    texts: Vec<Field> = []
+    /// The app has no views (an `--api` app): its first rich text migration also creates the
+    /// stored files' tables, and its JSON controller gives `vein.richtext.write` a store of its
+    /// own (ruling L-richtext-api).
+    api_only: bool = false
+    /// The app has the rich text table's migration already (ruling L-first-only).
+    rich_text_table: bool = false
 }
 
 /// Checks a model before anything is planned, in this order: the app name (`app_name`), the
@@ -29,6 +38,7 @@ priv fn model_spec(app: str, name: str, fields: [Field], version: i64) -> ModelS
         fail .BadField { text: "" }
     }
     let checked: Vec<Field> = []
+    let texts: Vec<Field> = []
     let columns: Vec<str> = []
     for field in fields {
         let text = field_text(field)
@@ -36,6 +46,14 @@ priv fn model_spec(app: str, name: str, fields: [Field], version: i64) -> ModelS
         if parsed is .Ok(f) {
             if !same_field(f, field) {
                 fail .BadField { text: text.clone() }
+            }
+            if f.kind == "rich_text" {
+                if f.nullable || rich_text_taken_names().contains(f.name) || columns.contains(f.name) {
+                    fail .BadField { text: text.clone() }
+                }
+                columns.push(f.name.clone())
+                texts.push(f)
+                continue
             }
             let _ = kind_row(f)?
             if f.kind == "references" && vein.inflect.singularize(vein.inflect.pluralize(f.name)) != f.name {
@@ -51,7 +69,15 @@ priv fn model_spec(app: str, name: str, fields: [Field], version: i64) -> ModelS
             fail .BadField { text: text.clone() }
         }
     }
-    ModelSpec { app: package, names, fields: checked, version }
+    for t in texts {
+        if columns.contains("${t.name}_html") {
+            fail .BadField { text: field_text(t) }
+        }
+    }
+    if !texts.is_empty() && version == 9_223_372_036_854_775_807 {
+        fail .BadName { name: "$version" }
+    }
+    ModelSpec { app: package, names, fields: checked, version, texts }
 }
 
 /// A migration version the tool may write: above 1, which is the job queue's migration in every
@@ -80,11 +106,22 @@ priv fn model_plan(spec: ModelSpec) -> Plan {
             notes.push("${spec.names.plural}.${column_name(f)} references the ${vein.inflect.pluralize(f.name)} table: a $one cannot be stored until that table exists, and on PostgreSQL this migration's CREATE TABLE fails if the ${vein.inflect.pluralize(f.name)} table's migration comes later")
         }
     }
-    Plan {
-        files: [model_file(spec), create_migration_file(spec)],
-        edits: [migrations_edit(spec.version), models_edit(spec.names.type_name)],
-        notes,
+    let files: Vec<File> = [model_file(spec), create_migration_file(spec)]
+    let edits: Vec<Edit> = [migrations_edit(spec.version), models_edit(spec.names.type_name)]
+    if !spec.texts.is_empty() {
+        if !spec.rich_text_table {
+            files.push(rich_text_migration_file(spec))
+            edits.push(migrations_edit(spec.version + 1))
+            notes.push("run `vein db migrate` to create the rich text table too (vein_rich_texts)")
+        }
+        for f in spec.texts {
+            notes.push("${spec.names.singular}.${f.name} is a rich text: sanitised markup kept in vein_rich_texts (vein.richtext), read with ${spec.names.type_name}.${f.name}(row), written with ${spec.names.type_name}.create_with and patch_with, removed with ${spec.names.type_name}.destroy")
+        }
+        if spec.api_only {
+            notes.push("an API app keeps no file, so no embed is kept in its rich text; the API takes each rich text as markup and answers it as stored and rendered (<field>_html)")
+        }
     }
+    Plan { files, edits, notes }
 }
 
 /// The line `db check` runs for the model `t` (`main.blood`, `// vein:models`): its `created_at`
@@ -122,7 +159,13 @@ priv fn model_text(spec: ModelSpec) -> str {
     out.push("    @sql.Table(sql_type: \"BIGINT\")\n    pub updated_at: vein.record.Time\n}\n\n")
     out.push(draft_text(spec, t, one, named))
     out.push(patch_text(spec, t))
-    out.push(companions_text(t, one, spec.names.singular))
+    let companions = companions_text(t, one, spec.names.singular)
+    if spec.texts.is_empty() {
+        out.push(companions)
+        return out
+    }
+    out.push(companions.replace(plain_destroy_text(t), rich_destroy_text(spec)))
+    out.push(rich_text_companions(spec))
     out
 }
 

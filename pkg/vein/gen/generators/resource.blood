@@ -37,18 +37,35 @@ priv fn json_controller_text(spec: ModelSpec, by: str) -> str {
     let v = spec.names.singular.clone()
     let one = spec.names.singular.replace("_", " ")
     let many = spec.names.plural.replace("_", " ")
+    let rich = !spec.texts.is_empty()
     let out = "// The ${many} controller, written by `vein generate ${by}`: JSON actions only.\nnamespace ${spec.app}\n\n"
-    let derives = "@derive(${copy_mark(spec)}std.Json)"
-    out.push("/// A ${one} as the API answers it. Times are nanoseconds since the epoch.\n${derives}\npub struct ${t}Json {\n    pub id: i64\n")
+    let derives = if rich { "@derive(std.Json)" } else { "@derive(${copy_mark(spec)}std.Json)" }
+    if rich {
+        out.push("/// A ${one} as the API answers it. Times are nanoseconds since the epoch. A rich text field comes\n")
+        out.push("/// twice: as stored (the sanitised markup), and rendered for a page (`<field>_html`).\n${derives}\npub struct ${t}Json {\n    pub id: i64\n")
+    } else {
+        out.push("/// A ${one} as the API answers it. Times are nanoseconds since the epoch.\n${derives}\npub struct ${t}Json {\n    pub id: i64\n")
+    }
     for f in spec.fields {
         let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
         out.push("    pub ${column_name(f)}: ${row.draft_type}\n")
     }
+    for f in spec.texts {
+        out.push("    pub ${f.name}: str\n    pub ${f.name}_html: str\n")
+    }
     out.push("    pub created_at: i64\n    pub updated_at: i64\n}\n\n")
-    out.push("/// The fields a client sends, as a JSON object, to create a ${one} or to replace its fields.\n${derives}\npub struct ${t}Input {\n")
+    if rich {
+        out.push("/// The fields a client sends, as a JSON object, to create a ${one} or to replace its fields. A\n")
+        out.push("/// rich text field is markup, sanitised when it is stored.\n${derives}\npub struct ${t}Input {\n")
+    } else {
+        out.push("/// The fields a client sends, as a JSON object, to create a ${one} or to replace its fields.\n${derives}\npub struct ${t}Input {\n")
+    }
     for f in spec.fields {
         let row = kind_row(f) ?? KindRow { blood_type: "", draft_type: "", column: "" }
         out.push("    pub ${column_name(f)}: ${row.draft_type}\n")
+    }
+    for f in spec.texts {
+        out.push("    pub ${f.name}: str\n")
     }
     out.push("}\n\n")
     out.push("/// The routes under `${spec.names.route}`.\n@derive(http.Api)\npub service ${s} {\n")
@@ -57,38 +74,87 @@ priv fn json_controller_text(spec: ModelSpec, by: str) -> str {
     out.push("    @http.post(path: \"/\")\n    @http.body(_input)\n    fn create(_input: ${t}Input) -> http.Response\n\n")
     out.push("    @http.put(path: \"/{id}\")\n    @http.body(_input)\n    fn update(id: i64, _input: ${t}Input) -> http.Response\n\n")
     out.push("    @http.delete(path: \"/{id}\")\n    fn destroy(id: i64) -> http.Response\n}\n\n")
-    out.push("pub layer ${s}.Live: ${s} needs { sql.Db, std.sys.Clock, std.Log, vein.web.Current } {\n")
+    // A model with rich text: the layer also signs the rendered embeds' paths (`vein.crypto.Keys`),
+    // and in a full app the controller sees the app's store; `<singular>_json` reads the rich text.
+    let needs = if !rich { "sql.Db, std.sys.Clock, std.Log, vein.web.Current" } else if spec.api_only { "sql.Db, std.sys.Clock, std.Log, vein.web.Current, vein.crypto.Keys" } else { "sql.Db, std.sys.Clock, std.Log, vein.web.Current, vein.storage.Blobs, vein.crypto.Keys" }
+    let q = if rich { "?" } else { "" }
+    out.push("pub layer ${s}.Live: ${s} needs { ${needs} } {\n")
     out.push("    fn index() -> http.Response {\n        vein.web.record.reply(try {\n")
     out.push("            let _out: Vec<${t}Json> = []\n")
-    out.push("            for ${v} in ${t}.newest_first().load()? { _out.push(${v}_json(${v})) }\n")
+    out.push("            for ${v} in ${t}.newest_first().load()? { _out.push(${v}_json(${v})${q}) }\n")
     out.push("            http.Response.json(200, _out)\n        })\n    }\n\n")
     out.push("    fn show(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
-    out.push("            http.Response.json(200, ${v}_json(${t}.require(id)?))\n        })\n    }\n\n")
+    out.push("            http.Response.json(200, ${v}_json(${t}.require(id)?)${q})\n        })\n    }\n\n")
     out.push("    fn create(_input: ${t}Input) -> http.Response {\n")
     let draft = draft_of_input(spec, "_input")
     let changes = patch_of(spec, "_input", true)
     out.push("        let _draft = ${draft}\n")
-    out.push("        match try ${t}.create(_draft) {\n")
-    out.push("            .Ok(${v}) => http.Response.json(201, ${v}_json(${v})),\n")
+    if rich { out.push("        let _text = ${rich_text_input(spec)}\n") }
+    out.push(api_store_comment(spec))
+    out.push("        match try ${json_write(spec, "${t}.create_with(_draft, _text)", "${t}.create(_draft)")} {\n")
+    out.push("            .Ok(${v}) => ${json_answer(spec, "201", v)},\n")
     out.push("            .Err(.Invalid(_errors)) => invalid_json(_errors),\n")
     out.push("            .Err(_e) => vein.web.record.reply(.Err(_e)),\n        }\n    }\n\n")
     out.push("    fn update(id: i64, _input: ${t}Input) -> http.Response {\n")
     out.push("        let ${v} = match try ${t}.require(id) {\n")
     out.push("            .Ok(_found) => _found,\n            .Err(_e) => return vein.web.record.reply(.Err(_e)),\n        }\n")
     out.push("        let _changes = ${changes}\n")
-    out.push("        match try ${t}.patch(${v}, _changes) {\n")
-    out.push("            .Ok(_saved) => http.Response.json(200, ${v}_json(_saved)),\n")
+    if rich { out.push("        let _text = ${rich_text_input(spec)}\n") }
+    out.push(api_store_comment(spec))
+    out.push("        match try ${json_write(spec, "${t}.patch_with(${v}, _changes, _text)", "${t}.patch(${v}, _changes)")} {\n")
+    out.push("            .Ok(_saved) => ${json_answer(spec, "200", "_saved")},\n")
     out.push("            .Err(.Invalid(_errors)) => invalid_json(_errors),\n")
     out.push("            .Err(_e) => vein.web.record.reply(.Err(_e)),\n        }\n    }\n\n")
     out.push("    fn destroy(id: i64) -> http.Response {\n        vein.web.record.reply(try {\n")
     out.push("            ${t}.destroy(${t}.require(id)?)?\n")
     out.push("            http.Response.status(204)\n        })\n    }\n}\n\n")
-    out.push("/// `${v}` as the API answers it.\npriv fn ${v}_json(${v}: ${t}) -> ${t}Json {\n    ${t}Json {\n        id: ${v}.id,\n")
+    if rich {
+        out.push("/// `${v}` as the API answers it, its rich text read and rendered.\n")
+        out.push("priv fn ${v}_json(${v}: ${t}) -> ${t}Json needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.record.Error } {\n")
+        for f in spec.texts {
+            out.push("    let _${f.name} = ${t}.${f.name}(${v}) catch { _e => fail ${v}_text_failure(_e, \"${f.name}\") }\n")
+        }
+        out.push("    ${t}Json {\n        id: ${v}.id,\n")
+    } else {
+        out.push("/// `${v}` as the API answers it.\npriv fn ${v}_json(${v}: ${t}) -> ${t}Json {\n    ${t}Json {\n        id: ${v}.id,\n")
+    }
     for f in spec.fields {
         out.push("        ${column_name(f)}: ${draft_value_of_row(f, v)},\n")
     }
+    for f in spec.texts {
+        out.push("        ${f.name}: if _${f.name} is .Some(_c) { _c.body.clone() } else { \"\" },\n")
+        out.push("        ${f.name}_html: if _${f.name} is .Some(_c) { vein.richtext.render(_c).into_str() } else { \"\" },\n")
+    }
     out.push("        created_at: ${v}.created_at.ns,\n        updated_at: ${v}.updated_at.ns,\n    }\n}\n")
     out
+}
+
+// The comment above an API app's rich text write (ruling L-richtext-api); nothing otherwise.
+priv fn api_store_comment(spec: ModelSpec) -> str {
+    if spec.texts.is_empty() || !spec.api_only { return "" }
+    "        // An API app keeps no file, so `vein.richtext.write` gets an empty store of its own: no\n        // embed is ever kept here.\n"
+}
+
+// The `<Type>Text` a JSON action builds from `_input`'s rich text fields.
+priv fn rich_text_input(spec: ModelSpec) -> str {
+    let parts: Vec<str> = ["${f.name}: _input.${f.name}.clone()" for f in spec.texts]
+    struct_literal("${spec.names.type_name}Text", parts)
+}
+
+// The write a JSON action makes: `plain` for a model without rich text; `rich` with it, and in an
+// API app inside a store of its own (ruling L-richtext-api: an API app keeps no file, so no embed
+// is kept there).
+priv fn json_write(spec: ModelSpec, rich: str, plain: str) -> str {
+    if spec.texts.is_empty() { return plain.clone() }
+    if !spec.api_only { return rich.clone() }
+    "{ provide { vein.storage.Blobs.Memory } { ${rich}? } }"
+}
+
+// What a JSON write answers for the stored `row` with `status`: for a model with rich text its
+// JSON is read, so a failure there is answered as a record failure.
+priv fn json_answer(spec: ModelSpec, status: str, row: str) -> str {
+    if spec.texts.is_empty() { return "http.Response.json(${status}, ${spec.names.singular}_json(${row}))" }
+    "vein.web.record.reply(try { http.Response.json(${status}, ${spec.names.singular}_json(${row})?) })"
 }
 
 priv const PROBLEMS_TEXT: str = r#"// The JSON answer for a record that breaks its rules, written by `vein generate`. Every JSON
