@@ -76,3 +76,7 @@ A second, security-focused reviewer reads the claim restructure (Step 4).
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every touched package and `tools/vein-pg`. Report as `impl-common.md` says, with: every check and its result on PostgreSQL 19 and on 15 (the versions as `SHOW server_version` printed them); every statement changed, before and after; the measured stall; "What users see" (PostgreSQL versions supported, any changed behaviour); "Contract text for the lead" (contracts 11, 18, 20; design 9.10); upstream symbols (P48: `sql.pg` symbols the tool names); that no container is left (`docker ps -a --filter name=vein-w4`).
+
+## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
+
+- Ruling L-sample-owner: a task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only, nothing else on the page) — why: the sample test is a gate on every branch — cost if wrong: site edits outside the lead's hands, limited to quoted code. `blood test tools/vein-check` is a gate on your branch.

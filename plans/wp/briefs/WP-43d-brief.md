@@ -51,3 +51,7 @@ Task 10 of wave 4 (`docs/superpowers/plans/2026-12-27-vein-wave-4.md`; its text 
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on the touched folders (gate 6, `blood test examples/blog`, must still pass with `bench.blood` in the package). Report as `impl-common.md` says, with: what `blood bench --help` showed and the exit status of a regression; the four baselines and the two agreeing runs; every folder of the campaign with its cases and result; findings and their fixes; "What users see" (nothing is expected; say so, or name it); "Contract text for the lead" (the verify line for `COMMON.md` and Task 14; design 10.7 if the benchmarks differ from its words).
+
+## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
+
+- Ruling L-sample-owner: a task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only, nothing else on the page) — why: the sample test is a gate on every branch — cost if wrong: site edits outside the lead's hands, limited to quoted code. `blood test tools/vein-check` is a gate on your branch.

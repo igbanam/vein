@@ -85,3 +85,7 @@ Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every t
 - Ruling L-cable-config: Step 8 of this task (what Task 8 builds, wired into apps: the nightly `StorageSweep`, the API-session trim, the commented retention block, the cable layer given its configuration) is NOT this task's. It is Task 7b (`WP-43a-wire`), dispatched after Tasks 7 and 8 have merged. Do not write it here.
 - Ruling L-lint-json: the parked item "the generated `blood-lint.json` allows `unused_needs` and `unused_fails` app-wide" is this task's (it came from Task 8): narrow the allowances to the generated files that need them, or close the item with a reason in your note.
 - Ruling L-example-files: you hold `examples/blog/main.blood`, `main_tests.blood`, `config/app.toml` and `assets/vein/cable.js` for Steps 5 and 6; nothing else under `examples/`.
+
+## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
+
+- Ruling L-sample-owner: a task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only, nothing else on the page) — why: the sample test is a gate on every branch — cost if wrong: site edits outside the lead's hands, limited to quoted code. `blood test tools/vein-check` is a gate on your branch.

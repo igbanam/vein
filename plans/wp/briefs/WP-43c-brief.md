@@ -65,3 +65,28 @@ Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every f
 
 - The three auditors of Step 1 are dispatched by the lead, not by this task's implementer. The implementer starts at Step 2 and receives the auditors' findings file for Step 3.
 - Ruling L-master-key: `MasterKey.from_secret` already derives its key with the HKDF-SHA-256 extract step (`pkg/vein/crypto/master_key.blood`): P54 is closed as built. Only the wipe-on-drop comment remains.
+
+## Addendum 2 (lead, 2026-12-28; overrides the text above where they differ)
+
+- **The `secure_eq` rule.** Add a `vein_check` rule, or a test in `tools/vein-check`, that holds `vein.mailbox.authorized` (`pkg/vein/mailbox/relay.blood`) to `vein.crypto.secure_eq` for both the user and the password, both comparisons made before it answers, and no ` == ` on either. Today five tests in `pkg/vein/mailbox` hold it by reading `relay.blood` through `std.sys.Host`; they depend on `blood test` running from the repository's root and on `authorized`'s lines as written. Replace them with the rule if it can do the same; if it cannot, say why in your note and leave them.
+- **Site samples (ruling L-sample-owner).** A task whose change breaks a `repo:` or `generated:` sample on the site re-copies that sample's text on the page in its own branch (the sample text only). `blood test tools/vein-check` is a gate on your branch.
+- **Deferred minors of Tasks 2, 3, 4 and 12, for the auditors to triage** (each fixed, routed, or recorded with a reason; from the wave's SDD ledger):
+  1. Task 2: `Message-ID` is read through `vein.mime.parse_entity` behind two leaf header lines; a public `vein.mime.parse_headers` would remove the dependence.
+  2. Task 2 (for the final review, worth a follow-up): on a failed commit where the row found is another delivery's (compare `blob_id`), answer `Known` and purge the spare; today `accept_then` answers `New`, logs `op=accept`, and its doc's "the commit took effect" is untrue in that case.
+  3. Task 2: a fuzz test in `pkg/vein/mailbox/accept_tests.blood` can pass having checked nothing in a short run (bias the drawer or add a fixed parsing case); no test covers the other-delivery race.
+  4. Task 2 (→ Task 8): `sweep` reads `vein_attachments` directly, and an attachment made between the count and the purge is lost (Task 8 adds `vein.storage.purge_if_unattached`); a PostgreSQL commit still in flight when the row is read (covered by Task 8's grace period).
+  5. Task 2, from the security review: a configured password over 756 bytes refuses everything (documented in `Config` and contracts 28); no minimum password strength; `settle` is not usable as a claim; byte-exact de-duplication needs a byte-stable relay; storage growth; log volume.
+  6. Task 3: `pkg/vein/richtext/content.blood:57-58` overstates the SQLite lock (true only when `write` opens the transaction).
+  7. Task 3: `to_text` depends on OS randomness (a trap path if the read fails; not reachable from request data): one doc line or a deterministic fallback mark.
+  8. Task 3: the `write` doc does not state outright that a blob attached here and elsewhere is dropped on the next save (the contract text does).
+  9. Task 3: the test titled "renders at most two hundred and fifty-six figures" asserts `""`.
+  10. Task 3: `render`'s "at most the body's size and 768 KiB more" holds for stored bodies only.
+  11. Task 3 (for the final review): `[F]` passes C1 controls, U+2028/2029 and bidi overrides; the hold time of the write lock for a 4 MiB body is unmeasured (Task 10 may measure).
+  12. Task 3 (→ Task 8): `select_blob_sql` duplicates `vein.storage`'s column list (a `vein.storage.find(id)` seam).
+  13. Task 4 (Task 13): the caption test catches an unlabelled block by its caption only; require some `data-lang` on every `<pre><code>` in `figure.code-block`; a caption split across a newline is missed.
+  14. Task 4 (Task 13): `views` line 106's template is unchecked (written for the page); the split figures on jobs and live-updates repeat their caption (name each file).
+  15. Task 12: a workspace path with a space is refused outright (44-plain-paths).
+  16. Task 12: no interruption handling: Ctrl-C leaves this run's containers and temporary folder (their names are printed up front).
+  17. Task 12: x86-64 proved under emulation only (the site's wording, Task 13).
+  18. Task 12: a failed publish can leave a record and no archive (the folder must be emptied by hand).
+  19. Task 12: the "a licence is missing" decision is exercised only by a live run (split a pure function to test it).
