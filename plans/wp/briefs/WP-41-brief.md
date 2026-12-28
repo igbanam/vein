@@ -64,3 +64,7 @@ A second, security-focused reviewer reads this task (the `vein.dom` additions an
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on `pkg/vein/dom` and `pkg/vein/richtext`; report the `pending:` count (the 12 of `WP-41` gone). Report as `impl-common.md` says, with "What users see" (the policy, the limits, `embed_ttl` and the caching rule) and "Contract text for the lead".
+
+## Addendum (lead, 2026-12-28)
+
+- Ruling L-to-text: T1-to-text stands. `to_text` has `render`'s `needs`, as contracts 29 has it. Build it so.

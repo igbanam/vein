@@ -45,7 +45,7 @@ vein dev
 That is a blog with posts, a sign-in page and a passing test suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
-fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.5.0`); to use an
+fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.6.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
 

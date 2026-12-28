@@ -61,3 +61,7 @@ A second, security-focused reviewer reads the generated root code (the relay rou
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on `pkg/vein/gen` and `apps/vein`. Report as `impl-common.md` says, with "What users see": the command, every file and edit it makes, the settings, the credential, the `skip` lines' text, the `rich_text` kind.
+
+## Addendum (lead, 2026-12-28)
+
+- Ruling L-refused-log: where the generated root code refuses a relay request because `vein.mailbox.authorized` answered false, it calls `vein.mailbox.note_refused()` before answering 401.

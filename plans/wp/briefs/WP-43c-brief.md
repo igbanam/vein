@@ -60,3 +60,8 @@ The fix wave gets a scoped re-review (Step 4) and, where it touches the markup g
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every folder the fix wave touches. Report as `impl-common.md` says, with: the findings table (severity, file and line, the 10.1 bullet, fixed or recorded and why); the coverage list; "What users see" (the two new `vein check` findings and their way out, the `Message.html` flag); "Contract text for the lead" (design 9.6; contracts 5 or 22 for the new checks; contracts 25 for the baseline).
+
+## Addendum (lead, 2026-12-28; overrides the text above where they differ)
+
+- The three auditors of Step 1 are dispatched by the lead, not by this task's implementer. The implementer starts at Step 2 and receives the auditors' findings file for Step 3.
+- Ruling L-master-key: `MasterKey.from_secret` already derives its key with the HKDF-SHA-256 extract step (`pkg/vein/crypto/master_key.blood`): P54 is closed as built. Only the wipe-on-drop comment remains.

@@ -63,3 +63,10 @@ Routed elsewhere, for your information: raising `TOPICS_PER_TICK` (`pkg/vein/cab
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on `pkg/vein/storage`, `pkg/vein/cable` (with `pg` and `redis`) and `pkg/vein/cache/db`. Report as `impl-common.md` says, with the `pending:` count (the one `WP-43` marker gone), "What users see" (the sweep's rule and grace period, the retention field and which layers honour it, anything a Redis user must set) and "Contract text for the lead" (contracts 19 and 20).
+
+## Addendum (lead, 2026-12-28; overrides the text above where they differ)
+
+- Ruling L-cable-config: the cable's retention reaches the layers additively. `PubSub.Db` and `PubSub.Memory` stay exactly as they are (24 hours). You add `PubSub.DbWith(config: vein.cable.Config)` and `PubSub.MemoryWith(config: vein.cable.Config)`, sharing the code of the existing layers, and `retention` (default 24 hours) to `vein.cable.pg.Config` and to the Redis adapter's configuration. No existing `provide` anywhere changes. Give the contracts 20 text for the lead.
+- Ruling L-tmp: stale `.tmp` files are not `sweep_unattached`'s. Add `pub fn vein.storage.sweep_disk_tmp(root: str, older_than: std.time.Duration) -> u64 needs { std.sys.Fs, std.sys.Clock }`: it removes `*.tmp` files under a `Blobs.Disk` root older than `older_than` and answers the count; a file younger than it, and any file not ending `.tmp`, stays; a path that leaves the root is never followed. The `Blobs` service gains no operation. Give the contracts 19 text for the lead.
+- Ruling L-lint-json: the `blood-lint.json` item is no longer yours (Task 7 has it).
+- You write no generated-app text: Task 7b wires `sweep_unattached`, `sweep_disk_tmp` and the cable configuration into apps after you merge.

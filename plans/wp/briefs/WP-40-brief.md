@@ -65,3 +65,8 @@ A second, security-focused reviewer reads this task.
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on `pkg/vein/mailbox`; report the `pending:` count (27 less the 14 of `WP-40` when you are done, if no other task has merged). Report as `impl-common.md` says, with "What users see" (the relay request, the status codes, the defaults) and "Contract text for the lead".
+
+## Addendum (lead, 2026-12-28)
+
+- Ruling L-refused-log: `authorized` stays pure and constant-time. Add `pub fn note_refused() needs { std.Log }`: it writes one `Warn` record on the target `vein.mailbox` with `op=refused` and no other field. The generated root code (Task 5) calls it when `authorized` answers false. Test it (the record's target, level and fields), and give the contracts 28 line under "Contract text for the lead".
+- Ruling L-refusal: `refusal(.Unrouted)` and `refusal(.NotFound)` answer 500, as contracts 28 has it.

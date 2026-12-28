@@ -79,3 +79,9 @@ A second, security-focused reviewer reads Step 1 (the policy header) and Step 7 
 ## Gates and report
 
 Global Constraints as in COMMON.md "Wave 4 conventions". Gates 1 to 7 on every touched folder; `blood run vein_check.main` (the script budgets: 8 KiB for `vein_cable.js`). Report as `impl-common.md` says, with "What users see" for every step (the header, the favicon, the PNG answer, the `route` field, the lists rule, the reserved words, the anchors and `skip` lines, 411, `vein dev`'s line, the close frame, the Dockerfile's comment and checksum, the request records, the quota, the nightly jobs, the retention block, the Step 9 answers) and "Contract text for the lead" (contracts 12, 19, 20, 23, 24).
+
+## Addendum (lead, 2026-12-28; overrides the text above where they differ)
+
+- Ruling L-cable-config: Step 8 of this task (what Task 8 builds, wired into apps: the nightly `StorageSweep`, the API-session trim, the commented retention block, the cable layer given its configuration) is NOT this task's. It is Task 7b (`WP-43a-wire`), dispatched after Tasks 7 and 8 have merged. Do not write it here.
+- Ruling L-lint-json: the parked item "the generated `blood-lint.json` allows `unused_needs` and `unused_fails` app-wide" is this task's (it came from Task 8): narrow the allowances to the generated files that need them, or close the item with a reason in your note.
+- Ruling L-example-files: you hold `examples/blog/main.blood`, `main_tests.blood`, `config/app.toml` and `assets/vein/cable.js` for Steps 5 and 6; nothing else under `examples/`.
