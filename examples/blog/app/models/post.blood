@@ -83,18 +83,27 @@ pub const POSTS_STREAM: str = "posts"
 /// `cable.retention_hours` says: this layer is provided here, where the settings are not known
 /// (the server's own layer, `PubSub.DbWith` in `main.blood`, follows the setting).
 ///
-/// The draft is checked first: `Invalid` when it breaks a rule, and then nothing is written; also
-/// `Invalid` (on `body`) when the markup is over `vein.richtext`'s limits. A cover that is not a
+/// The draft and the body are checked first: `Invalid` when the draft breaks a rule or the body's
+/// markup is empty or blank (a post needs a body, the draft's old `presence` rule), and then
+/// nothing is written; also `Invalid` (on `body`) when the markup is over `vein.richtext`'s
+/// limits. A cover takes the place of an embed element at the very head of the markup, if there is
+/// one (`with_cover`: the cover the post put there before, or one written there by hand, which is
+/// then swapped too); embeds further on stay. A cover that is not a
 /// file nothing else holds is dropped from the body, so the post has none (`vein.richtext.write`
 /// keeps an embed only of such a file). Inside the transaction any other failure rolls everything
 /// back and is `Database(e)`: a broadcast that cannot be stored (a post over the cable's 64 KiB
 /// message limit, say) is `Database(.Internal)`.
-pub fn Post.create(move draft: PostDraft, cover: Option<vein.storage.Blob> = .None, text: PostText = PostText { body: "" }) -> Post
+pub fn Post.create(move draft: PostDraft, text: PostText, cover: Option<vein.storage.Blob> = .None) -> Post
     needs { sql.Db, std.sys.Clock, std.Log, vein.storage.Blobs, vein.crypto.Keys }
     fails { vein.record.Error }
 {
     vein.model.Normalize.normalize(mut draft)
-    checked(draft)?
+    let errors = vein.model.Errors.new()
+    vein.model.Validate.validate(draft, mut errors)
+    body_checked(text, mut errors)
+    if !errors.is_empty() {
+        fail .Invalid(errors)
+    }
     let markup = with_cover(text.body, cover)
     sql.tx_write { mut t =>
         provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), markup)? }
@@ -120,19 +129,31 @@ priv fn created_in_tx(move draft: PostDraft, markup: str) -> Post
     post
 }
 
-/// `markup` with `cover`'s embed element before it (`vein.richtext.embed_tag`), or `markup` alone.
-priv fn with_cover(markup: str, cover: Option<vein.storage.Blob>) -> str needs { vein.crypto.Keys } {
-    let .Some(blob) = cover else { return markup.clone() }
-    "${vein.richtext.embed_tag(blob)}\n$markup"
+/// The body's rule, added to `errors`: a post needs a body that is not empty or blank.
+priv fn body_checked(text: PostText, mut errors: vein.model.Errors) {
+    errors.presence("body", text.body.trim())
 }
 
-/// `Invalid` with the rules `value` breaks, if it breaks any.
-priv fn checked<T: vein.model.Validate>(value: T) fails { vein.record.Error } {
-    let errors = vein.model.Errors.new()
-    vein.model.Validate.validate(value, mut errors)
-    if !errors.is_empty() {
-        fail .Invalid(errors)
-    }
+/// The tag every embed element starts with, as `vein.richtext.embed_tag` writes it.
+priv const EMBED_OPEN: str = "<vein-embed "
+/// The end of an embed element; `vein.richtext` stores the element empty.
+priv const EMBED_CLOSE: str = "</vein-embed>"
+
+/// `markup` with `cover`'s embed element at its head (`vein.richtext.embed_tag`), in place of the
+/// embed element already at its very head (blanks before it aside), if there is one (ruling
+/// 13a-cover-replace); `markup` alone when there is no cover.
+priv fn with_cover(markup: str, cover: Option<vein.storage.Blob>) -> str needs { vein.crypto.Keys } {
+    let .Some(blob) = cover else { return markup.clone() }
+    "${vein.richtext.embed_tag(blob)}\n${without_head_embed(markup)}"
+}
+
+/// `markup` without the embed element at its very head (blanks before and after it dropped), or
+/// `markup` as it is when it does not start with one.
+priv fn without_head_embed(markup: str) -> str {
+    let head = std.text.trim_start(markup)
+    if !head.starts_with(EMBED_OPEN) { return markup.clone() }
+    let .Ok(pair) = try std.text.split_once(head, EMBED_CLOSE) else { return markup.clone() }
+    std.text.trim_start(pair.after)
 }
 
 /// Prepends `post` to the index's list `#posts` on `POSTS_STREAM`.
@@ -211,9 +232,11 @@ priv fn normalized_post(move drafts: Vec<PostDraft>) -> Vec<PostDraft> {
 }
 
 /// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
-/// With a `text`, its body is replaced by it; with a `cover`, the cover is embedded at the head of
-/// the body (the text sent, else the body stored), as `Post.create` does. With either, the changes
-/// and the body are written in one transaction, and any other failure there is `Database(e)`.
+/// With a `text`, its body is replaced by it (`Invalid` when it is empty or blank, as in
+/// `Post.create`); with a `cover`, the cover is embedded at the head of the body (the text sent,
+/// else the body stored), replacing the embed element at its very head as `Post.create` does, so
+/// a new cover takes the old one's place. With either, the changes and the body are written in one
+/// transaction, and any other failure there is `Database(e)`.
 pub fn Post.patch(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob> = .None, text: Option<PostText> = .None) -> Post
     needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys }
     fails { vein.record.Error }
@@ -221,7 +244,12 @@ pub fn Post.patch(row: Post, move changes: PostPatch, cover: Option<vein.storage
     if cover.is_none() && text.is_none() {
         return vein.record.patch<Post, PostPatch>(row, changes)?
     }
-    checked(changes)?
+    let errors = vein.model.Errors.new()
+    vein.model.Validate.validate(changes, mut errors)
+    if text is .Some(sent) { body_checked(sent, mut errors) }
+    if !errors.is_empty() {
+        fail .Invalid(errors)
+    }
     sql.tx_write { mut t =>
         provide { sql.InTx(t.id()) } {
             let base = match text.clone() {
