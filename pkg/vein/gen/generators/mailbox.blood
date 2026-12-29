@@ -125,7 +125,7 @@ priv fn mailbox_plan(app: str, name: str, pattern: str, version: i64, database: 
         notes.push("a relay delivers each message as POST /vein/mailbox/relay with Content-Type: message/rfc822, the raw message as the body and Authorization: Basic of relay:<mailbox.ingress_password>; let only the relay reach that path: every refused request writes one Warn line")
         notes.push("the app cannot see where a request came from: with web.force_tls on, a relay request that did not arrive as HTTPS is refused 403, also from the same machine; with it off, plain HTTP is taken in, so point the relay at an https:// address and use plain HTTP only when the relay runs on the same host")
         notes.push("the relay should set X-Original-To to the envelope recipient before every other header and remove any that arrived: routing reads it alone when it is there")
-        notes.push("mailbox.max_bytes (25 MiB unless set, at most 100 MiB) and mailbox.retention_days (30 unless set) can be set in config/app.toml; one that is not a whole number is read as its default, with one Warn line naming it when the server or the worker starts")
+        notes.push("mailbox.max_bytes (25 MiB unless set, at most 100 MiB; the relay holds about three times it per message at its peak, two messages at once: about 150 MiB at 25 MiB, 600 MiB at 100 MiB) and mailbox.retention_days (30 unless set) can be set in config/app.toml; one that is not a whole number is read as its default, with one Warn line naming it when the server or the worker starts")
         notes.push("`jobs work` routes each message and `jobs schedule` runs the nightly sweep (config/recurring.toml, mailbox_sweep)")
         notes.push("the relay's routing jobs go to the queue in the app's database (enqueue_inbound in app/mailboxes.blood); if you set queue.database, change it to vein.job.Queue.Outbox and run `jobs relay`")
     }
@@ -300,16 +300,61 @@ priv fn mailbox_text(app: str, names: Names, pattern: str) -> str {
     out
 }
 
-/// The address the mailbox's "another address" test routes on: no pattern but a catch-all on
-/// the domain side matches it.
+/// The address the mailbox's "another address" test routes on. Few patterns take it (`*@*`,
+/// `nobody@*`, `*@*.invalid`); for one that does, the test says the mailbox receives it
+/// (`pattern_takes`, ruling L-fw-mailbox-test).
 priv const ELSEWHERE_ADDRESS: str = "nobody@unrouted.invalid"
+
+/// Whether `pattern` takes `address` as `vein.mailbox.is_for` reads it (ruling
+/// L-fw-mailbox-test): each has exactly one `@`, and each side of the pattern matches the same
+/// side of the address without regard to ASCII case, a `*` standing for any run within its side.
+/// Used on the generator's own constant address and a pattern `is_mail_pattern` took (at most
+/// 320 bytes); never traps.
+priv fn pattern_takes(pattern: str, address: str) -> bool {
+    let p = pattern.split("@")
+    let a = address.split("@")
+    if p.len() != 2 || a.len() != 2 { return false }
+    side_takes(p.get_cloned(0) ?? "", a.get_cloned(0) ?? "") && side_takes(p.get_cloned(1) ?? "", a.get_cloned(1) ?? "")
+}
+
+/// Whether the whole of `text` matches the whole of `pattern`, `*` standing for any run, without
+/// regard to ASCII case (`pattern_takes`). On a mismatch after a `*`, the star takes one byte more
+/// and the match goes on from there.
+priv fn side_takes(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let starred = false
+    let star_at: u64 = 0
+    let mark: u64 = 0
+    while t < text.len() {
+        let pb: u8 = if p < pattern.len() { pattern.byte(p) } else { 0 }
+        if p < pattern.len() && pb != '*' && std.text.ascii_lower(pb) == std.text.ascii_lower(text.byte(t)) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pb == '*' {
+            starred = true
+            star_at = p
+            mark = t
+            p += 1
+        } else if starred {
+            p = star_at + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
 
 /// The database file the mailbox's worker test opens, in the test's own in-memory file system.
 priv const JOB_TEST_DATABASE: str = "mailbox_job_test.sqlite3"
 
 // The mailbox's test file: a relay message for an address the pattern matches is routed and
 // settled `delivered`, once however often its job runs; one whose envelope names another
-// address is not received, whatever its `To` says; and, in a SQLite app, the worker's own layer
+// address is not received, whatever its `To` says (received, when the pattern takes that
+// address too: `*@*`); and, in a SQLite app, the worker's own layer
 // (`Mailboxes.Live`) routes and sweeps a message on a database file. A PostgreSQL app's tests
 // run with no server, so they cannot run `Mailboxes.Live`, which opens the app's own database:
 // its file says so in one comment line instead.
@@ -322,7 +367,12 @@ priv fn mailbox_tests_text(app: str, names: Names, pattern: str, database: Datab
     let logged = relay_provide(RelayLayers { log: "RelayLog" })
     let out = "namespace $app\n\n// The $one mailbox under test: a message the relay delivers for `$address`, which\n"
     out.push("// `$pattern` matches, is routed and settled `delivered`, and received once however often its\n")
-    out.push("// job runs; a message whose envelope names another address is not received, whatever its\n")
+    if pattern_takes(pattern, ELSEWHERE_ADDRESS) {
+        out.push("// job runs; a message whose envelope names another address that `$pattern` takes is received\n")
+        out.push("// too, whatever its\n")
+    } else {
+        out.push("// job runs; a message whose envelope names another address is not received, whatever its\n")
+    }
     match database {
         .Sqlite => out.push("// `To` says; the worker's own layer routes and sweeps a message on a database file.\n\n"),
         .Postgresql => out.push("// `To` says.\n\n"),
@@ -352,16 +402,28 @@ priv fn mailbox_tests_text(app: str, names: Names, pattern: str, database: Datab
     out.push("        let _ = server.call(relay_post($constant))\n")
     out.push("        for id in queued_messages()? {\n            deliver_inbound(id, mailbox_config())?\n            deliver_inbound(id, mailbox_config())?\n        }\n")
     out.push("        assert received_lines(\"\") == 1\n    }\n}\n\n")
-    out.push("// Only a catch-all on the domain side (`*@*`) takes `$ELSEWHERE_ADDRESS`; with one, the message\n")
-    out.push("// is that mailbox's, still not this one's.\n")
-    out.push("test \"a message for another address whose To names the $one mailbox is not received by it\" {\n")
+    let takes = pattern_takes(pattern, ELSEWHERE_ADDRESS)
+    if takes {
+        out.push("// `$pattern` takes `$ELSEWHERE_ADDRESS` too, and routing reads the envelope alone, so this\n")
+        out.push("// mailbox receives the message. A mailbox generated before this one whose pattern takes the\n")
+        out.push("// address too would have it first, and this test would fail.\n")
+        out.push("test \"a message for another address whose To names the $one mailbox is received by it, as its pattern takes that address\" {\n")
+    } else {
+        out.push("// `$pattern` does not take `$ELSEWHERE_ADDRESS`: the message is another mailbox's, or\n")
+        out.push("// unrouted, never this one's.\n")
+        out.push("test \"a message for another address whose To names the $one mailbox is not received by it\" {\n")
+    }
     out.push(logged)
     out.push("        ready()?\n        let server = http.TestServer.new()?\n")
     out.push("        let _ = server.call(relay_post($elsewhere))\n")
     out.push("        let ids = queued_messages()?\n")
     out.push("        for id in ids { deliver_inbound(id, mailbox_config())? }\n")
-    out.push("        assert received_lines(\"$snake\") == 0\n")
-    out.push("        assert received_lines(\"\") > 0 || vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted\n    }\n}\n\n")
+    if takes {
+        out.push("        assert received_lines(\"$snake\") == 1\n    }\n}\n\n")
+    } else {
+        out.push("        assert received_lines(\"$snake\") == 0\n")
+        out.push("        assert received_lines(\"\") > 0 || vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted\n    }\n}\n\n")
+    }
     match database {
         .Sqlite => out.push(job_test_text(one, constant)),
         .Postgresql => out.push(POSTGRESQL_WORKER_LINE),
