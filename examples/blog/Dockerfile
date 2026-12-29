@@ -34,7 +34,7 @@ RUN blood build blog.main --release -o /app/bin/blog
 
 FROM debian:trixie-slim
 # Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
-# By hand (Task 17): ffmpeg (ffmpeg, ffprobe) and poppler-utils (pdftoppm), which the posts'
+# Added by hand: ffmpeg (ffmpeg, ffprobe) and poppler-utils (pdftoppm), which the posts'
 # video and PDF covers are previewed with (vein.storage.Previewer.Tools finds them in /usr/bin).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata ffmpeg poppler-utils \

@@ -54,7 +54,7 @@ A model is a struct with derives; validation is attributes on the draft:
 
 <!-- sample: repo:examples/blog/app/models/post.blood -->
 ```blood
-/// A stored post. Its body is a rich text kept apart from the row (`Post.body`; by hand, Task 13:
+/// A stored post. Its body is a rich text kept apart from the row (`Post.body`; changed by hand:
 /// it was a `body` column until the migration `move_post_bodies_to_rich_text`).
 @derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)
 @sql.Table(name: "posts")
