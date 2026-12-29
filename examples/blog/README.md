@@ -31,9 +31,10 @@ in and what each of them may change.
 `config/credentials.enc` holds the secrets, sealed with `config/master.key`; open them with
 `vein credentials edit`. The key is never committed (`.gitignore` lists it) and never copied into
 the image: production reads it from `VEIN_MASTER_KEY`, which Kamal passes from `.kamal/secrets`.
-`edit` writes the plain text into a private temporary folder, then overwrites that file with
-zeros and removes the folder; an editor's swap or backup files in it are removed but not zeroed
-(`EDITOR="vim -n"` writes no swap file).
+`edit` writes the plain text under `$XDG_RUNTIME_DIR/vein-credentials/` when that folder is
+yours alone, else under `$HOME/.cache/vein-credentials/` (made mode 0700), never in a shared
+temporary folder, then overwrites that file with zeros and removes it; an editor's swap or backup
+files there are removed but not zeroed (`EDITOR="vim -n"` writes no swap file).
 
 Mail in production goes out through SMTP. Set `mail.smtp.host`, `mail.smtp.port`,
 `mail.smtp.implicit_tls` and `mail.smtp.username` in `[production]` of `config/app.toml`, and
