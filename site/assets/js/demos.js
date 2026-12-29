@@ -6,7 +6,7 @@ import { initTabs } from './ui.js';
 import {
   renderHole, decodeParams, queryCount, budgetResult, publish, fencedWrite, routeInfo, routeUrl,
   liveStart, livePublish, liveToggle, uploadPlan, sizeText, channelSubscribe, channelMessage,
-  signIn, SIGN_IN_LIMIT,
+  signIn, SIGN_IN_LIMIT, MOST_TITLE_BYTES,
 } from './demos-model.js';
 
 const reducedMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -244,6 +244,7 @@ function shapes(stage) {
   const smuggle = stage.querySelector('[data-smuggle]');
   const outBody = stage.querySelector('[data-out-body]');
   const outDraft = stage.querySelector('[data-out-draft]');
+  const outText = stage.querySelector('[data-out-text]');
   const ignoredBox = stage.querySelector('[data-out-ignored-box]');
   const outIgnored = stage.querySelector('[data-out-ignored]');
   const status = stage.querySelector('[data-status]');
@@ -255,23 +256,32 @@ function shapes(stage) {
     const encoded = pairs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v).replace(/%20/g, '+')}`).join('&');
     outBody.textContent = encoded;
 
-    const { values, ignored } = decodeParams(encoded, 'post', ['title', 'body']);
-    const t = values.title ?? '';
-    const problem = t.trim() === '' ? 'Blank' : [...t].length > 120 ? 'TooLong' : null;
-    const check = problem ? `// check: Invalid, title ${problem}; the form shows again (422)` : '// check: valid';
-    const draft = `PostDraft {\n    title: ${quoted(t)},\n    body: ${quoted(values.body ?? '')},\n}\n${check}`;
+    // One form, read twice: PostDraft declares `title`, PostText declares `body`. A key that
+    // neither declares is never read by either decoder.
+    const drafted = decodeParams(encoded, 'post', ['title']);
+    const texted = decodeParams(encoded, 'post', ['body']);
+    const ignored = drafted.ignored.filter((k) => texted.ignored.includes(k));
+    const t = drafted.values.title ?? '';
+    const b = texted.values.body ?? '';
+    const problem = t.trim() === '' ? 'Blank' : new TextEncoder().encode(t).length > MOST_TITLE_BYTES ? 'TooLong' : null;
+    const bodyBlank = b.trim() === '';
+    const draft = `PostDraft {\n    title: ${quoted(t)},\n}\n${problem ? `// check: Invalid, title ${problem}; the form shows again (422)` : '// check: valid'}`;
     paintLines(outDraft, draft, problem ? { 2: 'is-error' } : {});
-    stage.dataset.state = problem ? 'invalid' : 'ok';
+    const text = `PostText {\n    body: ${quoted(b)},\n}\n${bodyBlank ? '// Post.create: Invalid, body Blank; the form shows again (422)' : '// sanitised when it is stored'}`;
+    paintLines(outText, text, bodyBlank ? { 2: 'is-error' } : {});
+    stage.dataset.state = problem || bodyBlank ? 'invalid' : 'ok';
 
     if (ignored.length) {
       outIgnored.replaceChildren(...ignored.map((k) => el('code', { class: 'ignored__key', text: k })),
-        el('span', { class: 'ignored__why', text: 'PostDraft declares no such field, so the decoder never looks at it.' }));
+        el('span', { class: 'ignored__why', text: 'Neither PostDraft nor PostText declares such a field, so no decoder looks at it.' }));
     } else {
       outIgnored.replaceChildren(el('span', { class: 'ignored__why', text: 'nothing: every key sent is a declared field.' }));
     }
     ignoredBox.classList.toggle('has-keys', ignored.length > 0);
-    const decoded = ignored.length ? `Decoded title and body; ${ignored.join(', ')} was never read.` : 'Decoded title and body.';
-    if (!quiet) announce(problem ? `${decoded} The title is ${problem === 'Blank' ? 'blank' : 'over 120 characters'}, so the draft is invalid.` : decoded);
+    const decoded = ignored.length ? `Decoded the title and the body; ${ignored.join(', ')} was never read.` : 'Decoded the title and the body.';
+    const why = problem ? ` The title is ${problem === 'Blank' ? 'blank' : 'over 10,000 bytes'}, so the draft is invalid.`
+      : bodyBlank ? ' The body is blank, so the example refuses the post.' : '';
+    if (!quiet) announce(`${decoded}${why}`);
   };
   for (const c of [title, body]) c.addEventListener('input', update);
   smuggle.addEventListener('change', update);
@@ -288,8 +298,8 @@ function effects(stage, article) {
   const show = (mode) => {
     for (const f of figures) f.hidden = f.dataset.mode !== mode;
     say(status, mode === 'test'
-      ? 'In a test: sql.sqlite.MemoryWith, std.sys.Clock.Test, Keys.Fixed, Queue.Memory and Delivery.Memory.'
-      : 'In the app: sql.sqlite.Open, std.sys.Host, Keys.Live, Queue.Db and vein.mail.smtp.Delivery.');
+      ? 'In a test: sql.sqlite.Memory, std.sys.Clock.Fixed, Keys.Fixed, Blobs.Memory and Catalog.Memory.'
+      : 'In the app: sql.sqlite.Open, std.sys.Host, Keys.Live, Blobs.Disk and Catalog.Live.');
   };
   list.addEventListener('tabchange', (e) => { stage.classList.add('has-switched'); show(e.detail.id); });
   const selected = list.querySelector('[aria-selected="true"]');
@@ -538,12 +548,12 @@ function budget(stage, article) {
 // ---------- 7. Tests read like a visit ----------
 
 const VISIT_STEPS = [
-  { lines: [2, 3, 4], say: 'Provided in-memory layers: a fresh database, a test clock and fixed keys. No socket, no port.' },
-  { lines: [5], say: 'Created a post titled Hello in the in-memory database.' },
-  { lines: [6], say: 'Opened a test browser: it keeps cookies and follows redirects.' },
-  { lines: [7], say: 'Visited /posts through the app’s own router.' },
-  { lines: [8], say: 'Assertion passed: the status is 200.' },
-  { lines: [9], say: 'Assertion passed: the link in ul.posts reads Hello. The test passes.' },
+  { lines: [2, 3, 4, 5, 6, 7, 8, 9], say: 'Provided in-memory layers: a fresh database, a fixed clock, fixed keys and in-memory files; ready migrated the database. No socket, no port.' },
+  { lines: [10], say: 'Stored a post titled Listed, with its body, in the in-memory database.' },
+  { lines: [11], say: 'Opened a test browser: it keeps cookies and follows redirects.' },
+  { lines: [12], say: 'Visited /posts through the app’s own router.' },
+  { lines: [13], say: 'Assertion passed: the status is 200.' },
+  { lines: [14], say: 'Assertion passed: the list item post_1 reads Listed. The test passes.' },
 ];
 
 function visit(stage, article) {
@@ -556,8 +566,8 @@ function visit(stage, article) {
   const stepBtn = stage.querySelector('[data-step]');
   const status = stage.querySelector('[data-status]');
   const checks = [
-    el('li', { class: 'asserts__item' }, el('span', { class: 'asserts__mark', 'aria-hidden': 'true' }), el('code', { text: 'page.status == 200' })),
-    el('li', { class: 'asserts__item' }, el('span', { class: 'asserts__mark', 'aria-hidden': 'true' }), el('code', { text: 'select(page, "ul.posts li a").text() == "Hello"' })),
+    el('li', { class: 'asserts__item' }, el('span', { class: 'asserts__mark', 'aria-hidden': 'true' }), el('code', { text: '_listing.status == 200' })),
+    el('li', { class: 'asserts__item' }, el('span', { class: 'asserts__mark', 'aria-hidden': 'true' }), el('code', { text: 'select(_listing, "li#post_1").text() == "Listed"' })),
   ];
   asserts.replaceChildren(...checks);
   let at = -1;
@@ -574,7 +584,7 @@ function visit(stage, article) {
 
     if (at < 0) db.replaceChildren(el('tr', { class: 'minitable__empty' }, el('td', { text: 'no database yet' })));
     else if (at < 1) db.replaceChildren(el('tr', { class: 'minitable__empty' }, el('td', { text: 'migrated, no rows' })));
-    else db.replaceChildren(el('tr', { class: at === 1 ? 'is-new' : null }, el('td', { text: '1' }), el('td', { text: 'Hello' })));
+    else db.replaceChildren(el('tr', { class: at === 1 ? 'is-new' : null }, el('td', { text: '1' }), el('td', { text: 'Listed' })));
 
     if (at < 2) {
       url.textContent = 'no page yet';
@@ -584,7 +594,7 @@ function visit(stage, article) {
       page.replaceChildren(el('p', { class: 'browser__empty', text: 'A test browser, ready. No socket, no port.' }));
     } else {
       url.textContent = 'GET /posts · 200';
-      const link = el('span', { class: ['browser__link', at >= 5 ? 'is-selected' : ''].join(' ').trim(), text: 'Hello' });
+      const link = el('span', { class: ['browser__link', at >= 5 ? 'is-selected' : ''].join(' ').trim(), text: 'Listed' });
       page.replaceChildren(el('p', { class: 'browser__h1', text: 'Posts' }), el('ul', { class: 'browser__list' }, el('li', {}, link)));
     }
     checks[0].classList.toggle('is-pass', at >= 4);

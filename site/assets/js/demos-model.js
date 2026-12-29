@@ -217,6 +217,9 @@ export function decodeParams(body, key, fields) {
   return { values, ignored };
 }
 
+/** The longest title `examples/blog` takes, in bytes (`MOST_TITLE_BYTES` in app/models/post.blood). */
+export const MOST_TITLE_BYTES = 10000;
+
 /** Statements a page of `rows` posts runs: one per author when loaded each, two with preload. */
 export function queryCount(mode, rows) {
   return mode === 'preload' ? 2 : rows + 1;
