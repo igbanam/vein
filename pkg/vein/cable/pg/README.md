@@ -59,7 +59,7 @@ Generated PostgreSQL full apps provide it. The contract is section 20 of
   server tick until the pool's connect timeout (10 s with `sql.pg`'s default): give the cable a
   small pool of its own (`max_size: 1`, a short `connect_timeout`), not the app's request pool.
   Generated apps give it one connection and a 5 s connect timeout. That bound was measured for a
-  server that refuses or drops connections; one that accepts the connection and then does not
+  server that refuses or closes connections; one that accepts the connection and then does not
   answer (paused) may stall the connect past it (not measured; the limit above).
 - **Inside a caller's transaction** (`sql.InTx`) a publish is a savepoint and the topic's lock is
   held until the caller commits: other publishers on the topic wait, two transactions publishing on

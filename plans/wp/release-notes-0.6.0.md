@@ -295,7 +295,7 @@ New in 0.6.0, or found by its runs:
   server (42803); every Vein write transaction is READ COMMITTED whatever the server's default;
   `vein.cable.PubSub.Db` on PostgreSQL can skip a message (use `vein.cable.pg.PubSub`, as generated
   apps do); the cable's listener stalls one poll for its pool's connect timeout once per back-off
-  window when the server refuses or drops connections (a hung one: the first item); a message published inside a caller's transaction
+  window when the server refuses or closes connections (a hung one: the first item); a message published inside a caller's transaction
   reaches readers about a second later (publish after the commit); under REPEATABLE READ a second
   delivery of one message at the same moment is a 500 the relay retries (`accept_then` runs READ
   COMMITTED); `PubSub.Db` inside a caller's PostgreSQL transaction can make broadcasts on one topic

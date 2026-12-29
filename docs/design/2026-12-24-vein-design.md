@@ -1258,7 +1258,7 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   process that queries it until it answers again (the app's server, `/up` included; `jobs work`,
   `jobs schedule`, `jobs relay`, `db migrate`, `serve --prepare`), because Blood 0.0.25's `pg` has
   no read deadline (contracts 20; upstream https://github.com/anomalyco/blood/issues/10933); a
-  server that refuses or drops connections stalls nothing, and the pump's store failures are
+  server that refuses or closes connections stalls nothing, and the pump's store failures are
   logged at most once per 5 to 60 seconds per operation and topic (L-cable-warn-rate). The
   cable's connect timeout bounds only that case; a paused server may stall the connect too (not
   measured). A publish waits, with no time limit, while another transaction holds its topic's
@@ -1577,7 +1577,7 @@ PostgreSQL server that stops answering without refusing connections (a hung serv
 partition) stalls every process that queries it until the database answers again; Blood 0.0.25's
 `pg` has no read deadline. The app's server stalls, its health check `/up` included, from the
 first query (at once while a page follows a live update); so do `jobs work`, `jobs schedule`,
-`jobs relay`, `db migrate` and `serve --prepare`. A database that refuses or drops connections
+`jobs relay`, `db migrate` and `serve --prepare`. A database that refuses or closes connections
 stalls nothing: requests that need it fail once the connect fails (500) and `/up` keeps
 answering. A connect timeout bounds only that case; a paused server may stall the connect too
 (not measured).

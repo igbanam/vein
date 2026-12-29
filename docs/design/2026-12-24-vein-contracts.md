@@ -2640,7 +2640,7 @@ connect fails; measured on PostgreSQL 15 and 19 (not asserted by a check): one p
 window waited the pool's connect timeout (10 s with `sql.pg`'s default) when the server could not
 be reached; a restarted server refused connects at once (no poll over 30 ms) and listening resumed
 within one back-off window of the server answering (WP-3A-a). Give the cable's pool a short
-`connect_timeout` in its URL. That bound holds for a server that refuses or drops connections
+`connect_timeout` in its URL. That bound holds for a server that refuses or closes connections
 only: a server that accepts the connection and then does not answer (a paused one) may stall the
 connect too, past the timeout (not measured; wave 4, ruling L-db-hang-scope; the hung-server
 limit below). A topic in a log line is its first 64 bytes, every byte outside
