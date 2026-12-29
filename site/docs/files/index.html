@@ -154,7 +154,7 @@ match try vein.storage.blob_from_signed(signed) {
     },
 }</code></pre></figure>
 <p>A signed id is good for one hour. One that is forged, expired or names no blob fails, so nothing is attached; the example shows the form again with "Cover is invalid".</p>
-<p>Without that attribute a file field is an ordinary one: open the form with <code>("enctype", "multipart/form-data")</code> and read the file as a <code>vein.web.Upload</code> field of your parameters (its file name, a type sniffed from the bytes, and the bytes). Such a file travels in the form's body, which may hold 8 MiB at most. Use a direct upload for anything larger.</p>
+<p>Without that attribute a file field is an ordinary one: open the form with <code>("enctype", "multipart/form-data")</code> and read the file as a <code>vein.web.Upload</code> field of your parameters (its file name, a type sniffed from the bytes, and the bytes). Such a file travels in the form's body, which the server refuses past 1 MiB (8 MiB if the route's policy raises its limit). Use a direct upload for anything larger.</p>
 
 <h2 id="direct-uploads">Direct uploads</h2>
 <p>A direct upload is done by <code>vein_upload.js</code>, Vein's own script (<code>assets/vein/upload.js</code>, imported by <code>assets/application.js</code> in a new app). It is one module with no dependencies and no build step. For each file of a field that has <code>data-direct-upload-url</code>, one at a time, it:</p>
@@ -182,7 +182,7 @@ match try vein.storage.blob_from_signed(signed) {
 <p>A file over 100 MiB is refused before it is read: an error event with status 413 and no request. On a page that is not a secure context the browser cannot compute the checksum, and the script reports an error with the message <code>insecure context</code>.</p>
 
 <h2 id="who-may-upload">Who may upload</h2>
-<p>Both upload requests pass through the session, so they need the page's CSRF token. Beyond that, <strong>a new app lets any visitor upload</strong>. It limits each client to 60 upload targets an hour (<code>UPLOAD_TARGETS_PER_HOUR</code> in <code>app/site.blood</code>; 429 with <code>Retry-After</code> past it). Decide who may upload in the <code>files</code> mount of <code>app/site.blood</code>. The example app lets only a signed-in reader through:</p>
+<p>Both upload requests pass through the session, so they need the page's CSRF token. Beyond that, <strong>a new app lets any visitor upload</strong>. It limits each signed-in user, or else each client address, to 60 upload targets an hour (<code>UPLOAD_TARGETS_PER_HOUR</code> in <code>app/site.blood</code>; 429 with <code>Retry-After: 3600</code> past it). Decide who may upload in the <code>files</code> mount of <code>app/site.blood</code>. The example app lets only a signed-in reader through:</p>
 <figure class="code-block"><figcaption>examples/blog · app/site.blood</figcaption><pre data-copy data-sample="repo:examples/blog/app/site.blood"><code data-lang="blood">fn files(mut r: http.At&lt;vein.storage.Files.Http.Routes&gt;) -&gt; http.Response {
     match r.method() {
         .Get | .Head =&gt; vein.storage.Files.Http.handle(mut r),
@@ -232,7 +232,7 @@ pub const LARGE_COVER: vein.storage.Variant = vein.storage.Variant { width: 800,
   <li><code>format</code> is <code>png</code>, <code>jpeg</code> or <code>webp</code>; empty keeps the source's.</li>
   <li>A variant is made and stored the first time it is asked for, and recorded, so later requests answer the stored file.</li>
   <li>A source over 50 MiB or 16,777,216 pixels fails with <code>TooLarge</code>.</li>
-  <li>A PNG whose file is larger than about 16 MiB fails with <code>Integrity</code>, the answer a damaged file gets, though it is under both limits. See <a href="#before-you-rely">Before you rely on it</a>.</li>
+  <li>A PNG source whose file is larger than 16 MiB (16,777,216 bytes) fails with <code>TooLarge</code> before it is decoded, though it is under both limits: Blood's <code>image</code> package cannot decode some PNG files that large. See <a href="#before-you-rely">Before you rely on it</a>.</li>
 </ul>
 <p><strong>Fix variant sizes in code.</strong> Each distinct spec is a new stored file, so never take a width or height from request parameters unchecked.</p>
 
@@ -283,38 +283,60 @@ pub const LARGE_COVER: vein.storage.Variant = vein.storage.Variant { width: 800,
   <p><strong>Run against MinIO only.</strong> The S3 store has been run against one real S3 server, a MinIO built from source, on loopback, path style over HTTP. It has not been run against AWS S3 itself. Not yet checked: virtual-hosted addressing with TLS, a region other than <code>us-east-1</code>, policies other than the root user's, bucket CORS with a real browser's direct upload, and the retry on 5xx replies and timeouts.</p>
 </aside>
 
-<h2 id="personal-data">Personal data and deletion</h2>
-<p>Uploaded files can hold personal data, and Vein keeps every blob until the app removes it. There is no automatic expiry.</p>
+<h2 id="clean-up">Clean-up</h2>
+<p>A new full app runs a nightly job, <code>StorageSweep</code> (<code>app/storage_sweep.blood</code>; the task <code>storage_sweep</code> in <code>config/recurring.toml</code>, at 04:00 UTC). It needs <code>jobs work</code> and <code>jobs schedule</code> running. What it, and the mailbox's own nightly sweep, promise:</p>
+<blockquote><p>Vein removes a stored file only when nothing is attached to it or to any of its variants, and only once it is older than the grace period counted from when it was uploaded: 24 hours in generated apps, at the next nightly run. It removes a file's variants with it. It removes temporary files that a crashed disk write left behind. It removes an inbound message 30 days after it was settled, or at most 60 days after receipt if nobody processed it. A file attached to a record, embedded in saved rich text, or copied from a message onto a record of the app's is never removed by these jobs. Not promised: that a file detached today is kept for a further day; that an image uploaded into an editor survives if the text is saved more than a day later (it is dropped without an error); that bytes left by a failed write are always found (bytes with no row are not); that clean-up is prompt during a storage outage; that a reference the app keeps to a blob outside <code>vein_attachments</code> protects it.</p></blockquote>
 <ul>
-  <li>Call <code>purge(blob)</code> when the record that owns a file is deleted, or when a person asks for their data to be erased.</li>
-  <li>A blob no record links to (after <code>detach</code>, or a direct upload that was never attached) is not cleaned up by Vein. Purge such blobs from a <a href="../jobs/">recurring job</a>.</li>
-  <li>Backups of the database and of the storage folder keep deleted files until the backups expire.</li>
+  <li><strong>How it walks.</strong> The job calls <code>vein.storage.sweep_unattached(older_than, limit, after)</code>, 500 candidates a call from the lowest id, at most 20 calls a night, then <code>vein.storage.sweep_disk_tmp</code> on <code>storage/</code>. Each answers a <code>Swept</code>: <code>removed</code>, <code>kept</code>, <code>failed</code>, and for the first <code>examined</code> and <code>last</code>, the id to go on after. A file it cannot remove is passed over; three failures in a row stop the night's walk. The job logs one record a step on <code>&lt;app&gt;.storage</code>, such as <code>swept op=sweep_unattached removed=1 kept=0 failed=0 examined=1 rounds=1 more=false</code>, at <code>Warn</code> when a step failed, and never fails its job: the next night is its retry.</li>
+  <li><strong>Your own foreign keys.</strong> A row of your app that references <code>vein_blobs</code> by a foreign key keeps the file, counted <code>kept</code>. A key declared <code>ON DELETE CASCADE</code> or <code>SET NULL</code> instead lets the sweep delete or blank your rows when it removes the file, so declare such keys <code>RESTRICT</code> (the default Vein's migrations write) or attach through <code>vein.storage</code>.</li>
+  <li><strong>At most 10,000 files are looked at a night,</strong> from the lowest id. An app that holds more than 10,000 files by its own references to <code>vein_blobs</code> (not through attachments), older than its orphans, reaches no orphan until it raises <code>MOST_SWEEP_ROUNDS</code> in its <code>app/storage_sweep.blood</code> or attaches through <code>vein.storage</code>. The night's record shows it: <code>kept</code> near <code>examined</code>, and <code>more=true</code>.</li>
+  <li><strong>The grace period</strong> is <code>storage.sweep_grace_hours</code> (from 2 to 87,600; the package reads anything under 2 hours as 2, since an upload target is valid an hour). The temporary files' grace is the same.</li>
+  <li><strong>During a storage outage</strong> a removal holds the database's write lock while it waits on the store, so on SQLite other writers wait. On PostgreSQL a removal waits at most 5 seconds for a row lock, then leaves the file for the next night.</li>
 </ul>
+
+<h2 id="personal-data">Personal data and deletion</h2>
+<p>Uploaded files can hold personal data. Vein removes what nothing is attached to, as above, and keeps every attached file until the app removes it. What each store keeps:</p>
+<div class="docs-table" role="region" aria-label="How long stored data is kept" tabindex="0">
+<table>
+  <thead>
+    <tr><th scope="col">What</th><th scope="col">Kept</th><th scope="col">Setting and deletion path</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>A file attached to a record</td><td data-label="Kept">Until the app purges it</td><td data-label="Setting and deletion path"><code>vein.storage.purge(blob)</code>, when the owning record is deleted or a person asks for their data to be erased</td></tr>
+    <tr><td>A file nothing is attached to, with its variants</td><td data-label="Kept">24 hours from upload, then the next nightly run</td><td data-label="Setting and deletion path"><code>storage.sweep_grace_hours</code>; <code>StorageSweep</code></td></tr>
+    <tr><td><code>.tmp</code> files a crashed disk write left under <code>storage/</code></td><td data-label="Kept">The same grace</td><td data-label="Setting and deletion path"><code>StorageSweep</code> (<code>sweep_disk_tmp</code>)</td></tr>
+    <tr><td>An inbound message, settled</td><td data-label="Kept">30 days after it was settled</td><td data-label="Setting and deletion path"><code>mailbox.retention_days</code> (1 to 3,650); the mailbox's nightly sweep</td></tr>
+    <tr><td>An inbound message nobody processed</td><td data-label="Kept">Marked failed after 30 days, removed 30 days later</td><td data-label="Setting and deletion path">The same</td></tr>
+    <tr><td>Live-update messages</td><td data-label="Kept">24 hours, and a stream's newest 1,000</td><td data-label="Setting and deletion path"><code>cable.retention_hours</code>; trimmed as new ones are published (<code>PubSub.DbWith</code>, <code>vein.cable.pg</code>, the Redis layer's <code>retention</code>; <code>PubSub.Db</code> keeps a fixed 24 hours)</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Backups of the database and of the storage folder keep deleted files until the backups expire.</p>
 
 <h2 id="before-you-rely">Before you rely on it</h2>
 <ul>
   <li><strong>Uploads are held in memory.</strong> At Blood 0.0.25 the server reads a whole upload body, up to 100 MiB, into memory before the app sees it. A new app takes at most 4 upload bodies at once per process; a fifth answers 503 with <code>Retry-After: 1</code>.</li>
   <li><strong>One uploader can hold every slot.</strong> One holder of a valid upload token can occupy all 4 slots with slow or aborted uploads for up to two minutes at a time, and a target stays valid for an hour. Require sign-in for upload targets, as the example does.</li>
-  <li><strong>Unattached blobs are not cleaned.</strong> A target can be requested 60 times an hour per client, each for up to 100 MiB, and nothing removes the rows or stale temporary files of uploads that never finish.</li>
-  <li><strong>The upload limit counts per process and per client address.</strong> Without <code>web.trusted_proxies</code> set in production every client shares one counter. See <a href="../cache/">Cache</a>.</li>
+  <li><strong>Unattached files stay a day.</strong> A target can be requested 60 times an hour, each for up to 100 MiB, and what is never attached stays until the nightly clean-up passes its grace period. Bytes a failed write left with no row are never found.</li>
+  <li><strong>The upload limit counts per process.</strong> A signed-in user is counted by their id; a visitor who is not signed in by client address, and without <code>web.trusted_proxies</code> set in production every such client shares one counter. See <a href="../cache/">Cache</a>.</li>
   <li><strong>Serving a whole file holds it in memory.</strong> The files service counts the whole-file replies being built in a process and answers 503 past 256 MiB.</li>
-  <li><strong>A PNG file over about 16 MiB has no variants.</strong> It is stored and served as a file, but Blood's <code>image</code> package cannot decode it, so every variant of it fails with <code>Integrity</code>, as a damaged file's does, and a cover frame built like the example's says "The cover cannot be shown." The limit is on the size of the file, not on its pixels: a 2700×2000 PNG of 32 KB decodes, and the same pixels stored as a 21.7 MB file do not. The largest PNG that decoded in the project's measurements was 16,699,429 bytes and the smallest that failed was 16,853,813. JPEG files of 20 MB and 36 MB decoded. It is the same on Blood 0.0.23, so it is not new in v0.5.0.</li>
+  <li><strong>A PNG file over 16 MiB has no variants.</strong> It is stored and served as a file, but every variant of it fails with <code>TooLarge</code> before decoding, and a cover frame built like the example's says "The cover cannot be shown." Blood's <code>image</code> package cannot decode some PNG files that large: the limit is on the size of the file, not on its pixels (a 2700×2000 PNG of 32 KB decodes, and the same pixels stored as a 21.7 MB file did not), and the check is cautious, since some PNG files of nearly 18 MB do decode. JPEG files of 20 MB and 36 MB decode.</li>
   <li><strong>Previews block the server.</strong> A tool run and an S3 read with retries block the thread that calls them, which in a request is every other request of that worker. Make previews in a job and answer only recorded previews from a request. The tools have no memory limit of their own: limit the container's memory.</li>
-  <li><strong>The upload route's refusals are not in the access log.</strong> The process root answers 404, 422 and 503 for a disk upload before its body is read, and logs nothing for them.</li>
+  <li><strong>The upload route answers before the body.</strong> The process root answers 404 (a token that does not verify), 411 (no length), 422 (another length) and 503 (every slot taken) for a disk upload before its body is read; each is logged, with the token masked.</li>
   <li><strong>Signed paths rest on unaudited cryptography.</strong> See <a href="../security/">Security</a>.</li>
 </ul>
 
-<h2 id="what-is-coming">What is coming</h2>
-<p>None of this is in v0.5.0. The work is scheduled in wave 4 unless it is marked Later.</p>
+<h2 id="status">What is built</h2>
 <ul>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> clean-up of unattached blobs (rows from a direct upload that never finished or was never attached, and bytes with no record) and of the stale temporary files the disk store leaves after a crash. Today that is a recurring job you write; it matters for disk space and for personal data you did not mean to keep.</li>
-  <li><strong>Planned (wave 4, the hardening pass; waits on Blood):</strong> upload bodies spooled to disk instead of held in memory, once the Blood server builds its spooling body plan. The cap of 4 uploads at once per process exists because of the memory each one holds today.</li>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> an upload-target quota per user, not only per client address, so one account cannot fill your storage from many addresses.</li>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> a 411 answer for a chunked upload that states no length, and the upload slot's two-minute lifetime tied to the server's own idle limit.</li>
-  <li><strong>Planned (wave 4, the hardening pass):</strong> an answer you can act on for a PNG too large to decode. Today it fails like a damaged file. It may become a <code>TooLarge</code> answer from a check on the file's size before decoding, or go away if Blood's <code>image</code> package comes to decode such files; which of the two is not decided.</li>
-  <li><strong>Planned (wave 4):</strong> <code>vein.richtext</code>, a rich content model that embeds stored files by signed id, sanitises on write and renders to HTML and plain text. It will let a post's body carry its own images and attachments.</li>
-  <li><strong>Planned (wave 4):</strong> <code>vein.mailbox</code>, inbound mail, which will keep each raw message in storage.</li>
-  <li><strong>Planned (wave 4, the PostgreSQL pass):</strong> the storage tables' migration will be run on a real PostgreSQL server, in both directions.</li>
+  <li><strong>Built (wave 3, v0.4.0):</strong> stored files and attachments, direct uploads, signed paths and the serving rules, image variants, video and PDF previews, the disk and S3 stores.</li>
+  <li><strong>Built (wave 4, v0.6.0):</strong> the nightly clean-up of unattached files and temporary files, with its grace setting; upload targets counted per signed-in user; the 411 for an upload with no length, and the upload slot tied to the server's idle time; a PNG source over 16 MiB answered <code>TooLarge</code>; the upload route's refusals logged; <a href="../rich-text/">rich text</a>, which embeds stored files by signed reference, and <a href="../inbound-mail/">inbound mail</a>, which keeps each raw message in storage; the storage tables run on PostgreSQL 19.0 and 15.20.</li>
+</ul>
+
+<h2 id="what-is-coming">What is coming</h2>
+<p>None of this is in v0.6.0.</p>
+<ul>
+  <li><strong>Later, waiting on Blood:</strong> upload bodies spooled to disk instead of held in memory, once the Blood server builds its spooling body plan. The cap of 4 uploads at once per process exists because of the memory each one holds today.</li>
+  <li><strong>Later, waiting on Blood:</strong> variants of PNG files over 16 MiB, once Blood's <code>image</code> package decodes them.</li>
   <li><strong>Later:</strong> mirroring files to a second store. It is not in version 1.</li>
 </ul>
 </article>

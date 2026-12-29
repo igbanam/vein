@@ -143,7 +143,7 @@ pub fn run_job(move job: Jobs, mut steps: vein.job.Steps)
         // vein:job-arms
     }
 }</code></pre></figure>
-<p>The generator refuses a name it cannot use (a reserved word, a type the app already declares, <code>Mail</code>, <code>Ping</code>) and says why.</p>
+<p>The generator refuses a name it cannot use and says why: a reserved word; a type the app or its generators already declare (among them <code>StorageSweeps</code>, <code>Walked</code>, <code>ExpiredSessions</code> and the test layers <code>SweepTestKeys</code>, <code>SweepTestBlobs</code>, <code>SweepTestStuckBlobs</code>, <code>SweepTestLines</code>, <code>SweepTestLog</code>, <code>TrimTestKeys</code>, <code>TrimTestLines</code> and <code>TrimTestLog</code>); the jobs an app already has, <code>Mail</code>, <code>Ping</code>, <code>StorageSweep</code> and <code>SessionTrim</code>; and a name whose snake form is <code>job</code> or <code>steps</code>.</p>
 <p>To enqueue, call <code>vein.job.enqueue</code> with the job and its options:</p>
 <figure class="code-block"><figcaption>pkg/vein/job</figcaption><pre data-copy data-sample="repo:pkg/vein/job/envelope.blood"><code data-lang="blood">pub struct Options {
     pub queue: str = "default"
@@ -173,13 +173,13 @@ pub fn run_job(move job: Jobs, mut steps: vein.job.Steps)
 <p>The job is kept if and only if <code>t</code> commits. There is no second system to keep in step, so no job is lost when the commit fails and no job runs for a change that never happened.</p>
 
 <h2 id="claims">Claims and fencing tokens</h2>
-<p>A worker claims the next ready job with one atomic statement (<code>UPDATE ... WHERE id = (SELECT ... LIMIT 1) RETURNING</code>, with <code>FOR UPDATE SKIP LOCKED</code> on PostgreSQL). The claim is a lease, and lease times use the database's clock, not the worker's.</p>
-<p>Each claim increments a fencing token. <code>complete</code>, <code>retry</code> and <code>checkpoint</code> succeed only with the current token. Suppose a worker pauses for longer than its lease, another worker claims the job, and then the first one wakes up and tries to mark it done: its token is stale, so the write fails with <code>LeaseLost</code> and cannot overwrite the newer claim.</p>
+<p>A worker claims the next ready job. On SQLite the claim is one atomic statement (<code>UPDATE ... WHERE id = (SELECT ... LIMIT 1) RETURNING</code>) under the database's write lock. On PostgreSQL it is one <code>READ COMMITTED</code> transaction that never waits on another claim (<code>FOR UPDATE SKIP LOCKED</code>) and holds at most one advisory lock. The claim is a lease, and lease times use the database's clock, not the worker's (<code>clock_timestamp()</code> on PostgreSQL).</p>
+<p>Each claim increments a fencing token. <code>complete</code>, <code>retry</code>, <code>checkpoint</code> and extending the lease succeed only with the current token, and a lease that has run out cannot be extended. Suppose a worker pauses for longer than its lease, another worker claims the job, and then the first one wakes up and tries to mark it done: its token is stale, so the write fails with <code>LeaseLost</code> and cannot overwrite the newer claim.</p>
 
 <h2 id="guarantees">The guarantees, exactly</h2>
 <ul>
   <li><strong>Delivery is at least once.</strong> A job runs at least once and may run more than once: a worker whose lease runs out while its job is still running loses the job to another worker. Write jobs so that a second run does no harm.</li>
-  <li><strong>One live claim.</strong> A job runs under at most one valid claim at a time. Every write on a claim names its fencing token; a stale holder gets <code>LeaseLost</code> and changes nothing.</li>
+  <li><strong>One live claim.</strong> A job has at most one valid claim at a time. Every write on a claim names its fencing token: a holder whose job another worker has claimed gets <code>LeaseLost</code> and changes nothing. A holder whose lease ran out with no successor yet can still save a step's position, then gets <code>LeaseLost</code>; the job resumes from that position on its next claim. A worker that outlives its lease can still be running beside its successor, which is why delivery is at least once.</li>
   <li><strong>Transactional enqueue:</strong> a job enqueued inside a transaction on the queue's own database is visible if and only if that transaction commits, when the queue layer is provided inside the transaction, as <code>enqueue_in</code> does.</li>
   <li><strong>Ordering:</strong> ready jobs on one queue are claimed by priority, then by id. Nothing else is ordered.</li>
   <li><strong>De-duplication:</strong> with <code>Options.key</code> set, a second job with the same key is dropped while the first is queued or running, and <code>enqueue</code> returns <code>.None</code>. The key is free again once that job finishes or fails.</li>
@@ -203,13 +203,14 @@ pub fn Cursor.position(c: Cursor) -&gt; Option&lt;i64&gt; {
 pub fn Cursor.advance(mut c: Cursor, position: i64) needs { Queue } fails { Error } {
     // ...
 }</code></pre></figure>
-<p>A claim's lease is five minutes by default. A job that runs longer than its lease without calling <code>advance</code> can be claimed by another worker and run twice; that is the at-least-once rule above, not a fault.</p>
+<p>A claim's lease is five minutes by default. A job that runs longer than its lease without calling <code>advance</code> can be claimed by another worker and run twice; that is the at-least-once rule above, not a fault. A step whose work between two <code>advance</code> calls outlasts the lease fails at each <code>advance</code>: it keeps its progress, but each failure counts an attempt, so it can reach <code>max_attempts</code>. Call <code>advance</code> well within the lease.</p>
 
 <h2 id="concurrency">Concurrency limits</h2>
 <p>A concurrency key holds jobs back instead of dropping them: at most <code>limit</code> jobs that share the key hold a live claim at once, and the others wait.</p>
 <figure class="code-block"><figcaption>one cleanup at a time</figcaption><pre data-copy data-sample="unchecked:a call written for this page; no file in the repository holds it"><code data-lang="blood">let options = vein.job.Options { concurrency: .Some(vein.job.Concurrency { key: "cleanup", limit: 1 }) }
 let _ = sql.tx_write { mut t =&gt; enqueue_in(t, Jobs.Cleanup(Cleanup {}), options)? }?</code></pre></figure>
-<p>A limit of 0 is stored as 1. On SQLite the claim is one statement under the database's write lock. On PostgreSQL, which has not been run against a server yet, the claim can exceed a limit in a narrow race: a key whose first job appears between the lock statement and the claim statement is not serialised.</p>
+<p>A limit of 0 is stored as 1. On SQLite the claim is one statement under the database's write lock. On PostgreSQL, run on 19.0 and 15.20, a job with a concurrency key is taken only while that key's live claims (claimed, lease not run out by the database's clock) are below the job's limit, counted under the key's lock, however jobs and keys appear meanwhile; every later write on a claim is fenced by its token. A job whose key another worker's claim holds locked is skipped for that poll.</p>
+<p>What is not promised: that at most <code>limit</code> jobs of a key are executing (a worker that outlives its lease runs beside its successor); that a ready job is claimed on the first poll, or that an empty claim means an empty queue; anything for a claim made inside your own transaction; anything for jobs of one key that give different limits.</p>
 
 <h2 id="recurring">Recurring jobs</h2>
 <p><code>config/recurring.toml</code> lists the jobs to push on a schedule. This is the example app's, which runs its clean-up job at the top of every hour:</p>
@@ -224,8 +225,9 @@ job = "Cleanup"</code></pre></figure>
   <li><strong>A fire time is pushed at most once,</strong> by however many schedulers share the database: the run is recorded before the push. There is one exception: a push that fails after it committed (an unknown outcome) is treated as failed and pushed again, so that fire time can run twice.</li>
   <li>A scheduler that stops between recording a run and pushing it loses that one fire time.</li>
   <li>Nothing is back-filled: fire times at or before a scheduler started, and those missed while no scheduler ran, are not pushed.</li>
-  <li>The scheduler also trims failed jobs older than 30 days and its own run records older than 7 days.</li>
+  <li>The scheduler also trims failed jobs older than 30 days and its own run records older than 7 days (<code>jobs.failed_retention_days</code> and <code>jobs.runs_retention_days</code> in a new app).</li>
 </ul>
+<p><strong>The nightly jobs a new app already has.</strong> A full app's <code>config/recurring.toml</code> runs <code>StorageSweep</code> at 04:00 UTC, the clean-up of stored files nothing is attached to (see <a href="../files/#clean-up">Files</a>). <code>vein generate mailbox</code> adds <code>MailboxSweep</code> at 03:30 UTC, and <code>vein generate authentication</code> in an <code>--api</code> app adds <code>SessionTrim</code> at 04:15 UTC. Each is inserted at <code># vein:recurring</code>, the file's last line. These jobs log what they did and never fail: the next night is their retry, since a failed job would be retried within seconds. None of them runs unless <code>jobs schedule</code> and <code>jobs work</code> do.</p>
 
 <h2 id="outbox">A queue in its own database</h2>
 <p>Set <code>queue.database.path</code> (<code>queue.database.url</code> in a PostgreSQL app) and the queue lives in a database of its own. A transaction on the app's database can no longer hold the job, so the job goes into an outbox table in the app's database instead, with <code>enqueue_outboxed_in</code> from <code>app/jobs.blood</code>, and a relay moves it across:</p>
@@ -277,18 +279,15 @@ blog jobs discard all</pre>
   <li><strong>Built (wave 2a):</strong> the queue with its database, memory and null layers; enqueue with priorities, delayed runs and de-duplication keys; claims with fencing tokens; bounded retries with back-off; the worker loop.</li>
   <li><strong>Built (wave 2b):</strong> <code>jobs work</code> in generated app binaries.</li>
   <li><strong>Built (wave 3, v0.4.0):</strong> <code>vein generate job</code>; recurring jobs from <code>config/recurring.toml</code> and <code>jobs schedule</code>; named steps that resume at the last saved one; concurrency limits; the outbox and <code>jobs relay</code> for a queue in a separate database; <code>jobs failed</code>, <code>retry</code> and <code>discard</code>.</li>
-  <li><strong>Not yet exercised:</strong> the PostgreSQL claim and its locks are written but have not been run against a server.</li>
+  <li><strong>Built (wave 4, v0.6.0):</strong> the queue run on PostgreSQL 19.0 and 15.20, with its claim restructured (the concurrency race closed, at most one advisory lock a claim, leases on <code>clock_timestamp()</code>, a lapsed lease no longer extended); the retention settings; the nightly <code>StorageSweep</code>, <code>MailboxSweep</code> and <code>SessionTrim</code>; a benchmark of a job's round trip in <code>examples/blog/bench.blood</code>, compared with a saved baseline before a release (this site quotes no figure from it).</li>
 </ul>
 <aside class="note" role="note">
   <p>An app made by v0.1.0 to v0.3.0 has the old job table and the old <code>run_job</code>. <a href="../upgrading/">Upgrading</a> has the statements to run by hand and the code to copy. The generated <code>config/deploy.yml</code> runs <code>jobs work</code> as a role of its own and has a commented role for <code>jobs schedule</code>, to run on one host only; see <a href="../deployment/">Deployment</a>.</p>
 </aside>
 
 <h2 id="what-is-coming">What is coming</h2>
-<p>None of this is in v0.5.0.</p>
+<p>None of this is in v0.6.0.</p>
 <ul>
-  <li><strong>Planned (wave 4):</strong> the queue on PostgreSQL, run against a real server and its claim restructured. The sweep will close the narrow race in which a concurrency limit can be exceeded, cut the locks a claim takes when many keys are open, and settle which database clock the leases read. It is what will make a PostgreSQL app's queue something you can rely on; today that is the SQLite queue.</li>
-  <li><strong>Planned (wave 4):</strong> a measured baseline for a job's round trip, taken with <code>blood bench</code> and kept as a regression gate. Until then this site quotes no figure for the queue.</li>
-  <li><strong>Planned (wave 4):</strong> inbound mail (<code>vein.mailbox</code>), which is built on this queue and will clean up the mail it has stored with a job. See <a href="../mail/#what-is-coming">Mail</a>.</li>
   <li><strong>Not planned:</strong> other queue backends. The queue is a seam, so one can be written, but the database queue is the one Vein keeps.</li>
 </ul>
 </article>
