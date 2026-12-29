@@ -34,7 +34,8 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   PostgreSQL, full and `--api`.
 - An edit inserts before its anchor line, once. An `optional` edit whose file or anchor is missing
   is skipped by `vein generate` with a `skip <path> has no line '<anchor>' … add it there by hand:
-  <line>` note; the 0.6.0 anchors are optional (`// vein:roots`, `# vein:recurring`, `# vein:pins`,
+  <line>` note (an insert of more lines: `add these lines there by hand:`, then each line on its
+  own line, indented, so they paste as printed); the 0.6.0 anchors are optional (`// vein:roots`, `# vein:recurring`, `# vein:pins`,
   `// vein:imports`), so an app made before 0.6.0 gets `skip` lines, not a refused plan.
 - A source is refused before anything else when its tag, rev, dir or URL breaks the character
   rules. A mailbox pattern is refused outside `[A-Za-z0-9._+*@-]` (so it can never end or escape

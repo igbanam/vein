@@ -131,9 +131,22 @@ $ vein generate channel Room
   skip    config/importmap.toml has no line '# vein:pins', so this was not added; add it there by hand: "channels/room" = "channels/room.js"
   skip    assets/application.js has no line '// vein:imports', so this was not added; add it there by hand: import "channels/room"
 $ vein generate mailbox Support support@*
-  skip    main.blood has no line '// vein:roots', so this was not added; add it there by hand: // The mail relay wraps the root: after Site.Root(web) in serve_site's provide. MailRelay(web),
-  skip    config/recurring.toml has no line '# vein:recurring', so this was not added; add it there by hand: [[task]] name = "mailbox_sweep" cron = "30 3 * * *" job = "MailboxSweep"
+  skip    main.blood has no line '// vein:roots', so this was not added; add these lines there by hand:
+          // The mail relay wraps the root: after Site.Root(web) in serve_site's provide.
+          MailRelay(web),
+  skip    config/recurring.toml has no line '# vein:recurring', so this was not added; add these lines there by hand:
+          [[task]]
+          name = "mailbox_sweep"
+          cron = "30 3 * * *"
+          job = "MailboxSweep"
 ```
+
+The mailbox's two `skip` lines were changed after this run, by ruling L-fw-skip-lines (wave 4's
+final-review fix wave): the run printed each insert joined on one line (`add it there by hand: //
+The mail relay wraps the root: … MailRelay(web),` and `[[task]] name = "mailbox_sweep" …`), which
+pasted as printed mounts nothing or is not TOML. They are shown above as v0.6.0 prints them,
+from a run of the fix branch's `vein` on a new app with both anchors removed; the channel's two
+lines (single-line inserts) are unchanged.
 
 `vein generate model`, `controller`, `resource`, `scaffold` (with a `rich_text` field), `migration`,
 `job` and `mailer` printed no `skip` line. After the step, the same `channel`, `mailbox`, `scaffold

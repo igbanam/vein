@@ -138,9 +138,10 @@ steps say `tag: "v0.6.0"`, as 0.5.0's upgrade did before its tag existed.
    so this was not added; add it there by hand: "channels/room" = "channels/room.js"` and `skip
    assets/application.js has no line '// vein:imports', so this was not added; add it there by
    hand: import "channels/room"`; `vein generate mailbox Support support@*` printed `skip
-   main.blood has no line '// vein:roots', …: … MailRelay(web),` and `skip    config/recurring.toml
-   has no line '# vein:recurring', …: [[task]] name = "mailbox_sweep" cron = "30 3 * * *" job =
-   "MailboxSweep"`; model, controller, resource, scaffold (with `rich_text`), migration, job and
+   main.blood has no line '// vein:roots', …` and `skip    config/recurring.toml has no line '#
+   vein:recurring', …`, each followed by the lines to add, one per line and indented, so they
+   paste as printed (the run printed them joined on one line; changed after it, ruling
+   L-fw-skip-lines); model, controller, resource, scaffold (with `rich_text`), migration, job and
    mailer printed none. After it none printed any, and `vein ci` passed with all four added (260 of
    260 SQLite, 256 of 256 PostgreSQL), `vein build` too.
 8. **The mail preview's sandbox, before `vein generate mailer`**: `.with_header(
