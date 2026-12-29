@@ -69,7 +69,9 @@ This app lives in the Vein repository as its example, so a few things differ fro
   `app/site.blood`). Keep a test for both sides of each (anonymous refused, signed-in works) when
   you add a write.
 - The parts written by hand on top of the generators' output say "by hand" in their comments:
-  the cover and the live index of the posts, the Comments channel and its page module
+  the cover and the live index of the posts, the post's rich-text body with the cover embedded in
+  it (`app/models/post.blood`), comments by mail (`Comments.receive` in
+  `app/mailboxes/comments.blood`), the Comments channel and its page module
   (`assets/channels/comments.js`, which makes its own consumer so signed-out pages open no
   socket), the clean-up job, and the seeds, which store two readers in development only
   (`db/seeds.blood`; keep that guard).

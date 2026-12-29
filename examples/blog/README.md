@@ -26,6 +26,22 @@ in production a seed of your own (`User.register`, with a password read from the
 never written in a file). Before you deploy anything built from this example, decide who may sign
 in and what each of them may change.
 
+## Rich text and comments by mail
+
+A post's body is rich text (`vein.richtext`): the form's markup is sanitised when it is stored,
+and the show page renders it. A cover chosen in the form is embedded at the head of the body, so
+the body shows it as a figure and the cover frame shows its sized variants. Bodies written before
+were moved into rich text by the migration `move_post_bodies_to_rich_text`.
+
+A reader can also comment by mail. The relay delivers each message to `POST
+/vein/mailbox/relay` (`vein generate mailbox Comments 'comments+*@*'` wrote it), and `jobs work`
+hands a message to `comments+<post id>@<your domain>` to `Comments.receive`
+(`app/mailboxes/comments.blood`): when its `From` is a reader's address, its plain text (at most
+500 bytes, as a typed comment) goes live to the pages following that post's comments. The `From`
+header is the sender's word: let the relay accept only mail that passes your domain's SPF, DKIM
+and DMARC checks. The relay's password is `mailbox.ingress_password` in the credentials (`vein
+credentials show`); `jobs schedule` sweeps settled messages nightly (`mailbox_sweep`).
+
 ## Secrets
 
 `config/credentials.enc` holds the secrets, sealed with `config/master.key`; open them with
