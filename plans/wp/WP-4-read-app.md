@@ -45,6 +45,20 @@ attached elsewhere, so a cover attached to the post could never also be in its b
 old link keeps covers stored before — cost if wrong: an edit that deletes the embed element from
 the body's markup also removes the cover (the form shows the element in the textarea).
 
+Ruling 13a-cover-replace (lead, fix round 1): a new cover replaces the embed element at the very
+head of the body (blanks aside) instead of stacking, in `Post.create` and `Post.patch` alike
+(`with_cover` drops that element by text: `<vein-embed ` up to the first `</vein-embed>`, the
+stored form `vein.richtext` writes) — why: "cover" means the head figure; two figures contradict
+the name and the test — cost if wrong: a first embed written at the head by hand is swapped for
+the cover (the model doc, the example README and the notes say so); embeds further on stay.
+
+Ruling 13a-body-presence (fix round 1): a post needs a body again: an empty or blank markup is
+`Invalid` on `body` in `Post.create` and in `Post.patch` when a text is sent, and `Post.create`
+takes the text before the optional cover (no default) — why: the draft had `presence: true` on
+the body before it was a rich text, and nothing about rich text makes an empty body right for a
+post; a default that is always refused would be a trap — cost if wrong: a post whose body is only
+a cover must carry some text; markup that sanitises to nothing (a lone `<script>`) is not caught.
+
 Ruling 13a-body-move: the migration `move_post_bodies_to_rich_text` copies each old body into
 `vein_rich_texts` as one escaped paragraph and drops the column; rolling back brings the column back
 empty — why: the old body was plain text shown escaped, so escaping keeps what readers saw; a
