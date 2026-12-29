@@ -78,14 +78,114 @@ schedule` and `jobs work` logs). Rulings marked (1) are the first session's, (2)
   example's `From` trust and the retried comment) and rich text (a direct upload is
   `application/octet-stream` until its bytes arrive, so an early embed renders as a link) — why:
   item 12 — cost if wrong: two list items on 13b's pages.
-- Ruling 13c-coming-metrics (2, kept from 1): the landing `coming` lists "Metrics and tracing
-  exporters" among the later decisions, though the status page's list (rows of the map) does not
-  — why: design 9 names them as extension points outside the approved list, a source; they are
-  not a parity row, so the status page's "rows marked Later" sentence is right without them — cost
-  if wrong: one item to add to the status page.
+- Ruling 13c-coming-metrics (2, kept from 1; fix round 1): the landing `coming` lists "Metrics
+  and tracing exporters" among the later decisions; in fix round 1 the status page's "Later, by a
+  decision of its own" gained the same item in the words of the landing, pipeline and the-app pages
+  — why: design 9 names them as extension points outside the approved list, and `docs/website.md`
+  wants the same items with the same status words — cost if wrong: none.
 - Ruling 13c-browsers (1): the status page says what was checked in a browser was checked in
   Chromium, Safari and Firefox not tried — why: the brief ("unless Task 14 runs them") — cost if
   wrong: Task 14 changes the line if it runs them.
+
+## The runs behind the landing's claims (fix round 1)
+
+Every comment in `site/index.html` and `site/assets/js/terminal.js` that says something was run
+on v0.6.0 rests on one of these runs.
+
+**The scratch app.** It lived outside the repository with its own `BLOOD_DB`, on 2026-12-29. The
+`vein` used was built from the trunk at fc5cde4; the trunk's later commits (47e9a24, d2c7c30)
+change only `tools/vein-upstream`. Steps:
+
+1. `vein new blog --vein-path <this worktree>`, then
+   `vein generate scaffold Post title:str body:rich_text`, then `vein generate authentication`,
+   then `vein db migrate`. These printed the lines and counts of the landing terminal: 44 more
+   files and 3 notes; 6 more files and 3 notes; 11 files, 6 edits and 11 notes;
+   `views: compiled 14 templates into gen/views (16 files written, 0 unchanged)` and
+   `6 migrations applied`.
+2. First Pulse's own edits, copied from the page:
+   - the seed;
+   - `Authentication` in `Posts.Live`'s needs, and `Authentication.require()` at the head of
+     `new` and `create`;
+   - the `post` partial and the listening index;
+   - the broadcasting `Post.create_with`.
+3. `vein db seed` printed `the seeds are loaded`.
+4. `./blog serve --port 3917` on 127.0.0.1. It was stopped after the checks:
+   `vein.web.serve: stopped drain_ms=0`.
+
+**Demo 11: sign-in.** Run with curl. Each POST carried the form's `authenticity_token` from
+`GET /session/new` and its cookie. Cookie values are shown as `…`.
+
+```
+$ curl -i -X POST http://127.0.0.1:3917/session  (session[email]=nobody@example.com, a unknown password, the form's token)
+HTTP/1.1 303 See Other
+Location: /session/new
+Set-Cookie: _session=…; Path=/; Max-Age=1209600; SameSite=Lax; HttpOnly
+  flash on the next GET /session/new: Try another email address or password.
+  then GET /posts/new with that cookie -> 303 http://127.0.0.1:3917/session/new
+$ curl -i -X POST http://127.0.0.1:3917/session  (session[email]=ada@example.com, a wrong password, the form's token)
+HTTP/1.1 303 See Other
+Location: /session/new
+Set-Cookie: _session=…; Path=/; Max-Age=1209600; SameSite=Lax; HttpOnly
+  flash on the next GET /session/new: Try another email address or password.
+  then GET /posts/new with that cookie -> 303 http://127.0.0.1:3917/session/new
+$ curl -i -X POST http://127.0.0.1:3917/session  (session[email]=ada@example.com, a right password, the form's token)
+HTTP/1.1 303 See Other
+Location: /
+Set-Cookie: _session=…; Path=/; Max-Age=1209600; SameSite=Lax; HttpOnly
+  then GET /posts/new with that cookie -> 200
+$ curl -i http://127.0.0.1:3917/posts/new  (no cookie)
+HTTP/1.1 303 See Other
+Location: /session/new
+session cookie before sign-in (sha1 prefix) 7e7a9044, after 3598efa3
+try 1: HTTP/1.1 303 See Other
+… tries 2 to 6 the same
+try 7: HTTP/1.1 429 Too Many Requests Retry-After: 180
+… tries 8 to 11 the same
+```
+
+Four POSTs to `/session` came before try 1: the three above and the cookie check. So try 7 was
+the eleventh in the window. Everything the demo shows matches this run, and nothing in the demo
+changed:
+
+- an unknown address and a wrong password both get `303 See Other`, `Location: /session/new`
+  and the flash "Try another email address or password.";
+- the right password gets `303`, `Location: /`, and a new session cookie (its value changed);
+- the eleventh try is turned away with 429 and `Retry-After: 180`;
+- an anonymous visitor to a guarded page is redirected to `/session/new`.
+
+**Demo 8 and First Pulse's stream.** Run with curl while a post was created as Ada:
+
+```
+$ curl -N http://127.0.0.1:3917/vein/cable/stream?s=…   (the index page's signed stream; listening while a post is created)
+POST /posts as ada@example.com (post[title]=Hello, post[body]=<p>The <strong>first</strong> post.</p>): 303 http://127.0.0.1:3917/posts/1
+id: 1
+data: <turbo-stream action="prepend" target="posts"><template><li id="post_1"><a href="/posts/1">Hello</a></li>
+data: </template></turbo-stream>
+
+$ curl -N -H 'Last-Event-ID: 0' http://127.0.0.1:3917/vein/cable/stream?s=…   (a reconnect that saw nothing)
+id: 1
+data: <turbo-stream action="prepend" target="posts"><template><li id="post_1"><a href="/posts/1">Hello</a></li>
+data: </template></turbo-stream>
+
+$ curl -N -H 'Last-Event-ID: 1' (a reconnect that saw id 1): 0 data lines
+GET /posts/1 body: <p>The <strong>first</strong> post.</p>
+```
+
+It matches First Pulse's quoted event. **The second window:** Chromium (Playwright) had
+`/posts` open, showing `["Hello"]`, while a second post was made with curl (`303 …/posts/2`).
+The list became `["Second", "Hello"]` with no reload and no console error.
+
+**"One binary" panels.**
+- `serve`, `jobs work` and `jobs schedule`: the lines shown are those of the first session's
+  run, in its scratch logs (`serve.log`, `work.log`, `sched.log`): the same text, with
+  timestamps, durations and request ids left out.
+- `db migrate`: from step 1 above.
+- `db check`, `jobs relay` and `routes` were run again on this app's binary:
+  - `db check` printed `the schema is up to date`;
+  - `jobs relay` printed `blog: jobs relay has nowhere to move jobs: queue.database is not set, so the queue is in the app's database: enqueue with enqueue_in, inside the transaction`;
+  - `routes` printed 23 lines. The seven shown are among them, and "… 16 more routes" is
+    correct (7 + 16 = 23).
+- The panels say `hello`, the app's name in the first session's run.
 
 ## The version grep (item 6)
 
