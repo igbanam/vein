@@ -29,8 +29,11 @@ in and what each of them may change.
 ## Rich text and comments by mail
 
 A post's body is rich text (`vein.richtext`): the form's markup is sanitised when it is stored,
-and the show page renders it. A cover chosen in the form is embedded at the head of the body, so
-the body shows it as a figure and the cover frame shows its sized variants. Bodies written before
+and the show page renders it; an empty or blank body is refused (422). A cover chosen in the form
+is embedded at the head of the body, so the body shows it as a figure and the cover frame shows
+its sized variants. A new cover takes the place of the embed at the very head of the body (the
+old cover, or a first embed you wrote there yourself, which is swapped too); embeds further on
+stay. Bodies written before
 were moved into rich text by the migration `move_post_bodies_to_rich_text`.
 
 A reader can also comment by mail. The relay delivers each message to `POST

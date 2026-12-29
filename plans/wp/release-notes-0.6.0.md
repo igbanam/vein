@@ -69,7 +69,9 @@ that fetches Vein at `tag: "v0.6.0"`; `vein about` prints `vein 0.6.0` and `bloo
   `build <commit> <target>`), uploaded to the tag's release on the owner's word. Building from the
   host package stays possible ("Build from source").
 - **The example app** (`examples/blog`) is regenerated at 0.6.0, its post's body is rich text with
-  the cover embedded in it, and readers can comment by mail (`comments+<post id>@…`).
+  the cover embedded at its head (a new cover takes the place of the embed at the body's very head,
+  so a hand-placed first embed there is swapped too; embeds further on stay), a post needs a
+  body, and readers can comment by mail (`comments+<post id>@…`).
 
 ## What changed for an existing app
 
@@ -254,6 +256,19 @@ New in 0.6.0, or found by its runs:
   database that refuses connections does not stall the server: requests that need it fail at once
   (500), `/up` keeps answering, and while a page follows a live update the cable logs its store's
   failures at most once per 5 to 60 seconds per stream.
+- **Inbound mail checks nothing about who sent a message.** Every header and part `vein.mailbox`
+  reads (`sender`, `subject`, `text_body`, `recipients`) is what the message's sender wrote; Vein
+  checks no SPF, DKIM or DMARC. Routing reads `X-Original-To` alone when it is present, so the relay
+  must set it to the envelope recipient before every other header and remove any that arrived.
+  Code that acts on `sender` (as the example's comments by mail do) must have the relay take in only
+  mail that passes the domain's SPF, DKIM and DMARC checks, or anyone can write as anyone. A
+  mailbox's `receive` can be handed the same message twice when its job is retried (the message is
+  settled after `receive` returns): make what it writes idempotent.
+- **The example's comments by mail trust `From`.** `Comments.receive` takes a message as a reader's
+  comment when its `From` is a reader's address, and `From` is the sender's word: let the relay
+  accept only mail that passes your domain's SPF, DKIM and DMARC checks, or anyone can comment as a
+  reader. A retried job can send a comment twice: the message is settled after `receive` returns,
+  and the comment is not stored to be checked against.
 - **Not built, waiting on Blood or by decision (W4-38)**: `trusted_proxies` as CIDR, body spooling,
   the drain's limits, a PNG over 16 MiB, revoking stream names and cable tokens, read replicas,
   raising `TOPICS_PER_TICK`; never run: `kamal setup` on a host, AWS S3, a successful STARTTLS
