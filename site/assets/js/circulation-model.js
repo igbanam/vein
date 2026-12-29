@@ -10,7 +10,7 @@ export const STAGES = [
   { id: 'router', label: 'Router', short: 'ROUTER', arm: 'core', code: 'http.dispatch(router, mut req)' },
   { id: 'controller', label: 'Controller', short: 'CONTROLLER', arm: 'core', code: 'fn show(id: i64) -> http.Response' },
   { id: 'model', label: 'Model', short: 'MODEL', arm: 'core', code: 'let post = Post.require(id)?' },
-  { id: 'view', label: 'View', short: 'VIEW', arm: 'core', code: 'vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post)))' },
+  { id: 'view', label: 'View', short: 'VIEW', arm: 'core', code: 'vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post, _body_text)))' },
   { id: 'finish', label: 'Finish · cookies · headers', short: 'FINISH', arm: 'out', code: 'vein.web.finish(move visit, move reply, config)' },
   { id: 'log', label: 'Request log', short: 'LOG', arm: 'out', code: '// one record, target vein.web.request' },
 ];

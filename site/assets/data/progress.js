@@ -37,7 +37,7 @@ export const PARITY = [
   { area: 'Core', feature: 'Environments, layered settings', vein: 'vein.Env, config loader', wave: '1', status: 'built' },
   { area: 'Core', feature: 'Encrypted credentials, credentials:fetch', vein: 'config/credentials.enc, <app> credentials fetch', wave: '1 · 3', status: 'built', note: 'The file and fetch in wave 1; vein credentials edit in wave 3.' },
   { area: 'Core', feature: 'Initialisers, engines, plugins', vein: 'Explicit wiring in main.blood; a plugin is a package with layers', wave: '2b', status: 'built' },
-  { area: 'Core', feature: 'Console', vein: "Scripts; db console is not available; use the database's own client", wave: '—', status: 'not-planned', note: 'A generated app parses db console and answers that it is not available. Blood has no REPL to build one on.' },
+  { area: 'Core', feature: 'Console', vein: "Scripts; db console is not available; use the database's own client", wave: '—', status: 'not-planned', note: 'A generated app parses db console and answers that it is not available. Run one-off code as a script with blood run.' },
   { area: 'Core', feature: 'Local CI (bin/ci)', vein: 'vein ci, config/ci.toml', wave: '3', status: 'built' },
   { area: 'Core', feature: 'Structured event reporting', vein: 'std.Log targets', wave: '1', status: 'built', note: 'Events are std.Log records with typed fields and a documented target each; log sinks and filters are the subscribers. There is no second event bus.' },
 
