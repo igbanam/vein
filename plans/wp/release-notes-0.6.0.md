@@ -268,9 +268,9 @@ New in 0.6.0, or found by its runs:
   another transaction holds its topic's lock (no `lock_timeout` is set: inside the caller's
   transaction `SET LOCAL` would change the caller's own), and on PostgreSQL a second migrator
   (`db migrate`, `serve --prepare`) waits for the first to finish.
-- **The Linux archives need a recent glibc** (L-fw-glibc): they are built on Debian 13 (glibc
-  2.41), and an older distribution may refuse them, naming a `GLIBC_2.…` version it lacks; build
-  from source there.
+- **The Linux archives need glibc 2.34 or newer** (L-fw-glibc): they are built on Debian 13 and
+  need glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on
+  the release candidate's binaries. On an older distribution, build from source.
 - **Inbound mail checks nothing about who sent a message.** Every header and part `vein.mailbox`
   reads (`sender`, `subject`, `text_body`, `recipients`) is what the message's sender wrote; Vein
   checks no SPF, DKIM or DMARC. Routing reads `X-Original-To` alone when it is present, so the relay
