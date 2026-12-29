@@ -56,7 +56,7 @@ not how its source is written, and we write our own code, tests and documentatio
 | Non-goal | What exists instead |
 |---|---|
 | Running Ruby code, gems or existing Rails apps | Apps are written in Blood. |
-| An interactive console (REPL) | `blood run script.blood` for one-off scripts, `<app> db console` for SQL. |
+| An interactive console (REPL) | `blood run script.blood` for one-off scripts. For SQL, `<app> db console` is not available; use the database's own client (`sqlite3`, `psql`) (ruling W4-37). |
 | MySQL or MariaDB | SQLite (default) and PostgreSQL. The adapter seam is `sql.Db`; a MySQL client is a later package. |
 | Browser-driven system tests | Request tests through the loopback caller, plus HTML assertions. Extension point documented. |
 | YAML fixtures | Typed fixture functions written in Blood. |
@@ -298,14 +298,21 @@ vein/                              the Vein workspace (this folder, named blood-
   tools/vein-check/                dependency, capability and convention checks, in Blood
   tools/vein-accept/               the end-to-end acceptance tool, in Blood
   tools/vein-upstream/             follows Blood releases: baseline, survey, impact (section 10.8)
+  tools/vein-pg/                   checks against a real PostgreSQL server (wave 4, WP-3A; W4-31)
+  tools/vein-release/              builds and packs the `vein` binary for a release (wave 4, WP-44; W4-40)
   examples/blog/                   the reference app; the acceptance target
   vendor/hotwire/                  pinned Turbo and Stimulus builds with SHA256SUMS
   conformance/                     behaviour tables as data files (section 11.3)
-  docs/guide/                      user documentation, original text
+  site/                            the site: Vein's marketing and its documentation (docs/website.md)
   docs/design/                     this design
-  skills/vein/SKILL.md             how an agent writes a Vein app
+  skills/vein/SKILL.md             how an agent writes a Vein app (wave 4, WP-42; W4-30)
   plans/                           delivery state (work-packages document, section 2)
 ```
+
+There is no `docs/guide/` (owner, 2026-12-27; ruling W4-2): the site is the guide. Its Blood
+samples, the READMEs' and the skill's are held to the code by a test in `tools/vein-check`
+(W4-26 to W4-28): each is a verbatim slice of code the gates compile, or is marked as an
+illustration with its reason.
 
 Inside a package, follow upstream rules: plain subfolders for internal splits, a facade file
 beside the folder, `*_tests.blood` beside the source in a `"tests"` batch, about fifteen source
@@ -632,7 +639,11 @@ Seams and names are in the contracts document.
   one generated `Settings` struct with `@derive(config.Config)` and a function per package that
   builds that package's plain `Config` value from it (C21). Vein packages never read files or
   the environment for settings. Invalid or missing keys are reported together, with secrets
-  redacted, before the server binds.
+  redacted, before the server binds. Tables merge key by key; a list set in a later source
+  replaces the earlier list whole, and an empty list clears it (wave 4, owner OQ-2: follow Blood;
+  0.5.0 merged lists item by item). An empty `web.hosts` accepts every host, which `serve` warns
+  of at start when bound beyond loopback (ruling L-hosts-signal); an empty `web.trusted_proxies`
+  believes no forwarded header (contracts 2, 12).
 - Credentials are one TOML document sealed with AES-256-GCM through `vein.crypto`, stored as
   `config/credentials.enc`. The key comes from `VEIN_MASTER_KEY` or `config/master.key`. The
   kernel opens the file with that key directly (`vein.crypto.MasterKey.open`), because the
@@ -666,8 +677,10 @@ comparison.
   secret only (ruling P55).
 - Every output carries a format version prefix so algorithms can change.
 - `Keys.Live` takes a list of secrets: the first signs, all verify. That is key rotation.
-- The rule, stated once: anything that uses a key or a secret, or produces security-relevant
-  randomness, goes through `vein.crypto`. Unkeyed digests (a SHA-256 of a file for an asset
+- The rule, stated once: anything that uses a key or a secret goes through `vein.crypto`.
+  Security-relevant randomness comes from the OS source (`std.sys.Random`); anything keyed goes
+  through `vein.crypto` (wave 4, ruling L-random-seam: six direct `std.sys.Random` draws exist,
+  all from the OS source, and stay where they are this wave). Unkeyed digests (a SHA-256 of a file for an asset
   name or a checksum) may use `std.crypto` or `std.hash` directly. `tools/vein-check` enforces
   the rule by a list of allowed `std.crypto` functions outside `vein.crypto`. Replacing the
   backend later means writing one new layer.
@@ -891,7 +904,8 @@ lists the migrations compiled into the binary; a test fails if a file in `db/mig
 from the list. Applying uses the bookkeeping table upstream `sql.migrate` defines (version,
 name, SHA-256 checksum), so an edited applied migration is refused. Rollback is Vein's own
 transaction: run `down`, delete the row. One migrator runs at a time, guarded by a database
-advisory lock on PostgreSQL and the write lock on SQLite.
+advisory lock on PostgreSQL and the write lock on SQLite. On PostgreSQL a second migrator waits
+for the first to finish, with no time limit (wave 4, ruling L-lock-wait; contracts 2).
 
 **Schema truth.**
 The struct declares the columns; the database must agree. `<app> db check` compares
@@ -932,8 +946,11 @@ probes must come through the proxy. A bare 409 (a stale record) is filled from `
 **The visit.** `Visit.open` reads the request id (or makes one), the client address, the session,
 the flash and the CSRF state. Upstream gives an app no peer address (ruling P78), so with
 `trusted_proxies` empty forwarded headers are ignored, the address is `""` and the scheme is `http`;
-with it non-empty, `X-Forwarded-For` is read right to left skipping trusted entries and
-`X-Forwarded-Proto` is believed. An app that sets `trusted_proxies` while directly exposed can be
+with it non-empty, every `X-Forwarded-For` line is read, joined in order, right to left skipping
+trusted entries, and the scheme is the last value of the last `X-Forwarded-Proto` line, so a proxy
+that adds its own line or value after a client's is the one believed (wave 4, ruling
+L-proxy-lines); more than 4,096 bytes of either's lines together reads as no address and plain
+`http`. An app that sets `trusted_proxies` while directly exposed can be
 lied to; the generated deploy config sits behind a proxy (D2). `Visit.open_within(req, config,
 max_body)` is `open` with its own 413 limit for a route that caps its body differently (the
 generated disk-upload `PUT`, 9.12); only the 413 reads `max_body` (WP-FIX17).
@@ -963,10 +980,18 @@ targets unless the host is allowed), `Format` negotiation (`Html`, `Json`, `Turb
 and rate limiting over `vein.cache.Store.increment`.
 
 **Finishing.** Writes session and flash cookies, security headers (a default
-`Content-Security-Policy` with a per-request nonce, `X-Content-Type-Options`, `Referrer-Policy`,
-`X-Frame-Options`), replaces bare 404, 422 and 500 bodies with the app's static pages for HTML
+`Content-Security-Policy` with a per-request nonce for scripts, `X-Content-Type-Options`,
+`Referrer-Policy`, `X-Frame-Options`), replaces bare 404, 422 and 500 bodies with the app's static pages for HTML
 requests, adds weak ETags, compresses with gzip or zstd from `std.compress` when the client
 accepts it, and emits one structured log record per request with sensitive parameters filtered.
+The default policy (wave 4, ruling L-csp-hash, which replaces the plan's W4-36) is `default-src
+'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'sha256-…'; base-uri 'self'`, the
+hash being that of Turbo's progress-bar style (`vein.web.TURBO_PROGRESS_BAR_CSS`,
+`TURBO_PROGRESS_BAR_STYLE_SOURCE`). Styles get no nonce and the page writes no `csp-nonce` meta:
+Turbo copies that nonce onto every script it inserts, which a browser check showed lets a
+nonce-less script in a turbo-frame response run. `form-action` is left out (apps post to other
+origins); an app may add it, and an app with its own policy must carry the bar's style source
+(contracts 12).
 
 **Errors.** `vein.web.record.reply` takes the `Result` of an action's `try` block. On failure it
 logs the error with the request id and answers `NotFound` with 404, `Invalid` with 422, `Stale`
@@ -1054,9 +1079,16 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   time. A fire time is pushed at most once, except that a push that fails after committing (an
   unknown outcome) is retried and may run twice; fire times missed while no scheduler ran are not
   back-filled. The outbox relay keeps the job's own key, else `vein.outbox:<id>`; run one relay
-  per outbox. On PostgreSQL the claim's advisory locks cover only the keys present when the lock
-  statement runs and lock every open key per claim: a concurrency limit can be exceeded in a narrow
-  race (documented, untested on a server; restructured in WP-3A, ruling D45).
+  per outbox. On PostgreSQL a claim is one READ COMMITTED transaction that never waits on another
+  claim and holds at most one advisory lock. A job with a concurrency key is taken only while that
+  key's live claims (claimed, lease not run out by the database's clock) are below the job's
+  limit, counted under the key's lock, however jobs and keys appear meanwhile. Every later write on
+  a claim is fenced by its token, and `extend` refuses a lease that has run out. Not promised: that
+  at most `limit` jobs of a key are executing (a worker that outlives its lease runs beside its
+  successor); that a claimable job is claimed on the first poll; anything for a `claim` called
+  inside a caller's transaction; anything for limits that differ between jobs of one key (WP-3A-a,
+  rulings W4-34, L-claim-keys, L-extend-live, L-claim-lock-space, L-claim-promise; run on
+  PostgreSQL 15 and 19; it replaces D45's lock statement; contracts 18).
 - Continuations (Rails 8.1): a job is written as named steps with a cursor; `checkpoint` saves
   progress; an interrupted job resumes at the saved step.
 - Layers: `Queue.Db`, `Queue.Memory` (tests, with a control to run queued jobs), `Queue.Null`.
@@ -1087,7 +1119,41 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   loopback has no trusted certificate.
 - `vein.mailbox` (wave 4) parses inbound mail with `vein.mime`, stores the raw message through
   `vein.storage`, routes it with a generated `match` over recipient patterns, and exposes a
-  relay ingress endpoint. Provider-specific webhooks are later packages.
+  relay ingress endpoint. Provider-specific webhooks are later packages. Its shape (wave 4,
+  rulings W4-7 to W4-17; contracts 28):
+  - The package gives functions, one table and a log target; the app owns the route, the job and
+    the routing. There is no `http.Api` service: the ingress has no session and no CSRF token, so
+    it enters at the process root, and a package cannot name the app's `Jobs` enum. The generated
+    relay is a process root of its own, `MailRelay`, that wraps `Site.Root` (section 7) and hands
+    it every other request unchanged (ruling L-relay-root: the relay needs the credential, the
+    database and the file store, which `Site.Root` and the tests `vein new` writes do not have).
+  - A relay sends `POST /vein/mailbox/relay` with `Content-Type: message/rfc822`, the raw message
+    as the body and `Authorization: Basic` (user `relay`, the shared secret as the password). The
+    secret is compared in constant time and checked, with the announced length, before the body
+    is read; an empty configured secret refuses every request. Answers: 204 stored (also for a
+    message stored before), 401, 413, 415, 422 for a message that does not parse, 500, and 503
+    with `Retry-After` when two bodies are already being taken in. A 4xx tells a relay to bounce,
+    a 5xx to try again.
+  - `accept_then` stores the bytes as a blob, records a row of `vein_inbound_messages`
+    (`pending`, unique on the message id and the bytes' checksum) and attaches the blob to it; a
+    message delivered again answers as stored and is neither stored nor routed twice. The package
+    owns the write transaction, and the app enqueues its routing job inside it, in `then`, so the
+    message and its job are kept together or not at all; when nothing was kept the bytes are
+    removed again (section 10.2; rulings L-accept-then, L-commit-unknown).
+  - The job loads the message, parses it and calls the app's generated `route_mail`, whose arms
+    ask `is_for(routing_recipients(entity), "local@domain")` in order; `*` matches within its
+    side of the `@`, and there are no regular expressions. Routing reads the relay's envelope
+    recipient (the first `X-Original-To`) or nothing: `To` and `Cc` route only a message with no
+    `X-Original-To` at all, since the sender writes them (rulings L-routing, L-routing-closed).
+    The outcome is settled on the row (`delivered`, `unrouted`, `failed`; `settle` answers
+    whether the row changed); a nightly sweep deletes settled messages older than the retention
+    (30 days by default, at least one day) with their bytes, but keeps a blob something else is
+    attached to; a message still `pending` after the retention is settled `failed` and swept a
+    retention later, so a message nobody processed is kept at most twice the retention (section
+    10.3; rulings L-sweep-shared, L-pending-age, L-grace-floor).
+  - `vein generate mailbox <Name> <pattern>` adds all of it to an app; `vein new` adds none.
+  - Nothing from a message (an address, the subject, the message id) appears in an error value or
+    a log line.
 
 ### 9.12 `vein.storage`
 
@@ -1134,7 +1200,11 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   and `Blobs.Memory`, a presigned S3 `PUT` for `vein.storage.s3.Blobs`, through `Blobs.upload_target`) with
   progress events, and submits the form with the blob's signed id; the server accepts only that
   signed id (`blob_from_signed`). The protocol is contracts 19, "Direct uploads v1". An upload
-  never finished leaves a blob row with no bytes; clean-up is WP-43's. As built (Task 19): the disk
+  never finished leaves a blob row with no bytes, which `sweep_unattached` removes after its grace
+  period (at least two hours, counted from the upload; WP-43b, contracts 19, "Clean-up"), as it
+  removes every blob nothing refers to, and `sweep_disk_tmp` removes the temporary files a crashed
+  disk write left; bytes no row names have no deletion path (no `Blobs` operation lists keys). As
+  built (Task 19): the disk
   `PUT` is gated by its signed token before the body (`Site.Root.check_head`, `disk_upload_bytes`)
   and counts against the 256 MiB in-flight bound (503 past it); `Blobs.Disk` writes through an
   exclusive temporary file; a generated app limits upload targets to 60 per hour per client (429;
@@ -1151,6 +1221,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   `Visit.open_within(req, config, body_limit(req, config))`, so the visit's own 413 is 100 MiB for
   `PUT /vein/files/disk/{token}` and `params.max_bytes` (8 MiB) for every other request; the CSRF
   body reader and `params` keep the 8 MiB limit, so an upload body is never parsed as a form.
+  The server checks a route's own limit first (`http.Config.max_body`, 1 MiB, unless the route's
+  policy raises it), so a body is refused past the smaller of the two (wave 4, ruling
+  L-params-limit-2: the default stays 8 MiB; no app changes behaviour).
   `Form.file_field` takes attributes like `text_field` (pass `data-direct-upload-url`), the full
   app's `Site.Web` needs `vein.storage.Blobs` and `vein.storage.Previewer` (test lists provide
   `Previewer.None`), and the script's cable counterpart reads its token at every connect (9.13).
@@ -1178,7 +1251,18 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   most 64 topics and asks at most 16 heads per tick, round-robin (L2, L6); a message and an
   unsubscribe reach a channel with the stream the server confirmed (L5); the script reopens the
   socket when the page's token changes (L4). Signed stream names and 12-hour tokens cannot be
-  revoked short of key rotation, and the event streams and sockets share one topic namespace.
+  revoked short of key rotation. The event streams and sockets no longer share one topic
+  namespace: a channel's stream is the topic `vein.cable.CHANNEL_TOPIC_PREFIX` + its name (wave 4,
+  ruling L-topic-split, contracts 20). Known limit (wave 4, rulings L-db-hang-limit and
+  L-db-hang-scope): on PostgreSQL, a server that hangs without refusing connections stalls every
+  process that queries it until it answers again (the app's server, `/up` included; `jobs work`,
+  `jobs schedule`, `jobs relay`, `db migrate`, `serve --prepare`), because Blood 0.0.25's `pg` has
+  no read deadline (contracts 20; upstream https://github.com/anomalyco/blood/issues/10933); a
+  server that refuses or closes connections stalls nothing, and the pump's store failures are
+  logged at most once per 5 to 60 seconds per operation and topic (L-cable-warn-rate). The
+  cable's connect timeout bounds only that case; a paused server may stall the connect too (not
+  measured). A publish waits, with no time limit, while another transaction holds its topic's
+  lock (ruling L-lock-wait).
   `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
@@ -1215,7 +1299,33 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   disposition parameters, multipart parsing with boundary and part-count limits, and multipart
   building. Shared by uploads, mail and inbound mail.
 - `vein.richtext` (wave 4): stores sanitised HTML per record and name, embeds attachments by
-  signed id, renders safely, and converts to plain text. The editor is a later decision.
+  signed id, renders safely, and converts to plain text. The editor is a later decision
+  (section 14, O4; owner, 2026-12-27: no editor yet). Its shape (wave 4, rulings W4-18 to W4-25;
+  contracts 29):
+  - Functions and one table, `vein_rich_texts`, unique on record, record id and name. The rows
+    are written with `sql` directly; the package does not depend on `vein.record`.
+  - Markup is sanitised on write under `vein.richtext.policy()`: `Policy.basic()` plus `figure`,
+    `figcaption`, `vein-embed` and the attribute `ref`. Content over `vein.dom`'s limits (4 MiB,
+    256 levels) is refused.
+  - A stored file is embedded as `<vein-embed ref="R"></vein-embed>`, where `R` is the blob's id
+    signed under the purpose `vein.richtext.embed`, with no expiry. On write an embed whose
+    reference does not verify or whose blob is gone is dropped, and the blobs attached to the
+    content are made exactly the embeds kept, so the storage clean-up keeps embedded files and
+    removes replaced ones. A file is embedded once, while it is attached to nothing: a blob
+    already attached elsewhere (another content, a record, a mailbox message) is dropped like a
+    forged reference, so a reference copied out of one body embeds nothing in another (ruling
+    L-embed-owner). A content keeps at most 64 files and 256 embed elements; more elements
+    refuse the write (ruling L-embed-cap).
+  - `render` sanitises the body again and writes each embed through the `vein.html` gate as a
+    figure: an image for PNG, JPEG, GIF and WebP, a link for any other type, with a signed path
+    that lasts `embed_ttl` (one hour). No reference stands on a rendered page: no `vein-embed`
+    element and no `ref` attribute is written (ruling L-ref-attr). A render writes nothing and
+    makes no variant; an embed whose blob is gone renders nothing. `to_text` gives plain text,
+    with `[file name]` for an embed, and needs what `render` needs (ruling L-to-text).
+  - `vein.dom` gains `sanitize_embeds` and `plain_text` for it (contracts 7): its tree walk is
+    private, and a second sanitiser in `vein.richtext` would be a weaker one.
+  - In an app it is a field kind, `rich_text`, for `vein generate model`, `scaffold` and
+    `resource`: no column, a `<textarea>` in the form, and a generated one-line accessor.
 
 ### 9.15 `vein.testing`
 
@@ -1243,8 +1353,8 @@ file without `--force`.
 | `vein check` | Regenerates views, then `blood check`, `blood lint`, the view audit, the schema check and the anchor check. Diagnostics in generated views are reported at the template's line. |
 | `vein test [args]` | Regenerates views, then `blood test` with the app's test capabilities. |
 | `vein views build` | Compiles every template under `app/views/` into `gen/views/`. The commands above call it. |
-| `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. |
-| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source. |
+| `vein db create\|migrate\|rollback\|seed\|reset\|check\|console` | Builds the app if needed and runs the same command on the app binary. `db console` is not available: the app answers so; use the database's own client (`sqlite3`, `psql`) (ruling W4-37). |
+| `vein routes [--openapi]`, `vein about` | Prints the route table from `Site.Http.contract()`, or with `--openapi` its OpenAPI document; prints versions and the app's Vein source, and in a released build a last line `build <commit, 12 characters> <target>` (W4-40; 9.16). |
 | `vein assets build\|clean [--keep N]` | Section 9.9. `clean` keeps 2 older digested files by default. |
 | `vein credentials edit\|show` | Section 9.1. `edit` validates the text before sealing it and reopens the editor on a refusal. |
 | `vein ci` | Runs the steps in `config/ci.toml` (`[[step]]` with `name` and `run`; at most 50 steps, 16 KiB) in order and reports each (Rails 8.1 local CI). |
@@ -1272,7 +1382,9 @@ As built (WP-38c):
   "<id>:<mark>", expires 15 minutes from the send)`, bound to the user and to the password mark
   (the first 16 hex of the SHA-256 of the digest), so a link works once. It mails
   `SITE_URL/passwords/edit?token=...` through the mailer (`vein.mail.smtp.Delivery` in
-  production). `GET /passwords/edit` answers `Referrer-Policy: no-referrer`. A new password is 12
+  production). `GET /passwords/edit`, and the form shown again after a refused new password
+  (422), answer `Referrer-Policy: no-referrer` and `Cache-Control: no-store` (wave 4, audit A-9);
+  a sent reset mail is logged by its count alone (`<app>.passwords`). A new password is 12
   to 1,024 bytes on reset and signs other sessions out; `User.register` leaves password policy to
   the caller.
 - **`--api` apps.** Bearer tokens: 30 days, stored as SHA-256, `POST /session` answers 201
@@ -1337,6 +1449,15 @@ modes (ruling P95):
 - `--published (--vein-rev SHA | --vein-tag TAG)`: the same flow with the default `Git` source on
   GitHub (network). The owner runs it after pushing, at the wave checkpoint; agents record it as
   blocked until then.
+- `--postgres-url URL | --postgres-url-file PATH` (wave 4, WP-3A-b; ruling L-gate8-early): 79
+  steps: the 26 of before (titles byte for byte), 7 SQLite steps (a mailbox, a `rich_text`
+  scaffold, `vein ci`, `vein build`, a relay message posted and the worker run until it is
+  `delivered`, the reset mail sent), and 46 PostgreSQL steps on that server (a full and an API
+  app: migrate, roll back to none and migrate again, seed, `vein ci`, `vein build`, a broadcast
+  through `vein.cable.pg`, the relay, the forms, the clean-up job and the session trim on dated-back
+  rows, `serve --prepare` with and without the database). Without a server the PostgreSQL steps are
+  `blocked`, never `ok`, and the run exits 0; each run creates and drops its own databases
+  (`--keep` keeps them). The URL is held redacted and never echoed.
 
 **Where an app finds Vein (ruling P85).** A generated app names every Vein package as a `.Git`
 dependency on `https://github.com/igbanam/vein.git` at a tag (`v<version>`, the default) or a
@@ -1368,7 +1489,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.5.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.6.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1393,8 +1514,23 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.5.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.6.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
+
+**What `vein about` prints, and the build stamp (ruling W4-40).** Outside an app, three lines:
+`vein <version>`, `blood toolchain <pin>`, `not in an app (no package.blood here)`; in an app,
+the app's name, its database and where it finds Vein in place of the third. A `vein` built by
+this recipe prints exactly that. A released `vein` (an archive made by `tools/vein-release`)
+prints one more line, its last: `build <the commit's first 12 characters> <target>`, the target
+being `macos-arm64`, `linux-arm64` or `linux-x86_64`. The stamp reaches the binary through the
+host package the release tool writes, whose `main.blood` calls
+`veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: "<commit>", target: "<target>" })`
+instead of `veincli.run`; no source file of the repository is rewritten for a release. The tool
+builds from the committed HEAD of a clean tree, checks that the built `vein about` prints the
+stamp it gave, packs `vein`, `LICENSE`, the two vendored licences and `README.txt` into
+`vein-<version>-<target>.tar.gz`, runs the unpacked binary (`about`, `new`, `check`, `test`),
+and writes `SHA256SUMS` over the archives of that one release: an output folder holds a
+`release-record.txt` naming its version and commit, and a run for another is refused.
 
 Two behaviours of the generators are recorded here. `vein new --force` accepts a non-empty target
 and overwrites files whose contents differ, but keeps an existing `config/master.key` and
@@ -1432,6 +1568,19 @@ hides the token of a `/vein/files/...` path and the cable stream's `s` parameter
 match it against the peer (upstream gives the app none, P78): the app's port must be reachable
 only through kamal-proxy, which Kamal's defaults give, and `serve` logs a `Warn` at start
 otherwise; CIDR matching is WP-43's.
+
+Wave 4 (WP-43c-2): a new full app's production names the session cookie `__Host-<app>_session`
+(`web.session_cookie`; ruling L-host-cookie), which needs `web.force_tls` on, and its
+`.gitignore` lists `.env*`. Known limit for a PostgreSQL deployment (rulings L-db-hang-limit and
+L-db-hang-scope; contracts 20, upstream https://github.com/anomalyco/blood/issues/10933): a
+PostgreSQL server that stops answering without refusing connections (a hung server, a network
+partition) stalls every process that queries it until the database answers again; Blood 0.0.25's
+`pg` has no read deadline. The app's server stalls, its health check `/up` included, from the
+first query (at once while a page follows a live update); so do `jobs work`, `jobs schedule`,
+`jobs relay`, `db migrate` and `serve --prepare`. A database that refuses or closes connections
+stalls nothing: requests that need it fail once the connect fails (500) and `/up` keeps
+answering. A connect timeout bounds only that case; a paused server may stall the connect too
+(not measured).
 
 ### 9.18 API-only apps
 
@@ -1486,15 +1635,47 @@ exists for free, for service-to-service calls and for tests.
     templates with the template compiler's own tokenizer (ruling W2D-5), so it ends each tag
     where the compiler does and judges directive bodies too. A `//` line inside a multi-line string is
     skipped as a comment. Only the author of the code can write either, against their own check.
-- SQL only through `sql"..."` and `sql` builders. `sql.unsafe_raw` and `sql.frag` with
-  non-literal input are flagged.
+  - Its real boundary (wave 4, ruling L-check-boundary): the sealed type guards what goes through
+    `vein.web.html` and `vein.turbo`, not every reply. A hand-written `http.Response` with a
+    `text/html` body, or a raw `PubSub.publish` of stream markup, needs no flagged item and passes
+    `vein check`; no flag is added this wave. The type seals what `vein.web.html`, `vein.turbo`
+    and the view helpers send as markup; it does not seal an `http.Response` an app writes with a
+    `text/html` content type, or bytes it publishes with `vein.cable.PubSub.publish`: neither
+    needs a flagged item, and `vein check` does not flag them. Vein's own one such reply, the
+    generated mail preview's HTML part, is sent under `Content-Security-Policy: sandbox` (WP-43c-2),
+    and `vein.web.send_file` sends every file under `default-src 'none'; sandbox` (audit A-8).
+  - How lines are read (wave 4, ruling L-scan-dots): trailing `//` comments are stripped (outside
+    strings), runs of white space collapse, the space beside a `.` and before `(` or `:` goes, a
+    line starting with `.` or `{` joins the one before and a line ending with `.` is joined by
+    the next, in Blood files and template code tags alike; a `// vein:trusted <reason>` covers
+    only its own physical line. Blood 0.0.25 has no `use` or `import`, so no alias can hide a path.
+    A character literal (`'x'`, `'\x'`) is one token: its quote opens no string (WP-43c-2).
+  - The `raw_trusted` allow-list of the yardstick (ruling L-view-raw): the eleven uses in
+    `vein.view` (reviewed in wave 2a and found sound again by the wave 4 audit) stay as they are;
+    they are named in the ledger ("Task 9 audit") and re-checked when `vein.view` changes.
+- SQL only through `sql"..."` and `sql` builders. The sinks each check sees (wave 4, ruling
+  L-sqlraw-scope): `vein check` in an app's non-test files flags `sql.unsafe_raw`, and
+  `sql.frag`, `sql.exec`, `sql.exec_script`, `sql.query_as`, `sql.query_one`, `sql.query_opt`,
+  `sql.Db.exec_script`, `sql.Db.run` (its text argument), a `sql.BatchOp { sql: … }` literal and a
+  builder's `.lit(` whose text is anything but one plain string literal (no `${…}`, no `$name`);
+  `vein_check` flags `sql.unsafe_raw` and a non-literal `sql.frag` in Vein's own tree, whose
+  statements come from named recorded functions by design. The way out is `// vein:trusted
+  <reason>` on the line; Vein's three `sql.frag(JOB_LOCK_CLASS)` lines carry one (a constant).
 - Secrets are `std.Redacted<str>` from load to use and never appear in logs or error pages.
 - Every parser of untrusted input (parameters, multipart, MIME, cookies, HTML, locale tags,
   ranges) has explicit size limits, a property test and a fuzz test.
 - No indexing (`v[i]`), unchecked arithmetic or `requires` contract on values derived from a
   request. Use the fallible forms. Reviewers check this on every web-facing package.
 - Redirect targets, host headers and proxy headers are validated against configuration.
-- Tool invocations (`ffmpeg`, `pdftoppm`, `$EDITOR`, `blood`) use argument arrays.
+- Tool invocations (`ffmpeg`, `pdftoppm`, `$EDITOR`, `blood`) use argument arrays. What a
+  child's environment holds (`child_environment`; wave 4, ruling L-child-env): media tools get
+  `PATH` only; the developer-tool children (`blood`, `git`, `$EDITOR`, `vein ci` steps) get the
+  developer's environment without any `*_MASTER_KEY`. `vein credentials edit` writes the plain
+  text under `$XDG_RUNTIME_DIR/vein-credentials` (when that folder is private) or
+  `$HOME/.cache/vein-credentials`, made 0700, never in a shared temporary folder (ruling
+  L-cred-parent); `$HOME` is never made, and a `$HOME/.cache` that is a link, not a folder, or
+  writable by a group or others is refused (WP-43c-2). Run it as yourself, never as root with
+  another user's environment (`sudo -E`).
 
 ### 10.2 Data integrity
 
@@ -1518,12 +1699,18 @@ Generated apps start from minimisation: the session holds an id and a CSRF secre
 filter parameters matching a configurable list (`password`, `token`, `secret`, `key`, `email`
 by default), failed-job rows and cable messages are trimmed after a configured retention period,
 and `Sealed` columns exist for fields that must be encrypted at rest. Each store that can hold
-personal data documents its retention setting and its deletion path.
+personal data documents its retention and its deletion path; the clean-up jobs have settings, not
+every store (wave 4, ruling L-fw-retention-words).
 
 ### 10.4 Concurrency and process model
 
 Upstream's server runs one reactor, and a handler that blocks on PostgreSQL blocks every
-connection (F10). Version 1 behaviour:
+connection (F10). Wave 4 measured the worst case (ruling L-db-hang-limit, a known limit in 0.6.0;
+its scope, ruling L-db-hang-scope): a PostgreSQL server that hangs without refusing connections
+blocks the worker that queries it, `/up` included, until it answers, because Blood 0.0.25's `pg`
+has no read deadline (contracts 20; https://github.com/anomalyco/blood/issues/10933). The same
+holds for every other process that queries it: `jobs work`, `jobs schedule`, `jobs relay`,
+`db migrate` and `serve --prepare`. Version 1 behaviour:
 
 - The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
   queries are in-process calls.
@@ -1564,8 +1751,9 @@ the generated `main` provides `log.Stderr`). A generated app logs JSON lines (`l
 Stable targets: `vein.web.request`, `vein.record.query`,
 `vein.record.slow` (through `sql.SlowLog`), `vein.job.enqueue`, `vein.job.perform`,
 `vein.mail.deliver`, `vein.cache`, `vein.storage`, `vein.cable`, `vein.i18n.missing`,
-`vein.error`; contracts section 24 lists each target's level and fields (request records carry
-`route` there, but it is empty today; hand-off WP-23). `vein.record.slow` is
+`vein.error`; contracts section 24 lists each target's level and fields (request records carry no
+`route` from wave 4, WP-43a: it was always empty; every reply the generated process root and the
+mail relay answer themselves also writes one masked request record). `vein.record.slow` is
 not in that table yet: WP-20 adds its row when it wires `sql.SlowLog` (ruling P52). Every record
 within a request carries the request id through a span. Metrics and tracing exporters
 (`metrics`, `otel`) are extension points outside the approved list until those packages mature.
@@ -1580,7 +1768,11 @@ stringly errors, no sentinel values. Errors that cross into HTTP implement `http
 
 Measure first, as upstream requires. Work package WP-43 records baselines with `blood bench`
 for a plain route, a database-backed page, a 50-row index view and a job round trip, and those
-become regression gates. No optimisation lands without a profile.
+become regression gates. No optimisation lands without a profile. As built (wave 4, WP-43d):
+the four are `examples/blog/bench.blood` (`bench_plain_route`, `bench_database_page`,
+`bench_index_of_50`, `bench_job_round_trip`), compared with `--hw` against
+`plans/bench/blog.jsonl`; a baseline belongs to one machine and target, and the instruction,
+heap and copy gates are the ones to rely on (a wall-time-only alert is re-run on an idle machine).
 
 ### 10.8 Keeping up with Blood
 
@@ -1684,7 +1876,7 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 | Core | Environments, layered settings | 1 | `vein.Env`, `config` loader |
 | | Encrypted credentials, `credentials:fetch` | 1 | `config/credentials.enc`, `<app> credentials fetch` |
 | | Initialisers, engines, plugins | 2 | Explicit wiring in `main.blood`; a plugin is a package with layers |
-| | Console | N | Scripts and `db console` |
+| | Console | N | Scripts; `db console` is not available; use the database's own client (W4-37) |
 | | Local CI (`bin/ci`) | 3 | `vein ci`, `config/ci.toml` |
 | | Structured event reporting | 1 | `std.Log` targets |
 | Active Support | Inflector, transliteration | 1 | `vein.inflect` |
@@ -1769,7 +1961,7 @@ D10 in section 5. O6 and O7 are closed; O4 is closed for two of its three script
 
 | # | Question | Until answered |
 |---|---|---|
-| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor: it stays with WP-41; the owner may choose an existing library vendored like Turbo and Stimulus, and the lead proposes candidates when WP-41 starts (STATE 6 item 1). |
+| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor. Owner, 2026-12-27 (wave 4; ruling W4-3): no editor yet. Wave 4 builds the content model (`vein.richtext`, section 9.14) so that an editor can be chosen afterwards; markup arrives from a form field or an API; the parity row "Editor" stays X and the site keeps "Later". The earlier answer stands for when it is taken up: the owner may choose an existing library vendored like Turbo and Stimulus, from candidates the lead proposes (adding it changes the approved list, section 5; STATE 6 item 1). |
 | O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
 | O7 | A spend or time limit for the run. | Closed (owner, 2026-12-25; STATE 6 item 3): no spend limit. The cap of three strong agents (D10) still holds, and the per-wave checkpoint (D8) is where the owner can stop or redirect. |
 

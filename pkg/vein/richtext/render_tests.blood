@@ -1,0 +1,668 @@
+namespace vein.richtext
+
+// `render` and `to_text` (ruling W4-23; Review Focus 2).
+
+/// `Keys.Fixed` with a `random` that answers new bytes on every call.
+priv layer Shown.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// Content as a row would hold it, for any body: `render` and `to_text` trust nothing in it.
+priv fn content_of(body: str) -> Content {
+    Content { id: 1, body: body.clone(), updated_at: 0 }
+}
+
+/// The figure `render` writes for a stored image, by the contract's words.
+priv fn image_figure(blob: vein.storage.Blob, ttl: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    "<figure class=\"embed\"><img src=\"${vein.storage.signed_path(blob, ttl)}\" alt=\"${blob.filename}\"></figure>"
+}
+
+/// The figure `render` writes for a stored file of another type.
+priv fn link_figure(blob: vein.storage.Blob, ttl: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    "<figure class=\"embed\"><a href=\"${vein.storage.signed_path(blob, ttl)}\">${blob.filename}</a></figure>"
+}
+
+priv fn hour() -> std.time.Duration {
+    std.time.seconds(3_600)
+}
+
+test "a body with no embed renders as its sanitised markup" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let content = write("posts", 1, "body", "<p>a <b>b</b></p><ul><li>c</li></ul>")?
+        assert render(content).as_str() == "<p>a <b>b</b></p><ul><li>c</li></ul>"
+    }
+}
+
+test "an image embed renders as a figure holding the image" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}<p>b</p>")?
+        assert render(content).as_str() == "<p>a</p>${image_figure(blob, hour())}<p>b</p>"
+    }
+}
+
+test "the rendered image starts with the figure of the contract" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert render(content).as_str().starts_with("<figure class=\"embed\"><img src=\"/vein/files/")
+        assert render(content).as_str().ends_with("/cover.png\" alt=\"cover.png\"></figure>")
+    }
+}
+
+/// The value of the first `attr="..."` in `markup`.
+priv fn first_value(markup: str, attr: str) -> str {
+    let parts = markup.split("$attr=\"")
+    let rest = parts.get_cloned(1) ?? ""
+    rest.split("\"").get_cloned(0) ?? ""
+}
+
+test "the rendered image's src passes the gate's url rule" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let src = first_value(render(content).into_str(), "src")
+        assert src.len() > 20
+        assert vein.html.is_safe_url(src)
+    }
+}
+
+test "the rendered image's src verifies as a signed path of its blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let _ = image("other.png")?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let src = first_value(render(content).into_str(), "src")
+        // `/vein/files/<token>/<filename>`.
+        let segments = src.split("/")
+        let token = segments.get_cloned(3) ?? ""
+        let payload = vein.crypto.verify("vein.storage.blob", token) catch { _ => fail Error.NotFound }
+        let id = std.bytes.Bytes.new()
+        id.push_u64_be(blob.id.to_u64())
+        assert payload == id.into_vec()
+        assert segments.get_cloned(4) is .Some("cover.png")
+    }
+}
+
+test "the rendered path lasts the configured time" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let minute = std.time.seconds(60)
+        assert render(content, Config { embed_ttl: minute }).as_str() == image_figure(blob, minute)
+        assert image_figure(blob, minute) != image_figure(blob, hour())
+    }
+}
+
+test "a file of another type renders as a figure holding a link" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("notes.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert render(content).as_str() == link_figure(blob, hour())
+    }
+}
+
+test "the rendered link's href passes the gate's url rule" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("notes.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert vein.html.is_safe_url(first_value(render(content).into_str(), "href"))
+    }
+}
+
+test "only png, jpeg, gif and webp render as an image" {
+    assert is_image("image/png")
+    assert is_image("image/jpeg")
+    assert is_image("image/gif")
+    assert is_image("image/webp")
+    assert !is_image("image/svg+xml")
+    assert !is_image("image/bmp")
+    assert !is_image("IMAGE/PNG")
+    assert !is_image("image/png; charset=x")
+    assert !is_image("text/html")
+    assert !is_image("")
+}
+
+test "a file name is escaped in the image's alt" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("\"><script>alert(1)</script>.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let out = render(content).into_str()
+        assert !out.contains("<script")
+        assert out.contains("alt=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;.png\"")
+        assert times_in(out, "<") == 3
+    }
+}
+
+test "a file name is escaped in the link's text" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("</a><script>alert(1)</script>&.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let out = render(content).into_str()
+        assert !out.contains("<script")
+        assert out.ends_with("\">&lt;/a&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;.txt</a></figure>")
+    }
+}
+
+test "a file name cannot put a scheme in the path" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("javascript:alert(1)//\" onclick=\"x")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let out = render(content).into_str()
+        let href = first_value(out, "href")
+        assert href.starts_with("/vein/files/")
+        assert vein.html.is_safe_url(href)
+        // The name's quote is written as `&quot;`, so it closes no attribute.
+        assert !out.contains("\" onclick=")
+        assert times_in(out, "<") == 4
+    }
+}
+
+test "a blob purged after the write renders nothing and fails nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}<p>b</p>")?
+        vein.storage.purge(blob)?
+        assert render(content).as_str() == "<p>a</p><p>b</p>"
+    }
+}
+
+test "a blob whose bytes are gone still renders its figure, and no storage is asked" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory } {
+        tables()?
+        let content = provide { vein.storage.Blobs.Memory } {
+            let blob = image("cover.png")?
+            write("posts", 1, "body", embed_tag(blob))?
+        }
+        // `render` has no `Blobs` here at all: it reads rows, never bytes.
+        assert render(content).as_str().starts_with("<figure class=\"embed\"><img ")
+    }
+}
+
+test "a body edited by hand to hold a script renders none" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let _ = write("posts", 1, "body", "<p>a</p>")?
+        let _ = sql"UPDATE vein_rich_texts SET body = ${"<p onclick=\"x()\">a</p><script>alert(1)</script><img src=\"javascript:x\">"}".exec()?
+        let .Some(edited) = read("posts", 1, "body")? else { fail Error.NotFound }
+        assert edited.body.contains("<script>")
+        assert render(edited).as_str() == "<p>a</p><img>"
+    }
+}
+
+test "a body edited by hand to hold Vein's own figure loses the class" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let body = "<figure class=\"embed\"><img src=\"https://x.example/t.png\" alt=\"a\" onerror=\"x\"></figure>"
+        assert render(content_of(body)).as_str() == "<figure><img src=\"https://x.example/t.png\" alt=\"a\"></figure>"
+    }
+}
+
+test "an embed holding a script renders its figure only" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let body = "<vein-embed ref=\"${embed_ref(blob)}\"><script>alert(1)</script><b>k</b></vein-embed>"
+        assert render(content_of(body)).as_str() == image_figure(blob, hour())
+    }
+}
+
+test "a reference signed for another purpose renders nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let direct = vein.crypto.sign("vein.storage.direct", std.bytes.of_str("${blob.id}")) catch { _ => fail Error.NotFound }
+        assert render(content_of("a${repeated(tag_for(direct), 1_000)}b")).as_str() == "ab"
+    }
+}
+
+test "the reference never reaches the page" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "${embed_tag(blob)}${tag_for("v1.forged.forged")}")?
+        let out = render(content).into_str()
+        assert !out.contains(embed_ref(blob))
+        assert !out.contains("forged")
+        assert !out.contains("vein-embed")
+    }
+}
+
+test "a body too deep to read renders as text" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let out = render(content_of("${repeated("<i>", 300)}${embed_tag(blob)}")).into_str()
+        assert out.starts_with("&lt;i&gt;&lt;i&gt;")
+        assert !out.contains("<")
+    }
+}
+
+test "a hand-made body of a hundred embeds renders sixty-four figures and reads sixty-four blobs" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let body = tags_of(images(100)?)
+        let out = render(content_of(body)).into_str()
+        assert times_in(out, "<figure class=\"embed\">") == 64
+        assert !out.contains("vein-embed")
+    }
+}
+
+/// How many statements a render of `body` sends.
+priv fn statements_for(body: str) -> u64 {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Sqlite) } {
+        let _ = render(content_of(body))
+        let sent: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if !(call is .Dialect) {
+                sent += 1
+            }
+        }
+        sent
+    }
+}
+
+/// `n` embeds whose references verify, for the ids 1 to `n`.
+priv fn verified_tags(n: u64) -> str {
+    provide { vein.crypto.Keys.Fixed } {
+        let out = ""
+        for k in 0..n {
+            out.push(tag_for(signed_as_embed("${k + 1}")))
+        }
+        out
+    }
+}
+
+test "a render sends one statement for each embed that verifies" {
+    assert statements_for(verified_tags(3)) == 3
+}
+
+test "a render sends no statement for a body with no embed" {
+    assert statements_for("<p>a</p>") == 0
+}
+
+test "a render sends no statement for references that do not verify" {
+    assert statements_for(repeated(tag_for("v1.AAAA.AAAA"), 1_000)) == 0
+}
+
+test "a render sends one statement for a reference repeated two hundred times" {
+    let tag = provide { vein.crypto.Keys.Fixed } { tag_for(signed_as_embed("7")) }
+    assert statements_for(repeated(tag, 200)) == 1
+}
+
+test "a render sends at most sixty-four statements for a body of two hundred files" {
+    assert statements_for(verified_tags(200)) == 64
+}
+
+test "a render sends no statement for a body of more than two hundred and fifty-six embed elements" {
+    let tag = provide { vein.crypto.Keys.Fixed } { tag_for(signed_as_embed("7")) }
+    assert statements_for(repeated(tag, 257)) == 0
+    assert statements_for(verified_tags(500)) == 0
+}
+
+// The element cap at render (ruling L-embed-cap): `write` stores no body of more than 256 embed
+// elements, and a body edited by hand to hold more renders none of them.
+
+test "a hand-edited body of a thousand embeds of one file renders at most two hundred and fifty-six figures" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let _ = write("posts", 1, "body", embed_tag(blob))?
+        let _ = sql"UPDATE vein_rich_texts SET body = ${repeated(embed_tag(blob), 1_000)}".exec()?
+        let .Some(edited) = read("posts", 1, "body")? else { fail Error.NotFound }
+        let out = render(edited).into_str()
+        assert times_in(out, "<figure") <= 256
+        // Over the cap none is written: the page holds no figure at all.
+        assert out == ""
+    }
+}
+
+test "a hand-edited body of two hundred and fifty-seven embeds renders none and two hundred and fifty-six render all" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert times_in(render(content_of(repeated(embed_tag(blob), 256))).into_str(), "<figure class=\"embed\">") == 256
+        assert times_in(render(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}")).into_str(), "<figure") == 0
+        assert render(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}")).as_str() == "<p>a</p>"
+    }
+}
+
+/// The longest figure `render` can write: 3,072 bytes. A file name keeps at most 255 bytes; in
+/// `alt` each is at most 6 bytes (`&quot;`), in the path at most 3 (`%22`); a token is under 128
+/// bytes; the markup around them is 59. 255 * 6 + 255 * 3 + 128 + 59 = 2,482.
+priv const FIGURE_BOUND: u64 = 3_072
+
+test "the render of a body at the element cap with a file named in 255 quotes is under 256 figures of 3,072 bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image(repeated("\"", 255))?
+        let content = write("posts", 1, "body", repeated(embed_tag(blob), 256))?
+        let out = render(content).into_str()
+        assert times_in(out, "<figure class=\"embed\">") == 256
+        assert out.len() <= 256 * FIGURE_BOUND
+        // Exactly 256 times the one figure, which is itself under the bound.
+        let one = render(content_of(embed_tag(blob))).into_str()
+        assert one.len() <= FIGURE_BOUND
+        assert out.len() == 256 * one.len()
+    }
+}
+
+test "the render of a full body is under the body and 256 figures of 3,072 bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file(repeated("&", 255))?
+        let tags = repeated(embed_tag(blob), 256)
+        // Text up to the 4 MiB limit, then the embeds.
+        let markup = "${repeated("x", 4_194_304 - tags.len())}$tags"
+        let content = write("posts", 1, "body", markup)?
+        assert content.body.len() == 4_194_304
+        let out = render(content).into_str()
+        assert times_in(out, "<figure class=\"embed\">") == 256
+        assert out.len() <= 4_194_304 + 256 * FIGURE_BOUND
+    }
+}
+
+test "to_text of a body at the element cap with a file named in 255 quotes is not empty" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let name = repeated("\"", 255)
+        let blob = image(name)?
+        let content = write("posts", 1, "body", repeated(embed_tag(blob), 256))?
+        assert to_text(content) == repeated("[$name]", 256)
+    }
+}
+
+test "to_text of a full body with 256 embeds of a long-named file is not empty" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let name = repeated("&", 255)
+        let blob = text_file(name)?
+        let tags = repeated(embed_tag(blob), 256)
+        let content = write("posts", 1, "body", "${repeated("x", 4_194_304 - tags.len())}$tags")?
+        let text = to_text(content)
+        assert text.len() == 4_194_304 - tags.len() + 256 * 257
+        assert text.ends_with("[$name]")
+    }
+}
+
+test "to_text of a hand-edited body of more than 256 embed elements writes the text and no file name" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert to_text(content_of("<p>a</p>${repeated(embed_tag(blob), 257)}<p>b</p>")) == "a\nb"
+    }
+}
+
+test "to_text writes a control character of a file name as a space" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("x]\r\nBcc: a@b\u{1b}[2Jy\u{7f}\tz.txt")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}")?
+        assert to_text(content) == "a\n[x]  Bcc: a@b [2Jy  z.txt]"
+    }
+}
+
+test "the name to_text writes holds no C0 control byte and no DEL" {
+    let all = std.bytes.Bytes.new()
+    for b in 0u64..128 {
+        all.push_byte(b.to_u8())
+    }
+    let shown = shown_name(all.into_str_lossy())
+    assert shown.len() == 128
+    for k in 0..shown.len() {
+        let c = shown.byte(k)
+        assert c >= 0x20 && c != 0x7F
+    }
+    assert shown_name("a\u{0}b") == "a b"
+    assert shown_name("naïve.txt") == "naïve.txt"
+}
+
+test "text a writer types that looks like a place kept for a file name stays as typed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>0; [0] 1;</p>${embed_tag(blob)}<p>0;</p>")?
+        assert to_text(content) == "0; [0] 1;\n[cover.png]\n0;"
+    }
+}
+
+// The reference attribute (ruling L-ref-attr).
+
+test "a ref on another element is neither stored nor rendered" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let reference = embed_ref(blob)
+        let content = write("posts", 1, "body", "<p ref=\"$reference\">x</p><a href=\"/y\" ref=\"$reference\">z</a>")?
+        assert content.body == "<p>x</p><a href=\"/y\">z</a>"
+        assert embedded_ids(content.id)?.len() == 0
+        let edited = content_of("<p ref=\"$reference\">x</p>${embed_tag(blob)}")
+        let page = render(edited).into_str()
+        assert !page.contains(reference)
+        assert page == "<p>x</p>${image_figure(blob, hour())}"
+        assert to_text(edited) == "x\n[cover.png]"
+    }
+}
+
+/// How many elements of `markup` carry a `ref` attribute or are a `vein-embed`.
+priv fn reference_holders(markup: str) -> u64 {
+    let .Ok(d) = try vein.dom.parse_fragment(markup, vein.dom.Limits { max_bytes: std.u64.MAX }) else { return 1 }
+    let with_ref = (try d.select("[ref]")).ok() ?? []
+    let embeds = (try d.select("vein-embed")).ok() ?? []
+    with_ref.len() + embeds.len()
+}
+
+test "property: no element render writes carries a ref, whatever the body holds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let file = text_file("notes.txt")?
+        let tags: Vec<str> = [embed_tag(picture), embed_tag(file), "<p ref=\"${embed_ref(picture)}\">", "<b ref='${embed_ref(file)}'>"]
+        let reached: u64 = 0
+        for i in 0u64..1_000 {
+            let t = std.tape.fresh(0x4343_0000 + i)
+            let body = body_draw(mut t, tags)
+            if reference_holders(body) > 0 {
+                reached += 1
+            }
+            let out = render(content_of(body)).into_str()
+            assert (body.clone(), reference_holders(out)) == (body.clone(), 0)
+        }
+        // The draws do put references on elements.
+        assert reached > 300
+    }
+}
+
+test "a reference a writer types as text is text on the page, not an attribute" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let reference = embed_ref(image("cover.png")?)
+        let page = render(content_of("<p>$reference</p>")).into_str()
+        assert page == "<p>$reference</p>"
+        assert reference_holders(page) == 0
+    }
+}
+
+test "a render writes nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Sqlite) } {
+        let _ = render(content_of(verified_tags(3)))
+        for call in sql.RecorderCtrl.calls() {
+            assert call is .Dialect | .Query { .. }
+        }
+    }
+}
+
+test "a database that fails while a render reads renders the text without the embeds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Sqlite) } {
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        assert render(content_of("<p>a</p>${verified_tags(1)}<p>b</p>")).as_str() == "<p>a</p><p>b</p>"
+    }
+}
+
+// `to_text`.
+
+test "to_text writes the file's name in brackets for an embed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}<p>b</p>")?
+        assert to_text(content) == "a\n[cover.png]\nb"
+    }
+}
+
+test "to_text writes an embed inside a paragraph on the paragraph's line" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("notes.txt")?
+        let content = write("posts", 1, "body", "<p>see ${embed_tag(blob)} here</p>")?
+        assert to_text(content) == "see [notes.txt] here"
+    }
+}
+
+test "to_text puts one line break between block elements" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let content = write("posts", 1, "body", "<h1>t</h1><p>a &amp; b</p><ul><li>c</li><li>d</li></ul>")?
+        assert to_text(content) == "t\na & b\nc\nd"
+    }
+}
+
+test "to_text writes a file name as text, whatever it holds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("<b>&amp;</b>.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert to_text(content) == "[<b>&amp;</b>.txt]"
+    }
+}
+
+test "to_text writes nothing for an embed whose blob is gone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}<p>b</p>")?
+        vein.storage.purge(blob)?
+        assert to_text(content) == "a\nb"
+    }
+}
+
+test "to_text leaves a script's text out of a body edited by hand" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert to_text(content_of("<p>a</p><script>alert(1)</script><p>b</p>")) == "a\nb"
+    }
+}
+
+test "to_text of a body too deep to read is nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert to_text(content_of(repeated("<i>", 300))) == ""
+    }
+}
+
+// The property of Review Focus 2: only the policy's elements and Vein's own two figures come out
+// of `render`. It runs natively over `std.tape.fresh` tapes: the tape engine refuses a test that
+// reaches a `vein.html"..."` hole (plans/upstream.md, the tape entry).
+
+/// Markup built from embeds (kept, forged, broken, nested) and from the pieces that try to leave
+/// the policy.
+priv fn body_draw(mut t: std.Tape, tags: Vec<str>) -> str {
+    let pieces: Vec<str> = [
+        "<p>", "</p>", "<b>", "</b>", "<li>", "<ul>", "<figure>", "</figure>", "<figcaption>", "<script>",
+        "</script>", "<svg>", "<a href=\"javascript:x\">", "<a href=\"/ok\">", "</a>", "<img src=x onerror=1>",
+        "<figure class=\"embed\">", "<vein-embed ref=\"", "<vein-embed>", "</vein-embed>", "\"", ">", "<", "&",
+        "x", " ", "<!--", "-->", "<textarea>", "<style>", " class=\"embed\"", "<vein-embed ref=\"v1.AAAA.AAAA\">",
+        "<iframe src=\"/x\">", "<p onclick=\"x\">", "&lt;", "<VEIN-EMBED REF='",
+    ]
+    let n = t.uint_span(0, 24)
+    let out = ""
+    for _ in 0..n {
+        if t.pick(4) == 0 {
+            let k = t.pick(tags.len())
+            if tags.get_view(k) is .Some(tag) {
+                out.push(tag)
+            }
+            continue
+        }
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(piece) {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+/// Whether `rendered` holds only the policy's elements and attributes once every one of
+/// `figures` (the exact markup Vein writes for the stored blobs) is taken out: what is left is
+/// unchanged by sanitising it under `policy()`, and it holds no embed.
+priv fn only_policy_and_figures(rendered: str, figures: Vec<str>) -> bool {
+    let rest = rendered.clone()
+    for figure in figures {
+        rest = rest.replace(figure, "")
+    }
+    vein.dom.sanitize(rest, policy()).as_str() == rest && !rest.contains("<vein-embed") && !rest.contains("<script")
+}
+
+test "property: every element render writes is the policy's or one of Vein's two figures" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let file = text_file("notes <1>.txt")?
+        let gone = image("gone.png")?
+        let gone_tag = embed_tag(gone)
+        vein.storage.purge(gone)?
+        let tags: Vec<str> = [embed_tag(picture), embed_tag(file), gone_tag]
+        let figures: Vec<str> = [image_figure(picture, hour()), render(content_of(embed_tag(file))).into_str()]
+        let with_figure: u64 = 0
+        for i in 0u64..1_500 {
+            let t = std.tape.fresh(0x4141_0000 + i)
+            let body = body_draw(mut t, tags)
+            let out = render(content_of(body)).into_str()
+            if out.contains("<figure class=\"embed\">") {
+                with_figure += 1
+            }
+            assert (body.clone(), only_policy_and_figures(out, figures)) == (body.clone(), true)
+        }
+        // The draws reach the embeds, not only the text around them.
+        assert with_figure > 150
+    }
+}
+
+test "property: a body that was written renders the same when it is written again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Shown.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let file = text_file("notes.txt")?
+        let tags: Vec<str> = [embed_tag(picture), embed_tag(file), tag_for("v1.AAAA.AAAA")]
+        for i in 0u64..300 {
+            let t = std.tape.fresh(0x4242_0000 + i)
+            let body = body_draw(mut t, tags)
+            let once = write("posts", 1, "body", body)?
+            let twice = write("posts", 1, "body", once.body)?
+            assert (body.clone(), twice.body.clone()) == (body.clone(), once.body.clone())
+            assert (body.clone(), render(twice).into_str()) == (body.clone(), render(once).into_str())
+        }
+    }
+}

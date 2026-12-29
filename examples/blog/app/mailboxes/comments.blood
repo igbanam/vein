@@ -1,0 +1,92 @@
+// The comments mailbox, written by `vein generate mailbox`.
+namespace blog
+
+/// The comments mailbox: `route_mail` hands it each message one of whose routing recipients
+/// matches `comments+*@*`.
+@derive(Copy)
+pub struct Comments {}
+
+/// Receives one message. `inbound` is its stored row (`inbound.id`, `inbound.message_id`) and
+/// `entity` the parsed message: everything read from it (`vein.mailbox.sender`, `subject`,
+/// `text_body`, `recipients`, its headers and parts) is the sender's text, never a credential.
+/// A retried job can hand the same message here again: make what this writes idempotent (keyed
+/// by `inbound.id`, say). A failure fails the job, which the worker retries; the message is
+/// settled `delivered` once this returns.
+///
+/// Written by hand, comments by mail: a message to `comments+<post id>@…` whose sender is a
+/// reader's address (`User.with_email`) is a comment on that post. Its text (the plain-text body,
+/// trimmed, 1 to `MOST_COMMENT_BYTES` bytes, as a typed comment) goes to the pages that follow the
+/// post's comments, as `{"by": "user <id> (by mail)", "text": "..."}` (`CommentsChannel`); like a
+/// typed comment it is not stored by the app, and the cable keeps it for its retention period.
+/// Anything else is dropped with one `Info` line naming the reason, never an address. The
+/// sender's address is the message's `From`, which its sender writes: let the relay take in only
+/// mail that passes your domain's checks (SPF, DKIM, DMARC), or anyone can comment as a reader.
+/// A retried job can send a comment twice: the message is settled after this returns.
+pub fn Comments.receive(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)
+    needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log }
+    fails { vein.job.Error }
+{
+    std.Log.log(.Info, "blog.mailbox", "received", [.Str("mailbox", "comments"), .Int("id", inbound.id)])
+    let addresses = [a.email.clone() for a in vein.mailbox.routing_recipients(entity)]
+    let .Some(post) = commented_post(addresses) else { return dropped(inbound, "no_post_address") }
+    let found = Post.find(post) catch { _ => fail vein.job.Error.Failed { message: "the posts cannot be read" } }
+    if found.is_none() { return dropped(inbound, "no_such_post") }
+    let .Some(from) = vein.mailbox.sender(entity) else { return dropped(inbound, "no_sender") }
+    let reader = User.with_email(from.email) catch { _ => fail vein.job.Error.Failed { message: "the users cannot be read" } }
+    let .Some(user) = reader else { return dropped(inbound, "not_a_reader") }
+    let text = (vein.mailbox.text_body(entity) ?? "").trim()
+    if text.is_empty() || text.len() > MOST_COMMENT_BYTES { return dropped(inbound, "no_comment_text") }
+    let data = std.json.encode(MailedComment { by: "user ${user.id} (by mail)", text: text.clone() })
+    provide { vein.cable.PubSub.Db } {
+        vein.cable.publish_to_channel(CommentsChannel.stream(post), data) catch {
+            _ => fail vein.job.Error.Failed { message: "the comment cannot be sent" }
+        }
+    }
+    std.Log.log(.Info, "blog.mailbox", "comment sent", [.Int("id", inbound.id), .Int("post", post)])
+}
+
+/// A comment by mail as the page's script reads it (`assets/channels/comments.js`): who and what.
+@derive(std.Json)
+priv struct MailedComment {
+    priv by: str
+    priv text: str
+}
+
+/// Logs that message `inbound` is no comment, by `reason` alone.
+priv fn dropped(inbound: vein.mailbox.Inbound, reason: str) needs { std.Log } {
+    std.Log.log(.Info, "blog.mailbox", "comment dropped", [.Int("id", inbound.id), .Str("reason", reason)])
+}
+
+/// The local part a comment's address starts with, before the post id.
+priv const COMMENTS_LOCAL_PREFIX: str = "comments+"
+
+/// The post the first of `addresses` of the form `comments+<id>@…` names: `<id>` one to eighteen
+/// decimal digits, no leading zero. `.None` when none does.
+priv fn commented_post(addresses: [str]) -> Option<i64> {
+    for address in addresses {
+        let lower = std.text.ascii_lower_str(address)
+        if !lower.starts_with(COMMENTS_LOCAL_PREFIX) { continue }
+        if post_id_before_at(std.bytes.of_str(lower), COMMENTS_LOCAL_PREFIX.len()) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// The post id spelled by `bytes` from `start` up to its first `@`: one to eighteen decimal
+/// digits, no leading zero (so it never overflows an `i64`); `.None` for anything else.
+priv fn post_id_before_at(bytes: [u8], start: u64) -> Option<i64> {
+    let id: i64 = 0
+    let digits: u64 = 0
+    let seen: u64 = 0
+    for b in bytes {
+        seen += 1
+        if seen <= start { continue }
+        if b == '@' {
+            if digits == 0 { return .None }
+            return .Some(id)
+        }
+        if b < '0' || b > '9' || digits == 18 || (digits == 0 && b == '0') { return .None }
+        id = id * 10 + (b - '0').to_i64()
+        digits += 1
+    }
+    .None
+}

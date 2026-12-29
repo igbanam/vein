@@ -8,9 +8,13 @@ namespace vein.cable.pg
 /// - `publish` stores the message with `vein.cable.store_message` inside one transaction that
 ///   first takes a transaction-scoped advisory lock for the topic (`pg_advisory_xact_lock`), so
 ///   per topic the ids commit in id order and a reader never skips a message committed after a
-///   higher id it already read (the gap `vein.cable.PubSub.Db` documents). After the commit it
+///   higher id it already read (the gap `vein.cable.PubSub.Db` documents). The lock is taken
+///   with no timeout (ruling L-lock-wait): a publish waits for as long as another transaction
+///   holds its topic's lock, which may be a request's own long transaction (next point); setting
+///   one here would change the lock timeout of a caller's transaction. After the commit it
 ///   sends `NOTIFY <config.channel>, '<topic>'` through `sql.pg.Pg.notify`. Every 100th publish
-///   of this layer trims as `vein.cable.PubSub.Db` does; if the transaction then fails (on
+///   of this layer trims as `vein.cable.PubSub.Db` does, rows older than `config.retention` (24
+///   hours by default; ruling L-cable-config); if the transaction then fails (on
 ///   PostgreSQL a failed trim aborts it), the message is stored once more without the trim (lead
 ///   ruling 34a-trim). That retry follows any failure of the 100th publish, so when the first
 ///   transaction's commit failed only in its reply (the connection dropped after the server
@@ -18,12 +22,19 @@ namespace vein.cable.pg
 /// - Called inside a transaction the caller holds (`sql.InTx`), `publish`'s transaction is a
 ///   savepoint of it (`sql.InTx` nests `begin` as a savepoint), and `pg_advisory_xact_lock` is
 ///   transaction-scoped: the topic's lock is held until the caller commits, so publishes on that
-///   topic from elsewhere wait for it,
+///   topic from elsewhere wait for it, and
 ///   two such transactions that publish on two topics in opposite orders can deadlock (PostgreSQL
-///   breaks it by failing one), and the `NOTIFY` is sent before the caller's commit, so a reader
-///   woken by it may find nothing yet and the message arrives by the 1 s sweep. Publish after the
-///   caller's commit, or use `vein.cable.PubSub.Db` inside a transaction (untested on a real
-///   server; WP-3A).
+///   breaks it by failing one). The `NOTIFY` is sent on another connection before the caller's
+///   commit, so a reader woken by it finds nothing yet and the message arrives by its 1 s sweep.
+///   Run on PostgreSQL 15 and 19 (`tools/vein-pg`, WP-3A): a publisher on the same topic waited
+///   the whole 600 ms the caller held, and a reader read the message about 400 ms after the
+///   commit, one sweep after the publish. A failed 100th publish inside a caller's transaction
+///   rolls back only its savepoint and stores the message once (also run). Publish after the
+///   caller's commit to have the notification find the message.
+/// - The topic's cap (its newest 1,000 messages, `vein.cable.store_message`) runs inside that
+///   transaction, so a failed cap aborts it: the `Warn` (`op: "cap"`) is logged, the transaction's
+///   commit fails, and the publish fails `Backend` with nothing stored (the 100th publish's retry
+///   runs the cap again, so it fails the same way).
 /// - A topic past 512 bytes (so every topic over 7,000 bytes; `NOTIFY`'s payload limit is 8,000)
 ///   or a payload past 64 KiB fails `TooLarge` and stores and sends nothing. A failed transaction
 ///   fails `Backend` and sends no notification. A failed `NOTIFY` logs `Warn` on `vein.cable`
@@ -33,8 +44,11 @@ namespace vein.cable.pg
 ///   messages after the cursor, in id order, each with its id, and the id of the last one; `head`
 ///   is the newest id.
 /// - Notifications only mark topics dirty; a lost notification delays a message, never loses it.
-///   `poll` first takes, without waiting, at most 1,000 notifications the listening connection
-///   already received, then reads the table only when the topic is new to this layer, was
+///   The first `poll` or `head` of each pump pass (a pass ends when a topic is asked again; H18)
+///   first takes, without waiting, at most 1,000 notifications the listening connection
+///   already received; the others of the pass do not read the connection, so a notification that
+///   arrives during a pass is taken at the start of the next. `poll` then reads the table only
+///   when the topic is new to this layer, was
 ///   notified, is asked for from behind what this layer read, was last read a second or more ago
 ///   (the sweep), or nothing listens. Otherwise it answers the cursor without a query, so a quiet
 ///   topic costs one query a second instead of one per tick (lead ruling 34a-cost).
@@ -56,9 +70,15 @@ namespace vein.cable.pg
 /// of its own (`max_size: 1`, a short `connect_timeout` in its `pg.Config`), not the app's
 /// request pool.
 ///
-/// Waits (a known limit, for WP-3A to measure): when PostgreSQL is down or unreachable, one
-/// attempt per back-off window still waits for the connect to fail, up to the pool's connect
-/// limit, inside that tick. Notification payloads are only compared with topics this layer
+/// Waits (a known limit, measured on PostgreSQL 15 and 19 by `tools/vein-pg`, WP-3A): when
+/// PostgreSQL refuses or closes connections, one attempt per back-off window still waits for the
+/// connect to fail, up to the pool's connect timeout, inside that tick: 10 seconds with
+/// `sql.pg`'s default (what `sql.pg.Pool.open_url` gives), so give the cable's pool a short
+/// `connect_timeout` in its URL. A server that accepts TCP but does not answer (paused) may
+/// stall the connect too (not measured; anomalyco/blood#10933). Polls inside the window do not
+/// wait. When the server is stopped and started, a connect is
+/// refused at once (no poll took more than 30 ms) and listening resumed within one back-off
+/// window of the server answering again. Notification payloads are only compared with topics this layer
 /// already reads; they never add one. One poller: notifications are read by one caller at a time
 /// (`pump`); a concurrent caller takes none that time.
 pub layer PubSub(config: Config, pool: sql.pg.Pool): vein.cable.PubSub needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
@@ -135,10 +155,27 @@ priv struct Board {
     /// The listening connection's dropped-notification count when last looked at.
     priv dropped: u64
     priv topics: Map<str, Mark>
+    /// The topics polled or headed since the listening connection was last read: the current
+    /// pump pass (H18).
+    priv pass: Map<str, bool>
 }
 
 priv fn new_board() -> Board {
-    Board { publishes: 0, listening: false, tried_at: .None, wait_ns: RELISTEN_NS, dropped: 0, topics: Map.new() }
+    Board { publishes: 0, listening: false, tried_at: .None, wait_ns: RELISTEN_NS, dropped: 0, topics: Map.new(), pass: Map.new() }
+}
+
+/// Whether a `poll` or `head` of `topic` starts a new pump pass, and so reads the listening
+/// connection first (H18). `pump` asks each listened topic once per tick, so a topic asked again
+/// starts the next pass: the connection is read once per pass, not once per topic. The first ask
+/// starts one too, and so does one past `TRACKED_MAX` topics in a pass. Records `topic` in the
+/// pass.
+priv fn starts_pass(mut b: Board, topic: str) -> bool {
+    let fresh = b.pass.is_empty() || b.pass.contains(topic) || b.pass.len() >= TRACKED_MAX
+    if fresh {
+        b.pass.clear()
+    }
+    b.pass.insert(topic.clone(), true)
+    fresh
 }
 
 /// The advisory lock key of `topic`: `LOCK_CLASS` in the high 32 bits and the topic's 32-bit
@@ -162,12 +199,13 @@ priv fn warn(op: str, topic: str) needs { std.Log } {
 
 /// Stores one message inside a transaction holding the topic's advisory lock; any failure is a
 /// `sql.Error`, read as `Backend` by the caller.
-priv fn store_in_order(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+priv fn store_in_order(topic: str, payload: [u8], publishes: u64, retention: std.time.Duration) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
     let key = lock_key(topic)
+    let kept = vein.cable.Config { retention }
     sql.tx_write { mut t =>
         provide { sql.InTx(t.id()) } {
             let _ = lock_sql(key).exec()?
-            vein.cable.store_message(topic, payload, publishes) catch {
+            vein.cable.store_message(topic, payload, publishes, kept) catch {
                 _ => fail sql.Error.Internal,
             }
         }
@@ -183,11 +221,11 @@ priv fn wire_publish(board: Shared<Mutex<Board>>, config: Config, topic: str, pa
         b.publishes = std.u64.saturating_add(b.publishes, 1)
         b.publishes
     }
-    if (try store_in_order(topic, payload, count)).is_err() {
+    if (try store_in_order(topic, payload, count, config.retention)).is_err() {
         if count % TRIM_EVERY != 0 { fail .Backend }
         // The trim ran inside the transaction; on PostgreSQL its failure aborts the transaction,
         // so the message is stored once more without it (34a-trim). Nothing was committed.
-        if (try store_in_order(topic, payload, 0)).is_err() { fail .Backend }
+        if (try store_in_order(topic, payload, 0, config.retention)).is_err() { fail .Backend }
     }
     if (try Wire.notify(config.channel, topic)).is_err() {
         warn("notify", topic)
@@ -313,7 +351,9 @@ priv fn refresh(board: Shared<Mutex<Board>>, config: Config) needs { Wire, std.s
 
 /// `vein.cable.PubSub.poll` over a `Wire`.
 priv fn wire_poll(board: Shared<Mutex<Board>>, config: Config, topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 needs { Wire, sql.Db, std.sys.Clock, std.Log } fails { vein.cable.Error } {
-    refresh(board, config)
+    if (board.with_mutex { b => starts_pass(mut b, topic) }) {
+        refresh(board, config)
+    }
     let now = std.sys.Clock.now()
     let read = board.with_mutex { b => must_read(b, topic, cursor, now) }
     if !read { return cursor }
@@ -326,7 +366,9 @@ priv fn wire_poll(board: Shared<Mutex<Board>>, config: Config, topic: str, curso
 
 /// `vein.cable.PubSub.head` over a `Wire`.
 priv fn wire_head(board: Shared<Mutex<Board>>, config: Config, topic: str) -> u64 needs { Wire, sql.Db, std.sys.Clock, std.Log } fails { vein.cable.Error } {
-    refresh(board, config)
+    if (board.with_mutex { b => starts_pass(mut b, topic) }) {
+        refresh(board, config)
+    }
     let now = std.sys.Clock.now()
     let newest = vein.cable.newest_message_id(topic)?
     board.with_mutex { b => record_read(mut b, topic, newest, false, now) }

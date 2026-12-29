@@ -103,6 +103,19 @@ test "fuzz: static_path never traps and never answers a path with a dot-dot segm
     }
 }
 
+test "fuzz: the stable problem never traps and echoes only a plain field name" (seed: u64, mut t: std.Tape) {
+    let field = if t.bool() { t.ascii(24) } else { t.utf8(160) }
+    let body = if t.bool() { "{\"status\":422,\"field\":${std.json.encode(field)}}" } else { t.utf8(512) }
+    let r = with_stable_problem(http.Response { status: 422, content_type: "application/problem+json", headers: "", body: http.Body.Text(body) })
+    assert r.status == 422
+    let text: str = match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+    assert text.starts_with("{\"status\":422,\"code\":\"invalid")
+    assert !text.contains("<") && !text.contains("\\u")
+}
+
 test "fuzz: redirect never writes a Location outside this site" (seed: u64, mut t: std.Tape) {
     let to = if t.bool() { drawn_target(mut t) } else { t.utf8(256) }
     provide { Current.Memory } {
@@ -117,11 +130,36 @@ test "fuzz: redirect never writes a Location outside this site" (seed: u64, mut 
     }
 }
 
+/// Targets naming a file `write_files` writes (`/app/public/robots.txt`, `/app/public/sub/a.txt`,
+/// `/app/secret.txt` outside the public folder), plainly or by a climbing, escaped or decorated
+/// path.
+priv fn file_targets() -> Vec<str> {
+    [
+        "/robots.txt", "/sub/a.txt", "/sub/%61.txt", "/sub/../robots.txt", "/sub/%2e%2e/robots.txt",
+        "/../secret.txt", "/%2e%2e/secret.txt", "/sub/..%2fsecret.txt", "/sub/..%5csecret.txt",
+        "/secret.txt", "/sub/a.txt%00", "/sub//a.txt", "/./sub/a.txt", "/sub/a.txt/", "/SUB/A.TXT",
+    ]
+}
+
+/// One of `file_targets()`, then maybe a query.
+priv fn drawn_file_target(mut t: std.Tape) -> str {
+    let targets = file_targets()
+    let out = targets.get_cloned(t.uint_span(0, targets.len() - 1)) ?? "/robots.txt"
+    if t.bool() {
+        out.push("?${t.ascii(8)}")
+    }
+    out
+}
+
 /// The parts of a request: a method, a target, header lines and a body that reach each step.
 priv fn drawn_request(mut t: std.Tape) -> (str, str, str, str) {
     let methods: Vec<str> = ["GET", "HEAD", "POST", "PUT", "OPTIONS", "DELETE"]
     let method = methods.get_cloned(t.uint_span(0, 5)) ?? "GET"
-    let target = if t.bool() { "/assets/app.css" } else { "/${drawn_path(mut t)}" }
+    let target = match t.uint_span(0, 3) {
+        0 => "/assets/app.css"
+        1 => drawn_file_target(mut t)
+        _ => "/${drawn_path(mut t)}"
+    }
     let headers = ""
     let lines = t.uint_span(0, 6)
     for i in 0..lines {
@@ -167,28 +205,60 @@ priv fn method_allowed(before: http.Method, after: http.Method) -> bool {
     after == .Post || after == .Put || after == .Patch || after == .Delete
 }
 
-// The tape VM refuses `http.serve_file` (a host effect, `plans/upstream.md`), so this test drives
-// every step of `before_routing` but the public file read: the guards, the static path rule, the
-// manifest and the method override. The property test below runs `before_routing` itself, files
-// included, under `std.sys.MemFs`.
+// Until Blood 0.0.23 the tape refused `http.serve_file` and `std.sys.MemFs` (`plans/upstream.md`,
+// B15), so this test drove every step of `before_routing` but the public file read. It now drives
+// `before_routing` itself, the public folder's files included: a file outside the public folder is
+// never answered, and a public file's bytes are answered only to a `GET` (a `HEAD` has no body).
+// The native property below runs the same draws with its own seed.
 
-test "fuzz: before_routing never traps on arbitrary heads and bodies" (seed: u64, mut t: std.Tape) {
-    let (method, target, headers, body) = drawn_request(mut t)
-    let config = drawn_config(mut t)
-    // A request with no usable host is never listed, whatever the configuration.
-    assert !host_listed("", config.hosts)
-    provide { Manifest.Drawn } {
-        if parsed_request(method, target, headers, body) is .Some(req) {
-            let before = req.method()
-            if guard_reply(req, config) is .Some(r) {
-                assert !has_control(r.header("Location") ?? "")
-            } else if before == .Get || before == .Head {
-                if static_path(req.path()) is .Some(rel) {
-                    let _ = asset_reply(rel)
+/// Writes `/app/public/robots.txt`, `/app/public/sub/a.txt` and, outside the public folder,
+/// `/app/secret.txt`.
+priv fn write_files() needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("/app/public/sub")
+    let _ = try std.sys.Fs.write("/app/public/robots.txt", std.bytes.of_str("robots"))
+    let _ = try std.sys.Fs.write("/app/public/sub/a.txt", std.bytes.of_str("public-a"))
+    let _ = try std.sys.Fs.write("/app/secret.txt", std.bytes.of_str("secret"))
+}
+
+/// Runs `before_routing` on `req` and asserts what holds for every answer: no control byte in a
+/// `Location`, never the file outside the public folder, a public file's bytes only to a `GET`,
+/// and a method changed only as the override allows.
+priv fn routed_safely(mut req: http.Request, config: Config) needs { std.sys.Fs, std.sys.Clock, vein.assets.Manifest } {
+    let before = req.method()
+    if before_routing(mut req, config) is .Some(r) {
+        assert !has_control(r.header("Location") ?? "")
+        assert r.body != http.Body.Bytes(std.bytes.of_str("secret"))
+        assert r.body != http.Body.Text("secret")
+        if r.body == http.Body.Bytes(std.bytes.of_str("public-a")) {
+            assert before == .Get
+        }
+    }
+    assert method_allowed(before, req.method())
+}
+
+test "fuzz: before_routing never traps on arbitrary heads and bodies, files included" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.Drawn } {
+        write_files()
+        // The files are there, so a case that answers no file says something.
+        assert (try std.sys.Fs.read("/app/public/sub/a.txt")).is_ok()
+        if t.bool() {
+            // Every file target under the default settings, each with a drawn method and maybe a
+            // query, so the file read is reached in every such case.
+            let methods: Vec<str> = ["GET", "HEAD", "POST"]
+            for target in file_targets() {
+                let method = methods.get_cloned(t.uint_span(0, 2)) ?? "GET"
+                let full = if t.bool() { "$target?${t.ascii(8)}" } else { target.clone() }
+                if parsed_request(method, full, "", "") is .Some(req) {
+                    routed_safely(mut req, Config { public_dir: "/app/public" })
                 }
-            } else {
-                override_method(mut req, config.params)
-                assert method_allowed(before, req.method())
+            }
+        } else {
+            let (method, target, headers, body) = drawn_request(mut t)
+            let config = drawn_config(mut t)
+            // A request with no usable host is never listed, whatever the configuration.
+            assert !host_listed("", config.hosts)
+            if parsed_request(method, target, headers, body) is .Some(req) {
+                routed_safely(mut req, config)
             }
         }
     }

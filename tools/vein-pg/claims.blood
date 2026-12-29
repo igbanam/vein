@@ -1,0 +1,517 @@
+/// The job claim under concurrency (Step 4, ruling W4-34, Review Focus 4) and the lease's clock
+/// (Step 3, ruling W4-33). Each worker has a pool of its own, so two claims run on two
+/// connections at once.
+namespace vein_pg
+
+/// The concurrency key every job of `job.claim_two_workers` shares.
+priv const ONE_KEY: str = "one"
+
+/// How many jobs `job.claim_two_workers` runs.
+priv const TWO_WORKER_JOBS: u64 = 200
+
+/// The longest a claim check runs before it gives up: 60 seconds.
+priv const CLAIM_BUDGET_NS: u64 = 60_000_000_000
+
+@derive(sql.Row, Copy)
+priv struct PidRow {
+    priv pid: i64
+}
+
+/// A job of concurrency key `key` at limit 1, carrying the key in its payload.
+priv fn keyed(key: str) -> vein.job.Envelope {
+    vein.job.Envelope { payload: "{\"K\":\"$key\"}", options: vein.job.Options { concurrency: .Some(vein.job.Concurrency { key: key.clone(), limit: 1 }) } }
+}
+
+/// The longest payload `key_of` reads.
+priv const PAYLOAD_MAX: u64 = 256
+
+/// The key in a payload `keyed` wrote; `""` for any other text (it comes from the server). The
+/// slice is cut only between ASCII bytes the payload is checked to start and end with.
+priv fn key_of(payload: str) -> str {
+    let head = "{\"K\":\""
+    let tail = "\"}"
+    if payload.len() > PAYLOAD_MAX || payload.len() < head.len() + tail.len() {
+        return ""
+    }
+    if !payload.starts_with(head) || !payload.ends_with(tail) {
+        return ""
+    }
+    payload[head.len()..payload.len() - tail.len()]
+}
+
+/// How many live claims (claimed, lease not run out) key `key` has, by the database's clock.
+priv fn live_claims(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM vein_jobs WHERE concurrency_key = ${key} AND state = 'claimed' AND lease_until >= (extract(epoch from clock_timestamp()) * 1000000000)::bigint".scalar<i64>()?
+}
+
+// -- job.claim_two_workers ----------------------------------------------------------------
+
+/// "Two workers never run two jobs of one key at limit 1": 200 jobs of one key, two workers on
+/// two connections claiming and completing until all are done. After each claim the worker
+/// counts the key's live claims in the database; more than one is a breach. A process-wide
+/// counter of running jobs (raised after a claim, lowered before its `complete`) is a second
+/// witness.
+pub fn check_job_claim_two_workers(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_job_tables()?
+        provide { vein.job.Queue.Db } {
+            for _ in 0..TWO_WORKER_JOBS {
+                let _ = vein.job.Queue.push(keyed(ONE_KEY)) catch { e => fail job_fail("push", e) }
+            }
+        }
+    }
+    let running = std.sync.Atomic.new(0u64)
+    let breaches = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(0u64)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let deadline = std.sys.Clock.now() + CLAIM_BUDGET_NS
+    let (one, two) = scope {
+        let a = fork { claim_worker(url_a, schema_a, running, breaches, done, TWO_WORKER_JOBS, deadline)? }
+        let b = fork { claim_worker(url_b, schema_b, running, breaches, done, TWO_WORKER_JOBS, deadline)? }
+        (a.join(), b.join())
+    }
+    if one is .Err(e) { fail e }
+    if two is .Err(e) { fail e }
+    let finished = done.load(.SeqCst)
+    let seen = breaches.load(.SeqCst)
+    expect(seen == 0, "$seen times two jobs of one key ran at once at limit 1 ($finished of $TWO_WORKER_JOBS done)")?
+    expect(finished == TWO_WORKER_JOBS, "only $finished of $TWO_WORKER_JOBS jobs ran in the time allowed")?
+}
+
+/// One worker: claims, checks, holds the job a moment, completes, until `total` are done or the
+/// deadline passes.
+priv fn claim_worker(url: str, schema: str, running: std.sync.Atomic<u64>, breaches: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, total: u64, deadline: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } {
+            while done.load(.SeqCst) < total && std.sys.Clock.now() < deadline {
+                let got = vein.job.Queue.claim(["default"], std.time.seconds(30)) catch { e => fail job_fail("claim", e) }
+                let .Some(c) = got else {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                }
+                let now_running = running.fetch_add(1, .SeqCst) + 1
+                let live = live_claims(key_of(c.payload)) catch { e => fail sql_fail("count live claims", e) }
+                if now_running > 1 || live > 1 {
+                    let _ = breaches.fetch_add(1, .SeqCst)
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                let _ = running.fetch_sub(1, .SeqCst)
+                vein.job.Queue.complete(c.claim) catch { e => fail job_fail("complete", e) }
+                let _ = done.fetch_add(1, .SeqCst)
+            }
+        }
+    }
+}
+
+// -- job.claim_new_keys -------------------------------------------------------------------
+
+/// How long `job.claim_new_keys` feeds new keys: five seconds.
+priv const NEW_KEYS_NS: u64 = 5_000_000_000
+
+/// A stress check, not a proof: for five seconds a feeder commits pairs of jobs under keys never
+/// seen before (limit 1) while two workers claim on two connections; each worker counts the
+/// claimed key's live claims after each claim and holds the job a few milliseconds before
+/// completing it. More than one live claim of a key is a breach. It passed on the old claim too
+/// (the window of D45's first fault is one round trip); the deterministic checks of the new
+/// claim are `job.claim_held_key`, `job.claim_full_key` and `job.claim_limit_two`.
+pub fn check_job_claim_new_keys(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_job_tables()? }
+    let breaches = std.sync.Atomic.new(0u64)
+    let claims = std.sync.Atomic.new(0u64)
+    let fed = std.sync.Atomic.new(0u64)
+    let feeding = std.sync.Atomic.new(true)
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let url_f: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let schema_f = ctx.schema.clone()
+    let (one, two, three) = scope {
+        let f = fork { feed_new_keys(url_f, schema_f, fed, feeding)? }
+        let a = fork { new_key_worker(url_a, schema_a, breaches, claims, feeding)? }
+        let b = fork { new_key_worker(url_b, schema_b, breaches, claims, feeding)? }
+        (f.join(), a.join(), b.join())
+    }
+    if one is .Err(e) { fail e }
+    if two is .Err(e) { fail e }
+    if three is .Err(e) { fail e }
+    let seen = breaches.load(.SeqCst)
+    expect(seen == 0, "$seen claims found their key with more than one live claim (${claims.load(.SeqCst)} claims of ${fed.load(.SeqCst)} jobs)")?
+    expect(claims.load(.SeqCst) > 0, "no job was claimed")?
+}
+
+/// Commits a pair of jobs under a new key, again and again, for `NEW_KEYS_NS`; then clears
+/// `feeding`.
+priv fn feed_new_keys(url: str, schema: str, fed: std.sync.Atomic<u64>, feeding: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let stop_at = std.sys.Clock.now() + NEW_KEYS_NS
+    let n: u64 = 0
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } {
+            while std.sys.Clock.now() < stop_at {
+                let key = "k$n"
+                n += 1
+                let added = try {
+                    sql.tx_write { mut t =>
+                        provide { sql.InTx(t.id()), vein.job.Queue.Db } {
+                            let _ = vein.job.Queue.push(keyed(key)) catch { _ => fail sql.Error.Internal }
+                            let _ = vein.job.Queue.push(keyed(key)) catch { _ => fail sql.Error.Internal }
+                        }
+                    }?
+                }
+                if added is .Err(e) {
+                    feeding.store(false, .SeqCst)
+                    fail sql_fail("feed a pair", e)
+                }
+                let _ = fed.fetch_add(2, .SeqCst)
+            }
+        }
+    }
+    feeding.store(false, .SeqCst)
+}
+
+/// Claims until the feeder stops and nothing is left, counting breaches.
+priv fn new_key_worker(url: str, schema: str, breaches: std.sync.Atomic<u64>, claims: std.sync.Atomic<u64>, feeding: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let deadline = std.sys.Clock.now() + CLAIM_BUDGET_NS
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } {
+            while std.sys.Clock.now() < deadline {
+                let got = vein.job.Queue.claim(["default"], std.time.seconds(30)) catch { e => fail job_fail("claim", e) }
+                let .Some(c) = got else {
+                    if !feeding.load(.SeqCst) {
+                        break
+                    }
+                    continue
+                }
+                let _ = claims.fetch_add(1, .SeqCst)
+                let live = live_claims(key_of(c.payload)) catch { e => fail sql_fail("count live claims", e) }
+                if live > 1 {
+                    let _ = breaches.fetch_add(1, .SeqCst)
+                }
+                std.sys.Clock.sleep(std.time.millis(3))
+                vein.job.Queue.complete(c.claim) catch { e => fail job_fail("complete", e) }
+            }
+        }
+    }
+}
+
+// -- job.claim_one_lock -------------------------------------------------------------------
+
+/// How many keys `job.claim_one_lock` queues, one job each.
+priv const LOCK_KEYS: u64 = 20
+
+/// How long the holder keeps the last key's lock: two seconds.
+priv const HOLD_MS: u64 = 2_000
+
+/// "A claim holds at most one advisory lock": twenty keys, one job each. A holder connection
+/// takes the job lock of the first job's key and keeps it for two seconds; meanwhile a worker
+/// claims and completes, and a sampler reads `pg_locks` every 20 ms for the most granted job
+/// locks (the two-integer form, `classid` = vein.job's class, `objsubid` 2) one other backend
+/// holds. More than one is a breach. The worker must also finish every job, the held key's once
+/// the holder lets go.
+pub fn check_job_claim_one_lock(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let last_key = provide { sql.pg.Pooled(pool) } {
+        make_job_tables()?
+        provide { vein.job.Queue.Db } {
+            for n in 0..LOCK_KEYS {
+                let _ = vein.job.Queue.push(keyed("lock$n")) catch { e => fail job_fail("push", e) }
+            }
+        }
+        sql"SELECT concurrency_key FROM vein_jobs ORDER BY id LIMIT 1".scalar<str>() catch { e => fail sql_fail("find the first key", e) }
+    }
+    let holder_pid = std.sync.Atomic.new(0i64)
+    let most = std.sync.Atomic.new(0i64)
+    let done = std.sync.Atomic.new(0u64)
+    let holding = std.sync.Atomic.new(true)
+    let url_h: str = ctx.url.expose().to_owned()
+    let url_w: str = url_h.clone()
+    let url_s: str = url_h.clone()
+    let schema_h = ctx.schema.clone()
+    let schema_w = ctx.schema.clone()
+    let schema_s = ctx.schema.clone()
+    let (h, w, s) = scope {
+        let h = fork { hold_key(url_h, schema_h, last_key, holder_pid, holding)? }
+        let w = fork { lock_worker(url_w, schema_w, holder_pid, done)? }
+        let s = fork { sample_locks(url_s, schema_s, holder_pid, most, done)? }
+        (h.join(), w.join(), s.join())
+    }
+    if h is .Err(e) { fail e }
+    if w is .Err(e) { fail e }
+    if s is .Err(e) { fail e }
+    let seen = most.load(.SeqCst)
+    expect(seen <= 1, "a claim held $seen advisory locks at once")?
+    expect(done.load(.SeqCst) == LOCK_KEYS, "only ${done.load(.SeqCst)} of $LOCK_KEYS jobs ran")?
+}
+
+/// Takes `key`'s job lock (the two-integer form `vein.job`'s claim tries) in a transaction,
+/// publishes this backend's pid, holds it for `HOLD_MS`, then commits.
+priv fn hold_key(url: str, schema: str, key: str, holder_pid: std.sync.Atomic<i64>, holding: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        let held = try {
+            sql.tx_write { mut t =>
+                let class = sql.frag(JOB_LOCK_CLASS) // vein:trusted a constant integer
+                let _ = t.exec(sql"SELECT pg_advisory_xact_lock($class, hashtext(${key}))")?
+                let row = t.query_one<PidRow>(sql"SELECT pg_backend_pid()::bigint AS pid")?
+                holder_pid.store(row.pid, .SeqCst)
+                let _ = t.exec(sql"SELECT pg_sleep(2)")?
+            }?
+        }
+        holding.store(false, .SeqCst)
+        if held is .Err(e) {
+            fail sql_fail("hold a key's lock", e)
+        }
+    }
+}
+
+/// Waits for the holder, then claims and completes until every job is done (or the budget runs
+/// out).
+priv fn lock_worker(url: str, schema: str, holder_pid: std.sync.Atomic<i64>, done: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let deadline = std.sys.Clock.now() + CLAIM_BUDGET_NS
+    while holder_pid.load(.SeqCst) == 0 && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } {
+            while done.load(.SeqCst) < LOCK_KEYS && std.sys.Clock.now() < deadline {
+                let got = vein.job.Queue.claim(["default"], std.time.seconds(30)) catch { e => fail job_fail("claim", e) }
+                let .Some(c) = got else {
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    continue
+                }
+                vein.job.Queue.complete(c.claim) catch { e => fail job_fail("complete", e) }
+                let _ = done.fetch_add(1, .SeqCst)
+            }
+        }
+    }
+}
+
+/// Reads `pg_locks` every 20 ms until every job is done: the most granted advisory locks any
+/// backend other than the holder holds at once.
+priv fn sample_locks(url: str, schema: str, holder_pid: std.sync.Atomic<i64>, most: std.sync.Atomic<i64>, done: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let deadline = std.sys.Clock.now() + CLAIM_BUDGET_NS
+    provide { sql.pg.Pooled(pool) } {
+        while done.load(.SeqCst) < LOCK_KEYS && std.sys.Clock.now() < deadline {
+            let holder = holder_pid.load(.SeqCst)
+            let class = sql.frag(JOB_LOCK_CLASS) // vein:trusted a constant integer
+            let n = sql"SELECT COALESCE(max(n), 0)::bigint FROM (SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = ${class}::oid AND objsubid = 2 AND pid <> ${holder} AND pid <> pg_backend_pid() GROUP BY pid) s".scalar<i64>() catch { e => fail sql_fail("read pg_locks", e) }
+            if n > most.load(.SeqCst) {
+                most.store(n, .SeqCst)
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+// -- deterministic checks of the new claim (T3, L-claim-keys, L-extend-live) ----------------
+
+/// The first key of `vein.job`'s two-integer job lock (`JOB_LOCK_CLASS` in
+/// `pkg/vein/job/db.blood`), so this tool can hold the very lock a claim tries.
+priv const JOB_LOCK_CLASS: str = "1986686818"
+
+/// How many jobs of the held key wait ahead of the unkeyed job: more than a claim's eight reads.
+priv const BUSY_AHEAD: u64 = 9
+
+/// A job with no key.
+priv fn unkeyed(name: str) -> vein.job.Envelope {
+    vein.job.Envelope { payload: "{\"U\":\"$name\"}", options: vein.job.Options {} }
+}
+
+/// A job of `key` at `limit`.
+priv fn keyed_at(key: str, limit: u32) -> vein.job.Envelope {
+    vein.job.Envelope { payload: "{\"K\":\"$key\"}", options: vein.job.Options { concurrency: .Some(vein.job.Concurrency { key: key.clone(), limit }) } }
+}
+
+/// "A busy key does not empty a claim" (I1, L-claim-keys) and "a job whose key's lock is held
+/// elsewhere is not taken" (T3): nine jobs of key K, then one unkeyed job U. Another session holds
+/// K's job lock for two seconds; one claim, made while it holds, takes U. A claim that waited for
+/// the lock (the old shape) would take K's first job after two seconds; one that left out the
+/// refused job's id instead of its key would read K's jobs eight times and answer none.
+pub fn check_job_claim_held_key(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_job_tables()?
+        provide { vein.job.Queue.Db } {
+            for _ in 0..BUSY_AHEAD {
+                let _ = vein.job.Queue.push(keyed_at("K", 1)) catch { e => fail job_fail("push a job of K", e) }
+            }
+            let _ = vein.job.Queue.push(unkeyed("U")) catch { e => fail job_fail("push U", e) }
+        }
+    }
+    let holder_pid = std.sync.Atomic.new(0i64)
+    let holding = std.sync.Atomic.new(true)
+    let url_h: str = ctx.url.expose().to_owned()
+    let schema_h = ctx.schema.clone()
+    let (h, taken) = scope {
+        let h = fork { hold_key(url_h, schema_h, "K", holder_pid, holding)? }
+        let deadline = std.sys.Clock.now() + CLAIM_BUDGET_NS
+        while holder_pid.load(.SeqCst) == 0 && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let started = std.sys.Clock.now()
+        let got = try {
+            provide { sql.pg.Pooled(pool) } {
+                provide { vein.job.Queue.Db } {
+                    vein.job.Queue.claim(["default"], std.time.seconds(30)) catch { e => fail job_fail("claim", e) }
+                }
+            }
+        }
+        let still_held = holding.load(.SeqCst)
+        let took = std.u64.saturating_sub(std.sys.Clock.now(), started)
+        (h.join(), (got, still_held, took))
+    }
+    if h is .Err(e) { fail e }
+    let (got, still_held, took) = taken
+    let claimed = got?
+    let payload = match claimed {
+        .Some(c) => c.payload.clone(),
+        .None => "none",
+    }
+    expect(payload == "{\"U\":\"U\"}", "a claim made while K's lock was held took ${printable(payload)}")?
+    expect(still_held, "the claim returned only after the holder let go (${took / 1_000_000} ms): it waited for the lock")?
+}
+
+/// "A key at its limit does not stop a claim" (T3, L-claim-keys): key K at limit 1 has a job
+/// claimed by another session (live), a second job of K is open, then an unkeyed job U. One claim
+/// takes U, never the second job of K, and K keeps one live claim.
+pub fn check_job_claim_full_key(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let other = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move other)
+    provide { sql.pg.Pooled(other) } {
+        make_job_tables()?
+        provide { vein.job.Queue.Db } {
+            let _ = vein.job.Queue.push(keyed_at("K", 1)) catch { e => fail job_fail("push K1", e) }
+            let _ = vein.job.Queue.push(keyed_at("K", 1)) catch { e => fail job_fail("push K2", e) }
+            let _ = vein.job.Queue.push(unkeyed("U")) catch { e => fail job_fail("push U", e) }
+            let first = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("the other session's claim", e) }
+            expect((first.map { move c => c.payload } ?? "") == "{\"K\":\"K\"}", "the other session did not take K's first job")?
+        }
+    }
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } {
+            let got = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim", e) }
+            let payload = match got {
+                .Some(c) => c.payload.clone(),
+                .None => "none",
+            }
+            expect(payload == "{\"U\":\"U\"}", "a claim with K at its limit took ${printable(payload)}")?
+        }
+        let live = live_claims("K") catch { e => fail sql_fail("count K's live claims", e) }
+        expect(live == 1, "K has $live live claims at limit 1")?
+    }
+}
+
+/// How many rounds `job.claim_limit_two` runs.
+priv const LIMIT_TWO_ROUNDS: u64 = 20
+
+/// "Limit 2, one running, two open, two workers at once: never three live" (T3, the reviewer's
+/// scenario 2): each round makes key K (limit 2) with one job claimed elsewhere and two open,
+/// then two workers on two connections claim at the same moment. After both, K has exactly two
+/// live claims; three would breach the limit.
+pub fn check_job_claim_limit_two(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_job_tables()? }
+    let url: str = ctx.url.expose().to_owned()
+    let most: i64 = 0
+    let least: i64 = 3
+    for _ in 0..LIMIT_TWO_ROUNDS {
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DELETE FROM vein_jobs".exec() catch { e => fail sql_fail("empty the queue", e) }
+            provide { vein.job.Queue.Db } {
+                for _ in 0..3 {
+                    let _ = vein.job.Queue.push(keyed_at("K", 2)) catch { e => fail job_fail("push", e) }
+                }
+                let _ = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("the running one", e) }
+            }
+        }
+        let ready = std.sync.Atomic.new(0u64)
+        let (ua, ub) = (url.clone(), url.clone())
+        let (sa, sb) = (ctx.schema.clone(), ctx.schema.clone())
+        let (a, b) = scope {
+            let a = fork { claim_together(ua, sa, ready)? }
+            let b = fork { claim_together(ub, sb, ready)? }
+            (a.join(), b.join())
+        }
+        if a is .Err(e) { fail e }
+        if b is .Err(e) { fail e }
+        let live = provide { sql.pg.Pooled(pool) } {
+            live_claims("K") catch { e => fail sql_fail("count K's live claims", e) }
+        }
+        if live > most { most = live }
+        if live < least { least = live }
+    }
+    expect(most <= 2, "K had $most live claims at limit 2")?
+    expect(least == 2, "a round ended with $least live claims: the two open jobs were left unclaimed")?
+}
+
+/// One worker of `job.claim_limit_two`: waits for the other, then claims once.
+priv fn claim_together(url: str, schema: str, ready: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        // Warm the connection first, so both claims start at once.
+        let _ = sql"SELECT 1".scalar<i64>() catch { e => fail sql_fail("warm up", e) }
+        let _ = ready.fetch_add(1, .SeqCst)
+        while ready.load(.SeqCst) < 2 {}
+        provide { vein.job.Queue.Db } {
+            let _ = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim", e) }
+        }
+    }
+}
+
+/// "A lapsed lease is not revived" (I2, L-extend-live): key K at limit 1; worker 1 claims K's
+/// first job with a one-second lease; after it runs out, worker 2 claims K's second job (K has no
+/// live claim then); worker 1 still holds the current token of the first, yet its `extend` fails
+/// `LeaseLost`, its lease stays as it was, and K has one live claim. Before the ruling the
+/// extension revived the lease: two live claims at limit 1.
+pub fn check_job_extend_lapsed(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_job_tables()?
+        provide { vein.job.Queue.Db } {
+            // K's first job waits on a queue of its own, so worker 2 (on `default`) takes the
+            // second job, not the first one back: worker 1 keeps the current token.
+            let first = keyed_at("K", 1)
+            first.options.queue = "slow"
+            let _ = vein.job.Queue.push(first) catch { e => fail job_fail("push K1", e) }
+            let _ = vein.job.Queue.push(keyed_at("K", 1)) catch { e => fail job_fail("push K2", e) }
+            let one = vein.job.Queue.claim(["slow"], std.time.seconds(1)) catch { e => fail job_fail("worker 1's claim", e) }
+            let .Some(w1) = one else { fail failed("worker 1 claimed nothing") }
+            std.sys.Clock.sleep(std.time.millis(1_300))
+            let two = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("worker 2's claim", e) }
+            expect(two.is_some(), "worker 2 claimed nothing after worker 1's lease ran out")?
+            let raw = w1.claim.id.to_i64()
+            let before = sql"SELECT lease_until FROM vein_jobs WHERE id = ${raw}".scalar<i64>() catch { e => fail sql_fail("read the lapsed lease", e) }
+            let extended = try vein.job.Queue.extend(w1.claim, std.time.seconds(60))
+            expect(extended.err() is .Some(.LeaseLost), "worker 1's extension of its lapsed lease was not LeaseLost")?
+            let after = sql"SELECT lease_until FROM vein_jobs WHERE id = ${raw}".scalar<i64>() catch { e => fail sql_fail("read the lease again", e) }
+            expect(after == before, "the refused extension moved the lease")?
+        }
+        let live = live_claims("K") catch { e => fail sql_fail("count K's live claims", e) }
+        expect(live == 1, "K has $live live claims at limit 1")?
+    }
+}

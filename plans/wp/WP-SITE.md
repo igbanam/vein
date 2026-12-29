@@ -405,3 +405,55 @@ index and its Upgrading card with `docs-nav.js`); `0.0.25` where a page names th
 - "What is coming" on every page and the landing page's `coming` section: wave 4 is as it was;
   only the sentence that the toolchain move was under way is gone.
 - The parity map: no row moved.
+
+## Wave 4: v0.6.0 (2026-12-29, WP-4-read-site and WP-4-read-land)
+
+Task 13 wrote the site for v0.6.0 in three parts (ruling T13-split): 13a moved the example and
+wrote the release notes and the upgrade runs (`plans/wp/upgrade-0.5.0-to-0.6.0.md`), 13b the
+feature pages, the two new pages and the README (`plans/wp/WP-4-read-site.md`), 13c the landing
+steps of `docs/website.md` (`plans/wp/WP-4-read-land.md`). Why: the site is the documentation,
+so a wave is not recorded until the site says what is in it.
+
+### 13b: the feature pages (see `WP-4-read-site.md` for each page)
+
+- Two new pages, `site/docs/inbound-mail/` and `site/docs/rich-text/`, each with the feature-page
+  shape, in `docs-nav.js` and the docs index beside Mail and Views.
+- Every feature page's "What is built" gained a `Built (wave 4, v0.6.0)` item, and what wave 4
+  built left its "What is coming"; what is left is `Later` (ruling 4rs-later: no wave holds it).
+- Installation leads with the prebuilt download and keeps the build from source (ruling
+  4rs-not-yet-released: the commands are written true at the tag).
+- The views page's three hand-written samples were replaced by real code; cache, models,
+  testing, rails-to-vein, introduction and the docs lede were moved on too (4rs-unnamed-pages).
+
+### 13c: the landing steps
+
+- Upgrading: a first section `#from-0-5-0` copied from the upgrade runs (14 steps, the three
+  findings the runs made, not applicable, run and not run); "Known limits in 0.6.0"
+  (`#known-limits`, grouped by area, the hung-PostgreSQL limit with the upstream issue, then
+  `#limits-lifted`); the Upgrading entry in `docs-nav.js` and the docs index names v0.6.0.
+- Status: the list of versions, wave 4 built (Done 29 Dec 2026, to be corrected at the
+  checkpoint if the merge is later), "What works today" for wave 4, "Not yet exercised" from the
+  runs (PostgreSQL left it; x86-64 under emulation, the Git fetch in an image, `kamal setup`,
+  SMTP's TLS, Safari and Firefox stayed), "Next: after wave 4" with each Later item and why.
+- `progress.js`: wave 4 built; the PARITY rows audited against design 12: Mailbox, rich text,
+  storage's clean-up and the generators built in wave 4; notes added where a row covers more than
+  was tried (SMTP's TLS, the Docker row, structured events as `std.Log` records, the Console).
+- Changelog: a wave 4 entry (chip Built, `report__ref` "v0.6.0" alone: the merge id goes in at
+  the checkpoint), "What comes after wave 4".
+- Landing, top to bottom: the hero (chip, sentence, the Blood line, the view stage as a rich-text
+  scaffold's `show` writes it); the strip; First Pulse's terminal re-run on 0.6.0 with
+  `body:rich_text` (static transcript and `FIRST_PULSE` equal); "One binary" re-run; "What you
+  can build" for v0.6.0 with a seventh card, an app that takes mail in; demos 03, 04 and 07 moved
+  to `examples/blog` code (their captions "Code from `examples/blog`, as in v0.6.0"), demo 03
+  reads `post[title]` with `PostDraft` and `post[body]` with `PostText` (a post needs a body);
+  the demo count stays eleven (no new demo: an inbound-mail demo would show a relay and a job, and
+  none could act out more than the page's own text); the roadmap; "What is coming" after the
+  last wave (every item Later, the same items as the status page); vital signs names the four
+  benchmarks and quotes no number (their baselines are PROVISIONAL); experimental and the footer.
+- First Pulse re-run end to end on 0.6.0 with a rich-text body; the `pulse` script of
+  `tools/vein-check/docs_tests.blood` scaffolds `body:rich_text` so its samples are held.
+- Prose 13a's example change made stale (files, routing, a post needs a body) and the inbound
+  mail page's second-mailbox output; the known limits of the release notes on the inbound-mail
+  and rich-text pages; the rails-to-vein PostgreSQL line.
+- `SITE_UNCHECKED_CEILING` 32 → 25 (demos 03, 04 and 07 gained a source).
+- `docs/website.md`: the steps as run (see the note).

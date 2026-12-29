@@ -1,0 +1,143 @@
+namespace vein.zone
+
+// A refused zone name is echoed cut to 64 bytes, control characters as spaces, in the error and
+// in the log (C-4); and no zone name reaches a file outside the zone folder.
+
+/// The `zone` fields of the records a log kept.
+priv service ZoneFields {
+    fn zones() -> Vec<str>
+}
+
+/// A log that keeps the `zone` field of every record.
+priv layer Echoed.Log: std.Log, ZoneFields {
+    let kept: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        for f in fields {
+            if f is .Str(k, v) && k == "zone" {
+                let shown = v.to_owned()
+                kept.with_mutex { all => all.push(shown.clone()) }
+            }
+        }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn zones() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// A name of `n` bytes, all `a`.
+priv fn long_name(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_byte('a') }
+    out.into_str_lossy()
+}
+
+/// The name an `UnknownZone` carries for `name` under `Zones.System`, or `""`.
+priv fn echoed(name: str) -> str needs { Zones } {
+    match try Zones.load(name) {
+        .Err(.UnknownZone { name: shown }) => shown.clone(),
+        _ => "",
+    }
+}
+
+test "a refused name of a mebibyte is echoed as its first 64 bytes" {
+    provide { std.sys.MemFs, Zones.System } {
+        assert echoed(long_name(1_048_576)) == long_name(64)
+    }
+}
+
+test "a refused name's control characters are echoed as spaces" {
+    provide { std.sys.MemFs, Zones.System } {
+        assert echoed("Bad\nZone\u{7}\u{85}x/..") == "Bad Zone  x/.."
+    }
+}
+
+test "a refused name is cut on a character boundary" {
+    provide { std.sys.MemFs, Zones.System } {
+        assert echoed("${long_name(63)}é/..") == long_name(63)
+    }
+}
+
+test "Zones.UtcOnly echoes a refused name cut the same way" {
+    provide { Zones.UtcOnly } {
+        assert echoed(long_name(200)) == long_name(64)
+    }
+}
+
+test "a refused name of a mebibyte logs at most 64 bytes" {
+    provide { std.sys.MemFs, Zones.System, Echoed.Log } {
+        let _ = load_or_utc(long_name(1_048_576))
+        assert ZoneFields.zones() == [long_name(64)]
+    }
+}
+
+test "a short refused name is echoed whole" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo")?
+        provide { Zones.System } {
+            assert echoed("Mars/Olympus") == "Mars/Olympus"
+        }
+    }
+}
+
+/// One drawn zone name: pieces of real names, path tricks and arbitrary text.
+priv fn drawn_zone_name(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0, 6)
+    for _ in 0..n {
+        let k = t.pick(9)
+        if k == 0 { out.push("America/New_York") }
+        else if k == 1 { out.push("/") }
+        else if k == 2 { out.push("..") }
+        else if k == 3 { out.push(".") }
+        else if k == 4 { out.push("etc/passwd") }
+        else if k == 5 { out.push("\\") }
+        else if k == 6 { out.push(":") }
+        else if k == 7 { out.push(t.utf8(6)) }
+        else { out.push(t.ascii(12)) }
+    }
+    out
+}
+
+test "fuzz: any zone name loads, or is unknown, and never names a path outside the zone folder" (seed: u64, mut t: std.Tape) {
+    let name = drawn_zone_name(mut t)
+    if is_safe_zone_name(name) {
+        assert !name.starts_with("/")
+        assert !name.contains("..")
+    }
+    let shown = shown_name(name)
+    assert shown.len() <= 64
+    for c in shown.chars() {
+        assert c >= 0x20 && c != 0x7F && !(c >= 0x80 && c <= 0x9F)
+    }
+}
+
+test "any zone name loads New York, or is unknown, and never reads a file outside the zone folder" {
+    verify.property(verify.TrialOptions { seed: 31, trials: 300 }) { mut t =>
+        let name = drawn_zone_name(mut t)
+        provide { std.sys.MemFs } {
+            let _ = try std.sys.Fs.make_dir_all("/usr/share/zoneinfo/America")
+            let _ = try std.sys.Fs.write("/usr/share/zoneinfo/America/New_York", new_york_2024_bytes())
+            let _ = try std.sys.Fs.make_dir_all("/etc")
+            let _ = try std.sys.Fs.write("/etc/passwd", new_york_2024_bytes())
+            provide { Zones.System } {
+                match try Zones.load(name) {
+                    .Ok(_) => name == "UTC" || name == "America/New_York",
+                    .Err(.UnknownZone { name: shown }) => shown.len() <= 64,
+                    .Err(.DatabaseMissing) => false,
+                }
+            }
+        }
+    }
+}

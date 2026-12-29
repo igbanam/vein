@@ -1,0 +1,1181 @@
+namespace blog
+
+// Inbound mail under test, written by the first `vein generate mailbox`: the relay's process root
+// (`MailRelay`) in front of `Site.Root`, driven in memory with no port, then the worker's side.
+// Each test provides what `app/test_layers.blood` lists, the cable's services, the relay's
+// settings and both roots, the relay last.
+
+/// The relay's password in these tests.
+priv const RELAY_PASSWORD: str = "a-long-random-relay-password-for-tests"
+
+/// A message as a relay delivers it. `X-Original-To` names no address, so no mailbox takes it.
+priv const RELAY_MESSAGE: str = "From: ada@example.com\r\nX-Original-To: (none)\r\nMessage-ID: <relay-test@example.com>\r\nSubject: Hello\r\n\r\nHello.\r\n"
+
+/// The settings the relay reads in these tests: the password, and the defaults for the rest.
+priv fn relay_settings() -> Vec<(str, str)> {
+    [("mailbox.ingress_password", RELAY_PASSWORD)]
+}
+
+/// The `Authorization` value a relay sends with `password`.
+priv fn relay_basic(password: str) -> str {
+    "Basic ${std.enc.base64_str(std.bytes.of_str("relay:$password"), .Standard)}"
+}
+
+/// A relay's request carrying `message`, with the password and the type.
+priv fn relay_post(message: str) -> http.TestReq {
+    http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic(RELAY_PASSWORD)).header("Content-Type", "message/rfc822").body_text(message)
+}
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (the SHA-256 of a turn
+/// count), so a message stored twice is stored under two keys. `Keys.Fixed` answers the same
+/// bytes every time.
+priv layer RelayKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        let out: Vec<u8> = []
+        let block: u64 = 0
+        while out.len() < n {
+            let seed = std.bytes.Bytes.new()
+            seed.push_u64_be(turn)
+            seed.push_u64_be(block)
+            for b in std.crypto.sha256(seed.view_of()) {
+                if out.len() < n { out.push(b) }
+            }
+            block += 1
+        }
+        out
+    }
+
+    ..
+}
+
+/// `Blobs`, except that its second `remove` fails: a sweep that fails part way.
+priv layer SweepBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    let removes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        let n: u64 = removes.with_mutex { r =>
+            r += 1
+            r
+        }
+        if n == 2 { fail .Io }
+        vein.storage.Blobs.remove(key)?
+    }
+
+    ..
+}
+
+/// What the tests read back from `RelayLog`.
+priv service RelayLines {
+    /// Every record so far, one line each: level, target, message and the fields.
+    fn lines() -> Vec<str>
+}
+
+/// A log that keeps every record as a line (`RelayLines`).
+priv layer RelayLog: std.Log, RelayLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// How many `received` records `RelayLog` holds from the mailbox `mailbox` (its file's name, as
+/// `support`), or from any mailbox when `mailbox` is empty.
+priv fn received_lines(mailbox: str) -> u64 needs { RelayLines } {
+    let wanted = if mailbox.is_empty() { " received mailbox=" } else { " received mailbox=$mailbox id=" }
+    let n: u64 = 0
+    for l in RelayLines.lines() {
+        if l.contains(wanted) { n += 1 }
+    }
+    n
+}
+
+/// The message ids of the routing jobs on the queue (`Jobs.Inbound`), claimed in order.
+priv fn queued_messages() -> Vec<i64> needs { sql.Db, std.sys.Clock, std.Log } fails { vein.job.Error } {
+    let out: Vec<i64> = []
+    provide { vein.job.Queue.Db } {
+        loop {
+            let .Some(claimed) = vein.job.Queue.claim(["default"], std.time.seconds(60))? else { break }
+            if (try std.json.decode<Jobs>(claimed.payload)) is .Ok(.Inbound { id }) { out.push(id) }
+        }
+    }
+    out
+}
+
+/// The request `POST RELAY_PATH` with the header lines `lines` (each ending in CRLF) and `body`,
+/// as the server reads it; no `Content-Length` unless `lines` has one.
+priv fn relay_request(lines: str, body: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST ${vein.mailbox.RELAY_PATH} HTTP/1.1\r\n${lines}\r\n${body}")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: body.len() }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+/// The header lines of a well-formed relay request for a body of `length` bytes.
+priv fn relay_lines(length: u64) -> str {
+    "Host: localhost\r\nAuthorization: ${relay_basic(RELAY_PASSWORD)}\r\nContent-Type: message/rfc822\r\nContent-Length: ${length}\r\n"
+}
+
+/// What the relay's router matches for `POST RELAY_PATH`, as the server tells the root about it,
+/// as request `id` begun at `start_ns`; and the route's body cap.
+priv fn relay_meta(id: u64, start_ns: u64) -> (http.RequestMeta, Option<u64>) needs { http.Exchange } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    http.Exchange.routes(mut b)?
+    let router = b.compile()?
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let conn_id = http.ConnId { slot: 1, gen: 1 }
+    match router.match_target_bytes(.Post, std.bytes.of_str(vein.mailbox.RELAY_PATH).view_of(), mut spans) {
+        http.TargetMatch.Found { index, policy, .. } => (http.RequestMeta { conn_id, route_id: index.to_u32(), request_id: id, start_ns, body_plan: policy.body_plan }, policy.max_body),
+        _ => (http.RequestMeta { conn_id }, .None),
+    }
+}
+
+/// What `check_head` answers for a well-formed relay head as request `id` begun at `start_ns`.
+priv fn relay_verdict(id: u64, start_ns: u64) -> http.ExchangeHeadVerdict needs { http.Exchange } fails { http.RouteConflict } {
+    let .Some(req) = relay_request(relay_lines(5), "hello") else { return .Reply(http.Response.status(0)) }
+    http.Exchange.check_head(relay_meta(id, start_ns)?.0, req)
+}
+
+/// The status `check_head` answers for the relay head with `lines`; 0 when it goes on.
+priv fn head_status(lines: str) -> u16 needs { http.Exchange } fails { http.RouteConflict } {
+    let .Some(req) = relay_request(lines, "") else { return 1 }
+    match http.Exchange.check_head(relay_meta(1, 1_000)?.0, req) {
+        .Reply(r) => r.status,
+        _ => 0,
+    }
+}
+
+/// Whether the captured reply `r` has a header named `name`.
+priv fn has_header(r: http.TestRes, name: str) -> bool {
+    for (n, _) in r.headers {
+        if n.eq_ignore_ascii_case(name) { return true }
+    }
+    false
+}
+
+/// The value of the header `name` of the captured reply `r`, or empty.
+priv fn header_value(r: http.TestRes, name: str) -> str {
+    for (n, v) in r.headers {
+        if n.eq_ignore_ascii_case(name) { return v.clone() }
+    }
+    ""
+}
+
+test "a relay message with the password and no csrf token is stored" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 204
+    }
+}
+
+test "a stored message is answered with no body" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).body.is_empty()
+    }
+}
+
+test "a stored message is queued for routing once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        assert queued_messages()?.len() == 1
+    }
+}
+
+test "a message delivered three times is answered 204 each time" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 204
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 204
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 204
+    }
+}
+
+test "a message delivered three times is queued for routing once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        for _ in 0..3 {
+            let _ = server.call(relay_post(RELAY_MESSAGE))
+        }
+        assert queued_messages()?.len() == 1
+    }
+}
+
+test "a message delivered three times is stored once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        for _ in 0..3 {
+            let _ = server.call(relay_post(RELAY_MESSAGE))
+        }
+        assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.len() == 1
+    }
+}
+
+test "a relay request with a session cookie and no password is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let cookie = header_value(server.get("/"), "Set-Cookie").split(";").get_cloned(0) ?? ""
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Cookie", cookie).header("Content-Type", "message/rfc822").body_text(RELAY_MESSAGE)
+        assert server.call(req).status == 401
+    }
+}
+
+test "a refused password is asked for again with the basic challenge" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic("wrong")).header("Content-Type", "message/rfc822").body_text(RELAY_MESSAGE)
+        assert header_value(server.call(req), "WWW-Authenticate") == "Basic realm=\"vein.mailbox\""
+    }
+}
+
+test "a refused password is logged as one warning naming nothing but the refusal" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "Host: localhost\r\nAuthorization: ${relay_basic("wrong")}\r\nContent-Type: message/rfc822\r\nContent-Length: 0\r\n"
+        let _ = head_status(lines)?
+        let mailbox_lines: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(" vein.mailbox ")]
+        assert mailbox_lines == ["Level.Warn vein.mailbox relay refused op=refused"]
+    }
+}
+
+test "a refused relay request writes one request record and never its authorization" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic("wrong")).header("Content-Type", "message/rfc822").body_text(RELAY_MESSAGE)
+        assert server.call(req).status == 401
+        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(" vein.web.request ")]
+        assert records.len() == 1
+        assert (records.get_cloned(0) ?? "").contains("method=POST path=/vein/mailbox/relay status=401")
+        assert !RelayLines.lines().any { l => l.contains("Basic") || l.contains("wrong") }
+    }
+}
+
+test "a message taken in writes one request record with its 204" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 204
+        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(" vein.web.request ")]
+        assert records.len() == 1
+        assert (records.get_cloned(0) ?? "").contains("method=POST path=/vein/mailbox/relay status=204")
+    }
+}
+
+test "no log line of a message taken in and routed names its id, its addresses, its subject or the password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }
+        let named = RelayLines.lines().any { l => l.contains("relay-test@example.com") || l.contains("ada@example.com") || l.contains("Hello") || l.contains(RELAY_PASSWORD) }
+        assert !named
+    }
+}
+
+test "a password one byte short is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let short = std.text.get_view(RELAY_PASSWORD, 0, RELAY_PASSWORD.len() - 1) ?? ""
+        let lines = "Host: localhost\r\nAuthorization: ${relay_basic(short)}\r\nContent-Type: message/rfc822\r\nContent-Length: 0\r\n"
+        assert head_status(lines)? == 401
+    }
+}
+
+test "no relay message is taken while the password is unset" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 401
+    }
+}
+
+test "a relay request with two authorization headers is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "${relay_lines(0)}Authorization: ${relay_basic(RELAY_PASSWORD)}\r\n"
+        assert head_status(lines)? == 401
+    }
+}
+
+// Before the body: the host, the password, the length, the type, a slot, in that order.
+
+test "a wrong password with a length over the limit is refused as a wrong password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let server = http.TestServer.new()?
+        // The head announces 26 MiB; only five bytes follow. The answer comes from the head.
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic("wrong")).header("Content-Type", "message/rfc822").header("Content-Length", "27262976").body_text("short")
+        assert server.call(req).status == 401
+    }
+}
+
+test "a wrong password with another type is refused as a wrong password" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "Host: localhost\r\nAuthorization: ${relay_basic("wrong")}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"
+        assert head_status(lines)? == 401
+    }
+}
+
+test "a relay request with no length is refused with 411" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "Host: localhost\r\nAuthorization: ${relay_basic(RELAY_PASSWORD)}\r\nContent-Type: message/rfc822\r\n"
+        assert head_status(lines)? == 411
+    }
+}
+
+test "a chunked relay request is refused with 411" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic(RELAY_PASSWORD)).header("Content-Type", "message/rfc822").header("Transfer-Encoding", "chunked").body_text("5\r\nhello\r\n0\r\n\r\n")
+        assert server.call(req).status == 411
+    }
+}
+
+test "a relay request announcing more than the limit is refused with 413 before its body" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic(RELAY_PASSWORD)).header("Content-Type", "message/rfc822").header("Content-Length", "26214401").body_text("short")
+        assert server.call(req).status == 413
+    }
+}
+
+test "a relay request of another type is refused with 415" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "Host: localhost\r\nAuthorization: ${relay_basic(RELAY_PASSWORD)}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"
+        assert head_status(lines)? == 415
+    }
+}
+
+test "the message type is read with its parameters and in any letter case" {
+    assert is_message(.Some("Message/RFC822; charset=utf-8"))
+}
+
+test "a relay request for a host that is not listed is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let lines = "Host: evil.example\r\nAuthorization: ${relay_basic(RELAY_PASSWORD)}\r\nContent-Type: message/rfc822\r\nContent-Length: 0\r\n"
+        assert head_status(lines)? == 403
+    }
+}
+
+test "a relay request over plain http is refused, not redirected, when tls is forced" {
+    let c = test_config()
+    c.force_tls = true
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(c), Site.Root(c), MailRelay(c),
+    } {
+        assert head_status(relay_lines(0))? == 403
+    }
+}
+
+test "a refused relay request over plain http names no place to go" {
+    let c = test_config()
+    c.force_tls = true
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(c), Site.Root(c), MailRelay(c),
+    } {
+        let server = http.TestServer.new()?
+        assert !has_header(server.call(relay_post(RELAY_MESSAGE)), "Location")
+    }
+}
+
+test "a relay answer carries the root's security headers" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert header_value(server.call(relay_post(RELAY_MESSAGE)), "X-Content-Type-Options") == "nosniff"
+    }
+}
+
+test "a message whose header block does not parse is refused with 422" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post("this is no header\r\n\r\nbody\r\n")).status == 422
+    }
+}
+
+// At most two message bodies are taken in at once; a slot is given back when the message is
+// answered, sent or closed, or taken back once it is two minutes old.
+
+test "two messages at once go on past the head" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let went: u64 = 0
+        for id in 1..3 {
+            if relay_verdict(id, 1_000)? is .Proceed { went += 1 }
+        }
+        assert went == 2
+    }
+}
+
+test "a third message at once is answered 503 before its body" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        assert relay_verdict(3, 1_000)? is .Reply(r) && r.status == 503
+    }
+}
+
+test "a third message at once is asked to come back in a second" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        assert relay_verdict(3, 1_000)? is .Reply(r) && r.header("Retry-After") == .Some("1")
+    }
+}
+
+test "a message's slot is given back when it is answered" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        let .Some(req) = relay_request(relay_lines(RELAY_MESSAGE.len()), RELAY_MESSAGE) else { assert false; return }
+        let _ = http.Exchange.handle(relay_meta(1, 1_000)?.0, mut req, .Buffered)
+        assert relay_verdict(3, 1_000)? is .Proceed
+    }
+}
+
+test "a message's slot is given back when its reply is sent" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        let head = http.ResponseHead { status: 413 }
+        http.Exchange.on_send(relay_meta(1, 1_000)?.0, mut head)
+        assert relay_verdict(3, 1_000)? is .Proceed
+    }
+}
+
+test "a message's slot is given back when its connection closes" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        http.Exchange.on_close(relay_meta(1, 1_000)?.0, .PeerClosed)
+        assert relay_verdict(3, 1_000)? is .Proceed
+    }
+}
+
+test "a message slot held for two minutes is taken back by the next message" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        for id in 1..3 {
+            let _ = relay_verdict(id, 1_000)?
+        }
+        assert relay_verdict(3, 1_000 + 120_000_000_000)? is .Proceed
+    }
+}
+
+test "a message slot is held for twice the server's idle time" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        assert relay_slot_ns() == http.ServerConfig {}.config.idle_ms * 2_000_000
+    }
+}
+
+test "a relay head announcing more than a smaller limit is refused with 413" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.max_bytes", "1000")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic(RELAY_PASSWORD)).header("Content-Type", "message/rfc822").header("Content-Length", "1001").body_text("short")
+        assert server.call(req).status == 413
+    }
+}
+
+test "a relay head announcing the limit goes on past the head" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.max_bytes", "1000")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        // Taken in whole: a body of a thousand `a`s is no header block, so it is refused with 422.
+        assert server.call(relay_post("a".repeat(1000))).status == 422
+    }
+}
+
+test "a whole message over a ten-byte limit is refused with 413 by check_head" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.max_bytes", "10")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        assert server.call(relay_post(RELAY_MESSAGE)).status == 413
+    }
+}
+
+test "a head announcing more than 100 MiB without the password gets the server's 413 and stores nothing" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic("wrong")).header("Content-Type", "message/rfc822").header("Content-Length", "104857601").body_text("short")
+        assert server.call(req).status == 413
+        assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.is_empty()
+    }
+}
+
+test "a mailbox setting that is not a whole number is named in one warning when the relay starts" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "3O")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        assert RelayLines.lines() == ["Level.Warn blog.mailbox setting is not a whole number, so its default is used op=settings key=mailbox.retention_days"]
+    }
+}
+
+// The settings the relay reads.
+
+test "the mailbox limit is 25 MiB unless set" {
+    provide { vein.Secrets.Memory([]) } {
+        assert mailbox_config().max_bytes == 26_214_400
+    }
+}
+
+test "the mailbox limit is read as at most 100 MiB" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "999999999999")]) } {
+        assert mailbox_config().max_bytes == 104_857_600
+    }
+}
+
+test "the message parser's limit follows the mailbox limit" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "5000000")]) } {
+        assert mailbox_config().limits.max_bytes == 5_000_000
+    }
+}
+
+test "a mailbox limit that is not a whole number is read as the default" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "lots")]) } {
+        assert mailbox_config().max_bytes == 26_214_400
+    }
+}
+
+test "a mailbox setting that is not a whole number is named in one warning when the worker starts" {
+    provide { std.sys.Host } {
+        provide { RelayLog, vein.Secrets.Memory([("mailbox.max_bytes", "25MB")]), Mailboxes.Live("unopened.sqlite3") } {
+            assert RelayLines.lines() == ["Level.Warn blog.mailbox setting is not a whole number, so its default is used op=settings key=mailbox.max_bytes"]
+        }
+    }
+}
+
+test "whole-number mailbox settings write no warning" {
+    provide { RelayLog, vein.Secrets.Memory([("mailbox.max_bytes", "1000"), ("mailbox.retention_days", "7")]) } {
+        assert mailbox_settings_checked() == 0
+        assert RelayLines.lines().is_empty()
+    }
+}
+
+test "settled messages are kept 30 days unless set" {
+    provide { vein.Secrets.Memory([]) } {
+        assert mailbox_config().retention.ns == 2_592_000_000_000_000
+    }
+}
+
+test "settled messages are kept the days the settings say" {
+    provide { vein.Secrets.Memory([("mailbox.retention_days", "7")]) } {
+        assert mailbox_config().retention.ns == 604_800_000_000_000
+    }
+}
+
+// A request for any other route reaches `Site.Root` as it would without the relay.
+
+/// What `Site.Root` (or a relay in front of it) answers: a cable stream with no token, a socket
+/// upgrade from another site, an upload head with a forged token and a large announced body,
+/// and the health page.
+priv fn root_answers() -> Vec<u16> needs { http.Exchange } fails { http.RouteConflict } {
+    let server = http.TestServer.new()?
+    let upgrade = http.TestReq.get(vein.cable.SOCKET_PATH).header("Origin", "http://evil.example").header("Upgrade", "websocket").header("Connection", "Upgrade").header("Sec-WebSocket-Version", "13").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Protocol", "vein-cable-v1")
+    let upload = http.TestReq.put("/vein/files/disk/abc").header("Content-Length", "104857600").body_text("short")
+    [server.get(vein.cable.STREAM_PATH).status, server.call(upgrade).status, server.call(upload).status, server.get("/up").status]
+}
+
+test "the root's own answers are the same with the relay in front of it" {
+    let without: Vec<u16> = []
+    let with_relay: Vec<u16> = []
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        without = root_answers()?
+        provide { MailRelay(test_config()) } { with_relay = root_answers()? }
+    }
+    assert with_relay == without
+}
+
+test "the root's own answers are what the root answers" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        assert root_answers()? == [404, 403, 404, 200]
+    }
+}
+
+// The worker's side.
+
+test "a message whose envelope names no address settles unrouted" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let ids = queued_messages()?
+        for id in ids { deliver_inbound(id, mailbox_config())? }
+        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted
+    }
+}
+
+/// A message's row id.
+@derive(sql.Row, Copy)
+priv struct MessageId {
+    priv id: i64
+}
+
+test "a message pending for more than an hour is counted as stuck" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert stuck_messages()? == 1
+    }
+}
+
+test "a message pending for less than an hour is not counted as stuck" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        std.sys.Clock.Test.advance(std.time.seconds(3_599))
+        assert stuck_messages()? == 0
+    }
+}
+
+test "a message whose body does not parse settles failed" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let broken = "From: ada@example.com\r\nMessage-ID: <broken@example.com>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nno end\r\n"
+        let _ = server.call(relay_post(broken))
+        let ids = queued_messages()?
+        for id in ids { deliver_inbound(id, mailbox_config())? }
+        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed
+    }
+}
+
+test "the nightly sweep deletes settled messages past their retention" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let ids = queued_messages()?
+        for id in ids { deliver_inbound(id, mailbox_config())? }
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_mail(mailbox_config())
+        assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.is_empty()
+    }
+}
+
+test "a message nobody processed is settled failed by the nightly sweep past its retention" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let ids = queued_messages()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_mail(mailbox_config())
+        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed
+    }
+}
+
+test "the nightly sweep logs how many unprocessed messages it settled failed" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let _ = queued_messages()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_mail(mailbox_config())
+        assert RelayLines.lines().contains("Level.Info blog.mailbox expired op=expire_pending count=1")
+    }
+}
+
+// Each step of the nightly sweep is caught on its own: settling the unprocessed messages is an
+// update, which this database refuses (a trigger), and the settled message is still deleted.
+
+test "the nightly sweep deletes settled messages when settling the unprocessed ones fails" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let _ = server.call(relay_post(RELAY_MESSAGE.replace("relay-test@", "relay-test-2@")))
+        let ids = queued_messages()?
+        deliver_inbound(ids.get_cloned(0) ?? 0, mailbox_config())?
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        let _ = sql"CREATE TRIGGER no_settling BEFORE UPDATE ON vein_inbound_messages BEGIN SELECT RAISE(ABORT, 'refused'); END".exec()?
+        sweep_mail(mailbox_config())
+        assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.len() == 1
+    }
+}
+
+// The sweep runs outside a transaction: each message's row goes in its own, before its bytes,
+// so a sweep that fails part way keeps what it deleted (one transaction around it would bring
+// back rows whose bytes are gone). It is logged, and the job does not fail: the next night is the
+// retry.
+
+test "a sweep that fails part way keeps the messages it deleted before" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, SweepBlobs, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let _ = server.call(relay_post(RELAY_MESSAGE.replace("relay-test@", "relay-test-2@")))
+        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_mail(mailbox_config())
+        assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.is_empty()
+    }
+}
+
+test "a sweep that fails part way is logged as a warning with its kind" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, SweepBlobs, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(RELAY_MESSAGE))
+        let _ = server.call(relay_post(RELAY_MESSAGE.replace("relay-test@", "relay-test-2@")))
+        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        sweep_mail(mailbox_config())
+        assert RelayLines.lines().contains("Level.Warn blog.mailbox the sweep of settled messages stopped op=sweep error=storage")
+    }
+}
+

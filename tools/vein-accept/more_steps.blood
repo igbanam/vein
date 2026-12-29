@@ -1,0 +1,239 @@
+namespace vein_accept
+
+// The steps after the first 26 (wave 4, Task 6b; rulings L-gate8-early, L-job-arm, W4-6): the
+// full SQLite app grows a mailbox and a rich-text scaffold, is checked, tested and built again,
+// takes a relay message its worker delivers and a password reset its worker sends; then, with
+// `--postgres-url`, the same features in a PostgreSQL full app and an `--api` PostgreSQL app with
+// authentication, on the server: migrations up, down to none and up again, seeds, `vein ci`,
+// `vein build`, the server with a broadcast that arrives, the relay and the worker, the nightly
+// clean-ups, and `serve --prepare` with and without the database. Without the option those
+// steps are `blocked`.
+
+/// The message the relay steps post: a relay names its envelope recipient in `X-Original-To`.
+priv const RELAY_MESSAGE: str = "From: Ada <ada@example.org>\r\nTo: support@example.com\r\nX-Original-To: support@example.com\r\nSubject: Gate 8\r\nMessage-ID: <gate-8@vein-accept.example>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA message for the support mailbox.\r\n"
+
+/// What the broadcast step publishes, and looks for on the open stream.
+priv const BROADCAST_MARK: str = "vein-accept-broadcast"
+
+/// The seeded user's address (`SEED_USER`), whom the password reset is for.
+priv const SEED_EMAIL: str = "seed@example.com"
+
+/// The worker's log lines a delivered relay message writes (app `APP`): its mailbox's
+/// `settled` record, with the state `delivered`.
+priv fn delivered_words(app: str) -> Vec<str> {
+    ["$app.mailbox: settled", "op=settle", "state=delivered"]
+}
+
+/// The worker's log words for a password reset sent: the job performed, with no failure.
+priv fn reset_words() -> Vec<str> {
+    ["job performed", "job=PasswordReset", "outcome=ok"]
+}
+
+/// The reset job's own record of the mail handed to delivery (app `app`): the job performs with
+/// no mail for an address nobody has, so `reset_words` alone does not show a mail went out.
+priv fn reset_sent_words(app: str) -> Vec<str> {
+    ["$app.passwords: reset mail sent", "to_count=1"]
+}
+
+/// The edit that makes `config/recurring.toml`'s task `task.0`, written with the cron `task.1`,
+/// run every minute.
+priv fn every_minute(dir: str, app: str, task: (str, str)) -> Step {
+    let name = task.0.clone()
+    let cron = task.1.clone()
+    Step {
+        title: "$app: by hand: config/recurring.toml: the task $name runs every minute",
+        action: .Edit { path: std.path.join(dir, "config/recurring.toml"), find: "name = \"$name\"\ncron = \"$cron\"\n", replace: "name = \"$name\"\ncron = \"* * * * *\"\n" },
+    }
+}
+
+/// The steps after the first 26 for the full SQLite app `blog` (`APPS/blog`, the store
+/// `STORES/blog`): a mailbox, a rich-text scaffold, `db migrate`, `vein ci`, `vein build` after
+/// every generator has run, the server taking a relay message and a password-reset request, and
+/// the worker delivering and sending them.
+priv fn sqlite_more_steps(vein: str, apps: str, stores: str) -> Vec<Step> {
+    let app = "blog"
+    let dir = std.path.join(apps, app)
+    let store = std.path.join(stores, app)
+    [
+        vein_step(app, vein, dir, ["generate", "mailbox", "Support", "support@*"], store),
+        vein_step(app, vein, dir, ["generate", "scaffold", "Article", "title:str", "body:rich_text"], store),
+        vein_step(app, vein, dir, ["db", "migrate"], store),
+        Step { title: "$app: vein ci (config/ci.toml: vein check, vein test)", action: .VeinCi { vein: vein.clone(), cwd: dir.clone(), store: store.clone() } },
+        vein_step(app, vein, dir, ["build"], store),
+        live_step(dir, app, false, [
+            .Get(Probe { path: "/up", body_has: "ok" }),
+            .Relay,
+            .Form { page: "/passwords/new", action: "/passwords", fields: [("password_request[email]", SEED_EMAIL)] },
+            .Form { page: "/articles/new", action: "/articles", fields: [("article[title]", "Gate 8"), ("article[body]", RICH_BODY)] },
+            // The app's first article, so its id is 1: read back with its rich text rendered.
+            .Get(Probe { path: "/articles/1", body_has: RICH_BODY }),
+        ]),
+        worker_step(dir, app, false, [delivered_words(app), reset_words(), reset_sent_words(app)]),
+    ]
+}
+
+/// The rich text the article form sends, and what `GET /articles/1` must then show: the
+/// scaffold's show page renders it through `vein.richtext.render`, which keeps this markup as it
+/// is (a rich text written and rendered, the plan's Step 2).
+priv const RICH_BODY: str = "<p>Rich <strong>text</strong></p>"
+
+/// A `Live` step, its title naming what it checks.
+priv fn live_step(dir: str, app: str, prepare: bool, checks: Vec<Check>) -> Step {
+    let parts: Vec<str> = []
+    for c in checks {
+        parts.push(check_title(c))
+    }
+    let flag = if prepare { " --prepare" } else { "" }
+    Step {
+        title: "$app: serve$flag --addr 127.0.0.1 --port 0; ${std.text.join(parts, ", ")}; SIGTERM",
+        action: .Live { app_dir: dir.clone(), app: app.clone(), prepare, checks: checks.clone() },
+    }
+}
+
+/// A check's text in a title: never a password or a URL.
+priv fn check_title(c: Check) -> str {
+    match c {
+        .Get(p) => probe_title(p),
+        .Relay => "POST /vein/mailbox/relay with the relay's password (204)",
+        .Broadcast { .. } => "a broadcast on posts published through vein.cable.pg arrives on the open stream",
+        .Form { page, action, .. } => "POST $action with the form of $page (3xx)",
+        .Logged { text } => "the log says `$text`",
+    }
+}
+
+/// A `Worker` step, its title naming what it waits for.
+priv fn worker_step(dir: str, app: str, schedule: bool, until: Vec<Vec<str>>) -> Step {
+    let waits: Vec<str> = []
+    for words in until {
+        waits.push("`${std.text.join(words, " ")}`")
+    }
+    let what = if schedule { "jobs schedule and jobs work" } else { "jobs work" }
+    Step {
+        title: "$app: $what until the log has ${std.text.join(waits, " and ")}; SIGTERM",
+        action: .Worker { app_dir: dir.clone(), app: app.clone(), schedule, until: until.clone() },
+    }
+}
+
+/// The name of the database of `app` in run `run`: `vein_accept_<run>_<app>`.
+priv fn database_name(run: str, app: str) -> str {
+    "vein_accept_${run}_$app"
+}
+
+/// The steps on the PostgreSQL server (W4-6), for one server: the full app `pgblog` and the
+/// `--api` app `pgblogapi`, each with a database of its own named for the run `run`.
+priv fn postgres_steps(vein: str, apps: str, stores: str, flags: Vec<str>, run: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    pg_full_steps(mut steps, vein, apps, stores, flags, run)
+    pg_api_steps(mut steps, vein, apps, stores, flags, run)
+    steps
+}
+
+/// The full PostgreSQL app's steps (`pg_full_steps`'s doc is the plan's Step 1 and Step 2).
+priv fn pg_full_steps(mut steps: Vec<Step>, vein: str, apps: str, stores: str, flags: Vec<str>, run: str) {
+    let app = "pgblog"
+    let dir = std.path.join(apps, app)
+    let store = std.path.join(stores, app)
+    let db = database_name(run, app)
+    let new_args: Vec<str> = ["new", app.clone(), "--database", "postgresql"]
+    for f in flags { new_args.push(f.clone()) }
+    steps.push(Step { title: "server: create the database $db", action: .CreateDatabase { name: db.clone() } })
+    steps.push(vein_step(app, vein, apps, new_args, store))
+    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "job", "Cleanup"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "mailer", "Notifications", "welcome"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "authentication"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "mailbox", "Support", "support@*"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Article", "title:str", "body:rich_text"], store))
+    steps.push(Step { title: "$app: by hand: app/views/posts/index.html.vein writes vein.turbo.stream_from(\"posts\")", action: .Edit { path: std.path.join(dir, "app/views/posts/index.html.vein"), find: INDEX_PARAMS.replace("blog.", "$app."), replace: INDEX_LIVE.replace("blog.", "$app.") } })
+    steps.push(Step { title: "$app: by hand: app/controllers/posts.blood: Posts.Live needs vein.crypto.Keys", action: .Edit { path: std.path.join(dir, "app/controllers/posts.blood"), find: POSTS_NEEDS, replace: POSTS_NEEDS_KEYS } })
+    steps.push(Step { title: "$app: by hand: db/seeds.blood registers a user with User.register", action: .Edit { path: std.path.join(dir, "db/seeds.blood"), find: SEED_EMPTY, replace: SEED_USER } })
+    steps.push(env_step(dir, app, db))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
+    steps.push(rollback_step(vein_step(app, vein, dir, ["db", "rollback"], store)))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
+    steps.push(vein_step(app, vein, dir, ["db", "seed"], store))
+    steps.push(Step { title: "$app: vein ci (config/ci.toml: vein check, vein test)", action: .VeinCi { vein: vein.clone(), cwd: dir.clone(), store: store.clone() } })
+    steps.push(vein_step(app, vein, dir, ["build"], store))
+    steps.push(live_step(dir, app, false, [
+        .Get(Probe { path: "/up", body_has: "ok" }),
+        .Get(Probe { path: "/vein/cable/stream", body_has: "", status: 404 }),
+        .Get(Probe { path: "/posts", body_has: "<h1>Posts</h1>" }),
+        .Broadcast { database: db.clone() },
+        .Relay,
+        .Form { page: "/passwords/new", action: "/passwords", fields: [("password_request[email]", SEED_EMAIL)] },
+        .Form { page: "/posts/new", action: "/posts", fields: [("post[title]", "Gate 8"), ("post[body]", "On PostgreSQL")] },
+        .Form { page: "/articles/new", action: "/articles", fields: [("article[title]", "Gate 8"), ("article[body]", RICH_BODY)] },
+        // The app's first article, so its id is 1: read back with its rich text rendered.
+        .Get(Probe { path: "/articles/1", body_has: RICH_BODY }),
+    ]))
+    steps.push(worker_step(dir, app, false, [delivered_words(app), reset_words(), reset_sent_words(app)]))
+    // The nightly clean-up of stored files (Task 7b's statements on the server).
+    steps.push(Step { title: "$app: on the server: two stored files nothing is attached to, one uploaded two days ago and one now", action: .SqlFixture { database: db.clone(), fixture: .OrphanFiles } })
+    steps.push(every_minute(dir, app, ("storage_sweep", "0 4 * * *")))
+    steps.push(worker_step(dir, app, true, [["$app.storage: swept", "op=sweep_unattached", "removed=1", "failed=0"]]))
+    steps.push(Step { title: "$app: on the server: the file uploaded two days ago is gone", action: .SqlCount { database: db.clone(), count: .OldFile, expect: 0 } })
+    steps.push(Step { title: "$app: on the server: the file uploaded now is kept", action: .SqlCount { database: db.clone(), count: .YoungFile, expect: 1 } })
+    // `serve --prepare` without and with the database (Step 2).
+    steps.push(env_step(dir, app, "${db}_missing"))
+    steps.push(Step { title: "$app: serve --prepare on a database that does not exist ends with a message a user acts on", action: .AppFails { app_dir: dir.clone(), app: app.clone(), args: ["serve", "--prepare", "--addr", "127.0.0.1", "--port", "0"], expect: "does not exist: create it once" } })
+    steps.push(env_step(dir, app, db))
+    steps.push(live_step(dir, app, true, [.Logged { text: "prepared migrations=0" }, .Get(Probe { path: "/up", body_has: "ok" })]))
+}
+
+/// The `--api` PostgreSQL app's steps: authentication's nightly session trim run on the server.
+priv fn pg_api_steps(mut steps: Vec<Step>, vein: str, apps: str, stores: str, flags: Vec<str>, run: str) {
+    let app = "pgblogapi"
+    let dir = std.path.join(apps, app)
+    let store = std.path.join(stores, app)
+    let db = database_name(run, app)
+    let new_args: Vec<str> = ["new", app.clone(), "--api", "--database", "postgresql"]
+    for f in flags { new_args.push(f.clone()) }
+    steps.push(Step { title: "server: create the database $db", action: .CreateDatabase { name: db.clone() } })
+    steps.push(vein_step(app, vein, apps, new_args, store))
+    steps.push(vein_step(app, vein, dir, ["generate", "scaffold", "Post", "title:str", "body:str"], store))
+    steps.push(vein_step(app, vein, dir, ["generate", "authentication"], store))
+    steps.push(env_step(dir, app, db))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
+    steps.push(rollback_step(vein_step(app, vein, dir, ["db", "rollback"], store)))
+    steps.push(vein_step(app, vein, dir, ["db", "migrate"], store))
+    steps.push(vein_step(app, vein, dir, ["check"], store))
+    steps.push(vein_step(app, vein, dir, ["test"], store))
+    steps.push(vein_step(app, vein, dir, ["build"], store))
+    steps.push(live_step(dir, app, false, [.Get(Probe { path: "/up", body_has: "ok" })]))
+    steps.push(Step { title: "$app: on the server: a user with two sessions, one given 31 days ago and one now", action: .SqlFixture { database: db.clone(), fixture: .Sessions } })
+    steps.push(every_minute(dir, app, ("session_trim", "15 4 * * *")))
+    steps.push(worker_step(dir, app, true, [["$app.sessions: trimmed", "op=trim", "count=1"]]))
+    steps.push(Step { title: "$app: on the server: the session given 31 days ago is gone", action: .SqlCount { database: db.clone(), count: .OldSession, expect: 0 } })
+    steps.push(Step { title: "$app: on the server: the session given now is kept", action: .SqlCount { database: db.clone(), count: .LiveSession, expect: 1 } })
+}
+
+/// The step that writes `APP_DIR/.env` naming the database `db`.
+priv fn env_step(dir: str, app: str, db: str) -> Step {
+    Step { title: "$app: by hand: .env (mode 0600) gives database.url for the database $db", action: .WriteEnv { app_dir: dir.clone(), database: db.clone() } }
+}
+
+/// `vein db rollback` (the step `once`, a `vein_step`) again until no migration is left, at most
+/// 50 times.
+priv fn rollback_step(once: Step) -> Step {
+    let .Vein { vein, cwd, args, store } = once.action else { return once.clone() }
+    Step { title: "${once.title}, again until no migration is left", action: .VeinUntil { vein: vein.clone(), cwd: cwd.clone(), args: args.clone(), store: store.clone(), until: "0 migrations rolled back", most: 50 } }
+}
+
+/// The run's whole plan: the first 26 steps (`plan`, unchanged), the full SQLite app's later
+/// steps, then the PostgreSQL steps: performed with a server (`postgres`), else each one
+/// `blocked`. `run` names the run's databases.
+priv fn full_plan(pin: Option<Pin>, workspace: str, tmp: str, head: str, postgres: bool, run: str) -> Vec<Step> {
+    let steps = plan(pin, workspace, tmp, head)
+    let vein = std.path.join(tmp, "bin/vein")
+    let apps = std.path.join(tmp, "apps")
+    let stores = std.path.join(tmp, "stores")
+    for s in sqlite_more_steps(vein, apps, stores) { steps.push(s.clone()) }
+    for s in postgres_steps(vein, apps, stores, source_flags(pin, workspace), run) {
+        if postgres {
+            steps.push(s.clone())
+        } else {
+            steps.push(Step { title: s.title.clone(), action: .Blocked { why: "no --postgres-url" } })
+        }
+    }
+    steps
+}

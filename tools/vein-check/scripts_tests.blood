@@ -137,3 +137,100 @@ test "the embedded stimulus licence is the vendored one" {
         assert embedded_text("stimulus", "assets/vendor/LICENSE-stimulus") == vendored_text("LICENSE-stimulus")?
     }
 }
+
+// Ruling L-csp-hash: the default policy allows Turbo's progress-bar `<style>` by the SHA-256 of
+// `vein.web.TURBO_PROGRESS_BAR_CSS`. That text must be what the vendored Turbo writes, so a Turbo
+// upgrade that changes the bar's CSS fails here, naming the constant. `vein_check` does not
+// depend on `vein.web`, so the constant is read from `pkg/vein/web/config.blood` as text, and
+// `ProgressBar.defaultCSS` is evaluated from the vendored file as `unindent` does it: the template
+// lines between "return unindent`" and the closing backtick, `${ProgressBar.animationDuration}`
+// and `${ProgressBar.animationDuration / 2}` filled from the `static animationDuration` the file
+// declares, the first line's indent removed from every line.
+
+/// Where the constant's text starts in `config.blood`, and where it ends.
+priv const PROGRESS_CSS_OPEN: str = "pub const TURBO_PROGRESS_BAR_CSS: str = r#\""
+priv const PROGRESS_CSS_CLOSE: str = "\"#"
+
+/// The text of `TURBO_PROGRESS_BAR_CSS` in the source `config`; `None` when it is not there.
+priv fn progress_css_constant(config: str) -> Option<str> {
+    let .Some(start) = (try std.text.find(config, PROGRESS_CSS_OPEN)).ok() else { return .None }
+    let from = start + PROGRESS_CSS_OPEN.len()
+    let rest = config[from..config.len()].clone()
+    let .Some(end) = (try std.text.find(rest, PROGRESS_CSS_CLOSE)).ok() else { return .None }
+    .Some(rest[0..end].clone())
+}
+
+/// The `static animationDuration` the Turbo source `turbo` declares, in milliseconds.
+priv fn progress_duration(turbo: str) -> Option<u64> {
+    for line in turbo.lines() {
+        let t = line.trim()
+        if t.starts_with("static animationDuration = ") {
+            let value = t.strip_prefix("static animationDuration = ") ?? ""
+            let digits = value.split(" ").get_cloned(0) ?? ""
+            return (try std.num.parse_u64(digits)).ok()
+        }
+    }
+    .None
+}
+
+/// What `ProgressBar.defaultCSS` evaluates to in the Turbo source `turbo`; `None` when the getter
+/// or the duration is not found.
+priv fn progress_css_of(turbo: str) -> Option<str> {
+    let duration = progress_duration(turbo)?
+    let lines: Vec<str> = turbo.lines()
+    let template: Vec<str> = []
+    let state: u64 = 0
+    for line in lines {
+        let t = line.trim()
+        if state == 0 && t == "static get defaultCSS() {" { state = 1 } else if state == 1 && t == "return unindent`" { state = 2 } else if state == 2 {
+            if t == "`" {
+                state = 3
+                break
+            }
+            template.push(line.replace("$${ProgressBar.animationDuration / 2}", "${duration / 2}").replace("$${ProgressBar.animationDuration}", "$duration"))
+        }
+    }
+    if state != 3 || template.is_empty() { return .None }
+    let first = template.get_cloned(0) ?? ""
+    let indent = first.len() - first.trim_start().len()
+    let out = ""
+    for line in template {
+        out.push(if line.len() >= indent { line[indent..line.len()].clone() } else { "" })
+        out.push("\n")
+    }
+    .Some(out)
+}
+
+test "TURBO_PROGRESS_BAR_CSS beside the policy is what the vendored turbo writes in its progress bar's style" {
+    provide { std.sys.Host } {
+        let root = find_root(".") ?? "."
+        let config = read_lossy(std.path.join(root, "pkg/vein/web/config.blood"))?
+        let wanted = progress_css_of(vendored_text("turbo.es2017-esm.js")?)
+        assert wanted is .Some(_)
+        assert progress_css_constant(config) == wanted
+    }
+}
+
+test "the vendored turbo's progress bar runs 300 ms" {
+    provide { std.sys.Host } {
+        assert progress_duration(vendored_text("turbo.es2017-esm.js")?) == .Some(300)
+    }
+}
+
+test "a progress bar whose css changes in turbo no longer matches the constant" {
+    provide { std.sys.Host } {
+        let root = find_root(".") ?? "."
+        let config = read_lossy(std.path.join(root, "pkg/vein/web/config.blood"))?
+        let changed = vendored_text("turbo.es2017-esm.js")?.replace("        height: 3px;\n", "        height: 4px;\n")
+        assert progress_css_constant(config) != progress_css_of(changed)
+    }
+}
+
+test "a progress bar whose duration changes in turbo no longer matches the constant" {
+    provide { std.sys.Host } {
+        let root = find_root(".") ?? "."
+        let config = read_lossy(std.path.join(root, "pkg/vein/web/config.blood"))?
+        let changed = vendored_text("turbo.es2017-esm.js")?.replace("static animationDuration = 300 /*ms*/", "static animationDuration = 200 /*ms*/")
+        assert progress_css_constant(config) != progress_css_of(changed)
+    }
+}

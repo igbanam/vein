@@ -25,6 +25,13 @@ priv const RESET_OVERRIDE: str = "BLOG_ALLOW_RESET"
 priv const MOST_LIST_ITEMS: u64 = 256
 /// The longest drain `web.drain_ms` can ask for, in milliseconds: ten minutes.
 priv const MOST_DRAIN_MS: u64 = 600_000
+/// The longest retention a `*_days` setting takes: ten years.
+priv const MOST_DAYS_KEPT: u64 = 3_650
+/// The longest retention a `*_hours` setting takes: ten years.
+priv const MOST_HOURS_KEPT: u64 = 87_600
+/// The shortest grace period `storage.sweep_grace_hours` takes: a direct upload's target and
+/// token are valid an hour, so a file is never removed while its upload may still finish.
+priv const LEAST_SWEEP_GRACE_HOURS: u64 = 2
 
 /// The app's settings: `config/app.toml` (`[default]`, then the environment's section), `.env` in
 /// development, `BLOG_*` variables (`BLOG_SERVER__PORT=4000`) and the credentials, later
@@ -50,11 +57,31 @@ pub struct Settings {
     pub diagnostics: bool = false
     @config.Config(key: "web.query_budget")
     pub query_budget: u64 = 1_000_000
+    /// The session cookie's name. Production names it `__Host-<app>_session`: a browser keeps
+    /// such a cookie only from this host over HTTPS, so a sibling subdomain cannot plant one.
+    /// Changing it signs every user out once.
+    @config.Config(key: "web.session_cookie")
+    pub session_cookie: str = "_session"
     /// How long a stopping server finishes the requests in flight, in milliseconds: 0 is no wait,
     /// and more than ten minutes is read as ten minutes. `drain_timeout` in `config/deploy.yml`
     /// matches production's value.
     @config.Config(key: "web.drain_ms")
     pub drain_ms: u64 = 5000
+    /// How long `jobs schedule` keeps a failed job before it deletes it, in days: from 1 to
+    /// 3,650 (`retention_issues`).
+    @config.Config(key: "jobs.failed_retention_days")
+    pub failed_retention_days: u64 = 30
+    /// How long `jobs schedule` keeps the record of each recurring job it pushed, in days: from 1
+    /// to 3,650. Schedulers sharing a database read it to push a job once.
+    @config.Config(key: "jobs.runs_retention_days")
+    pub runs_retention_days: u64 = 7
+    /// How long a stored file nothing is attached to is kept after its upload before the nightly
+    /// clean-up removes it (`StorageSweep`), in hours: from 2 to 87,600.
+    @config.Config(key: "storage.sweep_grace_hours")
+    pub sweep_grace_hours: u64 = 24
+    /// How long a live update is kept for a page that reconnects, in hours: from 1 to 87,600.
+    @config.Config(key: "cable.retention_hours")
+    pub cable_retention_hours: u64 = 24
 }
 
 /// The web settings of `settings`, with the lists `web.hosts` and `web.trusted_proxies` read from
@@ -66,6 +93,7 @@ pub fn web_config(settings: Settings, snapshot: config.Snapshot) -> vein.web.Con
         force_tls: settings.force_tls,
         diagnostics: settings.diagnostics,
         query_budget: settings.query_budget,
+        session_cookie: settings.session_cookie.clone(),
         drain: drain_time(settings.drain_ms),
     }
 }
@@ -74,6 +102,57 @@ pub fn web_config(settings: Settings, snapshot: config.Snapshot) -> vein.web.Con
 /// overflows on the way.
 priv fn drain_time(ms: u64) -> std.time.Duration {
     std.time.nanos(std.num.min(ms, MOST_DRAIN_MS) * 1_000_000)
+}
+
+/// The retention settings out of their range, each named by its key and its range (never its
+/// value) and joined with `; `; empty when every one is in range. `run` refuses to start with
+/// any, as it does a setting that is not a number.
+priv fn retention_issues(settings: Settings) -> str {
+    let issues: Vec<str> = []
+    if !setting_in_range(settings.failed_retention_days, 1, MOST_DAYS_KEPT) { issues.push("jobs.failed_retention_days: from 1 to 3650 days") }
+    if !setting_in_range(settings.runs_retention_days, 1, MOST_DAYS_KEPT) { issues.push("jobs.runs_retention_days: from 1 to 3650 days") }
+    if !setting_in_range(settings.sweep_grace_hours, LEAST_SWEEP_GRACE_HOURS, MOST_HOURS_KEPT) { issues.push("storage.sweep_grace_hours: from 2 to 87600 hours") }
+    if !setting_in_range(settings.cable_retention_hours, 1, MOST_HOURS_KEPT) { issues.push("cable.retention_hours: from 1 to 87600 hours") }
+    std.text.join(issues, "; ")
+}
+
+/// The issue of a `web.session_cookie` that is not a cookie name (1 to 256 bytes, each a letter,
+/// a digit or one of ``!#$%&'*+-.^_`|~``, an HTTP token), named by its key and never its value;
+/// empty for a cookie name. `run` refuses to start with it, as it does a retention out of range.
+priv fn cookie_name_issues(name: str) -> str {
+    let issue = "web.session_cookie: a cookie name of 1 to 256 letters, digits and the marks an HTTP token allows"
+    if name.is_empty() || name.len() > 256 { return issue }
+    for i in 0..name.len() {
+        if !is_token_byte(name.byte(i)) { return issue }
+    }
+    ""
+}
+
+/// Whether `c` may stand in an HTTP token (RFC 9110 `tchar`).
+priv fn is_token_byte(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    c == '!' || c == '#' || c == 36 || c == '%' || c == '&' || c == 39 || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == 96 || c == '|' || c == '~'
+}
+
+/// Whether `n` is from `least` to `most`.
+priv fn setting_in_range(n: u64, least: u64, most: u64) -> bool {
+    n >= least && n <= most
+}
+
+/// `n` days as a time, `n` read as at most `MOST_DAYS_KEPT`.
+priv fn days_kept(n: u64) -> std.time.Duration {
+    std.time.seconds(std.num.min(n, MOST_DAYS_KEPT).to_i64() * 86_400)
+}
+
+/// How long `jobs schedule` keeps failed jobs and its run records (`jobs.failed_retention_days`,
+/// `jobs.runs_retention_days`).
+priv fn schedule_config(settings: Settings) -> vein.job.ScheduleConfig {
+    vein.job.ScheduleConfig { failed_retention: days_kept(settings.failed_retention_days), runs_retention: days_kept(settings.runs_retention_days) }
+}
+
+/// `n` hours as a time, `n` read as at most `MOST_HOURS_KEPT`.
+priv fn hours_kept(n: u64) -> std.time.Duration {
+    std.time.seconds(std.num.min(n, MOST_HOURS_KEPT).to_i64() * 3_600)
 }
 
 /// The items of the list setting `key`: `key.0`, `key.1` and so on, or the text at `key` split at
@@ -105,8 +184,10 @@ priv fn list_setting(snapshot: config.Snapshot, key: str) -> Vec<str> {
 pub bundle AppServices = {
     std.Log,
     vein.Secrets,
+    StorageSweeps,
     vein.mail.Delivery,
     PasswordResets,
+    Mailboxes,
     // vein:services
 }
 
@@ -146,6 +227,10 @@ priv fn run(command: vein.Command) -> u8 needs { HostServices } {
     let env = vein.Env.detect() catch { e => return failed("cannot read VEIN_ENV", describe_vein(e)) }
     let snapshot = vein.settings(env, ".", "BLOG_") catch { e => return failed("cannot load the settings", describe_vein(e)) }
     let settings = snapshot.decode<Settings>() catch { e => return failed("the settings are not valid", describe_config(e)) }
+    let refused = retention_issues(settings)
+    if !refused.is_empty() { return failed("the settings are not valid", refused) }
+    let refused_cookie = cookie_name_issues(settings.session_cookie)
+    if !refused_cookie.is_empty() { return failed("the settings are not valid", refused_cookie) }
     let web = web_config(settings, snapshot)
     let level: std.log.Level = if env == .Development { .Debug } else { .Info }
     // One JSON object per line in production, for the log collector (ruling W2B-10).
@@ -154,10 +239,14 @@ priv fn run(command: vein.Command) -> u8 needs { HostServices } {
         std.Log.Null,
         log.Stderr(log.Stderr.Config { format, min_level: level }),
         vein.Secrets.Live(move snapshot),
+        // The nightly clean-up of stored files (app/storage_sweep.blood).
+        StorageSweeps.Live(settings.database.clone(), hours_kept(settings.sweep_grace_hours)),
         // Mail: .eml files under tmp/mail, SMTP in production (app/mailers/mail.blood).
         MailDelivery(env == .Production),
         // Password resets: the worker mints each link when it sends the mail.
         PasswordResetMail(settings.database.clone()),
+        // Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).
+        Mailboxes.Live(settings.database.clone()),
         // vein:layers
     } {
         match command {
@@ -243,14 +332,21 @@ priv fn serve_site(options: vein.web.ServeOptions, settings: Settings, web: vein
             vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
             // The WebSockets the root upgrades and the tick serves (vein.cable channels, app/channels.blood).
             vein.cable.Sockets.Memory(vein.cable.SocketLimits {}),
-            vein.cable.PubSub.Db,
+            vein.cable.PubSub.DbWith(vein.cable.Config { retention: hours_kept(settings.cable_retention_hours) }),
             vein.storage.Blobs.Disk("storage"),
             // Previews of videos and PDFs run ffmpeg, ffprobe and pdftoppm in folders under tmp/.
             vein.storage.Previewer.Tools("tmp"),
             vein.storage.Files.Live,
         } {
             try {
-                provide { Site.Web(web), Site.Root(web), Site.Tick } {
+                provide {
+                    Site.Web(web),
+                    Site.Root(web),
+                    Site.Tick,
+                    // The mail relay wraps the root: after Site.Root(web) in serve_site's provide.
+                    MailRelay(web),
+                    // vein:roots
+                } {
                     vein.web.serve(options, web) catch {
                         std.sys.IoError { kind, path } => return failed("cannot serve on ${options.addr}:${options.port}", describe_io(std.sys.IoError { kind, path })),
                         _ => ?,
@@ -407,7 +503,7 @@ priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
                     try vein.job.work(vein.job.WorkerConfig {}, run_job)
                 } else {
                     // The queue stays bound to its own database; the jobs see the app's (S13).
-                    provide { sql.sqlite.Open(settings.database, .{}) } { try vein.job.work(vein.job.WorkerConfig {}, run_job) }
+                    work_beside(settings)?
                 }
             }
         }
@@ -430,6 +526,18 @@ priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
             wait = 1
         }
     }
+}
+
+/// `jobs work` when the queue has a database of its own (`queue.database`): the worker with the
+/// jobs on the app's database while the queue stays bound to the queue's (S13). A function of its
+/// own: written inside `work_jobs`'s loop, this nested `provide` is refused by Blood 0.0.25 when
+/// the app has one app-lifetime service more than a new app with a mailer, authentication and a
+/// mailbox (`blood build`: `UseUninit` at the `vein.job.work` call; `check` and `test` pass).
+priv fn work_beside(settings: Settings) -> Result<(), vein.job.Error>
+    needs { vein.job.Queue, std.sys.Fs, std.sys.Clock, std.sys.Signals, AppServices }
+    fails { sql.Error }
+{
+    provide { sql.sqlite.Open(settings.database, .{}) } { try vein.job.work(vein.job.WorkerConfig {}, run_job) }
 }
 
 /// The tasks of `config/recurring.toml`, each naming a job of `app/jobs.blood`; `.None`, having
@@ -488,7 +596,7 @@ priv fn schedule_jobs(tasks: Vec<vein.job.Recurring>, env: vein.Env, settings: S
         let opened = try {
             let queue = queue_database(settings)
             provide { sql.sqlite.Open(queue, .{}), vein.job.Queue.Db } {
-                try vein.job.schedule(tasks)
+                try vein.job.schedule(tasks, schedule_config(settings))
             }
         }
         match opened {

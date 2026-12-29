@@ -11,8 +11,12 @@ priv struct GenerateRequest {
 
 /// `vein generate` in the app at `root`: answers the exit status (0, 1 failure, 2 usage).
 ///
-/// KIND is `model`, `controller`, `resource`, `scaffold`, `migration`, `job`, `mailer`, `channel`
-/// or `authentication` (else usage). `authentication` takes no NAME and no words (usage otherwise);
+/// KIND is `model`, `controller`, `resource`, `scaffold`, `migration`, `job`, `mailer`, `channel`,
+/// `mailbox` or `authentication` (else usage). `mailbox` takes a NAME and exactly one PATTERN
+/// (usage otherwise; a pattern the generator refuses is a usage error naming the rule), is
+/// refused in an `--api` app with exit 1, is the app's first when `app/mailboxes.blood` is
+/// missing, and adds `vein.gen.mailbox_packages()` to `package.blood`; `generate_locked` then
+/// puts the relay's password in the credentials (`ingress_ready`). `authentication` takes no NAME and no words (usage otherwise);
 /// every other KIND needs a NAME (usage). The app name comes from `root/package.blood`;
 /// `controller`, `resource`, `scaffold` and `authentication` are API-only when it has no
 /// `vein.view` dependency (P91; a JSON controller, W2B-5; bearer-token sessions), and `mailer`
@@ -55,9 +59,11 @@ priv fn generate_run(request: GenerateRequest, root: str, now: std.time.Timestam
 /// does (ruling P94; no master key, `BLOOD_PKG_ALLOW_LOCAL=1` for a `Local` source): the lock
 /// must list the new packages before `blood` builds the app. A failed lock leaves the files
 /// written, says how to finish and exits 1.
-priv fn generate_locked(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Stdio, Planner, Children } {
+priv fn generate_locked(request: GenerateRequest, root: str, now: std.time.Timestamp) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, Planner, Children } {
+    let mailbox = request.kind == "mailbox"
     let done = generate_run(request, root, now)
     if done.0 != 0 { return done.0 }
+    if mailbox && !ingress_ready(root) { return 1 }
     let .Some(source) = done.1 else { return 0 }
     if source is .Workspace { return 0 }
     let local = source is .Local { .. }
@@ -83,11 +89,32 @@ priv fn generate_locked(request: GenerateRequest, root: str, now: std.time.Times
     1
 }
 
+/// After `vein generate mailbox`: the relay's password in the app's credentials
+/// (`ensure_ingress_password`), said in one line that names no secret. `false`, having said how
+/// to finish, when it could not be written.
+priv fn ingress_ready(root: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    match try ensure_ingress_password(root) {
+        .Ok(.Written) => {
+            say("  credential mailbox.ingress_password (32 random bytes, sealed in config/credentials.enc; vein credentials show prints it for the relay)")
+            true
+        },
+        .Ok(.Kept) => {
+            say("  keep    mailbox.ingress_password (the credentials have it)")
+            true
+        },
+        .Err(e) => {
+            let _ = report_error(e)
+            std.sys.Stdio.eprintln("vein: the relay's password is not in the credentials, so every message is refused; add mailbox.ingress_password (32 random bytes as hex) with vein credentials edit")
+            false
+        },
+    }
+}
+
 /// The steps of `generate` up to applying the plan: what it did, the plan's notes, and the app's
 /// Vein source when `package.blood` changed.
 priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (Applied, Vec<str>, Option<vein.gen.Source>) needs { std.sys.Fs, Planner } fails { Error } {
     let .Some(kind) = kind_of(request.kind) else {
-        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job, mailer, channel or authentication" }
+        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job, mailer, channel, mailbox or authentication" }
     }
     if kind == .Authentication {
         if !request.name.is_empty() || !request.rest.is_empty() {
@@ -98,8 +125,14 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     }
     let fields: Vec<vein.gen.Field> = []
     let actions: Vec<str> = []
+    let pattern = ""
     if kind == .Controller || kind == .Mailer {
         actions = request.rest.clone()
+    } else if kind == .Mailbox {
+        if request.rest.len() != 1 {
+            fail .Usage { message: "vein generate mailbox takes a NAME and one PATTERN, as in vein generate mailbox Support \"support@*\"" }
+        }
+        pattern = request.rest.get_cloned(0) ?? ""
     } else if kind == .Migration || kind == .Job || kind == .Channel || kind == .Authentication {
         if !request.rest.is_empty() {
             fail .Usage { message: "vein generate ${request.kind} takes a NAME only" }
@@ -122,11 +155,16 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     if kind == .Channel && !opened.manifest.has_views {
         fail .Failed { message: "generate channel writes a page module; an --api app has no pages, sockets or channels" }
     }
+    if kind == .Mailbox && !opened.manifest.has_views {
+        fail .Failed { message: "generate mailbox puts the mail relay in front of the process root, and an --api app has none" }
+    }
     let existing = migration_files(root)?
-    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views, database: opened.manifest.database ?? .Sqlite }
+    let rich_text = fields.any { f => f.kind == "rich_text" }
+    let first = !(std.sys.Fs.exists(std.path.join(root, MAILBOXES_PATH)) catch { e => fail io_error(MAILBOXES_PATH, e) })
+    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views, database: opened.manifest.database ?? .Sqlite, pattern: pattern.clone(), first: first, rich_text_table: has_migration(existing, RICH_TEXT_MIGRATION) }
     let plan = Planner.generate(spec) catch {
-        vein.gen.Error.BadName { name } => fail .Usage { message: if kind == .Job { job_name_refusal(name) } else { name_refusal(name) } },
-        vein.gen.Error.BadField { text } => fail .Usage { message: field_refusal(text) },
+        vein.gen.Error.BadName { name } => fail .Usage { message: if kind == .Job { job_name_refusal(name) } else if kind == .Mailbox { mailbox_name_refusal(name) } else { name_refusal(name) } },
+        vein.gen.Error.BadField { text } => fail .Usage { message: if kind == .Mailbox { pattern_refusal(text) } else { field_refusal(text) } },
         vein.gen.Error.AnchorMissing { path, anchor } => fail .AnchorMissing { path: path.clone(), anchor: anchor.clone() },
         vein.gen.Error.Conflict { path } => fail .Conflict { path: path.clone() },
     }
@@ -146,8 +184,18 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     if kind == .Mailer || (kind == .Authentication && opened.manifest.has_views) {
         rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.mailer_packages())? })
     }
+    if kind == .Mailbox {
+        rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.mailbox_packages())? })
+    }
+    // A `rich_text` field (W4-25): its packages, `vein.storage` too in an --api app.
+    if rich_text {
+        rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.rich_text_packages(!opened.manifest.has_views))? })
+    }
     let notes = plan.notes.clone()
     let applied = apply_plan_with(root, plan, rewrites, request.force)?
+    if kind == .Mailbox && (applied.skipped.any { e => e.path == "main.blood" && e.anchor == ROOTS_ANCHOR }) {
+        notes.push(RELAY_UNMOUNTED_NOTE.clone())
+    }
     let relock: Option<vein.gen.Source> = if applied.edited.contains("package.blood") { opened.manifest.source.clone() } else { .None }
     (applied, notes, relock)
 }
@@ -182,8 +230,46 @@ priv fn kind_of(word: str) -> Option<Kind> {
         "mailer" => .Some(.Mailer),
         "channel" => .Some(.Channel),
         "authentication" => .Some(.Authentication),
+        "mailbox" => .Some(.Mailbox),
         _ => .None,
     }
+}
+
+/// The note `vein generate mailbox` adds when the relay's line at `// vein:roots` was skipped
+/// (ruling L-fw-relay-unmounted): the `skip` line is otherwise the only sign.
+priv const RELAY_UNMOUNTED_NOTE: str = "the relay is not mounted until you add `MailRelay(web),` after Site.Root(web) in serve_site's provide (main.blood), as the skip line above shows: until then a relay's POST /vein/mailbox/relay reaches the app's own routes, not the relay"
+
+/// The anchor of the relay's line in `main.blood`.
+priv const ROOTS_ANCHOR: str = "// vein:roots"
+
+/// The file every mailbox of an app shares: an app without it gets its first mailbox
+/// (ruling L-first-only).
+priv const MAILBOXES_PATH: str = "app/mailboxes.blood"
+
+/// The name of the rich text table's migration: an app whose `db/migrate` has it gets no second
+/// one (ruling L-first-only).
+priv const RICH_TEXT_MIGRATION: str = "create_vein_rich_texts"
+
+/// Whether one of the migration files `existing` is the migration `name`.
+priv fn has_migration(existing: Vec<str>, name: str) -> bool {
+    for file in existing {
+        if migration_parts(file) is .Some((_, n)) && n == name { return true }
+    }
+    false
+}
+
+/// The usage message for the mailbox pattern `text` the generator refused (W4-14, ruling
+/// L-pattern-source), with the rule.
+priv fn pattern_refusal(text: str) -> str {
+    "vein generate mailbox: pattern '${printable(text)}' is refused: a pattern is local@domain, at most 320 bytes of ASCII letters, digits and . _ + - * @, one @ with a side before and after it, no empty piece between dots, at most two *, and on the domain side a * only as the whole domain or the whole first label (*@example.com, *@*.example.com, support@*)"
+}
+
+/// The usage message for the mailbox name `name` the generator refused.
+priv fn mailbox_name_refusal(name: str) -> str {
+    if !is_name_text(name) {
+        return name_refusal(name)
+    }
+    "vein generate mailbox: '${printable(name)}' is refused as a name: it is a word Blood reserves, a type the app already declares (Site, Jobs, Settings and the others app/ holds), or the mailbox would declare a name the shared mailbox files declare: its type, or its test file's constants <NAME>_MESSAGE and <NAME>_MESSAGE_ELSEWHERE, may not equal any name in app/mailboxes.blood or app/mailboxes_tests.blood (MailRelay, Mailboxes, RelayKeys, SweepBlobs, RELAY_MESSAGE for the name Relay, and the rest)"
 }
 
 /// The manifest of the app at `root`; `Failed` when `root/package.blood` is missing.
@@ -223,7 +309,7 @@ priv fn field_refusal(text: str) -> str {
     if is_unsupported_kind(bare) {
         return "vein generate: field '$shown' is refused: $bare fields are not supported yet (Blood's sql converts no $bare type)"
     }
-    "vein generate: field '$shown' is refused: write name:kind with a lower-case name that is not a reserved word or id, created_at, updated_at or lock_version, each column once (kinds: str i32 i64 bool f64 time bytes json references; ? for optional)"
+    "vein generate: field '$shown' is refused: write name:kind with a lower-case name that is not a reserved word or id, created_at, updated_at or lock_version, each column once (kinds: str i32 i64 bool f64 time bytes json references rich_text; ? for optional, but not on rich_text; a rich_text field is not named after a model companion such as create, patch or destroy)"
 }
 
 /// The usage message for the name `name` a generator refused, with the reason. A name that is

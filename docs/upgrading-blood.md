@@ -44,6 +44,13 @@ contracts 25, `symbols()` and the inventory and re-records. The test "the pinned
 baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is
 done. Capture is deterministic: two runs under the same toolchain write identical files.
 
+### Names `vein check` scans for that 0.0.25 lacks
+
+The code rules (`apps/vein/code_scan.blood`) and `vein_check`'s SqlRaw match these names as text;
+every one that exists is tracked in `symbols()` (ruling L-scan-names). These do not exist on 0.0.25:
+
+- `sql.Db.exec` (`statement_sinks`; `blood show sql.Db.exec`: not found).
+
 ## The procedure
 
 Run every command from the repository root (or any folder under it), with
@@ -86,6 +93,9 @@ Run every command from the repository root (or any folder under it), with
    `to-<version>.blood` file per release that has any (0.0.25 ships `to-0.0.24.blood` and none
    of its own); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
    rewrites, checks.
+
+   Check also the names `vein check` scans for that 0.0.25 lacks (the list under "Names `vein check` scans for that 0.0.25 lacks", above): if a later toolchain
+   adds one, track it (ruling L-scan-names).
 3. **Classify and decide**, finding by finding, by this rule:
 
    | Finding | Who decides |
@@ -143,6 +153,10 @@ Run every command from the repository root (or any folder under it), with
    the old and the new toolchain's own folder (`~/.blood/toolchains/v<version>` first on `PATH`).
    The acceptance tool's host and adapters packages pin it too (`HOST_TOOLCHAIN` in
    `tools/vein-accept/steps.blood`), as do the generated and the example's `Dockerfile`. The
+   generated `Dockerfile` also runs Blood's installer only when its SHA-256 is
+   `vein.gen.BLOOD_INSTALLER_SHA256` (`pkg/vein/gen/new_app.blood`, beside `VEIN_TOOLCHAIN`): read
+   `tools/install/install.sh` at the new tag, record its `sha256sum` there, and re-record the
+   golden texts that quote it (`pkg/vein/gen/generators/deploy/files_tests.blood`). The
    spikes under `tools/vein-upstream/spikes/` pin the
    toolchain they were measured on and are left as they are.
 
@@ -195,6 +209,14 @@ Run every command from the repository root (or any folder under it), with
    - **The gate's record of bare upstream.** `pkg/vein/html/upstream_tests.blood` records what a
      bare `html"..."` writes for the cases the gate refuses (H16); a failure there means upstream
      changed, which is recorded in the ledger. Relaxing the gate is never automatic (H4).
+
+   Benchmarks (design 10.7, ruling W4-39): before the pin moves, run the compare of
+   `plans/bench/README.md` under the old toolchain (it must exit 0); after it moves, run it under
+   the new one and record the four rows' instructions, heap bytes and medians beside the old in
+   the ledger (a new compiler changes instruction counts, so a change here is the toolchain's,
+   not Vein's), then re-record `plans/bench/blog.jsonl` with that README's recording command on
+   an idle machine. Also re-read what the new `blood bench` calls a regression (`blood guide
+   perf`, and a throwaway benchmark slowed on purpose) and correct that README if it moved.
 
    Stores (rulings U3, U11; durable): a tool or test that starts `blood` in a temporary folder
    passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder

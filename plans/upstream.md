@@ -739,6 +739,11 @@ Ready to file.
   on (a `TooLarge` check on a PNG source's size before decoding, or what upstream gives). The
   sites that say so: the files page, the known limits of `plans/wp/release-notes-0.5.0.md`,
   `plans/wp/browser-checks-0.5.0.md` (finding 1).
+- Wave 4 (Task 7's minor 34, audit B triage 34): the 16 MiB check Vein then put before decoding
+  (W4-38, W4-41) is conservative, not the limit itself: Blood's own 17.8 MB PNG decodes on 0.0.25.
+  The files that failed were `ffmpeg`'s, with many `IDAT` chunks, so the limit seems to follow
+  how the image data is chunked, not the file's size alone. The cause was not looked for
+  upstream; a PNG Vein refuses as `TooLarge` past 16 MiB might have decoded.
 
 ## A second `blood` workspace command in a later image layer fails with errno 18 (wave 3b, the Linux runs)
 
@@ -851,3 +856,101 @@ Recorded for the owner; none needs Vein code.
   lint[unused_needs] (zzf.idle): ...`; 0.0.25: `zzf/a.blood:3:1: advice lint[unused_needs]
   (zzf.idle): ...`. Not friction: `vein check` can now point a lint finding in a compiled view at
   its template (ledger B12).
+
+## `sql.pg` reads PostgreSQL 18's `ON DELETE RESTRICT` refusal as `Constraint`, not `ForeignKeyViolation` (wave 4, WP-3A)
+
+Ready to file.
+
+- Blood 0.0.25, first-party `sql.pg` (`convert.blood`, `map_sqlstate`); PostgreSQL 19.0 and 15.20
+  (`postgres:19`, `postgres:15` from Docker Hub), run by `tools/vein-pg` on 2026-12-28.
+- Reproduction: `CREATE TABLE posts (id BIGINT PRIMARY KEY)`, `CREATE TABLE tags (post_id BIGINT
+  NOT NULL REFERENCES posts (id) ON DELETE RESTRICT)`, a post and a tag naming it, then `DELETE
+  FROM posts WHERE id = $1` through `sql.pg.Pooled`. PostgreSQL 15 answers SQLSTATE 23503
+  (`foreign_key_violation`), which `sql.pg` maps to `sql.Error.ForeignKeyViolation`. PostgreSQL 19
+  answers SQLSTATE 23001 (`restrict_violation`: "update or delete on table "posts" violates
+  RESTRICT setting of foreign key constraint "tags_post_id_fkey" on table "tags""; PostgreSQL 18
+  moved `RESTRICT` to this code), which `sql.pg` maps by its `23*` rule to
+  `sql.Error.Constraint`. A `NO ACTION` key still answers 23503 on both.
+- Wanted: `23001` read as `ForeignKeyViolation` (it is a foreign key refusing the change), so a
+  caller sees the same `sql.Error` on every supported server; the README's SQLSTATE table names it.
+- Vein: `vein.record.destroy` and `Relation.delete_all` read `Constraint` from a `DELETE` as
+  `ForeignKeyViolation` (a delete meets no check or unique constraint), so contracts 11's promise
+  holds on both servers (`pkg/vein/record/writes.blood`, `deleted`; tests "a destroy refused as a
+  constraint is a refusal for a reference", "a delete_all refused as a constraint is a refusal for
+  a reference"; `tools/vein-pg` check `record.relations`). Vein's migrations write `ON DELETE
+  RESTRICT` by default (`ReferenceOptions`), so every app on PostgreSQL 18 or later meets it.
+- Ruling: 3A-restrict (`plans/wp/WP-3A.md`). WP-43b meets it too: `vein.storage.sweep_unattached`
+  reads `Constraint` from its `DELETE` of a blob as a reference holding the blob (`kept`, not
+  `failed`), held by `tools/vein-pg` check `storage.held_by_foreign_key` on both servers.
+
+## `sql.sqlite` refuses some correlated subqueries with `Usage` (wave 4, WP-43b)
+
+Ready to file.
+
+- Blood 0.0.25, first-party `sql.sqlite` (`sql.sqlite.Memory`); probed 2026-12-28 in a
+  throwaway test of `pkg/vein/storage`.
+- Reproduction: the tables of `vein.storage.schema_sql(.Sqlite)` with a few rows in
+  `vein_blobs`, `vein_attachments` and `vein_variant_records`, then, through `query_as`:
+  1. `SELECT b.id FROM vein_blobs b WHERE b.created_at < ? AND NOT EXISTS (SELECT 1 FROM
+     vein_variant_records r JOIN vein_attachments va ON va.blob_id = r.variant_id WHERE r.blob_id
+     = b.id)`: fails `sql.Error.Usage` (a correlated subquery that joins), as an inline `sql"..."`
+     and as a `sql.Query` a function returns alike.
+  2. `SELECT b.id FROM vein_blobs b WHERE NOT EXISTS (SELECT 1 FROM vein_variant_records p WHERE
+     p.variant_id = b.id AND p.blob_id <> b.id)`: fails `Usage` (a correlated subquery comparing an
+     outer column with `<>`), while `… AND p.blob_id <> p.variant_id` runs.
+  3. `SELECT b.id FROM vein_blobs b WHERE NOT EXISTS (SELECT 1 FROM vein_attachments va WHERE
+     va.blob_id IN (SELECT r.variant_id FROM vein_variant_records r WHERE r.blob_id = b.id))`:
+     fails `Usage` (a correlation two levels down); `… NOT EXISTS (SELECT 1 FROM
+     vein_variant_records r WHERE r.blob_id = b.id AND r.variant_id IN (SELECT va.blob_id FROM
+     vein_attachments va))` runs and answers the same rows.
+  The failure shows only once rows reach the subquery: with an empty outer result the statements
+  answer nothing, without error. PostgreSQL 15 and 19 run all three.
+- Wanted: these standard forms run (or fail at `prepare` with `Syntax` naming the construct), so a
+  statement that runs on PostgreSQL does not fail on SQLite with data present only.
+- Vein: `vein.storage`'s clean-up statements are written in the forms that run
+  (`pkg/vein/storage/schema.blood`, `select_unattached_sql`, `delete_free_blob_sql`).
+- Ruling: 43b-sqlite-forms (`plans/wp/WP-43b.md`).
+
+## `blood build` refuses a `vein.job.work` call in a nested `provide` with `UseUninit` (wave 4, WP-43a-wire)
+
+Ready to file (a reduced reproduction outside Vein still to be made).
+
+- Blood 0.0.25, `blood build` (release); `blood check` and `blood test` accept the same code.
+- The message: `[lower] unsupported ownership: BIR ownership rule UseUninit`, at the
+  `vein.job.work` call inside `work_jobs`'s nested `provide` (the branch for a queue with its own
+  database) of a generated app's `main.blood`.
+- The shape that triggers it: a generated app with a mailer, authentication and a mailbox, plus
+  one more app-lifetime service (`StorageSweeps`, or a dummy service added by hand to the trunk's
+  own generator output) held across that nested `provide`. One service fewer builds.
+- Wanted: `blood build` accepts what `blood check` accepts, or `check` refuses it too with the
+  same message.
+- Vein: worked round by moving that branch into a function of its own, `work_beside(settings)`,
+  which builds (ruling 43aw-work-beside, `plans/wp/WP-43a-wire.md`). No repository gate builds a
+  generated app in release (`vein ci` runs `check` and `test`), so Task 6b's gate 8 builds the app
+  after every generator to catch a return.
+
+## `pg` 0.0.25 has no read deadline on a query (wave 4, WP-43c-2)
+
+Filed upstream by the owner (2026-12-28): https://github.com/anomalyco/blood/issues/10933.
+
+- Blood 0.0.25, `pg` (the fetched source, `package.lock` hash `854971af…`). A query's reply is
+  read by `conn_read_exact` → `transport_read_some`, which blocks in `recv` with no timeout
+  (`pg.TcpTransport.read_some` is a blocking `recv_upto`); only connect and startup run under
+  `connect_timeout_ms` (`compute_deadline_ns(config.connect_timeout_ms)` in `conn.blood`, the
+  `*_deadline` readers in `conn/io.blood`).
+- A caller cannot add one: `pg.connect_with_stream` takes the concrete `TcpTransport` (not a
+  trait), `std.sys.Net` has no socket options (no `SO_RCVTIMEO`, no keep-alive), and
+  `sql.pg.Pool` has no connector hook. `PoolConfig.test_on_checkout` sends `SELECT 1`, which
+  blocks the same way; `pg.Conn.check_idle` drains only what already arrived; a server-side
+  `statement_timeout` cannot fire on a paused server.
+- Effect: a hung server (one that keeps the socket open and says nothing: a paused process, a
+  network partition) blocks the caller for ever. Measured: Vein's generated server on PostgreSQL
+  15.20 under `docker pause` answered nothing, `/up` included, for the whole pause (13 and 7
+  minutes in Task 6b; three cases traced with `sample` stacks in fix part 2's Step A: the cable's
+  pump on the request pool, a new stream's `head`, and any request that reads the database),
+  and recovered at once on `docker unpause`. A server that refuses connections is not affected.
+- Asked: a read timeout in `pg.Config` (or a per-query deadline in `sql.pg`) that fails the
+  query with a timeout error and discards the connection.
+- Vein: no workaround in 0.6.0; a known limit (ruling L-db-hang-limit; contracts 20, the site's
+  deployment and live-updates pages, the release notes). Step A's measurements:
+  `plans/wp/WP-43c-2.md`, "Item 13, Step A".

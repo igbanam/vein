@@ -1,0 +1,197 @@
+namespace blog
+
+// The comments mailbox under test: a message the relay delivers for `comments+someone@example.com`, which
+// `comments+*@*` matches, is routed and settled `delivered`, and received once however often its
+// job runs; a message whose envelope names another address is not received, whatever its
+// `To` says; the worker's own layer routes and sweeps a message on a database file.
+
+/// A message for `comments+someone@example.com`, as a relay delivers it.
+priv const COMMENTS_MESSAGE: str = "From: ada@example.com\r\nX-Original-To: comments+someone@example.com\r\nTo: comments+someone@example.com\r\nMessage-ID: <comments-test@example.com>\r\nSubject: Hello\r\n\r\nHello.\r\n"
+
+/// A message whose envelope recipient is `nobody@unrouted.invalid` and whose `To` names `comments+someone@example.com`:
+/// routing reads the envelope alone.
+priv const COMMENTS_MESSAGE_ELSEWHERE: str = "From: ada@example.com\r\nX-Original-To: nobody@unrouted.invalid\r\nTo: comments+someone@example.com\r\nMessage-ID: <comments-elsewhere@example.com>\r\nSubject: Hello\r\n\r\nHello.\r\n"
+
+test "a relay message for the comments mailbox is received and settled delivered" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(COMMENTS_MESSAGE))
+        let ids = queued_messages()?
+        for id in ids { deliver_inbound(id, mailbox_config())? }
+        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Delivered
+    }
+}
+
+test "a comments message's job run again leaves it delivered" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(COMMENTS_MESSAGE))
+        let ids = queued_messages()?
+        for id in ids {
+            deliver_inbound(id, mailbox_config())?
+            deliver_inbound(id, mailbox_config())?
+        }
+        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Delivered
+    }
+}
+
+test "a comments message's job run twice hands it to a mailbox once" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(COMMENTS_MESSAGE))
+        for id in queued_messages()? {
+            deliver_inbound(id, mailbox_config())?
+            deliver_inbound(id, mailbox_config())?
+        }
+        assert received_lines("") == 1
+    }
+}
+
+// `comments+*@*` does not take `nobody@unrouted.invalid`: the message is another mailbox's, or
+// unrouted, never this one's.
+test "a message for another address whose To names the comments mailbox is not received by it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+    } {
+        ready()?
+        let server = http.TestServer.new()?
+        let _ = server.call(relay_post(COMMENTS_MESSAGE_ELSEWHERE))
+        let ids = queued_messages()?
+        for id in ids { deliver_inbound(id, mailbox_config())? }
+        assert received_lines("comments") == 0
+        assert received_lines("") > 0 || vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted
+    }
+}
+
+test "a comments message is routed by the worker's own layer on a database file" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+            vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Open("mailbox_job_test.sqlite3", .{}),
+            vein.storage.Blobs.Disk("storage"), vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+            Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+            Mailboxes.Live("mailbox_job_test.sqlite3"), vein.job.Queue.Db,
+        } {
+            ready()?
+            let server = http.TestServer.new()?
+            assert server.call(relay_post(COMMENTS_MESSAGE)).status == 204
+            assert std.sys.Fs.exists("mailbox_job_test.sqlite3")?
+            let ran = vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .Inbound { id } => Mailboxes.deliver(id)?,
+                    .MailboxSweep => Mailboxes.sweep()?,
+                    _ => {},
+                }
+            }?
+            assert ran
+            assert received_lines("") == 1
+            let rows = sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?
+            let .Some(row) = rows.get_cloned(0) else { assert false; return }
+            assert vein.mailbox.load(row.id)?.state == .Delivered
+        }
+    }
+}
+
+test "a comments message whose stored bytes are gone fails the worker's job, to be retried" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+            vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Open("mailbox_job_test.sqlite3", .{}),
+            vein.storage.Blobs.Disk("storage"), vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+            Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+            Mailboxes.Live("mailbox_job_test.sqlite3"), vein.job.Queue.Db,
+        } {
+            ready()?
+            let server = http.TestServer.new()?
+            assert server.call(relay_post(COMMENTS_MESSAGE)).status == 204
+            std.sys.Fs.remove_tree("storage")?
+            let ran: Option<bool> = try vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .Inbound { id } => Mailboxes.deliver(id)?,
+                    .MailboxSweep => Mailboxes.sweep()?,
+                    _ => {},
+                }
+            }
+            assert ran is .None
+            assert received_lines("") == 0
+            let rows = sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?
+            let .Some(row) = rows.get_cloned(0) else { assert false; return }
+            assert vein.mailbox.load(row.id)?.state == .Pending
+        }
+    }
+}
+
+test "a comments message settled past its retention is gone once the sweep job runs through the worker's own layer" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), RelayLog,
+            vein.crypto.Keys.Fixed, RelayKeys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Open("mailbox_job_test.sqlite3", .{}),
+            vein.storage.Blobs.Disk("storage"), vein.storage.Previewer.None, vein.storage.Files.Live,
+            http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+            vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory([("mailbox.ingress_password", RELAY_PASSWORD), ("mailbox.retention_days", "1")]),
+            Site.Web(test_config()), Site.Root(test_config()), MailRelay(test_config()),
+            Mailboxes.Live("mailbox_job_test.sqlite3"), vein.job.Queue.Db,
+        } {
+            ready()?
+            let server = http.TestServer.new()?
+            assert server.call(relay_post(COMMENTS_MESSAGE)).status == 204
+            assert vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .Inbound { id } => Mailboxes.deliver(id)?,
+                    .MailboxSweep => Mailboxes.sweep()?,
+                    _ => {},
+                }
+            }?
+            std.sys.Clock.Test.advance(std.time.seconds(86_401))
+            let _ = vein.job.enqueue(Jobs.MailboxSweep)?
+            assert vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .Inbound { id } => Mailboxes.deliver(id)?,
+                    .MailboxSweep => Mailboxes.sweep()?,
+                    _ => {},
+                }
+            }?
+            assert sql"SELECT id FROM vein_inbound_messages".query_as<MessageId>()?.is_empty()
+        }
+    }
+}

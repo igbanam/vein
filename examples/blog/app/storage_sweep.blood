@@ -1,0 +1,134 @@
+// The nightly clean-up of stored files (design 10.3), written by `vein new`: the `StorageSweep` job
+// (`storage_sweep` in config/recurring.toml, after the mail's sweep) removes each stored file
+// nothing is attached to once it is older than the grace period (`storage.sweep_grace_hours`, 24
+// unless set, at least 2), then the temporary files a crashed write left under storage/.
+namespace blog
+
+/// How many stored files one call of `vein.storage.sweep_unattached` looks at.
+priv const SWEEP_BATCH: u64 = 500
+
+/// The most calls one night makes, so at most 10,000 stored files are looked at a night, from
+/// the lowest id; the record says `more=true` when some were left for the next night, which
+/// starts again from the first (no place is kept between nights). An app holding more than
+/// 10,000 files by its own references to `vein_blobs` (not through attachments: those are never
+/// candidates), counted `kept`, and older than its orphans reaches no orphan until it raises
+/// this constant or attaches those files through `vein.storage`; the night's record shows it:
+/// `kept` near `examined`, and `more=true`.
+priv const MOST_SWEEP_ROUNDS: u64 = 20
+
+/// Where the app keeps its stored files (`vein.storage.Blobs.Disk`, as in serve_site).
+priv const STORAGE_ROOT: str = "storage"
+
+/// The worker's side of the clean-up: `jobs work` runs `Jobs.StorageSweep` through it.
+pub service StorageSweeps {
+    /// Removes the stored files nothing is attached to that are older than the grace period, then
+    /// the temporary files a crashed write left, and logs the counts. It never fails: a failure is
+    /// logged, and the next night is the retry (a removal may hold the database's write lock, so
+    /// it is never tried again at once).
+    fn sweep()
+}
+
+/// `StorageSweeps` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens the
+/// app's database (`database`, the `database` setting) and its stored files itself, and keeps a
+/// file for `grace` after its upload.
+pub layer StorageSweeps.Live(database: str, grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log } {
+    fn sweep() {
+        storage_sweep_in(database, grace)
+    }
+}
+
+/// Runs the clean-up over the database `database` and the app's stored files; a database that
+/// cannot be opened is logged.
+priv fn storage_sweep_in(database: str, grace: std.time.Duration) needs { HostServices, std.Log } {
+    // The app's stored files: an app that moves them to another store changes it here and in
+    // serve_site, and leaves the temporary files' sweep out of sweep_storage.
+    let done = try {
+        provide { sql.sqlite.Open(database, .{}), vein.storage.Blobs.Disk(STORAGE_ROOT) } { sweep_storage(grace, STORAGE_ROOT, SWEEP_BATCH, MOST_SWEEP_ROUNDS) }
+    }
+    if done is .Err(_) {
+        std.Log.log(.Warn, "blog.storage", "the clean-up of stored files could not open the database", [.Str("op", "sweep"), .Str("error", "database")])
+    }
+}
+
+/// One night's clean-up on the database and the store provided, outside any transaction (each
+/// file goes in a transaction of its own, with its bytes): the files nothing is attached to,
+/// older than `grace`, looked at `batch` at a time for at most `rounds` calls, each call going on
+/// after the last file the one before looked at; then the temporary files under `root` older
+/// than `grace`. Each step is logged on its own, and a step that fails does not stop the next.
+pub fn sweep_storage(grace: std.time.Duration, root: str, batch: u64, rounds: u64)
+    needs { sql.Db, vein.storage.Blobs, std.sys.Fs, std.sys.Clock, std.Log }
+{
+    let walked = walk_unattached(grace, batch, rounds)
+    if walked.error is .Some(kind) {
+        std.Log.log(.Warn, "blog.storage", "the clean-up of stored files stopped", [.Str("op", "sweep_unattached"), .Str("error", kind)])
+    }
+    let w = walked.swept
+    let level: std.log.Level = if w.failed > 0 || walked.error is .Some(_) { .Warn } else { .Info }
+    std.Log.log(level, "blog.storage", "swept", [
+        .Str("op", "sweep_unattached"), .Uint("removed", w.removed), .Uint("kept", w.kept),
+        .Uint("failed", w.failed), .Uint("examined", w.examined), .Uint("rounds", walked.rounds),
+        .Bool("more", walked.more),
+    ])
+    let tmp = vein.storage.sweep_disk_tmp(root, grace)
+    let tmp_level: std.log.Level = if tmp.failed > 0 { .Warn } else { .Info }
+    std.Log.log(tmp_level, "blog.storage", "swept", [.Str("op", "sweep_disk_tmp"), .Uint("removed", tmp.removed), .Uint("kept", tmp.kept), .Uint("failed", tmp.failed), .Uint("examined", tmp.examined)])
+}
+
+/// What one night's walk over the stored files did: the sums of its calls, how many calls it
+/// made, whether it stopped at `rounds` with files left to look at, and the kind of the failure
+/// that ended it, if one did.
+priv struct Walked {
+    priv swept: vein.storage.Swept
+    priv rounds: u64
+    priv more: bool
+    priv error: Option<str>
+}
+
+/// Calls `vein.storage.sweep_unattached(grace, batch, after)` from `after = 0`, again with
+/// `after` the last file looked at while a call looked at a whole `batch`, for at most `rounds`
+/// calls. A call that stopped on three failures in a row looked at fewer than `batch`, so it ends
+/// the walk, with `more` true (its failed count is at least three: later files were never looked
+/// at); a call that fails ends it too. Nothing is tried again at once. Each night starts again
+/// at `after = 0`, so files held past the grace at the lowest ids are looked at every night
+/// before any after them (`MOST_SWEEP_ROUNDS`).
+priv fn walk_unattached(grace: std.time.Duration, batch: u64, rounds: u64) -> Walked
+    needs { sql.Db, vein.storage.Blobs, std.sys.Clock }
+{
+    let total = vein.storage.Swept { removed: 0, kept: 0, failed: 0, last: 0, examined: 0 }
+    let after: i64 = 0
+    let made: u64 = 0
+    while made < rounds {
+        let swept = match try vein.storage.sweep_unattached(grace, batch, after) {
+            .Ok(s) => s,
+            .Err(e) => return Walked { swept: total, rounds: made, more: false, error: .Some(storage_failure(e)) },
+        }
+        made += 1
+        total = vein.storage.Swept {
+            removed: total.removed.saturating_add(swept.removed),
+            kept: total.kept.saturating_add(swept.kept),
+            failed: total.failed.saturating_add(swept.failed),
+            last: swept.last,
+            examined: total.examined.saturating_add(swept.examined),
+        }
+        if swept.examined < batch {
+            // Fewer than a batch: the end of the candidates, or a stop on three failures in a row.
+            return Walked { swept: total, rounds: made, more: swept.failed >= 3, error: .None }
+        }
+        after = swept.last
+    }
+    Walked { swept: total, rounds: made, more: true, error: .None }
+}
+
+/// The kind of a storage failure, for the log: never a key or a file name.
+priv fn storage_failure(e: vein.storage.Error) -> str {
+    match e {
+        .NotFound => "not_found",
+        .Io => "io",
+        .TooLarge => "too_large",
+        .Integrity => "integrity",
+        .Unavailable { .. } => "unavailable",
+        .Timeout => "timeout",
+        .Database(_) => "database",
+        .Signature(_) => "signature",
+    }
+}

@@ -4,22 +4,36 @@ namespace vein.gen
 /// (`deploy_files`) and the master key and credentials, which the `vein` tool writes.
 priv fn config_area_files(app: str, database: Database) -> Vec<File> {
     [
-        File { path: "config/app.toml", contents: app_toml_text(app, database, "") },
+        File { path: "config/app.toml", contents: app_toml_text(app, database, "", FULL_RETENTION_BLOCK, FULL_SESSION_COOKIE) },
         File { path: "config/locales/en.yaml", contents: EN_YAML_TEXT },
         File { path: "config/importmap.toml", contents: IMPORTMAP_TEXT },
-        File { path: "config/recurring.toml", contents: with_app_name(RECURRING_TEXT, app) },
+        File { path: "config/recurring.toml", contents: with_app_name("$RECURRING_TEXT$STORAGE_SWEEP_TASK$RECURRING_ANCHOR", app) },
         File { path: "config/ci.toml", contents: CI_TEXT },
     ]
 }
 
-/// `config/app.toml` of the app `app` on `database`, with `api` (the settings only an API-only
-/// app has; empty for a full app) at the end of `[default]`.
-priv fn app_toml_text(app: str, database: Database, api: str) -> str {
+/// `config/app.toml` of the app `app` on `database`, with `retention` (the commented retention
+/// block, `FULL_RETENTION_BLOCK` or `API_RETENTION_BLOCK`) after the database setting and `api`
+/// (the settings only an API-only app has; empty for a full app) at the end of `[default]`, and
+/// `session_cookie` (`FULL_SESSION_COOKIE`, or empty for an app with no session) in
+/// `[production]`.
+priv fn app_toml_text(app: str, database: Database, api: str, retention: str, session_cookie: str) -> str {
     let toml = fill_line(APP_TOML_TEXT, "__DB_DEFAULT__", db_default_setting(database))
+    toml = fill_line(toml, "__RETENTION__", retention)
     toml = fill_line(toml, "__API_DEFAULT__", api)
     toml = fill_line(toml, "__DB_TEST__", db_test_setting(database))
+    toml = fill_line(toml, "__SESSION_COOKIE__", session_cookie)
     with_app_name(toml, app)
 }
+
+/// The session cookie's name in a full app's `[production]` (ruling L-host-cookie): the
+/// `__Host-` prefix makes a browser keep it only when it is set by this host over HTTPS with
+/// `Path=/` and no `Domain`, as `vein.web` writes it under `web.force_tls`. Development and test
+/// keep `_session`: they run over plain HTTP, where a browser drops a `__Host-` cookie.
+priv const FULL_SESSION_COOKIE: str = r#"# The session cookie. The __Host- prefix makes a browser keep it only from this host over
+# HTTPS, so a sibling subdomain cannot plant a session. Renaming it signs every user out once.
+# Keep web.force_tls on with it: a browser drops a __Host- cookie sent over plain HTTP.
+web.session_cookie = "__Host-__APP___session""#
 
 /// The database setting of `[default]`.
 priv fn db_default_setting(database: Database) -> str {
@@ -40,17 +54,19 @@ priv fn db_test_setting(database: Database) -> str {
 priv const APP_TOML_TEXT: str = r#"# __APP__ settings. `[default]` applies everywhere; the section named by VEIN_ENV (development when
 # it is unset) is laid over it. A variable __PREFIX__<KEY> wins over both, with `__` for each dot
 # (__PREFIX__SERVER__PORT=4000), and config/credentials.enc wins over everything. Keep secrets in
-# the credentials, never here. Lists merge item by item, so set each list in one section only.
+# the credentials, never here. A list set in a later layer replaces the earlier list whole.
 
 [default]
 server.addr = "127.0.0.1"
 server.port = 3000
 server.workers = 1
 __DB_DEFAULT__
+__RETENTION__
 __API_DEFAULT__
 
 [development]
 # The Host values the app answers; a request for any other host is refused.
+# An empty list accepts every host (serve warns of it when bound beyond loopback).
 web.hosts = ["localhost", "127.0.0.1"]
 web.diagnostics = true
 # How long a stopping server finishes open requests, in milliseconds. Short here: a browser's
@@ -76,6 +92,7 @@ web.force_tls = true
 # the container itself. With none listed no request can show it came over TLS, and
 # web.force_tls redirects every one but /up.
 web.trusted_proxies = ["172.16.0.0/12"]
+__SESSION_COOKIE__
 # Mail goes out through SMTP. The password goes in the credentials as mail.smtp.password, never
 # here; until mail.smtp.host is set each delivery fails and is logged.
 # mail.smtp.host = "smtp.example.com"
@@ -83,6 +100,29 @@ web.trusted_proxies = ["172.16.0.0/12"]
 # mail.smtp.implicit_tls = false
 # mail.smtp.username = "__APP__"
 "#
+
+/// The commented retention block of a full app's `config/app.toml` (WP-43a-wire): each setting at
+/// its default, read into its package's configuration by `main.blood` (`mailbox.retention_days`
+/// by `app/mailboxes.blood`, once `vein generate mailbox` has run).
+priv const FULL_RETENTION_BLOCK: str = r#"# How long data is kept, each line at its default. A value out of its range stops the app at
+# start, naming the key.
+# A stored file nothing is attached to, after its upload (nightly; 2 to 87600 hours):
+# storage.sweep_grace_hours = 24
+# A live update, for a page that reconnects (1 to 87600 hours):
+# cable.retention_hours = 24
+# A failed job, and the record of each recurring job pushed (`jobs schedule`; 1 to 3650 days):
+# jobs.failed_retention_days = 30
+# jobs.runs_retention_days = 7
+# A settled inbound message, once `vein generate mailbox` has run (at most 3650 days; one that
+# is not a whole number is read as 30, with a warning at start):
+# mailbox.retention_days = 30"#
+
+/// The commented retention block of an API-only app's `config/app.toml`: the jobs' settings.
+priv const API_RETENTION_BLOCK: str = r#"# How long data is kept, each line at its default. A value out of its range stops the app at
+# start, naming the key.
+# A failed job, and the record of each recurring job pushed (`jobs schedule`; 1 to 3650 days):
+# jobs.failed_retention_days = 30
+# jobs.runs_retention_days = 7"#
 
 priv const EN_YAML_TEXT: str = r#"# English texts, read with vein.i18n.t("key"). Add a file per language (fr.yaml, ...).
 en:
@@ -104,6 +144,7 @@ application = "application.js"
 # channels vein generate channel writes under assets/channels/ import.
 "vein/cable" = "vein/cable.js"
 "channels/consumer" = "channels/consumer.js"
+# vein:pins
 "#
 
 priv const RECURRING_TEXT: str = r#"# Recurring jobs (design 9.10), pushed by `__APP__ jobs schedule` when their cron time comes
@@ -115,6 +156,23 @@ priv const RECURRING_TEXT: str = r#"# Recurring jobs (design 9.10), pushed by `_
 # cron = "0 3 * * *"
 # job = "Ping"
 "#
+
+/// A full app's nightly clean-up of stored files (WP-43a-wire): at 04:00 UTC, after the mail's
+/// sweep at 03:30 (`vein generate mailbox`), whose purges it backs up.
+priv const STORAGE_SWEEP_TASK: str = r#"
+# The nightly clean-up of stored files nothing is attached to (app/storage_sweep.blood). It runs
+# after the mail's sweep (03:30), which may leave files for it.
+[[task]]
+name = "storage_sweep"
+cron = "0 4 * * *"
+job = "StorageSweep"
+
+"#
+
+/// The last line of `config/recurring.toml` (ruling L-recurring-anchor; an API-only app's too
+/// from WP-43a-wire): a generator that adds a recurring task (`vein generate mailbox`'s nightly
+/// sweep, `vein generate authentication`'s session trim) inserts it above.
+priv const RECURRING_ANCHOR: str = "# vein:recurring\n"
 
 priv const CI_TEXT: str = r#"# The steps `vein ci` runs, in order, stopping at the first that fails. Each `run` is the program
 # and its arguments, one string each (no shell reads them).

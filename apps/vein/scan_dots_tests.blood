@@ -1,0 +1,122 @@
+namespace veincli
+
+// The markup scan reads code normalised (ruling L-scan-dots; findings B-2 and A-7): white space
+// round a `.` and before a `(` does not hide a minting path, nor does a path split before a `.`
+// over two lines (comment lines between skipped), in a `.blood` file or a template code tag.
+
+/// Every form of A-7's table (pass 2) and B-2's split line, each with the text the scan must
+/// name at the form's first line.
+priv fn spread_rows() -> Vec<(str, str)> {
+    [
+        ("let i = html\n    .begin(0, 9)", "html.begin"),
+        ("let i = html . begin(0, 9)", "html.begin"),
+        ("let i = vein.html . begin(0, 9)", "vein.html.begin("),
+        ("i . lit(\"<script>\")", ".lit("),
+        ("i .lit (\"<script>\")", ".lit("),
+        ("let h = html\n    .build { mut b => b . open(\"script\", []) }", "html.build"),
+        ("let h = html . build { mut b => b.text(x) }", "html.build"),
+        ("let i = html . strict . begin(0, 9)", "html.strict"),
+        ("fn f(mut b: html\n    .Interpolator) {}", "html.Interpolator"),
+        ("fn f(mut b: html\n    .Buffer) {}", "html.Buffer"),
+        ("fn f(mut t: html\n    .Tag) {}", "html.Tag"),
+        ("impl html . Render  for EvR {", "impl html.Render"),
+        ("impl Render\tfor EvR {", "Render for"),
+        ("vein.html.Builder . lit(mut b, s)", "Builder.lit"),
+        ("let i = html\n    // the gate, they say\n\n    .begin(0, 9)", "html.begin"),
+        ("let i = vein.html\n    .begin(0, 9)", "vein.html.begin("),
+        // Split after the dot (security review 2).
+        ("let i = html.\n    begin(0, 9)", "html.begin"),
+        ("let i = vein.html.\n    begin(0, 9)", "vein.html.begin("),
+        ("let h = html.\n    // the gate, they say\n    build { mut b => b.text(x) }", "html.build"),
+        // A trailing comment before the continuation.
+        ("let i = html // a note\n    .begin(0, 9)", "html.begin"),
+    ]
+}
+
+/// The rows of `spread_rows` whose file the scan judges otherwise than one finding naming the
+/// row's text at line 2 (the line after `namespace blog`), as `form => findings`.
+priv fn misjudged_spread() -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    for row in spread_rows() {
+        put("/app/app/helpers.blood", "namespace blog\n${row.0}\n")?
+        let want = ["app/helpers.blood:2: calls `${row.1}`; only generated views (gen/) may write literal markup (ruling P61)"]
+        let got = markup_scan("/app")?.findings
+        if got != want { out.push("${row.0} => ${std.text.join(got, " | ")}") }
+    }
+    out
+}
+
+test "every spread or split minting path is named at its first line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        assert misjudged_spread()? == []
+    }
+}
+
+test "the unspread minting texts are still named as before" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\nlet i = html.begin(0, 9)\n")?
+        assert markup_scan("/app")?.findings == ["app/helpers.blood:2: calls `html.begin`; only generated views (gen/) may write literal markup (ruling P61)"]
+    }
+}
+
+test "a split minting path in a template code tag is named at its first line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/views/posts/raw.html.vein", "<%@ params(x: str) %>\n<% let i = html\n    .begin(0, 9) %>\n<p><%= x %></p>\n")?
+        assert markup_scan("/app")?.findings == ["app/views/posts/raw.html.vein:2: calls `html.begin`; only generated views (gen/) may write literal markup (ruling P61)"]
+    }
+}
+
+test "a spread minting path in a template hole is named" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/views/posts/raw.html.vein", "<%@ params(x: str) %>\n<p><%= html . Html . raw_trusted(x) %></p>\n")?
+        assert markup_scan("/app")?.findings == ["app/views/posts/raw.html.vein:2: calls `raw_trusted`; only generated views (gen/) may write literal markup (ruling P61)"]
+    }
+}
+
+test "a reasoned trusted marker on the continuation line lets the joined line through" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\nlet i = html\n    .begin(0, 9) // vein:trusted built from constants\n")?
+        assert markup_scan("/app")?.trusted == ["app/helpers.blood:2: built from constants"]
+    }
+}
+
+test "a spread call of the gate is not a finding" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\nlet h = html . Html . empty()\nlet t = x\n    .trim()\n")?
+        assert markup_scan("/app")?.findings == []
+    }
+}
+
+test "normalising drops the space round a dot and before a parenthesis" {
+    assert normalised("  html . begin  (0,  9)  ") == "html.begin(0, 9)"
+}
+
+test "a // inside a string is not a comment, so the call after it is read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\nlet i = f(\"a // b\", html.begin(0, 9))\n")?
+        assert markup_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "a trusted marker covers only the physical line that holds the minting text" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        anchored_app()?
+        put("/app/app/helpers.blood", "namespace blog\nlet i = f(x) // vein:trusted nothing minted here\n    .and(html.begin(0, 9))\n")?
+        assert markup_scan("/app")?.findings.len() == 1
+    }
+}
+
+test "normalising drops the space before a colon" {
+    assert normalised("html : .Some(raw)") == "html:.Some(raw)"
+}
+
+test "normalising turns a tab into one space" {
+    assert normalised("impl Render\t\tfor X") == "impl Render for X"
+}

@@ -1,7 +1,8 @@
 namespace blog
 
-// The live index and the cover, written by hand (Task 17, ruling W3-23): `Post.create` stores the
-// post, links its cover and broadcasts it to the index's `"posts"` stream in one transaction.
+// The live index and the cover, written by hand (ruling W3-23): `Post.create` stores the
+// post and its rich-text body (the cover embedded in it) and broadcasts it to the
+// index's `"posts"` stream in one transaction.
 
 /// How many broadcasts the `"posts"` stream holds.
 priv fn broadcasts_on_posts() -> u64 needs { sql.Db } fails { vein.cable.Error } {
@@ -55,83 +56,145 @@ priv fn tiny_png() -> Vec<u8> {
 /// A draft too large to broadcast: its title alone is over the cable's 64 KiB message limit (and
 /// over `MOST_TITLE_BYTES`, so `Post.create` refuses it before its transaction).
 priv fn unsendable_draft() -> PostDraft {
-    PostDraft { title: "x".repeat(70_000), body: "Body text" }
+    PostDraft { title: "x".repeat(70_000) }
 }
 
 /// `Post.create`'s transaction without the check before it: the one way left to make its
 /// broadcast fail, so the rollback stays pinned.
-priv fn create_unchecked(draft: PostDraft, cover: Option<vein.storage.Blob>) needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
-    let _ = sql.tx_write { mut t =>
-        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), cover.clone())? }
-    }?
+priv fn create_unchecked(draft: PostDraft, cover: Option<vein.storage.Blob>) -> Post
+    needs { sql.Db, std.sys.Clock, std.Log, vein.storage.Blobs, vein.crypto.Keys }
+    fails { vein.record.Error }
+{
+    let markup = with_cover("<p>Body text</p>", cover)
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), markup)? }
+    } catch {
+        vein.record.Error.Invalid(errors) => fail .Invalid(errors),
+        vein.record.Error.NotFound => fail .NotFound,
+        vein.record.Error.Stale => fail .Stale,
+        vein.record.Error.Irreversible { version } => fail .Irreversible { version },
+        vein.record.Error.SchemaMismatch { table, detail } => fail .SchemaMismatch { table, detail },
+        vein.record.Error.Database(e) => fail .Database(e),
+        e => fail .Database(e),
+    }
+}
+
+/// The rich text `body` of `post` as it is stored; empty when there is none.
+priv fn stored_body(post: Post) -> str needs { sql.Db } fails { vein.richtext.Error } {
+    if Post.body(post)? is .Some(c) { c.body.clone() } else { "" }
+}
+
+/// The body every test post is written with.
+priv fn some_text() -> PostText {
+    PostText { body: "<p>Body text</p>" }
 }
 
 test "creating a post leaves one vein_cable_messages row" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        let _ = Post.create(PostDraft { title: "Hello" }, some_text())?
         assert broadcasts_on_posts()? == 1
     }
 }
 
 test "the broadcast prepends the new post to the posts list" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        let _ = Post.create(PostDraft { title: "Hello" }, some_text())?
         assert first_broadcast()?.starts_with("<turbo-stream action=\"prepend\" target=\"posts\"><template><li id=\"post_1\">")
     }
 }
 
 test "an invalid post broadcasts nothing" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = try Post.create(PostDraft { title: "", body: "Body text" })
+        let _ = try Post.create(PostDraft { title: "" }, some_text())
         assert broadcasts_on_posts()? == 0
     }
 }
 
 test "a title over 10,000 bytes is refused as invalid" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        assert (try Post.create(PostDraft { title: "x".repeat(10_001), body: "Body text" })) is .Err(.Invalid(_))
+        assert (try Post.create(PostDraft { title: "x".repeat(10_001) }, some_text())) is .Err(.Invalid(_))
     }
 }
 
 test "a title of 10,000 double quotes is stored and broadcast" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = Post.create(PostDraft { title: "\"".repeat(10_000), body: "Body text" })?
+        let _ = Post.create(PostDraft { title: "\"".repeat(10_000) }, some_text())?
         assert broadcasts_on_posts()? == 1
     }
 }
 
 test "a title of 10,000 ampersands is stored and broadcast" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let _ = Post.create(PostDraft { title: "&".repeat(10_000), body: "Body text" })?
+        let _ = Post.create(PostDraft { title: "&".repeat(10_000) }, some_text())?
         assert broadcasts_on_posts()? == 1
     }
 }
 
 test "a patch to a title over 10,000 bytes is refused as invalid" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let post = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
         assert (try Post.patch(post, PostPatch { title: .Set("x".repeat(10_001)) })) is .Err(.Invalid(_))
     }
 }
 
 test "a post whose broadcast cannot be sent is refused" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
         assert (try create_unchecked(unsendable_draft(), .None)).is_err()
     }
 }
 
 test "a post whose broadcast cannot be sent is not stored" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
         let _ = try create_unchecked(unsendable_draft(), .None)
+        assert Post.all().count()? == 0
+    }
+}
+
+test "a post whose broadcast cannot be sent keeps no body" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = try create_unchecked(unsendable_draft(), .None)
+        assert vein.richtext.read("posts", 1, "body")?.is_none()
+    }
+}
+
+test "a post's body is kept as its rich text" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, PostText { body: "<p>Body <strong>text</strong></p>" })?
+        assert stored_body(post)? == "<p>Body <strong>text</strong></p>"
+    }
+}
+
+test "a post's body is sanitised when it is stored" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, PostText { body: "<p>Hi</p><script>alert(1)</script>" })?
+        assert !stored_body(post)?.contains("<script")
+    }
+}
+
+test "a post's body over the rich text's limits is invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let deep = "<div>".repeat(300)
+        assert (try Post.create(PostDraft { title: "Hello" }, PostText { body: deep })) is .Err(.Invalid(_))
+    }
+}
+
+test "a post whose body is refused is not stored" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = try Post.create(PostDraft { title: "Hello" }, PostText { body: "<div>".repeat(300) })
         assert Post.all().count()? == 0
     }
 }
@@ -140,25 +203,53 @@ test "a post created with a cover has that cover" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
         let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
-        let post = Post.create(PostDraft { title: "Hello", body: "Body text" }, .Some(blob.clone()))?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(blob.clone()))?
         assert Post.cover(post)? == .Some(blob)
     }
 }
 
-test "a post created without a cover has none" {
-    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory } {
+test "a post created with a cover embeds it in its body" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
-        let post = Post.create(PostDraft { title: "Hello", body: "Body text" })?
+        let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(blob))?
+        assert stored_body(post)?.starts_with("<vein-embed ref=")
+    }
+}
+
+test "a post created with a cover links it to its body, not to the post" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(blob))?
+        assert vein.storage.attached(COVER_RECORD, post.id, COVER_NAME)?.len() == 0
+    }
+}
+
+test "a post created without a cover has none" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
         assert Post.cover(post)?.is_none()
     }
 }
 
-test "a post whose broadcast cannot be sent links no cover" {
+test "a cover linked before bodies were rich texts is still the post's cover" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let blob = vein.storage.store("old.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
+        vein.storage.attach(COVER_RECORD, post.id, COVER_NAME, blob)?
+        assert Post.cover(post)? == .Some(blob)
+    }
+}
+
+test "a post whose broadcast cannot be sent keeps no body for its cover" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
         let _ = vein.record.migrate(migrations())?
         let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
         let _ = try create_unchecked(unsendable_draft(), .Some(blob))
-        assert vein.storage.attached(COVER_RECORD, 1, COVER_NAME)?.len() == 0
+        assert vein.richtext.read("posts", 1, "body")?.is_none()
     }
 }
 
@@ -167,8 +258,219 @@ test "a new cover replaces the old one" {
         let _ = vein.record.migrate(migrations())?
         let first = vein.storage.store("one.png", "image/png", tiny_png())?
         let second = vein.storage.store("two.png", "image/png", tiny_png())?
-        let post = Post.create(PostDraft { title: "Hello", body: "Body text" }, .Some(first))?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
         let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second.clone()))?
-        assert vein.storage.attached(COVER_RECORD, saved.id, COVER_NAME)? == [second]
+        assert Post.cover(saved)? == .Some(second)
+    }
+}
+
+/// How many embed elements `body` holds.
+priv fn embeds_in(body: str) -> u64 {
+    body.split("<vein-embed ").len().saturating_sub(1)
+}
+
+// A new cover sent with the body, as the edit form sends them: the body is the stored markup
+// (the textarea shows it, the old cover's element at its head) and the cover the new upload.
+
+test "a new cover sent with the body as the form holds it leaves one figure in the body" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second), .Some(post_text(post)?))?
+        assert embeds_in(stored_body(saved)?) == 1
+    }
+}
+
+test "a new cover sent with the body as the form holds it is the post's cover" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second.clone()), .Some(post_text(post)?))?
+        assert Post.cover(saved)? == .Some(second)
+    }
+}
+
+test "a new cover keeps the body's text after the old figure" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second), .Some(post_text(post)?))?
+        assert stored_body(saved)?.ends_with("<p>Body text</p>")
+    }
+}
+
+test "a new cover stored with no text sent leaves one figure in the body" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second))?
+        assert embeds_in(stored_body(saved)?) == 1
+    }
+}
+
+test "a file embedded later in the body stays when the cover is replaced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let inside = vein.storage.store("inside.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let text = PostText { body: "<p>Body text</p>${vein.richtext.embed_tag(inside)}" }
+        let post = Post.create(PostDraft { title: "Hello" }, text, .Some(first))?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second), .Some(post_text(post)?))?
+        assert embeds_in(stored_body(saved)?) == 2
+    }
+}
+
+// The edges of the head embed's replacement (`without_head_embed`), as `Post.create`'s doc says.
+
+test "a head embed after blanks is taken off, with the blanks around it" {
+    assert without_head_embed("  \n<vein-embed ref=\"a\"></vein-embed>\n<p>x</p>") == "<p>x</p>"
+}
+
+test "an unclosed head embed leaves the markup whole" {
+    assert without_head_embed("<vein-embed ref=\"a\"><p>x</p>") == "<vein-embed ref=\"a\"><p>x</p>"
+}
+
+test "a head embed written in capitals is not taken off" {
+    assert without_head_embed("<VEIN-EMBED ref=\"a\"></VEIN-EMBED><p>x</p>") == "<VEIN-EMBED ref=\"a\"></VEIN-EMBED><p>x</p>"
+}
+
+test "markup with no head embed is kept as it is" {
+    assert without_head_embed("<p>x</p><vein-embed ref=\"a\"></vein-embed>") == "<p>x</p><vein-embed ref=\"a\"></vein-embed>"
+}
+
+test "a body with blanks before its head embed keeps one figure when the cover is replaced" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let first = vein.storage.store("one.png", "image/png", tiny_png())?
+        let second = vein.storage.store("two.png", "image/png", tiny_png())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text(), .Some(first))?
+        let sent = PostText { body: "  \n${post_text(post)?.body}" }
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .Some(second), .Some(sent))?
+        assert embeds_in(stored_body(saved)?) == 1
+    }
+}
+
+test "an embed written by hand at the head of a new post's body is swapped for its cover" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let placed = vein.storage.store("placed.png", "image/png", tiny_png())?
+        let cover = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let text = PostText { body: "${vein.richtext.embed_tag(placed)}<p>Body text</p>" }
+        let post = Post.create(PostDraft { title: "Hello" }, text, .Some(cover))?
+        assert embeds_in(stored_body(post)?) == 1
+    }
+}
+
+test "an unclosed embed at the head of a body stays, and the cover goes before it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let old = vein.storage.store("old.png", "image/png", tiny_png())?
+        let cover = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let text = PostText { body: "<vein-embed ref=\"${vein.richtext.embed_ref(old)}\"><p>Body text</p>" }
+        let post = Post.create(PostDraft { title: "Hello" }, text, .Some(cover))?
+        assert embeds_in(stored_body(post)?) == 2
+    }
+}
+
+test "the cover goes before an unclosed embed at the head of a body" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let old = vein.storage.store("old.png", "image/png", tiny_png())?
+        let cover = vein.storage.store("cover.png", "image/png", tiny_png())?
+        let text = PostText { body: "<vein-embed ref=\"${vein.richtext.embed_ref(old)}\"><p>Body text</p>" }
+        let post = Post.create(PostDraft { title: "Hello" }, text, .Some(cover.clone()))?
+        assert Post.cover(post)? == .Some(cover)
+    }
+}
+
+// A post needs a body (the draft's `presence` rule before the body was a rich text).
+
+test "a post with an empty body is refused as invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        assert (try Post.create(PostDraft { title: "Hello" }, PostText { body: "" })) is .Err(.Invalid(_))
+    }
+}
+
+test "a post with a body of blanks only is refused as invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        assert (try Post.create(PostDraft { title: "Hello" }, PostText { body: "  \n " })) is .Err(.Invalid(_))
+    }
+}
+
+test "a post with an empty body is not stored" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = try Post.create(PostDraft { title: "Hello" }, PostText { body: "" })
+        assert Post.all().count()? == 0
+    }
+}
+
+test "a patch to an empty body is refused as invalid" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
+        assert (try Post.patch(post, PostPatch { title: .Set("Again") }, .None, .Some(PostText { body: "" }))) is .Err(.Invalid(_))
+    }
+}
+
+test "a patch with a text replaces the post's body" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") }, .None, .Some(PostText { body: "<p>New</p>" }))?
+        assert stored_body(saved)? == "<p>New</p>"
+    }
+}
+
+test "a patch without a text keeps the post's body" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
+        let saved = Post.patch(post, PostPatch { title: .Set("Again") })?
+        assert stored_body(saved)? == "<p>Body text</p>"
+    }
+}
+
+test "deleting a post deletes its body" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let post = Post.create(PostDraft { title: "Hello" }, some_text())?
+        Post.destroy(post)?
+        assert vein.richtext.read("posts", 1, "body")?.is_none()
+    }
+}
+
+// The migration that moved bodies into rich text (`move_post_bodies_to_rich_text`): a post
+// stored before it keeps its body, escaped, as one paragraph.
+
+/// Migrates to the posts and users tables only, stores one post with an old body column, then
+/// applies the rest.
+priv fn old_post_moved() -> str needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
+    let all = migrations()
+    let before: Vec<vein.record.Migration> = []
+    for m in all {
+        if m.version < 20261229090000 { before.push(m.clone()) }
+    }
+    let _ = vein.record.migrate(before)?
+    let _ = sql"INSERT INTO posts (title, body, created_at, updated_at) VALUES ('Old', 'a <b> & c', 1, 1)".exec() catch { e => fail .Database(e) }
+    let _ = vein.record.migrate(migrations())?
+    let moved = vein.richtext.read("posts", 1, "body") catch { _ => fail .Database(.Internal) }
+    if moved is .Some(c) { c.body.clone() } else { "" }
+}
+
+test "a body stored before the move is its post's rich text, escaped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert old_post_moved()? == "<p>a &lt;b&gt; &amp; c</p>"
     }
 }

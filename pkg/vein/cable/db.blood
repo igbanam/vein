@@ -5,7 +5,19 @@ namespace vein.cable
 /// Guarantees:
 /// - `publish` is one `INSERT`; the cursor is the row's id, never a time (DS-3). Every 100th
 ///   publish of this layer first deletes up to 500 rows older than 24 hours (by `std.sys.Clock`'s
-///   wall time, used for retention only).
+///   wall time, used for retention only). `PubSub.DbWith(config)` trims by `config.retention`.
+/// - A topic keeps at most its newest 1,000 messages (as `PubSub.Memory` does): every publish,
+///   after its insert, deletes the topic's rows behind its 1,000th newest (one indexed `DELETE`;
+///   ruling L-cable-budget). A failed cap logs `Warn` (`op: "cap"`, `topic`) and the message is
+///   still stored, on SQLite and on PostgreSQL outside a caller's transaction; inside a caller's
+///   PostgreSQL transaction (`sql.InTx`) the failed `DELETE` aborts it, so the caller's commit
+///   fails and the message goes with the rest of its work. So a reader more than 1,000 messages behind on a topic loses the older ones,
+///   and a `Last-Event-ID` catch-up reaches at most the topic's newest 1,000. On PostgreSQL inside
+///   a caller's transaction (`sql.InTx`), the cap's `DELETE` row-locks the topic's oldest rows
+///   until the caller commits: two transactions broadcasting on one topic wait on each other,
+///   and two broadcasting on two topics in opposite orders can deadlock (PostgreSQL fails one).
+///   `vein.cable.pg.PubSub` serialises each topic's publishes with an advisory lock first and is
+///   not affected; it is the layer for PostgreSQL.
 /// - `poll` answers at most 100 messages of the topic after the cursor, in id order, each with its
 ///   id, and the id of the last one (or the cursor it was given); `head` is the topic's highest
 ///   id, or 0.
@@ -20,7 +32,9 @@ namespace vein.cable
 ///
 /// Best-effort: a reader that falls more than 24 hours behind misses the trimmed messages. On
 /// PostgreSQL, concurrent publishers may commit ids out of order, so a reader may skip a message
-/// committed after a higher id it already read; use `vein.cable.pg.PubSub` there. SQLite and
+/// committed after a higher id it already read: reproduced on PostgreSQL 15 and 19 by
+/// `tools/vein-pg` (a message stored in a transaction that committed after a later id was read
+/// was never read). Use `vein.cable.pg.PubSub` there. SQLite and
 /// PostgreSQL are the dialects it speaks; any other `sql.Dialect` gets SQLite's text.
 pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log } {
     let publishes: Shared<Mutex<u64>> = Shared.new_mutex(0)
@@ -43,28 +57,55 @@ pub layer PubSub.Db: PubSub needs { sql.Db, std.sys.Clock, std.Log } {
     }
 }
 
+/// `PubSub.Db` with the cable's configuration (ruling L-cable-config): every 100th publish trims
+/// rows older than `config.retention` instead of 24 hours (a retention below zero is read as
+/// zero). Everything else is `PubSub.Db`'s, guarantees and statements included: the trim's
+/// statement is the same, with another bound value. Retention is housekeeping by wall time; the
+/// cursor stays the row id (DS-3).
+pub layer PubSub.DbWith(config: Config): PubSub needs { sql.Db, std.sys.Clock, std.Log } {
+    let publishes: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn publish(topic: str, payload: [u8]) fails { Error } {
+        check_message(topic, payload)?
+        let count = publishes.with_mutex { n =>
+            n = std.u64.saturating_add(n, 1)
+            n
+        }
+        let _ = store_message(topic, payload, count, config)?
+    }
+
+    fn poll(topic: str, cursor: u64, mut out: Vec<Polled>) -> u64 fails { Error } {
+        read_polled(topic, cursor, mut out)?
+    }
+
+    fn head(topic: str) -> u64 fails { Error } {
+        newest_message_id(topic)?
+    }
+}
+
 /// How often a publish also trims: every 100th (W3-6).
 priv const TRIM_EVERY: u64 = 100
 
 /// The most rows one trim deletes (W3-6).
 priv const TRIM_BATCH: u64 = 500
 
-/// How long a message is kept, in nanoseconds: 24 hours (W3-6).
-priv const RETENTION_NS: i64 = 86_400_000_000_000
-
 /// Stores one message in `vein_cable_messages` and answers its id, the cursor that reads after
 /// it (PF-11: `PubSub.Db`'s store step, shared with `vein.cable.pg.PubSub`). `publishes` is the
 /// caller's running count of publishes, from 1; when it is a multiple of 100 the step first
-/// deletes up to 500 rows older than 24 hours. A payload past 64 KiB or a topic past 512 bytes
-/// fails `TooLarge` and stores nothing; a failed insert fails `Backend`; a failed trim logs `Warn`
-/// on `vein.cable` (`op: "trim"`, `topic`) and the message is still stored.
-pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error } {
+/// deletes up to 500 rows older than `config.retention` (24 hours by default; below zero is read
+/// as zero). After the insert it deletes the topic's rows behind its newest 1,000 (the cap). A
+/// payload past 64 KiB or a topic past 512 bytes fails `TooLarge` and stores nothing; a failed
+/// insert fails `Backend`; a failed trim or cap logs `Warn` on `vein.cable` (`op: "trim"` or
+/// `"cap"`, `topic`) and the message is still stored. Inside a PostgreSQL transaction a failed
+/// statement aborts it, so there a failed cap fails the caller's commit.
+pub fn store_message(topic: str, payload: [u8], publishes: u64, config: Config = Config {}) -> u64 needs { sql.Db, std.sys.Clock, std.Log } fails { Error } {
     check_message(topic, payload)?
     let now = std.sys.Clock.wall().ns
     if publishes > 0 && publishes % TRIM_EVERY == 0 {
         // Retention is housekeeping: a failed trim is logged and the message is still stored
         // (lead ruling 34a-trim); the next 100th publish trims again.
-        let trimmed = try trim_sql(std.i64.saturating_sub(now, RETENTION_NS)).exec()
+        let keep = if config.retention.ns < 0 { 0 } else { config.retention.ns }
+        let trimmed = try trim_sql(std.i64.saturating_sub(now, keep)).exec()
         if trimmed.is_err() {
             std.Log.log(.Warn, "vein.cable", "trim failed", [.Str("op", "trim"), .Str("topic", topic)])
         }
@@ -72,6 +113,11 @@ pub fn store_message(topic: str, payload: [u8], publishes: u64) -> u64 needs { s
     let row: IdRow = match try insert_sql(topic, payload, now).returning_one<IdRow>() {
         .Ok(r) => r,
         .Err(_) => fail .Backend,
+    }
+    // The count cap (ruling L-cable-budget): the topic keeps its newest 1,000 messages, whatever
+    // their age. Housekeeping like the trim: a failure is logged and the message stays stored.
+    if (try cap_sql(topic).exec()).is_err() {
+        std.Log.log(.Warn, "vein.cable", "cap failed", [.Str("op", "cap"), .Str("topic", topic)])
     }
     id_cursor(row.id)
 }
@@ -153,6 +199,13 @@ priv fn insert_sql(topic: str, payload: [u8], now: i64) -> sql.Query {
 priv fn trim_sql(cutoff: i64) -> sql.Query {
     let batch = TRIM_BATCH.to_i64()
     sql"DELETE FROM vein_cable_messages WHERE id IN (SELECT id FROM vein_cable_messages WHERE created_at < $cutoff ORDER BY id LIMIT $batch)"
+}
+
+/// Deletes every row of `topic` but its newest `KEPT_PER_TOPIC` (1,000); with fewer the subquery
+/// is `NULL` and nothing goes. One walk of the `(topic, id)` index, at most 1,001 entries.
+priv fn cap_sql(topic: str) -> sql.Query {
+    let kept = KEPT_PER_TOPIC.to_i64()
+    sql"DELETE FROM vein_cable_messages WHERE topic = $topic AND id <= (SELECT id FROM vein_cable_messages WHERE topic = $topic ORDER BY id DESC LIMIT 1 OFFSET $kept)"
 }
 
 priv fn poll_sql(topic: str, after: i64) -> sql.Query {

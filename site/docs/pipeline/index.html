@@ -121,7 +121,7 @@
 
 <h2 id="the-code">The code</h2>
 <p>This is <code>Site.Web</code> in a new app after <code>vein generate scaffold Post title:str body:str</code>, in full:</p>
-<figure class="code-block"><figcaption>app/site.blood</figcaption><pre data-copy><code data-lang="blood">pub layer Site.Web(config: vein.web.Config): http.App
+<figure class="code-block"><figcaption>app/site.blood</figcaption><pre data-copy data-sample="generated:scaffold:app/site.blood"><code data-lang="blood">pub layer Site.Web(config: vein.web.Config): http.App
     needs {
         vein.crypto.Keys, vein.web.SessionStore, vein.assets.Manifest, vein.cache.Store,
         sql.Db, vein.i18n.Catalog, vein.storage.Files, std.sys.Clock, std.sys.Random, std.sys.Fs,
@@ -160,22 +160,22 @@
         vein.web.finish(move visit, move reply, config)
     }
 }</code></pre></figure>
-<p><code>Site.Web</code> keeps its own compiled router for the <code>Site</code> table, so it can run the steps before routing first. <code>Visit.open_within</code> is <code>Visit.open</code> with a body limit of its own for one route: the direct-upload route may carry 100 MiB, and every other request keeps the 8 MiB limit of forms and parameters.</p>
+<p><code>Site.Web</code> keeps its own compiled router for the <code>Site</code> table, so it can run the steps before routing first. <code>Visit.open_within</code> is <code>Visit.open</code> with a body limit of its own for one route: the direct-upload route may carry 100 MiB; every other request is refused past the smaller of its route's limit (the server's 1 MiB unless the route's policy raises it) and the 8 MiB limit of forms and parameters.</p>
+<p>An API-only app calls <code>vein.web.before_routing_without_assets</code> instead: the same steps in the same order, with no digested assets, so a path under <code>/assets/</code> is a public file like any other.</p>
 
 <h2 id="the-root">The process root</h2>
 <p>A live-update stream and a WebSocket stay open long after a request would have finished, so they cannot be answered by a function that returns a response. <code>Site.Root</code>, the outermost layer of a full app, takes every request first:</p>
-<figure class="code-block"><figcaption>app/site.blood (Site.Root)</figcaption><pre data-copy><code data-lang="blood">fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -&gt; http.Outcome {
+<figure class="code-block"><figcaption>app/site.blood (Site.Root)</figcaption><pre data-copy data-sample="generated:new:app/site.blood"><code data-lang="blood">fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -&gt; http.Outcome {
     if vein.web.guard(req, config) is .Some(refusal) { return http.Outcome.Reply(vein.web.finish_early(req, refusal, config)) }
-    if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return answer }
-    if vein.cable.answer(meta, req) is .Some(stream) { return stream }
+    if vein.cable.upgrade(meta, req, SOCKET_ORIGINS) is .Some(answer) { return root_outcome(req, answer, config) }
+    if vein.cable.answer(meta, req) is .Some(stream) { return root_outcome(req, stream, config) }
     http.Outcome.Reply(http.App.handle(mut req))
 }</code></pre></figure>
 <ul>
   <li><strong>The host check and the HTTPS redirect come first, for every route.</strong> <code>vein.web.guard</code> is those two steps alone, so the cable's stream and socket obey <code>web.hosts</code> and <code>web.force_tls</code> exactly as a page does.</li>
   <li>A WebSocket upgrade is answered next (the origin, the handshake and the identity token are checked there), then a live-update stream, then everything else goes to <code>Site.Web</code>.</li>
-  <li>Before a body is read, the root refuses a direct upload whose token does not verify (404) or whose announced length is not the one the token allows (422), and takes at most four upload bodies at once per process (a fifth is answered 503 with <code>Retry-After: 1</code>).</li>
-  <li>The root's own replies get the same <code>nosniff</code>, referrer and frame headers as a page.</li>
-  <li><strong>The root's own replies write no request log line.</strong> Only a request the guard refuses is logged. A request that reaches <code>Site.Web</code> is logged as before.</li>
+  <li>Before a body is read, the root refuses a direct upload whose token does not verify (404) or whose announced length is not the one the token allows (422), answers 411 to one that announces no length at all (a chunked <code>PUT</code>), and takes at most four upload bodies at once per process (a fifth is answered 503 with <code>Retry-After: 1</code>). An upload holds its slot for at most twice the server's idle time, two minutes by default.</li>
+  <li>The root's own replies go through <code>vein.web.finish_early</code>, as an early reply of the site does: the same <code>nosniff</code>, referrer and frame headers as a page, an <code>X-Request-Id</code>, and one request log record each, with the upload's token, the stream's signed name and the socket's identity token masked. An accepted stream or socket gets the three headers and writes no record. An app with a mailbox wraps this layer in one more, <code>MailRelay</code>, whose answers are finished the same way.</li>
 </ul>
 <p><code>Site.Tick</code>, the third layer in the file, runs every 100 ms: it moves new broadcasts to the open streams and serves the sockets. <a href="../live-updates/">Live updates</a> and <a href="../channels/">Channels</a> cover what travels over them. An API-only app has neither layer.</p>
 
@@ -187,13 +187,13 @@
 <p>An action passes the result of its <code>try { ... }</code> block to <code>vein.web.record.reply</code>. On failure it logs the error with the request id and answers <code>NotFound</code> with 404, <code>Invalid</code> with 422, <code>Stale</code> with 409 and anything else with 500. With diagnostics on, as in development, the answer is a page showing the error value, the route and the request. Otherwise the app's static page is used.</p>
 
 <h2 id="proxies">Proxies and client addresses</h2>
-<p>Blood's server gives an app no peer address. With <code>web.trusted_proxies</code> empty, Vein ignores forwarded headers: the client address is empty and the scheme is <code>http</code>. With it set, <code>X-Forwarded-For</code> is read right to left, skipping trusted entries, and <code>X-Forwarded-Proto</code> is believed.</p>
+<p>Blood's server gives an app no peer address. With <code>web.trusted_proxies</code> empty, Vein ignores forwarded headers: the client address is empty and the scheme is <code>http</code>. With it set, every <code>X-Forwarded-For</code> line is read, in order, as one list, right to left, skipping trusted entries, and the scheme is the last value of the last <code>X-Forwarded-Proto</code> line. More than 4,096 bytes of either together count as no address and plain <code>http</code>.</p>
 <ul>
   <li><strong>The list is not matched against the connection.</strong> The app cannot see who connected, so with any entry in the list it believes <code>X-Forwarded-For</code> and <code>X-Forwarded-Proto</code> from every peer that reaches it. The app's port must be reachable only through the proxy: publish no port of the container itself. <code>serve</code> logs a warning at start when the list is set and the address is not loopback.</li>
-  <li><strong>An entry is compared as exact text,</strong> and only with the entries of <code>X-Forwarded-For</code>: an entry of that header equal to one in the list is skipped as a proxy. A range such as <code>172.16.0.0/12</code> therefore matches nothing; what it does is turn the trust on. Planned (wave 4): matching the list, ranges included, against the peer.</li>
+  <li><strong>An entry is compared as exact text,</strong> and only with the entries of <code>X-Forwarded-For</code>: an entry of that header equal to one in the list is skipped as a proxy. A range such as <code>172.16.0.0/12</code> therefore matches nothing; what it does is turn the trust on. Matching the list, ranges included, against the peer is Later, waiting on Blood.</li>
   <li>With <code>web.force_tls</code> on and no trusted proxy, no request can show that it came over TLS, so every request but the health probe is redirected; <code>serve</code> warns about that at start too.</li>
   <li>Rate limits count by client address. With no trusted proxy the address is empty, so every client shares one counter per limit. Behind kamal-proxy the address is the rightmost <code>X-Forwarded-For</code> entry, which that proxy appends; a CDN in front of it makes the clients behind one of its edges share a counter.</li>
-  <li>A new app's <code>[production]</code> section sets <code>web.trusted_proxies = ["172.16.0.0/12"]</code>, the Docker network range kamal-proxy reaches the app from. In v0.5.0 that entry names the range for a reader and switches the trust on; it is not checked against anything.</li>
+  <li>A new app's <code>[production]</code> section sets <code>web.trusted_proxies = ["172.16.0.0/12"]</code>, the Docker network range kamal-proxy reaches the app from. In v0.6.0 that entry names the range for a reader and switches the trust on; it is not checked against anything.</li>
 </ul>
 
 <h2 id="health">The health probe</h2>
@@ -202,7 +202,8 @@
 <h2 id="request-log">What the request log hides</h2>
 <ul>
   <li>In the query string, the value of every field whose name holds <code>password</code>, <code>token</code>, <code>secret</code>, <code>key</code> or <code>email</code> is written <code>[FILTERED]</code>. The list is <code>filter_parameters</code> in <code>vein.web.Config</code>.</li>
-  <li>The signed name of a live-update stream (the <code>s</code> field of <code>/vein/cable/stream</code>) is masked the same way: it is a bearer token for the stream.</li>
+  <li>The signed name of a live-update stream (the <code>s</code> field of <code>/vein/cable/stream</code>) is masked the same way: it is a bearer token for the stream. So is the WebSocket's identity token, the <code>token</code> field on the socket's path, whatever <code>filter_parameters</code> holds.</li>
+  <li>A mail relay's request is logged with its query filtered and nothing of its <code>Authorization</code>.</li>
   <li>Under <code>/vein/files</code>, the path segment that holds a file's token is written <code>[FILTERED]</code>.</li>
   <li><strong>Any other path is logged as it came.</strong> A secret in a path of your own, such as <code>/reset/&lt;token&gt;</code>, is not masked: keep secrets out of paths.</li>
 </ul>
@@ -241,17 +242,15 @@ INFO  vein.web.serve: stopped drain_ms=1001</code></pre>
   <li><strong>Built (wave 2a):</strong> every stage above, <code>finish_early</code>, rate limiting, host authorisation, forced TLS, security headers and the CSP nonce, format negotiation, conditional GET, and <code>serve</code> with <code>--workers</code>.</li>
   <li><strong>Built (wave 2b):</strong> <code>Site.Web</code> generated by <code>vein new</code>; API-only apps, which turn off sessions and CSRF and turn on cross-origin rules.</li>
   <li><strong>Built (wave 3, v0.4.0):</strong> <code>Site.Root</code> and <code>Site.Tick</code> for live updates and WebSocket channels; the host check and HTTPS redirect on the cable's routes; the <code>/up</code> exemption; masks for stream names and file tokens in the request log; <code>web.drain_ms</code> and the <code>stopping</code> and <code>stopped</code> log records; a crashed worker logged.</li>
+  <li><strong>Built (wave 4, v0.6.0):</strong> a request record and an <code>X-Request-Id</code> for every reply the root answers itself; the 411 for an upload with no length; forwarded-header lines read in order; the body limit stated as the smaller of the route's and the parameters'; <code>before_routing_without_assets</code> for API apps; four benchmarks (a plain route, a database-backed page, a 50-row index and a job round trip) in <code>examples/blog/bench.blood</code>, which <code>blood bench</code> compares with saved baselines before a release. This site quotes no figure from them.</li>
 </ul>
 
 <h2 id="what-is-coming">What is coming</h2>
-<p>None of this is in v0.5.0. Every item is on the list of the wave 4 hardening sweep unless it says otherwise.</p>
+<p>None of this is in v0.6.0.</p>
 <ul>
-  <li><strong>Planned (wave 4), waiting on Blood:</strong> matching <code>web.trusted_proxies</code>, ranges included, against the connection's own address. Blood's server does not give an app that address yet. When it does, forwarded headers will be believed only from your proxy, and the start-up warning will go.</li>
-  <li><strong>Planned (wave 4), waiting on Blood:</strong> upload bodies written to disk as they arrive instead of held in memory. It needs body spooling in Blood's server. Today the cap of four uploads at once per process is what bounds that memory.</li>
-  <li><strong>Planned (wave 4):</strong> an access log line for the replies the process root answers itself, so a live-update stream or a refused upload will show in the log like any other request.</li>
-  <li><strong>Planned (wave 4):</strong> a 411 answer for a chunked upload that announces no length.</li>
-  <li><strong>Planned (wave 4):</strong> <code>vein dev</code> waiting for its server's drain on Ctrl-C, or saying that it is still going, so you will know when the port is free.</li>
-  <li><strong>Planned (wave 4):</strong> measured baselines, taken with <code>blood bench</code>, for a plain route, a database-backed page, a 50-row index and a job round trip, kept as regression gates. Until they exist this site quotes no figure for the pipeline.</li>
+  <li><strong>Later, waiting on Blood:</strong> matching <code>web.trusted_proxies</code>, ranges included, against the connection's own address. Blood's server does not give an app that address yet. When it does, forwarded headers will be believed only from your proxy, and the start-up warning will go.</li>
+  <li><strong>Later, waiting on Blood:</strong> upload bodies written to disk as they arrive instead of held in memory. It needs body spooling in Blood's server. Today the cap of four uploads at once per process is what bounds that memory.</li>
+  <li><strong>Later, waiting on Blood:</strong> <code>vein dev</code> waiting for its server's drain on Ctrl-C, or saying that it is still going, so you will know when the port is free. Blood 0.0.25 gives a program no way to wait on the server it started.</li>
   <li><strong>Later:</strong> metrics and tracing exporters, once Blood's packages for them mature.</li>
 </ul>
 </article>

@@ -24,7 +24,9 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 
 /// The outcome for a stream route: an SSE stream subscribed in `http.SseHub` under the topic the
 /// signed stream name carries, and recorded in `Listeners`. A bad token answers 404 and
-/// subscribes nothing (ruling W3-5). `None` for any other route.
+/// subscribes nothing (ruling W3-5), and so does a well-signed name that begins with
+/// `CHANNEL_TOPIC_PREFIX`: a channel's topic is not an event stream (ruling L-topic-split).
+/// `None` for any other route.
 ///
 /// The token is the query's first `s` (at most 4 KiB). A `Last-Event-ID` that is a `u64` asks to
 /// resume after that cursor; any other value is ignored. A registry or hub at its limit answers
@@ -39,6 +41,10 @@ pub fn answer(meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome>
         return .Some(refused(404))
     }
     let .Some(name) = stream_name_of(token) else {
+        return .Some(refused(404))
+    }
+    // A channel's topic is never an event stream (ruling L-topic-split): refused as a bad token.
+    if name.starts_with(CHANNEL_TOPIC_PREFIX) {
         return .Some(refused(404))
     }
     let after = resume_cursor(req)
@@ -59,7 +65,10 @@ pub fn forget(meta: http.RequestMeta) needs { http.SseHub, Listeners } {
 }
 
 /// The read position of each listened topic, kept by the app's tick layer between pumps, with
-/// what the tick budgets carry from one tick to the next (lead rulings L2, L6).
+/// what the tick budgets carry from one tick to the next (lead rulings L2, L6). Keep one
+/// `Cursors` for `pump` and another for `pump_sockets`: each call starts a tick and spends that
+/// tick's budgets, so one `Cursors` shared by the two would count two ticks per tick and give the
+/// event streams and the sockets one budget between them.
 pub struct Cursors {
     /// Each read topic and its cursor, in the order of its next turn.
     priv positions: Vec<(str, u64)>
@@ -72,12 +81,26 @@ pub struct Cursors {
     priv retry: Map<str, (u64, u64)>
     /// Event streams whose push the hub refused last tick, with their topic: they skip a turn.
     priv resting: Vec<(http.ConnId, str)>
+    /// Store failures being counted (ruling L-cable-warn-rate), by `op topic`: the tick from
+    /// which the next record is written, the window in ticks, and the failures held since the
+    /// last record.
+    priv warned: Map<str, (u64, u64, u64)>
 }
 
 /// No topic read yet.
 pub fn Cursors.new() -> Cursors {
-    Cursors { positions: [], tick: 0, heads_left: 0, retry: Map.new(), resting: [] }
+    Cursors { positions: [], tick: 0, heads_left: 0, retry: Map.new(), resting: [], warned: Map.new() }
 }
+
+/// The first window between two records of one failing operation on one topic, in ticks (5
+/// seconds at a 100 ms tick); it doubles after each record while the failures go on, up to
+/// `WARN_WINDOW_MAX_TICKS` (60 seconds), as the PostgreSQL adapter's listen back-off does.
+priv const WARN_WINDOW_TICKS: u64 = 50
+priv const WARN_WINDOW_MAX_TICKS: u64 = 600
+
+/// The most operation-and-topic pairs counted at once; a failure of a pair past them is written
+/// every time, as before the ruling.
+priv const WARN_TRACKED_MAX: u64 = 1_000
 
 /// The most `PubSub.head` calls one tick makes for topics or streams read for the first time
 /// (lead ruling L6).
@@ -97,8 +120,14 @@ priv fn begin_tick(mut c: Cursors) {
 /// `PubSub.head` calls and outside a back-off: `None` when it is not asked this tick or fails. A
 /// failure logs `Warn` and backs the topic off 2 ticks, doubling up to 64; a success clears it.
 priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, std.Log } {
+    first_cursor_of(mut c, topic, topic)
+}
+
+/// `first_cursor` for `topic`, its back-off kept under `key` (the socket side keeps its cursors
+/// by stream name and reads the stream's channel topic).
+priv fn first_cursor_of(mut c: Cursors, key: str, topic: str) -> Option<u64> needs { PubSub, std.Log } {
     if c.heads_left == 0 { return .None }
-    let backoff: u64 = match c.retry.get_view(topic) {
+    let backoff: u64 = match c.retry.get_view(key) {
         .Some(r) => {
             if r.0 > c.tick { return .None }
             r.1
@@ -108,14 +137,15 @@ priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, 
     c.heads_left -= 1
     match try PubSub.head(topic) {
         .Ok(h) => {
-            let _ = c.retry.remove(topic)
+            let _ = c.retry.remove(key)
+            warn_recovered(mut c, "head", topic)
             .Some(h)
         },
         .Err(_) => {
-            warn_failure("head", topic)
+            warn_failure(mut c, "head", topic)
             let wait = if backoff == 0 { 2 } else { std.num.min<u64>(std.u64.saturating_mul(backoff, 2), HEAD_BACKOFF_MAX) }
-            let _ = c.retry.remove(topic)
-            c.retry.insert(topic.clone(), (std.u64.saturating_add(c.tick, wait), wait))
+            let _ = c.retry.remove(key)
+            c.retry.insert(key.clone(), (std.u64.saturating_add(c.tick, wait), wait))
             .None
         },
     }
@@ -158,9 +188,12 @@ priv fn first_cursor(mut c: Cursors, topic: str) -> Option<u64> needs { PubSub, 
 /// Event ids: every frame carries its own message's cursor, so a client that drops anywhere in a
 /// batch resumes right after the last message it received.
 ///
-/// Topics: the event streams and the WebSocket channels share `PubSub`'s one topic namespace; a
-/// channel's stream and a page's event stream with the same name see each other's messages
-/// (sockets skip what is not a JSON object). Name them apart on purpose (contracts 20).
+/// Topics (ruling L-topic-split): an event stream reads the topic of its own name; a WebSocket
+/// channel's stream travels on `CHANNEL_TOPIC_PREFIX + stream`, a name no event stream may have
+/// (`answer` refuses it). So a channel's `Broadcast` never reaches a page, and nothing published
+/// here reaches a socket. Catch-up from `Last-Event-ID` reaches at most what the store keeps of
+/// a topic: its newest 1,000 messages within the retention period (`PubSub.Memory`,
+/// `PubSub.Db`, `vein.cable.pg.PubSub`, `vein.cable.redis.PubSub`).
 ///
 /// A `PubSub` failure logs `Warn` on `vein.cable` (`op`, `topic`) and the pump goes on with the
 /// next topic. One `Debug` record per topic that got messages (`op: "deliver"`, `topic`, `count`).
@@ -244,12 +277,13 @@ priv fn pump_topic(mut cursors: Cursors, topic: str, start: u64, poll: bool, mut
             .Ok(n) => {
                 live = n
                 count += publish_batch(topic, out)
+                warn_recovered(mut cursors, "poll", topic)
             },
-            .Err(_) => warn_failure("poll", topic),
+            .Err(_) => warn_failure(mut cursors, "poll", topic),
         }
     }
     for (conn, after) in served {
-        let (taken, refused) = catch_up(topic, conn, after, live)
+        let (taken, refused) = catch_up(mut cursors, topic, conn, after, live)
         count += taken
         if refused { cursors.resting.push((conn, topic.clone())) }
     }
@@ -283,14 +317,19 @@ priv fn publish_batch(topic: str, batch: Vec<Polled>) -> u64 needs { http.SseHub
 /// after the last message the hub took (lead rulings 34a-refused, L1). When nothing came back
 /// from behind `live`, `PubSub.head` confirms the store answers before the stream rejoins the
 /// hub; a failed head (a Redis back-off window, say) leaves it in the backlog at `after`, not
-/// logged, since the store logs its own failures (lead ruling L3). Answers how many messages the
-/// hub took and whether it refused one.
-priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
+/// logged, since the store logs its own failures (lead ruling L3). That head is one of the tick's
+/// 16 (`HEADS_PER_TICK`): when they are spent the stream waits in the backlog at `after` for a
+/// later tick (WP-43b, the parked minor), so a tick asks at most 16 heads in all. Answers how
+/// many messages the hub took and whether it refused one.
+priv fn catch_up(mut cursors: Cursors, topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, bool) needs { PubSub, http.SseHub, Listeners, std.Log } {
     let out: Vec<Polled> = []
     let end = match try PubSub.poll(topic, after, mut out) {
-        .Ok(n) => n,
+        .Ok(n) => {
+            warn_recovered(mut cursors, "poll", topic)
+            n
+        },
         .Err(_) => {
-            warn_failure("poll", topic)
+            warn_failure(mut cursors, "poll", topic)
             let _ = Listeners.watch(conn, topic, .Some(after))
             return (0, false)
         },
@@ -308,12 +347,20 @@ priv fn catch_up(topic: str, conn: http.ConnId, after: u64, live: u64) -> (u64, 
     }
     if n > 0 && end < live {
         let _ = Listeners.watch(conn, topic, .Some(end))
-    } else if n == 0 && after < live && (try PubSub.head(topic)).is_err() {
+    } else if n == 0 && after < live && !head_answers(mut cursors, topic) {
         let _ = Listeners.watch(conn, topic, .Some(after))
     } else {
         let _ = http.SseHub.subscribe(conn, topic)
     }
     (n, false)
+}
+
+/// Whether `PubSub.head(topic)` answers, asked as one of the tick's heads: `false` when the tick
+/// has none left (nothing is asked) or the head fails.
+priv fn head_answers(mut cursors: Cursors, topic: str) -> bool needs { PubSub } {
+    if cursors.heads_left == 0 { return false }
+    cursors.heads_left -= 1
+    (try PubSub.head(topic)).is_ok()
 }
 
 /// An SSE frame for `payload` with event id `cursor`; bytes that are not UTF-8 become U+FFFD.
@@ -326,9 +373,54 @@ priv fn text_of(payload: [u8]) -> str {
     std.text.from_utf8_lossy(payload)
 }
 
-/// Logs a `PubSub` failure; the topic is a stream name, never a token.
-priv fn warn_failure(op: str, topic: str) needs { std.Log } {
-    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic)])
+/// Logs a `PubSub` failure of `op` on `topic` (a stream name, never a token) at most once per
+/// window (ruling L-cable-warn-rate): the first failure is written at once; failures within the
+/// window that follows are counted, and the first failure at or after its end writes one record
+/// whose `failures` is the failures since the last record, this one included; the window then
+/// doubles, up to `WARN_WINDOW_MAX_TICKS`. A store that fails every tick so writes about one
+/// record a minute per operation and topic, not one a tick.
+priv fn warn_failure(mut c: Cursors, op: str, topic: str) needs { std.Log } {
+    let key = "$op $topic"
+    let state: Option<(u64, u64, u64)> = match c.warned.get_view(key) {
+        .Some(w) => .Some((w.0, w.1, w.2)),
+        .None => .None,
+    }
+    match state {
+        .None => {
+            write_failure(op, topic, 1)
+            if c.warned.len() < WARN_TRACKED_MAX {
+                c.warned.insert(key, (std.u64.saturating_add(c.tick, WARN_WINDOW_TICKS), WARN_WINDOW_TICKS, 0))
+            }
+        },
+        .Some((due, window, held)) => {
+            if c.tick < due {
+                c.warned.insert(key, (due, window, std.u64.saturating_add(held, 1)))
+                return
+            }
+            write_failure(op, topic, std.u64.saturating_add(held, 1))
+            let next = std.num.min<u64>(std.u64.saturating_mul(window, 2), WARN_WINDOW_MAX_TICKS)
+            c.warned.insert(key, (std.u64.saturating_add(c.tick, next), next, 0))
+        },
+    }
+}
+
+/// Ends the count of `op` on `topic` after a success: failures held since the last record are
+/// written (so none goes unreported), and the next failure is written at once.
+priv fn warn_recovered(mut c: Cursors, op: str, topic: str) needs { std.Log } {
+    if c.warned.is_empty() { return }
+    let key = "$op $topic"
+    let held: Option<u64> = match c.warned.get_view(key) {
+        .Some(w) => .Some(w.2),
+        .None => .None,
+    }
+    let .Some(n) = held else { return }
+    let _ = c.warned.remove(key)
+    if n > 0 { write_failure(op, topic, n) }
+}
+
+/// The record of `failures` failures of `op` on `topic`.
+priv fn write_failure(op: str, topic: str, failures: u64) needs { std.Log } {
+    std.Log.log(.Warn, "vein.cable", "pub/sub failed", [.Str("op", op), .Str("topic", topic), .Uint("failures", failures)])
 }
 
 /// The cursor a stream asks to resume after: its `Last-Event-ID` when that is a `u64`.

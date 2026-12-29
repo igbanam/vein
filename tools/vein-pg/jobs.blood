@@ -1,0 +1,223 @@
+/// The `vein.job` checks: the queue's statements, the failed set, the outbox and recurring runs
+/// (Step 2), and the lease's clock (Step 3, ruling W4-33).
+namespace vein_pg
+
+/// Makes `vein_jobs`, `vein_recurring_runs` and `vein_job_outbox` with `vein.job.schema_sql`.
+pub fn make_job_tables() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    sql.exec_script(vein.job.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.job.schema_sql", e) }
+}
+
+/// A plain job envelope on `queue`.
+priv fn job(payload: str, move options: vein.job.Options) -> vein.job.Envelope {
+    vein.job.Envelope { payload: payload.clone(), options: options }
+}
+
+// -- job.queue ----------------------------------------------------------------------------
+
+/// Every statement `Queue.Db` sends for a job's life: `push` (and a keyed duplicate dropped),
+/// `claim` (under the PostgreSQL transaction and its advisory locks), `checkpoint`, `extend`,
+/// `retry`, a second claim reading the cursor back, `complete`, a stale token's `LeaseLost`,
+/// `discard`, and a claim past the attempts failed `lease expired`.
+pub fn check_job_queue(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } { queue_body()? }
+    }
+}
+
+priv fn queue_body() needs { vein.job.Queue, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_job_tables()?
+    let id = vein.job.Queue.push(job("{\"A\":{}}", vein.job.Options { key: .Some("k1") })) catch { e => fail job_fail("push", e) }
+    expect(id.is_some(), "push answered no id")?
+    let dup = vein.job.Queue.push(job("{\"A\":{}}", vein.job.Options { key: .Some("k1") })) catch { e => fail job_fail("push a duplicate", e) }
+    expect(dup.is_none(), "a keyed duplicate was queued")?
+    let first = vein.job.Queue.claim(["default", "mail"], std.time.seconds(60)) catch { e => fail job_fail("claim", e) }
+    let .Some(c1) = first else { fail failed("claim found no job") }
+    expect(c1.attempt == 1 && c1.payload == "{\"A\":{}}", "claim answered attempt ${c1.attempt}")?
+    vein.job.Queue.checkpoint(c1.claim, [7, 8]) catch { e => fail job_fail("checkpoint", e) }
+    vein.job.Queue.extend(c1.claim, std.time.seconds(120)) catch { e => fail job_fail("extend", e) }
+    vein.job.Queue.retry(c1.claim, std.time.seconds(0), "boom") catch { e => fail job_fail("retry", e) }
+    let second = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim again", e) }
+    let .Some(c2) = second else { fail failed("the retried job was not claimed again") }
+    expect(c2.attempt == 2, "the second claim answered attempt ${c2.attempt}")?
+    expect(c2.cursor == .Some([7u8, 8u8]), "the second claim did not read the cursor back")?
+    let stale = try vein.job.Queue.complete(c1.claim)
+    expect(stale.err() is .Some(.LeaseLost), "a stale token completed the job")?
+    vein.job.Queue.complete(c2.claim) catch { e => fail job_fail("complete", e) }
+    let left = sql"SELECT count(*) FROM vein_jobs".scalar<i64>() catch { e => fail sql_fail("count jobs", e) }
+    expect(left == 0, "complete left $left rows")?
+    // discard, and a claim past the attempts.
+    let _ = vein.job.Queue.push(job("{\"B\":{}}", vein.job.Options {})) catch { e => fail job_fail("push B", e) }
+    let b = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim B", e) }
+    let .Some(cb) = b else { fail failed("B was not claimed") }
+    vein.job.Queue.discard(cb.claim, "gone") catch { e => fail job_fail("discard", e) }
+    let _ = vein.job.Queue.push(job("{\"C\":{}}", vein.job.Options { max_attempts: 1 })) catch { e => fail job_fail("push C", e) }
+    let c = vein.job.Queue.claim(["default"], std.time.seconds(1)) catch { e => fail job_fail("claim C", e) }
+    expect(c.is_some(), "C was not claimed")?
+    std.sys.Clock.sleep(std.time.millis(1_200))
+    let past = vein.job.Queue.claim(["default"], std.time.seconds(1)) catch { e => fail job_fail("claim C past its attempts", e) }
+    expect(past.is_none(), "a job past its attempts was claimed")?
+    let reasons: Vec<str> = sql.column<str>(sql"SELECT last_error FROM vein_jobs WHERE state = 'failed' ORDER BY id") catch { e => fail sql_fail("read reasons", e) }
+    expect(reasons == ["gone", "lease expired"], "the failed reasons are ${reasons.len()} other texts")?
+}
+
+// -- job.failed ---------------------------------------------------------------------------
+
+/// The failed set's statements: `failed` (paged), `revive`, `remove` and `trim_failed`.
+pub fn check_job_failed(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.job.Queue.Db } { failed_body()? }
+    }
+}
+
+priv fn failed_body() needs { vein.job.Queue, sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_job_tables()?
+    for n in 0..3 {
+        let _ = vein.job.Queue.push(job("{\"F$n\":{}}", vein.job.Options {})) catch { e => fail job_fail("push", e) }
+        let c = vein.job.Queue.claim(["default"], std.time.seconds(60)) catch { e => fail job_fail("claim", e) }
+        let .Some(got) = c else { fail failed("no job to claim") }
+        vein.job.Queue.discard(got.claim, "no") catch { e => fail job_fail("discard", e) }
+    }
+    let all = vein.job.Queue.failed(1000, .None) catch { e => fail job_fail("failed", e) }
+    expect(all.len() == 3, "failed answered ${all.len()}")?
+    let .Some(first) = all.get_cloned(0) else { fail failed("no failed job") }
+    let first_id = first.id
+    let page = vein.job.Queue.failed(10, .Some(first_id)) catch { e => fail job_fail("failed after", e) }
+    expect(page.len() == 2, "the page after the first answered ${page.len()}")?
+    let revived = vein.job.Queue.revive(first_id) catch { e => fail job_fail("revive", e) }
+    expect(revived, "revive answered false")?
+    let again = vein.job.Queue.revive(first_id) catch { e => fail job_fail("revive twice", e) }
+    expect(!again, "a ready job was revived")?
+    let .Some(second) = page.get_cloned(0) else { fail failed("no second failed job") }
+    let second_id = second.id
+    let removed = vein.job.Queue.remove(second_id) catch { e => fail job_fail("remove", e) }
+    expect(removed, "remove answered false")?
+    let kept = vein.job.Queue.remove(first_id) catch { e => fail job_fail("remove a ready job", e) }
+    expect(!kept, "a ready job was removed")?
+    std.sys.Clock.sleep(std.time.millis(20))
+    let trimmed = vein.job.Queue.trim_failed(std.time.seconds(0)) catch { e => fail job_fail("trim_failed", e) }
+    expect(trimmed == 1, "trim_failed removed $trimmed")?
+    let young = vein.job.Queue.trim_failed(std.time.seconds(3_600)) catch { e => fail job_fail("trim_failed of an hour", e) }
+    expect(young == 0, "trim_failed of an hour removed $young")?
+}
+
+// -- job.outbox ---------------------------------------------------------------------------
+
+/// The outbox: a job pushed through `Queue.Outbox` inside a transaction that rolls back is not
+/// kept, one that commits is; `outbox_take` reads it and `outbox_done` deletes it, and the
+/// relayed job is claimable from `Queue.Db`.
+pub fn check_job_outbox(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { outbox_body()? }
+}
+
+priv fn outbox_body() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    make_job_tables()?
+    let rolled = try {
+        sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()), vein.job.Queue.Outbox } {
+                let _ = vein.job.Queue.push(job("{\"Lost\":{}}", vein.job.Options {})) catch { _ => fail sql.Error.Internal }
+                fail sql.Error.Constraint
+            }
+        }?
+    }
+    expect(rolled.is_err(), "the rolled-back transaction committed")?
+    let kept = try {
+        sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()), vein.job.Queue.Outbox } {
+                let _ = vein.job.Queue.push(job("{\"Kept\":{}}", vein.job.Options { key: .Some("o1") })) catch { _ => fail sql.Error.Internal }
+            }
+        }?
+    }
+    if kept is .Err(e) {
+        fail sql_fail("an outbox push in a transaction", e)
+    }
+    let rows = vein.job.outbox_take(10) catch { e => fail job_fail("outbox_take", e) }
+    expect(rows.len() == 1, "outbox_take answered ${rows.len()} rows")?
+    let ids: Vec<i64> = []
+    provide { vein.job.Queue.Db } {
+        for r in rows {
+            let _ = vein.job.Queue.push(r.envelope.clone()) catch { e => fail job_fail("relay push", e) }
+            ids.push(r.id)
+        }
+    }
+    vein.job.outbox_done(ids) catch { e => fail job_fail("outbox_done", e) }
+    let left = vein.job.outbox_take(10) catch { e => fail job_fail("outbox_take after done", e) }
+    expect(left.is_empty(), "outbox_done left ${left.len()} rows")?
+    let queued = sql"SELECT count(*) FROM vein_jobs WHERE dedup_key = 'o1'".scalar<i64>() catch { e => fail sql_fail("count relayed", e) }
+    expect(queued == 1, "the relayed job is queued $queued times")?
+}
+
+// -- job.recurring ------------------------------------------------------------------------
+
+/// 2026-01-01T00:00:00Z in nanoseconds.
+priv const MIDNIGHT_NS: i64 = 1_767_225_600_000_000_000
+
+/// A wall clock at 00:04:30 that moves 30 seconds on each `sleep`, so each pass of `schedule`
+/// sees a later time (as `schedule_tests.blood`'s).
+priv layer Stepping.Clock: std.sys.Clock {
+    let sleeps: Shared<Mutex<i64>> = Shared.new_mutex(0)
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp {
+        let n = sleeps.with_mutex { s => s }
+        std.time.Timestamp { ns: MIDNIGHT_NS + (270 + n * 30) * 1_000_000_000 }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        sleeps.with_mutex { s => s = s + 1 }
+    }
+}
+
+/// Signals whose watcher sees `SIGTERM` at its third look, so `schedule` runs three passes.
+priv layer ThirdLook.Signals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    let looks: Shared<Mutex<u64>> = Shared.new_mutex(0)
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        std.sys.Signals.open(signals)?
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let n = looks.with_mutex { l =>
+            l = l + 1
+            l
+        }
+        if n >= 3 {
+            std.sys.Signals.Test.inject(.Term)
+        }
+        std.sys.Signals.try_recv(w)?
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+/// Recurring runs: `schedule` with a cron of every five minutes, three passes (00:04:30,
+/// 00:05:00, 00:05:30): the 00:05:00 run is recorded once (`INSERT ... ON CONFLICT DO NOTHING
+/// RETURNING`) and its job pushed once; the trims (`DELETE ... WHERE fire_at < ...`, failed
+/// jobs) run on the first pass.
+pub fn check_job_recurring(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Signals.TestControl, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_job_tables()?
+        let _ = sql"INSERT INTO vein_recurring_runs (task, fire_at) VALUES ('old', 0)".exec() catch { e => fail sql_fail("seed an old run", e) }
+        let tasks: Vec<vein.job.Recurring> = [
+            vein.job.Recurring { name: "report", cron: "*/5 * * * *", payload: "{\"Report\":{}}", options: vein.job.Options { queue: "reports" } },
+        ]
+        provide { Stepping.Clock, ThirdLook.Signals, vein.job.Queue.Db } {
+            vein.job.schedule(tasks) catch { e => fail job_fail("schedule", e) }
+        }
+        let runs: Vec<i64> = sql.column<i64>(sql"SELECT fire_at FROM vein_recurring_runs ORDER BY fire_at") catch { e => fail sql_fail("read runs", e) }
+        expect(runs == [MIDNIGHT_NS + 300 * 1_000_000_000], "the runs recorded are not exactly 00:05:00")?
+        let jobs = sql"SELECT count(*) FROM vein_jobs WHERE queue = 'reports'".scalar<i64>() catch { e => fail sql_fail("count jobs", e) }
+        expect(jobs == 1, "schedule pushed $jobs jobs")?
+    }
+}

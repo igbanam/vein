@@ -1,0 +1,147 @@
+namespace vein.gen
+
+// The `rich_text` field kind (W4-25; rulings L-first-only, L-richtext-api): no column; the
+// markup is kept by `vein.richtext` in `vein_rich_texts`, sanitised on the way in and shown
+// through its renderer. What the model, the controllers, the templates and the tests write for
+// it is here.
+
+/// Whether the app has the rich text table's migration already (ruling L-first-only; the `vein`
+/// tool reads `db/migrate`): with `Present` a model with a `rich_text` field writes no second one.
+@derive(Copy, Eq, Show)
+pub enum RichTextTable { Absent, Present }
+
+/// The packages a model with a `rich_text` field needs that a new app does not have:
+/// `vein.richtext`, and in an `--api` app `vein.storage` too (its store is named there). The
+/// `vein` tool adds them to `package.blood` with `package_text`.
+pub fn rich_text_packages(api_only: bool) -> Vec<str> {
+    if api_only { return ["vein.richtext", "vein.storage"] }
+    ["vein.richtext"]
+}
+
+/// The names a `rich_text` field may not have: its accessor `<Type>.<field>` would meet a
+/// companion the model already has (its own or one its derives give it).
+priv fn rich_text_taken_names() -> Vec<str> {
+    [
+        "create", "insert_all", "upsert_all", "patch", "destroy", "newest_first", "create_with", "patch_with",
+        "c", "cols", "cols_as", "column_defs", "columns", "create_table_sql", "delete", "eq", "field_names",
+        "field_text", "find", "from_indexed", "has_lock", "has_timestamps", "human", "id", "insert",
+        "lock_version", "param_key", "pk", "pk_column", "plural", "require", "show", "singular", "table",
+        "table_name", "unique_field", "update", "all",
+    ]
+}
+
+/// What a rich text failure becomes on the way out of a record transaction: every
+/// `vein.record.Error` as it was, and the transaction's own `sql.Error` as `Database`.
+priv const RECORD_FAILURE_ARMS: str = "    } catch {\n        vein.record.Error.Invalid(errors) => fail .Invalid(errors),\n        vein.record.Error.NotFound => fail .NotFound,\n        vein.record.Error.Stale => fail .Stale,\n        vein.record.Error.Irreversible { version } => fail .Irreversible { version },\n        vein.record.Error.SchemaMismatch { table, detail } => fail .SchemaMismatch { table, detail },\n        vein.record.Error.Database(e) => fail .Database(e),\n        e => fail .Database(e),\n    }\n"
+
+/// The `destroy` companion of a model without rich text (`companions_text`).
+priv fn plain_destroy_text(t: str) -> str {
+    "/// Deletes `row`; `NotFound` when it is already gone.\npub fn ${t}.destroy(row: ${t}) needs { sql.Db } fails { vein.record.Error } {\n    vein.record.destroy<${t}>(row)?\n}\n"
+}
+
+/// The `destroy` companion of a model with rich text: its rich texts go with the row, in one
+/// transaction (`vein.richtext.remove`).
+priv fn rich_destroy_text(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let out = "/// Deletes `row` and its rich text, in one transaction; `NotFound` when it is already gone.\n"
+    out.push("pub fn ${t}.destroy(row: ${t}) needs { sql.Db } fails { vein.record.Error } {\n")
+    out.push("    sql.tx_write { mut t =>\n        provide { sql.InTx(t.id()) } {\n")
+    for f in spec.texts {
+        out.push("            vein.richtext.remove(\"${vs}\", row.id, \"${f.name}\") catch { e => fail ${v}_text_failure(e, \"${f.name}\") }\n")
+    }
+    out.push("            vein.record.destroy<${t}>(row)?\n        }\n")
+    out.push(RECORD_FAILURE_ARMS)
+    out.push("}\n")
+    out
+}
+
+/// `<Type>Text { a: <a>, b: <b> }` with each rich text field set to `value` (Blood text).
+priv fn rich_text_literal(spec: ModelSpec, value: str) -> str {
+    let parts: Vec<str> = ["${f.name}: ${value}" for f in spec.texts]
+    struct_literal("${spec.names.type_name}Text", parts)
+}
+
+/// What a model with rich text adds after its companions: `<Type>Text` (the fields a form sends,
+/// under the model's key), one accessor per field, `<singular>_text` (the form's values), the
+/// writes `<Type>.create_with` and `<Type>.patch_with` (the row and its rich text in one
+/// transaction), and the failure mapping.
+priv fn rich_text_companions(spec: ModelSpec) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let one = v.replace("_", " ")
+    let out = "\n/// The rich text a visitor sends with a ${one}, under the same `${v}` key of a form: each field\n"
+    out.push("/// is markup, sanitised and stored apart from the ${one}'s row (`vein.richtext`).\n")
+    out.push("@derive(vein.web.Params, vein.model.Named, vein.model.Fields)\n")
+    out.push("@vein.model.Named(singular: \"${v}\", plural: \"${vs}\")\n")
+    out.push("pub struct ${t}Text {\n")
+    for f in spec.texts { out.push("    pub ${f.name}: str\n") }
+    out.push("}\n")
+    for f in spec.texts {
+        out.push("\n/// The ${one}'s `${f.name}`, a rich text (`vein.richtext`); `.None` when none is stored.\n")
+        out.push("pub fn ${t}.${f.name}(row: ${t}) -> Option<vein.richtext.Content> needs { sql.Db } fails { vein.richtext.Error } { vein.richtext.read(\"${vs}\", row.id, \"${f.name}\")? }\n")
+    }
+    out.push("\n/// The rich text of `row` as its form shows it: each field's stored markup, or empty.\n")
+    out.push("pub fn ${v}_text(row: ${t}) -> ${t}Text needs { sql.Db } fails { vein.record.Error } {\n")
+    let parts: Vec<str> = []
+    for f in spec.texts {
+        out.push("    let ${f.name} = ${t}.${f.name}(row) catch { e => fail ${v}_text_failure(e, \"${f.name}\") }\n")
+        parts.push("${f.name}: if ${f.name} is .Some(c) { c.body.clone() } else { \"\" }")
+    }
+    out.push("    ${struct_literal("${t}Text", parts)}\n}\n")
+    out.push("\n/// Stores `draft` and its rich text `text` in one transaction: both or neither. `Invalid` when\n")
+    out.push("/// the draft breaks a rule, or a field's markup is over `vein.richtext`'s limits (on that field).\n")
+    out.push("pub fn ${t}.create_with(move draft: ${t}Draft, text: ${t}Text) -> ${t} needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {\n")
+    out.push("    sql.tx_write { mut t =>\n        provide { sql.InTx(t.id()) } {\n")
+    out.push("            let ${v} = ${t}.create(move draft)?\n")
+    out.push("            write_${v}_text(${v}, text)?\n            ${v}\n        }\n")
+    out.push(RECORD_FAILURE_ARMS)
+    out.push("}\n")
+    out.push("\n/// `row` with `changes` applied and its rich text replaced by `text`, in one transaction: both or\n")
+    out.push("/// neither. Fails as `${t}.patch` does, and `Invalid` as `${t}.create_with` does.\n")
+    out.push("pub fn ${t}.patch_with(row: ${t}, move changes: ${t}Patch, text: ${t}Text) -> ${t} needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {\n")
+    out.push("    sql.tx_write { mut t =>\n        provide { sql.InTx(t.id()) } {\n")
+    out.push("            let ${v} = ${t}.patch(row, move changes)?\n")
+    out.push("            write_${v}_text(${v}, text)?\n            ${v}\n        }\n")
+    out.push(RECORD_FAILURE_ARMS)
+    out.push("}\n")
+    out.push("\n/// Writes each rich text field of `text` for `row` (`vein.richtext.write`: sanitised, its embeds\n")
+    out.push("/// checked), in the transaction the caller provides.\n")
+    out.push("priv fn write_${v}_text(row: ${t}, text: ${t}Text) needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {\n")
+    for f in spec.texts {
+        out.push("    let _ = vein.richtext.write(\"${vs}\", row.id, \"${f.name}\", text.${f.name}) catch { e => fail ${v}_text_failure(e, \"${f.name}\") }\n")
+    }
+    out.push("}\n")
+    out.push("\n/// A `vein.richtext` failure of the field `field` as the record's: markup over the limits is\n")
+    out.push("/// `Invalid` on that field, a database failure `Database`, the rest a database failure too.\n")
+    out.push("priv fn ${v}_text_failure(move e: vein.richtext.Error, field: str) -> vein.record.Error {\n")
+    out.push("    match e {\n        .Markup(_) => {\n            let errors = vein.model.Errors.new()\n")
+    out.push("            errors.insert(field, .Invalid)\n            .Invalid(errors)\n        },\n")
+    out.push("        .Database(d) => .Database(d),\n        .NotFound => .NotFound,\n")
+    out.push("        .Storage(_) => .Database(sql.Error.Internal),\n    }\n}\n")
+    out
+}
+
+/// `db/migrate/<version + 1>_create_vein_rich_texts.blood`: the rich text table, after the
+/// model's own; in an `--api` app the stored files' tables first (ruling L-richtext-api).
+priv fn rich_text_migration_file(spec: ModelSpec) -> File {
+    let version = spec.version + 1
+    let out = "// Creates the rich text table, written by `vein generate` for the app's first rich_text field.\nnamespace ${spec.app}\n\n"
+    if spec.api_only {
+        out.push("/// Creates the stored files' tables (`vein.storage.schema_sql`), which an API app has no other\n")
+        out.push("/// use for and `vein.richtext` reads, then `vein_rich_texts` (`vein.richtext.schema_sql`): each\n")
+        out.push("/// rich text, sanitised, by record, id and field name.\n")
+    } else {
+        out.push("/// Creates `vein_rich_texts` (`vein.richtext.schema_sql`): each rich text, sanitised, by record,\n")
+        out.push("/// id and field name.\n")
+    }
+    out.push("pub fn migration_${version}() -> vein.record.Migration needs { sql.Db } {\n")
+    out.push("    vein.record.Migration.new(${version}, \"create_vein_rich_texts\")")
+    if spec.api_only {
+        out.push(".execute(vein.storage.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_blobs\").execute(\"\", \"DROP TABLE vein_attachments\").execute(\"\", \"DROP TABLE vein_variant_records\")")
+    }
+    out.push(".execute(vein.richtext.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_rich_texts\")\n}\n")
+    File { path: "db/migrate/${version}_create_vein_rich_texts.blood", contents: out }
+}

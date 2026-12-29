@@ -1,0 +1,198 @@
+namespace blog
+
+// Comments by mail, written by hand: a message to `comments+<post id>@…` from a
+// reader's address is a comment on that post, sent to the pages that follow its comments
+// (`CommentsChannel`). `Comments.receive` is called as the worker calls it, with the message
+// parsed (`vein.mime.parse_entity`).
+
+/// The reader the comments come from.
+priv const MAIL_READER: str = "reader@example.com"
+
+/// A message from `from` to `to` holding `text`, as a relay delivers it.
+priv fn mailed(from: str, to: str, text: str) -> vein.mime.Entity fails { vein.mime.Error } {
+    let raw = "From: $from\r\nX-Original-To: $to\r\nTo: $to\r\nMessage-ID: <mailed@example.com>\r\nSubject: A comment\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n$text\r\n"
+    vein.mime.parse_entity(std.bytes.of_str(raw))?
+}
+
+/// The stored row `Comments.receive` is handed with a message.
+priv fn mailed_row() -> vein.mailbox.Inbound {
+    vein.mailbox.Inbound { id: 1, message_id: "<mailed@example.com>", state: .Pending, received_at: 0 }
+}
+
+/// The messages sent to the followers of post `post`'s comments, as text.
+priv fn sent_to_post(post: i64) -> Vec<str> needs { sql.Db } fails { vein.cable.Error } {
+    let out: Vec<Vec<u8>> = []
+    let _ = vein.cable.read_messages("${vein.cable.CHANNEL_TOPIC_PREFIX}${CommentsChannel.stream(post)}", 0, mut out)?
+    [std.text.from_utf8_lossy(m) for m in out]
+}
+
+/// The database ready, one reader (`MAIL_READER`) and one post; the post's id.
+priv fn mail_ready() -> i64 needs { sql.Db, std.sys.Clock, std.Log, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {
+    let _ = vein.record.migrate(migrations())?
+    let _ = User.register(MAIL_READER, "correct horse battery staple")?
+    Post.create(PostDraft { title: "Talked about" }, PostText { body: "<p>Body text</p>" })?.id
+}
+
+test "a mailed comment from a reader reaches the post's comments" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "Nice post.")?)?
+        assert sent_to_post(post)?.len() == 1
+    }
+}
+
+test "a mailed comment carries its text" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "Nice post.")?)?
+        assert (sent_to_post(post)?.get_cloned(0) ?? "").contains("\"text\":\"Nice post.\"")
+    }
+}
+
+test "a mailed comment says which reader sent it, by mail" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "Nice post.")?)?
+        assert (sent_to_post(post)?.get_cloned(0) ?? "").contains("\"by\":\"user 1 (by mail)\"")
+    }
+}
+
+test "a mailed comment never carries the sender's address" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "Nice post.")?)?
+        assert !(sent_to_post(post)?.get_cloned(0) ?? "").contains(MAIL_READER)
+    }
+}
+
+test "a mailed comment from an address no reader has is not sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed("stranger@example.com", "comments+$post@example.com", "Hello.")?)?
+        assert sent_to_post(post)?.is_empty()
+    }
+}
+
+test "a mailed comment to a post that does not exist is not sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+${post + 1}@example.com", "Hello.")?)?
+        assert sent_to_post(post + 1)?.is_empty()
+    }
+}
+
+test "a mailed comment whose address names no post id is not sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+${post}x@example.com", "Hello.")?)?
+        assert sent_to_post(post)?.is_empty()
+    }
+}
+
+test "a mailed comment with no text is not sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "   ")?)?
+        assert sent_to_post(post)?.is_empty()
+    }
+}
+
+test "a mailed comment longer than a typed one may be is not sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "x".repeat(MOST_COMMENT_BYTES + 1))?)?
+        assert sent_to_post(post)?.is_empty()
+    }
+}
+
+test "a mailed comment of the longest a typed one may be is sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null, vein.crypto.Keys.Fixed, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        let post = mail_ready()?
+        Comments.receive(mailed_row(), mailed(MAIL_READER, "comments+$post@example.com", "x".repeat(MOST_COMMENT_BYTES))?)?
+        assert sent_to_post(post)?.len() == 1
+    }
+}
+
+test "the post a mailed comment goes to is read from the address alone" {
+    assert commented_post(["comments+12@example.com"]) == .Some(12)
+}
+
+test "an address with a leading zero names no post" {
+    assert commented_post(["comments+012@example.com"]) == .None
+}
+
+test "an address of another mailbox names no post" {
+    assert commented_post(["support+12@example.com"]) == .None
+}
+
+test "an address with an eighteen-digit post id names that post" {
+    assert commented_post(["comments+123456789012345678@example.com"]) == .Some(123_456_789_012_345_678)
+}
+
+test "an address whose id is followed by a second at sign names the post before the first" {
+    assert commented_post(["comments+7@@x.example"]) == .Some(7)
+}
+
+test "an address with a nineteen-digit post id names no post" {
+    assert commented_post(["comments+1234567890123456789@example.com"]) == .None
+}
+
+/// Whether `text` is a post id as an address may spell it, by the rule written out again here (not
+/// by the parser's code): 1 to 18 ASCII digits, the first not `0`.
+priv fn is_post_id_text(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() || bytes.len() > 18 { return false }
+    let first = true
+    for b in bytes {
+        if b < '0' || b > '9' { return false }
+        if first && b == '0' { return false }
+        first = false
+    }
+    true
+}
+
+/// Up to 24 characters drawn from `t`: mostly ASCII digits (so ids at and past the eighteen-digit
+/// bound, and leading zeros, are tried), sometimes any bytes that are text.
+priv fn drawn_id_text(mut t: std.Tape) -> str {
+    let drawn = t.bytes(25)
+    let wanted = (drawn.get_cloned(0) ?? 0).to_u64() % 25
+    let digits_only = t.bool()
+    let out: Vec<u8> = []
+    let seen: u64 = 0
+    for b in drawn {
+        seen += 1
+        if seen == 1 { continue }
+        if out.len() >= wanted { break }
+        out.push(if digits_only { '0' + b % 10 } else { b })
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+test "fuzz: an address comments+<digits>@… names the post exactly when the digits are a post id" (seed: u64, mut t: std.Tape) {
+    let digits = drawn_id_text(mut t)
+    let found = commented_post(["comments+$digits@x.example"])
+    // The parser reads up to the address's first `@`, which a free-form draw may hold itself.
+    let id_part = match try std.text.split_once(digits, "@") {
+        .Ok(pair) => pair.before.clone(),
+        .Err(_) => digits.clone(),
+    }
+    if is_post_id_text(id_part) {
+        // A post id never spells "0", so a `.None` (read as 0) fails here too.
+        assert "${found ?? 0}" == id_part
+    } else {
+        assert found.is_none()
+    }
+}
+
+test "fuzz: reading the post from any addresses never traps and names a positive id" (seed: u64, mut t: std.Tape) {
+    let tail = if t.bool() { t.utf8(40) } else { std.text.from_utf8(t.bytes(40)) ?? "" }
+    let digits = drawn_id_text(mut t)
+    let one = if t.bool() { "comments+$digits$tail" } else { tail.clone() }
+    let other = if t.bool() { "COMMENTS+$tail@x" } else { "comments+@$digits" }
+    let found = commented_post([one, other])
+    assert found is .None || (found ?? 0) > 0
+}
+
+test "an address whose post id is too long names no post" {
+    assert commented_post(["comments+${"9".repeat(20)}@example.com"]) == .None
+}

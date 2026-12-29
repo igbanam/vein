@@ -18,16 +18,88 @@ priv const ADDRESS_MAX: u64 = 64
 priv const HOST_MAX: u64 = 255
 
 /// Origin of `req` under `config` (ruling P78). With no trusted proxies, forwarded headers are
-/// ignored: the address is `""` and the scheme is `http`. With them, `X-Forwarded-For` is read
-/// right to left skipping trusted entries, and `X-Forwarded-Proto` is believed.
+/// ignored: the address is `""` and the scheme is `http`. With them, every `X-Forwarded-For` line
+/// is read, joined in order, right to left skipping trusted entries; and the scheme is the last
+/// value of the last `X-Forwarded-Proto` line (ruling L-proxy-lines: a proxy that adds its own
+/// line after the client's, or its value after the client's, is the one believed).
 priv fn origin_from(req: http.Request, config: Config) -> Origin {
     let host = host_from(req.header("Host") ?? "")
     if config.trusted_proxies.is_empty() {
         return Origin { remote_addr: "", host: host, is_secure: false }
     }
-    let addr = client_from(req.header("X-Forwarded-For") ?? "", config.trusted_proxies)
-    let secure = first_value_is(req.header("X-Forwarded-Proto") ?? "", "https")
+    let addr = client_from(header_lines(req, "X-Forwarded-For"), config.trusted_proxies)
+    let secure = last_value_is(header_lines(req, "X-Forwarded-Proto"), "https")
     Origin { remote_addr: addr, host: host, is_secure: secure }
+}
+
+/// The values of every header line of `req` named `name` (ASCII case ignored), each trimmed of
+/// spaces and tabs, joined in written order with `", "`: one list, as a proxy chain means it.
+/// A line whose value is not UTF-8 is skipped, as upstream's `Request.header` skips it. Reading
+/// stops once the text is longer than `HEADER_READ_MAX`, so the readers here refuse it whole;
+/// linear in the header section, and every byte is read through a clamped accessor.
+priv fn header_lines(req: http.Request, name: str) -> str {
+    let rx = req.rx.view_of()
+    let from = req.head.headers.off.to_u64()
+    let to = std.num.min(from.saturating_add(req.head.headers.len.to_u64()), rx.len())
+    let out = ""
+    let at = from
+    while at < to {
+        let end = at
+        while end < to && byte_of(rx, end) != '\n' {
+            end += 1
+        }
+        if header_value_in(rx, at, end, name) is .Some(value) {
+            if !out.is_empty() {
+                out.push(", ")
+            }
+            out.push(value)
+            if out.len() > HEADER_READ_MAX {
+                return out
+            }
+        }
+        at = end.saturating_add(1)
+    }
+    out
+}
+
+/// The trimmed value of the header line `rx[from..to]` (its `\r` dropped) when the line's name is
+/// `name` in any ASCII case and the value is UTF-8; `None` otherwise.
+priv fn header_value_in(rx: [u8], from: u64, to: u64, name: str) -> Option<str> {
+    let n = name.len()
+    if to.saturating_sub(from) <= n || byte_of(rx, from.saturating_add(n)) != ':' {
+        return .None
+    }
+    for i in 0..n {
+        if lower_byte(byte_of(rx, from + i)) != lower_byte(name.byte(i)) {
+            return .None
+        }
+    }
+    let lo = from + n + 1
+    let hi = to
+    if hi > lo && byte_of(rx, hi - 1) == '\r' {
+        hi -= 1
+    }
+    while lo < hi && is_ows(byte_of(rx, lo)) {
+        lo += 1
+    }
+    while hi > lo && is_ows(byte_of(rx, hi - 1)) {
+        hi -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(hi.saturating_sub(lo))
+    for i in lo..hi {
+        out.push_byte(byte_of(rx, i))
+    }
+    let .Ok(value) = try std.text.from_utf8_slice(out.view_of()) else { return .None }
+    .Some(value)
+}
+
+/// The byte of `data` at `i`, or 0 past its end.
+priv fn byte_of(data: [u8], i: u64) -> u8 {
+    if i < data.len() { data[i] } else { 0 }
+}
+
+priv fn is_ows(c: u8) -> bool {
+    c == ' ' || c == '\t'
 }
 
 /// The client in an `X-Forwarded-For` value: the rightmost entry no trusted proxy added, when
@@ -65,13 +137,17 @@ priv fn is_address(text: str) -> bool {
     true
 }
 
-/// Whether the first comma-separated value of `text`, trimmed, is `want` in any ASCII case.
-priv fn first_value_is(text: str, want: str) -> bool {
+/// Whether the last comma-separated value of `text`, trimmed, is `want` in any ASCII case: the
+/// value the nearest proxy wrote.
+priv fn last_value_is(text: str, want: str) -> bool {
     if text.len() > HEADER_READ_MAX {
         return false
     }
-    let comma = text.find(",") ?? text.len()
-    lower(piece(text, 0, comma).trim()) == want
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != ',' {
+        at -= 1
+    }
+    lower(piece(text, at, text.len()).trim()) == want
 }
 
 /// The host of a `Host` header value: without its port, lower-cased. `""` for anything that is
@@ -385,8 +461,13 @@ priv fn form_field(text: str, name: str) -> Option<str> {
 }
 
 /// `text[from..to]` with `+` as a space and each `%XX` decoded; bytes that are not UTF-8 are
-/// replaced.
-priv fn form_decode(text: str, from: u64, to: u64) -> str {
+/// replaced. `to` is clamped to the text and an empty or reversed range is `""`, so no position
+/// a caller passes traps.
+priv fn form_decode(text: str, from: u64, to_given: u64) -> str {
+    let to = std.num.min(to_given, text.len())
+    if from >= to {
+        return ""
+    }
     let out = std.bytes.Bytes.with_capacity(to - from)
     let i = from
     while i < to {

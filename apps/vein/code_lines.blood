@@ -1,0 +1,184 @@
+namespace veincli
+
+// The lines of code the text scans of `vein check` read (ruling L-scan-dots): the markup scan
+// (`markup_scan`) and the code rules (`code_scan`). Before any match a line loses its trailing
+// `//` comment (outside string literals) and is normalised: runs of spaces and tabs become one
+// space, the space on either side of a `.` and before a `(` or a `:` goes, and the ends are
+// trimmed. A line whose code then starts with `.` joins the code line before it, and a line
+// whose code ends with `.` is joined by the next one, the comment and blank lines between
+// skipped; a line starting with `{` joins a line ending with a dotted path (`vein.mail.Message`
+// then `{`). So `html . begin(…)`, `i .lit ("…")`, `sql.` then `frag(x)`, and `sql // note`
+// then `.frag(x)` read as `html.begin(…)`, `i.lit("…")` and `sql.frag(x)`.
+
+/// One physical line's part of a code line: where it starts in the joined text, and the reason
+/// of the counted `// vein:trusted <reason>` it carries, if any.
+priv struct Segment {
+    from: u64
+    reason: Option<str>
+}
+
+/// One line of code as the scans read it.
+priv struct CodeLine {
+    /// `path:line: ` of its first physical line.
+    at: str
+    /// The normalised text, the continuation lines joined to it, without comments.
+    text: str
+    /// Its physical lines, in order (one when nothing was joined).
+    segments: Vec<Segment>
+    /// The line carried a counted trusted marker with no reason (its code is not read).
+    unreasoned: bool
+}
+
+/// The reason that covers the text `[from, to)` of `l` (ruling on minor 5 of the security
+/// review): a marker counts only on a physical line the text lies on, so a marker on one line of
+/// a joined line never covers a call wholly on another.
+priv fn reason_over(l: CodeLine, from: u64, to: u64) -> Option<str> {
+    let count = l.segments.len()
+    for i in 0..count {
+        let s = l.segments.get_cloned(i) ?? Segment { from: 0, reason: .None }
+        let end = if i + 1 < count { (l.segments.get_cloned(i + 1) ?? s.clone()).from } else { l.text.len() }
+        if s.reason is .Some(why) && from < end && to > s.from { return .Some(why.clone()) }
+    }
+    .None
+}
+
+/// `text` normalised as the module comment says. Linear; never traps.
+priv fn normalised(text: str) -> str {
+    let collapsed: Vec<u8> = []
+    let blank = false
+    // The byte last written, `.` before the first (so no leading space is written).
+    let last: u8 = '.'
+    for b in std.bytes.of_str(text) {
+        if b == ' ' || b == '\t' {
+            blank = true
+            continue
+        }
+        if blank {
+            if b != '.' && b != '(' && b != ':' && last != '.' {
+                collapsed.push(' ')
+            }
+            blank = false
+        }
+        collapsed.push(b)
+        last = b
+    }
+    std.text.from_utf8_lossy(collapsed)
+}
+
+/// `line` up to its trailing `//` comment, a `//` inside a `"…"` string (a `\` escaping the byte
+/// after it) or a character literal not counted. Raw and block strings across lines are not
+/// tracked (a lint).
+priv fn without_comment(line: str) -> str {
+    let n = line.len()
+    let in_string = false
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if in_string {
+            if c == '\\' {
+                i += 2
+                continue
+            }
+            if c == '"' { in_string = false }
+        } else {
+            if c == '\'' {
+                // A character literal is one token: `'x'`, or an escape `'\x'` up to its closing
+                // quote (`'\"'`, `'\\'`, `'\u{…}'`), so the quote inside it opens no string.
+                let width = char_literal_width(line, i)
+                if width > 0 {
+                    i += width
+                    continue
+                }
+            }
+            if c == '"' { in_string = true }
+            if c == '/' && i + 1 < n && line.byte(i + 1) == '/' { return bytes_between(line, 0, i) }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// The bytes of the character literal opening at `at` in `line` (`'x'` is 3; `'\x'` and longer
+/// escapes run to the closing quote, at most 12 bytes); 0 when no literal opens there.
+priv fn char_literal_width(line: str, at: u64) -> u64 {
+    let n = line.len()
+    if at + 2 >= n { return 0 }
+    if line.byte(at + 1) != '\\' {
+        return if line.byte(at + 2) == '\'' { 3 } else { 0 }
+    }
+    let j = at + 3
+    while j < n && j < at + 12 {
+        if line.byte(j) == '\'' { return j - at + 1 }
+        j += 1
+    }
+    0
+}
+
+/// Whether `text` ends with a dotted path (`a.b`, the last byte an identifier byte), which a
+/// line starting with `{` continues.
+priv fn ends_with_path(text: str) -> bool {
+    let i = text.len()
+    while i > 0 && (is_identifier_byte(text.byte(i - 1)) || text.byte(i - 1) == '.') { i -= 1 }
+    let tail = bytes_between(text, i, text.len())
+    tail.contains(".") && !tail.ends_with(".")
+}
+
+/// The code lines of `lines` (each `(at, line)`, in file order). A line whose text starts with
+/// `//` (after indentation) or is blank is no code line. A counted trusted marker
+/// (`trusted_marker_at`) cuts its line: with a reason the code before it is read and the reason
+/// kept for that physical line; with none the line is reported `unreasoned` and nothing of it is
+/// read. The rest loses its trailing comment and is normalised; it joins the code line before it
+/// when it starts with `.`, when that line ends with `.`, or when it starts with `{` and that
+/// line ends with a dotted path (keeping that line's `at`).
+priv fn code_lines(lines: Vec<(str, str)>) -> Vec<CodeLine> {
+    let out: Vec<CodeLine> = []
+    // Whether the last line in `out` is code a continuation may join, and its text.
+    let joinable = false
+    let last_text = ""
+    for (at, line) in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") { continue }
+        let code = line.clone()
+        let reason: Option<str> = .None
+        if trusted_marker_at(line) is .Some(cut) {
+            let why = bytes_between(line, cut + 2 + TRUSTED_MARKER.len(), line.len()).trim()
+            if why.is_empty() {
+                out.push(CodeLine { at: at.clone(), text: "", segments: [], unreasoned: true })
+                joinable = false
+                continue
+            }
+            code = bytes_between(line, 0, cut)
+            reason = .Some(why)
+        }
+        let text = normalised(without_comment(code))
+        if text.is_empty() { continue }
+        let joins = joinable && (text.starts_with(".") || last_text.ends_with(".") || (text.starts_with("{") && ends_with_path(last_text)))
+        joinable = true
+        if joins {
+            let prev = out.pop() ?? CodeLine { at: at.clone(), text: "", segments: [], unreasoned: false }
+            let joined = prev.text.clone()
+            if text.starts_with("{") { joined.push(" ") }
+            let segments = prev.segments.clone()
+            segments.push(Segment { from: joined.len(), reason })
+            joined.push(text)
+            last_text = joined.clone()
+            out.push(CodeLine { at: prev.at.clone(), text: joined, segments, unreasoned: false })
+        } else {
+            last_text = text.clone()
+            out.push(CodeLine { at: at.clone(), text, segments: [Segment { from: 0, reason }], unreasoned: false })
+        }
+    }
+    out
+}
+
+/// The physical lines of `text`, each with its `path:line: ` (`shown` is the file's path as
+/// printed).
+priv fn numbered_lines(shown: str, text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        out.push(("$shown:$number: ", line.clone()))
+    }
+    out
+}

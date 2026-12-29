@@ -1,0 +1,412 @@
+namespace vein.mailbox
+
+// Taking a message in together with what must be kept with it (ruling L-accept-then): the
+// message and what `then` writes are kept together or not at all, and no bytes outlive a
+// failure. On a real SQLite engine and the counted blob store.
+
+/// The mailbox tables and a table for `then` to write to.
+priv fn tables_and_marks() needs { sql.Db } fails { sql.Error } {
+    tables()?
+    sql.exec_script("CREATE TABLE marks (message INTEGER NOT NULL);")?
+}
+
+/// What an app's `then` does: writes a row in the transaction it is given, as an enqueue would.
+priv fn mark(tx: u64, m: Inbound) needs { sql.Db } fails { Error } {
+    provide { sql.InTx(tx) } {
+        let _ = sql.exec("INSERT INTO marks (message) VALUES (?)", [.Int(m.id)]) catch { e => fail Error.Database(e) }
+    }
+}
+
+/// Takes `raw` in with a `then` that writes its mark, and fails after it when `failing`.
+priv fn taken_then(raw: [u8], failing: bool) -> Accepted
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error }
+{
+    accept_then(raw, Config {}) { tx, m =>
+        mark(tx, m)?
+        if failing { fail Error.Unrouted }
+    }?
+}
+
+test "a message taken in with a follow-up is new" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert is_new(taken_then(fixture(), false)?)
+    }
+}
+
+test "the follow-up is given the stored message" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let m = inbound_of(taken_then(fixture(), false)?)
+        assert sql.scalar<i64>("SELECT message FROM marks", [])? == m.id
+    }
+}
+
+test "when the follow-up succeeds the row is kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        assert count("vein_inbound_messages")? == 1
+    }
+}
+
+test "when the follow-up succeeds the attachment is kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        assert count("vein_attachments")? == 1
+    }
+}
+
+test "when the follow-up succeeds the bytes are kept and can be read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let m = inbound_of(taken_then(fixture(), false)?)
+        assert Held.held() == 1
+        assert m.raw()? == fixture()
+    }
+}
+
+test "when the follow-up succeeds what it wrote is kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        assert count("marks")? == 1
+    }
+}
+
+test "when the follow-up fails its failure is passed on" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert (try taken_then(fixture(), true)) is .Err(.Unrouted)
+    }
+}
+
+test "when the follow-up fails no row is left" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert count("vein_inbound_messages")? == 0
+    }
+}
+
+test "when the follow-up fails no attachment is left" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert count("vein_attachments")? == 0
+    }
+}
+
+test "when the follow-up fails no blob row is left" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert count("vein_blobs")? == 0
+    }
+}
+
+test "when the follow-up fails no object is left in the store, though one was put" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert Held.puts() == 1
+        assert Held.held() == 0
+    }
+}
+
+test "when the follow-up fails what it wrote is gone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert count("marks")? == 0
+    }
+}
+
+test "a message whose follow-up failed is new when it is delivered again" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert is_new(taken_then(fixture(), false)?)
+    }
+}
+
+test "a known message does not run the follow-up" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = accept(fixture())?
+        // A follow-up that fails: were it run, the call would fail.
+        assert !is_new(taken_then(fixture(), true)?)
+        assert count("marks")? == 0
+    }
+}
+
+test "a known message leaves one row, one blob row and one object" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        let _ = taken_then(fixture(), false)?
+        assert count("vein_inbound_messages")? == 1
+        assert count("vein_blobs")? == 1
+        assert Held.held() == 1
+    }
+}
+
+test "a message delivered three times runs the follow-up once" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        for _ in 0..3 { let _ = taken_then(fixture(), false)? }
+        assert count("marks")? == 1
+    }
+}
+
+// A commit that fails: the follow-up writes a row whose foreign key is checked only at the
+// commit, and names a parent that is not there.
+
+/// Takes the fixture in with a follow-up whose row makes the commit fail.
+priv fn taken_then_uncommittable() -> Accepted
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { Error }
+{
+    accept_then(fixture(), Config {}) { tx, _m =>
+        provide { sql.InTx(tx) } {
+            let _ = sql.exec("INSERT INTO pins (anchor) VALUES (99)", []) catch { e => fail Error.Database(e) }
+        }
+    }?
+}
+
+priv fn tables_and_pins() needs { sql.Db } fails { sql.Error } {
+    tables()?
+    sql.exec_script("CREATE TABLE anchors (id INTEGER PRIMARY KEY); CREATE TABLE pins (anchor INTEGER NOT NULL REFERENCES anchors (id) DEFERRABLE INITIALLY DEFERRED);")?
+}
+
+test "a commit that fails is a Database failure" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_pins()?
+        assert (try taken_then_uncommittable()) is .Err(.Database(_))
+    }
+}
+
+test "a commit that fails leaves no row and no blob row" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_pins()?
+        let _ = try taken_then_uncommittable()
+        assert count("vein_inbound_messages")? == 0
+        assert count("vein_blobs")? == 0
+    }
+}
+
+test "a commit that fails removes the bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_pins()?
+        let _ = try taken_then_uncommittable()
+        assert Held.puts() == 1
+        assert Held.held() == 0
+    }
+}
+
+test "after a commit that failed the database takes the next message" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_pins()?
+        let _ = try taken_then_uncommittable()
+        assert is_new(accept(fixture())?)
+    }
+}
+
+// A commit whose failure does not say what happened (ruling L-commit-unknown): a database
+// double fails the first commit it is asked for, in one of three ways.
+
+/// How `Flaky.Db` fails its first commit.
+@derive(Copy, Eq)
+priv enum Commit {
+    /// The commit took effect, and then the failure was reported (the connection was lost
+    /// after the server committed).
+    TookEffect
+    /// The transaction was rolled back, and the failure reported.
+    DidNot
+    /// The commit took effect, the failure was reported, and every read after it fails too.
+    CannotTell
+}
+
+priv layer Flaky.Db(how: Commit): sql.Db needs { sql.Db } {
+    let failed: Shared<Mutex<bool>> = Shared.new_mutex(false)
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let already: bool = failed.with_mutex { f =>
+            let was = f
+            f = true
+            was
+        }
+        if already { return sql.Db.commit(tx_id)? }
+        if how is .DidNot { sql.Db.rollback(tx_id)? } else { sql.Db.commit(tx_id)? }
+        fail .Connection
+    }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let blind: bool = failed.with_mutex { f => f }
+        if blind && how is .CannotTell { fail .Connection }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    ..
+}
+
+/// Takes the fixture in through a database whose first commit fails as `how` says; answers
+/// what `accept_then` answered, as a word.
+priv fn through_flaky(how: Commit) -> str
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log }
+{
+    provide { Flaky.Db(how) } {
+        match try taken_then(fixture(), false) {
+            .Ok(.New(_)) => "new",
+            .Ok(.Known(_)) => "known",
+            .Err(.Database(.Connection)) => "database: connection",
+            .Err(_) => "another failure",
+        }
+    }
+}
+
+test "a commit that took effect though it reported a failure answers New" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.TookEffect) == "new"
+    }
+}
+
+test "a commit that took effect keeps the row, what the follow-up wrote, and the bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert count("vein_inbound_messages")? == 1
+        assert count("marks")? == 1
+        assert load(1)?.raw()? == fixture()
+    }
+}
+
+test "after a commit that took effect, the relay's retry is known and the message can still be read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert !is_new(taken_then(fixture(), false)?)
+        assert load(1)?.raw()? == fixture()
+        assert Held.held() == 1
+    }
+}
+
+test "a commit that took effect is one Info record with op=accept, and nothing is undone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = through_flaky(.TookEffect)
+        assert Lines.lines() == ["Level.Info vein.mailbox message stored op=accept id=1 state=pending bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a commit that did not take effect passes the failure on" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.DidNot) == "database: connection"
+    }
+}
+
+test "a commit that did not take effect leaves no row, no blob row and no bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.DidNot)
+        assert count("vein_inbound_messages")? == 0
+        assert count("vein_blobs")? == 0
+        assert Held.held() == 0
+    }
+}
+
+test "a commit nobody can tell the outcome of passes the failure on" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert through_flaky(.CannotTell) == "database: connection"
+    }
+}
+
+test "a commit nobody can tell the outcome of keeps the bytes" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert Held.held() == 1
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "after a commit nobody could tell the outcome of, the message that was committed can be read" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert load(1)?.raw()? == fixture()
+    }
+}
+
+test "a commit nobody can tell the outcome of is one Warn record with op=unknown and its size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = through_flaky(.CannotTell)
+        assert Lines.lines() == ["Level.Warn vein.mailbox commit outcome unknown: bytes kept op=unknown bytes=${FIXTURE.len()}"]
+    }
+}
+
+// The checks before anything is stored are `accept`'s.
+
+test "a message that is too large fails TooLarge and the follow-up is not run" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let raw: Vec<u8> = Vec.filled<u8>(26_214_401, 'a')
+        assert (try taken_then(raw, false)) is .Err(.TooLarge)
+        assert Held.puts() == 0
+        assert count("marks")? == 0
+    }
+}
+
+test "a malformed message fails Malformed and the follow-up is not run" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        assert (try taken_then(std.bytes.of_str("no colon\r\n\r\nx"), false)) is .Err(.Malformed(.BadHeader))
+        assert Held.puts() == 0
+        assert count("marks")? == 0
+    }
+}
+
+test "a row that cannot be written fails Database, removes the blob and does not run the follow-up" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        sql.exec_script(vein.storage.schema_sql(.Sqlite))?
+        sql.exec_script("CREATE TABLE marks (message INTEGER NOT NULL);")?
+        assert (try taken_then(fixture(), false)) is .Err(.Database(_))
+        assert Held.held() == 0
+        assert count("vein_blobs")? == 0
+        assert count("marks")? == 0
+    }
+}
+
+// The records.
+
+test "a message kept with its follow-up is one Info record with op=accept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        assert Lines.lines() == ["Level.Info vein.mailbox message stored op=accept id=1 state=pending bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a known message taken in with a follow-up is one Info record with op=known, and nothing is undone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), std.Log.Null } {
+        tables_and_marks()?
+        let _ = taken_then(fixture(), false)?
+        let lines = provide { KeptLog } {
+            let _ = taken_then(fixture(), false)?
+            Lines.lines()
+        }
+        assert lines == ["Level.Info vein.mailbox message already stored op=known id=1 state=pending bytes=${FIXTURE.len()}"]
+    }
+}
+
+test "a message undone by its follow-up is one Warn record with op=undone and its size" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, DrawnKeys, sql.sqlite.Memory, CountedBlobs(false, false), KeptLog } {
+        tables_and_marks()?
+        let _ = try taken_then(fixture(), true)
+        assert Lines.lines() == ["Level.Warn vein.mailbox message not kept op=undone bytes=${FIXTURE.len()}"]
+    }
+}

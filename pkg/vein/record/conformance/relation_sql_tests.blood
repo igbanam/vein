@@ -113,8 +113,8 @@ priv fn sql_rows() -> Vec<SqlRow> {
         },
         SqlRow {
             case: .GroupCount
-            sqlite: "SELECT COUNT(*) FROM (SELECT \"posts\".\"id\" FROM \"posts\" GROUP BY \"title\") AS vein_sub"
-            postgres: "SELECT COUNT(*) FROM (SELECT \"posts\".\"id\" FROM \"posts\" GROUP BY \"title\") AS vein_sub"
+            sqlite: "SELECT COUNT(*) FROM (SELECT MIN(\"posts\".\"id\") AS vein_id FROM \"posts\" GROUP BY \"title\") AS vein_sub"
+            postgres: "SELECT COUNT(*) FROM (SELECT MIN(\"posts\".\"id\") AS vein_id FROM \"posts\" GROUP BY \"title\") AS vein_sub"
             params: []
         },
         SqlRow {
@@ -272,6 +272,49 @@ test "each_batch sends the recorded sql on sqlite" {
     assert keys.1 == [sql.Val.Int(2)]
     assert rows.0 == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"posts\".\"id\" <= ?) ORDER BY \"posts\".\"id\" ASC"
     assert rows.1 == [sql.Val.Int(2)]
+}
+
+// Every statement a grouped `each_batch(2)` sends for two batches (keys 1, 2, then 3), as text
+// and parameters (ruling W4-35).
+priv fn grouped_batch_statements(dialect: sql.Dialect) -> Vec<(str, Vec<sql.Val>)> {
+    provide { sql.Recorder(dialect) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["vein_id"], items: [sql.Record { vals: [sql.Val.Int(1)] }, sql.Record { vals: [sql.Val.Int(2)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "title", "views", "lock_version"], items: [] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["vein_id"], items: [sql.Record { vals: [sql.Val.Int(3)] }] })
+        let _: Option<()> = try all<Post>().group(sql.ident("title")).each_batch(2, |_rows| {})
+        let found: Vec<(str, Vec<sql.Val>)> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Query { sql, params } => { found.push((sql.clone(), params.clone())) },
+                _ => {},
+            }
+        }
+        found
+    }
+}
+
+priv const GROUPED_KEYS: str = "SELECT MIN(\"posts\".\"id\") AS vein_id FROM \"posts\" GROUP BY \"title\""
+
+test "a grouped each_batch pages over the groups' smallest keys on sqlite" {
+    let seen = grouped_batch_statements(.Sqlite)
+    assert seen.len() == 4
+    assert seen[0].0 == "SELECT vein_sub.vein_id FROM ($GROUPED_KEYS) AS vein_sub ORDER BY vein_sub.vein_id ASC LIMIT ?"
+    assert seen[0].1 == [sql.Val.Int(2)]
+    assert seen[1].0 == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"posts\".\"id\" <= ?) AND (\"posts\".\"id\" IN ($GROUPED_KEYS)) ORDER BY \"posts\".\"id\" ASC"
+    assert seen[1].1 == [sql.Val.Int(2)]
+    assert seen[2].0 == "SELECT vein_sub.vein_id FROM ($GROUPED_KEYS) AS vein_sub WHERE vein_sub.vein_id > ? ORDER BY vein_sub.vein_id ASC LIMIT ?"
+    assert seen[2].1 == [sql.Val.Int(2), sql.Val.Int(2)]
+    assert seen[3].0 == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"posts\".\"id\" > ?) AND (\"posts\".\"id\" <= ?) AND (\"posts\".\"id\" IN ($GROUPED_KEYS)) ORDER BY \"posts\".\"id\" ASC"
+    assert seen[3].1 == [sql.Val.Int(2), sql.Val.Int(3)]
+}
+
+test "a grouped each_batch pages over the groups' smallest keys on postgres" {
+    let seen = grouped_batch_statements(.Postgres)
+    assert seen.len() == 4
+    assert seen[0].0 == "SELECT vein_sub.vein_id FROM ($GROUPED_KEYS) AS vein_sub ORDER BY vein_sub.vein_id ASC LIMIT $$1"
+    assert seen[1].0 == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"posts\".\"id\" <= $$1) AND (\"posts\".\"id\" IN ($GROUPED_KEYS)) ORDER BY \"posts\".\"id\" ASC"
+    assert seen[2].0 == "SELECT vein_sub.vein_id FROM ($GROUPED_KEYS) AS vein_sub WHERE vein_sub.vein_id > $$1 ORDER BY vein_sub.vein_id ASC LIMIT $$2"
+    assert seen[3].0 == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"views\", \"posts\".\"lock_version\" FROM \"posts\" WHERE (\"posts\".\"id\" > $$1) AND (\"posts\".\"id\" <= $$2) AND (\"posts\".\"id\" IN ($GROUPED_KEYS)) ORDER BY \"posts\".\"id\" ASC"
 }
 
 test "each_batch sends the recorded sql on postgres" {

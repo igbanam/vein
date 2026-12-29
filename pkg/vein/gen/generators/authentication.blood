@@ -41,13 +41,49 @@ priv fn authentication_plan(app: str, version: i64, api_only: bool, database: Da
         if version == 9_223_372_036_854_775_807 {
             fail .BadName { name: "$version" }
         }
-        return api_authentication_plan(package, version)
+        return api_authentication_plan(package, version, database)
     }
     full_authentication_plan(package, version, database)?
 }
 
 /// The note every authentication plan prints about the sign-in limit it does not have.
 priv const NO_ACCOUNT_LIMIT_NOTE: str = "there is no per-account sign-in limit, by design: one would let anyone lock a user out by failing as them; the limit is per client address, so list your proxy in web.trusted_proxies, and add a second factor or a challenge where you need more"
+
+/// `PasswordResetMail` and the head of `send_with_database` for the app's engine: SQLite gives the
+/// layer the database file's path; on PostgreSQL the layer reads the URL itself (`database_url`,
+/// `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn reset_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_RESET_LAYER,
+        .Postgresql => POSTGRESQL_RESET_LAYER,
+    }
+}
+
+/// `PasswordResetMail` in a SQLite app.
+priv const SQLITE_RESET_LAYER: str = r#"/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
+/// the app's database (`database`, the `database` setting) and its keys (`key_ring`, as `serve`
+/// does), then `send_reset_mail`.
+pub layer PasswordResetMail(database: str): PasswordResets needs { HostServices, std.Log, vein.mail.Delivery } {
+    fn send(email: str) fails { vein.job.Error } {
+        send_with_database(email, database)?
+    }
+}
+
+/// `send_reset_mail` over the database `database` and the app's keys.
+priv fn send_with_database(email: str, database: str) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {"#
+
+/// `PasswordResetMail` in a PostgreSQL app.
+priv const POSTGRESQL_RESET_LAYER: str = r#"/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
+/// the app's database (its URL from `database_url`, which holds the password and stays redacted)
+/// and its keys (`key_ring`, as `serve` does), then `send_reset_mail`.
+pub layer PasswordResetMail: PasswordResets needs { HostServices, std.Log, vein.mail.Delivery, vein.Secrets } {
+    fn send(email: str) fails { vein.job.Error } {
+        send_with_database(email, database_url())?
+    }
+}
+
+/// `send_reset_mail` over the database at `database` and the app's keys.
+priv fn send_with_database(email: str, database: std.Redacted<str>) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {"#
 
 /// The body of the reset job's `send_with_database` for the app's engine: the keys are moved
 /// into `Keys.Live` first (a key ring must be consumed on every path), then SQLite opens the file
@@ -57,7 +93,7 @@ priv fn reset_db_body(database: Database) -> str {
     let ring = "    let ring = key_ring() catch {\n        _ => fail vein.job.Error.Failed { message: \"the reset mail was not sent: the keys could not be read\" },\n    }\n"
     match database {
         .Sqlite => "${ring}    let sent = try {\n        provide { vein.crypto.Keys.Live(move ring), sql.sqlite.Open(database, .{}) } { try send_reset_mail(email) }\n    }\n    match sent {\n        .Ok(.Ok(_)) => {},\n        .Ok(.Err(e)) => fail e,\n        .Err(e) => fail vein.job.Error.Database(e),\n    }\n",
-        .Postgresql => "    let pool = sql.pg.Pool.open_url(database) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${ring}    provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) } { send_reset_mail(email)? }\n",
+        .Postgresql => "    let pool = sql.pg.Pool.open_url(database.expose()) catch {\n        e => fail vein.job.Error.Database(e),\n    }\n    defer sql.pg.Pool.close(move pool)\n${ring}    provide { vein.crypto.Keys.Live(move ring), sql.pg.Pooled(pool) } { send_reset_mail(email)? }\n",
     }
 }
 
@@ -87,7 +123,7 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
         users_migration_file(app, version),
         File { path: "app/controllers/authentication.blood", contents: with_auth_names("$FULL_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$FULL_AUTHENTICATION_TAIL_TEXT", app, version) },
         File { path: "app/controllers/sessions.blood", contents: with_auth_names(FULL_SESSIONS_TEXT, app, version) },
-        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT.replace("__RESET_DB_BODY__", reset_db_body(database)), app, version) },
+        File { path: "app/controllers/passwords.blood", contents: with_auth_names(FULL_PASSWORDS_TEXT.replace("__RESET_LAYER__", reset_layer(database)).replace("__RESET_DB_BODY__", reset_db_body(database)), app, version) },
         File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$FULL_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$FULL_TESTS_TEXT", app, version) },
         File { path: "app/views/sessions/new.html.vein", contents: with_auth_names(SESSIONS_NEW_VIEW, app, version) },
         File { path: "app/views/passwords/new.html.vein", contents: with_auth_names(PASSWORDS_NEW_VIEW, app, version) },
@@ -102,7 +138,11 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// A password-reset mail to send for `email`, if a user has it (`PasswordResets`).\nPasswordReset { email: str }\n" })
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".PasswordReset { email } => PasswordResets.send(email)?,\n" })
     edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "PasswordResets,\n" })
-    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Password resets: the worker mints each link when it sends the mail.\nPasswordResetMail(settings.database.clone()),\n" })
+    let reset_mail = match database {
+        .Sqlite => "PasswordResetMail(settings.database.clone()),\n",
+        .Postgresql => "PasswordResetMail,\n",
+    }
+    edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Password resets: the worker mints each link when it sends the mail.\n$reset_mail" })
     edits.push(migrations_edit(version))
     edits.push(models_edit("User"))
     edits.push(Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" })
@@ -123,8 +163,9 @@ priv fn full_authentication_plan(app: str, version: i64, database: Database) -> 
     Plan { files, edits, notes }
 }
 
-/// The `--api` app's plan.
-priv fn api_authentication_plan(app: str, version: i64) -> Plan {
+/// The `--api` app's plan on `database`, with the nightly trim of expired sessions
+/// (`session_trim_files`, `session_trim_edits`; WP-43a-wire).
+priv fn api_authentication_plan(app: str, version: i64, database: Database) -> Plan {
     let next = version + 1
     let edits: Vec<Edit> = [
         migrations_edit(version),
@@ -134,16 +175,19 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
         Edit { path: "app/site.blood", anchor: "// vein:controllers", insert: "Authentication.Live,\n" },
     ]
     for e in move site_edits("session", "Sessions", "/session") { edits.push(move e) }
+    for e in move session_trim_edits(database) { edits.push(move e) }
+    let files: Vec<File> = [
+        File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
+        File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
+        users_migration_file(app, version),
+        File { path: "db/migrate/${next}_create_sessions.blood", contents: with_auth_names(SESSIONS_MIGRATION_TEXT, app, version) },
+        File { path: "app/controllers/authentication.blood", contents: with_auth_names("$API_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$API_AUTHENTICATION_TAIL_TEXT", app, version) },
+        File { path: "app/controllers/sessions.blood", contents: with_auth_names(API_SESSIONS_TEXT, app, version) },
+        File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$API_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$API_TESTS_TEXT", app, version) },
+    ]
+    for f in move session_trim_files(app, database) { files.push(move f) }
     Plan {
-        files: [
-            File { path: "app/models/user.blood", contents: with_auth_names("$USER_HEAD_TEXT$USER_API_TAIL_TEXT", app, version) },
-            File { path: "app/models/session.blood", contents: with_auth_names(SESSION_MODEL_TEXT, app, version) },
-            users_migration_file(app, version),
-            File { path: "db/migrate/${next}_create_sessions.blood", contents: with_auth_names(SESSIONS_MIGRATION_TEXT, app, version) },
-            File { path: "app/controllers/authentication.blood", contents: with_auth_names("$API_AUTHENTICATION_TEXT$AUTHENTICATE_TEXT$API_AUTHENTICATION_TAIL_TEXT", app, version) },
-            File { path: "app/controllers/sessions.blood", contents: with_auth_names(API_SESSIONS_TEXT, app, version) },
-            File { path: "app/controllers/authentication_tests.blood", contents: with_auth_names("$API_TESTS_HEAD_TEXT$COUNTING_KEYS_TEXT$API_TESTS_TEXT", app, version) },
-        ],
+        files,
         edits,
         notes: [
             "run `vein db migrate` to create the users and sessions tables",
@@ -152,6 +196,7 @@ priv fn api_authentication_plan(app: str, version: i64) -> Plan {
             "a controller whose routes are for signed-in clients names Authentication in its needs and starts each action with `let user = Authentication.require()?`",
             "sign-in is limited per client address, which is known only behind a proxy listed in web.trusted_proxies; without one every client shares one limit",
             NO_ACCOUNT_LIMIT_NOTE,
+            SESSION_TRIM_NOTE,
         ],
     }
 }
@@ -185,13 +230,14 @@ priv const SESSIONS_MIGRATION_TEXT: str = r#"// Creates the sessions table, writ
 namespace __APP__
 
 /// Creates `sessions`: one row per bearer token, holding its user and the SHA-256 of the token
-/// (unique), never the token, then `created_at` and `updated_at`.
+/// (unique), never the token, then `created_at` and `updated_at`; `created_at` indexed for the
+/// nightly trim of expired sessions (app/session_trim.blood).
 pub fn migration___NEXT__() -> vein.record.Migration {
     vein.record.Migration.new(__NEXT__, "create_sessions").create_table("sessions") { mut t =>
         t.references("users", vein.record.ReferenceOptions { null: false })
         t.column("token_digest", .Text, vein.record.ColumnOptions { null: false })
         t.timestamps()
-    }.add_index("sessions", ["token_digest"], vein.record.IndexOptions { unique: true })
+    }.add_index("sessions", ["token_digest"], vein.record.IndexOptions { unique: true }).add_index("sessions", ["created_at"])
 }
 "#
 
@@ -658,8 +704,6 @@ pub layer Passwords.Live: Passwords
         vein.web.redirect(SIGN_IN_PATH)
     }
 
-    // The page's address and form hold the token: `no-referrer` keeps it out of every `Referer`,
-    // and `no-store` out of every cache (the browser's back button included).
     fn edit(_req: http.Request) -> http.Response fails { http.Answered } {
         let _link = vein.web.params<ResetLink>(_req)?
         let reply = match try user_for_reset(_link.token) {
@@ -674,7 +718,7 @@ pub layer Passwords.Live: Passwords
             },
             .Err(e) => vein.web.record.reply(.Err(e.clone())),
         }
-        reply.with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-store")
+        reset_page(reply)
     }
 
     fn update(_req: http.Request) -> http.Response fails { http.Answered } {
@@ -693,7 +737,7 @@ pub layer Passwords.Live: Passwords
         if !_errors.is_empty() {
             let _page = vein.view.Page.current()
             let _again = NewPassword { token: _form.token.clone(), password: "", password_confirmation: "" }
-            return vein.web.html(422, views.layouts.application(_page, "Choose a new password", views.passwords.edit(_page, _again, _errors)))
+            return reset_page(vein.web.html(422, views.layouts.application(_page, "Choose a new password", views.passwords.edit(_page, _again, _errors))))
         }
         match try User.change_password(user, _form.password) {
             .Ok(_) => {
@@ -703,6 +747,13 @@ pub layer Passwords.Live: Passwords
             .Err(e) => vein.web.record.reply(.Err(e)),
         }
     }
+}
+
+/// `reply` with the headers of every page that holds a reset token (`edit`, and `update` when it
+/// shows the form again): the page's address and form hold the token, so `no-referrer` keeps it
+/// out of every `Referer`, and `no-store` out of every cache (the browser's back button included).
+priv fn reset_page(move reply: http.Response) -> http.Response {
+    reply.with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-store")
 }
 
 /// The longest address a reset request queues; no user can have a longer one (`UserDraft`).
@@ -728,17 +779,7 @@ pub service PasswordResets {
     fn send(email: str) fails { vein.job.Error }
 }
 
-/// `PasswordResets` for the app's lifetime (`main.blood`, at `// vein:layers`): each `send` opens
-/// the app's database (`database`, the `database` setting) and its keys (`key_ring`, as `serve`
-/// does), then `send_reset_mail`.
-pub layer PasswordResetMail(database: str): PasswordResets needs { HostServices, std.Log, vein.mail.Delivery } {
-    fn send(email: str) fails { vein.job.Error } {
-        send_with_database(email, database)?
-    }
-}
-
-/// `send_reset_mail` over the database `database` and the app's keys.
-priv fn send_with_database(email: str, database: str) needs { HostServices, std.Log, vein.mail.Delivery } fails { vein.job.Error } {
+__RESET_LAYER__
 __RESET_DB_BODY__}
 
 /// The reset mail for the user whose address is `email`, delivered now; nothing for an address
@@ -755,6 +796,8 @@ priv fn send_reset_mail(email: str) needs { sql.Db, vein.crypto.Keys, std.sys.Cl
     }
     let link = "$SITE_URL/passwords/edit?token=$token"
     deliver_mail(PasswordsMailer.reset(vein.mail.Address { email: user.email.clone() }, link))?
+    // A count alone: never the address, the token or the link.
+    std.Log.log(.Info, "__APP__.passwords", "reset mail sent", [.Uint("to_count", 1)])
 }
 "#
 
@@ -1656,6 +1699,48 @@ test "a reset link that is not valid is answered with no referrer too" {
         ready()?
         let b = vein.testing.Browser.new()?
         assert b.get("/passwords/edit?token=forged").header("Referrer-Policy") == .Some("no-referrer")
+    }
+}
+
+test "a reset form shown again after a refused password is kept in no cache" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live, vein.mail.Delivery.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = mailed_reset_token()?
+        let _ = b.get("/passwords/edit?token=$token")
+        let again = b.submit("form", [("password[password]", "short"), ("password[password_confirmation]", "short")])
+        assert again.status == 422
+        assert again.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "a reset form shown again after a refused password is sent with no referrer" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live, vein.mail.Delivery.Memory,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let _ = seed_ada()?
+        let b = vein.testing.Browser.new()?
+        let _ = b.get("/passwords/new")
+        let _ = b.submit("form", [("password_request[email]", ADA_EMAIL)])
+        let token = mailed_reset_token()?
+        let _ = b.get("/passwords/edit?token=$token")
+        let again = b.submit("form", [("password[password]", "a brand new passphrase"), ("password[password_confirmation]", "another passphrase")])
+        assert again.status == 422
+        assert again.header("Referrer-Policy") == .Some("no-referrer")
     }
 }
 

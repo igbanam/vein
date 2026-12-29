@@ -1,0 +1,346 @@
+/// The `vein.cable` checks (Steps 2 and 5): `PubSub.Db`'s statements and its documented
+/// out-of-order case on PostgreSQL, and `vein.cable.pg.PubSub` (`PubSub.Pg`): order, four
+/// publishers, `LISTEN`/`NOTIFY`, publishing inside a caller's transaction, and a lost listening
+/// connection.
+namespace vein_pg
+
+/// The channel every `vein.cable.pg.PubSub` of these checks uses.
+priv const CHANNEL: str = "vein_pg_cable"
+
+/// Makes `vein_cable_messages` with `vein.cable.schema_sql`.
+priv fn make_cable_table() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    sql.exec_script(vein.cable.schema_sql(.Postgres)) catch { e => fail sql_fail("vein.cable.schema_sql", e) }
+}
+
+/// The text of a `vein.cable.Error`.
+priv fn cable_text(e: vein.cable.Error) -> str {
+    match e {
+        .Backend => "Backend",
+        .TooLarge => "TooLarge",
+        _ => "another vein.cable error",
+    }
+}
+
+priv fn cable_fail(what: str, e: vein.cable.Error) -> Error {
+    .Failed { message: "$what: ${cable_text(e)}" }
+}
+
+/// The payloads of `polled`, as text.
+priv fn texts_of(polled: [vein.cable.Polled]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in polled {
+        out.push(std.text.from_utf8_lossy(p.payload.view_of()))
+    }
+    out
+}
+
+/// True when every id in `polled` is greater than the one before it.
+priv fn rising(polled: [vein.cable.Polled]) -> bool {
+    let last: u64 = 0
+    for p in polled {
+        if p.id <= last {
+            return false
+        }
+        last = p.id
+    }
+    true
+}
+
+// -- cable.db -----------------------------------------------------------------------------
+
+/// `PubSub.Db` on PostgreSQL: `publish` (the insert), `poll` (in id order, at most 100), `head`,
+/// and the trim every 100th publish runs (`DELETE ... WHERE id IN (SELECT ... LIMIT)`), which
+/// removes a row older than 24 hours; then the count cap every publish runs (`DELETE ... WHERE
+/// topic = $1 AND id <= (SELECT ... OFFSET $3)`), which keeps a topic's newest 1,000.
+pub fn check_cable_db(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        let _ = sql"INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ('old', '\\x00'::bytea, 0)".exec() catch { e => fail sql_fail("an old row", e) }
+        provide { vein.cable.PubSub.Db } { cable_db_body()? }
+    }
+}
+
+priv fn cable_db_body() needs { vein.cable.PubSub, sql.Db, sql.pg.Pg } fails { Error } {
+    let start = vein.cable.PubSub.head("t") catch { e => fail cable_fail("head", e) }
+    expect(start == 0, "the head of an empty topic is $start")?
+    for i in 0..150 {
+        vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish", e) }
+    }
+    let got: Vec<vein.cable.Polled> = []
+    let next = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("poll", e) }
+    expect(got.len() == 100 && rising(got), "a poll answered ${got.len()} messages")?
+    expect((texts_of(got).get_cloned(0) ?? "") == "m0", "a poll did not start at the first message")?
+    let rest: Vec<vein.cable.Polled> = []
+    let _ = vein.cable.PubSub.poll("t", next, mut rest) catch { e => fail cable_fail("poll the rest", e) }
+    expect(rest.len() == 50, "the second poll answered ${rest.len()} messages")?
+    let head = vein.cable.PubSub.head("t") catch { e => fail cable_fail("head", e) }
+    expect(head == (rest.get_cloned(49).map { move p => p.id } ?? 0), "the head is not the last message")?
+    let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+    expect(old == 0, "the 100th publish did not trim the old row")?
+    // The count cap (ruling L-cable-budget): past 1,000 messages a topic keeps its newest 1,000.
+    for i in 150..1_150 {
+        vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish past the cap", e) }
+    }
+    let kept = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 't'".scalar<i64>() catch { e => fail sql_fail("count kept", e) }
+    expect(kept == 1_000, "after 1,150 publishes the topic holds $kept rows")?
+    let oldest = sql"SELECT payload FROM vein_cable_messages WHERE topic = 't' ORDER BY id LIMIT 1".scalar<Vec<u8>>() catch { e => fail sql_fail("the oldest kept", e) }
+    expect(std.text.from_utf8_lossy(oldest) == "m150", "the cap did not keep the newest 1,000")?
+}
+
+// -- cable.retention (WP-43b, L-cable-config) ----------------------------------------------
+
+/// The trim with the configured retention bound: `vein.cable.PubSub.DbWith` and
+/// `vein.cable.pg.PubSub` with a retention of one hour. A row two hours old and one a minute old
+/// are there before 100 publishes; the 100th trims the first and keeps the second.
+pub fn check_cable_retention(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let hour = std.time.seconds(3_600)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        aged_rows()?
+        provide { vein.cable.PubSub.DbWith(vein.cable.Config { retention: hour }) } { hundred_publishes()? }
+        let (old, recent) = aged_counts()?
+        expect(old == 0 && recent == 1, "PubSub.DbWith with an hour's retention left $old rows two hours old and $recent a minute old")?
+        aged_rows()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL, retention: hour }, cable_pool) } { hundred_publishes()? }
+        // Both `recent` rows, the first run's and this one's, are inside the hour.
+        let (old2, recent2) = aged_counts()?
+        expect(old2 == 0 && recent2 == 2, "vein.cable.pg.PubSub with an hour's retention left $old2 rows two hours old and $recent2 a minute old")?
+    }
+}
+
+/// One row two hours old (topic `old`) and one a minute old (topic `recent`), by the wall clock.
+priv fn aged_rows() needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.wall().ns
+    let two_hours = now - 7_200_000_000_000
+    let minute = now - 60_000_000_000
+    let _ = sql"INSERT INTO vein_cable_messages (topic, payload, created_at) VALUES ('old', '\\x00'::bytea, ${two_hours}), ('recent', '\\x00'::bytea, ${minute})".exec() catch { e => fail sql_fail("aged rows", e) }
+}
+
+/// How many `old` and `recent` rows are left.
+priv fn aged_counts() -> (i64, i64) needs { sql.Db, sql.pg.Pg } fails { Error } {
+    let old = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'old'".scalar<i64>() catch { e => fail sql_fail("count old", e) }
+    let recent = sql"SELECT count(*) FROM vein_cable_messages WHERE topic = 'recent'".scalar<i64>() catch { e => fail sql_fail("count recent", e) }
+    (old, recent)
+}
+
+/// A hundred publishes on topic `t`: the 100th trims.
+priv fn hundred_publishes() needs { vein.cable.PubSub } fails { Error } {
+    for i in 0..100 {
+        vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish m$i", e) }
+    }
+}
+
+// -- cable.db_out_of_order ----------------------------------------------------------------
+
+/// `PubSub.Db`'s documented case on PostgreSQL ("concurrent publishers may commit ids out of
+/// order, so a reader may skip a message"): publisher A stores a message in a transaction it has
+/// not committed; publisher B, on another connection, publishes and commits a later id; a reader
+/// polls and gets B's; A commits; the reader polls from its cursor. Reproduced: the second poll
+/// answers nothing, and A's message is never read.
+pub fn check_cable_db_out_of_order(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pa = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pa)
+    let pb = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pb)
+    let (first, second) = provide { sql.pg.Pooled(pa) } {
+        make_cable_table()?
+        let tx = sql.Db.begin(.Immediate) catch { e => fail sql_fail("begin A", e) }
+        provide { sql.InTx(tx) } {
+            let _ = vein.cable.store_message("t", std.bytes.of_str("A"), 1) catch { e => fail cable_fail("A's store", e) }
+        }
+        let (seen, cursor) = provide { sql.pg.Pooled(pb) } {
+            provide { vein.cable.PubSub.Db } {
+                vein.cable.PubSub.publish("t", std.bytes.of_str("B")) catch { e => fail cable_fail("B's publish", e) }
+                let got: Vec<vein.cable.Polled> = []
+                let c = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+                (texts_of(got), c)
+            }
+        }
+        sql.Db.commit(tx) catch { e => fail sql_fail("commit A", e) }
+        let later = provide { sql.pg.Pooled(pb) } {
+            provide { vein.cable.PubSub.Db } {
+                let got: Vec<vein.cable.Polled> = []
+                let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("the second poll", e) }
+                texts_of(got)
+            }
+        }
+        (seen, later)
+    }
+    expect(first == ["B"], "the first poll answered ${first.len()} messages")?
+    expect(second.is_empty(), "the reader did read A's message: the documented gap did not occur")?
+}
+
+// -- cable.pg_order -----------------------------------------------------------------------
+
+/// `PubSub.Pg`: five publishes on one topic poll back in order, each with a rising id, from the
+/// head read before them; `head` is the last id.
+pub fn check_cable_pg_order(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move cable_pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            let start = vein.cable.PubSub.head("t") catch { e => fail cable_fail("head", e) }
+            for i in 0..5 {
+                vein.cable.PubSub.publish("t", std.bytes.of_str("m$i")) catch { e => fail cable_fail("publish", e) }
+            }
+            let got: Vec<vein.cable.Polled> = []
+            let _ = vein.cable.PubSub.poll("t", start, mut got) catch { e => fail cable_fail("poll", e) }
+            expect(texts_of(got) == ["m0", "m1", "m2", "m3", "m4"] && rising(got), "the poll answered ${got.len()} messages out of order")?
+            let head = vein.cable.PubSub.head("t") catch { e => fail cable_fail("head after", e) }
+            expect(head == (got.get_cloned(4).map { move p => p.id } ?? 0), "the head is not the last message")?
+        }
+    }
+}
+
+// -- cable.pg_four_publishers -------------------------------------------------------------
+
+/// How many messages each of the four publishers sends.
+priv const EACH_PUBLISHES: u64 = 50
+
+/// "Four publishers on one topic lose nothing": four publishers, each with its own pools and
+/// layer, send 50 messages each on one topic at once, while a reader on a fifth layer polls the
+/// topic every 2 ms from its cursor. The reader gets all 200, none twice, in rising id order, and
+/// each publisher's in the order it sent them.
+pub fn check_cable_pg_four_publishers(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { make_cable_table()? }
+    let done = std.sync.Atomic.new(0u64)
+    let url: str = ctx.url.expose().to_owned()
+    let (u1, u2, u3, u4, ur) = (url.clone(), url.clone(), url.clone(), url.clone(), url.clone())
+    let (s1, s2, s3, s4, sr) = (ctx.schema.clone(), ctx.schema.clone(), ctx.schema.clone(), ctx.schema.clone(), ctx.schema.clone())
+    let (a, b, c, d, r) = scope {
+        let a = fork { publisher(u1, s1, "a", done)? }
+        let b = fork { publisher(u2, s2, "b", done)? }
+        let c = fork { publisher(u3, s3, "c", done)? }
+        let d = fork { publisher(u4, s4, "d", done)? }
+        let r = fork { reader(ur, sr, done)? }
+        (a.join(), b.join(), c.join(), d.join(), r.join())
+    }
+    for one in [a, b, c, d] {
+        if one is .Err(e) { fail failed(message_of(e)) }
+    }
+    let got: Vec<vein.cable.Polled> = match r {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let texts = texts_of(got)
+    expect(texts.len() == 4 * EACH_PUBLISHES, "the reader got ${texts.len()} of ${4 * EACH_PUBLISHES} messages")?
+    expect(rising(got), "the reader's ids did not rise")?
+    let seen: Map<str, u64> = Map.new()
+    for t in texts {
+        expect(!seen.contains(t), "the reader got $t twice")?
+        seen.insert(t.clone(), 1)
+    }
+    for who in ["a", "b", "c", "d"] {
+        let next: u64 = 0
+        for t in texts {
+            if t.starts_with(who) {
+                expect(t == "$who$next", "publisher $who's messages came out of order at $t")?
+                next += 1
+            }
+        }
+    }
+}
+
+/// One publisher: `EACH_PUBLISHES` messages `<who><n>` on topic `t`, then marks itself done.
+priv fn publisher(url: str, schema: str, who: str, done: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let sent = try {
+        provide { sql.pg.Pooled(pool) } {
+            provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+                for n in 0..EACH_PUBLISHES {
+                    vein.cable.PubSub.publish("t", std.bytes.of_str("$who$n")) catch { e => fail cable_fail("publish", e) }
+                }
+            }
+        }
+    }
+    let _ = done.fetch_add(1, .SeqCst)
+    sent?
+}
+
+/// The reader: polls topic `t` from 0 every 2 ms until the four publishers are done and a last
+/// poll finds nothing more; every message it got.
+priv fn reader(url: str, schema: str, done: std.sync.Atomic<u64>) -> Vec<vein.cable.Polled> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move cable_pool)
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    let got: Vec<vein.cable.Polled> = []
+    provide { sql.pg.Pooled(pool) } {
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+            let cursor: u64 = 0
+            loop {
+                let finished = done.load(.SeqCst) >= 4
+                let before = got.len()
+                cursor = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("poll", e) }
+                if finished && got.len() == before && got.len() >= 4 * EACH_PUBLISHES {
+                    break
+                }
+                if std.sys.Clock.now() > deadline {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+    got
+}
+
+// -- cable.pg_notify ----------------------------------------------------------------------
+
+/// "`LISTEN`/`NOTIFY` delivers within the tick": a reader layer reads the topic once (which opens
+/// its listening connection and makes the topic known), then polls every 10 ms; 100 ms later a
+/// publisher on another layer publishes. The reader must get the message long before its 1 s
+/// sweep would read the table again, so only the notification can have marked the topic.
+pub fn check_cable_pg_notify(ctx: Ctx) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let reader_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move reader_pool)
+    let writer_pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move writer_pool)
+    provide { sql.pg.Pooled(pool) } {
+        make_cable_table()?
+        provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, reader_pool) } {
+            let got: Vec<vein.cable.Polled> = []
+            let _ = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the first poll", e) }
+            let read_at = std.sys.Clock.now()
+            let cursor = vein.cable.PubSub.poll("t", 0, mut got) catch { e => fail cable_fail("the second poll", e) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            publish_elsewhere(writer_pool, "t", "hello")?
+            let published_at = std.sys.Clock.now()
+            let seen_at: u64 = 0
+            while std.sys.Clock.now() < read_at + 900_000_000 {
+                let _ = vein.cable.PubSub.poll("t", cursor, mut got) catch { e => fail cable_fail("poll", e) }
+                if !got.is_empty() {
+                    seen_at = std.sys.Clock.now()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            expect(seen_at > 0, "the message was not read before the sweep: no notification marked the topic")?
+            "read ${std.u64.saturating_sub(seen_at, published_at) / 1_000_000} ms after the publish returned"
+        }
+    }
+}
+
+/// Publishes `text` on `topic` through a `vein.cable.pg.PubSub` of its own over `cable_pool`.
+priv fn publish_elsewhere(cable_pool: sql.pg.Pool, topic: str, text: str) needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    provide { vein.cable.pg.PubSub(vein.cable.pg.Config { channel: CHANNEL }, cable_pool) } {
+        vein.cable.PubSub.publish(topic, std.bytes.of_str(text)) catch { e => fail cable_fail("publish", e) }
+    }
+}

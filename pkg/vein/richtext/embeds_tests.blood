@@ -1,0 +1,227 @@
+namespace vein.richtext
+
+// The policy and the embed references (rulings W4-20, W4-21).
+
+/// `Keys.Fixed` with a `random` that answers new bytes on every call.
+priv layer Drawn.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+test "the policy is the basic policy plus figure, figcaption and vein-embed" {
+    let want = vein.dom.Policy.basic().tags
+    want.push("figure")
+    want.push("figcaption")
+    want.push("vein-embed")
+    assert policy().tags == want
+}
+
+test "the policy's attributes are the basic policy's plus ref" {
+    let want = vein.dom.Policy.basic().attrs
+    want.push("ref")
+    assert policy().attrs == want
+}
+
+test "the policy's schemes are the basic policy's" {
+    assert policy().schemes == vein.dom.Policy.basic().schemes
+}
+
+test "class and id stay out of the policy" {
+    assert vein.dom.sanitize("<p class=\"c\" id=\"i\">t</p>", policy()).as_str() == "<p>t</p>"
+}
+
+test "a figure and its caption survive the policy" {
+    let markup = "<figure><img src=\"/a.png\" alt=\"a\"><figcaption>cap</figcaption></figure>"
+    assert vein.dom.sanitize(markup, policy()).as_str() == markup
+}
+
+test "an embed reference verifies under vein.richtext.embed as the blob's id in decimal text" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let payload = vein.crypto.verify("vein.richtext.embed", embed_ref(blob))?
+        assert payload == std.bytes.of_str("${blob.id}")
+    }
+}
+
+test "an embed reference does not verify under vein.storage.direct" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert (try vein.crypto.verify("vein.storage.direct", embed_ref(blob))).err() is .Some(.WrongPurpose)
+    }
+}
+
+test "an embed reference does not verify as a blob's signed path token" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert (try vein.crypto.verify("vein.storage.blob", embed_ref(blob))).err() is .Some(.WrongPurpose)
+    }
+}
+
+test "an embed reference never expires" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let reference = embed_ref(blob)
+        // A hundred years.
+        std.sys.Clock.Test.advance(std.time.seconds(3_155_760_000))
+        assert (try vein.crypto.verify("vein.richtext.embed", reference)).is_ok()
+    }
+}
+
+test "an embed reference holds only url-safe base64 and dots" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let reference = embed_ref(image("cover.png")?)
+        let plain = true
+        for k in 0..reference.len() {
+            let c = reference.byte(k)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+            if !ok {
+                plain = false
+            }
+        }
+        assert plain
+        assert reference.len() > 40
+        assert reference.len() <= 512
+    }
+}
+
+test "the embed tag is the vein-embed element holding the reference" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert embed_tag(blob) == "<vein-embed ref=\"${embed_ref(blob)}\"></vein-embed>"
+    }
+}
+
+test "the embed tag survives sanitize under the policy" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let tag = embed_tag(image("cover.png")?)
+        assert vein.dom.sanitize(tag, policy()).as_str() == tag
+    }
+}
+
+test "the embed tag does not survive the basic policy" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let tag = embed_tag(image("cover.png")?)
+        assert vein.dom.sanitize(tag, vein.dom.Policy.basic()).as_str() == ""
+    }
+}
+
+test "two blobs have two references" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Drawn.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert embed_ref(image("a.png")?) != embed_ref(image("b.png")?)
+    }
+}
+
+// The blob id a reference names: only the canonical decimal text of a positive id, behind a
+// signature made for embeds.
+
+test "a reference names its blob's id" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        assert blob_id_of(signed_as_embed("42")) is .Some(42)
+    }
+}
+
+test "a reference names the largest id" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        assert blob_id_of(signed_as_embed("9223372036854775807")) is .Some(9_223_372_036_854_775_807)
+    }
+}
+
+test "a signed payload that is not a positive id in its one decimal spelling names nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let payloads: Vec<str> = [
+            "", "0", "-1", "+1", "01", "1 ", " 1", "1x", "x", "1.0", "1e3", "0x10", "9223372036854775808",
+            "99999999999999999999", "1\n", "١", "1,2",
+        ]
+        for payload in payloads {
+            assert (payload.clone(), blob_id_of(signed_as_embed(payload))) == (payload.clone(), .None)
+        }
+    }
+}
+
+test "text that is not a signed message names nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let texts: Vec<str> = ["", "1", "v1", "v1..", "v1.AAAA.AAAA", "...", "\"><script>", "v1.\u{0}.x"]
+        for text in texts {
+            assert (text.clone(), blob_id_of(text)) == (text.clone(), .None)
+        }
+    }
+}
+
+test "a reference with one character changed names nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let good = signed_as_embed("42")
+        let last = good.byte(good.len() - 1)
+        let out = std.bytes.Bytes.new()
+        out.push_str_range(good, 0, good.len() - 1)
+        out.push_byte(if last == 'A' { 'B' } else { 'A' })
+        let forged = out.into_str_lossy()
+        assert forged.len() == good.len()
+        assert blob_id_of(forged) is .None
+    }
+}
+
+test "a reference signed for another purpose names nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        let other = vein.crypto.sign("vein.storage.direct", std.bytes.of_str("42"))?
+        assert blob_id_of(other) is .None
+    }
+}
+
+test "a reference over 512 bytes names nothing, whatever it is signed for" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        // A signed payload of 400 digits is a real signature and more than 512 bytes of text.
+        let long = signed_as_embed(repeated("1", 400))
+        assert long.len() > 512
+        assert blob_id_of(long) is .None
+    }
+}
+
+test "fuzz: a reference of arbitrary text names nothing and never traps" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.utf8(80) } else { "v1.${t.ascii(40)}.${t.ascii(43)}" }
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed } {
+        assert blob_id_of(text) is .None
+    }
+}
+
+test "fuzz: only a canonical positive decimal is an id" (seed: u64, mut t: std.Tape) {
+    let text = if t.bool() { t.ascii(24) } else { digits_draw(mut t) }
+    let got = id_from_decimal(std.bytes.of_str(text))
+    if got is .Some(id) {
+        assert id > 0
+        assert "$id" == text
+    } else {
+        assert got is .None
+    }
+}
+
+// Digits with, now and then, a sign, a leading zero or a stray byte.
+priv fn digits_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = ["0", "1", "2", "9", "7", "-", "+", " ", "x", "92233720368547758", "07", "08"]
+    let n = t.uint_span(0, 8)
+    let out = ""
+    for _ in 0..n {
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(piece) {
+            out.push(piece)
+        }
+    }
+    out
+}

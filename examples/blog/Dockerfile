@@ -11,8 +11,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl clang lld git \
  && rm -rf /var/lib/apt/lists/*
 # Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
-# pins, asked for that version (with no version it installs the latest release).
+# pins, run only if it is the script whose SHA-256 vein 0.6.0 holds for that tag, and asked for
+# that version (with no version it installs the latest release).
 RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/install.sh \
+ && (echo "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  /tmp/install.sh" | sha256sum -c --status - \
+     || (echo "error: Blood's installer at v0.0.25 is not the script vein 0.6.0 checked; read the new one before you change the SHA-256 above" >&2; exit 1)) \
  && sh /tmp/install.sh --version 0.0.25 \
  && /root/.blood/bin/blood toolchain install 0.0.25
 ENV PATH=/root/.blood/bin:$PATH
@@ -27,10 +30,11 @@ COPY gen gen
 # On x86-64 the build targets x86-64-v3 (AVX2) by default; for a host without AVX2, build with
 # BLOOD_CPU=generic (add ENV BLOOD_CPU=generic above this line).
 RUN blood build blog.main --release -o /app/bin/blog
+# Another blood command (check, test) goes in that RUN with &&: in a later RUN it fails, errno 18.
 
 FROM debian:trixie-slim
 # Zone data for time zones, and the certificate authorities for outgoing TLS (mail, storage).
-# By hand (Task 17): ffmpeg (ffmpeg, ffprobe) and poppler-utils (pdftoppm), which the posts'
+# Added by hand: ffmpeg (ffmpeg, ffprobe) and poppler-utils (pdftoppm), which the posts'
 # video and PDF covers are previewed with (vein.storage.Previewer.Tools finds them in /usr/bin).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata ffmpeg poppler-utils \

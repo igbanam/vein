@@ -1,0 +1,95 @@
+namespace vein.mailbox
+
+// The table and its statements (contracts 28, ruling W4-11). One row per stored message:
+// `(message_id, checksum)` is unique, so a message a relay delivers again is the same row.
+// `blob_id` names the blob that holds the bytes; it does not cascade, so `sweep` deletes the row
+// before it purges the blob. Every value travels as a bound parameter, the state names included.
+
+/// The statements that create `vein_inbound_messages` for `dialect` (contracts 28, ruling W4-11);
+/// the app's generated migration runs them after `vein.storage`'s, whose `vein_blobs` the table
+/// refers to. The index on `settled_at` is what `sweep` reads by. SQLite and PostgreSQL are the
+/// dialects it speaks; any other `sql.Dialect` gets SQLite's text.
+pub fn schema_sql(dialect: sql.Dialect) -> str {
+    match dialect {
+        .Postgres => schema_postgres(),
+        _ => schema_sqlite(),
+    }
+}
+
+priv fn schema_sqlite() -> str {
+    """
+    CREATE TABLE vein_inbound_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        blob_id INTEGER NOT NULL REFERENCES vein_blobs (id),
+        state TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        settled_at INTEGER NULL,
+        UNIQUE (message_id, checksum)
+    );
+    CREATE INDEX vein_inbound_messages_settled ON vein_inbound_messages (settled_at);
+    """
+}
+
+priv fn schema_postgres() -> str {
+    """
+    CREATE TABLE vein_inbound_messages (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        blob_id BIGINT NOT NULL REFERENCES vein_blobs (id),
+        state TEXT NOT NULL,
+        received_at BIGINT NOT NULL,
+        settled_at BIGINT NULL,
+        UNIQUE (message_id, checksum)
+    );
+    CREATE INDEX vein_inbound_messages_settled ON vein_inbound_messages (settled_at);
+    """
+}
+
+/// A row of `vein_inbound_messages` as the statements below answer it.
+@derive(sql.Row)
+priv struct Stored {
+    priv id: i64
+    priv message_id: str
+    priv state: str
+    priv received_at: i64
+}
+
+/// Inserts a message; answers no row when `(message_id, checksum)` is already there. A conflict
+/// is not an error, so a transaction the caller holds stays usable on PostgreSQL.
+priv fn insert_message_sql(message_id: str, checksum: str, blob_id: i64, state: str, received_at: i64) -> sql.Query {
+    sql"INSERT INTO vein_inbound_messages (message_id, checksum, blob_id, state, received_at) VALUES ($message_id, $checksum, $blob_id, $state, $received_at) ON CONFLICT (message_id, checksum) DO NOTHING RETURNING id, message_id, state, received_at"
+}
+
+priv fn select_known_sql(message_id: str, checksum: str) -> sql.Query {
+    sql"SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE message_id = $message_id AND checksum = $checksum"
+}
+
+priv fn select_message_sql(id: i64) -> sql.Query {
+    sql"SELECT id, message_id, state, received_at FROM vein_inbound_messages WHERE id = $id"
+}
+
+/// Sets the state and the settling time of message `id`, unless it is already `delivered`.
+priv fn settle_sql(id: i64, state: str, settled_at: Option<i64>, delivered: str) -> sql.Query {
+    sql"UPDATE vein_inbound_messages SET state = $state, settled_at = $settled_at WHERE id = $id AND state <> $delivered"
+}
+
+/// The ids of at most `limit` settled messages whose settling time is before `cutoff`, oldest
+/// first.
+priv fn select_swept_sql(pending: str, cutoff: i64, limit: i64) -> sql.Query {
+    sql"SELECT id FROM vein_inbound_messages WHERE state <> $pending AND settled_at IS NOT NULL AND settled_at < $cutoff ORDER BY settled_at, id LIMIT $limit"
+}
+
+/// Settles as `failed` at `now` at most `limit` messages still `pending` that were received
+/// before `cutoff`, oldest first (ruling L-pending-age). The outer `state = pending` is read
+/// again on the row the update takes, so a message a job settles meanwhile keeps that state.
+priv fn expire_pending_sql(failed: str, now: i64, pending: str, cutoff: i64, limit: i64) -> sql.Query {
+    sql"UPDATE vein_inbound_messages SET state = $failed, settled_at = $now WHERE state = $pending AND id IN (SELECT id FROM vein_inbound_messages WHERE state = $pending AND received_at < $cutoff ORDER BY received_at, id LIMIT $limit)"
+}
+
+/// Deletes message `id` if it is still settled and older than `cutoff`.
+priv fn delete_swept_sql(id: i64, pending: str, cutoff: i64) -> sql.Query {
+    sql"DELETE FROM vein_inbound_messages WHERE id = $id AND state <> $pending AND settled_at IS NOT NULL AND settled_at < $cutoff"
+}

@@ -1,0 +1,217 @@
+namespace vein.richtext
+
+// Stored rich text (contracts 29; rulings W4-19, W4-22): one row of `vein_rich_texts` per record
+// and name, holding sanitised markup.
+
+/// The rich text stored for one record and name. `body` is sanitised markup as `write` stored it;
+/// show it only through `render`. `updated_at` is in nanoseconds since the epoch.
+pub struct Content {
+    pub id: i64
+    pub body: str
+    pub updated_at: i64
+}
+
+/// The record under which a content's embedded blobs are attached, and the name: `("vein.richtext",
+/// <content id>, "embeds")`. `vein.storage.sweep_unattached` keeps what is attached.
+priv const ATTACHED_RECORD: str = "vein.richtext"
+priv const ATTACHED_NAME: str = "embeds"
+
+/// Stores `markup` as the rich text `name` of the record `(record, record_id)`, under `policy()`.
+/// In order: markup over `config.limits` fails `Markup` and stores nothing; it is sanitised; an
+/// embed whose `ref` does not verify, whose blob does not exist, or whose blob is another's is
+/// dropped, and at most 64 files are kept; a body in which more than 256 embed elements still
+/// stand fails `Markup(.TooLarge)` and stores nothing; the row is inserted or replaced; and the
+/// blobs attached as `("vein.richtext", <content id>, "embeds")` are made exactly the embeds
+/// kept. Writing the stored body again stores the same body. It runs in the caller's transaction
+/// when one is provided (`sql.InTx`).
+///
+/// - The limits are `config.limits` held to `vein.dom`'s defaults (4 MiB, 256 levels), and they
+///   bind the stored body as well as the markup given: a body that would be over them once
+///   written (`&` is stored as `&amp;`) fails `Markup(.TooLarge)` too, so every stored body can
+///   be sanitised again by `render`.
+/// - Whose file an embed may be (ruling L-embed-owner): an embed is kept only when its blob has
+///   no attachment at all, or is already attached as an embed of this same content. A blob
+///   attached to anything else (another content, another name of this record, a record's own
+///   attachment, a mailbox message) is not embeddable, and its embed is dropped like one whose
+///   reference does not verify. So a reference lets its holder embed the file into one content
+///   while the file is attached to nothing, and re-embed it into the content it already belongs
+///   to; it gives no access through any other content. Limits of that: a content rewritten
+///   without an embed leaves the file attached to nothing, and until
+///   `vein.storage.sweep_unattached` removes it the reference can be used once more; and two
+///   writers who hold the reference of a new file and write at the same moment may both attach
+///   it (the check reads committed rows and takes no lock). An embed whose file is gone (swept
+///   because the text was saved more than the grace period after the upload) is dropped without
+///   an error.
+/// - Two caps (ruling L-embed-cap). Files: the same reference written twice is one file, kept or
+///   dropped in every place and attached once; the 64 are the first 64 different references that
+///   verify, counted before their blobs are looked up, so one whose blob is gone or is another's
+///   is dropped and still uses up its place; the 65th and later are dropped. Elements: at most
+///   256 embed elements may stand in the stored body, however few files they name; the 257th is
+///   a refusal, not a drop. Elements that are dropped do not count. Of a body's references only
+///   the first 1,024 different ones are checked at all, and none over 512 bytes.
+/// - A kept embed is stored as `embed_tag` writes it: nothing else a writer put on the element
+///   or inside it is stored. A `ref` on any other element is not stored.
+/// - One transaction (a savepoint of the caller's, when there is one) holds everything that
+///   touches the database: the content's id, each blob's row and the count of its attachments
+///   are read in it, then the row and the attachments are written. A blob purged after its row
+///   was read: on PostgreSQL the attach meets the foreign key and the write fails `Storage`, with
+///   the transaction rolled back and nothing half-written; on SQLite a write transaction holds
+///   the database's write lock from its start, so no purge can come in between. `Database` when
+///   the row cannot be written or a blob's row or attachments cannot be read; `Storage` when an
+///   attachment cannot be written. Nothing of the markup or of a reference is in the failure.
+/// - The markup is sanitised inside that transaction (the body depends on what the blobs' rows
+///   say), so on SQLite the write lock is held for as long as sanitising takes.
+pub fn write(record: str, record_id: i64, name: str, markup: str, config: Config = Config {}) -> Content
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
+{
+    write_with(record, record_id, name, markup, policy(), config)?
+}
+
+/// `write` under a policy of the app's own in place of `policy()`. An embed survives only when
+/// the policy keeps the tag `vein-embed` and the attribute `ref`.
+pub fn write_with(record: str, record_id: i64, name: str, markup: str, policy: vein.dom.Policy, config: Config = Config {}) -> Content
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
+{
+    let limits = held(config.limits)
+    let given = vein.dom.parse_fragment(markup, limits) catch { e => fail .Markup(e) }
+    // The signatures are checked here; whose each blob is, and that it is there, only inside
+    // the transaction below.
+    let draft = Draft {
+        record: record.clone()
+        record_id
+        name: name.clone()
+        markup: markup.clone()
+        policy: vein.dom.Policy { tags: policy.tags.clone(), attrs: policy.attrs.clone(), schemes: policy.schemes.clone() }
+        limits
+        named: verified_among(references_in(given))
+        now: std.sys.Clock.wall().ns
+    }
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { put(draft)? }
+    } catch {
+        Error.Markup(e) => fail Error.Markup(e),
+        Error.Storage(e) => fail Error.Storage(e),
+        Error.Database(e) => fail Error.Database(e),
+        Error.NotFound => fail Error.NotFound,
+        // What is left is the transaction's own failure (begin, commit, savepoint).
+        e => fail Error.Database(e),
+    }
+}
+
+/// `limits` held to `vein.dom`'s defaults: they may only tighten (W4-18).
+priv fn held(limits: vein.dom.Limits) -> vein.dom.Limits {
+    let most = vein.dom.Limits {}
+    vein.dom.Limits {
+        max_bytes: std.num.min(limits.max_bytes, most.max_bytes)
+        max_depth: std.num.min(limits.max_depth, most.max_depth)
+        max_nodes: std.num.min(limits.max_nodes, most.max_nodes)
+        max_attributes: std.num.min(limits.max_attributes, most.max_attributes)
+    }
+}
+
+/// The blobs of `found` whose reference is among `present`, in `found`'s order, each blob once.
+priv fn standing(found: Vec<Embedded>, present: Vec<str>) -> Vec<vein.storage.Blob> {
+    let there: Map<str, bool> = Map.new()
+    for reference in present {
+        there.insert(reference.clone(), true)
+    }
+    let out: Vec<vein.storage.Blob> = []
+    let taken: Map<i64, bool> = Map.new()
+    for embed in found {
+        if there.contains_str(embed.reference) && !taken.contains(embed.blob.id) {
+            taken.insert(embed.blob.id, true)
+            out.push(embed.blob.clone())
+        }
+    }
+    out
+}
+
+/// What one `write` is to store: where, the markup as given, the policy and limits it is held
+/// to, the references in it that verified, and the clock.
+priv struct Draft {
+    record: str
+    record_id: i64
+    name: str
+    markup: str
+    policy: vein.dom.Policy
+    limits: vein.dom.Limits
+    named: Vec<Named>
+    now: i64
+}
+
+/// Decides which embeds this content may hold, writes the body, the row, and makes the attached
+/// blobs exactly the embeds kept. Runs inside `write`'s transaction, so what it reads about the
+/// blobs and what it writes are one unit.
+priv fn put(draft: Draft) -> Content needs { sql.Db, std.sys.Clock } fails { Error } {
+    let found: Vec<Embedded> = if draft.named.is_empty() {
+        []
+    } else {
+        let own = content_id_sql(draft.record, draft.record_id, draft.name).query_opt<StoredId>() catch { e => fail .Database(e) }
+        let content: Option<i64> = if own is .Some(row) { .Some(row.id) } else { .None }
+        embeddable_among(draft.named, content) catch { e => fail .Database(e) }
+    }
+    let pairs: Vec<(str, html.Html)> = []
+    for embed in found {
+        pairs.push((embed.reference.clone(), embed_markup(embed.reference)))
+    }
+    let body = vein.dom.sanitize_embeds(draft.markup, draft.policy, EMBED_TAG, EMBED_ATTR, pairs).into_str()
+    // The body is read back once: it must fit the limits itself and hold at most 256 embed
+    // elements, and only the embeds that stand in it (not those the sanitiser dropped with what
+    // held them) are attached.
+    let stored = vein.dom.parse_fragment(body, draft.limits) catch { e => fail .Markup(e) }
+    if embed_elements(stored) > MAX_EMBED_ELEMENTS {
+        fail .Markup(.TooLarge)
+    }
+    let kept = standing(found, references_in(stored))
+    let row = upsert_sql(draft.record, draft.record_id, draft.name, body, draft.now).returning_one<Stored>() catch { e => fail .Database(e) }
+    vein.storage.detach(ATTACHED_RECORD, row.id, ATTACHED_NAME) catch { e => fail .Storage(e) }
+    for blob in kept {
+        vein.storage.attach(ATTACHED_RECORD, row.id, ATTACHED_NAME, blob) catch { e => fail .Storage(e) }
+    }
+    Content { id: row.id, body: row.body.clone(), updated_at: row.updated_at }
+}
+
+/// A row of `vein_rich_texts` as the statements answer it.
+@derive(sql.Row)
+priv struct Stored {
+    priv id: i64
+    priv body: str
+    priv updated_at: i64
+}
+
+/// The id `delete_sql` answers.
+@derive(sql.Row, Copy)
+priv struct StoredId {
+    priv id: i64
+}
+
+/// The rich text stored for the record and name, or `.None`.
+pub fn read(record: str, record_id: i64, name: str) -> Option<Content> needs { sql.Db } fails { Error } {
+    let found = select_sql(record, record_id, name).query_opt<Stored>() catch { e => fail .Database(e) }
+    let .Some(row) = found else { return .None }
+    .Some(Content { id: row.id, body: row.body.clone(), updated_at: row.updated_at })
+}
+
+/// Deletes the rich text stored for the record and name and detaches its embedded blobs, which
+/// `vein.storage.sweep_unattached` then removes. Removing what is not there succeeds. The row and
+/// its attachments go in one transaction (a savepoint of the caller's, when there is one);
+/// `Database` when the row cannot be deleted, `Storage` when the blobs cannot be detached.
+pub fn remove(record: str, record_id: i64, name: str) needs { sql.Db } fails { Error } {
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } { take(record, record_id, name)? }
+    } catch {
+        Error.Markup(e) => fail Error.Markup(e),
+        Error.Storage(e) => fail Error.Storage(e),
+        Error.Database(e) => fail Error.Database(e),
+        Error.NotFound => fail Error.NotFound,
+        // What is left is the transaction's own failure (begin, commit, savepoint).
+        e => fail Error.Database(e),
+    }
+}
+
+/// Deletes the row and detaches its blobs. Runs inside `remove`'s transaction.
+priv fn take(record: str, record_id: i64, name: str) needs { sql.Db } fails { Error } {
+    let gone = delete_sql(record, record_id, name).returning_opt<StoredId>() catch { e => fail .Database(e) }
+    let .Some(row) = gone else { return }
+    vein.storage.detach(ATTACHED_RECORD, row.id, ATTACHED_NAME) catch { e => fail .Storage(e) }
+}

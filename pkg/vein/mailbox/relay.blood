@@ -1,0 +1,99 @@
+namespace vein.mailbox
+
+// The relay ingress (contracts 28; rulings W4-7, W4-8, W4-9). The package gives the path, the
+// password check and the answers; the app's process root (`Site.Root`) owns the route, because
+// the ingress has no session and no CSRF token and a package cannot name the app's `Jobs` enum.
+
+/// The path a relay posts raw messages to: `POST RELAY_PATH` with `Content-Type: message/rfc822`
+/// and `Authorization: Basic` (user `relay`, password `Config.ingress_password`).
+pub const RELAY_PATH: str = "/vein/mailbox/relay"
+
+/// The log target of this package (contracts 24).
+priv const LOG_TARGET: str = "vein.mailbox"
+
+/// The user a relay names.
+priv const RELAY_USER: str = "relay"
+
+/// The longest `Authorization` header value read, in bytes.
+priv const AUTHORIZATION_MAX: u64 = 1_024
+
+/// Whether an `Authorization` header value carries the relay's password: the scheme `Basic`
+/// (in any letter case), the user `relay` and `config.ingress_password`. An empty configured
+/// password refuses every request; so does a header longer than 1,024 bytes, base64 that does
+/// not decode, credentials without a `:`, and no header at all. It never traps. A configured
+/// password longer than 756 bytes therefore refuses every request, the right one included: the
+/// header that carries it is longer than 1,024 bytes.
+///
+/// The user and the password are compared in constant time (`vein.crypto.secure_eq`), each as
+/// its SHA-256, so neither the place of the first wrong byte nor the password's length shows in
+/// the time taken. Both are compared whatever the first comparison says. It is pure: the caller
+/// writes the refusal's log record with `note_refused`.
+pub fn authorized(authorization: Option<str>, config: Config) -> bool {
+    let .Some(header) = authorization else { return false }
+    if header.len() > AUTHORIZATION_MAX { return false }
+    let secret = config.ingress_password.expose()
+    if secret.is_empty() { return false }
+    let .Some(credentials) = basic_credentials(std.bytes.of_str(header)) else { return false }
+    let colon: u64 = 0
+    while colon < credentials.len() && byte_of(credentials, colon) != ':' { colon += 1 }
+    if colon >= credentials.len() { return false }
+    let user = std.crypto.sha256(part_of(credentials, 0, colon))
+    let password = std.crypto.sha256(part_of(credentials, colon + 1, credentials.len()))
+    let user_ok = vein.crypto.secure_eq(user, std.crypto.sha256(std.bytes.of_str(RELAY_USER)))
+    let password_ok = vein.crypto.secure_eq(password, std.crypto.sha256(std.bytes.of_str(secret)))
+    user_ok && password_ok
+}
+
+/// The decoded credentials of a `Basic` header value, or `None` for another scheme or base64
+/// that does not decode. Spaces and tabs may surround the credentials.
+priv fn basic_credentials(header: [u8]) -> Option<Vec<u8>> {
+    let scheme = std.bytes.of_str("basic")
+    for i in 0..scheme.len() {
+        if lower_of(header, i) != byte_of(scheme, i) { return .None }
+    }
+    let from = scheme.len()
+    if !is_blank(byte_of(header, from)) { return .None }
+    while from < header.len() && is_blank(byte_of(header, from)) { from += 1 }
+    let to = header.len()
+    while to > from && is_blank(byte_of(header, to - 1)) { to -= 1 }
+    match try std.enc.base64_decode_vec(part_of(header, from, to), .Standard) {
+        .Ok(decoded) => .Some(decoded),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_blank(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// `data[from..to]`, clamped to `data`: empty when the range is empty or outside it.
+priv fn part_of(data: [u8], from: u64, to: u64) -> [u8] {
+    let end = if to < data.len() { to } else { data.len() }
+    if from >= end { return data[0..0] }
+    data[from..end]
+}
+
+/// Records that a relay request was refused for its password: one `Warn` record on the target
+/// `vein.mailbox` with `op=refused` and no other field (ruling L-refused-log). The app's root
+/// calls it when `authorized` answers false. Nothing of the request is written: not the header,
+/// not the user, not the password.
+pub fn note_refused() needs { std.Log } {
+    std.Log.log(.Warn, LOG_TARGET, "relay refused", [.Str("op", "refused")])
+}
+
+/// The reply a relay gets for a failure (ruling W4-9): `Unauthorized` 401 with
+/// `WWW-Authenticate: Basic realm="vein.mailbox"`; `TooLarge` 413; `Malformed(_)` 422;
+/// `Storage(_)` and `Database(_)` 500; `Unrouted` and `NotFound` 500 (neither arises while a
+/// message is taken in). A 4xx tells a relay to bounce the message, a 5xx to try again. The
+/// reply has no body: nothing of the failure or of the message is sent back.
+pub fn refusal(error: Error) -> http.Response {
+    match error {
+        .Unauthorized => http.Response.empty(401).with_header("WWW-Authenticate", "Basic realm=\"vein.mailbox\""),
+        .TooLarge => http.Response.empty(413),
+        .Malformed(_) => http.Response.empty(422),
+        .Storage(_) => http.Response.empty(500),
+        .Database(_) => http.Response.empty(500),
+        .Unrouted => http.Response.empty(500),
+        .NotFound => http.Response.empty(500),
+    }
+}

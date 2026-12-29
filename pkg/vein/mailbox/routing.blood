@@ -1,0 +1,160 @@
+namespace vein.mailbox
+
+// Recipient patterns (contracts 28, ruling W4-14). The app's routing is generated source: a
+// `route_mail` function whose arms ask `is_for` in order. No regular expressions.
+//
+// Both the pattern and the address may be hostile (the address is the sender's, and a pattern is
+// only as careful as the app that wrote it), so every read is `byte_of` (0 past the end), the
+// lengths are bounded before anything is compared, and the search for a middle segment is
+// Knuth-Morris-Pratt, which never rescans what it passed.
+
+/// The longest pattern and the longest address read, in bytes: a local part of 64, the `@` and
+/// a domain of 255 (RFC 5321).
+priv const ADDRESS_MAX: u64 = 320
+
+/// The most `*` a pattern may hold.
+priv const STARS_MAX: u64 = 2
+
+/// Whether one of `recipients` matches `pattern`. A pattern is `local@domain`, compared without
+/// regard to ASCII case, where `*` matches any run of characters (none included) within its side
+/// of the `@`. A pattern with more than two `*`, longer than 320 bytes, or without exactly one
+/// `@` matches nothing. An address longer than 320 bytes, without exactly one `@`, or with an
+/// empty local part or domain is matched by nothing. Linear in the lengths of the pattern and
+/// the addresses; it never traps.
+pub fn is_for(recipients: [vein.mail.Address], pattern: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    for r in recipients {
+        let steps: u64 = 0
+        if matches_address(p, std.bytes.of_str(r.email), mut steps) { return true }
+    }
+    false
+}
+
+/// Whether `email` matches `pattern`. `steps` counts the bytes looked at, so a test can hold
+/// the cost to the lengths.
+priv fn matches_address(pattern: [u8], email: [u8], mut steps: u64) -> bool {
+    if pattern.len() > ADDRESS_MAX || email.len() > ADDRESS_MAX { return false }
+    let stars: u64 = 0
+    let pattern_ats: u64 = 0
+    let pattern_at: u64 = 0
+    for i in 0..pattern.len() {
+        steps += 1
+        let c = byte_of(pattern, i)
+        if c == '*' { stars += 1 }
+        if c == '@' {
+            pattern_ats += 1
+            pattern_at = i
+        }
+    }
+    if stars > STARS_MAX || pattern_ats != 1 { return false }
+    let email_ats: u64 = 0
+    let email_at: u64 = 0
+    for i in 0..email.len() {
+        steps += 1
+        if byte_of(email, i) == '@' {
+            email_ats += 1
+            email_at = i
+        }
+    }
+    if email_ats != 1 { return false }
+    // Neither subtraction can wrap: each `@` lies inside its text.
+    if email_at == 0 || email_at + 1 >= email.len() { return false }
+    matches_range(pattern, 0, pattern_at, email, 0, email_at, mut steps)
+        && matches_range(pattern, pattern_at + 1, pattern.len(), email, email_at + 1, email.len(), mut steps)
+}
+
+/// Whether the whole of `text` matches the whole of `pattern`, `*` standing for any run.
+priv fn matches_side(pattern: [u8], text: [u8], mut steps: u64) -> bool {
+    matches_range(pattern, 0, pattern.len(), text, 0, text.len(), mut steps)
+}
+
+/// Whether `text[t_from..t_to]` matches `pattern[p_from..p_to]`. The text before the first `*`
+/// must open the text and the text after the last must close it, without overlapping; each
+/// segment between two stars is then found at its leftmost place after the one before.
+priv fn matches_range(pattern: [u8], p_from: u64, p_to: u64, text: [u8], t_from: u64, t_to: u64, mut steps: u64) -> bool {
+    if p_from > p_to || t_from > t_to || p_to > pattern.len() || t_to > text.len() { return false }
+    let first = p_to
+    let last = p_to
+    for i in p_from..p_to {
+        steps += 1
+        if byte_of(pattern, i) == '*' {
+            if first == p_to { first = i }
+            last = i
+        }
+    }
+    let text_len = t_to - t_from
+    if first == p_to {
+        // No star: the two are the same text.
+        if p_to - p_from != text_len { return false }
+        return same_at(pattern, p_from, text, t_from, text_len, mut steps)
+    }
+    let head = first - p_from
+    let tail = p_to - last - 1
+    if text_len < head || text_len - head < tail { return false }
+    if !same_at(pattern, p_from, text, t_from, head, mut steps) { return false }
+    if !same_at(pattern, last + 1, text, t_to - tail, tail, mut steps) { return false }
+    // The segments between the first star and the last, each at its leftmost place.
+    let at = t_from + head
+    let end = t_to - tail
+    let seg = first + 1
+    while seg < last {
+        let seg_end = seg
+        while seg_end < last && byte_of(pattern, seg_end) != '*' { seg_end += 1 }
+        if seg_end > seg {
+            let .Some(found) = find_in(text, at, end, pattern, seg, seg_end, mut steps) else { return false }
+            at = found + (seg_end - seg)
+        }
+        seg = seg_end + 1
+    }
+    true
+}
+
+/// Whether `n` bytes of `a` from `a_from` and of `b` from `b_from` are the same without regard
+/// to ASCII case.
+priv fn same_at(a: [u8], a_from: u64, b: [u8], b_from: u64, n: u64, mut steps: u64) -> bool {
+    for i in 0..n {
+        steps += 1
+        if lower_of(a, a_from + i) != lower_of(b, b_from + i) { return false }
+    }
+    true
+}
+
+/// The first place at or after `from` where `pat[p_from..p_to]` occurs in `text[..to]`, without
+/// regard to ASCII case (Knuth-Morris-Pratt: the table costs the segment's length, the search
+/// the text's).
+priv fn find_in(text: [u8], from: u64, to: u64, pat: [u8], p_from: u64, p_to: u64, mut steps: u64) -> Option<u64> {
+    // A pattern range turned round matches nothing (C-8).
+    if p_to < p_from { return .None }
+    let m = p_to - p_from
+    if m == 0 { return .Some(from) }
+    if to < from || to - from < m { return .None }
+    // `fall[i]`: the length of the longest proper prefix of the segment that ends at `i`.
+    // It is built by pushing, so entry `i` exists once byte `i` has been read.
+    let fall: Vec<u64> = Vec.with_capacity<u64>(m)
+    fall.push(0)
+    let k: u64 = 0
+    for i in 1..m {
+        steps += 1
+        while k > 0 && lower_of(pat, p_from + i) != lower_of(pat, p_from + k) { k = fall.get_cloned(k - 1) ?? 0 }
+        if lower_of(pat, p_from + i) == lower_of(pat, p_from + k) { k += 1 }
+        fall.push(k)
+    }
+    let matched: u64 = 0
+    for i in from..to {
+        steps += 1
+        while matched > 0 && lower_of(text, i) != lower_of(pat, p_from + matched) { matched = fall.get_cloned(matched - 1) ?? 0 }
+        if lower_of(text, i) == lower_of(pat, p_from + matched) { matched += 1 }
+        if matched == m { return .Some(i + 1 - m) }
+    }
+    .None
+}
+
+/// The byte at `i`, or 0 past the end.
+priv fn byte_of(data: [u8], i: u64) -> u8 {
+    if i < data.len() { data[i] } else { 0 }
+}
+
+/// The byte at `i` in lower case, or 0 past the end.
+priv fn lower_of(data: [u8], i: u64) -> u8 {
+    std.text.ascii_lower(byte_of(data, i))
+}

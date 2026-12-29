@@ -28,7 +28,9 @@ priv struct ColumnRow {
     priv primary_key: i64
 }
 
-// One row of `information_schema.columns` for the PostgreSQL structure.
+// One column of the current schema's tables from `pg_attribute`, for the PostgreSQL structure:
+// its type with its parameters (`format_type`), its default as text, and `identity` `a`
+// (always), `d` (by default) or empty.
 @derive(sql.Row)
 priv struct PgColumnRow {
     priv table_name: str
@@ -36,6 +38,18 @@ priv struct PgColumnRow {
     priv data_type: str
     priv is_nullable: str
     priv column_default: Option<str>
+    priv identity: str
+}
+
+// One key, unique, check or foreign-key constraint of the current schema's tables, for the
+// PostgreSQL structure: `kind` is `p`, `u`, `c` or `f`, `definition` is
+// `pg_get_constraintdef`'s text.
+@derive(sql.Row)
+priv struct PgConstraintRow {
+    priv table_name: str
+    priv name: str
+    priv kind: str
+    priv definition: str
 }
 
 // Whether a table named `name` exists in the live schema.
@@ -66,10 +80,23 @@ priv fn live_structure(dialect: sql.Dialect) -> Vec<str> needs { sql.Db } fails 
     sql.column<str>(q) catch { e => fail .Database(e) }
 }
 
+// The current schema's tables, read from the catalog so the script loads into an empty schema
+// (WP-3A): each table's columns (type with its parameters, identity, null rule, default) and its
+// key, unique and check constraints; then each foreign key as `ALTER TABLE ... ADD CONSTRAINT`
+// (after every table, so a key may point at a table later by name); then every index that
+// backs no constraint, its text without the schema name (`pg_indexes` always writes
+// `ON schema.table`, which would point a loaded index back at the original table). Not emitted:
+// exclusion constraints (only `contype` `p`, `u`, `c` and `f` are read), partitioned tables
+// (only ordinary tables, `relkind` `r`, are read) and generated columns as generated
+// (`attgenerated` is not read).
 priv fn pg_structure() -> Vec<str> needs { sql.Db } fails { Error } {
-    let columns_q = sql.frag("SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_default FROM information_schema.columns c JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE' ORDER BY c.table_name, c.ordinal_position")
+    let columns_q = sql.frag("SELECT c.relname AS table_name, a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS data_type, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable, pg_get_expr(d.adbin, d.adrelid) AS column_default, a.attidentity::text AS identity FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE n.nspname = current_schema() AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum")
     let rows: Vec<PgColumnRow> = columns_q.query_as<PgColumnRow>() catch { e => fail .Database(e) }
-    let indexes_q = sql.frag("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() ORDER BY indexname")
+    // `contype` `n` (a NOT NULL constraint, catalogued from PostgreSQL 18 on) is left out: the
+    // column's own null rule carries it.
+    let constraints_q = sql.frag("SELECT c.relname AS table_name, k.conname AS name, k.contype::text AS kind, pg_get_constraintdef(k.oid) AS definition FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND k.contype IN ('p', 'u', 'c', 'f') ORDER BY c.relname, k.conname")
+    let constraints: Vec<PgConstraintRow> = constraints_q.query_as<PgConstraintRow>() catch { e => fail .Database(e) }
+    let indexes_q = sql.frag("SELECT replace(i.indexdef, ' ON ' || quote_ident(i.schemaname) || '.', ' ON ') AS indexdef FROM pg_indexes i WHERE i.schemaname = current_schema() AND NOT EXISTS (SELECT 1 FROM pg_constraint k JOIN pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = i.schemaname AND k.conname = i.indexname) ORDER BY i.indexname")
     let indexes = sql.column<str>(indexes_q) catch { e => fail .Database(e) }
     let out: Vec<str> = []
     let current = ""
@@ -77,7 +104,7 @@ priv fn pg_structure() -> Vec<str> needs { sql.Db } fails { Error } {
     for r in rows {
         if r.table_name != current || open.is_empty() {
             if !open.is_empty() {
-                open.push(")")
+                close_pg_table(mut open, current, constraints)?
                 out.push(open)
             }
             current = r.table_name.clone()
@@ -90,6 +117,11 @@ priv fn pg_structure() -> Vec<str> needs { sql.Db } fails { Error } {
         open.push(pg_ident(r.column_name)?)
         open.push(" ")
         open.push(r.data_type)
+        if r.identity == "a" {
+            open.push(" GENERATED ALWAYS AS IDENTITY")
+        } else if r.identity == "d" {
+            open.push(" GENERATED BY DEFAULT AS IDENTITY")
+        }
         if r.is_nullable == "NO" {
             open.push(" NOT NULL")
         }
@@ -99,13 +131,31 @@ priv fn pg_structure() -> Vec<str> needs { sql.Db } fails { Error } {
         }
     }
     if !open.is_empty() {
-        open.push(")")
+        close_pg_table(mut open, current, constraints)?
         out.push(open)
+    }
+    for k in constraints {
+        if k.kind == "f" {
+            out.push("ALTER TABLE ${pg_ident(k.table_name)?} ADD CONSTRAINT ${pg_ident(k.name)?} ${k.definition}")
+        }
     }
     for i in indexes {
         out.push(i.clone())
     }
     out
+}
+
+// Ends the `CREATE TABLE` text of `table`: its key, unique and check constraints, then `)`.
+priv fn close_pg_table(mut open: str, table: str, constraints: [PgConstraintRow]) fails { Error } {
+    for k in constraints {
+        if k.table_name == table && k.kind != "f" {
+            open.push(", CONSTRAINT ")
+            open.push(pg_ident(k.name)?)
+            open.push(" ")
+            open.push(k.definition)
+        }
+    }
+    open.push(")")
 }
 
 // A name read back from PostgreSQL, written through `sql.ident`.

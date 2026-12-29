@@ -1,0 +1,154 @@
+namespace vein.cable
+
+// Ruling L-cable-warn-rate: a failing store is reported once per window per operation and topic,
+// with the failures since the last record as `failures`, not once per tick.
+
+/// One kept `Warn` record: its message and fields as text.
+priv struct WarnRecord {
+    priv msg: str
+    priv fields: Vec<(str, str)>
+}
+
+/// The value of `key` in `r`, or "".
+priv fn warn_field(r: WarnRecord, key: str) -> str {
+    for (k, v) in r.fields {
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+/// What `WarnLog.Kept` kept.
+priv service WarnLog {
+    fn records() -> Vec<WarnRecord>
+}
+
+/// A log that keeps every `Warn` record.
+priv layer WarnLog.Kept: std.Log, WarnLog {
+    let kept: Shared<Mutex<Vec<WarnRecord>>> = Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if !(level is .Warn) { return }
+        let kept_fields: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept_fields.push((k.to_owned(), v.to_owned()))
+                .Int(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Uint(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Float(k, v) => kept_fields.push((k.to_owned(), "$v"))
+                .Bool(k, v) => kept_fields.push((k.to_owned(), "$v"))
+            }
+        }
+        let r = WarnRecord { msg: msg.clone(), fields: kept_fields }
+        kept.with_mutex { all => all.push(r.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn records() -> Vec<WarnRecord> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// `ticks` ticks of `cursors`, each with one failing `op` on `topic`.
+priv fn failing_ticks(mut cursors: Cursors, ticks: u64, op: str, topic: str) needs { std.Log } {
+    for i in 0..ticks {
+        begin_tick(mut cursors)
+        warn_failure(mut cursors, op, topic)
+    }
+}
+
+test "failures within one window write one record" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        failing_ticks(mut c, WARN_WINDOW_TICKS, "poll", "posts")
+        assert WarnLog.records().len() == 1
+    }
+}
+
+test "the first failure is written at once, counting itself" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        failing_ticks(mut c, 1, "poll", "posts")
+        assert warn_field(WarnLog.records().get_cloned(0) ?? WarnRecord { msg: "", fields: [] }, "failures") == "1"
+    }
+}
+
+test "the next window's record counts the failures held since the last one" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        failing_ticks(mut c, WARN_WINDOW_TICKS + 1, "poll", "posts")
+        let second = WarnLog.records().get_cloned(1) ?? WarnRecord { msg: "", fields: [] }
+        assert warn_field(second, "failures") == "$WARN_WINDOW_TICKS"
+    }
+}
+
+test "the window doubles while the failures go on" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        // Records at ticks 1, 51, 151 (a window of 100), 351 (200).
+        failing_ticks(mut c, 351, "poll", "posts")
+        assert WarnLog.records().len() == 4
+    }
+}
+
+test "the window is at most six hundred ticks" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        // Windows of 50, 100, 200, 400, then 600 each: records at 1, 51, 151, 351, 751, 1351, 1951.
+        failing_ticks(mut c, 1_951, "poll", "posts")
+        assert WarnLog.records().len() == 7
+    }
+}
+
+test "each operation and topic has a window of its own" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        begin_tick(mut c)
+        warn_failure(mut c, "poll", "posts")
+        warn_failure(mut c, "poll", "comments")
+        warn_failure(mut c, "head", "posts")
+        warn_failure(mut c, "poll", "posts")
+        assert WarnLog.records().len() == 3
+    }
+}
+
+test "a success after held failures writes them, and the next failure is written at once" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        failing_ticks(mut c, 10, "poll", "posts")
+        begin_tick(mut c)
+        warn_recovered(mut c, "poll", "posts")
+        failing_ticks(mut c, 1, "poll", "posts")
+        let all = WarnLog.records()
+        assert all.len() == 3
+        assert warn_field(all.get_cloned(1) ?? WarnRecord { msg: "", fields: [] }, "failures") == "9"
+    }
+}
+
+test "a success with nothing held writes nothing" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        begin_tick(mut c)
+        warn_recovered(mut c, "poll", "posts")
+        assert WarnLog.records().is_empty()
+    }
+}
+
+test "the records name the operation and the topic" {
+    provide { WarnLog.Kept } {
+        let c = Cursors.new()
+        failing_ticks(mut c, 1, "poll", "posts")
+        let r = WarnLog.records().get_cloned(0) ?? WarnRecord { msg: "", fields: [] }
+        assert r.msg == "pub/sub failed"
+        assert warn_field(r, "op") == "poll"
+        assert warn_field(r, "topic") == "posts"
+    }
+}

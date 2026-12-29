@@ -11,7 +11,7 @@ The website has the tour, the demos and the documentation: <https://igbanam.gith
 
 ## What you get
 
-One `vein new` writes an app that builds, passes its tests and serves a page. In v0.5.0 it has:
+One `vein new` writes an app that builds, passes its tests and serves a page. In v0.6.0 it has:
 
 - **Records and pages.** Models, migrations, validations, typed routes, templates that escape
   every value by where it sits, and a scaffold generator that writes all of it with tests.
@@ -21,6 +21,13 @@ One `vein new` writes an app that builds, passes its tests and serves a page. In
   paths, image variants, and stills of videos and PDFs when `ffmpeg` and `pdftoppm` are installed.
 - **Jobs and mail.** A queue in the app's own database, recurring jobs, mailers with previews,
   SMTP delivery.
+- **Inbound mail.** `vein generate mailbox Support "support@*"` takes mail from a relay, stores
+  each message once, routes it to your code by recipient and sweeps old ones.
+- **Rich text.** A `body:rich_text` field: markup sanitised on write and on render, with files
+  embedded by signed reference.
+- **Clean-up built in.** Nightly jobs remove unattached files, settled mail and expired API
+  sessions; every store that holds personal data has a documented retention and deletion path,
+  and the clean-up jobs have settings.
 - **Sign-in from one command.** `vein generate authentication` writes users, sessions and password
   reset as code you own; API apps get bearer tokens.
 - **Channels.** WebSocket channels that deny by default.
@@ -35,21 +42,23 @@ After [installing `vein`](#install-vein):
 
 ```sh
 vein new blog && cd blog
-vein generate scaffold Post title:str body:str
+vein generate scaffold Post title:str body:rich_text
 vein generate authentication
 vein db migrate
 vein test
 vein dev
 ```
 
-That is a blog with posts, a sign-in page and a passing test suite, served on port 3000.
+That is a blog with posts whose body is sanitised rich text, a sign-in page and a passing test
+suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
-fetches Vein's packages from GitHub at the tag matching the `vein` you built (`v0.5.0`); to use an
+fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.6.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
 
-Making the list of posts update in every open window comes down to two lines. The page listens:
+Making the list of posts update in every open window comes down to one line in the page and one
+call in the model. The page listens:
 
 ```
 <%= vein.turbo.stream_from(blog.POSTS_STREAM) %>
@@ -57,48 +66,84 @@ Making the list of posts update in every open window comes down to two lines. Th
 
 and the model broadcasts each new post, inside the transaction that stores it:
 
+<!-- sample: repo:examples/blog/app/models/post.blood -->
 ```blood
-vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post)))
+vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post))) catch {
+    _ => fail sql.Error.Internal,
+}
 ```
 
 The post and its broadcast are written together or not at all, and a page that lost its
-connection catches up when it returns. Around those two lines go a partial for the list item and
+connection catches up when it returns. Around those two go a partial for the list item and
 the transaction itself: the
 [First Pulse tutorial](https://igbanam.github.io/vein/docs/first-pulse/) has every line, and
 `examples/blog` is the finished app, taken further.
 
 ## Status
 
-Early. v0.5.0 (wave 3b) is v0.4.0 moved to Blood 0.0.25, the current Blood release as of
-2026-12-27; it adds no feature. v0.4.0 (wave 3) was the rest of the default stack: live updates over
-server-sent events and WebSocket channels, file storage with direct uploads and previews,
-recurring jobs and an outbox, cache adapters, an authentication generator, `vein dev`, `vein ci`
-and deploy files (a Dockerfile and Kamal config). What changed, how to upgrade an app made by
-v0.4.0 (seven short steps, each of them run on real apps) and the known limits of this version
-are in the [release notes](plans/wp/release-notes-0.5.0.md); the
-[notes for 0.4.0](plans/wp/release-notes-0.4.0.md) have the steps for older apps. What is still
-to come is in `plans/STATUS.md`. PostgreSQL support is written but has not been run against a server yet, and S3 has been run
-against MinIO only. The cryptography (`vein.crypto`) is unaudited (decision D2): do not use it to
-protect anything that matters yet.
+Early. v0.6.0 (wave 4) adds inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
+(`vein.richtext`, the `rich_text` field); runs PostgreSQL apps on a real server (PostgreSQL 19 is
+recommended, 15 and newer are supported, and both were run for this release); adds the nightly
+clean-up, with settings, and a documented retention and deletion path for every store that holds
+personal data; fixes what the project's own security review found; holds every code sample on the website to the code by a test, with a
+README for every package and a skill for coding agents (`skills/vein/SKILL.md`); and ships
+prebuilt `vein` binaries for macOS arm64, Linux arm64 and Linux x86-64 (the last proved under
+emulation only). v0.5.0 (wave 3b) moved v0.4.0 to Blood 0.0.25; v0.4.0 (wave 3) was the rest of
+the default stack: live updates, channels, file storage, recurring jobs, an authentication
+generator, `vein dev`, `vein ci` and deploy files. How to upgrade an app made by an earlier
+version, and the known limits of this one, are on the
+[upgrading page](https://igbanam.github.io/vein/docs/upgrading/). What is still to come is in
+`plans/STATUS.md`. S3 has been run against MinIO only, and `kamal setup` has never been run. A
+PostgreSQL server that hangs stalls every process that queries it (the app's server and its
+health check, the job worker, the scheduler, the outbox relay and migrations) until it answers
+(Blood's `pg` has no read deadline yet,
+[anomalyco/blood#10933](https://github.com/anomalyco/blood/issues/10933)). The
+cryptography (`vein.crypto`) is unaudited (decision D2): do not use it to protect anything that
+matters yet.
 
 ## Requirements
 
 - Blood 0.0.25 (the toolchain pin is exact)
-- Clang
+- Clang 16 or newer (and lld on Linux), and Git
+- macOS on Apple silicon, or Linux on arm64 or x86-64
+- for a PostgreSQL app, PostgreSQL 15 or newer (19 recommended)
 
 **If you have an app made by Vein 0.4.** It is pinned to Blood 0.0.23, which Blood 0.0.25 refuses
 ("pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24"). Raise its pins
 as the [upgrade steps](https://igbanam.github.io/vein/docs/upgrading/#from-0-4-0) say. If you had
-exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0 needs no such variable,
-and an upgraded app is refused while it is set.
+exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0 and 0.6.0 need no such
+variable, and an upgraded app is refused while it is set.
 
 ## Install `vein`
 
 Install [Blood](https://github.com/anomalyco/blood) first; `blood` downloads the pinned toolchain
-and Blood's own packages itself. No checkout of Vein or Blood is needed.
+and Blood's own packages itself, and `vein` runs `blood` for you. No checkout of Vein or Blood is
+needed.
 
-Until prebuilt binaries ship, build `vein` from a two-file host package, because only a root
-package's `main` may provide `std.sys.Host` (design 9.16):
+### Download
+
+From v0.6.0 each release carries a prebuilt `vein`: `vein-0.6.0-macos-arm64.tar.gz`,
+`vein-0.6.0-linux-arm64.tar.gz` and `vein-0.6.0-linux-x86_64.tar.gz`, with `SHA256SUMS`.
+Download with `curl` (on macOS a browser's download is quarantined and refused):
+
+```sh
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.6.0/vein-0.6.0-macos-arm64.tar.gz
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.6.0/SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+tar -xzf vein-0.6.0-macos-arm64.tar.gz
+```
+
+On Linux name `linux-arm64` or `linux-x86_64` instead and check with
+`sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 and need
+glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on the
+release candidate's binaries. On an older distribution, build from source. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
+downloaded `vein about` ends with a line naming the commit and the target it was built from.
+The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
+
+### Build from source
+
+For another machine, an older release or an unreleased commit, build `vein` from a two-file host
+package, because only a root package's `main` may provide `std.sys.Host` (design 9.16):
 
 ```sh
 mkdir vein-host && cd vein-host
@@ -114,7 +159,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.5.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.6.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -144,8 +189,8 @@ blood pkg lock
 blood build veinhost.main -o vein
 ```
 
-Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.5.0`. To build an unreleased
-commit instead, replace `tag: "v0.5.0"` with `rev: "<commit>"`.
+Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.6.0`. To build an unreleased
+commit instead, replace `tag: "v0.6.0"` with `rev: "<commit>"`.
 
 `blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
 script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.25 without asking.
@@ -154,17 +199,15 @@ Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.5.0. It is planned for wave 4 (`plans/STATUS.md`), which is next now that
-the move to Blood 0.0.25 is done:
+None of this is in v0.6.0. Each is marked Later (`plans/STATUS.md`, design section 12):
 
-- inbound mail (`vein.mailbox`) and rich text (`vein.richtext`);
-- a written guide for building real applications, with every code sample compiled by a test;
-- a pass that is to run every PostgreSQL path against a real server where one is available (a
-  path that cannot be run is recorded as blocked);
-- a hardening pass: the project's own security review against the design's security rules,
-  longer fuzz campaigns and the first measured baselines (until then, no performance figure is
-  quoted anywhere);
-- a prebuilt `vein` binary for macOS arm64 and Linux, so installing it becomes a download.
+- an editor for rich text (which script is the owner's open decision; today rich text comes from
+  a form field or an API);
+- webhooks for mail providers that deliver inbound mail by HTTP, as packages of their own;
+- waiting on Blood: trusted proxies matched against the connection's address, upload bodies
+  spooled to disk, `vein dev` waiting for its server on Ctrl-C;
+- revoking a signed stream name or a cable token without rotating the key (it needs a design of
+  its own).
 
 The website says why each matters: <https://igbanam.github.io/vein/#coming>.
 
@@ -177,8 +220,11 @@ The website says why each matters: <https://igbanam.github.io/vein/#coming>.
 - [Work packages](docs/design/2026-12-24-vein-work-packages.md): how the work is cut.
 - [Upgrading Blood](docs/upgrading-blood.md): how the toolchain pin moves.
 - `AGENTS.md`: the guide for agents working in this repository.
+- `skills/vein/SKILL.md`: how an agent writes a Vein app; a new app's `AGENTS.md` names it.
+- A `README.md` in every package under `pkg/` and `apps/`, and every tool under `tools/`: its
+  purpose, seams, guarantees, limits and the personal data it keeps.
 
-The user guide (WP-42) is not written yet.
+The website is the user guide: every Blood sample on it is held to the code by a test.
 
 ## License
 

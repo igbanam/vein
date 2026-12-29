@@ -1,0 +1,280 @@
+/// `vein.record` writes, schema reads and migrations on the server (Step 2).
+namespace vein_pg
+
+// -- record.writes ------------------------------------------------------------------------
+
+/// `create`, `patch` (with its version check), unique-index discovery and the `Taken` lookups
+/// (`SELECT 1 ... LIMIT`), `increment`, `touch`, `destroy`, `insert_all`, `upsert_all` and a
+/// `lock()`ed read inside a transaction.
+pub fn check_record_writes(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { writes_body()? }
+}
+
+priv fn writes_body() needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    make_record_tables()?
+    let a: Post = vein.record.create<Post, PostDraft>(PostDraft { title: "a", slug: "one", views: 1 }) catch { e => fail record_fail("create", e) }
+    expect(a.lock_version == 0, "create stored lock_version ${a.lock_version}")?
+    let again: Post = vein.record.require<Post>(a.id) catch { e => fail record_fail("require", e) }
+    expect(again.slug == "one", "require answered another row")?
+    // A taken slug: the unique index is discovered (`pg_indexes`) and the lookup finds the row.
+    let taken = try vein.record.create<Post, PostDraft>(PostDraft { title: "b", slug: "one", views: 2 })
+    expect(taken.err() is .Some(.Invalid(_)), "a taken slug on create was not Invalid${server_said()}")?
+    let b: Post = vein.record.create<Post, PostDraft>(PostDraft { title: "b", slug: "two", views: 2 }) catch { e => fail record_fail("create a second", e) }
+    let patched: Post = vein.record.patch<Post, PostPatch>(a, PostPatch { title: .Set("A") }) catch { e => fail record_fail("patch", e) }
+    expect(patched.lock_version == 1 && patched.title == "A", "patch stored version ${patched.lock_version}")?
+    let stale = try vein.record.patch<Post, PostPatch>(a, PostPatch { title: .Set("again") })
+    expect(stale.err() is .Some(.Stale), "a patch from an old version was not Stale")?
+    // A patch to a taken slug: the lookup excludes the patched row (`AND id <> ...`).
+    let clash = try vein.record.patch<Post, PostPatch>(b, PostPatch { slug: .Set("one") })
+    expect(clash.err() is .Some(.Invalid(_)), "a taken slug on patch was not Invalid${server_said()}")?
+    let views = sql.Col.new<i64>("posts", "views") catch { e => fail sql_fail("column", e) }
+    vein.record.increment<Post>(b.id, views, 5) catch { e => fail record_fail("increment", e) }
+    let missing = try vein.record.increment<Post>(9_999, views, 1)
+    expect(missing.err() is .Some(.NotFound), "increment of a missing row was not NotFound")?
+    let b2: Post = vein.record.require<Post>(b.id) catch { e => fail record_fail("require after increment", e) }
+    expect(b2.views == 7, "increment left views at ${b2.views}")?
+    let t: Tag = vein.record.create<Tag, TagDraft>(TagDraft { post_id: b.id, name: "t" }) catch { e => fail record_fail("create a tag", e) }
+    vein.record.touch<Tag>(t.id) catch { e => fail record_fail("touch", e) }
+    let old = try vein.record.destroy<Post>(a)
+    expect(old.err() is .Some(.Stale), "destroy of an old version was not Stale")?
+    vein.record.destroy<Tag>(t) catch { e => fail record_fail("destroy a tag", e) }
+    vein.record.destroy<Post>(patched) catch { e => fail record_fail("destroy", e) }
+    let n = vein.record.insert_all<Post, PostDraft>([
+        PostDraft { title: "c", slug: "three", views: 0 },
+        PostDraft { title: "d", slug: "four", views: 0 },
+    ]) catch { e => fail record_fail("insert_all", e) }
+    expect(n == 2, "insert_all answered $n")?
+    let up = vein.record.upsert_all<Post, PostDraft>([
+        PostDraft { title: "C", slug: "three", views: 9 },
+        PostDraft { title: "e", slug: "five", views: 0 },
+    ], ["slug"]) catch { e => fail record_fail("upsert_all", e) }
+    expect(up == 2, "upsert_all answered $up")?
+    let slug = sql.Col.new<str>("posts", "slug") catch { e => fail sql_fail("column", e) }
+    let three = vein.record.all<Post>().filter(sql.eq(slug, "three")).first() catch { e => fail record_fail("read the upserted row", e) }
+    let three_ok = match three {
+        .Some(p) => p.title == "C" && p.views == 9 && p.lock_version == 1,
+        .None => false,
+    }
+    expect(three_ok, "upsert_all did not update the existing row and its version")?
+    lock_body()?
+}
+
+/// A `lock()`ed read and a write of the same row in one write transaction.
+priv fn lock_body() needs { sql.Db, sql.pg.Pg, std.sys.Clock } fails { Error } {
+    let slug = sql.Col.new<str>("posts", "slug") catch { e => fail sql_fail("column", e) }
+    let done = try {
+        sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()) } {
+                let row = vein.record.all<Post>().filter(sql.eq(slug, "four")).lock().first() catch { _ => fail sql.Error.Internal }
+                let .Some(p) = row else { fail sql.Error.NotFound }
+                let _: Post = vein.record.patch<Post, PostPatch>(p, PostPatch { title: .Set("locked") }) catch { _ => fail sql.Error.Internal }
+            }
+        }?
+    }
+    if done is .Err(e) {
+        fail sql_fail("a locked read and write in one transaction", e)
+    }
+    let count = vein.record.all<Post>().filter(sql.eq(slug, "four")).lock().count() catch { e => fail record_fail("a locked count", e) }
+    expect(count == 1, "a locked count answered $count")?
+}
+
+// -- record.schema ------------------------------------------------------------------------
+
+/// `check_schema` and `check_times` on tables the DSL made (both pass), and on a table whose
+/// time column is text (both fail as documented).
+pub fn check_record_schema(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { schema_body()? }
+}
+
+priv fn schema_body() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    make_record_tables()?
+    vein.record.check_schema<Post>() catch { e => fail record_fail("check_schema of posts", e) }
+    vein.record.check_schema<Tag>() catch { e => fail record_fail("check_schema of tags", e) }
+    vein.record.check_times<Tag>() catch { e => fail record_fail("check_times of tags", e) }
+    let _ = sql"DROP TABLE tags CASCADE".exec() catch { e => fail sql_fail("drop tags", e) }
+    let _ = sql"CREATE TABLE tags (id BIGINT PRIMARY KEY, post_id BIGINT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at BIGINT NOT NULL)".exec() catch { e => fail sql_fail("make a text time column", e) }
+    let times = try vein.record.check_times<Tag>()
+    expect(times.err() is .Some(.SchemaMismatch { .. }), "check_times passed a text created_at")?
+    let schema = try vein.record.check_schema<Tag>()
+    expect(schema.err() is .Some(.SchemaMismatch { .. }), "check_schema passed a text created_at")?
+    let gone = try vein.record.check_schema<Note>()
+    expect(gone.is_ok(), "check_schema of notes failed")?
+    let _ = sql"DROP TABLE notes".exec() catch { e => fail sql_fail("drop notes", e) }
+    let missing = try vein.record.check_schema<Note>()
+    let said = match missing {
+        .Err(.SchemaMismatch { detail, .. }) => detail.clone(),
+        _ => "",
+    }
+    expect(said == "the table does not exist", "check_schema of a missing table answered `$said`")?
+}
+
+// -- record.migrations --------------------------------------------------------------------
+
+/// Every migration operation, up and down: `migrate` applies three migrations (every operation
+/// of the DSL once, as `migration_sql_tests.blood`'s `migration_every_operation`, split so that
+/// what it removes exists), `pending` is then empty, a second `migrate` runs nothing, a
+/// changed migration fails `MigrationMismatch`, a dropped table cannot come back, and
+/// `rollback` undoes all three.
+pub fn check_record_migrations(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool) } { migrations_body()? }
+}
+
+priv fn every_operation() -> Vec<vein.record.Migration> {
+    [
+        vein.record.Migration.new(20261225000000, "create_authors_and_categories")
+            .create_table("authors") { mut t => t.text("name") }
+            .create_table("categories") { mut t => t.text("name") },
+        vein.record.Migration.new(20261225000001, "create_posts")
+            .create_table("posts") { mut t =>
+                t.text("title", vein.record.ColumnOptions { null: false })
+                t.integer("views", vein.record.ColumnOptions { null: false, default_expr: "0" })
+                t.boolean("published")
+                t.timestamp("published_at")
+                t.column("price", .Decimal { precision: 10, scale: 2 })
+                t.column("slug", .Text, vein.record.ColumnOptions { unique: true })
+                t.references("authors")
+                t.timestamps()
+                t.lock_version()
+            }
+            .add_column("posts", "summary", .Text)
+            .add_index("posts", ["views"]),
+        vein.record.Migration.new(20261225000003, "every_column_kind")
+            .create_table("kinds") { mut t =>
+                t.column("big", .BigInt)
+                t.column("ratio", .Real)
+                t.column("day", .Date)
+                t.column("raw", .Bytes)
+                t.column("doc", .Json)
+                t.column("ref", .Uuid)
+                t.references("posts", vein.record.ReferenceOptions { null: true, on_delete: .Cascade })
+            }
+            .add_index("kinds", ["big", "ref"], vein.record.IndexOptions { unique: true, name: "kinds_big_ref" }),
+        vein.record.Migration.new(20261225000002, "migration_every_operation")
+            .add_column("posts", "body", .Text)
+            .remove_column("posts", "summary", .Text)
+            .rename_column("posts", "title", "headline")
+            .change_column_null("posts", "body", false)
+            .add_index("posts", ["published", "published_at"])
+            .remove_index("posts", ["views"])
+            .add_reference("posts", "categories", vein.record.ReferenceOptions { null: true, on_delete: .SetNull })
+            .execute("CREATE VIEW recent_posts AS SELECT id FROM posts", "DROP VIEW recent_posts"),
+    ]
+}
+
+priv fn migrations_body() needs { sql.Db, sql.pg.Pg } fails { Error } {
+    let list = every_operation()
+    let ran = vein.record.migrate(list) catch { e => fail record_fail("migrate", e) }
+    expect(ran == 4, "migrate ran $ran")?
+    let left = vein.record.pending(list) catch { e => fail record_fail("pending", e) }
+    expect(left.is_empty(), "pending listed ${left.len()} after migrate")?
+    let again = vein.record.migrate(list) catch { e => fail record_fail("migrate again", e) }
+    expect(again == 0, "a second migrate ran $again")?
+    let changed: Vec<vein.record.Migration> = every_operation()
+    changed.push(vein.record.Migration.new(20261225000004, "later").add_column("posts", "extra", .Text))
+    let changed_first: Vec<vein.record.Migration> = [
+        vein.record.Migration.new(20261225000000, "create_authors_and_categories").create_table("authors") { mut t => t.text("other") },
+    ]
+    let mismatch = try vein.record.migrate(changed_first)
+    expect(mismatch.err() is .Some(.Database(.MigrationMismatch { .. })), "a changed applied migration was not MigrationMismatch")?
+    let later = vein.record.migrate(changed) catch { e => fail record_fail("migrate a later one", e) }
+    expect(later == 1, "migrate of one more ran $later")?
+    let back = vein.record.rollback(changed, 5) catch { e => fail record_fail("rollback", e) }
+    expect(back == 5, "rollback undid $back")?
+    let still = sql"SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name IN ('posts', 'authors', 'categories', 'kinds')".scalar<i64>() catch { e => fail sql_fail("count tables", e) }
+    expect(still == 0, "rollback left $still tables")?
+    let dropped: Vec<vein.record.Migration> = [
+        vein.record.Migration.new(1, "make").create_table("gone") { mut t => t.text("x") },
+        vein.record.Migration.new(2, "drop").drop_table("gone"),
+    ]
+    let _ = vein.record.migrate(dropped) catch { e => fail record_fail("migrate a drop", e) }
+    let undo = try vein.record.rollback(dropped, 1)
+    expect(undo.err() is .Some(.Irreversible { version: 2 }), "rolling back a drop was not Irreversible")?
+}
+
+// -- record.migrator_two ------------------------------------------------------------------
+
+/// How long the migration both migrators try holds the migrator lock: one second.
+priv const MIGRATION_SLEEP_NS: u64 = 1_000_000_000
+
+/// Two migrators at once on one schema: each on its own pool, both start together; one applies
+/// the migration (which sleeps one second inside the lock), the other waits for the lock, then
+/// finds it applied and runs nothing. Both succeed, the counts sum to one, and the one that ran
+/// nothing finished no earlier than the sleep.
+pub fn check_record_migrator_two(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Error } {
+    let start = std.sys.Clock.now()
+    let url_a: str = ctx.url.expose().to_owned()
+    let url_b: str = url_a.clone()
+    let schema_a = ctx.schema.clone()
+    let schema_b = ctx.schema.clone()
+    let (one, two) = scope {
+        let a = fork { migrate_alone(url_a, schema_a)? }
+        let b = fork { migrate_alone(url_b, schema_b)? }
+        (a.join(), b.join())
+    }
+    let (ran_a, at_a) = match one {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let (ran_b, at_b) = match two {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    expect(ran_a + ran_b == 1, "the two migrators applied ${ran_a + ran_b} migrations")?
+    let waiter_at = if ran_a == 0 { at_a } else { at_b }
+    let waited = std.u64.saturating_sub(waiter_at, start)
+    expect(waited >= MIGRATION_SLEEP_NS, "the migrator that ran nothing finished after ${waited / 1_000_000} ms, inside the other's lock")?
+}
+
+/// One migrator on its own pool: how many it applied, and `std.sys.Clock.now` when it finished.
+priv fn migrate_alone(url: str, schema: str) -> (u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = open_pool(std.Redacted.new(url.clone()), schema)?
+    defer sql.pg.Pool.close(move pool)
+    let list: Vec<vein.record.Migration> = [
+        vein.record.Migration.new(1, "slow").create_table("slow") { mut t => t.text("x") }.execute("SELECT pg_sleep(1)", "SELECT 1"),
+    ]
+    let ran = provide { sql.pg.Pooled(pool) } {
+        vein.record.migrate(list) catch { e => fail record_fail("migrate", e) }
+    }
+    (ran, std.sys.Clock.now())
+}
+
+// -- record.structure ---------------------------------------------------------------------
+
+/// `structure()` after the record tables are made, loaded into a fresh schema: whether it loads
+/// and whether the loaded schema's `structure()` is the same text.
+pub fn check_record_structure(ctx: Ctx) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let pool = ctx_pool(ctx)?
+    defer sql.pg.Pool.close(move pool)
+    let text = provide { sql.pg.Pooled(pool) } {
+        make_record_tables()?
+        vein.record.structure() catch { e => fail record_fail("structure", e) }
+    }
+    let copy = "${ctx.schema}_copy"
+    let copy_pool = open_pool(ctx.url, copy)?
+    defer sql.pg.Pool.close(move copy_pool)
+    let id = sql.ident(copy)
+    provide { sql.pg.Pooled(copy_pool) } {
+        let _ = sql"CREATE SCHEMA $id".exec() catch { e => fail sql_fail("make the copy schema", e) }
+        let loaded = try sql.exec_script(text)
+        let again = try vein.record.structure()
+        // The loaded tables keep their identity keys and their foreign keys.
+        let inserted = try sql"INSERT INTO posts (title, slug) VALUES ('t', 's') RETURNING id".scalar<i64>()
+        let orphan = try sql"INSERT INTO tags (post_id, name, created_at, updated_at) VALUES (9999, 'n', 0, 0)".exec()
+        let _ = sql"DROP SCHEMA $id CASCADE".exec() catch { e => fail sql_fail("drop the copy schema", e) }
+        if loaded is .Err(e) {
+            fail sql_fail("loading structure() into a fresh schema", e)
+        }
+        expect(inserted is .Ok(1), "the loaded posts table did not number a new row 1")?
+        expect(orphan.err() is .Some(.ForeignKeyViolation), "the loaded tags table took a row whose post does not exist")?
+        match again {
+            .Ok(t) => expect(t == text, "the loaded schema's structure() differs from the original's")?,
+            .Err(e) => fail record_fail("structure of the copy", e),
+        }
+    }
+}

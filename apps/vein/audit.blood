@@ -234,25 +234,34 @@ priv fn bare_calls() -> Vec<str> {
 /// line that starts `namespace html` followed by its end, a space or `.` (an app namespace that
 /// shadows the package; H13a). `code` is one line, without a counted trusted marker.
 priv fn flagged_text(code: str) -> Option<str> {
+    match flagged_at(code) {
+        .Some((call, _)) => .Some(call),
+        .None => .None,
+    }
+}
+
+/// `flagged_text` with the offset in `code` where the text it names starts.
+priv fn flagged_at(code: str) -> Option<(str, u64)> {
     for call in builder_calls() {
-        if code.contains(call) {
-            return .Some(call.clone())
+        let at = code.find_from(call, 0) ?? code.len()
+        if at < code.len() {
+            return .Some((call.clone(), at))
         }
     }
     for call in bare_calls() {
-        if holds_bare(code, call) {
-            return .Some(call.clone())
+        if bare_at(code, call) is .Some(at) {
+            return .Some((call.clone(), at))
         }
     }
     let trimmed = code.trim()
     let word = "namespace html"
     if trimmed.starts_with(word) {
         if trimmed.len() == word.len() {
-            return .Some(word)
+            return .Some((word, 0))
         }
         let next = trimmed.byte(word.len())
         if next == ' ' || next == '.' || next == '\t' {
-            return .Some(word)
+            return .Some((word, 0))
         }
     }
     .None
@@ -261,22 +270,27 @@ priv fn flagged_text(code: str) -> Option<str> {
 /// Whether `call` occurs in `text` at a place where the byte before it is not `.`, `"` or an
 /// identifier byte (or where it starts `text`). Linear in `text` for each start of `call`.
 priv fn holds_bare(text: str, call: str) -> bool {
+    bare_at(text, call).is_some()
+}
+
+/// The first place `holds_bare` finds `call` in `text`.
+priv fn bare_at(text: str, call: str) -> Option<u64> {
     let from: u64 = 0
     while from < text.len() {
         let at = text.find_from(call, from) ?? text.len()
         if at >= text.len() {
-            return false
+            return .None
         }
         if at == 0 {
-            return true
+            return .Some(0)
         }
         let before = text.byte(at - 1)
         if before != '.' && before != '"' && !is_identifier_byte(before) {
-            return true
+            return .Some(at)
         }
         from = at + 1
     }
-    false
+    .None
 }
 
 /// An ASCII letter, digit or `_`.
@@ -339,29 +353,70 @@ priv struct MarkupScan {
     trusted: Vec<str>
 }
 
-/// Judges one line of code at `at` (`path:line: `). A line whose trimmed text starts with `//`
-/// is a comment and is skipped. A counted trusted marker (`trusted_marker_at`) cuts the line
-/// there: with no reason (nothing but spaces and tabs after `vein:trusted`) it is a finding;
-/// with a reason, a minting text before it is let through and listed in `trusted`. Without a
-/// marker, a minting text (`flagged_text`) is a finding. At most one finding per line.
+/// Judges one line of code at `at` (`path:line: `), as `judge_lines` does.
 priv fn judge_code_line(at: str, line: str, mut scan: MarkupScan) {
-    if line.trim().starts_with("//") {
-        return
-    }
-    let .Some(cut) = trusted_marker_at(line) else {
-        if flagged_text(line) is .Some(call) {
-            scan.findings.push("${at}calls `$call`; only generated views (gen/) may write literal markup (ruling P61)")
+    judge_lines([(at.clone(), line.clone())], mut scan)
+}
+
+/// Judges the physical `lines` (each `(at, line)`) as the code lines `code_lines` makes of them
+/// (ruling L-scan-dots: normalised, a line starting with `.` joined to the one before). A
+/// comment line is skipped. A counted trusted marker with no reason (nothing but spaces and tabs
+/// after `vein:trusted`) is a finding; with a reason, a minting text on its code line is let
+/// through and listed in `trusted`. Without a marker, a minting text (`flagged_text`) is a
+/// finding at the code line's first physical line. At most one finding per code line.
+priv fn judge_lines(lines: Vec<(str, str)>, mut scan: MarkupScan) {
+    for l in code_lines(lines) {
+        if l.unreasoned {
+            scan.findings.push("${l.at}`// vein:trusted` needs a reason after it (ruling H19)")
+            continue
         }
-        return
+        // Every minting text on the line is judged: a marker covers only the physical lines a
+        // text lies on, so a covered one does not hide another.
+        let found = all_flagged(l.text)
+        if found.is_empty() { continue }
+        let open: Option<str> = .None
+        let why: Option<str> = .None
+        for (call, at) in found {
+            match reason_over(l, at, at + call.len()) {
+                .Some(r) => { if why is .None { why = .Some(r.clone()) } },
+                .None => { if open is .None { open = .Some(call.clone()) } },
+            }
+        }
+        match open {
+            .Some(call) => scan.findings.push("${l.at}calls `$call`; only generated views (gen/) may write literal markup (ruling P61)"),
+            .None => scan.trusted.push("${l.at}${printable(why ?? "")}"),
+        }
     }
-    let reason = bytes_between(line, cut + 2 + TRUSTED_MARKER.len(), line.len()).trim()
-    if reason.is_empty() {
-        scan.findings.push("${at}`// vein:trusted` needs a reason after it (ruling H19)")
-        return
+}
+
+/// Every minting text in `code` with where it starts: each occurrence of each of
+/// `builder_calls`, each bare occurrence of `bare_calls`, and `namespace html` (`flagged_at`'s
+/// rules). In `flagged_at`'s order of kinds, so the first is what `flagged_text` names.
+priv fn all_flagged(code: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let first = flagged_at(code)
+    let .Some((name, at)) = first else { return out }
+    out.push((name.clone(), at))
+    for call in builder_calls() {
+        let from: u64 = 0
+        while from < code.len() {
+            let i = code.find_from(call, from) ?? code.len()
+            if i >= code.len() { break }
+            if !(i == at && call == name) { out.push((call.clone(), i)) }
+            from = i + 1
+        }
     }
-    if flagged_text(bytes_between(line, 0, cut)).is_some() {
-        scan.trusted.push("${at}${printable(reason)}")
+    for call in bare_calls() {
+        let from: u64 = 0
+        while from < code.len() {
+            let j = code.find_from(call, from) ?? code.len()
+            if j >= code.len() { break }
+            let bare = j == 0 || (code.byte(j - 1) != '.' && code.byte(j - 1) != '"' && !is_identifier_byte(code.byte(j - 1)))
+            if bare && !(j == at && call == name) { out.push((call.clone(), j)) }
+            from = j + 1
+        }
     }
+    out
 }
 
 /// The literal-markup scan (rulings P61, H13, H13a, H19, H20): only generated views (`gen/`) and
@@ -371,10 +426,11 @@ priv fn judge_code_line(at: str, line: str, mut scan: MarkupScan) {
 /// paths such as `path: "pkg/vein/html"` would read as a bare `html"`), and every line of code inside the `<%= %>`, `<% %>`
 /// and `<%@ %>` tags of every template under `app/views` (`template_code`: the template
 /// compiler's own tokenizer, ruling W2D-5; literal template text and comments are not read), is
-/// judged by `judge_code_line`. A template the tokenizer refuses is a finding, since its code
-/// cannot be read. Findings are `path:line: ...`, templates at `app/views/<path>:<line>: ...`. A
-/// text search: it does not see a call through an alias, and a match inside a string literal
-/// counts.
+/// judged by `judge_lines` (normalised round `.` and `(`, a line starting with `.` joined to
+/// the one before, per file and per tag; ruling L-scan-dots). A template the tokenizer refuses is
+/// a finding, since its code cannot be read. Findings are `path:line: ...`, templates at
+/// `app/views/<path>:<line>: ...`. A text search: a match inside a string literal counts. Blood
+/// 0.0.25 has no `use` or `import`, so no alias can hide a path.
 priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let scan = MarkupScan { findings: [], trusted: [] }
     for rel in blood_files(root)? {
@@ -385,11 +441,7 @@ priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio }
             std.sys.IoError { kind, path } => fail io_error(rel, std.sys.IoError { kind, path }),
             std.Malformed { .. } => continue,
         }
-        let number: u64 = 0
-        for line in text.split("\n") {
-            number += 1
-            judge_code_line("${printable(rel)}:$number: ", line, mut scan)
-        }
+        judge_lines(numbered_lines(printable(rel), text), mut scan)
     }
     let views = std.path.join(root, VIEWS_DIR)
     let present = std.sys.Fs.exists(views) catch { e => fail io_error(VIEWS_DIR, e) }
@@ -403,10 +455,12 @@ priv fn markup_scan(root: str) -> MarkupScan needs { std.sys.Fs, std.sys.Stdio }
         }
         for tag in read.tags {
             let number = tag.line
+            let lines: Vec<(str, str)> = []
             for line in tag.text.split("\n") {
-                judge_code_line(template_at(source.path, number), line, mut scan)
+                lines.push((template_at(source.path, number), line.clone()))
                 number = number.saturating_add(1)
             }
+            judge_lines(lines, mut scan)
         }
     }
     scan

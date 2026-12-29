@@ -123,6 +123,16 @@ priv layer Scripted.PubSub(prefix: str): vein.cable.PubSub needs { Wire, std.sys
     fn head(topic: str) -> u64 fails { vein.cable.Error } { wire_head(gate, prefix, topic)? }
 }
 
+/// `PubSub` over whatever `Wire` is provided, under `prefix`, with the gate `gate_for` makes
+/// (passed in: the test engine refuses a layer that computes it).
+priv layer Scripted.PubSubWith(prefix: str, first: Gate): vein.cable.PubSub needs { Wire, std.sys.Clock, std.Log } {
+    let gate: Shared<Mutex<Gate>> = Shared.new_mutex(first)
+
+    fn publish(topic: str, payload: [u8]) fails { vein.cable.Error } { wire_publish(gate, prefix, topic, payload)? }
+    fn poll(topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 fails { vein.cable.Error } { wire_poll(gate, prefix, topic, cursor, mut out)? }
+    fn head(topic: str) -> u64 fails { vein.cable.Error } { wire_head(gate, prefix, topic)? }
+}
+
 /// A clock the test moves; the wall time is fixed.
 priv service ClockControl {
     fn advance(ns: u64)
@@ -156,23 +166,43 @@ priv fn bulk(text: str) -> str {
     "$$${text.len()}\r\n$text\r\n"
 }
 
-/// A RESP3 range reply of `(sequence, payload)` pairs.
-priv fn pairs(items: [(u64, str)]) -> Reply {
+/// `POLL_SCRIPT`'s answer around the range `text`: `{0, range}`, a range above the cursor.
+priv fn ranged(text: str) -> Reply {
+    .Resp("*2\r\n:0\r\n$text")
+}
+
+/// `POLL_SCRIPT`'s answer when the topic's sequence started again: `{1, range}`.
+priv fn restarted(text: str) -> Reply {
+    .Resp("*2\r\n:1\r\n$text")
+}
+
+/// A RESP3 range of `(sequence, payload)` pairs, as text.
+priv fn pairs_text(items: [(u64, str)]) -> str {
     let text = "*${items.len()}\r\n"
     for (seq, payload) in items {
         text.push("*2\r\n${bulk("$seq:$payload")},$seq\r\n")
     }
-    .Resp(text)
+    text
 }
 
-/// A RESP2 range reply of `(sequence, payload)` pairs: member and score alternate.
-priv fn flat(items: [(u64, str)]) -> Reply {
+/// A RESP2 range of `(sequence, payload)` pairs, as text: member and score alternate.
+priv fn flat_text(items: [(u64, str)]) -> str {
     let text = "*${items.len() * 2}\r\n"
     for (seq, payload) in items {
         text.push(bulk("$seq:$payload"))
         text.push(bulk("$seq"))
     }
-    .Resp(text)
+    text
+}
+
+/// A poll answer of RESP3 `(sequence, payload)` pairs above the cursor.
+priv fn pairs(items: [(u64, str)]) -> Reply {
+    ranged(pairs_text(items))
+}
+
+/// A poll answer of RESP2 member and score pairs above the cursor.
+priv fn flat(items: [(u64, str)]) -> Reply {
+    ranged(flat_text(items))
 }
 
 priv fn long_text(n: u64) -> str {
@@ -188,25 +218,52 @@ test "publish sends one eval of the fixed script with the set, the counter and t
         let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
         sent_text()
     }
-    assert sent == [["EVAL", PUBLISH_SCRIPT, "2", "{app:posts}", "{app:posts}:seq", "hi"]]
+    assert sent == [["EVAL", PUBLISH_SCRIPT, "2", "{app:posts}", "{app:posts}:seq", "hi", "86400000"]]
+}
+
+test "publish sends the configured retention in milliseconds" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp(":1\r\n")]), std.Log.Null, Scripted.PubSubWith("app:", gate_for(Config { retention: std.time.seconds(3_600) })) } {
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        sent_text()
+    }
+    assert sent.get_cloned(0).map { move s => s.get_cloned(6) ?? "" } == .Some("3600000")
+}
+
+test "a retention under a millisecond is sent as one" {
+    let sent = provide { Moved.Clock, Wire.Script([.Resp(":1\r\n")]), std.Log.Null, Scripted.PubSubWith("app:", gate_for(Config { retention: std.time.seconds(-5) })) } {
+        let _ = try vein.cable.PubSub.publish("posts", std.bytes.of_str("hi"))
+        sent_text()
+    }
+    assert sent.get_cloned(0).map { move s => s.get_cloned(6) ?? "" } == .Some("1")
+}
+
+test "the Redis adapter keeps messages 24 hours by default" {
+    assert Config {}.retention.ns == 86_400_000_000_000
 }
 
 test "the publish script takes the sequence and adds the message with it as the score" {
     let script = PUBLISH_SCRIPT
-    assert script.contains("redis.call('INCR', KEYS[2])")
+    assert script.contains("seq = redis.call('INCR', KEYS[2])")
     assert script.contains("redis.call('ZADD', KEYS[1], s, s .. ':' .. ARGV[1])")
+}
+
+test "a missing counter starts again above the set's highest sequence" {
+    assert PUBLISH_SCRIPT.contains("if redis.call('EXISTS', KEYS[2]) == 1 then")
+    assert PUBLISH_SCRIPT.contains("local top = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')")
+    assert PUBLISH_SCRIPT.contains("if top[2] then seq = tonumber(top[2]) + 1 end")
+    assert PUBLISH_SCRIPT.contains("redis.call('SET', KEYS[2], string.format('%d', seq))")
 }
 
 test "the publish script keeps the newest 1,000 messages" {
     assert PUBLISH_SCRIPT.contains("redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -1001)")
 }
 
-test "the publish script expires the set 24 hours after the last publish" {
-    assert PUBLISH_SCRIPT.contains("redis.call('PEXPIRE', KEYS[1], 86400000)")
+test "the publish script expires the set by the retention it is given" {
+    assert PUBLISH_SCRIPT.contains("redis.call('PEXPIRE', KEYS[1], ARGV[2])")
 }
 
 test "the publish script never expires the counter" {
-    assert !PUBLISH_SCRIPT.contains("KEYS[2], 86400000")
+    assert !PUBLISH_SCRIPT.contains("KEYS[2], ARGV[2]")
     assert !PUBLISH_SCRIPT.contains("EXPIRE', KEYS[2]")
 }
 
@@ -290,13 +347,98 @@ test "a publish answered with sequence zero fails backend" {
 
 // Reading.
 
-test "poll asks for at most 100 messages scored above the cursor, with their scores" {
-    let sent = provide { Moved.Clock, Wire.Script([.Resp("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+test "poll is one eval of the poll script with the set, the counter and the cursor" {
+    let sent = provide { Moved.Clock, Wire.Script([ranged("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         let _ = try vein.cable.PubSub.poll("posts", 41, mut out)
         sent_text()
     }
-    assert sent == [["ZRANGEBYSCORE", "{app:posts}", "(41", "+inf", "LIMIT", "0", "100", "WITHSCORES"]]
+    assert sent == [["EVAL", POLL_SCRIPT, "2", "{app:posts}", "{app:posts}:seq", "41"]]
+}
+
+test "the poll script asks for at most 100 messages scored above the cursor, with their scores" {
+    assert POLL_SCRIPT.contains("redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. ARGV[1], '+inf', 'WITHSCORES', 'LIMIT', 0, 100)")
+}
+
+test "the poll script reads the counter and compares it with the cursor" {
+    assert POLL_SCRIPT.contains("local head = tonumber(redis.call('GET', KEYS[2]) or '0')")
+    assert POLL_SCRIPT.contains("if head < tonumber(ARGV[1]) then")
+}
+
+test "after a restart the poll script asks for the messages at or below the counter" {
+    assert POLL_SCRIPT.contains("return {1, redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', head, 'WITHSCORES', 'LIMIT', 0, 100)}")
+}
+
+test "the poll script writes nothing" {
+    for w in ["'SET'", "'INCR'", "'DEL'", "'ZADD'", "EXPIRE", "FLUSH"] {
+        assert !POLL_SCRIPT.contains(w)
+    }
+}
+
+// A reader ahead of a counter that started again (H17).
+
+test "a reader ahead of a restarted counter receives the messages published since the restart" {
+    let (next, out) = provide { Moved.Clock, Wire.Script([restarted(pairs_text([(1, "a"), (2, "b")]))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 500, mut out)).ok() ?? 0
+        (next, out)
+    }
+    assert out == [vein.cable.Polled { id: 1, payload: std.bytes.of_str("a") }, vein.cable.Polled { id: 2, payload: std.bytes.of_str("b") }]
+    assert next == 2
+}
+
+test "a reader that moved to the restarted sequence reads on from there" {
+    let (sent, next) = provide { Moved.Clock, Wire.Script([restarted(pairs_text([(1, "a")])), pairs([(2, "b")])]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let first = (try vein.cable.PubSub.poll("posts", 500, mut out)).ok() ?? 0
+        let next = (try vein.cable.PubSub.poll("posts", first, mut out)).ok() ?? 0
+        (sent_text(), next)
+    }
+    assert sent.get_cloned(1).map { move s => s.get_cloned(5) ?? "" } == .Some("1")
+    assert next == 2
+}
+
+test "a reader ahead of a restarted counter with nothing published since keeps its cursor" {
+    let (next, count) = provide { Moved.Clock, Wire.Script([restarted("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let next = (try vein.cable.PubSub.poll("posts", 500, mut out)).ok() ?? 0
+        (next, out.len())
+    }
+    assert next == 500
+    assert count == 0
+}
+
+test "a reader moving to a restarted sequence is logged once, naming no topic" {
+    let lines = provide { Moved.Clock, Wire.Script([restarted(pairs_text([(1, "a")]))]), Kept.Log, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        let _ = try vein.cable.PubSub.poll("posts", 500, mut out)
+        record_lines()
+    }
+    assert lines == ["Level.Warn vein.cable op=poll store=redis error=restart"]
+}
+
+test "a restart answer holding a sequence at or above the cursor fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([restarted(pairs_text([(1, "a"), (500, "b")]))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 500, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a poll answer whose flag is neither 0 nor 1 fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp("*2\r\n:2\r\n*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 5, mut out)
+    }
+    assert got is .Err(.Backend)
+}
+
+test "a poll answer that is a bare range fails backend" {
+    let got = provide { Moved.Clock, Wire.Script([.Resp(pairs_text([(6, "a")]))]), std.Log.Null, Scripted.PubSub("app:") } {
+        let out: Vec<vein.cable.Polled> = []
+        try vein.cable.PubSub.poll("posts", 5, mut out)
+    }
+    assert got is .Err(.Backend)
 }
 
 test "poll answers the messages oldest first and the last sequence as the cursor" {
@@ -320,7 +462,7 @@ test "poll reads a resp2 reply of members and scores" {
 }
 
 test "poll of an empty range answers the cursor and nothing" {
-    let (next, count) = provide { Moved.Clock, Wire.Script([.Resp("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+    let (next, count) = provide { Moved.Clock, Wire.Script([ranged("*0\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         let next = (try vein.cable.PubSub.poll("posts", 41, mut out)).ok() ?? 0
         (next, out.len())
@@ -348,7 +490,7 @@ test "poll keeps an empty payload" {
 }
 
 test "a member with no sequence fails backend" {
-    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n*2\r\n${bulk("abc")},5\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+    let got = provide { Moved.Clock, Wire.Script([ranged("*1\r\n*2\r\n${bulk("abc")},5\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         try vein.cable.PubSub.poll("posts", 4, mut out)
     }
@@ -383,7 +525,7 @@ test "a range of 101 messages fails backend" {
 }
 
 test "a score that is not a number fails backend" {
-    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+    let got = provide { Moved.Clock, Wire.Script([ranged("*1\r\n*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         try vein.cable.PubSub.poll("posts", 4, mut out)
     }
@@ -391,7 +533,7 @@ test "a score that is not a number fails backend" {
 }
 
 test "a resp2 score that is not a number fails backend" {
-    let got = provide { Moved.Clock, Wire.Script([.Resp("*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
+    let got = provide { Moved.Clock, Wire.Script([ranged("*2\r\n${bulk("5:a")}+x\r\n")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         try vein.cable.PubSub.poll("posts", 4, mut out)
     }
@@ -399,7 +541,7 @@ test "a resp2 score that is not a number fails backend" {
 }
 
 test "a resp2 range with a member and no score fails backend" {
-    let got = provide { Moved.Clock, Wire.Script([.Resp("*1\r\n${bulk("5:a")}")]), std.Log.Null, Scripted.PubSub("app:") } {
+    let got = provide { Moved.Clock, Wire.Script([ranged("*1\r\n${bulk("5:a")}")]), std.Log.Null, Scripted.PubSub("app:") } {
         let out: Vec<vein.cable.Polled> = []
         try vein.cable.PubSub.poll("posts", 4, mut out)
     }

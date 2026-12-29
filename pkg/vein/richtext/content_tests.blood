@@ -1,0 +1,871 @@
+namespace vein.richtext
+
+// `write`, `write_with`, `read` and `remove` against a real SQLite engine (`sql.sqlite.Memory`)
+// and `Blobs.Memory` (ruling W4-22; Review Focus 2).
+
+/// `Keys.Fixed` with a `random` that answers new bytes on every call.
+priv layer Written.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+test "a body is stored sanitised" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let content = write("posts", 1, "body", "<p onclick=\"x()\">a</p><script>alert(1)</script><a href=\"javascript:x\">t</a>")?
+        assert content.body == "<p>a</p><a>t</a>"
+    }
+}
+
+test "what write answers is what read finds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let written = write("posts", 1, "body", "<p>a</p><script>x</script>")?
+        let .Some(found) = read("posts", 1, "body")? else { fail Error.NotFound }
+        assert found.id == written.id
+        assert found.body == "<p>a</p>"
+        assert found.updated_at == written.updated_at
+    }
+}
+
+test "the first content has a positive id" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert write("posts", 1, "body", "<p>a</p>")?.id > 0
+    }
+}
+
+test "writing a stored body again stores the same body" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = "<p>a<p>b<li>c<a href=' java&#9;script:z'>w</a>${embed_tag(blob)}<figure><figcaption>&amp;&lt;</figcaption></figure>"
+        let once = write("posts", 1, "body", markup)?
+        let twice = write("posts", 1, "body", once.body)?
+        assert twice.body == once.body
+        assert twice.id == once.id
+    }
+}
+
+test "an embed of a stored blob is kept as the embed tag" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}")?
+        assert content.body == "<p>a</p>${embed_tag(blob)}"
+    }
+}
+
+test "nothing a writer puts inside an embed is stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = "<vein-embed ref=\"${embed_ref(blob)}\" title=\"t\"><script>alert(1)</script><b>k</b></vein-embed>"
+        assert write("posts", 1, "body", markup)?.body == embed_tag(blob)
+    }
+}
+
+test "a forged reference is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "a${tag_for("${embed_ref(blob)}A")}${tag_for("v1.AAAA.AAAA")}${tag_for("1")}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "a reference signed for another purpose is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let direct = vein.crypto.sign("vein.storage.direct", std.bytes.of_str("${blob.id}")) catch { _ => fail Error.NotFound }
+        let content = write("posts", 1, "body", "a${tag_for(direct)}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "a reference for a purged blob is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let tag = embed_tag(blob)
+        vein.storage.purge(blob)?
+        let content = write("posts", 1, "body", "a${tag}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "a reference for a blob that never was is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert write("posts", 1, "body", "a${tag_for(signed_as_embed("999"))}b")?.body == "ab"
+    }
+}
+
+test "a forged reference repeated a thousand times is dropped a thousand times" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let direct = vein.crypto.sign("vein.storage.direct", std.bytes.of_str("${blob.id}")) catch { _ => fail Error.NotFound }
+        let content = write("posts", 1, "body", "a${repeated(tag_for(direct), 1_000)}b")?
+        assert content.body == "ab"
+    }
+}
+
+test "a reference for a purged blob repeated a thousand times is dropped a thousand times" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let tag = embed_tag(blob)
+        vein.storage.purge(blob)?
+        assert write("posts", 1, "body", "a${repeated(tag, 1_000)}b")?.body == "ab"
+    }
+}
+
+// The two caps (ruling L-embed-cap): at most 64 different files, at most 256 embed elements.
+
+test "one blob embedded two hundred and fifty-six times is kept, and attached once" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", repeated(embed_tag(blob), 256))?
+        assert times_in(content.body, "<vein-embed ") == 256
+        assert embedded_ids(content.id)? == [blob.id]
+    }
+}
+
+test "the two hundred and fifty-seventh embed element refuses the write with Markup(TooLarge) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let got = try write("posts", 1, "body", repeated(embed_tag(blob), 257))
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+        assert count("vein_attachments")? == 0
+    }
+}
+
+test "a refused two hundred and fifty-seventh element leaves the stored body and its embeds as they were" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let first = write("posts", 1, "body", embed_tag(blob))?
+        let got = try write("posts", 1, "body", repeated(embed_tag(blob), 1_000))
+        assert got.err() is .Some(.Markup(.TooLarge))
+        let .Some(found) = read("posts", 1, "body")? else { fail Error.NotFound }
+        assert found.body == first.body
+        assert embedded_ids(first.id)? == [blob.id]
+    }
+}
+
+test "two hundred and fifty-six elements of sixty-four files are kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = repeated(tags_of(images(64)?), 4)
+        let content = write("posts", 1, "body", markup)?
+        assert content.body == markup
+        assert embedded_ids(content.id)?.len() == 64
+    }
+}
+
+test "embed elements that are dropped do not count toward the two hundred and fifty-six" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = "${repeated(tag_for("v1.forged.AAAA"), 1_000)}${repeated(embed_tag(blob), 256)}"
+        assert times_in(write("posts", 1, "body", markup)?.body, "<vein-embed ") == 256
+    }
+}
+
+// Whose file an embed may be (ruling L-embed-owner): a file attached to nothing, or to this
+// content already.
+
+test "a reference copied from one content into another embeds nothing there" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let secret = image("secret.png")?
+        let report = write("reports", 1, "body", "<p>private</p>${embed_tag(secret)}")?
+        // A reader of the report copies the reference out of its body.
+        let copied = report.body.clone()
+        let comment = write("comments", 99, "body", copied)?
+        assert comment.body == "<p>private</p>"
+        assert embedded_ids(comment.id)?.len() == 0
+        assert embedded_ids(report.id)? == [secret.id]
+    }
+}
+
+test "a reference copied from one content into another renders no figure there" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let secret = image("secret.png")?
+        let report = write("reports", 1, "body", embed_tag(secret))?
+        let comment = write("comments", 99, "body", "a${report.body}b")?
+        let page = render(comment).into_str()
+        assert page == "ab"
+        assert !page.contains("/vein/files/")
+    }
+}
+
+test "a blob attached as a mailbox message is not embedded" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let message = text_file("message.eml")?
+        vein.storage.attach("vein.mailbox", 1, "raw", message)?
+        let content = write("posts", 1, "body", "a${embed_tag(message)}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+        assert render(content).as_str() == "ab"
+    }
+}
+
+test "a blob attached to the same record under another name is not embedded" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let cover = image("cover.png")?
+        vein.storage.attach("posts", 1, "cover", cover)?
+        let content = write("posts", 1, "body", "a${embed_tag(cover)}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "a blob attached to this content under another name than embeds is not embedded" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let first = write("posts", 1, "body", "<p>a</p>")?
+        let blob = image("cover.png")?
+        vein.storage.attach("vein.richtext", first.id, "other", blob)?
+        let content = write("posts", 1, "body", "a${embed_tag(blob)}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "a blob attached to this content and to something else is not embedded any more" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let first = write("posts", 1, "body", embed_tag(blob))?
+        assert embedded_ids(first.id)? == [blob.id]
+        vein.storage.attach("posts", 1, "cover", blob)?
+        let again = write("posts", 1, "body", first.body)?
+        assert again.body == ""
+        assert embedded_ids(again.id)?.len() == 0
+    }
+}
+
+test "a new blob, attached to nothing, is embedded" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert count("vein_attachments")? == 0
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert content.body == embed_tag(blob)
+        assert embedded_ids(content.id)? == [blob.id]
+    }
+}
+
+test "the same content rewritten with the same embed keeps it" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let first = write("posts", 1, "body", embed_tag(blob))?
+        let second = write("posts", 1, "body", "<p>edited</p>${first.body}")?
+        let third = write("posts", 1, "body", second.body)?
+        assert third.body == "<p>edited</p>${embed_tag(blob)}"
+        assert embedded_ids(third.id)? == [blob.id]
+        assert count("vein_attachments")? == 1
+    }
+}
+
+test "a blob embedded in one content is not embedded in another name of the same record" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let body = write("posts", 1, "body", embed_tag(blob))?
+        let summary = write("posts", 1, "summary", embed_tag(blob))?
+        assert summary.body == ""
+        assert embedded_ids(body.id)? == [blob.id]
+    }
+}
+
+test "known limit: a file a rewrite dropped is attached to nothing, so its reference embeds once more" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let tag = embed_tag(blob)
+        let _ = write("reports", 1, "body", tag)?
+        let _ = write("reports", 1, "body", "<p>no file now</p>")?
+        // Until the storage clean-up removes the unattached blob, the reference works again.
+        let comment = write("comments", 99, "body", tag)?
+        assert comment.body == tag
+        // And then it belongs to the comment: the report cannot take it back.
+        assert write("reports", 1, "body", tag)?.body == ""
+    }
+}
+
+test "the content's id, the blob and its attachments are read inside the transaction that writes them" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, vein.storage.Blobs.Memory, sql.Recorder(.Postgres) } {
+        let _ = try write("posts", 1, "body", tag_for(signed_as_embed("7")))
+        let first: Option<sql.RecordedCall> = .None
+        let outside: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Dialect {
+                continue
+            }
+            if first is .None {
+                first = .Some(call.clone())
+            }
+            if call is .Query { .. } | .Exec { .. } | .Returning { .. } {
+                outside += 1
+            }
+        }
+        assert first is .Some(.Begin { .. })
+        assert outside == 0
+    }
+}
+
+/// Stores `n` images and answers them.
+priv fn images(n: u64) -> Vec<vein.storage.Blob>
+    needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys } fails { vein.storage.Error }
+{
+    let out: Vec<vein.storage.Blob> = []
+    for k in 0..n {
+        out.push(image("i$k.png")?)
+    }
+    out
+}
+
+/// The embed tags of `blobs`, one after another.
+priv fn tags_of(blobs: Vec<vein.storage.Blob>) -> str needs { vein.crypto.Keys } {
+    let out = ""
+    for blob in blobs {
+        out.push(embed_tag(blob))
+    }
+    out
+}
+
+test "sixty-four embeds are kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = tags_of(images(64)?)
+        let content = write("posts", 1, "body", markup)?
+        assert content.body == markup
+        assert embedded_ids(content.id)?.len() == 64
+    }
+}
+
+test "the sixty-fifth embed is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blobs = images(65)?
+        let content = write("posts", 1, "body", tags_of(blobs))?
+        let .Some(last) = blobs.get_cloned(64) else { fail Error.NotFound }
+        assert times_in(content.body, "<vein-embed ") == 64
+        assert !content.body.contains(embed_ref(last))
+        assert embedded_ids(content.id)?.len() == 64
+        assert !embedded_ids(content.id)?.contains(last.id)
+    }
+}
+
+test "every embed after the sixty-fourth is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let content = write("posts", 1, "body", tags_of(images(80)?))?
+        assert times_in(content.body, "<vein-embed ") == 64
+    }
+}
+
+/// `n` embeds whose references are all different and none of which verifies.
+priv fn forged_tags(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..n {
+        out.push_str(tag_for("v1.forged$k.AAAA"))
+    }
+    out.into_str_lossy()
+}
+
+test "an embed among the first 1,024 different references is kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "${forged_tags(1_023)}${embed_tag(blob)}")?
+        assert content.body == embed_tag(blob)
+    }
+}
+
+test "an embed after 1,024 different references is not checked, and is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "${forged_tags(1_024)}${embed_tag(blob)}")?
+        assert content.body == ""
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "the same forged reference a thousand times does not use up the references that are checked" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "${repeated(tag_for("v1.forged.AAAA"), 2_000)}${embed_tag(blob)}")?
+        assert content.body == embed_tag(blob)
+    }
+}
+
+test "a reference over 512 bytes is dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let _ = image("cover.png")?
+        // It verifies, and would name blob 1 if leading zeros counted; it is never checked.
+        let long = signed_as_embed("${repeated("0", 399)}1")
+        assert long.len() > 512
+        assert write("posts", 1, "body", "a${tag_for(long)}b")?.body == "ab"
+    }
+}
+
+test "forty thousand forged embeds are dropped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "<p>a</p>${forged_tags(40_000)}<p>b</p>"
+        assert markup.len() > 1_900_000
+        assert write("posts", 1, "body", markup)?.body == "<p>a</p><p>b</p>"
+    }
+}
+
+test "one byte over the size limit fails Markup(TooLarge) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_bytes: 64 } }
+        let got = try write("posts", 1, "body", repeated("x", 65), config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup over the size limit is refused even when what would be stored is small" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_bytes: 64 } }
+        let got = try write("posts", 1, "body", "a<script>${repeated("x", 100)}</script>", config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup over the depth limit is refused even when what would be stored is flat" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_depth: 4 } }
+        let got = try write("posts", 1, "body", "<x-a><x-a><x-a><x-a><x-a>t", config)
+        assert got.err() is .Some(.Markup(.TooDeep))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup over the node limit fails Markup(TooLarge) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_nodes: 10 } }
+        let got = try write("posts", 1, "body", repeated("<br>", 11), config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup over the attribute limit fails Markup(TooLarge) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_attributes: 2 } }
+        let got = try write("posts", 1, "body", "<p a b c>x</p>", config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "a configured node limit above the default is held to the default" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_nodes: std.u64.MAX } }
+        let got = try write("posts", 1, "body", repeated("<br>", 100_001), config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+    }
+}
+
+test "markup exactly at the size limit is stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_bytes: 64 } }
+        assert write("posts", 1, "body", repeated("x", 64), config)?.body.len() == 64
+    }
+}
+
+test "one byte over the default 4 MiB fails Markup(TooLarge) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let got = try write("posts", 1, "body", repeated("x", 4_194_305))
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "four mebibytes of markup are stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        // 32,768 paragraphs of 128 bytes each: 65,536 nodes, under the node limit.
+        let content = write("posts", 1, "body", repeated("<p>${repeated("x", 121)}</p>", 32_768))?
+        assert content.body.len() == 4_194_304
+    }
+}
+
+test "a size limit above the default is held to the default" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_bytes: std.u64.MAX, max_depth: std.u64.MAX } }
+        let got = try write("posts", 1, "body", repeated("x", 4_194_305), config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+    }
+}
+
+test "a depth limit above the default is held to the default" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_bytes: std.u64.MAX, max_depth: std.u64.MAX } }
+        let got = try write("posts", 1, "body", repeated("<b>", 257), config)
+        assert got.err() is .Some(.Markup(.TooDeep))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup deeper than the depth limit fails Markup(TooDeep) and stores nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_depth: 4 } }
+        let got = try write("posts", 1, "body", "<b><b><b><b><b>x", config)
+        assert got.err() is .Some(.Markup(.TooDeep))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "markup at the depth limit is stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let config = Config { limits: vein.dom.Limits { max_depth: 4 } }
+        assert write("posts", 1, "body", "<b><b><b><b>x", config)?.body == "<b><b><b><b>x</b></b></b></b>"
+    }
+}
+
+test "markup that passes the size limit only before it is escaped fails Markup(TooLarge)" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        // Sixteen bytes in, eighty out: a body that could not be sanitised again is not stored.
+        let config = Config { limits: vein.dom.Limits { max_bytes: 16 } }
+        let got = try write("posts", 1, "body", repeated("&", 16), config)
+        assert got.err() is .Some(.Markup(.TooLarge))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "a refused rewrite leaves the stored body and its embeds as they were" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let first = write("posts", 1, "body", embed_tag(blob))?
+        let _ = try write("posts", 1, "body", repeated("x", 65), Config { limits: vein.dom.Limits { max_bytes: 64 } })
+        let .Some(found) = read("posts", 1, "body")? else { fail Error.NotFound }
+        assert found.body == first.body
+        assert embedded_ids(first.id)? == [blob.id]
+    }
+}
+
+test "the blobs attached as embeds are exactly the embeds kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let a = image("a.png")?
+        let b = text_file("b.txt")?
+        let gone = image("gone.png")?
+        let gone_tag = embed_tag(gone)
+        vein.storage.purge(gone)?
+        let unused = image("unused.png")?
+        let content = write("posts", 1, "body", "${embed_tag(a)}$gone_tag${embed_tag(b)}${tag_for("forged")}")?
+        assert embedded_ids(content.id)? == [a.id, b.id]
+        assert unused.id > 0
+    }
+}
+
+test "a rewrite that removes an embed detaches its blob" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let a = image("a.png")?
+        let b = image("b.png")?
+        let first = write("posts", 1, "body", "${embed_tag(a)}${embed_tag(b)}")?
+        assert embedded_ids(first.id)? == [a.id, b.id]
+        let second = write("posts", 1, "body", "<p>only</p>${embed_tag(b)}")?
+        assert embedded_ids(second.id)? == [b.id]
+        assert count("vein_attachments")? == 1
+    }
+}
+
+test "a rewrite that removes every embed detaches them all and purges none" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let a = image("a.png")?
+        let first = write("posts", 1, "body", embed_tag(a))?
+        let _ = write("posts", 1, "body", "<p>none</p>")?
+        assert embedded_ids(first.id)?.len() == 0
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "an embed inside markup the sanitiser drops is not attached" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let a = image("a.png")?
+        let b = image("b.png")?
+        let content = write("posts", 1, "body", "<svg>${embed_tag(a)}</svg><vein-embed ref=\"${embed_ref(b)}\">${embed_tag(a)}</vein-embed>")?
+        assert content.body == embed_tag(b)
+        assert embedded_ids(content.id)? == [b.id]
+    }
+}
+
+test "inside a transaction that is rolled back nothing is stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let tag = embed_tag(blob)
+        let rolled_back = false
+        sql.tx_write { mut t =>
+            let content = provide { sql.InTx(t.id()) } { write("posts", 1, "body", "<p>a</p>$tag")? }
+            assert content.body == "<p>a</p>$tag"
+            assert provide { sql.InTx(t.id()) } { count("vein_attachments")? } == 1
+            // The caller's own work fails after the write, so the transaction rolls back.
+            fail Error.NotFound
+        } catch {
+            Error.NotFound => rolled_back = true,
+            _ => ?,
+        }
+        assert rolled_back
+        assert read("posts", 1, "body")? is .None
+        assert count("vein_rich_texts")? == 0
+        assert count("vein_attachments")? == 0
+    }
+}
+
+test "inside a transaction that commits the content is stored with its embeds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let tag = embed_tag(blob)
+        let id: i64 = sql.tx_write { mut t =>
+            provide { sql.InTx(t.id()) } { write("posts", 1, "body", tag)?.id }
+        }?
+        assert embedded_ids(id)? == [blob.id]
+    }
+}
+
+test "a rewrite moves updated_at and keeps the id and created_at" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let first = write("posts", 1, "body", "<p>a</p>")?
+        let created = sql.scalar<i64>("SELECT created_at FROM vein_rich_texts", [])?
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        let second = write("posts", 1, "body", "<p>b</p>")?
+        assert second.id == first.id
+        assert second.body == "<p>b</p>"
+        assert second.updated_at > first.updated_at
+        assert sql.scalar<i64>("SELECT created_at FROM vein_rich_texts", [])? == created
+        assert created == first.updated_at
+        assert count("vein_rich_texts")? == 1
+    }
+}
+
+test "each record and name has its own content" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let _ = write("posts", 1, "body", "a")?
+        let _ = write("posts", 2, "body", "b")?
+        let _ = write("posts", 1, "summary", "c")?
+        let _ = write("pages", 1, "body", "d")?
+        assert count("vein_rich_texts")? == 4
+        assert (read("posts", 2, "body")?).map { move c => c.body } is .Some("b")
+        assert (read("pages", 1, "body")?).map { move c => c.body } is .Some("d")
+    }
+}
+
+test "the record's name and the field's name travel as values" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let odd = "x'); DROP TABLE vein_rich_texts; --"
+        let _ = write(odd, 1, odd, "a")?
+        assert (read(odd, 1, odd)?).map { move c => c.body } is .Some("a")
+        assert count("vein_rich_texts")? == 1
+    }
+}
+
+test "read answers none for a record with no content" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert read("posts", 1, "body")? is .None
+    }
+}
+
+test "write_with holds the markup to the policy given" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let own = policy()
+        own.attrs.push("class")
+        let content = write_with("posts", 1, "body", "<p class=\"lead\" onclick=\"x\">a</p>", own)?
+        assert content.body == "<p class=\"lead\">a</p>"
+    }
+}
+
+test "write_with keeps an embed under a policy that keeps the embed's tag and attribute" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let own = policy()
+        own.attrs.push("class")
+        let content = write_with("posts", 1, "body", embed_tag(blob), own)?
+        assert content.body == embed_tag(blob)
+        assert embedded_ids(content.id)? == [blob.id]
+    }
+}
+
+test "write_with under a policy without the embed's tag drops the embed and attaches nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write_with("posts", 1, "body", "a<vein-embed ref=\"${embed_ref(blob)}\">in</vein-embed>b", vein.dom.Policy.basic())?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "write_with cannot make the sanitiser keep a script" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let wide = vein.dom.Policy { tags: ["script", "p"], attrs: ["onclick", "style"], schemes: ["javascript"] }
+        let content = write_with("posts", 1, "body", "<p onclick=x style=y>a</p><script>s</script>", wide)?
+        assert content.body == "<p>a</p>"
+    }
+}
+
+test "remove deletes the content and detaches its embeds, and the blobs stay" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        remove("posts", 1, "body")?
+        assert read("posts", 1, "body")? is .None
+        assert embedded_ids(content.id)?.len() == 0
+        assert count("vein_attachments")? == 0
+        assert count("vein_blobs")? == 1
+    }
+}
+
+test "remove leaves other content and its embeds alone" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let gone = image("gone.png")?
+        let blob = image("cover.png")?
+        let _ = write("posts", 1, "body", embed_tag(gone))?
+        let kept = write("posts", 2, "body", embed_tag(blob))?
+        remove("posts", 1, "body")?
+        assert embedded_ids(kept.id)? == [blob.id]
+        assert count("vein_rich_texts")? == 1
+        assert count("vein_attachments")? == 1
+    }
+}
+
+test "removing what is not there succeeds" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert (try remove("posts", 1, "body")).is_ok()
+    }
+}
+
+test "a database failure while writing is Database" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Written.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        // No tables.
+        assert (try write("posts", 1, "body", "<p>a</p>")).err() is .Some(.Database(_))
+    }
+}
+
+test "a database failure while looking an embed's blob up fails the write and drops nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Sqlite), vein.storage.Blobs.Memory } {
+        // The content has no row yet; then the blob's lookup fails.
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [] })
+        sql.RecorderCtrl.push_rows_err(.Busy)
+        let got = try write("posts", 1, "body", tag_for(signed_as_embed("7")))
+        assert got.err() is .Some(.Database(.Busy))
+        for call in sql.RecorderCtrl.calls() {
+            assert !(call is .TxReturning { .. } | .TxExec { .. } | .Commit { .. })
+        }
+    }
+}
+
+test "a database failure while counting a blob's attachments fails the write and writes nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Sqlite), vein.storage.Blobs.Memory } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [] })
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["id", "key", "filename", "content_type", "byte_size", "checksum", "created_at"]
+            items: [sql.Record { vals: [.Int(7), .Text("k"), .Text("cover.png"), .Text("image/png"), .Int(3), .Text("c"), .Int(0)] }]
+        })
+        sql.RecorderCtrl.push_rows_err(.Timeout)
+        let got = try write("posts", 1, "body", tag_for(signed_as_embed("7")))
+        assert got.err() is .Some(.Database(.Timeout))
+        for call in sql.RecorderCtrl.calls() {
+            assert !(call is .TxReturning { .. } | .TxExec { .. } | .Commit { .. })
+        }
+    }
+}
+
+test "a blob purged between its lookup and its attachment fails Storage and writes nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, sql.Recorder(.Postgres), vein.storage.Blobs.Memory } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [] })
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["id", "key", "filename", "content_type", "byte_size", "checksum", "created_at"]
+            items: [sql.Record { vals: [.Int(7), .Text("k"), .Text("cover.png"), .Text("image/png"), .Int(3), .Text("c"), .Int(0)] }]
+        })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["n"], items: [sql.Record { vals: [.Int(0)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "body", "updated_at"], items: [sql.Record { vals: [.Int(5), .Text("x"), .Int(0)] }] })
+        // The detach succeeds; the attach meets the foreign key of a blob that is gone.
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_exec_err(.ForeignKeyViolation)
+        let got = try write("posts", 1, "body", tag_for(signed_as_embed("7")))
+        assert got.err() is .Some(.Storage(.Database(.ForeignKeyViolation)))
+        let rolled_back = false
+        for call in sql.RecorderCtrl.calls() {
+            assert !(call is .Commit { .. })
+            if call is .Rollback { .. } {
+                rolled_back = true
+            }
+        }
+        assert rolled_back
+    }
+}
+
+test "a database failure while reading is Database" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert (try read("posts", 1, "body")).err() is .Some(.Database(_))
+    }
+}
+
+test "a database failure while removing is Database" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert (try remove("posts", 1, "body")).err() is .Some(.Database(_))
+    }
+}

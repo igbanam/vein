@@ -20,6 +20,8 @@ priv fn full_app_paths() -> Vec<str> {
         "app/jobs_tests.blood",
         "app/mailers/previews.blood",
         "app/site.blood",
+        "app/storage_sweep.blood",
+        "app/storage_sweep_tests.blood",
         "app/test_layers.blood",
         "app/views/home/index.html.vein",
         "app/views/layouts/application.html.vein",
@@ -49,6 +51,7 @@ priv fn full_app_paths() -> Vec<str> {
         "public/409.html",
         "public/422.html",
         "public/500.html",
+        "public/favicon.svg",
         "public/robots.txt",
     ]
 }
@@ -146,6 +149,13 @@ test "a full app's files are the design's list, sorted" {
     let paths: Vec<str> = [f.path.clone() for f in blog_plan(.Workspace).files]
     paths.sort_by { a, b => std.text.cmp(a, b) }
     assert paths == full_app_paths()
+}
+
+// Ruling L-fw-embed-width: a rich-text embed shows the original image, which may be wider than
+// the page.
+
+test "a new app's stylesheet keeps a rich-text embed's image within the page" {
+    assert text_of(blog_plan(.Workspace), "assets/application.css").contains("figure.embed img {\n  max-width: 100%;\n  height: auto;\n}\n")
 }
 
 test "a full app's plan lists each file once" {
@@ -297,12 +307,12 @@ test "only the development branch provides the development manifest" {
 }
 
 test "a postgresql app opens its pool from the database url" {
-    assert text_of(blog_pg_plan(), "main.blood").contains("sql.pg.Pool.open_url(settings.database)")
+    assert text_of(blog_pg_plan(), "main.blood").contains("sql.pg.Pool.open_url(database_url().expose())")
 }
 
 test "a postgresql app closes the pool it opens" {
     let text = text_of(blog_pg_plan(), "main.blood")
-    assert lines_equal(text, "defer sql.pg.Pool.close(move pool)") == lines_equal(text, "let pool = sql.pg.Pool.open_url(settings.database)?")
+    assert lines_equal(text, "defer sql.pg.Pool.close(move pool)") == lines_equal(text, "let pool = sql.pg.Pool.open_url(database_url().expose())?")
 }
 
 test "a sqlite app opens no pool" {
@@ -340,12 +350,13 @@ test "a postgresql app's settings name a database url" {
     assert text_of(blog_pg_plan(), "config/app.toml").contains("database.url")
 }
 
-// Lists in layered settings (wave 3b, ruling B13). `vein.gen` is pure and cannot run the code it
-// writes, so the behaviour is pinned where that code runs, by three tests of
-// `examples/blog/main_tests.blood` ("a list set in the environment's section replaces the default
-// section's items one by one", "a list set only in the default section is kept", "a list from a
-// variable replaces both sections' lists"), and these pin that a new app gets the same reader and
-// a settings file that says what those tests show.
+// Lists in layered settings (owner, OQ-2: follow Blood). `vein.gen` is pure and cannot run the
+// code it writes, so the behaviour is pinned where that code runs, by `vein.settings`'s tests and
+// four tests of `examples/blog/main_tests.blood` ("a list set in the environment's section
+// replaces the default section's list", "an empty list in an environment's section clears it",
+// "a list set only in the default section is kept", "a list from a variable replaces both"), and
+// these pin that a new app gets the same reader and a settings file that says what those tests
+// show.
 
 /// The reader of list settings a new app gets; byte for byte `list_setting` of
 /// `examples/blog/main.blood`.
@@ -380,9 +391,23 @@ test "a new app reads its hosts with that reader" {
     assert lines_equal(text_of(blog_plan(tag_source()), "main.blood"), "hosts: list_setting(snapshot, \"web.hosts\"),") == 1
 }
 
-test "a new app's settings file says lists merge item by item" {
-    assert text_of(blog_plan(tag_source()), "config/app.toml").contains("Lists merge item by item, so set each list in one section only.")
-    assert text_of(blog_pg_plan(), "config/app.toml").contains("Lists merge item by item, so set each list in one section only.")
+/// What a new app's `config/app.toml` says about lists (OQ-2).
+priv const LISTS_LINE: str = "A list set in a later layer replaces the earlier list whole."
+
+test "a new app's settings file says a later list replaces the earlier one" {
+    assert text_of(blog_plan(tag_source()), "config/app.toml").contains(LISTS_LINE)
+    assert text_of(blog_pg_plan(), "config/app.toml").contains(LISTS_LINE)
+}
+
+// Ruling L-hosts-signal: an empty host list accepts every host, and `serve` warns of it when it
+// is bound beyond loopback; the generated `serve` needs to tell it nothing.
+
+test "a new app's settings file says an empty host list accepts every host" {
+    assert lines_equal(text_of(blog_plan(tag_source()), "config/app.toml"), "# An empty list accepts every host (serve warns of it when bound beyond loopback).") == 1
+}
+
+test "a new app's settings file no longer says lists merge item by item" {
+    assert !text_of(blog_plan(tag_source()), "config/app.toml").contains("merge item by item")
 }
 
 test "each anchor of contracts 23 is in its file exactly once" {
@@ -399,6 +424,10 @@ test "each anchor of contracts 23 is in its file exactly once" {
         ("main.blood", "// vein:layers"),
         ("main.blood", "// vein:services"),
         ("main.blood", "// vein:models"),
+        ("main.blood", "// vein:roots"),
+        ("config/recurring.toml", "# vein:recurring"),
+        ("config/importmap.toml", "# vein:pins"),
+        ("assets/application.js", "// vein:imports"),
         ("package.blood", "// vein:deps"),
         ("package.blood", "// vein:grants"),
     ]
@@ -407,6 +436,63 @@ test "each anchor of contracts 23 is in its file exactly once" {
         if lines_equal(text_of(plan, a.0), a.1) != 1 { wrong.push("${a.0} ${a.1}") }
     }
     assert wrong.is_empty()
+}
+
+// The two anchors of 0.6.0 (rulings L-relay-root, L-recurring-anchor): a full app's files are
+// what 0.5.0 wrote but for them. The digests are of the 0.5.0 texts for `blog`.
+
+/// The SHA-256 of `text`, in hex.
+priv fn digest_of(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// `serve_site`'s provide of the roots as 0.6.0 writes it, and as 0.5.0 wrote it.
+priv const ROOTS_PROVIDE: str = "                provide {\n                    Site.Web(web),\n                    Site.Root(web),\n                    Site.Tick,\n                    // vein:roots\n                } {\n"
+priv const ROOTS_PROVIDE_0_5: str = "                provide { Site.Web(web), Site.Root(web), Site.Tick } {\n"
+
+// 0.5.0's main file, but for the roots anchor, was "65775cb7e2ca368b82e28a2adfb8d5c4ee2bae00d9162d51daf436ccad7ee75f".
+// The retention wiring (WP-43a-wire) re-recorded it for: the retention settings in `Settings`
+// with `MOST_DAYS_KEPT`, `MOST_HOURS_KEPT` and `LEAST_SWEEP_GRACE_HOURS`;
+// `retention_issues`, `setting_in_range`, `days_kept`, `schedule_config` and `hours_kept`; the refusal at start in
+// `run`; `StorageSweeps` in `AppServices` and `StorageSweeps.Live` in the app-lifetime provide;
+// `PubSub.DbWith` with the cable's retention; `schedule_config` given to `vein.job.schedule`; and
+// `work_beside`, the worker beside the app's database as a function of its own (Blood 0.0.25
+// refused it inline once the app has one service more). Each is pinned by a test of
+// `generators/app/storage_sweep_tests.blood` (this package).
+// The security fixes (WP-43c-2, ruling L-host-cookie) re-recorded it for `web.session_cookie` in
+// `Settings` and `session_cookie` in `web_config`, pinned by "the app's settings read
+// web.session_cookie, _session unless set" and "the web settings take the session cookie's name
+// from the app's settings"; then (fix round 1) for `cookie_name_issues` and `is_token_byte`
+// and their refusal at start in `run`, pinned by "the app refuses to start with a session cookie
+// name that is not a cookie name".
+
+test "a new app's main file is the one last recorded but for the roots anchor" {
+    let main = text_of(blog_plan(tag_source()), "main.blood")
+    assert digest_of(main.replace(ROOTS_PROVIDE, ROOTS_PROVIDE_0_5)) == "53aa5997dbeb6be50fe1b5ab3712656a997d71f4c9ca41fda0bf4bd275340dd5"
+}
+
+test "a new app's main file provides the roots over lines, the anchor last" {
+    assert text_of(blog_plan(tag_source()), "main.blood").contains(ROOTS_PROVIDE)
+}
+
+test "a new app's recurring jobs are 0.5.0's but for the recurring anchor and the clean-up" {
+    let recurring = text_of(blog_plan(tag_source()), "config/recurring.toml")
+    assert digest_of(recurring.replace(STORAGE_SWEEP_TASK, "").replace("# vein:recurring\n", "")) == "ff9a257fa1e4562593046a296a2a93f78d3c8f01ea5c2bcf2a81a9b9e2ed5f2a"
+}
+
+test "the recurring anchor is the last line of a new app's recurring jobs" {
+    assert text_of(blog_plan(tag_source()), "config/recurring.toml").ends_with("\n# vein:recurring\n")
+}
+
+test "an api app has no roots anchor" {
+    let plan = app(AppSpec { name: "blogapi", database: .Sqlite, api_only: true, vein_source: tag_source() }) ?? plan_empty()
+    assert lines_equal(text_of(plan, "main.blood"), "// vein:roots") == 0
+}
+
+test "an api app's recurring jobs are 0.5.0's but for the recurring anchor" {
+    let plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: true, vein_source: tag_source() }) ?? plan_empty()
+    let recurring = text_of(plan, "config/recurring.toml")
+    assert digest_of(recurring.replace("\n# vein:recurring\n", "")) == "ff9a257fa1e4562593046a296a2a93f78d3c8f01ea5c2bcf2a81a9b9e2ed5f2a"
 }
 
 test "a git app's lint settings keep its jobs move-only and allow the seeds' unused services" {
@@ -428,7 +514,7 @@ test "the layers anchor is in the provide around the command match" {
 
 test "the app-lifetime provide holds the log and the secrets" {
     let text = text_of(blog_plan(.Workspace), "main.blood")
-    assert text.contains("        vein.Secrets.Live(move snapshot),\n        // vein:layers\n")
+    assert text.contains("        vein.Secrets.Live(move snapshot),\n        // The nightly clean-up of stored files (app/storage_sweep.blood).\n        StorageSweeps.Live(settings.database.clone(), hours_kept(settings.sweep_grace_hours)),\n        // vein:layers\n")
 }
 
 test "the jobs enum does not derive copy" {
@@ -444,7 +530,7 @@ test "the worker names the app-lifetime services" {
 }
 
 test "a postgresql app opens the queue's pool from its own url" {
-    assert text_of(blog_pg_plan(), "main.blood").contains("let queue_pool = sql.pg.Pool.open_url(queue)?")
+    assert text_of(blog_pg_plan(), "main.blood").contains("let queue_pool = sql.pg.Pool.open_url(queue_database_url().expose())?")
 }
 
 test "a postgresql app's queue layer is its pool" {
@@ -456,7 +542,7 @@ test "a postgresql app's prepare makes no folder" {
 }
 
 test "a postgresql app names its queue database by url" {
-    assert text_of(blog_pg_plan(), "main.blood").contains("@config.Config(key: \"queue.database.url\")")
+    assert text_of(blog_pg_plan(), "main.blood").contains("vein.Secrets.get(\"queue.database.url\")")
 }
 
 test "the relay refuses when the queue shares the app's database" {
@@ -515,6 +601,52 @@ test "a full app's agent guide names every jobs command" {
 
 test "a full app's agent guide names serve --prepare" {
     assert agents_hold(["serve --prepare"])
+}
+
+// The agent guide names the Vein skill of the version that wrote the app (W4-30), and says what
+// `serve --prepare` does on the app's database (ruling L-prepare-sentence).
+
+/// The address of the Vein skill this version's apps name.
+priv const SKILL_AT_THIS_VERSION: str = "https://github.com/igbanam/vein/blob/v0.6.0/skills/vein/SKILL.md"
+
+test "a full app's agent guide names the vein skill at this version's tag" {
+    assert agents_hold([SKILL_AT_THIS_VERSION])
+}
+
+test "an api app's agent guide names the vein skill at this version's tag" {
+    assert text_of(api_plan(tag_source()), "AGENTS.md").contains(SKILL_AT_THIS_VERSION)
+}
+
+test "the skill's address follows the version constant" {
+    assert SKILL_AT_THIS_VERSION.contains("/blob/v${VEIN_VERSION}/")
+}
+
+test "a sqlite app's agent guide says serve --prepare creates the database if it is missing" {
+    assert agents_hold(["`serve --prepare` creates the database if it is missing and migrates it"])
+}
+
+test "a postgresql app's agent guide says serve --prepare needs the database made once" {
+    assert text_of(blog_pg_plan(), "AGENTS.md").contains("`serve --prepare` opens the database (which must\n  exist already: `createdb` it once) and migrates it before serving")
+}
+
+test "a postgresql app's agent guide never says serve --prepare creates the database" {
+    assert !text_of(blog_pg_plan(), "AGENTS.md").contains("creates the database")
+}
+
+test "a postgresql app's main never says serve --prepare creates the database" {
+    assert !text_of(blog_pg_plan(), "main.blood").contains("creates the database")
+}
+
+test "a postgresql app's serve doc says the database must exist already" {
+    assert text_of(blog_pg_plan(), "main.blood").contains("/// the settings. With `--prepare` it first opens the database (which must exist already:\n/// `createdb` it once) and applies the pending migrations")
+}
+
+test "a sqlite app's serve doc says serve --prepare creates the database if it is missing" {
+    assert text_of(blog_plan(.Workspace), "main.blood").contains("/// the settings. With `--prepare` it first creates the database if it is missing and applies")
+}
+
+test "a postgresql app's prepare doc says the database must exist already" {
+    assert text_of(blog_pg_plan(), "main.blood").contains("/// `serve --prepare` (ruling W3-11): opens the database (which must exist already: `createdb` it once),\n/// then applies the pending migrations;")
 }
 
 test "a full app's agent guide names the channels, mailers and vein scripts folders" {
@@ -624,6 +756,39 @@ test "the conflict page exists" {
     assert text_of(blog_plan(.Workspace), "public/409.html").contains("<h1>")
 }
 
+/// The link the layout and the error pages write to the app's icon.
+priv const ICON_LINK: str = "<link rel=\"icon\" href=\"/favicon.svg\">"
+
+test "a new app has an svg icon" {
+    assert text_of(blog_plan(.Workspace), "public/favicon.svg").starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+}
+
+test "the app's icon is one small text file" {
+    let icon = text_of(blog_plan(.Workspace), "public/favicon.svg")
+    assert icon.len() > 0 && icon.len() <= 1_024
+}
+
+test "the app's icon runs no script and loads nothing" {
+    let icon = text_of(blog_plan(.Workspace), "public/favicon.svg")
+    assert !icon.contains("<script") && !icon.contains(" on") && !icon.contains("href") && !icon.contains("url(")
+}
+
+test "the layout links the app's icon" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "app/views/layouts/application.html.vein"), ICON_LINK) == 1
+}
+
+test "every error page links the app's icon" {
+    let plan = blog_plan(.Workspace)
+    for path in ["public/404.html", "public/409.html", "public/422.html", "public/500.html"] {
+        assert text_of(plan, path).contains(ICON_LINK)
+    }
+}
+
+test "an api app has no icon" {
+    let plan = app(AppSpec { name: "blog", database: .Sqlite, api_only: true, vein_source: .Workspace }) ?? plan_empty()
+    assert text_of(plan, "public/favicon.svg") == ""
+}
+
 test "no file holds a hand-written sql fragment" {
     let found: Vec<str> = []
     for f in blog_plan(tag_source()).files {
@@ -727,7 +892,12 @@ test "the dockerfile never copies the master key" {
 
 test "the ignore file lists the generated, secret and built files" {
     let text = text_of(blog_plan(tag_source()), ".gitignore")
-    assert text.split("\n") == ["gen/", "config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
+    assert text.split("\n") == ["gen/", "config/master.key", ".env*", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
+}
+
+test "the ignore file keeps every .env file out of the repository" {
+    assert lines_equal(text_of(blog_plan(tag_source()), ".gitignore"), ".env*") == 1
+    assert lines_equal(text_of(api_plan(tag_source()), ".gitignore"), ".env*") == 1
 }
 
 test "a git manifest pins the toolchain vein is built with" {
@@ -775,6 +945,40 @@ test "production trusts a proxy only in its own section" {
     let text = text_of(blog_plan(.Workspace), "config/app.toml")
     let before = text.split("[production]").get_cloned(0) ?? ""
     assert !before.contains("trusted_proxies =")
+}
+
+test "production names the session cookie with the __Host- prefix" {
+    let text = text_of(blog_plan(.Workspace), "config/app.toml")
+    assert lines_equal(text, "web.session_cookie = \"__Host-blog_session\"") == 1
+}
+
+test "only production renames the session cookie" {
+    let text = text_of(blog_plan(.Workspace), "config/app.toml")
+    let before = text.split("[production]").get_cloned(0) ?? ""
+    assert !before.contains("session_cookie")
+}
+
+test "the app's settings read web.session_cookie, _session unless set" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert lines_equal(text, "@config.Config(key: \"web.session_cookie\")") == 1
+    assert lines_equal(text, "pub session_cookie: str = \"_session\"") == 1
+}
+
+test "the app refuses to start with a session cookie name that is not a cookie name" {
+    let text = text_of(blog_plan(.Workspace), "main.blood")
+    assert text.contains("    let refused_cookie = cookie_name_issues(settings.session_cookie)\n    if !refused_cookie.is_empty() { return failed(\"the settings are not valid\", refused_cookie) }\n")
+}
+
+test "the app's tests hold the session cookie check" {
+    assert text_of(blog_plan(.Workspace), "app/app_tests.blood").contains("assert cookie_name_issues(\"a b\") != \"\"")
+}
+
+test "production's settings say the __Host- cookie needs forced tls" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "config/app.toml"), "# Keep web.force_tls on with it: a browser drops a __Host- cookie sent over plain HTTP.") == 1
+}
+
+test "the web settings take the session cookie's name from the app's settings" {
+    assert lines_equal(text_of(blog_plan(.Workspace), "main.blood"), "session_cookie: settings.session_cookie.clone(),") == 1
 }
 
 test "production names the smtp settings, commented out, and never a password" {
@@ -872,7 +1076,7 @@ test "the ignore file of a local app lists the generated folder" {
 
 test "the ignore file of a workspace app leaves the generated folder to the workspace" {
     let text = text_of(blog_plan(.Workspace), ".gitignore")
-    assert text.split("\n") == ["config/master.key", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
+    assert text.split("\n") == ["config/master.key", ".env*", "*.db", "*.db-wal", "*.db-shm", "/blood-out", ".blood/", "/.vein/", "/blog", "public/assets/", "/storage/", "/tmp/", ""]
 }
 
 test "the app's own tests check the not-found page by a sentence of it" {

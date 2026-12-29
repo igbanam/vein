@@ -1,5 +1,5 @@
 // The Comments channel's page module, written by `vein generate channel` (the app's own code) and
-// grown by hand (Task 17). Pinned in config/importmap.toml ("channels/comments") and imported by
+// grown by hand. Pinned in config/importmap.toml ("channels/comments") and imported by
 // assets/application.js on every page.
 //
 // On a post page with <section id="comments" data-comments-post="ID"> (a signed-in reader's), it

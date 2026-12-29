@@ -1,0 +1,341 @@
+namespace vein.gen
+
+// The nightly trim of expired sessions in an `--api` app (WP-43a-wire, Task 7b), written by
+// `vein generate authentication`: the app has a `sessions` table only from then. The texts are
+// raw strings with `__APP__` for the app's package name, `__TRIM_BODY__` for the body that opens
+// the app's database by engine and `__WORKER_TEST__` for the worker's test (SQLite) or the line
+// that says it needs a server (PostgreSQL).
+
+/// `app/session_trim.blood` and `app/session_trim_tests.blood` of the `--api` app `app` on
+/// `database`.
+priv fn session_trim_files(app: str, database: Database) -> Vec<File> {
+    let worker = match database {
+        .Sqlite => TRIM_WORKER_TEST_TEXT,
+        .Postgresql => "// The worker's path through `ExpiredSessions.Live` needs the app's PostgreSQL server: it is proved by running the app.",
+    }
+    [
+        File { path: "app/session_trim.blood", contents: with_app_name(fill_line(fill_line(SESSION_TRIM_TEXT, "__TRIM_LAYER__", trim_layer(database)), "__TRIM_BODY__", trim_body(database)), app) },
+        File { path: "app/session_trim_tests.blood", contents: with_app_name(fill_line(SESSION_TRIM_TESTS_TEXT, "__WORKER_TEST__", worker), app) },
+    ]
+}
+
+/// The edits that wire the trim into the `--api` app on `database`: its job and arm in
+/// `app/jobs.blood`, its service and layer in `main.blood` (given the database file's path on
+/// SQLite; on PostgreSQL the layer reads the URL itself, ruling L-db-url), and its nightly task at
+/// `# vein:recurring`, which an app made before 0.6.0 does not have (optional: the tool prints a
+/// `skip` line with the task).
+priv fn session_trim_edits(database: Database) -> Vec<Edit> {
+    let layer = match database {
+        .Sqlite => "ExpiredSessions.Live(settings.database.clone()),\n",
+        .Postgresql => "ExpiredSessions.Live,\n",
+    }
+    [
+        Edit { path: "app/jobs.blood", anchor: "// vein:jobs", insert: "/// The nightly trim of expired sessions (`ExpiredSessions`, app/session_trim.blood).\nSessionTrim\n" },
+        Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".SessionTrim => ExpiredSessions.trim(),\n" },
+        Edit { path: "main.blood", anchor: "// vein:services", insert: "ExpiredSessions,\n" },
+        Edit { path: "main.blood", anchor: "// vein:layers", insert: "// The nightly trim of expired sessions (app/session_trim.blood).\n$layer" },
+        Edit { path: "config/recurring.toml", anchor: "# vein:recurring", insert: "# The nightly trim of expired sessions (app/session_trim.blood).\n[[task]]\nname = \"session_trim\"\ncron = \"15 4 * * *\"\njob = \"SessionTrim\"\n\n", optional: true },
+    ]
+}
+
+/// What the `--api` authentication's notes say of the trim.
+priv const SESSION_TRIM_NOTE: str = "`jobs schedule` trims the sessions whose tokens no longer work every night (config/recurring.toml, session_trim); in an app made before 0.6.0 add the task the skip line shows"
+
+/// `ExpiredSessions.Live` and `session_trim_in` (with `__TRIM_BODY__` to fill) for the app's
+/// engine: SQLite gives the layer the database file's path; on PostgreSQL the layer reads the
+/// URL itself (`database_url`, `main.blood`) and hands it on redacted (ruling L-db-url).
+priv fn trim_layer(database: Database) -> str {
+    match database {
+        .Sqlite => SQLITE_TRIM_LAYER,
+        .Postgresql => POSTGRESQL_TRIM_LAYER,
+    }
+}
+
+/// `ExpiredSessions.Live` in a SQLite app.
+priv const SQLITE_TRIM_LAYER: str = r#"/// `ExpiredSessions` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens
+/// the app's database (`database`, the `database` setting) itself.
+pub layer ExpiredSessions.Live(database: str): ExpiredSessions needs { HostServices, std.Log } {
+    fn trim() {
+        session_trim_in(database)
+    }
+}
+
+/// Runs the trim over the database `database`; a database that cannot be opened is logged.
+priv fn session_trim_in(database: str) needs { HostServices, std.Log } {
+    __TRIM_BODY__
+}"#
+
+/// `ExpiredSessions.Live` in a PostgreSQL app.
+priv const POSTGRESQL_TRIM_LAYER: str = r#"/// `ExpiredSessions` for the app's lifetime (`main.blood`, at `// vein:layers`): each run opens
+/// the app's database (its URL from `database_url`, which holds the password and stays redacted)
+/// itself.
+pub layer ExpiredSessions.Live: ExpiredSessions needs { HostServices, std.Log, vein.Secrets } {
+    fn trim() {
+        session_trim_in(database_url())
+    }
+}
+
+/// Runs the trim over the database at `database`; a database that cannot be opened is logged.
+priv fn session_trim_in(database: std.Redacted<str>) needs { HostServices, std.Log } {
+    __TRIM_BODY__
+}"#
+
+/// The body of `session_trim_in` for the app's engine (ruling L-worker-store): SQLite opens the
+/// file the `database` setting names, PostgreSQL a pool on its URL, closed after. A database that
+/// cannot be opened is logged, never failed: the next night is the retry.
+priv fn trim_body(database: Database) -> str {
+    let unopened = "std.Log.log(.Warn, \"__APP__.sessions\", \"the trim of expired sessions could not open the database\", [.Str(\"op\", \"trim\"), .Str(\"error\", \"database\")])"
+    match database {
+        .Sqlite => "let done = try {\n    provide { sql.sqlite.Open(database, .{}) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }\n}\nif done is .Err(_) {\n    $unopened\n}",
+        .Postgresql => "let pool = sql.pg.Pool.open_url(database.expose()) catch {\n    _ => {\n        $unopened\n        return\n    },\n}\ndefer sql.pg.Pool.close(move pool)\nprovide { sql.pg.Pooled(pool) } { trim_sessions(TRIM_BATCH, MOST_TRIM_BATCHES) }",
+    }
+}
+
+/// `app/session_trim.blood`.
+priv const SESSION_TRIM_TEXT: str = r#"// The nightly trim of expired sessions (design 10.3), written by `vein generate authentication`:
+// the `SessionTrim` job (`session_trim` in config/recurring.toml) deletes each session whose token
+// no longer works, `TOKEN_SECONDS` after it was given.
+namespace __APP__
+
+/// How many sessions one statement deletes: each statement is a short write of its own, so a
+/// sign-in waits little behind it.
+priv const TRIM_BATCH: i64 = 1_000
+
+/// The most statements one night runs, so at most 100,000 sessions go a night; the record says
+/// `more=true` when some were left for the next night.
+priv const MOST_TRIM_BATCHES: u64 = 100
+
+/// The worker's side of the trim: `jobs work` runs `Jobs.SessionTrim` through it.
+pub service ExpiredSessions {
+    /// Deletes the sessions whose token no longer works and logs how many. It never fails: a
+    /// failure is logged, and the next night is the retry.
+    fn trim()
+}
+
+__TRIM_LAYER__
+
+/// Deletes the sessions given `TOKEN_SECONDS` or more ago, whose tokens no longer work
+/// (`bearer_session`), oldest first: `batch` a statement, each a write of its own outside any
+/// transaction, until one deletes fewer than `batch`, for at most `batches` statements. Logs how
+/// many went on the app's sessions target, and a failure's kind at `Warn`; nothing of a session.
+pub fn trim_sessions(batch: i64, batches: u64) needs { sql.Db, std.sys.Clock, std.Log } {
+    let cutoff = std.i64.saturating_sub(std.sys.Clock.wall().ns, TOKEN_SECONDS * 1_000_000_000)
+    let deleted: u64 = 0
+    let made: u64 = 0
+    let more = true
+    let failed = false
+    while made < batches {
+        let gone = match try sql"DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE created_at <= $cutoff ORDER BY id LIMIT $batch)".exec() {
+            .Ok(n) => n,
+            .Err(_) => {
+                std.Log.log(.Warn, "__APP__.sessions", "the trim of expired sessions stopped", [.Str("op", "trim"), .Str("error", "database")])
+                failed = true
+                more = false
+                break
+            },
+        }
+        made += 1
+        if gone > 0 { deleted = deleted.saturating_add(gone.to_u64()) }
+        if gone < batch {
+            more = false
+            break
+        }
+    }
+    let level: std.log.Level = if failed { .Warn } else { .Info }
+    std.Log.log(level, "__APP__.sessions", "trimmed", [.Str("op", "trim"), .Uint("count", deleted), .Uint("batches", made), .Bool("more", more)])
+}
+"#
+
+/// `app/session_trim_tests.blood`, with `__WORKER_TEST__` to fill.
+priv const SESSION_TRIM_TESTS_TEXT: str = r#"namespace __APP__
+
+// The nightly trim of expired sessions under test (app/session_trim.blood): on an in-memory
+// database with the migrations applied, then through the worker's own layer on a database file.
+// `seed_ada` is in `app/controllers/authentication_tests.blood`.
+
+/// The database file the worker's test opens, in the test's in-memory file system.
+priv const TRIM_TEST_DATABASE: str = "session_trim_test.sqlite3"
+
+/// How many sessions are stored.
+priv fn sessions_left() -> i64 needs { sql.Db } fails { vein.record.Error } {
+    vein.record.all<Session>().count()?
+}
+
+test "a session given 30 days ago is deleted by the nightly trim" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = start_session(seed_ada()?)?
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+        trim_sessions(1_000, 100)
+        assert sessions_left()? == 0
+    }
+}
+
+test "a session whose token still works survives the nightly trim" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = start_session(seed_ada()?)?
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS - 1))
+        trim_sessions(1_000, 100)
+        assert sessions_left()? == 1
+    }
+}
+
+test "the trim deletes batch after batch until a batch is short" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let ada = seed_ada()?
+        for _ in 0..3 { let _ = start_session(ada)? }
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+        trim_sessions(2, 100)
+        assert sessions_left()? == 0
+    }
+}
+
+test "the trim stops after its most batches" {
+    provide { std.sys.Clock.Test, std.Log.Null, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let ada = seed_ada()?
+        for _ in 0..3 { let _ = start_session(ada)? }
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+        trim_sessions(1, 2)
+        assert sessions_left()? == 1
+    }
+}
+
+test "the trim logs how many sessions went on the app's sessions target" {
+    provide { std.sys.Clock.Test, TrimTestLog, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = start_session(seed_ada()?)?
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+        trim_sessions(1_000, 100)
+        assert TrimTestLines.lines().contains("Level.Info __APP__.sessions trimmed op=trim count=1 batches=1 more=false")
+    }
+}
+
+test "no record of the trim names a session's token or its user" {
+    provide { std.sys.Clock.Test, TrimTestLog, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let token = start_session(seed_ada()?)?
+        std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+        trim_sessions(1_000, 100)
+        let named = TrimTestLines.lines().any { l => l.contains(token) || l.contains(ADA_EMAIL) || l.contains("user_id") }
+        assert !named
+    }
+}
+
+test "a trim that cannot reach the sessions is logged with the failure's kind" {
+    provide { std.sys.Clock.Test, TrimTestLog, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = sql"DROP TABLE sessions".exec()?
+        trim_sessions(1_000, 100)
+        assert TrimTestLines.lines().contains("Level.Warn __APP__.sessions the trim of expired sessions stopped op=trim error=database")
+    }
+}
+
+test "a trim that cannot reach the sessions writes its counts as a warning" {
+    provide { std.sys.Clock.Test, TrimTestLog, vein.crypto.Keys.Fixed, TrimTestKeys, sql.sqlite.Memory } {
+        let _ = vein.record.migrate(migrations())?
+        let _ = sql"DROP TABLE sessions".exec()?
+        trim_sessions(1_000, 100)
+        assert TrimTestLines.lines().contains("Level.Warn __APP__.sessions trimmed op=trim count=0 batches=0 more=false")
+    }
+}
+
+__WORKER_TEST__
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (the SHA-256 of a turn
+/// count), so each session gets a token of its own.
+priv layer TrimTestKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        let out: Vec<u8> = []
+        let block: u64 = 0
+        while out.len() < n {
+            let seed = std.bytes.Bytes.new()
+            seed.push_u64_be(turn)
+            seed.push_u64_be(block)
+            for b in std.crypto.sha256(seed.view_of()) {
+                if out.len() < n { out.push(b) }
+            }
+            block += 1
+        }
+        out
+    }
+
+    ..
+}
+
+/// What the tests read back from `TrimTestLog`.
+priv service TrimTestLines {
+    /// Every record so far, one line each: level, target, message and the fields.
+    fn lines() -> Vec<str>
+}
+
+/// A log that keeps every record as a line (`TrimTestLines`).
+priv layer TrimTestLog: std.Log, TrimTestLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+"#
+
+/// The worker's test of a SQLite app's trim: the job claimed from the queue and run by the arm
+/// `app/jobs.blood` holds for it, through `ExpiredSessions.Live` on a database file in the test's
+/// in-memory file system.
+priv const TRIM_WORKER_TEST_TEXT: str = r#"// The worker's side, as `jobs work` runs it: the job claimed from the queue and run by the arm
+// `app/jobs.blood` holds for it, written out here (`run_job` needs every service of
+// `AppServices`, which generators add to), through `ExpiredSessions.Live` on a database file.
+
+test "the nightly job deletes an expired session through the worker's own layer" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, vein.crypto.Keys.Fixed, TrimTestKeys,
+            sql.sqlite.Open(TRIM_TEST_DATABASE, .{}), ExpiredSessions.Live(TRIM_TEST_DATABASE), vein.job.Queue.Db,
+        } {
+            let _ = vein.record.migrate(migrations())?
+            let _ = start_session(seed_ada()?)?
+            std.sys.Clock.Test.advance(std.time.seconds(TOKEN_SECONDS))
+            let _ = vein.job.enqueue(Jobs.SessionTrim)?
+            let ran = vein.job.perform_next(["default"], std.time.seconds(60)) { move job: Jobs, mut _steps =>
+                match job {
+                    .SessionTrim => ExpiredSessions.trim(),
+                    _ => {},
+                }
+            }?
+            assert ran
+            assert sessions_left()? == 0
+        }
+    }
+}"#

@@ -1,0 +1,212 @@
+namespace vein.cable
+
+// The cable's retention (contracts 20, rulings W4-41 and L-cable-config): `Config.retention`
+// reaches `store_message`, `PubSub.DbWith` and `PubSub.MemoryWith`; `PubSub.Db` and
+// `PubSub.Memory` keep what they did. What must stay is written before what must go.
+
+/// A wall clock at `CABLE_WALL_NS` (a layer is usable only in its own file, so this is
+/// `pubsub_sql_tests.blood`'s `Recorded.Clock` again).
+priv layer Walled.Clock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: CABLE_WALL_NS } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+/// One hour.
+priv fn hour() -> std.time.Duration {
+    std.time.seconds(3_600)
+}
+
+/// The cable's configuration with a retention of one hour.
+priv fn hourly() -> Config {
+    Config { retention: hour() }
+}
+
+/// The parameters of the trim the 100th store sends under `config`, at `CABLE_WALL_NS` (its
+/// first statement; the cap follows the insert).
+priv fn trim_params(config: Config) -> Vec<sql.Val> {
+    provide { Walled.Clock, sql.Recorder(.Sqlite), std.Log.Null } {
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(7)] }] })
+        let _ = try store_message("posts", [1], 100, config)
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Exec { params, .. } {
+                return params.clone()
+            }
+        }
+        []
+    }
+}
+
+/// The statement texts the 100th store sends under `config` and `dialect`.
+priv fn trim_texts(config: Config, dialect: sql.Dialect) -> Vec<str> {
+    provide { Walled.Clock, sql.Recorder(dialect), std.Log.Null } {
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(7)] }] })
+        let _ = try store_message("posts", [1], 100, config)
+        let out: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            match call {
+                .Exec { sql: text, .. } => out.push(text.clone()),
+                .Returning { sql: text, .. } => out.push(text.clone()),
+                _ => {},
+            }
+        }
+        out
+    }
+}
+
+test "the default retention is 24 hours" {
+    assert Config {}.retention.ns == 86_400_000_000_000
+}
+
+test "store_message without a configuration trims what is older than 24 hours" {
+    assert trim_params(Config {}) == [sql.Val.Int(CABLE_WALL_NS - 86_400_000_000_000), sql.Val.Int(500)]
+}
+
+test "store_message trims by the configured retention" {
+    assert trim_params(hourly()) == [sql.Val.Int(CABLE_WALL_NS - 3_600_000_000_000), sql.Val.Int(500)]
+}
+
+test "a retention below zero trims only what is older than now" {
+    assert trim_params(Config { retention: std.time.seconds(-5) }) == [sql.Val.Int(CABLE_WALL_NS), sql.Val.Int(500)]
+}
+
+test "the statements are unchanged but for the bound value, in sqlite" {
+    assert trim_texts(hourly(), .Sqlite) == trim_texts(Config {}, .Sqlite)
+}
+
+test "the statements are unchanged but for the bound value, in postgres" {
+    assert trim_texts(hourly(), .Postgres) == trim_texts(Config {}, .Postgres)
+}
+
+// -- PubSub.DbWith -------------------------------------------------------------------------
+
+test "PubSub.DbWith keeps a message one second younger than its retention" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.DbWith(hourly()), std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "recent")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_599))
+        for i in 0u64..99 {
+            publish_text("posts", "new")?
+        }
+        assert message_rows()? == 100
+    }
+}
+
+test "PubSub.Db keeps a message older than an hour" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.Db, std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        for i in 0u64..99 {
+            publish_text("posts", "new")?
+        }
+        assert message_rows()? == 100
+    }
+}
+
+test "PubSub.DbWith trims a message older than its retention" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, PubSub.DbWith(hourly()), std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        for i in 0u64..99 {
+            publish_text("posts", "new")?
+        }
+        let (got, _) = polled("posts", 0)?
+        assert !got.contains("old")
+    }
+}
+
+test "PubSub.DbWith polls and heads as PubSub.Db does" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, PubSub.DbWith(hourly()), std.Log.Null } {
+        fresh_cable()?
+        publish_text("posts", "a")?
+        publish_text("posts", "b")?
+        let (got, next) = polled("posts", 0)?
+        assert got == ["a", "b"]
+        assert PubSub.head("posts")? == next
+    }
+}
+
+// -- PubSub.MemoryWith ---------------------------------------------------------------------
+
+/// Publishes `n` messages on `topic`.
+priv fn many_on(topic: str, n: u64) needs { PubSub } fails { Error } {
+    for i in 0..n {
+        publish_text(topic, "m")?
+    }
+}
+
+test "PubSub.MemoryWith keeps a topic whose newest message is one second younger than its retention" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "kept")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_599))
+        many_on("other", 99)?
+        let (got, _) = polled("posts", 0)?
+        assert got == ["kept"]
+    }
+}
+
+test "PubSub.MemoryWith keeps an old topic that was published to again" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "first")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_000))
+        publish_text("posts", "second")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_000))
+        many_on("other", 98)?
+        let (got, _) = polled("posts", 0)?
+        assert got == ["first", "second"]
+    }
+}
+
+test "PubSub.Memory never drops a topic" {
+    provide { std.sys.Clock.Test, PubSub.Memory } {
+        publish_text("posts", "kept")?
+        std.sys.Clock.Test.advance(std.time.seconds(864_000))
+        many_on("other", 99)?
+        assert PubSub.head("posts")? == 1
+    }
+}
+
+test "PubSub.MemoryWith drops a topic with no message newer than its retention" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        many_on("other", 99)?
+        let (got, _) = polled("posts", 0)?
+        assert got.is_empty()
+        assert PubSub.head("posts")? == 0
+    }
+}
+
+test "PubSub.MemoryWith keeps cursors growing after it drops a topic" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        many_on("other", 99)?
+        publish_text("posts", "new")?
+        assert PubSub.head("posts")? == 101
+    }
+}
+
+test "PubSub.MemoryWith drops topics only on every 100th publish" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "old")?
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        many_on("other", 98)?
+        assert PubSub.head("posts")? == 1
+    }
+}
+
+test "PubSub.MemoryWith polls and heads as PubSub.Memory does" {
+    provide { std.sys.Clock.Test, PubSub.MemoryWith(hourly()) } {
+        publish_text("posts", "a")?
+        publish_text("comments", "x")?
+        publish_text("posts", "b")?
+        assert polled_ids("posts", 0)? == [1, 3]
+        assert PubSub.head("posts")? == 3
+    }
+}

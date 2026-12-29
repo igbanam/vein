@@ -174,7 +174,8 @@ priv fn html_tests_text(spec: ModelSpec) -> str {
     out.push("        assert _listing.status == 200\n")
     out.push("        assert ${first_li} == .Some(\"${v}_${INTERPOLATION_OPEN}_newer.id}\")\n")
     out.push("        // The lower id gets the later time, so only `created_at` can put it first.\n")
-    out.push("        sql.exec_script(\"UPDATE ${vs} SET created_at = created_at + 3600000000000 WHERE id = ${INTERPOLATION_OPEN}_older.id}\")?\n")
+    // The id travels as a bound parameter of a `sql"..."` statement, never as text (B-9).
+    out.push("        let _ = sql\"UPDATE ${vs} SET created_at = created_at + 3600000000000 WHERE id = ${INTERPOLATION_OPEN}_older.id}\".exec()?\n")
     out.push("        let _again = _b.get(\"${route}\")\n")
     out.push("        assert vein.testing.select(_again, \"ul.${vs} li\").attr(\"id\") == .Some(\"${v}_${INTERPOLATION_OPEN}_older.id}\")\n")
     out.push(TEST_CLOSE)
@@ -272,6 +273,82 @@ priv fn html_tests_text(spec: ModelSpec) -> str {
     out.push("        assert _missing.status == 404\n")
     out.push("        assert _missing.body.contains(NOT_FOUND_MARKER)\n")
     out.push("    }\n}\n")
+    if !spec.texts.is_empty() { out.push(rich_html_tests(spec, open)) }
+    out
+}
+
+// The rich text tests of a full-app scaffold (W4-25), on its first rich text field: written
+// through the form and stored without a script; shown without one; held by the edit form;
+// replaced by an update; removed with the record; refused over the limits with nothing written.
+priv fn rich_html_tests(spec: ModelSpec, open: str) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let one = v.replace("_", " ")
+    let route = spec.names.route.clone()
+    let at_id = "${route}/${INTERPOLATION_OPEN}${v}.id}"
+    let f = (spec.texts.get_cloned(0) ?? Field { name: "", kind: "", nullable: false, references: .None }).name
+    let words = f.replace("_", " ")
+    let key = blood_literal("${v}[${f}]")
+    let parts: Vec<str> = []
+    for c in spec.fields { parts.push("${column_name(c)}: ${sample_value(c, false)}") }
+    let draft = struct_literal("${t}Draft", parts)
+    let out = "\n// The rich text of a ${one} (`vein.richtext`): written through the form, sanitised on the way\n"
+    out.push("// in, shown through the sanitiser, removed with the ${one}.\n\n")
+    out.push("/// Markup with a paragraph and a script.\npriv const HOSTILE_MARKUP: str = \"<p>Kept</p><script>alert(1)</script>\"\n\n")
+    out.push("/// Stores a ${one} with sample values and `markup` as its ${words}.\n")
+    out.push("priv fn seed_${v}_with(markup: str) -> ${t} needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {\n")
+    let others: Vec<str> = []
+    for r in spec.texts { others.push(if r.name == f { "${r.name}: markup.clone()" } else { "${r.name}: \"\"" }) }
+    out.push("    ${t}.create_with(${draft}, ${struct_literal("${t}Text", others)})?\n}\n\n")
+
+    out.push("test \"a ${one}'s ${words} sent through the form is stored without its script\" {\n${open}")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${route}/new\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", ${form_pairs_after(spec, "Hello", ["(${key}, HOSTILE_MARKUP)"])})\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        let _stored = vein.richtext.read(\"${vs}\", 1, \"${f}\")?\n")
+    out.push("        assert _stored is .Some(_c) && _c.body.contains(\"<p>Kept</p>\") && !_c.body.contains(\"<script\")\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a ${one} page shows its ${words} without a script\" {\n${open}")
+    out.push("        let ${v} = seed_${v}_with(HOSTILE_MARKUP)?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        let _shown = _b.get(\"${at_id}\")\n")
+    out.push("        assert vein.testing.select(_shown, \"dd.${f} p\").text() == \"Kept\"\n")
+    out.push("        assert !_shown.body.contains(\"alert(1)\")\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a ${one}'s edit form holds its stored ${words}\" {\n${open}")
+    out.push("        let ${v} = seed_${v}_with(\"<p>Before</p>\")?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        let _form = _b.get(\"${at_id}/edit\")\n")
+    out.push("        assert vein.testing.select(_form, ${blood_literal("textarea[name=\"${v}[${f}]\"]")}).text() == \"<p>Before</p>\"\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"updating a ${one} through the form replaces its ${words}\" {\n${open}")
+    out.push("        let ${v} = seed_${v}_with(\"<p>Before</p>\")?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${at_id}/edit\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", [(${key}, \"<p>After</p>\")])\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        assert ${v}_text(${v})?.${f} == \"<p>After</p>\"\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"deleting a ${one} removes its ${words}\" {\n${open}")
+    out.push("        let ${v} = seed_${v}_with(\"<p>Gone</p>\")?\n")
+    out.push("        let _b = vein.testing.Browser.new()?\n")
+    out.push("        assert _b.get(\"${at_id}\").status == 200\n")
+    out.push("        let _sent = _b.submit(\"form\", [])\n")
+    out.push("        assert _sent.status == 303\n")
+    out.push("        assert vein.richtext.read(\"${vs}\", ${v}.id, \"${f}\")? is .None\n")
+    out.push(TEST_CLOSE)
+
+    out.push("test \"a ${one} whose ${words} is over the rich text limit is refused and nothing is written\" {\n${open}")
+    out.push("        // Nested deeper than `vein.dom`'s 256 levels.\n")
+    out.push("        assert (try seed_${v}_with(\"<b>\".repeat(300))) is .Err(.Invalid(_))\n")
+    out.push("        assert ${vs}_stored()? == 0\n")
+    out.push("    }\n}\n")
     out
 }
 
@@ -315,7 +392,47 @@ priv fn body_helper(spec: ModelSpec) -> str {
             out.push("    out.push_str(${blood_literal("${lead}\"${c}\":${json_sample(f)}")})\n")
         }
     }
+    for f in spec.texts {
+        let lead = if first { "{" } else { "," }
+        first = false
+        out.push("    out.push_str(${blood_literal("${lead}\"${f.name}\":\"<p>Body text</p>\"")})\n")
+    }
     out.push("    out.push_str(\"}\")\n    out.into_str_lossy()\n}\n\n")
+    out
+}
+
+// The rich text tests of an API scaffold (W4-25, ruling L-richtext-api), on its first rich text
+// field: sent as markup and stored without a script; answered as stored and as rendered;
+// removed with the record. `<singular>_body` gives the other fields their sample values.
+priv fn rich_json_tests(spec: ModelSpec, open: str) -> str {
+    let t = spec.names.type_name.clone()
+    let v = spec.names.singular.clone()
+    let vs = spec.names.plural.clone()
+    let one = v.replace("_", " ")
+    let route = spec.names.route.clone()
+    let f = (spec.texts.get_cloned(0) ?? Field { name: "", kind: "", nullable: false, references: .None }).name
+    let words = f.replace("_", " ")
+    let json_line = "\"Content-Type: application/json\\r\\n\""
+    let body = body_call(spec, "Hostile")
+    let hostile = "${body}.replace(\"<p>Body text</p>\", \"<p>Kept</p><script>alert(1)</script>\")"
+    let made = "std.json.decode<${t}Json>(${vs}_text(http.call(.Post, \"${route}\", ${json_line}, ${hostile})))?"
+    let out = "\n// The rich text of a ${one} (`vein.richtext`): sent as markup, stored sanitised, answered as\n"
+    out.push("// stored and rendered, removed with the ${one}.\n\n")
+    out.push("test \"a ${one}'s ${words} sent as json is stored without its script\" {\n${open}")
+    out.push("        let _made = ${made}\n")
+    out.push("        assert _made.${f} == \"<p>Kept</p>\"\n")
+    out.push(TEST_CLOSE)
+    out.push("test \"a ${one} answers its ${words} as stored and as rendered\" {\n${open}")
+    out.push("        let _made = ${made}\n")
+    out.push("        let _shown = std.json.decode<${t}Json>(${vs}_text(http.call(.Get, \"${route}/${INTERPOLATION_OPEN}_made.id}\")))?\n")
+    out.push("        assert _shown.${f} == \"<p>Kept</p>\"\n")
+    out.push("        assert _shown.${f}_html == \"<p>Kept</p>\"\n")
+    out.push(TEST_CLOSE)
+    out.push("test \"deleting a ${one} removes its ${words}\" {\n${open}")
+    out.push("        let _made = ${made}\n")
+    out.push("        assert http.call(.Delete, \"${route}/${INTERPOLATION_OPEN}_made.id}\").status == 204\n")
+    out.push("        assert vein.richtext.read(\"${vs}\", _made.id, \"${f}\")? is .None\n")
+    out.push("    }\n}\n")
     out
 }
 
@@ -417,5 +534,6 @@ priv fn json_tests_text(spec: ModelSpec) -> str {
     out.push("        assert _reply.status == 404\n")
     out.push("        assert std.json.decode<Problem>(${vs}_text(_reply))?.code == \"not_found\"\n")
     out.push("    }\n}\n")
+    if !spec.texts.is_empty() { out.push(rich_json_tests(spec, open)) }
     out
 }

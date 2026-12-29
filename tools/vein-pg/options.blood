@@ -1,0 +1,203 @@
+/// What `vein_pg` reads from its command line and how it writes a result: the parts of the tool
+/// that need no server, so package tests hold them (ruling W4-31).
+namespace vein_pg
+
+/// The exit status when every selected check passed.
+pub const EXIT_OK: u8 = 0
+
+/// The exit status when a check failed, or none matched `-k`.
+pub const EXIT_FAILED: u8 = 1
+
+/// The exit status when there is no server to run against (`--url` absent) or the command line
+/// is wrong.
+pub const EXIT_BLOCKED: u8 = 2
+
+/// The line printed when `--url` is absent (W4-31).
+pub const BLOCKED_LINE: str = "blocked: no server"
+
+/// What the text standing for the URL's password reads, wherever a message would show it.
+pub const PASSWORD_MARK: str = "<password>"
+
+/// The longest message a `FAIL` line carries, in bytes; a longer one is cut.
+pub const MESSAGE_MAX: u64 = 400
+
+/// What the command line asked for.
+pub struct Options {
+    /// The server, as a `postgres://` URL. It carries a password, so it is never printed.
+    pub url: Option<std.Redacted<str>>
+    /// The `-k` texts: a check runs when its name contains one of them; every check when empty.
+    pub only: Vec<str>
+    /// `--list`: print the checks' names and run nothing.
+    pub list: bool
+    /// `--container <name>`: the Docker container the server runs in, for the checks that stop
+    /// and start it; without it those checks are skipped.
+    pub container: Option<str>
+}
+
+/// What can go wrong in `vein_pg`.
+pub enum Error {
+    /// The command line is wrong.
+    Usage { message: str }
+    /// A check found something other than what it expected; `message` never holds the password.
+    Failed { message: str }
+    /// A check did not run: the command line did not give what it needs.
+    Skipped { why: str }
+}
+
+/// Reads `args` (without the program name): `--url <url>`, `-k <text>` (repeatable),
+/// `--container <name>` and `--list`. Anything else is a usage error, and so is `--url` or
+/// `--container` given twice. A usage error names a flag or a position, never an argument's text.
+pub fn parse_args(args: Vec<str>) -> Options fails { Error } {
+    let out = Options { url: .None, only: [], list: false, container: .None }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i) ?? ""
+        i += 1
+        if a == "--list" {
+            out.list = true
+            continue
+        }
+        if a != "--url" && a != "-k" && a != "--container" {
+            // Never the argument's text: a mistyped `--url=...` or a bare URL holds a password.
+            fail .Usage { message: "argument $i is not understood; use --url <postgres url>, -k <name>, --container <name> or --list" }
+        }
+        let value = args.get_cloned(i) ?? ""
+        i += 1
+        if value.is_empty() || value.starts_with("-") {
+            fail .Usage { message: "$a needs a value" }
+        }
+        if a == "-k" {
+            out.only.push(value)
+        } else if a == "--container" {
+            if out.container is .Some(_) {
+                fail .Usage { message: "--container is given twice" }
+            }
+            out.container = .Some(value)
+        } else {
+            if out.url is .Some(_) {
+                fail .Usage { message: "--url is given twice" }
+            }
+            out.url = .Some(std.Redacted.new(value))
+        }
+    }
+    out
+}
+
+/// True when the check `name` runs under `only` (the `-k` texts): no texts, or one of them is
+/// part of the name.
+pub fn selected(name: str, only: [str]) -> bool {
+    if only.is_empty() {
+        return true
+    }
+    for k in only {
+        if name.contains(k) {
+            return true
+        }
+    }
+    false
+}
+
+/// What a check came to: passed, with what it measured (`""` for nothing); failed, and why; or
+/// not run, and why (a check that needs something the command line did not give).
+pub enum Outcome {
+    Passed { note: str }
+    Failed { why: str }
+    Skipped { why: str }
+}
+
+/// The line a check's result prints: `ok   <name>` (with `: <note>` when it measured
+/// something), `FAIL <name>: <message>` or `skip <name>: <why>`. Every text has every occurrence
+/// of each of `secrets` replaced by `<password>`, then is cut to `MESSAGE_MAX` bytes and made
+/// printable. An empty secret hides nothing.
+pub fn result_line(name: str, outcome: Outcome, secrets: [str]) -> str {
+    let (word, text) = match outcome {
+        .Passed { note } => ("ok  ", note.clone()),
+        .Failed { why } => ("FAIL", why.clone()),
+        .Skipped { why } => ("skip", why.clone()),
+    }
+    for s in secrets {
+        text = hide(text, s)
+    }
+    if text.is_empty() {
+        return "$word $name"
+    }
+    "$word $name: ${printable(cut(text, MESSAGE_MAX))}"
+}
+
+/// `text` with every occurrence of `secret` replaced by `<password>`; `text` itself when `secret`
+/// is empty.
+pub fn hide(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        return text.clone()
+    }
+    text.replace(secret, PASSWORD_MARK)
+}
+
+/// The first `most` bytes of `text`, ending on a character boundary.
+priv fn cut(text: str, most: u64) -> str {
+    if text.len() <= most {
+        return text.clone()
+    }
+    let end: u64 = 0
+    for c in text.chars() {
+        let next = end + char_len(c)
+        if next > most {
+            break
+        }
+        end = next
+    }
+    text[0..end]
+}
+
+priv fn char_len(c: u32) -> u64 {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// `text` with every byte outside printable ASCII shown as `?`, so a line stays one line.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        out.push_byte(if b >= 0x20 && b <= 0x7E { b } else { '?' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The summary line after the results: how many passed, out of how many ran, how many were
+/// skipped (when any), and the server.
+pub fn summary_line(passed: u64, ran: u64, skipped: u64, version: str) -> str {
+    let more = if skipped > 0 { " ($skipped skipped)" } else { "" }
+    "$passed of $ran checks passed$more on PostgreSQL ${printable(version)}"
+}
+
+/// The major version in `server_version` text (`19.0 (Debian ...)`, `15.20`, `16beta1`): the
+/// digits it starts with; 0 when it starts with none or they overflow.
+pub fn major_of(version: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(version) {
+        if b < '0' || b > '9' {
+            break
+        }
+        if n > 100_000 {
+            return 0
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The oldest PostgreSQL major Vein supports (the owner's answer to OQ-1).
+pub const OLDEST_MAJOR: u64 = 15
+
+/// True when a server reporting `version` is older than `OLDEST_MAJOR` (or reports no major), so
+/// the run stops before any check.
+pub fn refuses_version(version: str) -> bool {
+    major_of(version) < OLDEST_MAJOR
+}

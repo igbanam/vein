@@ -29,6 +29,12 @@ priv struct Options {
     db: Option<str>
     /// `--keep`: keep the temporary folder after the run (lead ruling W2B-7).
     keep: bool
+    /// `--postgres-url URL`: the PostgreSQL server the PostgreSQL steps run on. It holds a
+    /// password, so it is redacted and never printed, never in a title and never an argument of a
+    /// child.
+    postgres: Option<std.Redacted<str>> = .None
+    /// `--postgres-url-file PATH`: the file whose first line is that URL (kept out of `ps`).
+    postgres_file: Option<str> = .None
 }
 
 /// A response a server must give: status `status` and `body_has` in its body.
@@ -73,6 +79,74 @@ priv enum Action {
     /// Replaces the one occurrence of `find` in the file `path` with `replace` (`edited`): the
     /// example app's growth by hand (ruling W3-23).
     Edit { path: str, find: str, replace: str }
+    /// A step that cannot run here (`why`): printed `blocked`, never performed, never `ok`.
+    Blocked { why: str }
+    /// On the PostgreSQL server: drops a database `name` left by an earlier run, then creates it.
+    CreateDatabase { name: str }
+    /// Writes `APP_DIR/.env` (mode 0600, replaced whole) with `DATABASE__URL`: the server's URL
+    /// naming the database `database`. The app reads it in development; the password stays in
+    /// that file and this process.
+    WriteEnv { app_dir: str, database: str }
+    /// `VEIN ARGS...` in `cwd`, again until its output holds `until`, at most `most` times.
+    VeinUntil { vein: str, cwd: str, args: Vec<str>, store: str, until: str, most: u64 }
+    /// Runs `APP_DIR/APP ARGS...` and expects it to end with a status other than 0 and `expect`
+    /// in its standard error.
+    AppFails { app_dir: str, app: str, args: Vec<str>, expect: str }
+    /// Starts `APP_DIR/APP serve --addr 127.0.0.1 --port 0` (with `prepare`, `--prepare` first),
+    /// runs each check in order, sends `SIGTERM` and expects exit status 0 (`live_step`).
+    Live { app_dir: str, app: str, prepare: bool, checks: Vec<Check> }
+    /// Starts `APP_DIR/APP jobs work` (and `jobs schedule` with `schedule`), reads the worker's
+    /// log until, for each entry of `until`, one line holds every word of it, then sends both
+    /// `SIGTERM` and expects exit status 0 (`worker_step`).
+    Worker { app_dir: str, app: str, schedule: bool, until: Vec<Vec<str>> }
+    /// Writes `fixture` into the database `database` on the PostgreSQL server.
+    SqlFixture { database: str, fixture: Fixture }
+    /// Passes when `count` on the database `database` answers `expect`.
+    SqlCount { database: str, count: Count, expect: i64 }
+}
+
+/// One check of a `Live` step, in order.
+@derive(Eq)
+priv enum Check {
+    /// A `GET` that must answer as the probe says (`exercise`'s rules).
+    Get(Probe)
+    /// `POST /vein/mailbox/relay` with `RELAY_MESSAGE`, `Authorization: Basic` with the user
+    /// `relay` and the password `APP credentials fetch mailbox.ingress_password` prints: 204.
+    Relay
+    /// The signed stream of the previous response's `<turbo-stream-source>` is opened and, once
+    /// its head has come, `BROADCAST_MARK` is published on the topic `posts` through
+    /// `vein.cable.pg.PubSub` on the database `database` by this process: the event arrives on
+    /// the open stream within `BROADCAST_BUDGET_NS`.
+    Broadcast { database: str }
+    /// `GET page`, then `POST action` with its form's `authenticity_token`, the session cookie it
+    /// set and `fields` (form-encoded): a redirect (3xx).
+    Form { page: str, action: str, fields: Vec<(str, str)> }
+    /// The server's log so far holds `text`.
+    Logged { text: str }
+}
+
+/// What a `SqlFixture` step writes (bound values only; `live.blood`).
+@derive(Copy, Eq)
+priv enum Fixture {
+    /// Two stored files nothing is attached to: `OLD_FILE_KEY`, uploaded two days ago, and
+    /// `YOUNG_FILE_KEY`, uploaded now.
+    OrphanFiles
+    /// A user and two sessions: `OLD_SESSION_DIGEST`, given 31 days ago, and
+    /// `LIVE_SESSION_DIGEST`, given now.
+    Sessions
+}
+
+/// What a `SqlCount` step counts.
+@derive(Copy, Eq)
+priv enum Count {
+    /// Stored files with the key `OLD_FILE_KEY`.
+    OldFile
+    /// Stored files with the key `YOUNG_FILE_KEY`.
+    YoungFile
+    /// Sessions with the digest `OLD_SESSION_DIGEST`.
+    OldSession
+    /// Sessions with the digest `LIVE_SESSION_DIGEST`.
+    LiveSession
 }
 
 /// The text of a generated posts index this run grows from, and what it becomes: the index
@@ -151,11 +225,13 @@ priv service Perform {
 }
 
 /// The usage line.
-priv const USAGE: str = "usage: vein_accept [--plan] [--verbose] [--keep] [--db DIR] [--published (--vein-rev SHA | --vein-tag TAG)]"
+priv const USAGE: str = "usage: vein_accept [--plan] [--verbose] [--keep] [--db DIR] [--published (--vein-rev SHA | --vein-tag TAG)] [--postgres-url URL | --postgres-url-file PATH]"
 
 /// Parses the tool's arguments (without the program name). `--vein-rev` and `--vein-tag` need
 /// `--published` and exclude each other; `--published` needs one of them. A value starting with
-/// `-` or empty is refused, so a flag is never taken for a value.
+/// `-` or empty is refused, so a flag is never taken for a value. `--postgres-url` and
+/// `--postgres-url-file` exclude each other, each at most once. No message repeats a URL or an
+/// argument that may hold one (`may_hold_secret`).
 priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
     let published = false
     let rev: Option<str> = .None
@@ -165,6 +241,22 @@ priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
     while i < args.len() {
         let a = args.get_cloned(i) ?? ""
         i += 1
+        if a == "--postgres-url" || a == "--postgres-url-file" {
+            let value = args.get_cloned(i) ?? ""
+            i += 1
+            if value.is_empty() || value.starts_with("-") {
+                fail usage("$a needs a value")
+            }
+            if out.postgres.is_some() || out.postgres_file.is_some() {
+                fail usage("--postgres-url and --postgres-url-file are given once, and not both")
+            }
+            if a == "--postgres-url" {
+                out.postgres = .Some(std.Redacted.new(value))
+            } else {
+                out.postgres_file = .Some(value)
+            }
+            continue
+        }
         if a == "--plan" {
             out.dry_run = true
         } else if a == "--verbose" {
@@ -186,6 +278,8 @@ priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
             } else {
                 out.db = .Some(value)
             }
+        } else if may_hold_secret(a) {
+            fail usage("unknown argument (not repeated: it may hold a password); give a URL as --postgres-url URL")
         } else {
             fail usage("unknown argument `${printable(a)}`")
         }
@@ -207,6 +301,12 @@ priv fn parse_args(args: Vec<str>) -> Options fails { Error } {
         fail usage("--published needs --vein-rev SHA or --vein-tag TAG")
     }
     out
+}
+
+/// Whether an unknown argument may hold a password, so a message must not repeat it: it names
+/// `--postgres` (`--postgres-url=...`) or holds `://` or `@`.
+priv fn may_hold_secret(arg: str) -> bool {
+    arg.contains("postgres") || arg.contains("://") || arg.contains("@")
 }
 
 priv fn usage(message: str) -> Error {
@@ -458,24 +558,38 @@ priv fn vein_step(app: str, vein: str, cwd: str, args: Vec<str>, store: str) -> 
     Step { title: "$app: vein ${std.text.join(args, " ")}", action: .Vein { vein: vein.clone(), cwd: cwd.clone(), args: args.clone(), store: store.clone() } }
 }
 
-/// Prints `N/M  title` for each step (the dry run, `--plan`).
+/// Prints `N/M  title` for each step (the dry run, `--plan`), and `  (blocked: why)` after a step
+/// that cannot run.
 priv fn print_plan(steps: Vec<Step>) needs { std.sys.Stdio } {
     let n = steps.len()
     let i: u64 = 0
     for s in steps {
         i += 1
-        say("$i/$n  ${s.title}")
+        if s.action is .Blocked { why } {
+            say("$i/$n  ${s.title}  (blocked: $why)")
+        } else {
+            say("$i/$n  ${s.title}")
+        }
     }
 }
 
-/// Performs `steps` in order, printing one line per step with its duration. Stops at the first
+/// Performs `steps` in order, printing one line per step with its duration. A `Blocked` step is
+/// printed `blocked` and not performed; the count of them is said at the end. Stops at the first
 /// failing step, printing its output on standard error, and answers 1; answers 0 when every step
-/// passed. With `verbose`, each passing step's output is printed too.
+/// performed passed. With `verbose`, each passing step's output is printed too.
 priv fn run_steps(steps: Vec<Step>, verbose: bool) -> u8 needs { Perform, std.sys.Clock, std.sys.Stdio } {
     let n = steps.len()
     let i: u64 = 0
+    let blocked: u64 = 0
+    let why_blocked = ""
     for s in steps {
         i += 1
+        if s.action is .Blocked { why } {
+            say("blocked  $i/$n  ${s.title}  ($why)")
+            blocked += 1
+            why_blocked = why.clone()
+            continue
+        }
         let started = std.sys.Clock.now()
         let outcome = Perform.step(s)
         let took = duration_text(std.sys.Clock.now().saturating_sub(started))
@@ -490,6 +604,9 @@ priv fn run_steps(steps: Vec<Step>, verbose: bool) -> u8 needs { Perform, std.sy
         std.sys.Stdio.eprintln(outcome.output)
         std.sys.Stdio.eprintln("vein_accept: step $i failed: ${s.title}")
         return 1
+    }
+    if blocked > 0 {
+        say("vein_accept: $blocked steps blocked ($why_blocked), not run and not passed")
     }
     0
 }

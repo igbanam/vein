@@ -237,6 +237,85 @@ test "a source whose bytes are over 50 MiB is too large" {
     }
 }
 
+/// A 3×2 PNG followed by zero bytes up to `size` bytes in all.
+priv fn png_of_size(size: u64) -> Vec<u8> {
+    let bytes = three_by_two_png()
+    while bytes.len() < size {
+        bytes.push(0)
+    }
+    bytes
+}
+
+// W4-41 (STATUS WP-43, browser pass finding 1): Blood's `image` cannot decode some PNG files over
+// about 16 MiB, so a PNG source over 16,777,216 bytes is `TooLarge` before it is decoded, not
+// `Integrity`. A noise PNG `image.png_encode` writes at 2,111² pixels (17,828,823 bytes) decodes
+// on 0.0.25, so the first test shows the check comes before decoding; the one at 2,047² pixels
+// (16,764,226 bytes) shows a PNG just under the limit still makes its variant. A PNG followed
+// by zero bytes never decodes, so the two at the edge tell `TooLarge` from `Integrity`.
+
+test "a PNG of about 17 MiB that would decode is too large before it is decoded" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(image.png_encode(noise(2111, 2111)) ?? [])?
+        assert blob.byte_size > 17_000_000
+        assert (try variant(blob, Variant { width: 2, height: 2 })).err() is .Some(.TooLarge)
+    }
+}
+
+test "a PNG just under 16 MiB makes its variant" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(image.png_encode(noise(2047, 2047)) ?? [])?
+        assert blob.byte_size > 16_700_000 && blob.byte_size <= 16_777_216
+        let made = variant(blob, Variant { width: 2, height: 2 })?
+        assert pixel_size_of(made)? == (2, 2)
+    }
+}
+
+test "a PNG source one byte over 16 MiB is too large" {
+    assert (try variant_bytes(png_of_size(16_777_217), Variant { width: 2, height: 2 })).err() is .Some(.TooLarge)
+}
+
+test "a PNG source of exactly 16 MiB is not held to the PNG limit" {
+    assert (try variant_bytes(png_of_size(16_777_216), Variant { width: 2, height: 2 })).err() is .Some(.Integrity)
+}
+
+test "a source over 16 MiB that is not a PNG is not held to the PNG limit" {
+    let bytes = three_by_two_jpeg()
+    while bytes.len() < 16_777_300 {
+        bytes.push(0)
+    }
+    assert !((try variant_bytes(bytes, Variant { width: 2, height: 2 })).err() is .Some(.TooLarge))
+}
+
+// Task 21's security review (STATUS WP-43 H11): a source over the 8 MiB parameter limit (it came
+// in through the upload route) still makes a variant in each encoding.
+
+test "a PNG source over 8 MiB makes its variant in each encoding" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
+        let blob = source(image.png_encode(noise(1_450, 1_450)) ?? [])?
+        assert blob.byte_size > 8_388_608
+        for format in ["png", "jpeg", "webp"] {
+            let made = variant(blob, Variant { width: 64, height: 64, format: format.clone() })?
+            assert pixel_size_of(made)? == (64, 64)
+        }
+    }
+}
+
+/// A `w`×`h` image of pseudo-random pixels (xorshift), which PNG cannot compress.
+priv fn noise(w: u32, h: u32) -> image.Image {
+    let n = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = std.bytes.Bytes.with_capacity(n).into_vec()
+    let s: u64 = 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i < n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        pixels.push((s & 0xFF).to_u8())
+        i += 1
+    }
+    image.Image { w, h, pixels }
+}
+
 test "a variant of a source that failed stores nothing" {
     provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Turned.Keys, sql.sqlite.Memory, Blobs.Memory } {
         let blob = source(std.bytes.of_str("hello"))?

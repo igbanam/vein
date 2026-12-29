@@ -89,7 +89,10 @@ all of them in one commit:
    - in `WAVES`, set the finished wave's `status` to `'built'` and give it a `date`
      (`'YYYY-MM-DD'`) and, in its summary, the version tagged on it (`(v0.5.0)`); then set the
      next wave's `status` to `'building'` if work on it has started (leave it `'planned'` when
-     no wave is in flight, and say what comes next in the status page's prose);
+     no wave is in flight, and say what comes next in the status page's prose). When the site
+     is written before the wave merges (the landing steps run on the wave's trunk, before its
+     checkpoint), the date is the day the merge is expected, and the lead corrects it at the
+     checkpoint if the merge is later;
    - in `PARITY`, change the `status` of each row that landed (for example `'building'` →
      `'built'`), and its `wave` where it names the wave that delivered it.
 2. The static wave lists shown without JavaScript, which must match `WAVES`:
@@ -103,11 +106,17 @@ all of them in one commit:
    exercised". The heading reads "Building now: wave …" while a wave is in flight. When none is,
    it reads "Next: …" and says what is planned next and on whose word (after wave 3 it first read "Next:
    Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25, and after
-   wave 3b it reads "Next: wave 4"). Keep the id.
+   wave 3b it reads "Next: wave 4"; after wave 4, the last wave of the plan, it reads "Next:
+   after wave 4" and lists what is left, each item Later, from `plans/STATUS.md`). Keep the id.
+   "Not yet exercised" lists only what the wave's real runs did not reach: take it from the
+   runs' reports and the release notes, and drop what a run has now exercised.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
    being built has the chip `<span class="chip chip--live">Building</span>`; when it lands, its
    chip becomes `<span class="chip">Built</span>`, it drops the `report--live` class, and the text
-   says the day it merged into `release`. Update "What comes after wave …" at the end of the list.
+   says the day it merged into `release`. Its `report__ref` names the release and the merge
+   (`v0.5.0, merge 7dfeb7b`); written before the merge exists, it names the release alone
+   (`v0.6.0`) and the lead adds the merge id at the checkpoint. Update "What comes after wave …"
+   at the end of the list.
 5. The landing page, `site/index.html`. It is the pitch, so a wave that lands must show there,
    not only in the roadmap. Wave 3 shipped without any of this, and the page went on selling the
    Vein of the wave before. Its sections, in order: `hero`, `strip`, `first-pulse`, `network`,
@@ -141,7 +150,11 @@ all of them in one commit:
      app. Check it against the "What is coming" sections of the docs pages: same items, same
      status words;
    - `vital-signs`: it says there are no numbers until they are measured. When measurements
-     exist, they go there with how they were taken; until then, quote none anywhere;
+     exist, they go there with how they were taken; until then, quote none anywhere. The
+     example app's benchmarks (`examples/blog/bench.blood`, since v0.6.0) are regression checks
+     against a saved baseline, not figures for an app: quote one only when
+     `plans/bench/README.md` says its baseline was measured on an idle machine, and say how;
+     while that file says PROVISIONAL, name the benchmarks and quote no number;
    - `experimental` and the footer: the version, and "Built is not the same as proven".
 6. The docs pages. Every feature page has the same three fixed parts (see "Adding a docs page"):
    the opening "What you can build with it" paragraph, the "What is built" list (`id="status"`)
@@ -176,8 +189,10 @@ all of them in one commit:
    `experimental` section). Search for the old tag:
 
    ```sh
-   grep -rn "v0.5.0" README.md site/
+   grep -rn "v0.5.0\|wave 4\|Planned (wave 4)" README.md site/
    ```
+
+   (the old tag, the wave that landed and its planned items; for v0.6.0 that was this line).
 
    Not every hit moves. A mention that says when something arrived stays ("Built (wave 3,
    v0.4.0)", "since v0.4.0", a wave's summary); a mention that means "the current version" moves
@@ -191,7 +206,13 @@ all of them in one commit:
     notes under `plans/wp/`). They are the steps that were run, in order, on an app made by the
     previous released `vein` (built from the recipe at its tag, in a scratch folder outside the
     repository): a step that was not run is not written, and the section ends with what was run
-    and what was not. The older sections stay below, each under its own `h2` with its old id.
+    and what was not. For v0.6.0 the runs' steps were written to
+    `plans/wp/upgrade-0.5.0-to-0.6.0.md`, and the section copies that file. The section's
+    "Known limits" (`id="known-limits"`, linked from the landing page) follows the new release
+    notes as they stand at the release, and the docs pages' "Before you rely on it" lists carry
+    the ones their readers would trip on. The older sections stay below, each under its own `h2`
+    with its old id. The Upgrading entry's summary in `site/assets/data/docs-nav.js` and its card
+    in `site/docs/index.html` name the new version, word for word alike.
     When the toolchain moves, the pages that tell users to set `BLOOD_TOOLCHAIN` for the old
     version (the install page's note, the README) are rewritten to what is true of the new one;
     for v0.5.0 that was "unset it": an upgraded app is refused while the old value is set.
@@ -284,13 +305,17 @@ and the code beside it. To add one:
    `role="status"` line with `say`, and stay silent until the visitor acts. Use `wait` for
    pauses, so reduced motion lands every change at once.
 5. The code beside it is real: copied from `examples/blog`, a generated app or a package,
-   trimmed but not altered, with the file named in the `figcaption`. End the column with a
+   trimmed but not altered, with the file named in the `figcaption` and its source in the
+   `<pre>`'s `data-sample` (see "Code samples"; a demo that marks its lines by number counts
+   the `// ...` lines too). End the column with a
    `<p class="demo__label">` that is true of that code. For code copied from the current
    version: "Code from `examples/blog`, as in vX.Y.Z. The demo simulates it in your browser."
    (name the generator or the package instead where that is the source; demos 08 to 11).
    "Illustrates the design; names may change." is only for a demo whose code is still the
-   design's and not what the example app or the generator has (demos 01 to 07 in v0.4.0). When
-   such a demo's code is replaced by real code, change its caption too.
+   design's and not what the example app or the generator has (demos 01 to 07 in v0.4.0; demos
+   01, 02, 05 and 06 in v0.6.0, after 03, 04 and 07 moved to `examples/blog` code). When such a
+   demo's code is replaced by real code, change its caption too, and lower
+   `SITE_UNCHECKED_CEILING` (see "Code samples").
 6. Update the count in the section's heading and in `demos.css`, then try it in both themes,
    at phone width, with the keyboard, and with reduced motion.
 
@@ -300,7 +325,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release` and in the version named on the installation page (`v0.5.0` now). |
+| Built | Merged into `release` and in the version named on the installation page (`v0.6.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
@@ -319,8 +344,10 @@ When you write for the site:
   intention, not a plan", or left out;
 - a row of the parity map is Built only if all of what it names is in Vein. Where a design row
   covers more than was tried, split it or say in its note what has never been tried;
-- say what is built but not proven where a reader would rely on it (PostgreSQL not run against
-  a server, S3 against MinIO only, no real `kamal setup`, unaudited cryptography);
+- say what is built but not proven where a reader would rely on it (in v0.6.0: S3 against MinIO
+  only, no real `kamal setup`, x86-64 Linux under emulation only, SMTP's TLS never run,
+  unaudited cryptography; and the limits that were found, such as a hung PostgreSQL server
+  stalling every process that queries it);
 - make no promise of production readiness. Vein and Blood are experimental and the site says so
   near the top and in full in the `experimental` section;
 - use the anatomy words (circulation, pulse, vital signs and the like) only as eyebrow labels, not
@@ -330,6 +357,90 @@ When you write for the site:
   where it is the design's, "Code from `examples/blog`, as in vX.Y.Z. …" where it is copied
   from the current version (see "Adding a demo"). Output shown as a command's
   output is what the command printed, shortened at most, and says so.
+
+## Code samples
+
+A test holds every Blood sample to the code (rulings W4-26 and W4-27 in `plans/wp/ledger.md`).
+A sample is a `<pre>` whose `<code>` has `data-lang="blood"` or `data-lang="vein-template"` on
+the site, or a fenced block opened with three backquotes and `blood` (or `vein-template`) in
+`README.md`, in a `README.md` under `pkg/`, `apps/` or `tools/`, and in `skills/vein/`. Every
+sample names where it comes from:
+
+- on the site, `data-sample="<kind>:<where>"` on the `<pre>`;
+- in Markdown, the comment line `<!-- sample: <kind>:<where> -->` directly above the fence, with
+  no line between them.
+
+There are three kinds:
+
+| Kind | Means |
+|---|---|
+| `repo:<path>` | A file of the repository under `pkg`, `apps`, `examples` or `tools`, by its path from the root: `repo:examples/blog/app/models/post.blood`. |
+| `generated:<script>:<path>` | A file a generator writes: `generated:scaffold:app/models/post.blood`. The scripts are fixed runs of the generators, made in memory by the test (`tools/vein-check/docs_tests.blood`); each is listed below. |
+| `unchecked:<reason>` | An illustration that no file holds. The reason is required and says why: "illustrates the design, as the demo's caption says", "an upgrade step for an older app". |
+
+The scripts, all for an app named `blog`:
+
+| Script | The commands |
+|---|---|
+| `new` | `vein new blog` |
+| `new_api` | `vein new blog --api` |
+| `new_pg` | `vein new blog --database postgresql` |
+| `scaffold` | `new`, then `vein generate scaffold Post title:str body:str` (a post whose body is a column of its row, as the concept pages quote it) |
+| `pulse` | `new`, then `vein generate scaffold Post title:str body:rich_text`, then `vein generate authentication` (First Pulse's three commands since v0.6.0) |
+| `auth` | `new`, then `vein generate authentication` |
+| `auth_api` | `new_api`, then `vein generate authentication` |
+| `channel` | `new`, then `vein generate channel Comments` |
+| `mailer` | `new`, then `vein generate mailer Welcome hello` |
+| `job` | `new`, then `vein generate job Cleanup` |
+
+A code block that shows Blood or a template must say so: a block whose `figcaption` names a
+file ending `.blood` or `.vein` and whose `<code>` has no `data-lang` fails the test, because
+without the attribute it would be no sample and nothing would hold it. Attribute values may be
+in double or single quotes.
+
+The slice rule: a sample must be a slice of its source. After the HTML escapes and the indent
+all its lines share are removed, the sample's lines must stand in the source as they are, next
+to each other and in order. You may leave out lines at the head and the tail, and anywhere you
+put a line that holds only `// ...` (in a template, `<%# ... %>`): that line stands for any run
+of source lines. Nothing else may differ. Two things about white space:
+
+- one indent holds for the whole sample. You may move the whole sample left (cut it out of a
+  nested block and drop the block's indent), but every line keeps its depth against the others,
+  across a `// ...` too: a line the source nests eight columns deeper than the sample's first
+  line is eight columns deeper in the sample;
+- white space at the end of a line never counts, in the sample or in the source. This is meant:
+  an editor that trims a line's end must not fail a page.
+
+So:
+
+- copy, do not retype: a renamed variable, a joined line or a rewritten comment fails;
+- where you drop lines in the middle, put `// ...` there, and nothing after the dots (a comment
+  such as `// ... the rest is omitted` is a line like any other, and fails);
+- to show a function's signature without its body, keep the line as the source has it, brace
+  included, and put `// ...` and the closing brace under it;
+- a sample has one source. Code from two files is two samples.
+
+Mark a sample `unchecked` only when it is an illustration and no file could hold it. The test
+prints each unchecked sample with its reason and counts them, and the site's count has a ceiling
+in the test (`SITE_UNCHECKED_CEILING`): lower it when a sample gains a source; raising it is a
+decision a review sees. When the example app or a generator changes, the test fails naming the
+page, the sample's first line and the line that differs: copy the sample again from the code.
+The code wins.
+
+Run it from the repository root. A branch that changes only the site or a README must run it
+too:
+
+```sh
+blood test tools/vein-check
+blood test --show-output tools/vein-check/docs_tests.blood
+```
+
+The second prints the unchecked samples. The same tests hold the version (ruling W4-28): every
+`tag: "v…"` in `README.md`, in `site/docs/installation/index.html` and in design 9.16, and what
+the install page and the README say `vein about` prints, must equal `vein.gen.VEIN_VERSION`.
+They read the recipe and the quoted output only, not every mention of a version on a page. And
+one test holds `examples/blog` to the generator: every file `vein new` writes is the example's
+file byte for byte, or is on the list in the test with why it differs.
 
 ## The hero
 
@@ -341,7 +452,9 @@ owner's main checkout, git-ignored). The stage names and the requests shown in t
 
 ## Checks before you push
 
-Nothing in the repository checks the site, so check by hand with the local preview:
+A test holds the site's code samples and the version in its install recipe to the code: run
+`blood test tools/vein-check` (see "Code samples"). Nothing else in the repository checks the
+site, so check the rest by hand with the local preview:
 
 - Click through every page from the header, the docs sidebar and the pager. Every link opens a
   page and the browser console shows no errors.

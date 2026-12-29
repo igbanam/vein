@@ -83,6 +83,14 @@ test "a request a trusted proxy marks secure is not redirected" {
     }
 }
 
+test "a forwarded scheme whose last value is http is redirected when tls is forced" {
+    let config = Config { force_tls: true, trusted_proxies: ["10.0.0.1"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        assert early_status(request_of("GET", "/p", "Host: blog.example\r\nX-Forwarded-Proto: https, http\r\n", ""), config) == 301
+        assert early_status(request_of("GET", "/p", "Host: blog.example\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n", ""), config) == 301
+    }
+}
+
 test "a forwarded scheme is ignored unless proxies are configured" {
     let config = Config { force_tls: true }
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
@@ -114,6 +122,79 @@ test "a public file is served and revalidated" {
         assert r.header("Cache-Control") == .Some("no-cache")
         assert r.header("X-Content-Type-Options") == .Some("nosniff")
         assert r.body == http.Body.Bytes(std.bytes.of_str("User-agent: *"))
+    }
+}
+
+test "a public svg icon is served as an svg image" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        std.sys.Fs.make_dir_all("/app/public")?
+        std.sys.Fs.write("/app/public/favicon.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"))?
+        let req = request_of("GET", "/favicon.svg", "", "")
+        let r = before_routing(mut req, config) ?? http.Response.status(0)
+        assert r.status == 200
+        assert r.content_type.starts_with("image/svg+xml")
+    }
+}
+
+// An API-only app has no assets (STATE 7, W3-24): `before_routing_without_assets` runs the same
+// steps with no `vein.assets.Manifest` to provide (each test provides none).
+
+test "without assets a public file is served" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_site()?
+        let req = request_of("GET", "/robots.txt", "", "")
+        let r = before_routing_without_assets(mut req, config) ?? http.Response.status(0)
+        assert r.status == 200
+        assert r.body == http.Body.Bytes(std.bytes.of_str("User-agent: *"))
+    }
+}
+
+test "without assets an unlisted host is refused" {
+    let config = Config { hosts: ["blog.example"] }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let req = request_of("GET", "/x", "Host: evil.example\r\n", "")
+        assert (before_routing_without_assets(mut req, config) ?? http.Response.status(0)).status == 403
+    }
+}
+
+test "without assets a path under assets with no public file goes on to routing" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_site()?
+        let req = request_of("GET", "/assets/app-00112233aabbccdd.css", "", "")
+        assert before_routing_without_assets(mut req, config) is .None
+    }
+}
+
+test "without assets a post to a public file goes on to routing and is never served the file" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_site()?
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let req = request_of(method, "/robots.txt", "", "a=1")
+            assert before_routing_without_assets(mut req, config) is .None
+        }
+    }
+}
+
+test "a post to a public file goes on to routing and is never served the file" {
+    let config = Config { public_dir: "/app/public" }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Manifest.OneAsset } {
+        write_site()?
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let req = request_of(method, "/robots.txt", "", "a=1")
+            assert before_routing(mut req, config) is .None
+        }
+    }
+}
+
+test "without assets a post naming another method becomes that method" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let req = request_of("POST", "/posts/1", URLENCODED, "_method=delete")
+        assert before_routing_without_assets(mut req, Config {}) is .None
+        assert req.method() == .Delete
     }
 }
 

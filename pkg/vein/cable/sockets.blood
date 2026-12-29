@@ -13,6 +13,30 @@ namespace vein.cable
 /// The path the socket route answers under (`vein_cable.js`'s default URL).
 pub const SOCKET_PATH: str = "/vein/cable/socket"
 
+/// The prefix of every `PubSub` topic a channel's stream travels on (ruling L-topic-split): the
+/// sockets follow and publish `CHANNEL_TOPIC_PREFIX + stream`, and the event streams
+/// (`vein.turbo.stream_from`, `vein.turbo.broadcast`) never use a name that begins with it.
+pub const CHANNEL_TOPIC_PREFIX: str = "vein.channel:"
+
+/// Publishes `data` to every socket subscription confirmed on the channel stream `stream`:
+/// server code (a job, an action) reaching a channel's followers. It goes to the `PubSub` topic
+/// `CHANNEL_TOPIC_PREFIX + stream`, so no event stream (`vein.turbo.stream_from`) receives it.
+///
+/// `data` must be one JSON object of at most 64 KiB nested at most 32 deep (what the sockets
+/// send), else it fails `Refused`; an empty `stream` fails `Refused`, one past
+/// `512 - CHANNEL_TOPIC_PREFIX.len()` bytes (499) fails `TooLarge`; nothing is published then.
+/// Otherwise `PubSub.publish`'s failures.
+pub fn publish_to_channel(stream: str, data: str) needs { PubSub } fails { Error } {
+    if stream.is_empty() || !is_json_object(data) { fail .Refused }
+    if stream.len() > MAX_STREAM_BYTES { fail .TooLarge }
+    PubSub.publish(channel_topic(stream), std.bytes.of_str(data))?
+}
+
+/// The `PubSub` topic the channel stream `stream` travels on.
+priv fn channel_topic(stream: str) -> str {
+    "$CHANNEL_TOPIC_PREFIX$stream"
+}
+
 /// The limits of the sockets one process holds.
 @derive(Copy)
 pub struct SocketLimits {
@@ -73,22 +97,28 @@ pub enum Received {
 /// socket and subscription id.
 @derive(Eq, Show)
 pub enum Outgoing {
-    /// Confirms a subscription; with a `stream`, every broadcast on that stream (a `PubSub` topic,
-    /// 1 to 512 bytes) reaches the subscription as a `message`. Only an answer to `Subscribe`.
+    /// Confirms a subscription; with a `stream` (1 to 499 bytes), every broadcast on that stream
+    /// (the `PubSub` topic `CHANNEL_TOPIC_PREFIX + stream`) reaches the subscription as a
+    /// `message`. Only an answer to `Subscribe`.
     /// The stream name must be chosen by the program, never copied from client `params` or data:
     /// build it only from params the channel has checked (a record id the identity may see, say).
     /// Each stream the sockets follow is polled and may keep a deferred backlog, bounded per
     /// stream (one poll batch, at most 100 payloads of 64 KiB), so names the client can mint
     /// would let it multiply that memory. Later `Message`s and the `Unsubscribe` of the
-    /// subscription carry this stream back (lead ruling L5). The streams share `PubSub`'s topics
-    /// with the event streams (`pump`).
+    /// subscription carry this stream back (lead ruling L5). A channel's stream and an event
+    /// stream of the same name are different topics (ruling L-topic-split): nothing published
+    /// with `vein.turbo.broadcast` reaches the subscription, and nothing a channel broadcasts
+    /// reaches a `<turbo-stream-source>` page.
     Confirm { stream: Option<str> }
     /// Rejects a subscription with `reason` (cut to 256 bytes). Only an answer to `Subscribe`;
     /// it wins over a `Confirm` in the same answer.
     Reject { reason: str }
     /// Sends `data` (a JSON object) to this subscription only.
     Reply { data: str }
-    /// Publishes `data` (a JSON object) on `stream`, reaching every socket subscribed to it.
+    /// Publishes `data` (a JSON object) on the channel stream `stream`, reaching every socket
+    /// subscribed to it (as `publish_to_channel` does), never an event stream. With `PubSub.Db`
+    /// or `vein.cable.pg.PubSub` each broadcast is a row kept for the retention period (24 hours
+    /// by default), at most the topic's newest 1,000.
     Broadcast { stream: str, data: str }
     /// Closes the socket: `{"op":"close","reason":R,"reconnect":B}`, then a close frame 1000.
     Close { reason: str, reconnect: bool }
@@ -116,10 +146,11 @@ pub struct Socket {
     priv prepared: bool
     priv last_seen_ms: u64
     priv last_ping_ms: u64
-    /// When the socket's current one-second message window began, and the messages it handed the
-    /// app in it (lead ruling L6).
+    /// When the socket's current one-second message window began, and the messages and message
+    /// bytes it handed the app in it (lead rulings L6, L-cable-budget).
     priv window_ms: u64
     priv window_texts: u64
+    priv window_bytes: u64
     priv closing_since: Option<u64>
     /// Its own replies took the queue past the limit (closed 1008).
     priv overflowed: bool
@@ -247,6 +278,7 @@ pub layer Sockets.Memory(limits: SocketLimits): Sockets {
                 last_ping_ms: 0,
                 window_ms: 0,
                 window_texts: 0,
+                window_bytes: 0,
                 closing_since: .None,
                 overflowed: false,
                 slow: false,
@@ -339,6 +371,16 @@ priv const TEXT_BYTES_PER_SOCKET: u64 = 32_768
 /// so the rest wait in its reader and the kernel's buffer (lead ruling L6).
 priv const TEXTS_PER_SOCKET_SECOND: u64 = 64
 
+/// The most message bytes one socket hands the app per second, in the same window, beside the 64
+/// messages (ruling L-cable-budget): a message that would pass it waits in the socket's reader,
+/// and the socket is not read again until the window ends (no close, no error). A window always
+/// takes one message, so the budget is at least `max_message_bytes`.
+priv const TEXT_BYTES_PER_SOCKET_SECOND: u64 = 65_536
+
+/// The longest frame head of a client frame (2 bytes, an 8-byte length, a 4-byte mask): a read
+/// goes on until the reader holds a whole frame of `max_message_bytes`.
+priv const MAX_FRAME_HEAD: u64 = 14
+
 /// The most broadcast bytes queued per tick across all sockets: a payload counts its frame once
 /// per subscription it reaches. Payloads past it wait, in order, for the next tick; at least one
 /// payload goes out per tick (lead ruling 34b-fanout).
@@ -347,8 +389,9 @@ priv const FANOUT_BYTES_PER_TICK: u64 = 1_048_576
 /// The most streams polled per tick, round-robin across ticks.
 priv const STREAMS_PER_TICK: u64 = 64
 
-/// The longest stream a subscription may follow (`PubSub.Db`'s topic limit).
-priv const MAX_STREAM_BYTES: u64 = 512
+/// The longest stream a subscription may follow: `PubSub.Db`'s topic limit (512) less
+/// `CHANNEL_TOPIC_PREFIX` (13).
+priv const MAX_STREAM_BYTES: u64 = 499
 
 /// The queue is compacted once this much of it went out.
 priv const COMPACT_AFTER: u64 = 65_536
@@ -442,12 +485,19 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
     if now.saturating_sub(s.window_ms) >= 1_000 {
         s.window_ms = now
         s.window_texts = 0
+        s.window_bytes = 0
     }
     let allowed = std.num.min(std.num.min(TEXTS_PER_SOCKET, texts), TEXTS_PER_SOCKET_SECOND.saturating_sub(s.window_texts))
-    if allowed == 0 {
+    let second_bytes = std.num.max(TEXT_BYTES_PER_SOCKET_SECOND, limits.max_message_bytes)
+    let bytes_left = second_bytes.saturating_sub(s.window_bytes)
+    if allowed == 0 || bytes_left == 0 {
         return
     }
-    if s.reader.rx.len() < READ_CHUNK {
+    // A whole frame of the largest message is up to 14 bytes more than a read takes: read on
+    // until the reader holds that much, so such a frame is never left waiting for a read that
+    // never comes (C-3 question 8).
+    let holds = std.num.max(READ_CHUNK, limits.max_message_bytes.saturating_add(MAX_FRAME_HEAD))
+    if s.reader.rx.len() < holds {
         match Wire.recv(s.raw, std.num.min(READ_CHUNK, budget)) {
             .Data(bytes) => {
                 budget = budget.saturating_sub(bytes.len())
@@ -460,7 +510,11 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
             },
         }
     }
-    let events = read_frames(mut s.reader, limits.max_message_bytes, allowed, TEXT_BYTES_PER_SOCKET)
+    let (events, held) = read_frames_within(mut s.reader, limits.max_message_bytes, allowed, TEXT_BYTES_PER_SOCKET, bytes_left)
+    if held {
+        // The next message would pass the second's bytes: nothing more is read this window.
+        s.window_bytes = second_bytes
+    }
     for e in events {
         if s.closing_since is .Some(_) { break }
         s.last_seen_ms = now
@@ -468,6 +522,7 @@ priv fn read_socket(mut s: Socket, now: u64, limits: SocketLimits, mut budget: u
             .Text(bytes) => {
                 texts = texts.saturating_sub(1)
                 s.window_texts = s.window_texts.saturating_add(1)
+                if !held { s.window_bytes = s.window_bytes.saturating_add(bytes.len()) }
                 read_message(mut s, bytes, now, limits, mut pending)
             },
             .Ping(payload) => queue_frame(mut s, pong_frame(payload), limits),
@@ -579,8 +634,11 @@ priv fn answer_pending(mut cursors: Cursors, p: Pending, answers: Vec<Outgoing>,
                 warn_answer("broadcast")
                 continue
             }
-            if (try PubSub.publish(stream, std.bytes.of_str(data))).is_err() {
-                warn_failure("publish", stream)
+            let topic = channel_topic(stream)
+            if (try PubSub.publish(topic, std.bytes.of_str(data))).is_err() {
+                warn_failure(mut cursors, "publish", topic)
+            } else {
+                warn_recovered(mut cursors, "publish", topic)
             }
         }
     }
@@ -623,7 +681,7 @@ priv fn apply_answers(mut cursors: Cursors, mut s: Socket, incoming: Incoming, a
 }
 
 /// Confirms or rejects the subscription `incoming` asked for: a `Reject` wins, then a `Confirm`
-/// (with a stream of 1 to 512 bytes, or none); no answer, or a bad stream, rejects it "refused".
+/// (with a stream of 1 to 499 bytes, or none); no answer, or a bad stream, rejects it "refused".
 priv fn decide_subscription(mut cursors: Cursors, mut s: Socket, incoming: Incoming, answers: Vec<Outgoing>, limits: SocketLimits)
     needs { PubSub, std.Log }
 {
@@ -661,19 +719,20 @@ priv fn decide_subscription(mut cursors: Cursors, mut s: Socket, incoming: Incom
     queue_text(mut s, confirm_text(id), limits)
 }
 
-/// A stream name a subscription may follow: 1 to 512 bytes.
+/// A stream name a subscription may follow: 1 to 499 bytes.
 priv fn is_stream(name: str) -> bool {
     !name.is_empty() && name.len() <= MAX_STREAM_BYTES
 }
 
-/// Starts reading `stream` from now (`PubSub.head`) unless it is read already, within the tick's
-/// 16 head calls and outside the stream's back-off (`first_cursor`, lead ruling L6); a stream
-/// not started now is tried again by `deliver` on a later tick, from the head it reads then.
+/// Starts reading `stream` from now (the head of its topic, `channel_topic`) unless it is read
+/// already, within the tick's 16 head calls and outside the stream's back-off (`first_cursor`,
+/// lead ruling L6); a stream not started now is tried again by `deliver` on a later tick, from
+/// the head it reads then. The cursors of the socket side are kept by stream name.
 priv fn follow_stream(mut cursors: Cursors, stream: str) needs { PubSub, std.Log } {
     for (t, _) in cursors.positions {
         if t == stream { return }
     }
-    if first_cursor(mut cursors, stream) is .Some(h) {
+    if first_cursor_of(mut cursors, stream, channel_topic(stream)) is .Some(h) {
         cursors.positions.push((stream.clone(), h))
     }
 }
@@ -741,10 +800,14 @@ priv fn poll_streams(mut cursors: Cursors, mut sockets: Vec<Socket>, limits: Soc
             continue
         }
         let out: Vec<Polled> = []
-        let next = match try PubSub.poll(stream, cursor, mut out) {
-            .Ok(n) => n,
+        let topic = channel_topic(stream)
+        let next = match try PubSub.poll(topic, cursor, mut out) {
+            .Ok(n) => {
+                warn_recovered(mut cursors, "poll", topic)
+                n
+            },
             .Err(_) => {
-                warn_failure("poll", stream)
+                warn_failure(mut cursors, "poll", topic)
                 cursor
             },
         }
@@ -800,8 +863,8 @@ priv fn fan_out_cost(sockets: Vec<Socket>, stream: str, payload: [u8]) -> u64 {
 }
 
 /// Queues `payload` (a broadcast on `stream`) to every subscription following `stream`, when it is
-/// a JSON object whose frame fits 64 KiB; anything else on the stream (a Turbo Stream for the
-/// event streams, say) is not for sockets and is skipped.
+/// a JSON object whose frame fits 64 KiB; anything else on the stream's topic (written there by
+/// a raw `PubSub.publish`) is not for sockets and is skipped.
 priv fn fan_out(mut sockets: Vec<Socket>, stream: str, payload: [u8], limits: SocketLimits) {
     let .Ok(data) = try std.text.from_utf8_slice(payload) else { return }
     if !is_json_object(data) { return }

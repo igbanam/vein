@@ -1,0 +1,805 @@
+namespace vein.gen
+
+// The files every mailbox of an app shares, written by the first `vein generate mailbox`
+// (`mailbox_plan`): `app/mailboxes.blood` and `app/mailboxes_tests.blood`.
+
+/// `app/mailboxes.blood`, with `__APP__` and `__MAIL_TASK_BODY__` (`mail_task_body`) to fill.
+priv const MAILBOXES_TEXT: str = r#"// Inbound mail (design 9.11), written by the first `vein generate mailbox`: the relay's process
+// root (`MailRelay`), the settings it reads, the routing table each `vein generate mailbox` adds
+// an arm to, and the worker's side (`Mailboxes`): routing each message, and the nightly sweep.
+namespace __APP__
+
+/// The id of the relay's route (`vein.mailbox.RELAY_PATH`) on the root router.
+priv const RELAY_ROUTE: u32 = 0x3A11
+
+/// The most message bodies the process takes in at once. A body is held in memory while it is
+/// taken in, so each costs about three times `mailbox.max_bytes` at its peak (the body read, the
+/// copy `accept_then` makes and the store's write): about 150 MiB for the two at the default
+/// 25 MiB, about 600 MiB at the 100 MiB cap. One more is answered 503 with `Retry-After: 1`
+/// before its body is read.
+priv const MOST_RELAYS_AT_ONCE: u64 = 2
+
+/// How long a message body keeps its slot at most, in nanoseconds: twice the time the server
+/// gives a whole request to arrive (`http.Config.idle_ms` of the server settings `vein.web.serve`
+/// binds with, 60 seconds; so two minutes), as the upload slot is. The server tells the root
+/// nothing of a request that fails mid-body, so a slot held longer is taken back by the next
+/// message.
+priv fn relay_slot_ns() -> u64 {
+    http.ServerConfig {}.config.idle_ms.saturating_mul(2_000_000)
+}
+
+/// The largest `mailbox.max_bytes` read: what `vein.storage.store` takes (100 MiB). It is also
+/// the relay route's own body cap, which the server enforces before `MailRelay.check_head` runs:
+/// a public constant, so a caller without the password learns nothing from it, while the
+/// configured `mailbox.max_bytes` is judged only after the password (ruling L-relay-cap).
+priv const MOST_MAIL_BYTES: u64 = 104_857_600
+
+/// The longest `mailbox.retention_days` read: ten years.
+priv const MOST_RETENTION_DAYS: u64 = 3_650
+
+/// How old a message still `pending` must be before the nightly sweep counts it as stuck: an
+/// hour, in nanoseconds.
+priv const STUCK_NS: i64 = 3_600_000_000_000
+
+/// The relay's settings: the password a relay sends (`mailbox.ingress_password`, kept in the
+/// credentials; empty refuses every message), the largest message taken in (`mailbox.max_bytes`,
+/// 25 MiB unless set, at most 100 MiB) and how long a settled message is kept
+/// (`mailbox.retention_days`, 30 unless set, at most 3,650). A setting that is set and is not a
+/// whole number is read as its default; `MailRelay` and `Mailboxes.Live` each write one `Warn`
+/// record naming its key when they start (`mailbox_settings_checked`).
+pub fn mailbox_config() -> vein.mailbox.Config needs { vein.Secrets } {
+    let config = vein.mailbox.Config {}
+    match vein.Secrets.get("mailbox.ingress_password") {
+        .Some(password) => config.ingress_password = password,
+        .None => {},
+    }
+    let most = std.num.min(std.num.max(number_setting("mailbox.max_bytes", config.max_bytes), 1), MOST_MAIL_BYTES)
+    config.max_bytes = most
+    config.limits.max_bytes = most
+    let days = std.num.min(number_setting("mailbox.retention_days", 30), MOST_RETENTION_DAYS)
+    config.retention = std.time.seconds(days.to_i64() * 86_400)
+    config
+}
+
+/// The whole number at the setting `key`, or `default` when it is unset or not one.
+priv fn number_setting(key: str, default: u64) -> u64 needs { vein.Secrets } {
+    let .Some(text) = vein.Secrets.get(key) else { return default }
+    (try std.num.parse_u64(text.expose().trim())).ok() ?? default
+}
+
+/// The number settings the relay reads.
+priv const NUMBER_SETTINGS: [str; 2] = ["mailbox.max_bytes", "mailbox.retention_days"]
+
+/// Writes one `Warn` record for each number setting that is set and is not a whole number,
+/// naming its key (never its value), and answers how many there were: such a setting is read as
+/// its default, which would otherwise go unseen (ruling L-setting-typo).
+priv fn mailbox_settings_checked() -> u64 needs { vein.Secrets, std.Log } {
+    let bad: u64 = 0
+    for key in NUMBER_SETTINGS {
+        let .Some(text) = vein.Secrets.get(key) else { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(text.expose().trim())
+        if parsed is .None {
+            std.Log.log(.Warn, "__APP__.mailbox", "setting is not a whole number, so its default is used", [.Str("op", "settings"), .Str("key", key)])
+            bad += 1
+        }
+    }
+    bad
+}
+
+/// The relay's process root (ruling L-relay-root): wraps `Site.Root` and answers
+/// `POST vein.mailbox.RELAY_PATH`, where a relay delivers each message it receives, with no
+/// session and no CSRF token. Every other request, head, upgrade, send and close goes to the
+/// root it wraps, unchanged. `config` is the site's web settings (the host check and HTTPS).
+///
+/// The app cannot see the address a request came from, so it cannot let "the same machine" in as
+/// such (ruling L-relay-http). With `web.force_tls` on, a relay request that did not arrive as
+/// HTTPS is refused 403, also from the same machine; with it off, plain HTTP is taken in. Point
+/// the relay at an `https://` address, and use plain HTTP only when the relay runs on the same
+/// host. Let only the relay reach this path: every refused request writes one `Warn` line.
+///
+/// Before the body is read (`check_head`), in this order: the host check, where an HTTPS
+/// redirect is answered 403 instead; the password (401, logged as `op=refused`; two
+/// `Authorization` headers are refused); a `Content-Length` (411 without one) of at most
+/// `mailbox.max_bytes` (413); the type `message/rfc822` (415); a free slot (503 with
+/// `Retry-After: 1` while two bodies are being taken in). Then the message is stored with its
+/// routing job (`Jobs.Inbound`) in one transaction: 204, also for a message stored before (no
+/// second job). A message whose header block does not parse is 422; a store or database failure
+/// 500, which a relay retries. No reply carries anything of the message. Every relay reply is
+/// finished by `vein.web.finish_early`: the security headers and one `vein.web.request` record
+/// (method, path, status, request id, and the query string filtered by `web.filter_parameters`;
+/// never a header, so not the `Authorization`, and nothing of the message's body).
+pub layer MailRelay(config: vein.web.Config): http.Exchange
+    needs { http.Exchange, vein.Secrets, sql.Db, vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.sys.Random, std.Log }
+{
+    /// The message bodies being taken in: each one's request id and when it began.
+    let taking: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> = std.sync.Shared.new_mutex([])
+    /// The settings are checked once, when the relay starts.
+    let bad_settings: u64 = mailbox_settings_checked()
+
+    /// The wrapped root's routes, then the relay's, its body read whole. The route's own cap is
+    /// `MOST_MAIL_BYTES`, which the server enforces before `check_head` (a second line, and a
+    /// public number); `check_head` then lets a body in only with a `Content-Length` of at most
+    /// `mailbox.max_bytes`, after the password, and the server reads no more than that.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Post, vein.mailbox.RELAY_PATH, RELAY_ROUTE, http.RoutePolicy { max_body: .Some(MOST_MAIL_BYTES), body_plan: .Buffer { max_bytes: .Some(MOST_MAIL_BYTES) } })?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id != RELAY_ROUTE { return http.Exchange.check_head(meta, req) }
+        if relay_refusal(req, config, mailbox_config()) is .Some(refused) { return .Reply(vein.web.finish_early(req, refused, config)) }
+        let took = taking.with_mutex { mut held => took_relay_slot(mut held, meta) }
+        if !took { return .Reply(vein.web.finish_early(req, http.Response.status(503).with_header("Retry-After", "1"), config)) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != RELAY_ROUTE { return http.Exchange.handle(meta, mut req, body) }
+        let reply = take_mail(req, config, mailbox_config())
+        taking.with_mutex { mut held => gave_back_relay_slot(mut held, meta) }
+        http.Outcome.Reply(vein.web.finish_early(req, reply, config))
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        http.Exchange.on_upgrade(meta, flight, move detached)
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pull(meta, flight, mut out)
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)
+    }
+
+    /// A relay reply gives its slot back; every head gets the root's security headers.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        taking.with_mutex { mut held => gave_back_relay_slot(mut held, meta) }
+        http.Exchange.on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        taking.with_mutex { mut held => gave_back_relay_slot(mut held, meta) }
+        http.Exchange.on_close(meta, reason)
+    }
+}
+
+/// Why the relay request `req` is refused before its body is read, in the order `MailRelay`
+/// judges; `.None` when it may go on. Nothing about its size or type is told to a caller
+/// without the password.
+priv fn relay_refusal(req: http.Request, web: vein.web.Config, mail: vein.mailbox.Config) -> Option<http.Response> needs { std.Log } {
+    // The host check, and no redirect: a relay that follows one would send the password again.
+    if vein.web.guard(req, web) is .Some(_) { return .Some(http.Response.status(403)) }
+    if authorization_lines(req) != 1 || !vein.mailbox.authorized(req.header("Authorization"), mail) {
+        vein.mailbox.note_refused()
+        return .Some(vein.mailbox.refusal(.Unauthorized))
+    }
+    if req.header("Content-Length") is .None || req.head.chunked { return .Some(http.Response.status(411)) }
+    if req.head.content_length > mail.max_bytes { return .Some(vein.mailbox.refusal(.TooLarge)) }
+    if !is_message(req.header("Content-Type")) { return .Some(http.Response.status(415)) }
+    .None
+}
+
+/// Takes the message `req` carries in: judged again as before its body, its body at most
+/// `mail.max_bytes`, then stored with its routing job in one transaction (`accept_then`).
+priv fn take_mail(req: http.Request, web: vein.web.Config, mail: vein.mailbox.Config) -> http.Response
+    needs { sql.Db, vein.storage.Blobs, vein.crypto.Keys, std.sys.Clock, std.Log }
+{
+    if relay_refusal(req, web, mail) is .Some(refused) { return refused }
+    let raw = req.body_bytes()
+    if raw.len() > mail.max_bytes { return vein.mailbox.refusal(.TooLarge) }
+    // A message delivered again is `Known`: 204, and `then` does not run, so no second job.
+    let _ = vein.mailbox.accept_then(raw, mail) { tx, inbound => enqueue_inbound(tx, inbound.id)? } catch {
+        e => return vein.mailbox.refusal(e),
+    }
+    http.Response.status(204)
+}
+
+/// Enqueues `Jobs.Inbound` for the message `id` in the transaction `tx` that stores it, so the
+/// message and its job are kept together or not at all. It uses the queue in the app's database;
+/// when the queue has a database of its own (`queue.database`), write `vein.job.Queue.Outbox`
+/// here instead and run `__APP__ jobs relay`.
+priv fn enqueue_inbound(tx: u64, id: i64) needs { sql.Db, std.Log } fails { vein.mailbox.Error } {
+    let queued = provide { sql.InTx(tx), vein.job.Queue.Db } { try vein.job.enqueue(Jobs.Inbound { id }) }
+    match queued {
+        .Ok(_) => {},
+        .Err(vein.job.Error.Database(e)) => fail vein.mailbox.Error.Database(e),
+        .Err(_) => fail vein.mailbox.Error.Database(sql.Error.Internal),
+    }
+}
+
+/// How many `Authorization` header lines `req` carries, counting to two.
+priv fn authorization_lines(req: http.Request) -> u64 {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64().saturating_add(lines.len.to_u64())
+    if end > rx.len() || end > 0xFFFF_FFFF { return 0 }
+    let .Ok(first) = try http.header_in(rx, lines, "Authorization") else { return 0 }
+    let after = first.off.to_u64().saturating_add(first.len.to_u64())
+    if after > end { return 1 }
+    let next = http.line_end_of(rx, after, end).saturating_add(2)
+    if next >= end { return 1 }
+    let rest = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
+    if (try http.header_in(rx, rest, "Authorization")) is .Ok(_) { 2 } else { 1 }
+}
+
+/// Whether `content_type` names `message/rfc822` (its parameters aside, in any letter case).
+priv fn is_message(content_type: Option<str>) -> bool {
+    let .Some(text) = content_type else { return false }
+    let media = (text.split(";").get_cloned(0) ?? "").trim()
+    std.text.lower(media) == "message/rfc822"
+}
+
+/// Takes a slot in `held` for the message `meta`: every slot older than `relay_slot_ns()` is
+/// dropped first, then `false` when `MOST_RELAYS_AT_ONCE` remain.
+priv fn took_relay_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) -> bool {
+    let most = relay_slot_ns()
+    held.retain { slot => meta.start_ns.saturating_sub(slot.1) < most }
+    if held.len() >= MOST_RELAYS_AT_ONCE { return false }
+    held.push((meta.request_id, meta.start_ns))
+    true
+}
+
+/// Gives back the slot in `held` of the message `meta`, if it holds one.
+priv fn gave_back_relay_slot(mut held: Vec<(u64, u64)>, meta: http.RequestMeta) {
+    if meta.route_id != RELAY_ROUTE { return }
+    held.retain { slot => slot.0 != meta.request_id }
+}
+
+/// Hands a message to the first mailbox one of whose patterns its routing recipients match:
+/// `vein generate mailbox` adds an arm at `// vein:mailbox-arms`, in the order generated. The
+/// recipients are the relay's envelope recipient when it names one, else the message's own `To`
+/// and `Cc` (`vein.mailbox.routing_recipients`); every address and the sender are the sender's
+/// text, never a credential. A pattern is written `*@example.com` or `*@*.example.com`, never
+/// `*example.com` (which `vein generate mailbox` refuses). No mailbox: `Unrouted`.
+pub fn route_mail(inbound: vein.mailbox.Inbound, entity: vein.mime.Entity)
+    needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log }
+    fails { vein.job.Error, vein.mailbox.Error }
+{
+    // vein:mailbox-arms
+    fail .Unrouted
+}
+
+/// The worker's side of inbound mail: `jobs work` runs `Jobs.Inbound` and `Jobs.MailboxSweep`
+/// through it.
+pub service Mailboxes {
+    /// Routes the message `id` to its mailbox and settles it.
+    fn deliver(id: i64) fails { vein.job.Error }
+    /// Settles as failed the messages nobody processed within `mailbox.retention_days`, deletes
+    /// the settled messages past it, and logs how many, and how many have waited more than an
+    /// hour (`sweep_mail`). It fails only when the app's database cannot be opened.
+    fn sweep() fails { vein.job.Error }
+}
+
+__MAILBOX_LAYER__
+__MAIL_TASK_BODY__}
+
+/// Runs `task` on the database and the store provided.
+priv fn mail_task(task: MailTask, mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } fails { vein.job.Error } {
+    match task {
+        .Deliver { id } => deliver_inbound(id, mail)?,
+        .Sweep => sweep_mail(mail),
+    }
+}
+
+/// Routes the message `id` and settles it: a message already delivered (a retried job) is left
+/// alone; one whose bytes do not parse is settled `failed`; one no mailbox takes, `unrouted`;
+/// otherwise its mailbox receives it and it is settled `delivered`. A job retried after the
+/// mailbox ran but before the message was settled hands it to the mailbox again: a mailbox must
+/// be idempotent. A failure of the mailbox, the store or the database fails the job, which the
+/// worker retries.
+pub fn deliver_inbound(id: i64, mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } fails { vein.job.Error } {
+    let inbound = vein.mailbox.load(id) catch {
+        vein.mailbox.Error.NotFound => return,
+        e => fail mail_failure(e),
+    }
+    if inbound.state == .Delivered { return }
+    let entity = match try inbound.entity(mail) {
+        .Ok(parsed) => parsed,
+        .Err(.Malformed(_)) => return settled(id, .Failed)?,
+        .Err(e) => fail mail_failure(e),
+    }
+    route_mail(inbound, entity) catch {
+        vein.mailbox.Error.Unrouted => return settled(id, .Unrouted)?,
+        vein.mailbox.Error.Database(e) => fail vein.job.Error.Database(e),
+        vein.mailbox.Error.Malformed(_) | vein.mailbox.Error.Storage(_) | vein.mailbox.Error.Unauthorized | vein.mailbox.Error.TooLarge | vein.mailbox.Error.NotFound => fail vein.job.Error.Failed { message: "a mailbox could not read the message" },
+        _ => ?,
+    }
+    settled(id, .Delivered)?
+}
+
+/// Settles the message `id` as `state` and logs it (`op`, the row's `id` and the state; nothing
+/// of the message).
+priv fn settled(id: i64, state: vein.mailbox.State) needs { sql.Db, std.sys.Clock, std.Log } fails { vein.job.Error } {
+    let _ = vein.mailbox.settle(id, state) catch { e => fail mail_failure(e) }
+    let shown = match state {
+        .Pending => "pending",
+        .Delivered => "delivered",
+        .Unrouted => "unrouted",
+        .Failed => "failed",
+    }
+    std.Log.log(.Info, "__APP__.mailbox", "settled", [.Str("op", "settle"), .Int("id", id), .Str("state", shown)])
+}
+
+/// The nightly clean-up of inbound mail, outside any transaction. First the messages still
+/// `pending` past their retention (their job died) are settled `failed` (`expire_pending`, ruling
+/// L-pending-age), then the settled messages past their retention are deleted with their bytes
+/// (`sweep`: each message's row goes in a transaction of its own, before its bytes; one
+/// transaction around the sweep would bring back rows whose bytes are gone when it fails part
+/// way). Each step is logged with its count: `expired`, then `swept` with how many have waited
+/// `pending` for more than an hour (`pending`; at `Warn` when any has: its job is failing, see
+/// `__APP__ jobs failed`). A step that fails is logged at `Warn` with its kind and does not stop
+/// the next. It never fails: the next night is the retry (a purge may hold the database's write
+/// lock, so it is never tried again at once).
+pub fn sweep_mail(mail: vein.mailbox.Config) needs { sql.Db, vein.storage.Blobs, std.sys.Clock, std.Log } {
+    match try vein.mailbox.expire_pending(mail) {
+        .Ok(n) => std.Log.log(.Info, "__APP__.mailbox", "expired", [.Str("op", "expire_pending"), .Uint("count", n)]),
+        .Err(e) => std.Log.log(.Warn, "__APP__.mailbox", "the unprocessed messages could not be settled", [.Str("op", "expire_pending"), .Str("error", mail_failure_kind(e))]),
+    }
+    match try vein.mailbox.sweep(mail) {
+        .Ok(swept) => {
+            let stuck: u64 = match try stuck_messages() {
+                .Ok(n) => n,
+                .Err(_) => {
+                    std.Log.log(.Warn, "__APP__.mailbox", "the messages pending could not be counted", [.Str("op", "pending"), .Str("error", "database")])
+                    0
+                },
+            }
+            let level: std.log.Level = if stuck > 0 { .Warn } else { .Info }
+            std.Log.log(level, "__APP__.mailbox", "swept", [.Str("op", "sweep"), .Uint("count", swept), .Uint("pending", stuck)])
+        },
+        .Err(e) => std.Log.log(.Warn, "__APP__.mailbox", "the sweep of settled messages stopped", [.Str("op", "sweep"), .Str("error", mail_failure_kind(e))]),
+    }
+}
+
+/// The kind of a mail failure, for the log: never anything of a message.
+priv fn mail_failure_kind(e: vein.mailbox.Error) -> str {
+    match e {
+        .Malformed(_) => "malformed",
+        .Storage(_) => "storage",
+        .Database(_) => "database",
+        .Unrouted => "unrouted",
+        .Unauthorized => "unauthorized",
+        .TooLarge => "too_large",
+        .NotFound => "not_found",
+    }
+}
+
+/// How many messages a row counts.
+@derive(sql.Row, Copy)
+priv struct Waiting {
+    priv waiting: i64
+}
+
+/// How many messages have been `pending` for more than an hour.
+priv fn stuck_messages() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let before = std.i64.saturating_sub(std.sys.Clock.wall().ns, STUCK_NS)
+    let n = sql"SELECT COUNT(*) AS waiting FROM vein_inbound_messages WHERE state = 'pending' AND received_at < $before".query_one<Waiting>()?.waiting
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+/// `e` as the job's failure: the database's is `Database`, the rest name no detail of the message.
+priv fn mail_failure(move e: vein.mailbox.Error) -> vein.job.Error {
+    match e {
+        .Database(d) => .Database(d),
+        _ => .Failed { message: "the message could not be read or settled" },
+    }
+}
+"#
+
+/// The layers a relay test provides that differ between tests (`relay_provide`).
+priv struct RelayLayers {
+    /// `Fixed` or `Test`.
+    clock: str = "Fixed"
+    log: str = "std.Log.Null"
+    /// After `Keys.Fixed`: empty, or `, RelayKeys`.
+    keys: str = ""
+    /// After `Blobs.Memory`: empty, or `, SweepBlobs`.
+    blobs: str = ""
+    /// The relay's settings, as `vein.Secrets.Memory` takes them.
+    secrets: str = "relay_settings()"
+    /// The web settings.
+    config: str = "test_config()"
+}
+
+/// The `provide` a relay test opens with, with `layers`.
+priv fn relay_provide(layers: RelayLayers) -> str {
+    let clock = layers.clock.clone()
+    let log = layers.log.clone()
+    let keys = layers.keys.clone()
+    let blobs = layers.blobs.clone()
+    let secrets = layers.secrets.clone()
+    let config = layers.config.clone()
+    let out = "    provide {\n"
+    out.push("        std.sys.Clock.$clock, std.sys.Random.Fixed, std.sys.MemFs(), $log,\n")
+    out.push("        vein.crypto.Keys.Fixed$keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),\n")
+    out.push("        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,\n")
+    out.push("        vein.storage.Blobs.Memory$blobs, vein.storage.Previewer.None, vein.storage.Files.Live,\n")
+    out.push("        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),\n")
+    out.push("        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory($secrets),\n")
+    out.push("        Site.Web($config), Site.Root($config), MailRelay($config),\n")
+    out.push("    } {\n")
+    out
+}
+
+/// The usual `provide` of a relay test.
+priv fn usual_relay_provide() -> str {
+    relay_provide(RelayLayers {})
+}
+
+/// One test of `app/mailboxes_tests.blood`: `name`, the lines it opens with (any lines before its
+/// `provide`, then the `provide`) and `body` (the lines inside it, indented eight spaces).
+priv fn relay_test(name: str, opening: str, body: str) -> str {
+    "test \"$name\" {\n$opening$body    }\n}\n\n"
+}
+
+/// `app/mailboxes_tests.blood`: the relay through both roots, in memory with no port, then the
+/// worker's side (ruling L-relay-root; the ten requirements of the generated relay).
+priv fn mailboxes_tests_text(app: str) -> str {
+    let usual = usual_relay_provide()
+    let forced = relay_provide(RelayLayers { config: "c" })
+    let force_tls = "    let c = test_config()\n    c.force_tls = true\n"
+    let out = with_app_name(RELAY_TESTS_HEAD_TEXT, app)
+    out.push(relay_test("a relay message with the password and no csrf token is stored", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
+    out.push(relay_test("a stored message is answered with no body", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).body.is_empty()\n"))
+    out.push(relay_test("a stored message is queued for routing once", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        assert queued_messages()?.len() == 1\n"))
+    let drawn = relay_provide(RelayLayers { keys: ", RelayKeys" })
+    out.push(relay_test("a message delivered three times is answered 204 each time", drawn, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n"))
+    let thrice = "        ready()?\n        let server = http.TestServer.new()?\n        for _ in 0..3 {\n            let _ = server.call(relay_post(RELAY_MESSAGE))\n        }\n"
+    out.push(relay_test("a message delivered three times is queued for routing once", drawn, "${thrice}        assert queued_messages()?.len() == 1\n"))
+    out.push(relay_test("a message delivered three times is stored once", drawn, "${thrice}        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.len() == 1\n"))
+    out.push(relay_test("a relay request with a session cookie and no password is refused", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let cookie = header_value(server.get(\"/\"), \"Set-Cookie\").split(\";\").get_cloned(0) ?? \"\"\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Cookie\", cookie).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n"))
+    out.push(relay_test("a refused password is asked for again with the basic challenge", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert header_value(server.call(req), \"WWW-Authenticate\") == \"Basic realm=\\\"vein.mailbox\\\"\"\n"))
+    let logged = relay_provide(RelayLayers { log: "RelayLog" })
+    out.push(relay_test("a refused password is logged as one warning naming nothing but the refusal", logged, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        let _ = head_status(lines)?\n        let mailbox_lines: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.mailbox \")]\n        assert mailbox_lines == [\"Level.Warn vein.mailbox relay refused op=refused\"]\n"))
+    out.push(relay_test("a refused relay request writes one request record and never its authorization", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").body_text(RELAY_MESSAGE)\n        assert server.call(req).status == 401\n        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.web.request \")]\n        assert records.len() == 1\n        assert (records.get_cloned(0) ?? \"\").contains(\"method=POST path=/vein/mailbox/relay status=401\")\n        assert !RelayLines.lines().any { l => l.contains(\"Basic\") || l.contains(\"wrong\") }\n"))
+    out.push(relay_test("a message taken in writes one request record with its 204", logged, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 204\n        let records: Vec<str> = [l.clone() for l in RelayLines.lines() if l.contains(\" vein.web.request \")]\n        assert records.len() == 1\n        assert (records.get_cloned(0) ?? \"\").contains(\"method=POST path=/vein/mailbox/relay status=204\")\n"))
+    out.push(relay_test("no log line of a message taken in and routed names its id, its addresses, its subject or the password", logged, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        let named = RelayLines.lines().any { l => l.contains(\"relay-test@example.com\") || l.contains(\"ada@example.com\") || l.contains(\"Hello\") || l.contains(RELAY_PASSWORD) }\n        assert !named\n"))
+    out.push(relay_test("a password one byte short is refused", usual, "        ready()?\n        let short = std.text.get_view(RELAY_PASSWORD, 0, RELAY_PASSWORD.len() - 1) ?? \"\"\n        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(short)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push(relay_test("no relay message is taken while the password is unset", relay_provide(RelayLayers { secrets: "[]" }), "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 401\n"))
+    out.push(relay_test("a relay request with two authorization headers is refused", usual, "        let lines = \"$${relay_lines(0)}Authorization: $${relay_basic(RELAY_PASSWORD)}\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push("// Before the body: the host, the password, the length, the type, a slot, in that order.\n\n")
+    out.push(relay_test("a wrong password with a length over the limit is refused as a wrong password", usual, "        let server = http.TestServer.new()?\n        // The head announces 26 MiB; only five bytes follow. The answer comes from the head.\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"27262976\").body_text(\"short\")\n        assert server.call(req).status == 401\n"))
+    out.push(relay_test("a wrong password with another type is refused as a wrong password", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(\"wrong\")}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 401\n"))
+    out.push(relay_test("a relay request with no length is refused with 411", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\n\"\n        assert head_status(lines)? == 411\n"))
+    out.push(relay_test("a chunked relay request is refused with 411", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Transfer-Encoding\", \"chunked\").body_text(\"5\\r\\nhello\\r\\n0\\r\\n\\r\\n\")\n        assert server.call(req).status == 411\n"))
+    out.push(relay_test("a relay request announcing more than the limit is refused with 413 before its body", usual, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"26214401\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
+    out.push(relay_test("a relay request of another type is refused with 415", usual, "        let lines = \"Host: localhost\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: text/plain\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 415\n"))
+    out.push("test \"the message type is read with its parameters and in any letter case\" {\n    assert is_message(.Some(\"Message/RFC822; charset=utf-8\"))\n}\n\n")
+    out.push(relay_test("a relay request for a host that is not listed is refused", usual, "        let lines = \"Host: evil.example\\r\\nAuthorization: $${relay_basic(RELAY_PASSWORD)}\\r\\nContent-Type: message/rfc822\\r\\nContent-Length: 0\\r\\n\"\n        assert head_status(lines)? == 403\n"))
+    out.push(relay_test("a relay request over plain http is refused, not redirected, when tls is forced", "$force_tls$forced", "        assert head_status(relay_lines(0))? == 403\n"))
+    out.push(relay_test("a refused relay request over plain http names no place to go", "$force_tls$forced", "        let server = http.TestServer.new()?\n        assert !has_header(server.call(relay_post(RELAY_MESSAGE)), \"Location\")\n"))
+    out.push(relay_test("a relay answer carries the root's security headers", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert header_value(server.call(relay_post(RELAY_MESSAGE)), \"X-Content-Type-Options\") == \"nosniff\"\n"))
+    out.push(relay_test("a message whose header block does not parse is refused with 422", usual, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(\"this is no header\\r\\n\\r\\nbody\\r\\n\")).status == 422\n"))
+    out.push("// At most two message bodies are taken in at once; a slot is given back when the message is\n// answered, sent or closed, or taken back once it is two minutes old.\n\n")
+    out.push(relay_test("two messages at once go on past the head", usual, "        let went: u64 = 0\n        for id in 1..3 {\n            if relay_verdict(id, 1_000)? is .Proceed { went += 1 }\n        }\n        assert went == 2\n"))
+    let two = "        for id in 1..3 {\n            let _ = relay_verdict(id, 1_000)?\n        }\n"
+    out.push(relay_test("a third message at once is answered 503 before its body", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.status == 503\n"))
+    out.push(relay_test("a third message at once is asked to come back in a second", usual, "${two}        assert relay_verdict(3, 1_000)? is .Reply(r) && r.header(\"Retry-After\") == .Some(\"1\")\n"))
+    out.push(relay_test("a message's slot is given back when it is answered", usual, "        ready()?\n${two}        let .Some(req) = relay_request(relay_lines(RELAY_MESSAGE.len()), RELAY_MESSAGE) else { assert false; return }\n        let _ = http.Exchange.handle(relay_meta(1, 1_000)?.0, mut req, .Buffered)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message's slot is given back when its reply is sent", usual, "${two}        let head = http.ResponseHead { status: 413 }\n        http.Exchange.on_send(relay_meta(1, 1_000)?.0, mut head)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message's slot is given back when its connection closes", usual, "${two}        http.Exchange.on_close(relay_meta(1, 1_000)?.0, .PeerClosed)\n        assert relay_verdict(3, 1_000)? is .Proceed\n"))
+    out.push(relay_test("a message slot held for two minutes is taken back by the next message", usual, "${two}        assert relay_verdict(3, 1_000 + 120_000_000_000)? is .Proceed\n"))
+    out.push(relay_test("a message slot is held for twice the server's idle time", usual, "        assert relay_slot_ns() == http.ServerConfig {}.config.idle_ms * 2_000_000\n"))
+    let small = relay_provide(RelayLayers { secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"1000\")]" })
+    out.push(relay_test("a relay head announcing more than a smaller limit is refused with 413", small, "        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(RELAY_PASSWORD)).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"1001\").body_text(\"short\")\n        assert server.call(req).status == 413\n"))
+    out.push(relay_test("a relay head announcing the limit goes on past the head", small, "        ready()?\n        let server = http.TestServer.new()?\n        // Taken in whole: a body of a thousand `a`s is no header block, so it is refused with 422.\n        assert server.call(relay_post(\"a\".repeat(1000))).status == 422\n"))
+    let tiny = relay_provide(RelayLayers { secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.max_bytes\", \"10\")]" })
+    out.push(relay_test("a whole message over a ten-byte limit is refused with 413 by check_head", tiny, "        ready()?\n        let server = http.TestServer.new()?\n        assert server.call(relay_post(RELAY_MESSAGE)).status == 413\n"))
+    out.push(relay_test("a head announcing more than 100 MiB without the password gets the server's 413 and stores nothing", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let req = http.TestReq.post(vein.mailbox.RELAY_PATH).header(\"Authorization\", relay_basic(\"wrong\")).header(\"Content-Type\", \"message/rfc822\").header(\"Content-Length\", \"104857601\").body_text(\"short\")\n        assert server.call(req).status == 413\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    let mistyped = relay_provide(RelayLayers { log: "RelayLog", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"3O\")]" })
+    out.push(relay_test("a mailbox setting that is not a whole number is named in one warning when the relay starts", mistyped, "        assert RelayLines.lines() == [\"Level.Warn $app.mailbox setting is not a whole number, so its default is used op=settings key=mailbox.retention_days\"]\n"))
+    out.push(with_app_name(RELAY_TESTS_SETTINGS_TEXT, app))
+    out.push(relay_test("the root's own answers are what the root answers", usual, "        ready()?\n        assert root_answers()? == [404, 403, 404, 200]\n"))
+    out.push("// The worker's side.\n\n")
+    let routed = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let ids = queued_messages()?\n        for id in ids { deliver_inbound(id, mailbox_config())? }\n"
+    out.push(relay_test("a message whose envelope names no address settles unrouted", usual, "${routed}        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Unrouted\n"))
+    out.push("/// A message's row id.\n@derive(sql.Row, Copy)\npriv struct MessageId {\n    priv id: i64\n}\n\n")
+    let ticking = relay_provide(RelayLayers { clock: "Test" })
+    out.push(relay_test("a message pending for more than an hour is counted as stuck", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_601))\n        assert stuck_messages()? == 1\n"))
+    out.push(relay_test("a message pending for less than an hour is not counted as stuck", ticking, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        std.sys.Clock.Test.advance(std.time.seconds(3_599))\n        assert stuck_messages()? == 0\n"))
+    out.push(relay_test("a message whose body does not parse settles failed", usual, "        ready()?\n        let server = http.TestServer.new()?\n        let broken = \"From: ada@example.com\\r\\nMessage-ID: <broken@example.com>\\r\\nContent-Type: multipart/mixed; boundary=b\\r\\n\\r\\n--b\\r\\nContent-Type: text/plain\\r\\n\\r\\nno end\\r\\n\"\n        let _ = server.call(relay_post(broken))\n        let ids = queued_messages()?\n        for id in ids { deliver_inbound(id, mailbox_config())? }\n        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
+    let retained = relay_provide(RelayLayers { clock: "Test", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep deletes settled messages past their retention", retained, "${routed}        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    let unprocessed = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let ids = queued_messages()?\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n"
+    out.push(relay_test("a message nobody processed is settled failed by the nightly sweep past its retention", retained, "${unprocessed}        assert vein.mailbox.load(ids.get_cloned(0) ?? 0)?.state == .Failed\n"))
+    let retained_logged = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep logs how many unprocessed messages it settled failed", retained_logged, "${unprocessed.replace("let ids = queued_messages()?", "let _ = queued_messages()?")}        assert RelayLines.lines().contains(\"Level.Info $app.mailbox expired op=expire_pending count=1\")\n"))
+    out.push("// Each step of the nightly sweep is caught on its own: settling the unprocessed messages is an\n// update, which this database refuses (a trigger), and the settled message is still deleted.\n\n")
+    let two = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", keys: ", RelayKeys", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    out.push(relay_test("the nightly sweep deletes settled messages when settling the unprocessed ones fails", two, "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        let ids = queued_messages()?\n        deliver_inbound(ids.get_cloned(0) ?? 0, mailbox_config())?\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        let _ = sql\"CREATE TRIGGER no_settling BEFORE UPDATE ON vein_inbound_messages BEGIN SELECT RAISE(ABORT, 'refused'); END\".exec()?\n        sweep_mail(mailbox_config())\n        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.len() == 1\n"))
+    out.push("// The sweep runs outside a transaction: each message's row goes in its own, before its bytes,\n// so a sweep that fails part way keeps what it deleted (one transaction around it would bring\n// back rows whose bytes are gone). It is logged, and the job does not fail: the next night is the\n// retry.\n\n")
+    let failing = relay_provide(RelayLayers { clock: "Test", log: "RelayLog", keys: ", RelayKeys", blobs: ", SweepBlobs", secrets: "[(\"mailbox.ingress_password\", RELAY_PASSWORD), (\"mailbox.retention_days\", \"1\")]" })
+    let fails_part_way = "        ready()?\n        let server = http.TestServer.new()?\n        let _ = server.call(relay_post(RELAY_MESSAGE))\n        let _ = server.call(relay_post(RELAY_MESSAGE.replace(\"relay-test@\", \"relay-test-2@\")))\n        for id in queued_messages()? { deliver_inbound(id, mailbox_config())? }\n        std.sys.Clock.Test.advance(std.time.seconds(86_401))\n        sweep_mail(mailbox_config())\n"
+    out.push(relay_test("a sweep that fails part way keeps the messages it deleted before", failing, "${fails_part_way}        assert sql\"SELECT id FROM vein_inbound_messages\".query_as<MessageId>()?.is_empty()\n"))
+    out.push(relay_test("a sweep that fails part way is logged as a warning with its kind", failing, "${fails_part_way}        assert RelayLines.lines().contains(\"Level.Warn $app.mailbox the sweep of settled messages stopped op=sweep error=storage\")\n"))
+    out
+}
+
+/// The head of `app/mailboxes_tests.blood`: what its tests share.
+priv const RELAY_TESTS_HEAD_TEXT: str = r#"namespace __APP__
+
+// Inbound mail under test, written by the first `vein generate mailbox`: the relay's process root
+// (`MailRelay`) in front of `Site.Root`, driven in memory with no port, then the worker's side.
+// Each test provides what `app/test_layers.blood` lists, the cable's services, the relay's
+// settings and both roots, the relay last.
+
+/// The relay's password in these tests.
+priv const RELAY_PASSWORD: str = "a-long-random-relay-password-for-tests"
+
+/// A message as a relay delivers it. `X-Original-To` names no address, so no mailbox takes it.
+priv const RELAY_MESSAGE: str = "From: ada@example.com\r\nX-Original-To: (none)\r\nMessage-ID: <relay-test@example.com>\r\nSubject: Hello\r\n\r\nHello.\r\n"
+
+/// The settings the relay reads in these tests: the password, and the defaults for the rest.
+priv fn relay_settings() -> Vec<(str, str)> {
+    [("mailbox.ingress_password", RELAY_PASSWORD)]
+}
+
+/// The `Authorization` value a relay sends with `password`.
+priv fn relay_basic(password: str) -> str {
+    "Basic ${std.enc.base64_str(std.bytes.of_str("relay:$password"), .Standard)}"
+}
+
+/// A relay's request carrying `message`, with the password and the type.
+priv fn relay_post(message: str) -> http.TestReq {
+    http.TestReq.post(vein.mailbox.RELAY_PATH).header("Authorization", relay_basic(RELAY_PASSWORD)).header("Content-Type", "message/rfc822").body_text(message)
+}
+
+/// `Keys.Fixed`, except that `random` answers new bytes on every call (the SHA-256 of a turn
+/// count), so a message stored twice is stored under two keys. `Keys.Fixed` answers the same
+/// bytes every time.
+priv layer RelayKeys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        let out: Vec<u8> = []
+        let block: u64 = 0
+        while out.len() < n {
+            let seed = std.bytes.Bytes.new()
+            seed.push_u64_be(turn)
+            seed.push_u64_be(block)
+            for b in std.crypto.sha256(seed.view_of()) {
+                if out.len() < n { out.push(b) }
+            }
+            block += 1
+        }
+        out
+    }
+
+    ..
+}
+
+/// `Blobs`, except that its second `remove` fails: a sweep that fails part way.
+priv layer SweepBlobs: vein.storage.Blobs needs { vein.storage.Blobs } {
+    let removes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn remove(key: str) fails { vein.storage.Error } {
+        let n: u64 = removes.with_mutex { r =>
+            r += 1
+            r
+        }
+        if n == 2 { fail .Io }
+        vein.storage.Blobs.remove(key)?
+    }
+
+    ..
+}
+
+/// What the tests read back from `RelayLog`.
+priv service RelayLines {
+    /// Every record so far, one line each: level, target, message and the fields.
+    fn lines() -> Vec<str>
+}
+
+/// A log that keeps every record as a line (`RelayLines`).
+priv layer RelayLog: std.Log, RelayLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}
+
+/// How many `received` records `RelayLog` holds from the mailbox `mailbox` (its file's name, as
+/// `support`), or from any mailbox when `mailbox` is empty.
+priv fn received_lines(mailbox: str) -> u64 needs { RelayLines } {
+    let wanted = if mailbox.is_empty() { " received mailbox=" } else { " received mailbox=$mailbox id=" }
+    let n: u64 = 0
+    for l in RelayLines.lines() {
+        if l.contains(wanted) { n += 1 }
+    }
+    n
+}
+
+/// The message ids of the routing jobs on the queue (`Jobs.Inbound`), claimed in order.
+priv fn queued_messages() -> Vec<i64> needs { sql.Db, std.sys.Clock, std.Log } fails { vein.job.Error } {
+    let out: Vec<i64> = []
+    provide { vein.job.Queue.Db } {
+        loop {
+            let .Some(claimed) = vein.job.Queue.claim(["default"], std.time.seconds(60))? else { break }
+            if (try std.json.decode<Jobs>(claimed.payload)) is .Ok(.Inbound { id }) { out.push(id) }
+        }
+    }
+    out
+}
+
+/// The request `POST RELAY_PATH` with the header lines `lines` (each ending in CRLF) and `body`,
+/// as the server reads it; no `Content-Length` unless `lines` has one.
+priv fn relay_request(lines: str, body: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST ${vein.mailbox.RELAY_PATH} HTTP/1.1\r\n${lines}\r\n${body}")
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 64, max_body: body.len() }
+    if http.next_request_with_limits(rx.view_of(), mut scan, limits) is .Whole { req } {
+        return .Some(http.Request.from_wire(req, move rx))
+    }
+    .None
+}
+
+/// The header lines of a well-formed relay request for a body of `length` bytes.
+priv fn relay_lines(length: u64) -> str {
+    "Host: localhost\r\nAuthorization: ${relay_basic(RELAY_PASSWORD)}\r\nContent-Type: message/rfc822\r\nContent-Length: ${length}\r\n"
+}
+
+/// What the relay's router matches for `POST RELAY_PATH`, as the server tells the root about it,
+/// as request `id` begun at `start_ns`; and the route's body cap.
+priv fn relay_meta(id: u64, start_ns: u64) -> (http.RequestMeta, Option<u64>) needs { http.Exchange } fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    http.Exchange.routes(mut b)?
+    let router = b.compile()?
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let conn_id = http.ConnId { slot: 1, gen: 1 }
+    match router.match_target_bytes(.Post, std.bytes.of_str(vein.mailbox.RELAY_PATH).view_of(), mut spans) {
+        http.TargetMatch.Found { index, policy, .. } => (http.RequestMeta { conn_id, route_id: index.to_u32(), request_id: id, start_ns, body_plan: policy.body_plan }, policy.max_body),
+        _ => (http.RequestMeta { conn_id }, .None),
+    }
+}
+
+/// What `check_head` answers for a well-formed relay head as request `id` begun at `start_ns`.
+priv fn relay_verdict(id: u64, start_ns: u64) -> http.ExchangeHeadVerdict needs { http.Exchange } fails { http.RouteConflict } {
+    let .Some(req) = relay_request(relay_lines(5), "hello") else { return .Reply(http.Response.status(0)) }
+    http.Exchange.check_head(relay_meta(id, start_ns)?.0, req)
+}
+
+/// The status `check_head` answers for the relay head with `lines`; 0 when it goes on.
+priv fn head_status(lines: str) -> u16 needs { http.Exchange } fails { http.RouteConflict } {
+    let .Some(req) = relay_request(lines, "") else { return 1 }
+    match http.Exchange.check_head(relay_meta(1, 1_000)?.0, req) {
+        .Reply(r) => r.status,
+        _ => 0,
+    }
+}
+
+/// Whether the captured reply `r` has a header named `name`.
+priv fn has_header(r: http.TestRes, name: str) -> bool {
+    for (n, _) in r.headers {
+        if n.eq_ignore_ascii_case(name) { return true }
+    }
+    false
+}
+
+/// The value of the header `name` of the captured reply `r`, or empty.
+priv fn header_value(r: http.TestRes, name: str) -> str {
+    for (n, v) in r.headers {
+        if n.eq_ignore_ascii_case(name) { return v.clone() }
+    }
+    ""
+}
+
+"#
+
+/// The settings tests of `app/mailboxes_tests.blood`, and the comparison of the root's answers
+/// with and without the relay.
+priv const RELAY_TESTS_SETTINGS_TEXT: str = r#"// The settings the relay reads.
+
+test "the mailbox limit is 25 MiB unless set" {
+    provide { vein.Secrets.Memory([]) } {
+        assert mailbox_config().max_bytes == 26_214_400
+    }
+}
+
+test "the mailbox limit is read as at most 100 MiB" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "999999999999")]) } {
+        assert mailbox_config().max_bytes == 104_857_600
+    }
+}
+
+test "the message parser's limit follows the mailbox limit" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "5000000")]) } {
+        assert mailbox_config().limits.max_bytes == 5_000_000
+    }
+}
+
+test "a mailbox limit that is not a whole number is read as the default" {
+    provide { vein.Secrets.Memory([("mailbox.max_bytes", "lots")]) } {
+        assert mailbox_config().max_bytes == 26_214_400
+    }
+}
+
+test "a mailbox setting that is not a whole number is named in one warning when the worker starts" {
+    provide { std.sys.Host } {
+        provide { RelayLog, vein.Secrets.Memory([("mailbox.max_bytes", "25MB")]), Mailboxes.Live("unopened.sqlite3") } {
+            assert RelayLines.lines() == ["Level.Warn __APP__.mailbox setting is not a whole number, so its default is used op=settings key=mailbox.max_bytes"]
+        }
+    }
+}
+
+test "whole-number mailbox settings write no warning" {
+    provide { RelayLog, vein.Secrets.Memory([("mailbox.max_bytes", "1000"), ("mailbox.retention_days", "7")]) } {
+        assert mailbox_settings_checked() == 0
+        assert RelayLines.lines().is_empty()
+    }
+}
+
+test "settled messages are kept 30 days unless set" {
+    provide { vein.Secrets.Memory([]) } {
+        assert mailbox_config().retention.ns == 2_592_000_000_000_000
+    }
+}
+
+test "settled messages are kept the days the settings say" {
+    provide { vein.Secrets.Memory([("mailbox.retention_days", "7")]) } {
+        assert mailbox_config().retention.ns == 604_800_000_000_000
+    }
+}
+
+// A request for any other route reaches `Site.Root` as it would without the relay.
+
+/// What `Site.Root` (or a relay in front of it) answers: a cable stream with no token, a socket
+/// upgrade from another site, an upload head with a forged token and a large announced body,
+/// and the health page.
+priv fn root_answers() -> Vec<u16> needs { http.Exchange } fails { http.RouteConflict } {
+    let server = http.TestServer.new()?
+    let upgrade = http.TestReq.get(vein.cable.SOCKET_PATH).header("Origin", "http://evil.example").header("Upgrade", "websocket").header("Connection", "Upgrade").header("Sec-WebSocket-Version", "13").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Protocol", "vein-cable-v1")
+    let upload = http.TestReq.put("/vein/files/disk/abc").header("Content-Length", "104857600").body_text("short")
+    [server.get(vein.cable.STREAM_PATH).status, server.call(upgrade).status, server.call(upload).status, server.get("/up").status]
+}
+
+test "the root's own answers are the same with the relay in front of it" {
+    let without: Vec<u16> = []
+    let with_relay: Vec<u16> = []
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        http.SseHub.Memory(http.SseHubConfig {}), vein.cable.Listeners.Memory(vein.cable.ListenerLimits {}),
+        vein.cable.Sockets.Memory(vein.cable.SocketLimits {}), vein.Secrets.Memory(relay_settings()),
+        Site.Web(test_config()), Site.Root(test_config()),
+    } {
+        ready()?
+        without = root_answers()?
+        provide { MailRelay(test_config()) } { with_relay = root_answers()? }
+    }
+    assert with_relay == without
+}
+
+"#

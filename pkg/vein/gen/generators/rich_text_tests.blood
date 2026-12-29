@@ -1,0 +1,184 @@
+namespace vein.gen
+
+// The `rich_text` field kind (W4-25; rulings L-first-only, L-richtext-api): what `vein generate
+// scaffold Post title:str body:rich_text` writes in a full app and an `--api` app.
+
+/// The scaffold's migration version in these tests.
+priv const RICH_VERSION: i64 = 20261228120000
+
+/// `title:str body:rich_text`.
+priv fn rich_fields() -> Vec<Field> {
+    [Field.parse("title:str") ?? Field { name: "", kind: "", nullable: false, references: .None }, Field.parse("body:rich_text") ?? Field { name: "", kind: "", nullable: false, references: .None }]
+}
+
+/// The full app's scaffold; empty if refused.
+priv fn rich_scaffold() -> Plan {
+    scaffold("blog", "Post", rich_fields(), RICH_VERSION) ?? plan_empty()
+}
+
+/// The `--api` app's scaffold; empty if refused.
+priv fn rich_api_scaffold() -> Plan {
+    scaffold("blog", "Post", rich_fields(), RICH_VERSION, true) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn rich_text_of(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// Whether `text` is refused by `Field.parse` or by the model generator.
+priv fn rich_field_refused(text: str) -> bool {
+    let .Ok(field) = try Field.parse(text) else { return true }
+    let fields: Vec<Field> = [field]
+    (try model("blog", "Post", fields, RICH_VERSION)) is .Err(.BadField { .. })
+}
+
+test "a rich text field is read by the field parser" {
+    assert Field.parse("body:rich_text")?.kind == "rich_text"
+}
+
+test "an optional rich text field is refused" {
+    assert rich_field_refused("body:rich_text?")
+}
+
+test "a rich text field named after a model companion is refused" {
+    assert rich_field_refused("create:rich_text")
+    assert rich_field_refused("destroy:rich_text")
+    assert rich_field_refused("require:rich_text")
+}
+
+test "a rich text field whose rendered name is a column is refused" {
+    let fields: Vec<Field> = [Field.parse("body_html:str") ?? Field { name: "", kind: "", nullable: false, references: .None }, Field.parse("body:rich_text") ?? Field { name: "", kind: "", nullable: false, references: .None }]
+    assert (try model("blog", "Post", fields, RICH_VERSION)) is .Err(.BadField { .. })
+}
+
+test "a rich text field makes no column" {
+    let model_text = rich_text_of(rich_scaffold(), "app/models/post.blood")
+    assert !model_text.contains("    pub body: str\n}\n\n/// The fields a visitor sends")
+    assert !rich_text_of(rich_scaffold(), "db/migrate/20261228120000_create_posts.blood").contains("\"body\"")
+}
+
+test "a rich text field gets a one-line accessor" {
+    assert rich_text_of(rich_scaffold(), "app/models/post.blood").contains("pub fn Post.body(row: Post) -> Option<vein.richtext.Content> needs { sql.Db } fails { vein.richtext.Error } { vein.richtext.read(\"posts\", row.id, \"body\")? }\n")
+}
+
+test "a model with rich text gets the struct its form sends" {
+    assert rich_text_of(rich_scaffold(), "app/models/post.blood").contains("@derive(vein.web.Params, vein.model.Named, vein.model.Fields)\n@vein.model.Named(singular: \"post\", plural: \"posts\")\npub struct PostText {\n    pub body: str\n}\n")
+}
+
+test "a model with rich text writes it in the row's transaction" {
+    let text = rich_text_of(rich_scaffold(), "app/models/post.blood")
+    assert text.contains("pub fn Post.create_with(move draft: PostDraft, text: PostText) -> Post needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {\n    sql.tx_write { mut t =>\n        provide { sql.InTx(t.id()) } {\n            let post = Post.create(move draft)?\n            write_post_text(post, text)?\n")
+    assert text.contains("    let _ = vein.richtext.write(\"posts\", row.id, \"body\", text.body) catch { e => fail post_text_failure(e, \"body\") }\n")
+}
+
+test "a model with rich text updates it in the row's transaction" {
+    assert rich_text_of(rich_scaffold(), "app/models/post.blood").contains("            let post = Post.patch(row, move changes)?\n            write_post_text(post, text)?\n")
+}
+
+test "destroying a model with rich text removes it in the row's transaction" {
+    assert rich_text_of(rich_scaffold(), "app/models/post.blood").contains("    sql.tx_write { mut t =>\n        provide { sql.InTx(t.id()) } {\n            vein.richtext.remove(\"posts\", row.id, \"body\") catch { e => fail post_text_failure(e, \"body\") }\n            vein.record.destroy<Post>(row)?\n")
+}
+
+test "rich text over the limits is invalid on its field" {
+    assert rich_text_of(rich_scaffold(), "app/models/post.blood").contains("        .Markup(_) => {\n            let errors = vein.model.Errors.new()\n            errors.insert(field, .Invalid)\n")
+}
+
+test "the first rich text field adds the rich text table's migration after the model's" {
+    let plan = rich_scaffold()
+    assert rich_text_of(plan, "db/migrate/20261228120001_create_vein_rich_texts.blood").contains("vein.record.Migration.new(20261228120001, \"create_vein_rich_texts\").execute(vein.richtext.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_rich_texts\")\n")
+    let inserts: Vec<str> = []
+    for e in plan.edits {
+        if e.anchor == "// vein:migrations" { inserts.push(e.insert.clone()) }
+    }
+    assert inserts == ["migration_20261228120000(),\n", "migration_20261228120001(),\n"]
+}
+
+test "an app with the rich text table gets no second one" {
+    let plan = scaffold("blog", "Post", rich_fields(), RICH_VERSION, false, .Present) ?? plan_empty()
+    assert !plan.files.any { f => f.path.contains("create_vein_rich_texts") }
+}
+
+test "an api app's rich text migration creates the stored files' tables first" {
+    let text = rich_text_of(rich_api_scaffold(), "db/migrate/20261228120001_create_vein_rich_texts.blood")
+    assert text.contains(".execute(vein.storage.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_blobs\").execute(\"\", \"DROP TABLE vein_attachments\").execute(\"\", \"DROP TABLE vein_variant_records\").execute(vein.richtext.schema_sql(sql.Db.dialect()), \"DROP TABLE vein_rich_texts\")")
+}
+
+test "a full app's form has a text area for the rich text" {
+    let form = rich_text_of(rich_scaffold(), "app/views/posts/form.html.vein")
+    assert form.contains("<% let rich = vein.view.Form.new(page, text, errors) %>\n")
+    assert form.contains("<p><%= rich.label(\"body\") %>\n<%= rich.text_area(\"body\") %></p>\n")
+}
+
+test "a full app's page shows the rich text through its renderer" {
+    let show = rich_text_of(rich_scaffold(), "app/views/posts/show.html.vein")
+    assert show.contains("<dd class=\"body\"><% if _body_text is .Some(_c) { %><%= vein.richtext.render(_c) %><% } %></dd>\n")
+    assert show.contains("<%@ needs { sql.Db, std.sys.Clock, vein.crypto.Keys } %>\n")
+}
+
+test "a full app's controller reads the rich text from the form and writes it with the row" {
+    let text = rich_text_of(rich_scaffold(), "app/controllers/posts.blood")
+    assert text.contains("        let _text = vein.web.params_at<PostText>(_req, \"post\")?\n        match try Post.create_with(_draft.clone(), _text) {\n")
+    assert text.contains("        match try Post.patch_with(post, _changes, _text) {\n")
+}
+
+test "a full app's controller sees the store and the keys" {
+    assert rich_text_of(rich_scaffold(), "app/controllers/posts.blood").contains("        vein.storage.Blobs, vein.crypto.Keys,\n")
+}
+
+test "a full app's tests send a script and read the rich text back without it" {
+    let text = rich_text_of(rich_scaffold(), "app/controllers/posts_tests.blood")
+    assert text.contains("priv const HOSTILE_MARKUP: str = \"<p>Kept</p><script>alert(1)</script>\"\n")
+    assert text.contains("assert _stored is .Some(_c) && _c.body.contains(\"<p>Kept</p>\") && !_c.body.contains(\"<script\")\n")
+}
+
+test "a full app's tests check that destroying removes the rich text" {
+    assert rich_text_of(rich_scaffold(), "app/controllers/posts_tests.blood").contains("        assert vein.richtext.read(\"posts\", post.id, \"body\")? is .None\n")
+}
+
+test "an api app answers the rich text as stored and as rendered" {
+    let text = rich_text_of(rich_api_scaffold(), "app/controllers/posts.blood")
+    assert text.contains("    pub body: str\n    pub body_html: str\n")
+    assert text.contains("        body_html: if _body is .Some(_c) { vein.richtext.render(_c).into_str() } else { \"\" },\n")
+}
+
+test "an api app takes the rich text as a string field" {
+    assert rich_text_of(rich_api_scaffold(), "app/controllers/posts.blood").contains("pub struct PostInput {\n    pub title: str\n    pub body: str\n}\n")
+}
+
+test "an api app gives the rich text write an empty store of its own, and says so" {
+    let text = rich_text_of(rich_api_scaffold(), "app/controllers/posts.blood")
+    assert text.contains("        // An API app keeps no file, so `vein.richtext.write` gets an empty store of its own: no\n        // embed is ever kept here.\n")
+    assert text.contains("match try { provide { vein.storage.Blobs.Memory } { Post.create_with(_draft, _text)? } } {")
+}
+
+test "an api app's tests send a script and read the rich text back without it" {
+    assert rich_text_of(rich_api_scaffold(), "app/controllers/posts_tests.blood").contains("        assert _made.body == \"<p>Kept</p>\"\n")
+}
+
+test "an api app's tests check both answers of the rich text" {
+    assert rich_text_of(rich_api_scaffold(), "app/controllers/posts_tests.blood").contains("        assert _shown.body_html == \"<p>Kept</p>\"\n")
+}
+
+test "the rich text packages are vein.richtext, and in an api app vein.storage too" {
+    assert rich_text_packages(false) == ["vein.richtext"]
+    assert rich_text_packages(true) == ["vein.richtext", "vein.storage"]
+}
+
+test "a scaffold without rich text writes no rich text" {
+    let plain = scaffold("blog", "Post", [Field.parse("title:str") ?? Field { name: "", kind: "", nullable: false, references: .None }], RICH_VERSION) ?? plan_empty()
+    for f in plain.files {
+        assert !f.contents.contains("richtext")
+    }
+}
+
+test "every edit of a rich text scaffold finds its anchor in a new full app" {
+    let base = app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace }) ?? plan_empty()
+    for e in rich_scaffold().edits {
+        let text = rich_text_of(base, e.path)
+        assert (try apply_edit(text, e)) is .Ok(_) || e.optional
+    }
+}

@@ -348,8 +348,32 @@ test "the request is logged once with its secrets filtered" {
         assert log_field(r, "path") == "/login"
         assert log_field(r, "status") == "200"
         assert log_field(r, "request_id") == "req-log-1"
-        assert log_field(r, "route") == ""
         assert log_field(r, "duration_ms") == "0"
+    }
+}
+
+/// The keys of `r`'s fields, in order.
+priv fn field_keys(r: LogRecord) -> Vec<str> {
+    [k.clone() for (k, _) in r.fields]
+}
+
+// STATUS WP-43 H24: `finish` cannot know the matched route (the app dispatches after the visit
+// opens, and `finish` takes no request), so the request record carries no `route` field rather
+// than an empty one (ruling 43a-route).
+
+test "a finished request's record names its fields and no route" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let _ = finished(get("/posts/7?page=2", ""), page(200, "<p>x</p>"), Config {})
+        let r = records_on("vein.web.request").get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert field_keys(r) == ["method", "path", "status", "duration_ms", "request_id", "params"]
+    }
+}
+
+test "an early reply's record names its fields and no route" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let _ = finished_early(request_of("GET", "/x", "", ""), http.Response.status(403), Config {})
+        let r = records_on("vein.web.request").get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert field_keys(r) == ["method", "path", "status", "duration_ms", "request_id", "params"]
     }
 }
 
@@ -495,6 +519,172 @@ test "a static html file answered early gets the security headers and a policy w
     }
 }
 
+// A JSON body that does not decode (STATE 7, W3-24, "JSON-field 422"): upstream answers 422 with
+// its own problem (`application/problem+json`); `finish` answers design 9.18's stable shape, the
+// one a record's own errors have (ruling 43a-json-422).
+
+/// Upstream's 422 for a JSON body whose field `title` held a number.
+priv const FIELD_PROBLEM: str = "{\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\"invalid JSON at byte 9 in field `title`: expected str, found number\",\"at\":9,\"field\":\"title\",\"expected\":\"str\",\"found\":\"number\"}"
+
+/// Upstream's 422 for a JSON body cut short.
+priv const PARSE_PROBLEM: str = "{\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\"invalid JSON at byte 12: expected a JSON value, found end of input\",\"at\":12,\"expected\":\"a JSON value\",\"found\":\"end of input\"}"
+
+/// A 422 reply with `body` of `content_type`.
+priv fn problem_reply(content_type: str, body: str) -> http.Response {
+    http.Response { status: 422, content_type: content_type.clone(), headers: "", body: http.Body.Text(body.clone()) }
+}
+
+test "a json field that does not decode answers 422 with that field's error" {
+    let r = with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{\"title\":[\"errors.invalid\"]}}"
+}
+
+test "the stable problem is plain json" {
+    assert with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM)).content_type == "application/json"
+}
+
+test "json that does not parse answers 422 with no field errors" {
+    let r = with_stable_problem(problem_reply("application/problem+json", PARSE_PROBLEM))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid_json\",\"message\":\"The request body is not valid JSON.\",\"errors\":{}}"
+}
+
+test "upstream's detail and byte offset are never sent" {
+    let r = with_stable_problem(problem_reply("application/problem+json", FIELD_PROBLEM))
+    assert !body_text(r).contains("byte 9") && !body_text(r).contains("number")
+}
+
+test "a field name outside letters, digits, underscores, dots and brackets is not echoed" {
+    let r = with_stable_problem(problem_reply("application/problem+json", "{\"status\":422,\"field\":\"a<script>\"}"))
+    assert body_text(r) == "{\"status\":422,\"code\":\"invalid_json\",\"message\":\"The request body is not valid JSON.\",\"errors\":{}}"
+}
+
+test "a field name over 128 bytes is not echoed" {
+    let long = "a".repeat(129)
+    let r = with_stable_problem(problem_reply("application/problem+json", "{\"status\":422,\"field\":\"$long\"}"))
+    assert !body_text(r).contains(long)
+}
+
+test "a problem over 4 KiB is not read" {
+    let padded = "{\"status\":422,\"field\":\"title\",\"detail\":\"${"x".repeat(4_096)}\"}"
+    let r = with_stable_problem(problem_reply("application/problem+json", padded))
+    assert body_text(r).contains("\"errors\":{}")
+}
+
+test "the app's own 422 is left as it is" {
+    let own = "{\"status\":422,\"code\":\"invalid\",\"message\":\"The record is invalid.\",\"errors\":{\"title\":[\"errors.blank\"]}}"
+    assert body_text(with_stable_problem(problem_reply("application/json", own))) == own
+}
+
+test "a problem of another status is left as it is" {
+    let other = http.Response { status: 400, content_type: "application/problem+json", headers: "", body: http.Body.Text(FIELD_PROBLEM) }
+    assert body_text(with_stable_problem(move other)) == FIELD_PROBLEM
+}
+
+test "a finished reply of upstream's json problem has the stable shape" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let r = finished(get("/posts", ""), problem_reply("application/problem+json", FIELD_PROBLEM), Config {})
+        assert r.status == 422
+        assert body_text(r).contains("\"errors\":{\"title\":[\"errors.invalid\"]}")
+    }
+}
+
+// A body the server did not buffer (STATE 7, W3-24; W2-40 "the 413 measures only a buffered
+// body"): the visit also reads the length the head announces (ruling 43a-unbuffered-413).
+
+/// The request `<method> <target>` with `headers` as the server hands over a head whose body it
+/// has not buffered: the body span is empty.
+priv fn unbuffered(method: str, target: str, headers: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\nHost: localhost\r\n$headers\r\n")
+    let scan: u64 = 0
+    if http.next_head(rx.view_of(), mut scan, http.ConnLimits {}) is .Whole { head, end } {
+        let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }
+        return http.Request.from_wire(wire, move rx)
+    }
+    assert false
+    request_of("GET", "/", "", "")
+}
+
+test "an unsafe request announcing a body over the limit is refused 413 though none was buffered" {
+    let config = Config { params: ParamLimits { max_bytes: 16 } }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let visit = Visit.open(unbuffered("POST", "/posts", "Content-Length: 17\r\n"), config)
+        let answer = visit.refusal()
+        let _ = finish(move visit, http.Response.status(200), config)
+        assert (answer ?? http.Response.status(0)).status == 413
+    }
+}
+
+test "an unsafe request announcing a body at the limit is not refused for its size" {
+    let config = Config { params: ParamLimits { max_bytes: 16 }, sessions: false }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let visit = Visit.open(unbuffered("POST", "/posts", "Content-Length: 16\r\n"), config)
+        let answer = visit.refusal()
+        let _ = finish(move visit, http.Response.status(200), config)
+        assert answer is .None
+    }
+}
+
+test "a safe request announcing a large body is not refused for its size" {
+    let config = Config { params: ParamLimits { max_bytes: 16 } }
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let visit = Visit.open(unbuffered("GET", "/posts", "Content-Length: 100\r\n"), config)
+        let answer = visit.refusal()
+        let _ = finish(move visit, http.Response.status(200), config)
+        assert answer is .None
+    }
+}
+
+// Ruling L-csp-hash (replaces W4-36): Turbo's progress-bar `<style>` is allowed by the SHA-256 of
+// its fixed text, never by a nonce; no `csp-nonce` meta is written.
+
+/// The `'sha256-…'` source of `text`: its SHA-256, base64 with padding.
+priv fn hash_source(text: str) -> str {
+    "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'"
+}
+
+test "the progress bar's style hash is the SHA-256 of its text" {
+    assert hash_source(TURBO_PROGRESS_BAR_CSS) == "'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='"
+}
+
+test "the progress bar's ready style source is the hash of its text" {
+    assert TURBO_PROGRESS_BAR_STYLE_SOURCE == hash_source(TURBO_PROGRESS_BAR_CSS)
+}
+
+test "the default policy allows Turbo's progress-bar style by its hash" {
+    assert Config {}.content_security_policy.contains("style-src 'self' $TURBO_PROGRESS_BAR_STYLE_SOURCE;")
+}
+
+test "the default policy is exactly the scripts by nonce, the bar's style by hash and base urls to the site" {
+    assert Config {}.content_security_policy == "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'"
+}
+
+test "the default policy gives styles no nonce" {
+    let policy = Config {}.content_security_policy
+    let style = policy.find("style-src") ?? 0
+    assert !piece(policy, style, policy.len()).contains("nonce")
+}
+
+test "the default policy never allows inline styles or scripts wholesale" {
+    assert !Config {}.content_security_policy.contains("unsafe-inline")
+}
+
+test "an html reply's policy names the visit's nonce for scripts only" {
+    provide { vein.crypto.Keys.Fixed, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, SessionStore.Cookie, Recording.Log } {
+        let visit = Visit.open(get("/", ""), Config {})
+        let nonce = provide { Csrf.Live(visit.share()) } { Csrf.nonce() }
+        let r = finish(move visit, page(200, "<p>hi</p>"), Config {})
+        assert r.header("Content-Security-Policy") == .Some("default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'")
+    }
+}
+
+test "an early html refusal names no nonce and keeps the bar's hash" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let r = finished_early(request_of("GET", "/x", "", ""), page(403, "<p>no</p>"), Config {})
+        assert r.header("Content-Security-Policy") == .Some("default-src 'self'; script-src 'self'; style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'")
+    }
+}
+
 test "an early reply without a usable request id gets a fresh one" {
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
         let r = finished_early(request_of("GET", "/x", "X-Request-Id: bad id!\r\n", ""), http.Response.status(403), Config {})
@@ -518,7 +708,6 @@ test "a host guard refusal is logged once as a request" {
         assert log_field(rec, "status") == "403"
         assert log_field(rec, "path") == "/p"
         assert log_field(rec, "method") == "GET"
-        assert log_field(rec, "route") == ""
         assert log_field(rec, "request_id") == "req-early-2"
         assert log_field(rec, "params") == "token=[FILTERED]&page=2"
     }
@@ -711,6 +900,32 @@ test "the request log hides a cable stream token under an encoded key or path" {
         assert logged_params_of(get("/vein/cable/%73tream?s=${STREAM_TOKEN}", "")) == "s=[FILTERED]"
         assert logged_params_of(get("//vein//cable//stream/?s=${STREAM_TOKEN}", "")) == "s=[FILTERED]"
         assert logged_params_of(get("/vein/cable/stream?s", "")) == "[FILTERED]"
+    }
+}
+
+// Fix round 1, M3: the socket's identity token is masked on the socket path whatever the app's
+// `filter_parameters` hold, as the stream's `s` is on the stream path.
+
+test "the request log hides the cable socket's token with no filter words" {
+    assert logged_params("/vein/cable/socket", "token=secret-token", []) == "token=[FILTERED]"
+}
+
+test "the request log hides the cable socket's token under an encoded key or path" {
+    assert logged_params("/vein/cable/socket", "%74oken=secret-token", []) == "%74oken=[FILTERED]"
+    assert logged_params("/vein/./cable/%73ocket", "TOKEN=secret-token", []) == "TOKEN=[FILTERED]"
+}
+
+test "the request log keeps a token field outside the socket path when no word filters it" {
+    assert logged_params("/posts", "token=abc", []) == "token=abc"
+    assert logged_params("/vein/cable/socket", "s=abc", []) == "s=abc"
+    assert logged_params("/vein/cable/stream", "token=abc", []) == "token=abc"
+}
+
+test "an early refusal of the socket logs its token masked with no filter words" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Recording.Log } {
+        let _ = finished_early(request_of("GET", "/vein/cable/socket?token=secret-token", "", ""), http.Response.status(403), Config { filter_parameters: [] })
+        let rec = records_on("vein.web.request").get_cloned(0) ?? LogRecord { level: .Trace, target: "", msg: "", fields: [] }
+        assert log_field(rec, "params") == "token=[FILTERED]"
     }
 }
 

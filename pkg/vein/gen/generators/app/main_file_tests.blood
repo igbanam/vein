@@ -1,0 +1,331 @@
+namespace vein.gen
+
+// A PostgreSQL app's database URLs (ruling L-db-url, from the security audit's finding B-1): the
+// URL holds the password, so the PostgreSQL texts read `database.url` and `queue.database.url`
+// through `vein.Secrets`, carry them as `std.Redacted<str>` and call `expose()` only where a pool
+// is opened. A SQLite path is not a secret: a SQLite app is unchanged. And the cable's own pool
+// (ruling rr-park-2): one connection, a five-second connect timeout.
+
+/// The version the generators are given in these tests.
+priv const URL_VERSION: i64 = 20261228130000
+
+/// The full PostgreSQL app `blog`.
+priv fn url_full_app() -> Plan {
+    app(AppSpec { name: "blog", database: .Postgresql, api_only: false, vein_source: .Workspace }) ?? plan_empty()
+}
+
+/// The `--api` PostgreSQL app `blog`.
+priv fn url_api_app() -> Plan {
+    app(AppSpec { name: "blog", database: .Postgresql, api_only: true, vein_source: .Workspace }) ?? plan_empty()
+}
+
+/// `vein generate authentication` in the full PostgreSQL app.
+priv fn url_full_auth() -> Plan {
+    authentication("blog", URL_VERSION, false, .Postgresql) ?? plan_empty()
+}
+
+/// `vein generate authentication` in the `--api` PostgreSQL app.
+priv fn url_api_auth() -> Plan {
+    authentication("blog", URL_VERSION, true, .Postgresql) ?? plan_empty()
+}
+
+/// The first mailbox of the full PostgreSQL app.
+priv fn url_mailbox() -> Plan {
+    mailbox("blog", "Support", "support@*", URL_VERSION, .Postgresql) ?? plan_empty()
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn url_file(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// The inserts of `plan`'s edits at `anchor` in `path`, in order.
+priv fn url_inserts(plan: Plan, path: str, anchor: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.edits {
+        if e.path == path && e.anchor == anchor { out.push(e.insert.clone()) }
+    }
+    out
+}
+
+/// Every PostgreSQL text that opens the app's database, named: both apps' `main.blood`, the
+/// stored files' sweep, the reset mail, the session trim and the mailbox's worker.
+priv fn url_texts() -> Vec<(str, str)> {
+    [
+        ("main.blood", url_file(url_full_app(), "main.blood")),
+        ("api main.blood", url_file(url_api_app(), "main.blood")),
+        ("app/storage_sweep.blood", url_file(url_full_app(), "app/storage_sweep.blood")),
+        ("app/controllers/passwords.blood", url_file(url_full_auth(), "app/controllers/passwords.blood")),
+        ("app/session_trim.blood", url_file(url_api_auth(), "app/session_trim.blood")),
+        ("app/mailboxes.blood", url_file(url_mailbox(), "app/mailboxes.blood")),
+    ]
+}
+
+/// The worker texts that open the app's database by themselves: the stored files' sweep, the
+/// reset mail, the session trim and the mailbox's worker.
+priv fn url_worker_texts() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in url_texts() {
+        if !t.0.ends_with("main.blood") { out.push((t.0.clone(), t.1.clone())) }
+    }
+    out
+}
+
+/// The argument of every `sql.pg.Pool.open_url(` call in `text`, up to its closing parenthesis.
+priv fn open_url_arguments(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("sql.pg.Pool.open_url(")
+    for i in 1..parts.len() {
+        let rest = parts.get_cloned(i) ?? ""
+        let depth: u64 = 0
+        let arg = std.bytes.Bytes.with_capacity(64)
+        for j in 0..rest.len() {
+            let b = rest.byte(j)
+            if b == ')' && depth == 0 { break }
+            if b == '(' { depth += 1 }
+            if b == ')' { depth -= 1 }
+            arg.push_byte(b)
+        }
+        out.push(arg.into_str_lossy())
+    }
+    out
+}
+
+test "a postgresql app's settings have no field for the database's url" {
+    assert !url_file(url_full_app(), "main.blood").contains("key: \"database.url\")")
+}
+
+test "a postgresql app's settings have no field for the queue database's url" {
+    assert !url_file(url_full_app(), "main.blood").contains("key: \"queue.database.url\")")
+}
+
+test "an api postgresql app's settings have no field for the database's url" {
+    assert !url_file(url_api_app(), "main.blood").contains("key: \"database.url\")")
+}
+
+test "a postgresql app reads its database's url through the secrets" {
+    assert url_file(url_full_app(), "main.blood").contains("vein.Secrets.get(\"database.url\")")
+}
+
+test "a postgresql app reads its queue database's url through the secrets" {
+    assert url_file(url_full_app(), "main.blood").contains("vein.Secrets.get(\"queue.database.url\")")
+}
+
+test "a postgresql app's database url is redacted from where it is read" {
+    assert url_file(url_full_app(), "main.blood").contains("priv fn database_url() -> std.Redacted<str> needs { vein.Secrets } {")
+}
+
+test "a postgresql app's queue database url is redacted from where it is read" {
+    assert url_file(url_full_app(), "main.blood").contains("priv fn queue_database_url() -> std.Redacted<str> needs { vein.Secrets } {")
+}
+
+test "a postgresql app with no database url set uses the local server's" {
+    assert url_file(url_full_app(), "main.blood").contains("priv const DEFAULT_DATABASE_URL: str = \"postgres://postgres@localhost/blog\"")
+}
+
+test "no postgresql text takes the database's url as plain text" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        if t.1.contains("database: str") || t.1.contains("-> str needs { vein.Secrets }") { found.push(t.0.clone()) }
+    }
+    assert found == []
+}
+
+test "every postgresql text opens a pool" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        if !t.1.contains("sql.pg.Pool.open") { found.push(t.0.clone()) }
+    }
+    assert found == []
+}
+
+test "every pool a postgresql text opens from a url is given an exposed redacted url" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        for arg in open_url_arguments(t.1) {
+            if !arg.ends_with(".expose()") { found.push("${t.0}: $arg") }
+        }
+    }
+    assert found == []
+}
+
+/// Whether `line` (trimmed) is one where a PostgreSQL text may expose a redacted value: a pool
+/// opened from a URL, the cable pool's configuration read from one, the check that the queue's
+/// URL is set, a number read through the secrets (`mailbox.max_bytes`), and `credentials fetch`,
+/// which prints the one value asked for (Kamal's secrets).
+priv fn is_allowed_expose(line: str) -> bool {
+    line.contains("sql.pg.Pool.open_url(") && line.contains(".expose())")
+        || line.starts_with("let config = pg.Config.from_url(url.expose()) catch {")
+        || line.contains("is .Some(url) { !url.expose().is_empty() } else { false }")
+        || line.contains("std.num.parse_u64(text.expose().trim())")
+        || line == "say(value.expose())"
+}
+
+/// How many times `line` calls `expose(`, in either form: `x.expose()` or `std.Redacted.expose(x)`
+/// (`Redacted.expose(`).
+priv fn exposes_in(line: str) -> u64 {
+    line.split("expose(").len().saturating_sub(1)
+}
+
+/// The lines of `text` that expose a redacted value where `is_allowed_expose` does not allow it,
+/// or more than once on one line (an allowed line exposes exactly once).
+priv fn disallowed_exposes(name: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let l = line.trim()
+        let n = exposes_in(l)
+        if n > 0 && (n != 1 || !l.contains(".expose()") || !is_allowed_expose(l)) { out.push("$name: $l") }
+    }
+    out
+}
+
+/// Whether a settings key names a connection string: `url` in any case, `uri` or `dsn`.
+priv fn key_names_a_url(key: str) -> bool {
+    let k = std.text.lower(key)
+    k.contains("url") || k.contains("uri") || k.contains("dsn")
+}
+
+test "no postgresql text exposes a redacted value but where a pool is opened" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        for f in disallowed_exposes(t.0, t.1) { found.push(f.clone()) }
+    }
+    assert found == []
+}
+
+test "a url held as plain text after exposing it is refused by the expose check" {
+    assert disallowed_exposes("x", "    let url: str = database_url().expose()\n") == ["x: let url: str = database_url().expose()"]
+}
+
+test "a url exposed in the function form is refused by the expose check" {
+    assert disallowed_exposes("x", "    let url = std.Redacted.expose(database_url())\n") == ["x: let url = std.Redacted.expose(database_url())"]
+}
+
+test "an allowed line that exposes twice is refused by the expose check" {
+    let line = "let pool = sql.pg.Pool.open_url(database_url().expose()) // also queue_database_url().expose()"
+    assert disallowed_exposes("x", line) == ["x: $line"]
+}
+
+test "a settings key naming a url, a uri or a dsn in any case is caught" {
+    assert key_names_a_url("database.URL")
+    assert key_names_a_url("cable.uri")
+    assert key_names_a_url("pg.dsn")
+    assert !key_names_a_url("web.hosts")
+}
+
+test "no postgresql text's settings have a field whose key names a url" {
+    let found: Vec<str> = []
+    for t in url_texts() {
+        for line in t.1.split("\n") {
+            let l = line.trim()
+            if l.starts_with("@config.Config(key: \"") && key_names_a_url(l) { found.push("${t.0}: $l") }
+        }
+    }
+    assert found == []
+}
+
+test "every postgresql worker text carries the url as a redacted value" {
+    let found: Vec<str> = []
+    for t in url_worker_texts() {
+        if !t.1.contains("database: std.Redacted<str>") { found.push(t.0.clone()) }
+    }
+    assert found == []
+}
+
+test "the stored files' sweep of a postgresql app is given no url in main.blood" {
+    assert lines_equal(url_file(url_full_app(), "main.blood"), "StorageSweeps.Live(hours_kept(settings.sweep_grace_hours)),") == 1
+}
+
+test "the reset mail of a postgresql app is given no url in main.blood" {
+    assert url_inserts(url_full_auth(), "main.blood", "// vein:layers").get_cloned(1) == .Some("// Password resets: the worker mints each link when it sends the mail.\nPasswordResetMail,\n")
+}
+
+test "the session trim of a postgresql app is given no url in main.blood" {
+    assert url_inserts(url_api_auth(), "main.blood", "// vein:layers") == ["// The nightly trim of expired sessions (app/session_trim.blood).\nExpiredSessions.Live,\n"]
+}
+
+test "the mailbox's worker in a postgresql app is given no url in main.blood" {
+    assert url_inserts(url_mailbox(), "main.blood", "// vein:layers") == ["// Inbound mail: the worker routes each message and sweeps old ones (app/mailboxes.blood).\nMailboxes.Live,\n"]
+}
+
+test "the reset mail of a postgresql app reads the url through the secrets" {
+    assert url_file(url_full_auth(), "app/controllers/passwords.blood").contains("pub layer PasswordResetMail: PasswordResets needs { HostServices, std.Log, vein.mail.Delivery, vein.Secrets } {")
+}
+
+test "the session trim of a postgresql app reads the url through the secrets" {
+    assert url_file(url_api_auth(), "app/session_trim.blood").contains("pub layer ExpiredSessions.Live: ExpiredSessions needs { HostServices, std.Log, vein.Secrets } {")
+}
+
+test "the stored files' sweep of a postgresql app reads the url through the secrets" {
+    assert url_file(url_full_app(), "app/storage_sweep.blood").contains("pub layer StorageSweeps.Live(grace: std.time.Duration): StorageSweeps needs { HostServices, std.Log, vein.Secrets } {")
+}
+
+test "the mailbox's worker in a postgresql app takes no url" {
+    assert url_file(url_mailbox(), "app/mailboxes.blood").contains("pub layer Mailboxes.Live: Mailboxes needs { HostServices, std.Log, vein.Secrets } {")
+}
+
+test "a postgresql app's queue has a database of its own only when its url is set" {
+    assert url_file(url_full_app(), "main.blood").contains("if vein.Secrets.get(\"queue.database.url\") is .Some(url) { !url.expose().is_empty() } else { false }")
+}
+
+test "a sqlite app still names its database file in the settings" {
+    assert url_file(app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace }) ?? plan_empty(), "main.blood").contains("    @config.Config(key: \"database.path\")\n    pub database: str = \"db/blog.db\"\n")
+}
+
+test "a sqlite app reads no database url through the secrets" {
+    assert !url_file(app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace }) ?? plan_empty(), "main.blood").contains("database_url")
+}
+
+// What `serve --prepare` and the `db` commands say on PostgreSQL when the database cannot be
+// used (Task 6b Step 2): the server's reason in words a user acts on, never the URL.
+
+test "serve --prepare on postgresql explains a failed migration from the pool" {
+    assert url_file(url_full_app(), "main.blood").contains("e => return failed(\"serve --prepare cannot migrate\", describe_reached(e, pool)),")
+}
+
+test "a db command on postgresql explains its failure from the pool" {
+    assert lines_equal(url_file(url_full_app(), "main.blood"), "e => return failed(\"the database command failed\", describe_reached(e, pool)),") == 2
+}
+
+test "a postgresql app says a missing database must be created" {
+    assert url_file(url_full_app(), "main.blood").contains("if server.code == \"3D000\" { return \"the database database.url names does not exist: create it once (createdb, or CREATE DATABASE as a user allowed to), then start again\" }")
+}
+
+test "a postgresql app says a refused user or password was refused" {
+    assert url_file(url_full_app(), "main.blood").contains("if server.code == \"28P01\" || server.code == \"28000\" { return \"the server refused the user or the password database.url gives\" }")
+}
+
+test "a postgresql app says a server it cannot reach cannot be reached" {
+    assert url_file(url_full_app(), "main.blood").contains("if e is .Database(.Connection) { return \"cannot reach the PostgreSQL server database.url names: is it running, and are its host and port right?\" }")
+}
+
+test "an api postgresql app explains a failed migration from the pool too" {
+    assert url_file(url_api_app(), "main.blood").contains("priv fn describe_reached(e: vein.record.Error, pool: sql.pg.Pool) -> str {")
+}
+
+test "a sqlite app explains a failed migration as before" {
+    assert url_file(app(AppSpec { name: "blog", database: .Sqlite, api_only: false, vein_source: .Workspace }) ?? plan_empty(), "main.blood").contains("e => return failed(\"serve --prepare cannot migrate\", describe_record(e)),")
+}
+
+test "the cable's own pool holds one connection" {
+    assert url_file(url_full_app(), "main.blood").contains("sql.pg.PoolConfig { pg: config, max_size: 1 }")
+}
+
+test "the cable's own pool gives up a connect after five seconds" {
+    assert url_file(url_full_app(), "main.blood").contains("priv const CABLE_CONNECT_TIMEOUT_MS: u64 = 5_000")
+}
+
+test "the cable's own pool is given its connect timeout" {
+    assert url_file(url_full_app(), "main.blood").contains("config.connect_timeout_ms = CABLE_CONNECT_TIMEOUT_MS")
+}
+
+test "the cable's own pool is opened from the app's redacted url" {
+    assert lines_equal(url_file(url_full_app(), "main.blood"), "let cable_pool = sql.pg.Pool.open(cable_pool_config(database_url())?)?") == 1
+}
+
+test "the cable's pool config exposes the url only to parse it" {
+    assert url_file(url_full_app(), "main.blood").contains("let config = pg.Config.from_url(url.expose()) catch {")
+}
