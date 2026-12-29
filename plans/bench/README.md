@@ -1,9 +1,9 @@
 # Benchmark baselines (design 10.7, ruling W4-39)
 
-**PROVISIONAL.** `blog.jsonl` was recorded on 2026-12-28 by Task 10 (WP-43d) while other
-sessions of wave 4 ran test suites on the same machine (load average 12 to 31). The lead
-re-records it at the wave's exit, when nothing else runs, with the command under "Recording"
-and removes this paragraph.
+`blog.jsonl` was recorded on 2026-12-29 by the lead at the wave 4 exit (trunk `wave-4` at
+a40b05a), with nothing of the wave running (load average 1.9), by the command under "Recording";
+two compares right after exited 0 (instructions per iteration within 0.03% of the baseline).
+Task 10's first recording (2026-12-28, load average 12 to 31) is replaced.
 
 `blog.jsonl` holds the baselines of the four benchmarks in `examples/blog/bench.blood`:
 
