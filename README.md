@@ -1,5 +1,7 @@
 # Vein
 
+[![BloodPkg](https://bloodpkg.org/badge/igbanam/vein.svg)](https://bloodpkg.org/pkg/igbanam/vein/)
+
 **Give your web apps a pulse.** An opinionated web framework for
 [Blood](https://github.com/anomalyco/blood).
 
