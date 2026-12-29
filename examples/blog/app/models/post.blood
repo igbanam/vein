@@ -1,14 +1,14 @@
 // The post model, written by `vein generate`.
 namespace blog
 
-/// A stored post.
+/// A stored post. Its body is a rich text kept apart from the row (`Post.body`; by hand, Task 13:
+/// it was a `body` column until the migration `move_post_bodies_to_rich_text`).
 @derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)
 @sql.Table(name: "posts")
 @vein.model.Named(singular: "post", plural: "posts")
 pub struct Post {
     pub id: i64
     pub title: str
-    pub body: str
     @sql.Table(sql_type: "BIGINT")
     pub created_at: vein.record.Time
     @sql.Table(sql_type: "BIGINT")
@@ -24,15 +24,12 @@ pub struct PostDraft {
     /// (which holds the title, escaped) stays under the cable's 64 KiB message limit.
     @vein.model.Validate(presence: true, max: 10000)
     pub title: str
-    @vein.model.Validate(presence: true)
-    pub body: str
 }
 
 /// The fields an update changes; a field left `Unchanged` keeps its value.
 @derive(sql.Patch)
 pub struct PostPatch {
     pub title: std.FieldPatch<str> = .Unchanged
-    pub body: std.FieldPatch<str> = .Unchanged
 }
 
 // `vein.model.Validate` does not check a `std.FieldPatch` field, so the patch's
@@ -43,16 +40,30 @@ impl vein.model.Validate for PostPatch {
             errors.presence("title", v)
             errors.length("title", v, 0, MOST_TITLE_BYTES)
         }
-        if x.body is .Set(v) { errors.presence("body", v) }
     }
 }
 
 // Write `normalize` here to trim or fold a field before the draft is checked.
 impl vein.model.Normalize for PostDraft {}
 
-/// The record name and the attachment name a post's cover is linked under (`vein.storage.attach`).
+/// The rich text a visitor sends with a post, under the same `post` key of a form: each field
+/// is markup, sanitised and stored apart from the post's row (`vein.richtext`).
+@derive(vein.web.Params, vein.model.Named, vein.model.Fields)
+@vein.model.Named(singular: "post", plural: "posts")
+pub struct PostText {
+    pub body: str
+}
+
+/// The record name and the attachment name a cover was linked under before a post's body was a
+/// rich text (`vein.storage.attach`). A post written since has its cover embedded in its body
+/// instead (`Post.cover`); one written before keeps this link, and it is still read.
 pub const COVER_RECORD: str = "posts"
 pub const COVER_NAME: str = "cover"
+
+/// The record and attachment names `vein.richtext.write` links a text's embedded files under
+/// (contracts 29): the text's own id, then these.
+pub const EMBEDS_RECORD: str = "vein.richtext"
+pub const EMBEDS_NAME: str = "embeds"
 
 /// The longest title, in bytes (the `max` of `PostDraft.title`). Its list item is broadcast with
 /// the title escaped, and escaping at most sextuples a byte (`"` is `&quot;`), so 10,000 bytes
@@ -63,26 +74,56 @@ pub const MOST_TITLE_BYTES: u64 = 10_000
 /// broadcast on it.
 pub const POSTS_STREAM: str = "posts"
 
-/// Stores `draft`, normalised, links `cover` to it when there is one, and broadcasts the new post
-/// to the index's `POSTS_STREAM` (prepended to the list `#posts`), all in one transaction: the
-/// broadcast is a row of `vein_cable_messages` in the app's own database (`vein.cable.PubSub.Db`),
-/// so the post and its broadcast are written together or not at all (no dual write).
+/// Stores `draft`, normalised, and its rich text `text`, with `cover` (when there is one)
+/// embedded at the head of the body (by hand, Task 13: `vein.richtext.embed_tag`), and broadcasts
+/// the new post to the index's `POSTS_STREAM` (prepended to the list `#posts`), all in one
+/// transaction: the broadcast is a row of `vein_cable_messages` in the app's own database
+/// (`vein.cable.PubSub.Db`), so the post, its text and its broadcast are written together or not
+/// at all (no dual write). That broadcast is kept the cable's fixed 24 hours, whatever
+/// `cable.retention_hours` says: this layer is provided here, where the settings are not known
+/// (the server's own layer, `PubSub.DbWith` in `main.blood`, follows the setting).
 ///
-/// The draft is checked first: `Invalid` when it breaks a rule, and then nothing is written. Inside
-/// the transaction any failure rolls everything back and is `Database(e)`: a cover that cannot be
-/// linked or a broadcast that cannot be stored (a post over the cable's 64 KiB message limit, say)
-/// is `Database(.Internal)`.
-pub fn Post.create(move draft: PostDraft, cover: Option<vein.storage.Blob> = .None) -> Post
-    needs { sql.Db, std.sys.Clock, std.Log }
+/// The draft is checked first: `Invalid` when it breaks a rule, and then nothing is written; also
+/// `Invalid` (on `body`) when the markup is over `vein.richtext`'s limits. A cover that is not a
+/// file nothing else holds is dropped from the body, so the post has none (`vein.richtext.write`
+/// keeps an embed only of such a file). Inside the transaction any other failure rolls everything
+/// back and is `Database(e)`: a broadcast that cannot be stored (a post over the cable's 64 KiB
+/// message limit, say) is `Database(.Internal)`.
+pub fn Post.create(move draft: PostDraft, cover: Option<vein.storage.Blob> = .None, text: PostText = PostText { body: "" }) -> Post
+    needs { sql.Db, std.sys.Clock, std.Log, vein.storage.Blobs, vein.crypto.Keys }
     fails { vein.record.Error }
 {
     vein.model.Normalize.normalize(mut draft)
     checked(draft)?
+    let markup = with_cover(text.body, cover)
     sql.tx_write { mut t =>
-        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), cover.clone())? }
+        provide { sql.InTx(t.id()), vein.cable.PubSub.Db } { created_in_tx(draft.clone(), markup)? }
     } catch {
+        vein.record.Error.Invalid(errors) => fail .Invalid(errors),
+        vein.record.Error.NotFound => fail .NotFound,
+        vein.record.Error.Stale => fail .Stale,
+        vein.record.Error.Irreversible { version } => fail .Irreversible { version },
+        vein.record.Error.SchemaMismatch { table, detail } => fail .SchemaMismatch { table, detail },
+        vein.record.Error.Database(e) => fail .Database(e),
         e => fail .Database(e),
     }
+}
+
+/// The body of `Post.create`'s transaction: the insert, the body (`markup`), then the broadcast.
+priv fn created_in_tx(move draft: PostDraft, markup: str) -> Post
+    needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys, vein.cable.PubSub }
+    fails { vein.record.Error }
+{
+    let post = vein.record.create<Post, PostDraft>(draft)?
+    write_body(post, markup)?
+    broadcast_new(post) catch { e => fail .Database(e) }
+    post
+}
+
+/// `markup` with `cover`'s embed element before it (`vein.richtext.embed_tag`), or `markup` alone.
+priv fn with_cover(markup: str, cover: Option<vein.storage.Blob>) -> str needs { vein.crypto.Keys } {
+    let .Some(blob) = cover else { return markup.clone() }
+    "${vein.richtext.embed_tag(blob)}\n$markup"
 }
 
 /// `Invalid` with the rules `value` breaks, if it breaks any.
@@ -94,21 +135,6 @@ priv fn checked<T: vein.model.Validate>(value: T) fails { vein.record.Error } {
     }
 }
 
-/// The body of `Post.create`'s transaction: the insert, the cover's link, then the broadcast.
-/// Every failure is an `sql.Error`, so the transaction rolls back.
-priv fn created_in_tx(move draft: PostDraft, cover: Option<vein.storage.Blob>) -> Post
-    needs { sql.Db, std.sys.Clock, vein.cable.PubSub }
-    fails { sql.Error }
-{
-    let post = vein.record.create<Post, PostDraft>(draft) catch {
-        vein.record.Error.Database(e) => fail e,
-        _ => fail sql.Error.Constraint,
-    }
-    linked_cover(post.id, cover)?
-    broadcast_new(post)?
-    post
-}
-
 /// Prepends `post` to the index's list `#posts` on `POSTS_STREAM`.
 priv fn broadcast_new(post: Post) needs { vein.cable.PubSub } fails { sql.Error } {
     vein.turbo.broadcast(POSTS_STREAM, vein.turbo.stream(.Prepend, "posts", views.posts.post(post))) catch {
@@ -116,21 +142,52 @@ priv fn broadcast_new(post: Post) needs { vein.cable.PubSub } fails { sql.Error 
     }
 }
 
-/// Links `cover` as the post's only cover (any earlier one is unlinked first); nothing for `.None`.
-priv fn linked_cover(id: i64, cover: Option<vein.storage.Blob>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let .Some(blob) = cover else { return }
-    vein.storage.detach(COVER_RECORD, id, COVER_NAME) catch { _ => fail sql.Error.Internal }
-    vein.storage.attach(COVER_RECORD, id, COVER_NAME, blob) catch { _ => fail sql.Error.Internal }
+/// Writes `markup` as `row`'s body (`vein.richtext.write`: sanitised, its embeds checked), in the
+/// transaction the caller provides.
+priv fn write_body(row: Post, markup: str) needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys } fails { vein.record.Error } {
+    let _ = vein.richtext.write("posts", row.id, "body", markup) catch { e => fail post_text_failure(e, "body") }
 }
 
-/// The post's cover, if one is linked.
+/// The post's `body`, a rich text (`vein.richtext`); `.None` when none is stored.
+pub fn Post.body(row: Post) -> Option<vein.richtext.Content> needs { sql.Db } fails { vein.richtext.Error } { vein.richtext.read("posts", row.id, "body")? }
+
+/// The rich text of `row` as its form shows it: each field's stored markup, or empty.
+pub fn post_text(row: Post) -> PostText needs { sql.Db } fails { vein.record.Error } {
+    let body = Post.body(row) catch { e => fail post_text_failure(e, "body") }
+    PostText { body: if body is .Some(c) { c.body.clone() } else { "" } }
+}
+
+/// A `vein.richtext` failure of the field `field` as the record's: markup over the limits is
+/// `Invalid` on that field, a database failure `Database`, the rest a database failure too.
+priv fn post_text_failure(move e: vein.richtext.Error, field: str) -> vein.record.Error {
+    match e {
+        .Markup(_) => {
+            let errors = vein.model.Errors.new()
+            errors.insert(field, .Invalid)
+            .Invalid(errors)
+        },
+        .Database(d) => .Database(d),
+        .NotFound => .NotFound,
+        .Storage(_) => .Database(sql.Error.Internal),
+    }
+}
+
+/// The post's cover: the first file embedded in its body (`vein.richtext` links a text's embeds
+/// in the order the text holds them, and a new cover is written at the head), else the cover
+/// linked to it before bodies were rich texts (`COVER_RECORD`, `COVER_NAME`), else none. The
+/// form takes only `COVER_TYPES`; a file of another type shows "The cover cannot be shown."
 pub fn Post.cover(post: Post) -> Option<vein.storage.Blob> needs { sql.Db } fails { vein.record.Error } {
+    let body = Post.body(post) catch { e => fail post_text_failure(e, "body") }
+    if body is .Some(content) {
+        let embedded = vein.storage.attached(EMBEDS_RECORD, content.id, EMBEDS_NAME) catch { _ => fail .Database(.Internal) }
+        if embedded.get_cloned(0) is .Some(first) { return .Some(first) }
+    }
     let linked = vein.storage.attached(COVER_RECORD, post.id, COVER_NAME) catch { _ => fail .Database(.Internal) }
     linked.get_cloned(linked.len().saturating_sub(1))
 }
 
 /// Stores every draft of `drafts`, each normalised first, in one transaction; how many rows were
-/// written. `Invalid` when one breaks a rule, and then nothing is written.
+/// written. `Invalid` when one breaks a rule, and then nothing is written. The posts have no body.
 pub fn Post.insert_all(move drafts: Vec<PostDraft>) -> u64 needs { sql.Db, std.sys.Clock } fails { vein.record.Error } {
     vein.record.insert_all<Post, PostDraft>(normalized_post(move drafts))?
 }
@@ -154,41 +211,54 @@ priv fn normalized_post(move drafts: Vec<PostDraft>) -> Vec<PostDraft> {
 }
 
 /// `row` with `changes` applied; `Invalid` when they break a rule, `NotFound` when the row is gone.
-/// With a `cover`, the changes and the new cover (replacing the old one) are written in one
-/// transaction, and any other failure there is `Database(e)`.
-pub fn Post.patch(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob> = .None) -> Post
-    needs { sql.Db, std.sys.Clock }
+/// With a `text`, its body is replaced by it; with a `cover`, the cover is embedded at the head of
+/// the body (the text sent, else the body stored), as `Post.create` does. With either, the changes
+/// and the body are written in one transaction, and any other failure there is `Database(e)`.
+pub fn Post.patch(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob> = .None, text: Option<PostText> = .None) -> Post
+    needs { sql.Db, std.sys.Clock, vein.storage.Blobs, vein.crypto.Keys }
     fails { vein.record.Error }
 {
-    if cover.is_none() {
+    if cover.is_none() && text.is_none() {
         return vein.record.patch<Post, PostPatch>(row, changes)?
     }
     checked(changes)?
     sql.tx_write { mut t =>
-        provide { sql.InTx(t.id()) } { patched_in_tx(row, changes.clone(), cover.clone())? }
+        provide { sql.InTx(t.id()) } {
+            let base = match text.clone() {
+                .Some(sent) => sent.body.clone(),
+                .None => post_text(row)?.body.clone(),
+            }
+            let saved = vein.record.patch<Post, PostPatch>(row, changes.clone())?
+            write_body(saved, with_cover(base, cover.clone()))?
+            saved
+        }
     } catch {
-        sql.Error.NotFound => fail .NotFound,
+        vein.record.Error.Invalid(errors) => fail .Invalid(errors),
+        vein.record.Error.NotFound => fail .NotFound,
+        vein.record.Error.Stale => fail .Stale,
+        vein.record.Error.Irreversible { version } => fail .Irreversible { version },
+        vein.record.Error.SchemaMismatch { table, detail } => fail .SchemaMismatch { table, detail },
+        vein.record.Error.Database(e) => fail .Database(e),
         e => fail .Database(e),
     }
 }
 
-/// The body of `Post.patch`'s transaction with a cover. A row that is gone is `sql.Error.NotFound`.
-priv fn patched_in_tx(row: Post, move changes: PostPatch, cover: Option<vein.storage.Blob>) -> Post
-    needs { sql.Db, std.sys.Clock }
-    fails { sql.Error }
-{
-    let saved = vein.record.patch<Post, PostPatch>(row, changes) catch {
-        vein.record.Error.Database(e) => fail e,
-        vein.record.Error.NotFound => fail sql.Error.NotFound,
-        _ => fail sql.Error.Constraint,
-    }
-    linked_cover(saved.id, cover)?
-    saved
-}
-
-/// Deletes `row`; `NotFound` when it is already gone.
+/// Deletes `row` and its rich text, in one transaction; `NotFound` when it is already gone.
 pub fn Post.destroy(row: Post) needs { sql.Db } fails { vein.record.Error } {
-    vein.record.destroy<Post>(row)?
+    sql.tx_write { mut t =>
+        provide { sql.InTx(t.id()) } {
+            vein.richtext.remove("posts", row.id, "body") catch { e => fail post_text_failure(e, "body") }
+            vein.record.destroy<Post>(row)?
+        }
+    } catch {
+        vein.record.Error.Invalid(errors) => fail .Invalid(errors),
+        vein.record.Error.NotFound => fail .NotFound,
+        vein.record.Error.Stale => fail .Stale,
+        vein.record.Error.Irreversible { version } => fail .Irreversible { version },
+        vein.record.Error.SchemaMismatch { table, detail } => fail .SchemaMismatch { table, detail },
+        vein.record.Error.Database(e) => fail .Database(e),
+        e => fail .Database(e),
+    }
 }
 
 /// Every post, newest first: by `created_at`, then by `id`, both descending.
