@@ -116,7 +116,7 @@ change only `tools/vein-upstream`. Steps:
 `GET /session/new` and its cookie. Cookie values are shown as `…`.
 
 ```
-$ curl -i -X POST http://127.0.0.1:3917/session  (session[email]=nobody@example.com, a unknown password, the form's token)
+$ curl -i -X POST http://127.0.0.1:3917/session  (session[email]=nobody@example.com, an unknown password, the form's token)
 HTTP/1.1 303 See Other
 Location: /session/new
 Set-Cookie: _session=…; Path=/; Max-Age=1209600; SameSite=Lax; HttpOnly
