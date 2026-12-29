@@ -54,7 +54,8 @@ A model is a struct with derives; validation is attributes on the draft:
 
 <!-- sample: repo:examples/blog/app/models/post.blood -->
 ```blood
-/// A stored post.
+/// A stored post. Its body is a rich text kept apart from the row (`Post.body`; by hand, Task 13:
+/// it was a `body` column until the migration `move_post_bodies_to_rich_text`).
 @derive(sql.Table, vein.record.Model, vein.model.Named, vein.model.Fields, Eq, Show)
 @sql.Table(name: "posts")
 @vein.model.Named(singular: "post", plural: "posts")
@@ -70,8 +71,6 @@ pub struct PostDraft {
     // ...
     @vein.model.Validate(presence: true, max: 10000)
     pub title: str
-    @vein.model.Validate(presence: true)
-    pub body: str
 }
 ```
 
@@ -85,7 +84,8 @@ record failure into the right status with `vein.web.record.reply` (404, 422, 409
             let post = Post.require(id)?
             // ...
             let _page = vein.view.Page.current()
-            vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post, cover_id, cable_token)))
+            let _body_text = Post.body(post) catch { _e => fail post_text_failure(_e, "body") }
+            vein.web.html(200, views.layouts.application(_page, "Post", views.posts.show(_page, post, _body_text, cover_id, cable_token)))
         })
     }
 ```
@@ -94,7 +94,8 @@ A template declares its parameters first; `<%= … %>` holes are escaped by the 
 
 <!-- sample: repo:examples/blog/app/views/posts/show.html.vein -->
 ```vein-template
-<%@ params(_page: vein.view.Page, post: blog.Post, cover_id: i64, cable_token: str) %>
+<%@ params(_page: vein.view.Page, post: blog.Post, _body_text: Option<vein.richtext.Content>, cover_id: i64, cable_token: str) %>
+<%@ needs { sql.Db, std.sys.Clock, vein.crypto.Keys } %>
 <article id="<%= vein.view.dom_id<blog.Post>(post.id) %>">
 <h1>Post</h1>
 <%# ... %>

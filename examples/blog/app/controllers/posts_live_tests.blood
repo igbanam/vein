@@ -26,7 +26,7 @@ priv layer Turned.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
 /// A post with a 1×1 PNG cover.
 priv fn post_with_cover() -> Post needs { vein.storage.Blobs, sql.Db, std.sys.Clock, vein.crypto.Keys, std.Log } fails { vein.storage.Error, vein.record.Error } {
     let blob = vein.storage.store("cover.png", "image/png", tiny_png())?
-    Post.create(PostDraft { title: "Covered", body: "Body text" }, .Some(blob))?
+    Post.create(PostDraft { title: "Covered" }, PostText { body: "Body text" }, .Some(blob))?
 }
 
 /// The signed id `vein.storage.Files` answers for an upload target, asked for straight from the
@@ -41,9 +41,11 @@ priv fn signed_upload_id() -> str needs { vein.storage.Files } {
     id.as_str() ?? ""
 }
 
-/// How many covers are linked to the post with id 1.
-priv fn covers_of_first_post() -> u64 needs { sql.Db } fails { vein.storage.Error } {
-    vein.storage.attached(COVER_RECORD, 1, COVER_NAME)?.len()
+/// How many covers the post with id 1 has (0 when there is no such post): its body embeds its
+/// cover (`Post.cover`).
+priv fn covers_of_first_post() -> u64 needs { sql.Db } fails { vein.record.Error } {
+    let .Some(post) = Post.find(1) catch { e => fail .Database(e) } else { return 0 }
+    if Post.cover(post)?.is_some() { 1 } else { 0 }
 }
 
 test "the posts index carries a turbo-stream-source" {
@@ -166,6 +168,54 @@ test "a form posted with a forged signed id says the cover is not an upload" {
     }
 }
 
+test "a post form with an empty body answers 422" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let b = signed_in_browser()?
+        assert b.get("/posts/new").status == 200
+        assert b.submit("form", [("post[title]", "Hello"), ("post[body]", "")]).status == 422
+    }
+}
+
+test "an edit form with an empty body answers 422" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Kept" }, PostText { body: "Body text" })?
+        let b = signed_in_browser()?
+        assert b.get("/posts/${post.id}/edit").status == 200
+        assert b.submit("form", [("post[title]", "Kept"), ("post[body]", "")]).status == 422
+    }
+}
+
+test "an edit form with an empty body keeps the post's body" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Kept" }, PostText { body: "Body text" })?
+        let b = signed_in_browser()?
+        let _ = b.get("/posts/${post.id}/edit")
+        let _ = b.submit("form", [("post[title]", "Kept"), ("post[body]", "")])
+        assert post_text(post)?.body == "Body text"
+    }
+}
+
 test "a post form with a title too long to broadcast answers 422 and stores nothing" {
     provide {
         std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
@@ -225,9 +275,39 @@ test "a post without a cover shows no cover frame" {
         Site.Web(test_config()),
     } {
         ready()?
-        let post = Post.create(PostDraft { title: "Bare", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Bare" }, PostText { body: "Body text" })?
         let b = vein.testing.Browser.new()?
         assert vein.testing.select(b.get("/posts/${post.id}"), "turbo-frame#cover").count() == 0
+    }
+}
+
+test "a post's page shows its body's markup rendered" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = Post.create(PostDraft { title: "Marked" }, PostText { body: "<p>Body <strong>text</strong></p>" })?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "dd.body strong").count() == 1
+    }
+}
+
+test "a post's page shows the cover its body embeds" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, Turned.Keys, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let post = post_with_cover()?
+        let b = vein.testing.Browser.new()?
+        assert vein.testing.select(b.get("/posts/${post.id}"), "dd.body figure.embed img").count() == 1
     }
 }
 
@@ -308,7 +388,7 @@ test "a cover that cannot be previewed says so in its frame" {
     } {
         ready()?
         let pdf = vein.storage.store("paper.pdf", "application/pdf", std.bytes.of_str("%PDF-1.4\n%%EOF\n"))?
-        let post = Post.create(PostDraft { title: "Paper", body: "Body text" }, .Some(pdf))?
+        let post = Post.create(PostDraft { title: "Paper" }, PostText { body: "Body text" }, .Some(pdf))?
         let b = vein.testing.Browser.new()?
         assert vein.testing.select(b.get("/posts/${post.id}/cover"), "turbo-frame#cover p").text() == COVER_UNAVAILABLE
     }
@@ -326,7 +406,7 @@ test "a signed-in reader's post page carries the cable's identity token" {
     } {
         ready()?
         let ada = seed_ada()?
-        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Talked about" }, PostText { body: "Body text" })?
         let b = vein.testing.Browser.new()?
         let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
         let token = vein.testing.select(b.get("/posts/${post.id}"), "meta[name=vein-cable-token]").attr("content") ?? ""
@@ -344,7 +424,7 @@ test "a signed-in reader's post page names the post its comments follow" {
     } {
         ready()?
         let _ = seed_ada()?
-        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Talked about" }, PostText { body: "Body text" })?
         let b = vein.testing.Browser.new()?
         let _ = sign_in_with(mut b, ADA_EMAIL, ADA_PASSWORD)
         assert vein.testing.select(b.get("/posts/${post.id}"), "section#comments").attr("data-comments-post") == .Some("${post.id}")
@@ -360,7 +440,7 @@ test "an anonymous reader's post page carries no identity token" {
         Site.Web(test_config()),
     } {
         ready()?
-        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Talked about" }, PostText { body: "Body text" })?
         let b = vein.testing.Browser.new()?
         assert vein.testing.select(b.get("/posts/${post.id}"), "meta[name=vein-cable-token]").count() == 0
     }
@@ -375,7 +455,7 @@ test "an anonymous reader is asked to sign in to comment" {
         Site.Web(test_config()),
     } {
         ready()?
-        let post = Post.create(PostDraft { title: "Talked about", body: "Body text" })?
+        let post = Post.create(PostDraft { title: "Talked about" }, PostText { body: "Body text" })?
         let b = vein.testing.Browser.new()?
         assert vein.testing.select(b.get("/posts/${post.id}"), "section#comments a").attr("href") == .Some(SIGN_IN_PATH)
     }
