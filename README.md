@@ -1,6 +1,6 @@
 # Vein
 
-[![Listed on blood.so](https://blood.so/badges/igbanam--vein.svg)](https://blood.so/project/igbanam--vein/?utm_source=github&utm_medium=badge)
+[![Listed on blood.so](https://blood.so/badges/igbanam--vein.svg)](https://blood.so/project/igbanam--vein/)
 
 **Give your web apps a pulse.** An opinionated web framework for
 [Blood](https://github.com/anomalyco/blood).
