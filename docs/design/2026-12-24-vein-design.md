@@ -1472,8 +1472,10 @@ for a `Local` app (P86). `--vein-tag`, `--vein-rev` and `--vein-path` are mutual
 `vein new` then runs `blood pkg lock` (P94); a failing lock leaves the files and prints the command
 to retry, and for a tag that `--vein-rev` pins a commit instead.
 
-**Installing `vein` (ruling P93).** Until WP-44 ships prebuilt binaries, `vein` is built from a
-two-file host package, because only a root package's `main` may provide `std.sys.Host`:
+**Installing `vein` (ruling P93).** From v0.6.0, prebuilt `vein` archives for macOS arm64, Linux
+arm64 and Linux x86-64 are on each tag's GitHub Release (WP-44, `tools/vein-release`). On another
+platform, or to build from source, `vein` is built from a two-file host package, because only a
+root package's `main` may provide `std.sys.Host`:
 
 ```text
 mkdir vein-host && cd vein-host
