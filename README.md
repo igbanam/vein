@@ -134,9 +134,9 @@ tar -xzf vein-0.6.0-macos-arm64.tar.gz
 ```
 
 On Linux name `linux-arm64` or `linux-x86_64` instead and check with
-`sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 (glibc
-2.41); an older distribution may refuse them, naming a `GLIBC_2.…` version it lacks: build from
-source there. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
+`sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 and need
+glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on the
+release candidate's binaries. On an older distribution, build from source. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
 downloaded `vein about` ends with a line naming the commit and the target it was built from.
 The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
 

@@ -52,8 +52,9 @@ credentials show`); `jobs schedule` sweeps settled messages nightly (`mailbox_sw
 the image: production reads it from `VEIN_MASTER_KEY`, which Kamal passes from `.kamal/secrets`.
 `edit` writes the plain text under `$XDG_RUNTIME_DIR/vein-credentials/` when that folder is
 yours alone, else under `$HOME/.cache/vein-credentials/` (made mode 0700), never in a shared
-temporary folder, then overwrites that file with zeros and removes it; an editor's swap or backup
-files there are removed but not zeroed (`EDITOR="vim -n"` writes no swap file).
+temporary folder, into a file of mode 0600 in a folder of its own; then it overwrites that file
+with zeros and removes the folder. An editor's swap or backup files there are removed but not
+zeroed (`EDITOR="vim -n"` writes no swap file).
 
 Mail in production goes out through SMTP. Set `mail.smtp.host`, `mail.smtp.port`,
 `mail.smtp.implicit_tls` and `mail.smtp.username` in `[production]` of `config/app.toml`, and
