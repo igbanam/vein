@@ -54,6 +54,8 @@ On an idle machine, from the repository root, at the commit being released:
 blood bench --db <worktree>/.blood/store --hw --samples 30 --min-ms 900 --save plans/bench/blog.jsonl examples/blog
 ```
 
-then run the comparing command above twice; both must exit 0 before the file is committed.
+`--save` appends a record to the file rather than replacing it, so remove `plans/bench/blog.jsonl`
+first (the file holds one record). Then run the comparing command above twice; both must exit 0
+before the file is committed.
 Re-record when the example changes what a benchmark's page or job does (its checksum changes,
 and the compare exits 1), or when the toolchain moves (`docs/upgrading-blood.md`).
