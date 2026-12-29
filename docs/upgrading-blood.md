@@ -44,6 +44,13 @@ contracts 25, `symbols()` and the inventory and re-records. The test "the pinned
 baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is
 done. Capture is deterministic: two runs under the same toolchain write identical files.
 
+### Names `vein check` scans for that 0.0.25 lacks
+
+The code rules (`apps/vein/code_scan.blood`) and `vein_check`'s SqlRaw match these names as text;
+every one that exists is tracked in `symbols()` (ruling L-scan-names). These do not exist on 0.0.25:
+
+- `sql.Db.exec` (`statement_sinks`; `blood show sql.Db.exec`: not found).
+
 ## The procedure
 
 Run every command from the repository root (or any folder under it), with
@@ -86,6 +93,9 @@ Run every command from the repository root (or any folder under it), with
    `to-<version>.blood` file per release that has any (0.0.25 ships `to-0.0.24.blood` and none
    of its own); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
    rewrites, checks.
+
+   Check also the names `vein check` scans for that 0.0.25 lacks (below): if a later toolchain
+   adds one, track it (ruling L-scan-names).
 3. **Classify and decide**, finding by finding, by this rule:
 
    | Finding | Who decides |
