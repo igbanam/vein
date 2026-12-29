@@ -41,14 +41,15 @@ After [installing `vein`](#install-vein):
 
 ```sh
 vein new blog && cd blog
-vein generate scaffold Post title:str body:str
+vein generate scaffold Post title:str body:rich_text
 vein generate authentication
 vein db migrate
 vein test
 vein dev
 ```
 
-That is a blog with posts, a sign-in page and a passing test suite, served on port 3000.
+That is a blog with posts whose body is sanitised rich text, a sign-in page and a passing test
+suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
 fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.6.0`); to use an
