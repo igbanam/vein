@@ -393,6 +393,22 @@ two days ago and now), `storage_sweep` at every minute, `jobs schedule` and `job
 trimmed op=trim count=1`; the old session is gone, the live one kept. The trim's `DELETE … LIMIT
 $batch` with `batch` an `i64` bound parameter is accepted by PostgreSQL 19.0 and 15.20.
 
+The server lines in full (pasted by Task 13a from Task 7b's report, its scratch SQLite apps; gate 8
+waits for the words of the same lines on PostgreSQL and prints only those): the clean-up,
+
+```
+INFO  blog: working env=development
+INFO  blog.storage: swept op=sweep_unattached removed=1 kept=0 failed=0 examined=1 rounds=1 more=false
+INFO  blog.storage: swept op=sweep_disk_tmp removed=0 kept=0 failed=0 examined=0
+INFO  vein.job.perform: job performed job=StorageSweep queue=default id=1 attempt=1 duration_ms=2 outcome=ok
+INFO  vein.job.work: stopping signal=SIGTERM
+```
+
+and the session trim, `INFO blogapi.sessions: trimmed op=trim count=1 batches=1 more=false`. On
+the servers (gate 8, Task 13a's runs on PostgreSQL 19.0 and 15.20) the steps passed on
+`pgblog.storage: swept op=sweep_unattached removed=1 failed=0` and `pgblogapi.sessions: trimmed
+op=trim count=1`.
+
 `tools/vein-pg` at this branch's head (the packages are those of the trunk): 50 of 50 on
 PostgreSQL 19.0 and on 15.20 (`--container` given).
 
