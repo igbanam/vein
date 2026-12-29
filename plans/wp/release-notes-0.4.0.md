@@ -96,7 +96,7 @@ CREATE TABLE vein_job_outbox (
 );
 ```
 
-PostgreSQL (recorded SQL, not run against a server; WP-3A):
+PostgreSQL (run on PostgreSQL 15 and 19 against the v0.3.0 `vein_jobs` shape with a row in it, and accepted; WP-3A, wave 4):
 
 ```sql
 ALTER TABLE vein_jobs ADD COLUMN concurrency_key TEXT;
