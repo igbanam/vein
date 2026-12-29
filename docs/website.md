@@ -89,7 +89,10 @@ all of them in one commit:
    - in `WAVES`, set the finished wave's `status` to `'built'` and give it a `date`
      (`'YYYY-MM-DD'`) and, in its summary, the version tagged on it (`(v0.5.0)`); then set the
      next wave's `status` to `'building'` if work on it has started (leave it `'planned'` when
-     no wave is in flight, and say what comes next in the status page's prose);
+     no wave is in flight, and say what comes next in the status page's prose). When the site
+     is written before the wave merges (the landing steps run on the wave's trunk, before its
+     checkpoint), the date is the day the merge is expected, and the lead corrects it at the
+     checkpoint if the merge is later;
    - in `PARITY`, change the `status` of each row that landed (for example `'building'` →
      `'built'`), and its `wave` where it names the wave that delivered it.
 2. The static wave lists shown without JavaScript, which must match `WAVES`:
@@ -103,11 +106,17 @@ all of them in one commit:
    exercised". The heading reads "Building now: wave …" while a wave is in flight. When none is,
    it reads "Next: …" and says what is planned next and on whose word (after wave 3 it first read "Next:
    Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25, and after
-   wave 3b it reads "Next: wave 4"). Keep the id.
+   wave 3b it reads "Next: wave 4"; after wave 4, the last wave of the plan, it reads "Next:
+   after wave 4" and lists what is left, each item Later, from `plans/STATUS.md`). Keep the id.
+   "Not yet exercised" lists only what the wave's real runs did not reach: take it from the
+   runs' reports and the release notes, and drop what a run has now exercised.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
    being built has the chip `<span class="chip chip--live">Building</span>`; when it lands, its
    chip becomes `<span class="chip">Built</span>`, it drops the `report--live` class, and the text
-   says the day it merged into `release`. Update "What comes after wave …" at the end of the list.
+   says the day it merged into `release`. Its `report__ref` names the release and the merge
+   (`v0.5.0, merge 7dfeb7b`); written before the merge exists, it names the release alone
+   (`v0.6.0`) and the lead adds the merge id at the checkpoint. Update "What comes after wave …"
+   at the end of the list.
 5. The landing page, `site/index.html`. It is the pitch, so a wave that lands must show there,
    not only in the roadmap. Wave 3 shipped without any of this, and the page went on selling the
    Vein of the wave before. Its sections, in order: `hero`, `strip`, `first-pulse`, `network`,
@@ -141,7 +150,11 @@ all of them in one commit:
      app. Check it against the "What is coming" sections of the docs pages: same items, same
      status words;
    - `vital-signs`: it says there are no numbers until they are measured. When measurements
-     exist, they go there with how they were taken; until then, quote none anywhere;
+     exist, they go there with how they were taken; until then, quote none anywhere. The
+     example app's benchmarks (`examples/blog/bench.blood`, since v0.6.0) are regression checks
+     against a saved baseline, not figures for an app: quote one only when
+     `plans/bench/README.md` says its baseline was measured on an idle machine, and say how;
+     while that file says PROVISIONAL, name the benchmarks and quote no number;
    - `experimental` and the footer: the version, and "Built is not the same as proven".
 6. The docs pages. Every feature page has the same three fixed parts (see "Adding a docs page"):
    the opening "What you can build with it" paragraph, the "What is built" list (`id="status"`)
@@ -176,8 +189,10 @@ all of them in one commit:
    `experimental` section). Search for the old tag:
 
    ```sh
-   grep -rn "v0.5.0" README.md site/
+   grep -rn "v0.5.0\|wave 4\|Planned (wave 4)" README.md site/
    ```
+
+   (the old tag, the wave that landed and its planned items; for v0.6.0 that was this line).
 
    Not every hit moves. A mention that says when something arrived stays ("Built (wave 3,
    v0.4.0)", "since v0.4.0", a wave's summary); a mention that means "the current version" moves
@@ -191,7 +206,13 @@ all of them in one commit:
     notes under `plans/wp/`). They are the steps that were run, in order, on an app made by the
     previous released `vein` (built from the recipe at its tag, in a scratch folder outside the
     repository): a step that was not run is not written, and the section ends with what was run
-    and what was not. The older sections stay below, each under its own `h2` with its old id.
+    and what was not. For v0.6.0 the runs' steps were written to
+    `plans/wp/upgrade-0.5.0-to-0.6.0.md`, and the section copies that file. The section's
+    "Known limits" (`id="known-limits"`, linked from the landing page) follows the new release
+    notes as they stand at the release, and the docs pages' "Before you rely on it" lists carry
+    the ones their readers would trip on. The older sections stay below, each under its own `h2`
+    with its old id. The Upgrading entry's summary in `site/assets/data/docs-nav.js` and its card
+    in `site/docs/index.html` name the new version, word for word alike.
     When the toolchain moves, the pages that tell users to set `BLOOD_TOOLCHAIN` for the old
     version (the install page's note, the README) are rewritten to what is true of the new one;
     for v0.5.0 that was "unset it": an upgraded app is refused while the old value is set.
@@ -291,8 +312,10 @@ and the code beside it. To add one:
    version: "Code from `examples/blog`, as in vX.Y.Z. The demo simulates it in your browser."
    (name the generator or the package instead where that is the source; demos 08 to 11).
    "Illustrates the design; names may change." is only for a demo whose code is still the
-   design's and not what the example app or the generator has (demos 01 to 07 in v0.4.0). When
-   such a demo's code is replaced by real code, change its caption too.
+   design's and not what the example app or the generator has (demos 01 to 07 in v0.4.0; demos
+   01, 02, 05 and 06 in v0.6.0, after 03, 04 and 07 moved to `examples/blog` code). When such a
+   demo's code is replaced by real code, change its caption too, and lower
+   `SITE_UNCHECKED_CEILING` (see "Code samples").
 6. Update the count in the section's heading and in `demos.css`, then try it in both themes,
    at phone width, with the keyboard, and with reduced motion.
 
@@ -302,7 +325,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release` and in the version named on the installation page (`v0.5.0` now). |
+| Built | Merged into `release` and in the version named on the installation page (`v0.6.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
@@ -321,8 +344,10 @@ When you write for the site:
   intention, not a plan", or left out;
 - a row of the parity map is Built only if all of what it names is in Vein. Where a design row
   covers more than was tried, split it or say in its note what has never been tried;
-- say what is built but not proven where a reader would rely on it (PostgreSQL not run against
-  a server, S3 against MinIO only, no real `kamal setup`, unaudited cryptography);
+- say what is built but not proven where a reader would rely on it (in v0.6.0: S3 against MinIO
+  only, no real `kamal setup`, x86-64 Linux under emulation only, SMTP's TLS never run,
+  unaudited cryptography; and the limits that were found, such as a hung PostgreSQL server
+  stalling the app's server);
 - make no promise of production readiness. Vein and Blood are experimental and the site says so
   near the top and in full in the `experimental` section;
 - use the anatomy words (circulation, pulse, vital signs and the like) only as eyebrow labels, not
@@ -360,8 +385,8 @@ The scripts, all for an app named `blog`:
 | `new` | `vein new blog` |
 | `new_api` | `vein new blog --api` |
 | `new_pg` | `vein new blog --database postgresql` |
-| `scaffold` | `new`, then `vein generate scaffold Post title:str body:str` (First Pulse before sign-in) |
-| `pulse` | `scaffold`, then `vein generate authentication` (First Pulse's three commands) |
+| `scaffold` | `new`, then `vein generate scaffold Post title:str body:str` (a post whose body is a column of its row, as the concept pages quote it) |
+| `pulse` | `new`, then `vein generate scaffold Post title:str body:rich_text`, then `vein generate authentication` (First Pulse's three commands since v0.6.0) |
 | `auth` | `new`, then `vein generate authentication` |
 | `auth_api` | `new_api`, then `vein generate authentication` |
 | `channel` | `new`, then `vein generate channel Comments` |
