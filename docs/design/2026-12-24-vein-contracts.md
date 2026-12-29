@@ -3005,7 +3005,9 @@ pub enum Error { BadName { name: str }, BadField { text: str }, AnchorMissing { 
 pub struct File { pub path: str, pub contents: str, pub executable: bool = false }
 pub struct Edit { pub path: str, pub anchor: str, pub insert: str, pub optional: bool = false }
 /// An `optional` edit whose file or anchor is missing is skipped by `vein generate` (listed as
-/// `skip <path> has no line '<anchor>' … add it there by hand: <line>`) instead of refusing the
+/// `skip <path> has no line '<anchor>' … add it there by hand: <line>`, or, for an insert of
+/// several lines, `… add these lines there by hand:` followed by each line on its own indented
+/// line, to paste as printed; ruling L-fw-skip-lines) instead of refusing the
 /// plan; `apply_edit` itself still fails `AnchorMissing`. The model generator's `// vein:models`
 /// edit is optional (lead ruling G3, so `model` and `scaffold` work in an app made before 0.4.0).
 pub struct Plan { pub files: Vec<File>, pub edits: Vec<Edit>, pub notes: Vec<str> }
