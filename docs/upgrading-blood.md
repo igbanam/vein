@@ -94,7 +94,7 @@ Run every command from the repository root (or any folder under it), with
    of its own); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
    rewrites, checks.
 
-   Check also the names `vein check` scans for that 0.0.25 lacks (below): if a later toolchain
+   Check also the names `vein check` scans for that 0.0.25 lacks (the list under "Names `vein check` scans for that 0.0.25 lacks", above): if a later toolchain
    adds one, track it (ruling L-scan-names).
 3. **Classify and decide**, finding by finding, by this rule:
 
