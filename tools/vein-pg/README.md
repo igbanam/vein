@@ -37,3 +37,8 @@ Exit codes: 0 when every selected check passed; 1 when one failed or none matche
   to `127.0.0.1`, a password generated per run and kept in no file). Never point it at a database
   you care about: it creates and drops schemas.
 - Without a server it is reported `blocked`, never passed.
+- **`--url` puts the password in the process's arguments.** The tool never prints it, but while
+  it runs any user of the machine who can list processes (`ps`, `/proc/<pid>/cmdline`) can read
+  the URL, password included, and a shell may keep the command in its history. Use a throwaway
+  server with a password made for the run, as the wave's runs do, never a real one. A
+  `--url-file` that reads the URL from a file is planned for a later wave.

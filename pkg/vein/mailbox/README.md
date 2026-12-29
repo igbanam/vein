@@ -78,6 +78,10 @@ gives functions, one table and a log target; the app owns the route, the job and
 - **No rate limit of its own.** Let only the relay reach `RELAY_PATH`; put size and rate limits on
   the relay. The password is a long random secret (the generator makes 32 random bytes).
 - A configured password over 756 bytes refuses every request (its header passes 1,024 bytes).
+- **A message costs about three times its size in memory.** While the generated root takes a body
+  in, the process holds up to about three times `max_bytes` for it at the peak, and it takes in at
+  most two at once: about 150 MiB with the default 25 MiB, about 600 MiB at the 100 MiB most
+  (ruling L-fw-relay-memory).
 - In a generated app the relay cannot see a request's peer: with `web.force_tls` on, a relay
   request that did not arrive as HTTPS is refused 403, even from the same machine; with it off,
   plain HTTP is taken in. Give the relay an `https://` address.

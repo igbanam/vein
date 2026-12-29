@@ -289,6 +289,9 @@ still ignores `--prepare`, release notes step 5). The generated arms:
 - `serve --prepare` opens, migrates under the migrator lock and only then starts workers. On SQLite it
   first makes the database's folder. **On PostgreSQL the database must already exist**: `--prepare`
   does not create it (this amends W3-11's "create the database if missing"; `createdb` once).
+  On PostgreSQL a second migrator (another `serve --prepare` or `db migrate` on the same database)
+  waits for the first to finish, with no time limit: one migrator runs at a time by design, and no
+  `lock_timeout` is set (wave 4, ruling L-lock-wait).
 - `db check` calls `check_times` per model (W3-21).
 
 ## 3. `vein.inflect`
@@ -2637,7 +2640,10 @@ connect fails; measured on PostgreSQL 15 and 19 (not asserted by a check): one p
 window waited the pool's connect timeout (10 s with `sql.pg`'s default) when the server could not
 be reached; a restarted server refused connects at once (no poll over 30 ms) and listening resumed
 within one back-off window of the server answering (WP-3A-a). Give the cable's pool a short
-`connect_timeout` in its URL. A topic in a log line is its first 64 bytes, every byte outside
+`connect_timeout` in its URL. That bound holds for a server that refuses or closes connections
+only: a server that accepts the connection and then does not answer (a paused one) may stall the
+connect too, past the timeout (not measured; wave 4, ruling L-db-hang-scope; the hung-server
+limit below). A topic in a log line is its first 64 bytes, every byte outside
 printable ASCII written `?` (34c-logtopic). Inside a caller's transaction (`sql.InTx`) the publish
 is a savepoint and the topic's `pg_advisory_xact_lock` is held until the caller commits (other
 publishers on the topic wait; two transactions publishing on two topics in opposite orders can
@@ -2648,19 +2654,28 @@ topic's lock is held to the caller's commit (a publisher elsewhere waited the wh
 `NOTIFY` is sent before that commit so the message reaches readers by their 1 s sweep, and a
 failed 100th publish stores the message once, in a caller's transaction too (a double store needs
 a commit whose reply was lost, which was not reproduced). Every 100th publish trims rows older
-than `vein.cable.pg.Config.retention` (24 h) through `store_message`.
+than `vein.cable.pg.Config.retention` (24 h) through `store_message`. A publish waits for as long
+as another transaction holds its topic's lock, with no time limit (wave 4, ruling L-lock-wait): no
+`lock_timeout` is set, because the publish may run inside the caller's transaction, where
+`SET LOCAL lock_timeout` would change the caller's own lock timeout. So a publisher on a request
+path can wait on a long transaction that published on the same topic.
 
 Known limit, a PostgreSQL server that hangs (wave 4, ruling L-db-hang-limit, which closes
-L-db-hang; Task 6b's measured outage; upstream https://github.com/anomalyco/blood/issues/10933,
-`plans/upstream.md`): "A PostgreSQL server that stops answering without refusing connections (a
-hung server, a network partition) stalls the app's server: Blood 0.0.25's `pg` has no read
-deadline, so a query waits until the database answers, and the worker that runs it answers
-nothing meanwhile, its health check `/up` included. While a page follows a live update the
-cable's pump queries every second, so this begins at once; otherwise it begins with the first
-request that reads the database. It ends the moment the database answers again. A database that
-refuses connections does not stall the server: requests that need it fail at once (500), `/up`
-keeps answering, and while a page follows a live update the cable logs its store's failures (at
-most once per 5 to 60 seconds per operation and topic, below)." Measured in fix part 2's Step A
+L-db-hang, its scope widened by ruling L-db-hang-scope; Task 6b's measured outage; upstream
+https://github.com/anomalyco/blood/issues/10933, `plans/upstream.md`): "A PostgreSQL server that
+stops answering without refusing connections (a hung server, a network partition) stalls every
+process that queries it: Blood 0.0.25's `pg` has no read deadline, so a query waits until the
+database answers. In the app's server the worker that runs the query answers nothing meanwhile,
+its health check `/up` and the mail relay's route included. `jobs work` (and with it inbound
+mail's routing jobs), `jobs schedule`, `jobs relay`, `db migrate` and `serve --prepare` stop where
+they are. While a page follows a live update the cable's pump queries every second, so the
+server's stall begins at once; otherwise it begins with the first request that reads the
+database. It ends the moment the database answers again. A database that refuses or drops
+connections does not stall the server: requests that need it fail once the connect fails (500;
+at once when it is refused), `/up` keeps answering, and while a page follows a live update the
+cable logs its store's failures (at most once per 5 to 60 seconds per operation and topic,
+below). A connect timeout bounds only that case: a server that accepts the connection and then
+does not answer (a paused one) may stall the connect too (not measured)." Measured in fix part 2's Step A
 (PostgreSQL 15.20, `docker pause`, one worker, `sample` stacks): the one blocking call is
 `pg.conn_read_exact` → `pg.TcpTransport.read_some` → `read(2)` on the app's request pool, reached
 from `Site.Tick` → `vein.cable.pump_topic` → `vein.cable.pg.PubSub.poll` (a stream open, then the
@@ -2990,7 +3005,9 @@ pub enum Error { BadName { name: str }, BadField { text: str }, AnchorMissing { 
 pub struct File { pub path: str, pub contents: str, pub executable: bool = false }
 pub struct Edit { pub path: str, pub anchor: str, pub insert: str, pub optional: bool = false }
 /// An `optional` edit whose file or anchor is missing is skipped by `vein generate` (listed as
-/// `skip <path> has no line '<anchor>' … add it there by hand: <line>`) instead of refusing the
+/// `skip <path> has no line '<anchor>' … add it there by hand: <line>`, or, for an insert of
+/// several lines, `… add these lines there by hand:` followed by each line on its own indented
+/// line, to paste as printed; ruling L-fw-skip-lines) instead of refusing the
 /// plan; `apply_edit` itself still fails `AnchorMissing`. The model generator's `// vein:models`
 /// edit is optional (lead ruling G3, so `model` and `scaffold` work in an app made before 0.4.0).
 pub struct Plan { pub files: Vec<File>, pub edits: Vec<Edit>, pub notes: Vec<str> }
@@ -3727,6 +3744,17 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 
 
 The inventory and this table agree in both directions (ruling P43), each checked by a test in `tools/vein-upstream/symbols_tests.blood`: forward, table to inventory, "the inventory names every symbol in the table" (every `symbols()` path is named in the inventory); reverse, inventory to table, "the table lists every upstream name the inventory names" (every upstream name the inventory names is in `symbols()`, and so in a row above). A supporting type lists `vein-upstream` as its user when only the inventory needs it. A package is listed as a user only for a symbol one of its signatures names today; planned use is added by the lead, at merge, when a package first calls the symbol (ruling P48, as above). Whenever this table, `symbols()` or the inventory changes, the pinned toolchain's baseline (`plans/upstream/baseline-<pin>.json`) is re-recorded in the same merge; the test "the pinned toolchain's baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is.
+
+What stays untracked (ruling W1-4, wave 1): the everyday `std` basics, such as `std.Tape` and the
+common `std.text` helpers (`from_utf8`, `lower`, `show`, `split_once`), are not listed. They are
+used in most files of every package, so a rename or removal upstream fails `blood check` on the
+whole workspace at once: the compiler already gives the warning the inventory exists to give, and
+listing them would add rows to keep current without adding a check. A `std` name is tracked when
+a check other than the compiler rests on it (a scan that matches it as text, ruling L-scan-names),
+when a task first brings it into the workspace (`std.text.trim_end` in the P48 commit,
+`std.text.trim_start` in the Task 13a tail), or at the lead's direction
+(`std.text.ascii_lower_str`, in the same tail). The Task 14 p48-tail review named everyday
+`std.text` and `std.Tape` as untracked; they stay so under W1-4.
 
 Wave 4 (WP-43c, H12d): the signature baseline (`tools/vein-upstream/baseline.blood`) now reads a
 service operation asked for alone (`fn std.sys.Clock.now() -> u64`, printed without `pub`), so

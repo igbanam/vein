@@ -26,7 +26,8 @@ One `vein new` writes an app that builds, passes its tests and serves a page. In
 - **Rich text.** A `body:rich_text` field: markup sanitised on write and on render, with files
   embedded by signed reference.
 - **Clean-up built in.** Nightly jobs remove unattached files, settled mail and expired API
-  sessions, and every store that holds personal data has a retention setting.
+  sessions; every store that holds personal data has a documented retention and deletion path,
+  and the clean-up jobs have settings.
 - **Sign-in from one command.** `vein generate authentication` writes users, sessions and password
   reset as code you own; API apps get bearer tokens.
 - **Channels.** WebSocket channels that deny by default.
@@ -83,8 +84,8 @@ the transaction itself: the
 Early. v0.6.0 (wave 4) adds inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
 (`vein.richtext`, the `rich_text` field); runs PostgreSQL apps on a real server (PostgreSQL 19 is
 recommended, 15 and newer are supported, and both were run for this release); adds the nightly
-clean-up and a retention setting for every store of personal data; fixes what the project's own
-security review found; holds every code sample on the website to the code by a test, with a
+clean-up, with settings, and a documented retention and deletion path for every store that holds
+personal data; fixes what the project's own security review found; holds every code sample on the website to the code by a test, with a
 README for every package and a skill for coding agents (`skills/vein/SKILL.md`); and ships
 prebuilt `vein` binaries for macOS arm64, Linux arm64 and Linux x86-64 (the last proved under
 emulation only). v0.5.0 (wave 3b) moved v0.4.0 to Blood 0.0.25; v0.4.0 (wave 3) was the rest of
@@ -93,8 +94,10 @@ generator, `vein dev`, `vein ci` and deploy files. How to upgrade an app made by
 version, and the known limits of this one, are on the
 [upgrading page](https://igbanam.github.io/vein/docs/upgrading/). What is still to come is in
 `plans/STATUS.md`. S3 has been run against MinIO only, and `kamal setup` has never been run. A
-PostgreSQL server that hangs stalls the app's server until it answers (Blood's `pg` has no read
-deadline yet, [anomalyco/blood#10933](https://github.com/anomalyco/blood/issues/10933)). The
+PostgreSQL server that hangs stalls every process that queries it (the app's server and its
+health check, the job worker, the scheduler, the outbox relay and migrations) until it answers
+(Blood's `pg` has no read deadline yet,
+[anomalyco/blood#10933](https://github.com/anomalyco/blood/issues/10933)). The
 cryptography (`vein.crypto`) is unaudited (decision D2): do not use it to protect anything that
 matters yet.
 
@@ -131,7 +134,9 @@ tar -xzf vein-0.6.0-macos-arm64.tar.gz
 ```
 
 On Linux name `linux-arm64` or `linux-x86_64` instead and check with
-`sha256sum -c --ignore-missing SHA256SUMS`. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
+`sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 (glibc
+2.41); an older distribution may refuse them, naming a `GLIBC_2.…` version it lacks: build from
+source there. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
 downloaded `vein about` ends with a line naming the commit and the target it was built from.
 The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
 

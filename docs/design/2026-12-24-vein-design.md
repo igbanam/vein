@@ -904,7 +904,8 @@ lists the migrations compiled into the binary; a test fails if a file in `db/mig
 from the list. Applying uses the bookkeeping table upstream `sql.migrate` defines (version,
 name, SHA-256 checksum), so an edited applied migration is refused. Rollback is Vein's own
 transaction: run `down`, delete the row. One migrator runs at a time, guarded by a database
-advisory lock on PostgreSQL and the write lock on SQLite.
+advisory lock on PostgreSQL and the write lock on SQLite. On PostgreSQL a second migrator waits
+for the first to finish, with no time limit (wave 4, ruling L-lock-wait; contracts 2).
 
 **Schema truth.**
 The struct declares the columns; the database must agree. `<app> db check` compares
@@ -1252,12 +1253,16 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   socket when the page's token changes (L4). Signed stream names and 12-hour tokens cannot be
   revoked short of key rotation. The event streams and sockets no longer share one topic
   namespace: a channel's stream is the topic `vein.cable.CHANNEL_TOPIC_PREFIX` + its name (wave 4,
-  ruling L-topic-split, contracts 20). Known limit (wave 4, ruling L-db-hang-limit): on PostgreSQL,
-  a server that hangs without refusing connections stalls the app's server, `/up` included, until
-  it answers again, because Blood 0.0.25's `pg` has no read deadline (contracts 20; upstream
-  https://github.com/anomalyco/blood/issues/10933); a server that refuses connections stalls
-  nothing, and the pump's store failures are logged at most once per 5 to 60 seconds per operation
-  and topic (L-cable-warn-rate).
+  ruling L-topic-split, contracts 20). Known limit (wave 4, rulings L-db-hang-limit and
+  L-db-hang-scope): on PostgreSQL, a server that hangs without refusing connections stalls every
+  process that queries it until it answers again (the app's server, `/up` included; `jobs work`,
+  `jobs schedule`, `jobs relay`, `db migrate`, `serve --prepare`), because Blood 0.0.25's `pg` has
+  no read deadline (contracts 20; upstream https://github.com/anomalyco/blood/issues/10933); a
+  server that refuses or closes connections stalls nothing, and the pump's store failures are
+  logged at most once per 5 to 60 seconds per operation and topic (L-cable-warn-rate). The
+  cable's connect timeout bounds only that case; a paused server may stall the connect too (not
+  measured). A publish waits, with no time limit, while another transaction holds its topic's
+  lock (ruling L-lock-wait).
   `vein.cable.pg.PubSub(config, pool: sql.pg.Pool)` (WP-34c; a struct cannot be a `needs` entry, 34c-pool)
   stores through `PubSub.Db`'s steps under a per-topic advisory lock (ids commit in order within
   a topic), sends `NOTIFY` after the commit, and re-reads a topic on a notification or a 1 s
@@ -1566,13 +1571,16 @@ otherwise; CIDR matching is WP-43's.
 
 Wave 4 (WP-43c-2): a new full app's production names the session cookie `__Host-<app>_session`
 (`web.session_cookie`; ruling L-host-cookie), which needs `web.force_tls` on, and its
-`.gitignore` lists `.env*`. Known limit for a PostgreSQL deployment (ruling L-db-hang-limit;
-contracts 20, upstream https://github.com/anomalyco/blood/issues/10933): a PostgreSQL server that
-stops answering without refusing connections (a hung server, a network partition) stalls the
-app's server, its health check `/up` included, from the first query (at once while a page follows
-a live update) until the database answers again; Blood 0.0.25's `pg` has no read deadline. A
-database that refuses connections stalls nothing: requests that need it fail at once (500) and
-`/up` keeps answering.
+`.gitignore` lists `.env*`. Known limit for a PostgreSQL deployment (rulings L-db-hang-limit and
+L-db-hang-scope; contracts 20, upstream https://github.com/anomalyco/blood/issues/10933): a
+PostgreSQL server that stops answering without refusing connections (a hung server, a network
+partition) stalls every process that queries it until the database answers again; Blood 0.0.25's
+`pg` has no read deadline. The app's server stalls, its health check `/up` included, from the
+first query (at once while a page follows a live update); so do `jobs work`, `jobs schedule`,
+`jobs relay`, `db migrate` and `serve --prepare`. A database that refuses or closes connections
+stalls nothing: requests that need it fail once the connect fails (500) and `/up` keeps
+answering. A connect timeout bounds only that case; a paused server may stall the connect too
+(not measured).
 
 ### 9.18 API-only apps
 
@@ -1691,15 +1699,18 @@ Generated apps start from minimisation: the session holds an id and a CSRF secre
 filter parameters matching a configurable list (`password`, `token`, `secret`, `key`, `email`
 by default), failed-job rows and cable messages are trimmed after a configured retention period,
 and `Sealed` columns exist for fields that must be encrypted at rest. Each store that can hold
-personal data documents its retention setting and its deletion path.
+personal data documents its retention and its deletion path; the clean-up jobs have settings, not
+every store (wave 4, ruling L-fw-retention-words).
 
 ### 10.4 Concurrency and process model
 
 Upstream's server runs one reactor, and a handler that blocks on PostgreSQL blocks every
-connection (F10). Wave 4 measured the worst case (ruling L-db-hang-limit, a known limit in 0.6.0):
-a PostgreSQL server that hangs without refusing connections blocks the worker that queries it, `/up`
-included, until it answers, because Blood 0.0.25's `pg` has no read deadline (contracts 20;
-https://github.com/anomalyco/blood/issues/10933). Version 1 behaviour:
+connection (F10). Wave 4 measured the worst case (ruling L-db-hang-limit, a known limit in 0.6.0;
+its scope, ruling L-db-hang-scope): a PostgreSQL server that hangs without refusing connections
+blocks the worker that queries it, `/up` included, until it answers, because Blood 0.0.25's `pg`
+has no read deadline (contracts 20; https://github.com/anomalyco/blood/issues/10933). The same
+holds for every other process that queries it: `jobs work`, `jobs schedule`, `jobs relay`,
+`db migrate` and `serve --prepare`. Version 1 behaviour:
 
 - The default is correct and simple: one reactor, handlers run inline. This suits SQLite, where
   queries are in-process calls.

@@ -119,15 +119,19 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
   matching waits on upstream.
 - A request body is read whole into memory before the app sees it (`BodyPlan.Spool` is not built in
   Blood 0.0.25).
-- **A PostgreSQL server that stops answering stalls the worker that reads from it** (ruling
-  L-db-hang-limit). When the server is paused, or a network drops its packets, a query waits until
-  the server answers: Blood 0.0.25's `pg` has no read deadline. The serving worker that runs the
-  query answers nothing meanwhile, so every request that worker would answer waits, `/up`
-  included. While a page follows a live update the cable's pump reads the database on every tick,
-  so this begins at once; otherwise it begins with the first request that reads the database. It
-  ends the moment the server answers again. A server that refuses connections (stopped) is not
-  affected: `/up` stays fast and a request that needs the database fails at once. Filed upstream
-  as https://github.com/anomalyco/blood/issues/10933.
+- **A PostgreSQL server that stops answering stalls every process that reads from it** (rulings
+  L-db-hang-limit and L-db-hang-scope). When the server is paused, or a network drops its
+  packets, a query waits until the server answers: Blood 0.0.25's `pg` has no read deadline. The
+  serving worker that runs the query answers nothing meanwhile, so every request that worker would
+  answer waits, `/up` and the mail relay's route included. `jobs work` (inbound mail's routing
+  jobs with it), `jobs schedule`, `jobs relay`, `db migrate` and `serve --prepare` stop where they
+  are too. While a page follows a live update the cable's pump reads the database on every tick,
+  so the server's stall begins at once; otherwise it begins with the first request that reads the
+  database. It ends the moment the server answers again. A server that refuses or drops
+  connections (stopped) is not affected: `/up` stays fast and a request that needs the database
+  fails once the connect fails. A connect timeout bounds only that case: a server that accepts
+  the connection and then does not answer may stall the connect too (not measured). Filed
+  upstream as https://github.com/anomalyco/blood/issues/10933.
 - `send_file` takes the type from the file name's extension (Blood's `http.serve_file`), so a name
   a user chose decides it: a user's HTML saved as `.txt` is shown as text on this origin. Serve
   user uploads through `vein.storage`, which decides the type from the bytes. Under the sandbox

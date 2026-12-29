@@ -220,8 +220,14 @@ test runner, so this is its only check. Chrome is enough; Firefox or Safari if t
    101, and the first one is closed (a close frame, not still open); the Messages of the new socket
    show `welcome`, `subscribe`, `confirm`. Send a comment: it shows as `user 2: …` (Grace's own
    identity), never `user 1`.
-4. Sign out and stay signed out on a post page: Expected: the socket closes and no new one opens
-   (the anonymous page has no token; the section 6 step 7 result).
+4. Sign out and stay signed out on a post page: Expected: the first socket sends `unsubscribe` and
+   closes, and a new socket opens at once without a `token` parameter (the page has no token now,
+   and the script reopens on a changed token, as its header says); the server answers `welcome`
+   and pings it, and nothing is subscribed on it (no `confirm`). It stays open until the next
+   sign-in replaces it. A fresh anonymous page, loaded rather than reached by sign-out, opens no
+   socket (the section 6 step 7 result). (Reworded in wave 4, ruling L-fw-cable-anon: this step
+   used to expect that no new socket opens; the browser pass of 0.6.0, finding 3, saw the script
+   do what its header says, unchanged since 0.5.0.)
 5. Console: no errors.
 
 ## 10. An anonymous visitor cannot write or request an upload target (W2)
