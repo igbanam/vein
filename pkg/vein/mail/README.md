@@ -42,7 +42,9 @@ contract is section 17 of `docs/design/2026-12-24-vein-contracts.md`.
   larger ones.
 - `Delivery.File` writes with the process's umask, so its files may be readable by other users of
   the machine: development only.
-- `Delivery.Log` logs the subject (cut to 200 characters) with the counts: development only.
+- **`Delivery.Log` writes the subject into the log** (cut to 200 characters) with the counts. A
+  subject can hold personal data (a name, an order, a reset notice), and a log is kept and shipped
+  where mail is not: use it in development only, never in production.
 - The multipart boundaries are drawn from the message id: pass a fresh random one per message
   (the layers here and `vein.mail.smtp` do).
 - `Message.html` is `Option<str>` (a message is stored as JSON on the queue); `vein check` does
@@ -55,4 +57,5 @@ Messages hold addresses, names and whatever the app writes. Vein keeps none of t
 into the development folder you name (delete it by hand). A message queued as a job is a row of
 `vein_jobs` until its job finishes; a job that fails stays in the failed set until
 `jobs.failed_retention_days` (30 by default) passes (see `vein.job`). `deliver`'s record holds no
-address or subject.
+address or subject; `Delivery.Log`'s record holds the subject (no address), so it lives as long as
+the log does: development only.

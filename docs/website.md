@@ -347,7 +347,7 @@ When you write for the site:
 - say what is built but not proven where a reader would rely on it (in v0.6.0: S3 against MinIO
   only, no real `kamal setup`, x86-64 Linux under emulation only, SMTP's TLS never run,
   unaudited cryptography; and the limits that were found, such as a hung PostgreSQL server
-  stalling the app's server);
+  stalling every process that queries it);
 - make no promise of production readiness. Vein and Blood are experimental and the site says so
   near the top and in full in the `experimental` section;
 - use the anatomy words (circulation, pulse, vital signs and the like) only as eyebrow labels, not

@@ -38,15 +38,17 @@ Generated PostgreSQL full apps provide it. The contract is section 20 of
 
 ## Limits
 
-- **A PostgreSQL server that stops answering stalls the worker that reads from it** (ruling
-  L-db-hang-limit). When the server is paused, or a network drops its packets, a query waits until
-  the server answers: Blood 0.0.25's `pg` has no read deadline. The serving worker that runs the
-  query answers nothing meanwhile, so every request that worker would answer waits, `/up`
-  included. While a page follows a live update the cable's pump reads the database on every tick,
-  so this begins at once; otherwise it begins with the first request that reads the database. It
-  ends the moment the server answers again. A server that refuses connections (stopped) is not
-  affected: `/up` stays fast and a request that needs the database fails at once. Filed upstream
-  as https://github.com/anomalyco/blood/issues/10933.
+- **A PostgreSQL server that stops answering stalls every process that reads from it** (rulings
+  L-db-hang-limit and L-db-hang-scope). When the server is paused, or a network drops its
+  packets, a query waits until the server answers: Blood 0.0.25's `pg` has no read deadline. The
+  serving worker that runs the query answers nothing meanwhile, so every request that worker would
+  answer waits, `/up` and the mail relay's route included. `jobs work` (inbound mail's routing
+  jobs with it), `jobs schedule`, `jobs relay`, `db migrate` and `serve --prepare` stop where they
+  are too. While a page follows a live update the cable's pump reads the database on every tick,
+  so the server's stall begins at once; otherwise it begins with the first request that reads the
+  database. It ends the moment the server answers again. A server that refuses or drops
+  connections (stopped) is not affected: `/up` stays fast and a request that needs the database
+  fails once the connect fails. Filed upstream as https://github.com/anomalyco/blood/issues/10933.
 - Measured on PostgreSQL 15.20 with one worker: under `docker pause` `/up` timed out with a stream
   open, and also with none once a request read the database; it answered in under a millisecond
   after the unpause. Under `docker stop` (96 s) `/up` answered 200 every time (slowest 11 ms),
@@ -56,11 +58,18 @@ Generated PostgreSQL full apps provide it. The contract is section 20 of
 - While PostgreSQL cannot be reached, one attempt to listen per back-off window waits inside the
   server tick until the pool's connect timeout (10 s with `sql.pg`'s default): give the cable a
   small pool of its own (`max_size: 1`, a short `connect_timeout`), not the app's request pool.
-  Generated apps give it one connection and a 5 s connect timeout.
+  Generated apps give it one connection and a 5 s connect timeout. That bound was measured for a
+  server that refuses or drops connections; one that accepts the connection and then does not
+  answer (paused) may stall the connect past it (not measured; the limit above).
 - **Inside a caller's transaction** (`sql.InTx`) a publish is a savepoint and the topic's lock is
   held until the caller commits: other publishers on the topic wait, two transactions publishing on
   two topics in opposite orders can deadlock, and the `NOTIFY` goes before the caller's commit, so
   the message reaches readers about a second later, by the sweep. Publish after the commit.
+- **A publish waits for its topic's lock with no time limit** (ruling L-lock-wait): while another
+  transaction holds the topic's lock, a publish waits until it commits or rolls back. No
+  `lock_timeout` is set, because inside a caller's transaction `SET LOCAL` would change the
+  caller's own. A publisher on a request path can wait on a long transaction that published on
+  the same topic.
 - The 100th publish's retry without the trim follows any failure, so a commit whose reply was lost
   stores the message twice (not reproduced).
 - Catch-up from `Last-Event-ID` reaches at most a topic's newest 1,000 messages.

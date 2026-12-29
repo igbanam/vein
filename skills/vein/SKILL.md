@@ -202,9 +202,13 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
 - **The session cookie.** Production names it `__Host-<app>_session` (`web.session_cookie`), which
   a browser keeps only over HTTPS: keep `web.force_tls = true` in production. Renaming it signs
   every user out once.
-- **A hung PostgreSQL stalls the worker.** Blood 0.0.25's `pg` has no read deadline: a server
-  that stops answering (paused, packets dropped) stalls the worker reading from it, `/up`
-  included, until it answers. A stopped server only fails requests that need it.
+- **A hung PostgreSQL stalls every process that queries it.** Blood 0.0.25's `pg` has no read
+  deadline: a server that stops answering (paused, packets dropped) stalls the serving worker
+  reading from it, `/up` included, and `jobs work`, `jobs schedule`, `jobs relay`, `db migrate`
+  and `serve --prepare`, until it answers. A stopped server only fails requests that need it; a
+  connect timeout bounds only that case.
+- **Lock waits.** On PostgreSQL a broadcast waits, with no time limit, while another transaction
+  holds its topic's lock, and a second migrator waits for the first to finish.
 - **Live updates.** `vein.cable.PubSub.Db` on PostgreSQL can skip a message (generated PostgreSQL
   apps use `vein.cable.pg.PubSub`); a broadcast inside a PostgreSQL transaction holds a lock until
   commit and can deadlock across topics: broadcast after the commit. A topic keeps its newest
@@ -227,6 +231,7 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
 
 ## Personal data
 
-Every store that keeps personal data has a retention setting and a deletion path (files,
-inbound mail, live-update messages, `--api` sessions, failed jobs); the table is in each package
-README's "Personal data" section and in the app's `config/app.toml` retention block.
+Every store that keeps personal data has a documented retention and deletion path (files,
+inbound mail, live-update messages, `--api` sessions, failed jobs), and the clean-up jobs have
+settings; the table is in each package README's "Personal data" section, and the settings are in
+the app's `config/app.toml` retention block.

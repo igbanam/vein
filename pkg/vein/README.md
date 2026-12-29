@@ -30,7 +30,9 @@ is section 2 of `docs/design/2026-12-24-vein-contracts.md`.
   `config/credentials.enc`. Tables merge key by key.
 - **Lists replace.** A list (a TOML array) is one value: a list set in a later source replaces the
   earlier one whole, and an empty list clears it; a variable `<APP>_WEB__HOSTS=a,b` replaces the
-  list whole, and `<APP>_WEB__HOSTS__1` replaces that one item. What an empty list means is the
+  list whole. The environment replaces a list only through that bare key: `<APP>_WEB__HOSTS__1`
+  replaces that one item and keeps the rest of the earlier list (it merges into the list; ruling
+  L-fw-env-list). What an empty list means is the
   setting's own: an empty `web.hosts` accepts every host; an empty `web.trusted_proxies` believes
   no forwarded header.
 - Every problem in the settings files is reported together in `Settings { issues }`, naming keys

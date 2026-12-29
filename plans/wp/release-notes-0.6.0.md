@@ -225,7 +225,9 @@ Each limit of 0.5.0, lifted or kept:
   (H23, L-not-done-7).
 - **Kept**: upload bodies held in memory (no body spooling in Blood 0.0.25), capped by the 4 slots
   of 100 MiB; one holder of a valid upload token can occupy the 4 slots for up to two minutes at a
-  time (twice the server's whole-request time).
+  time (twice the server's whole-request time). The 4 slots are one pool for the whole process,
+  shared by every user: upload targets, not slots, are counted per signed-in user; require sign-in
+  for upload targets, as the example does.
 - **Kept**: `web.trusted_proxies` is not matched against the peer (no peer address upstream; CIDR
   not built): with any entry the app believes the forwarded headers of every peer. Every
   `X-Forwarded-For` line is now read in order and the scheme is the last value of the last
@@ -246,16 +248,28 @@ Each limit of 0.5.0, lifted or kept:
 
 New in 0.6.0, or found by its runs:
 
-- **A hung PostgreSQL server stalls the app's server** (L-db-hang-limit;
-  https://github.com/anomalyco/blood/issues/10933). A PostgreSQL server that stops answering
-  without refusing connections (a hung server, a network partition) stalls the app's server: Blood
-  0.0.25's `pg` has no read deadline, so a query waits until the database answers, and the worker
-  that runs it answers nothing meanwhile, its health check `/up` included. While a page follows a
-  live update the cable's pump queries every second, so this begins at once; otherwise it begins
-  with the first request that reads the database. It ends the moment the database answers again. A
-  database that refuses connections does not stall the server: requests that need it fail at once
-  (500), `/up` keeps answering, and while a page follows a live update the cable logs its store's
-  failures at most once per 5 to 60 seconds per stream.
+- **A hung PostgreSQL server stalls every process that queries it** (L-db-hang-limit,
+  L-db-hang-scope; https://github.com/anomalyco/blood/issues/10933). A PostgreSQL server that
+  stops answering without refusing connections (a hung server, a network partition) stalls every
+  process that queries it: Blood 0.0.25's `pg` has no read deadline, so a query waits until the
+  database answers. In the app's server the worker that runs the query answers nothing meanwhile,
+  its health check `/up` and the mail relay's route included; `jobs work` (and with it inbound
+  mail's routing jobs), `jobs schedule`, `jobs relay`, `db migrate` and `serve --prepare` stop
+  where they are. While a page follows a live update the cable's pump queries every second, so the
+  server's stall begins at once; otherwise it begins with the first request that reads the
+  database. It ends the moment the database answers again. A database that refuses or drops
+  connections does not stall the server: requests that need it fail once the connect fails (500;
+  at once when it is refused), `/up` keeps answering, and while a page follows a live update the
+  cable logs its store's failures at most once per 5 to 60 seconds per stream. A connect timeout
+  bounds only that case: a server that accepts the connection and then does not answer may stall
+  the connect too (not measured).
+- **Lock waits have no time limit** (L-lock-wait): a `vein.cable.pg` publish waits for as long as
+  another transaction holds its topic's lock (no `lock_timeout` is set: inside the caller's
+  transaction `SET LOCAL` would change the caller's own), and on PostgreSQL a second migrator
+  (`db migrate`, `serve --prepare`) waits for the first to finish.
+- **The Linux archives need a recent glibc** (L-fw-glibc): they are built on Debian 13 (glibc
+  2.41), and an older distribution may refuse them, naming a `GLIBC_2.…` version it lacks; build
+  from source there.
 - **Inbound mail checks nothing about who sent a message.** Every header and part `vein.mailbox`
   reads (`sender`, `subject`, `text_body`, `recipients`) is what the message's sender wrote; Vein
   checks no SPF, DKIM or DMARC. Routing reads `X-Original-To` alone when it is present, so the relay
@@ -263,7 +277,10 @@ New in 0.6.0, or found by its runs:
   Code that acts on `sender` (as the example's comments by mail do) must have the relay take in only
   mail that passes the domain's SPF, DKIM and DMARC checks, or anyone can write as anyone. A
   mailbox's `receive` can be handed the same message twice when its job is retried (the message is
-  settled after `receive` returns): make what it writes idempotent.
+  settled after `receive` returns): make what it writes idempotent. A message costs about three
+  times its size in memory while it is taken in, and a process takes in two at once: about 150 MiB
+  with the default `mailbox.max_bytes` of 25 MiB, about 600 MiB at the 100 MiB most
+  (L-fw-relay-memory).
 - **The example's comments by mail trust `From`.** `Comments.receive` takes a message as a reader's
   comment when its `From` is a reader's address, and `From` is the sender's word: let the relay
   accept only mail that passes your domain's SPF, DKIM and DMARC checks, or anyone can comment as a
@@ -278,7 +295,7 @@ New in 0.6.0, or found by its runs:
   server (42803); every Vein write transaction is READ COMMITTED whatever the server's default;
   `vein.cable.PubSub.Db` on PostgreSQL can skip a message (use `vein.cable.pg.PubSub`, as generated
   apps do); the cable's listener stalls one poll for its pool's connect timeout once per back-off
-  window when the server cannot be reached; a message published inside a caller's transaction
+  window when the server refuses or drops connections (a hung one: the first item); a message published inside a caller's transaction
   reaches readers about a second later (publish after the commit); under REPEATABLE READ a second
   delivery of one message at the same moment is a 500 the relay retries (`accept_then` runs READ
   COMMITTED); `PubSub.Db` inside a caller's PostgreSQL transaction can make broadcasts on one topic
@@ -300,7 +317,16 @@ New in 0.6.0, or found by its runs:
   the sweep; two writers who embed the same new file at the same moment may both attach it; a
   rendered page must not be cached longer than `embed_ttl` (an hour). A file uploaded directly is
   recorded `application/octet-stream` until its bytes arrive and are sniffed (found by this task's
-  example tests), so an embed made before its upload completes renders as a link.
+  example tests), so an embed made before its upload completes renders as a link. An embedded
+  image is the original file, never a variant, drawn at its own size (L-fw-embed-width): a new
+  app's stylesheet and the example's hold it to the page with
+  `figure.embed img { max-width: 100%; height: auto; }`, and an app made before 0.6.0 adds that
+  rule itself; a PNG over 16 MiB is shown whole in a body, though a cover frame cannot make a
+  variant of it.
+- **A signed-out tab keeps an idle socket** (L-fw-cable-anon): after a sign-out under Turbo,
+  `vein_cable.js` opens a new socket without a token, as its header says; the server answers
+  `welcome` and subscribes nothing on it, and it counts against the 256 anonymous sockets until
+  the tab signs in again or closes.
 - **Keys and mail**: `vein.crypto.Keys.Live`'s derived keys are not wiped when the layer ends; a
   mail queued through the jobs holds attachments up to about 250 KiB in all (send larger ones with
   `deliver`); `vein credentials edit` must run as yourself, never under `sudo -E`.
