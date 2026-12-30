@@ -84,13 +84,27 @@ priv fn editor_problems(present: bool, found: Vec<str>, texts: Vec<(str, str)>) 
 priv fn editor_files_run(app_dir: str, present: bool) -> Outcome needs { std.sys.Fs } {
     let found: Vec<str> = []
     for f in EDITOR_FILES {
-        let there = std.sys.Fs.exists(std.path.join(app_dir, f)) catch { _ => false }
+        let full = std.path.join(app_dir, f)
+        let there = std.sys.Fs.exists(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not look for $full: ${kind.message()}" }
+        }
         if there { found.push(f.clone()) }
     }
     let texts: Vec<(str, str)> = []
     for (path, _) in EDITOR_LINES {
         let full = std.path.join(app_dir, path)
-        let text = std.sys.Fs.read_text(full) catch { _ => "" }
+        // A file the app does not have (an --api app's import map) holds none of the lines.
+        let present_file = std.sys.Fs.exists(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not look for $full: ${kind.message()}" }
+        }
+        if !present_file {
+            texts.push((path.clone(), ""))
+            continue
+        }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not read $full: ${kind.message()}" },
+            std.Malformed { .. } => return Outcome { passed: false, output: "could not read $full: it is not UTF-8 text" },
+        }
         texts.push((path.clone(), text))
     }
     let problems = editor_problems(present, found, texts)
@@ -124,10 +138,16 @@ priv fn upload_json(bytes: str) -> str {
     "{\"filename\":\"$EMBED_FILENAME\",\"content_type\":\"text/plain\",\"byte_size\":${bytes.len()},\"checksum\":\"$checksum\"}"
 }
 
-/// A JSON `POST path` with `body`, the session's `cookie` and its CSRF `token`, as the upload
-/// script sends it.
-priv fn json_request(path: str, body: str, cookie: str, token: str) -> str {
-    "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${body.len()}\r\nCookie: $cookie\r\nX-CSRF-Token: $token\r\nConnection: close\r\n\r\n$body"
+/// The page's session as the upload script sends it: its cookie and its CSRF token.
+@derive(Eq)
+priv struct Visit {
+    cookie: str
+    token: str
+}
+
+/// A JSON `POST path` with `body` on the session `visit`, as the upload script sends it.
+priv fn json_request(path: str, body: str, visit: Visit) -> str {
+    "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${body.len()}\r\nCookie: ${visit.cookie}\r\nX-CSRF-Token: ${visit.token}\r\nConnection: close\r\n\r\n$body"
 }
 
 /// What the upload script reads from the direct upload's answer.
@@ -139,9 +159,9 @@ priv struct UploadTarget {
     content_type: str
 }
 
-/// The bytes sent to `target`, with its content type, the session's `cookie` and its `token`.
-priv fn put_request(target: UploadTarget, bytes: str, cookie: str, token: str) -> str {
-    "${target.method} ${target.url} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: ${target.content_type}\r\nContent-Length: ${bytes.len()}\r\nCookie: $cookie\r\nX-CSRF-Token: $token\r\nConnection: close\r\n\r\n$bytes"
+/// The bytes sent to `target`, with its content type, on the session `visit`.
+priv fn put_request(target: UploadTarget, bytes: str, visit: Visit) -> str {
+    "${target.method} ${target.url} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: ${target.content_type}\r\nContent-Length: ${bytes.len()}\r\nCookie: ${visit.cookie}\r\nX-CSRF-Token: ${visit.token}\r\nConnection: close\r\n\r\n$bytes"
 }
 
 /// The upload target in the direct upload's JSON answer `body`: its signed id, and the upload's
@@ -244,15 +264,15 @@ priv fn embed_check(port: u16, page: str, action: str, field: str) -> Result<str
     let .Some(token) = meta_token_of(response_body(form)) else { return .Err("GET $page: no csrf-token meta tag") }
     let cookie = cookies_of(form)
     // The upload script's three requests: the upload target, the bytes, the embed.
-    let asked = sent(port, json_request(DIRECT_UPLOADS, upload_json(EMBED_BYTES), cookie, token), "POST $DIRECT_UPLOADS")?
+    let asked = sent(port, json_request(DIRECT_UPLOADS, upload_json(EMBED_BYTES), Visit { cookie: cookie.clone(), token: token.clone() }), "POST $DIRECT_UPLOADS")?
     if response_status(asked) != .Some(200) { return .Err("POST $DIRECT_UPLOADS: ${response_head(asked)}, expected 200") }
     let .Some(target) = upload_target_of(response_body(asked)) else { return .Err("POST $DIRECT_UPLOADS: its answer names no upload target here") }
     cookie = cookie_after(cookie, asked)
-    let stored = sent(port, put_request(target, EMBED_BYTES, cookie, token), "the upload")?
+    let stored = sent(port, put_request(target, EMBED_BYTES, Visit { cookie: cookie.clone(), token: token.clone() }), "the upload")?
     if response_status(stored) != .Some(204) { return .Err("the upload (${target.method}): ${response_head(stored)}, expected 204") }
     cookie = cookie_after(cookie, stored)
     let embed_body = "{\"signed_id\":${std.json.encode(target.signed_id)}}"
-    let answered = sent(port, json_request(EMBEDS, embed_body, cookie, token), "POST $EMBEDS")?
+    let answered = sent(port, json_request(EMBEDS, embed_body, Visit { cookie: cookie.clone(), token: token.clone() }), "POST $EMBEDS")?
     if response_status(answered) != .Some(200) { return .Err("POST $EMBEDS: ${response_head(answered)}, expected 200") }
     if !has_head_line(answered, "content-type: application/json") { return .Err("POST $EMBEDS: the answer is not application/json") }
     let .Some(embed) = embed_of(response_body(answered)) else { return .Err("POST $EMBEDS: the answer is not {\"ref\",\"url\"} with a stored file's path") }
