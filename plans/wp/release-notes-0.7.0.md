@@ -58,15 +58,21 @@ stays on Blood 0.0.25: `vein new` writes an app pinned `toolchain: "0.0.25"` tha
   'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'; img-src 'self' blob:`.
   The setting defaults to false and nothing else changes: an app without the editor keeps 0.6.0's
   policy. An app's own policy that already names `img-src` is left as it is, and `serve` warns at
-  start that the editor's preview needs `blob:` in it.
+  start that the editor's preview needs `blob:` in it. The `img-src` look-up splits the policy on
+  `;` only: in an app policy written as several comma-separated policies, an `img-src` after a
+  comma is not seen, so `img-src 'self' blob:` is appended without the start-up warning and the
+  browser may still refuse the preview under the app's other policy. Nothing is loosened.
 - **`vein.testing`'s browser submits an editor's value**: `Browser.submit` sends each named,
   enabled `<lexxy-editor>` of the form with its `value`, as it sends a textarea's text.
 - **The example app** (`examples/blog`) writes its posts in the editor, moved by the upgrade steps
   below; its cover is still embedded at the body's head.
 - **Checks**: `tools/vein-check` holds the third script to the JavaScript rules (place, style,
   protocol, the 6 KiB budget) and the vendored Lexxy to the surface the stand-in answers (its
-  `import("@rails/activestorage")`, the delegate calls and the blob keys); gate 8 checks the
-  editor in a new app end to end (below).
+  `import("@rails/activestorage")`, the delegate calls and the blob keys) and the example's copies
+  of the editor's files to their sources; gate 8 checks the editor in a new SQLite full app end to
+  end (its files and setting absent before the first `rich_text` field and present after, the
+  page's policy, a file embedded through the editor's requests, stored, shown and opened again).
+  Gate 8's PostgreSQL full app has no editor steps.
 
 ## Upgrading an app made by 0.6.0
 
@@ -104,10 +110,11 @@ New in 0.7.0:
   and editing again all work. The policy stays strict: no `'unsafe-inline'` style, no `data:` in
   `img-src`. The code-language picker's arrow is redrawn without a `data:` image
   (`assets/vein/editor.css`).
-- **Styles pasted from Word are reported, then dropped**: text pasted from Word or another site
-  brings its inline styles into the editor, which the policy reports (`style-src-attr`) while
-  editing, and the save keeps only what stored rich text allows (the tags above, links), not
-  fonts, colours or classes. Paste was not exercised in a browser.
+- **Pasting from Word or another site was not tried.** What was observed: Lexxy's own formatted
+  text and tables carry inline `style` in the editor, which the policy reports
+  (`style-src-attr`) without breaking anything, and a save keeps only what stored rich text allows
+  (the tags above, links), dropping `class`, `style` and other attributes. What pasted markup does
+  in the editor, and how many reports it causes, is unmeasured.
 - **Hand-written table markup may nest**: Lexxy writes every table with `tbody` and every element
   closed, and that is kept as written. Markup written by hand (through `write`, an API app or a
   seed) that leaves table end tags or `tbody` implied is read by Vein's parser without HTML's
