@@ -24,7 +24,8 @@ Generated tests use it. The contract is section 21 of
 - It adds nothing else: no CSRF token and no `_method`; a form's hidden fields carry those when
   the page has them, so a test of the CSRF check posts without one on purpose.
 - `submit` reads the first matching form as a browser would (enabled named inputs, checked boxes
-  and radios only, the selected option, each `textarea`'s text), sends it to the form's `action`
+  and radios only, the selected option, each `textarea`'s text, and each named, enabled
+  `<lexxy-editor>`'s `value` attribute, as a browser submits the rich-text editor), sends it to the form's `action`
   by its `method`, and never follows an action on another site (status 0).
 - `follow` takes one step of a 3xx to this site; `//host` and `/\host` are another site.
 

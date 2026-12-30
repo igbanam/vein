@@ -32,7 +32,7 @@ pub fn editor(app: str, api_only: bool, editor: EditorFiles) -> Plan fails { Err
 }
 
 /// What `vein generate editor` says on an app that has the editor.
-priv const EDITOR_PRESENT_NOTE: str = "the app has the editor already (assets/vendor/lexxy.js): nothing was written"
+priv const EDITOR_PRESENT_NOTE: str = "the app has the editor already (assets/vendor/lexxy.js): nothing was written; to write what is missing, remove that file and run it again"
 
 /// `plan` with the editor's plan added when `spec` is a full app's model with a `rich_text` field
 /// and the app has no editor yet (`editor_files` `Absent`; ruling W5-11).
@@ -108,7 +108,7 @@ priv fn editor_notes() -> Vec<str> {
 /// What `vein generate editor` adds to the notes: the swap a form written before the editor takes
 /// by hand (forms and models are the app's code; Vein does not rewrite them). A field's generator
 /// writes the editor into its own form, so only `editor` says this.
-priv const EDITOR_SWAP_NOTE: str = "a form written before the editor keeps its <textarea>. For each rich_text FIELD of a model SINGULAR: in app/views/<plural>/form.html.vein swap <%= rich.text_area(\"FIELD\") %> for <%= vein.view.rich_text_editor(vein.view.EditorField { name: \"SINGULAR[FIELD]\", id: \"SINGULAR_FIELD\", value: text.FIELD.clone(), upload_url: vein.storage.DIRECT_UPLOADS_PATH }) %>; add vein.assets.Manifest to the <%@ needs %> line of form.html.vein, new.html.vein and edit.html.vein; and in app/models/SINGULAR.blood make SINGULAR_text open the field with vein.richtext.to_editor(c) in place of c.body.clone(), its needs gaining std.sys.Clock and vein.crypto.Keys (the editor drops an embed it is given as stored). vein.testing's browser does not read the editor, so in app/controllers/<plural>_tests.blood add (\"SINGULAR[FIELD]\", \"\") to each _b.submit(\"form\", [...]) that does not set the field, and read the edit form's value with vein.testing.select(_form, \"lexxy-editor[name=\\\"SINGULAR[FIELD]\\\"]\").attr(\"value\") == .Some(...) in place of the textarea's .text()"
+priv const EDITOR_SWAP_NOTE: str = "a form written before the editor keeps its <textarea>. For each rich_text FIELD of a model SINGULAR: in app/views/<plural>/form.html.vein swap <%= rich.text_area(\"FIELD\") %> for <%= vein.view.rich_text_editor(vein.view.EditorField { name: \"SINGULAR[FIELD]\", id: \"SINGULAR_FIELD\", value: text.FIELD.clone(), upload_url: vein.storage.DIRECT_UPLOADS_PATH }) %>; add vein.assets.Manifest to the <%@ needs %> line of form.html.vein, new.html.vein and edit.html.vein; and in app/models/SINGULAR.blood make SINGULAR_text open the field with vein.richtext.to_editor(c) in place of c.body.clone(), its needs gaining std.sys.Clock and vein.crypto.Keys (the editor drops an embed it is given as stored). In app/controllers/<plural>_tests.blood, the edit form's check reads the editor's value: vein.testing.select(_form, \"lexxy-editor[name=\\\"SINGULAR[FIELD]\\\"]\").attr(\"value\") == .Some(...) in place of the textarea's .text()"
 
 /// `app/editor.blood`: the embed route's answer. A plain string: `tools/vein-check` reads it.
 priv const EDITOR_ROUTE_TEXT: str = """
@@ -119,14 +119,41 @@ priv const EDITOR_ROUTE_TEXT: str = """
     /// The most bytes the embed route reads: `{"signed_id": S}` for any signed id Vein writes.
     priv const MOST_EMBED_BODY_BYTES: u64 = 1_024
 
+    /// How many embed answers one signed-in user, or else one client, may ask for an hour, and the
+    /// cache key they are counted under: as many as the upload targets (`UPLOAD_TARGETS_PER_HOUR`
+    /// in app/site.blood), since the editor asks for one embed after each upload.
+    priv const EMBEDS_PER_HOUR: u64 = 60
+    priv const EMBEDS_KEY: str = "vein.richtext.embeds"
+
+    /// Counts one embed request, as `upload_target_counted` (app/site.blood) counts an upload
+    /// target: the session's signed-in user when it has one, else the client's address
+    /// (`vein.web.rate_limit`; with no trusted proxy every such client shares one count). Past
+    /// `EMBEDS_PER_HOUR` in the hour it fails with a 429 and `Retry-After: 3600`.
+    priv fn embed_counted() needs { vein.web.Session, vein.web.Current, vein.cache.Store } fails { http.Answered } {
+        let user = vein.web.Session.get(SIGNED_IN_KEY) ?? ""
+        if !is_user_id(user) {
+            vein.web.rate_limit(EMBEDS_KEY, EMBEDS_PER_HOUR, std.time.seconds(3_600))?
+            return
+        }
+        let count = vein.cache.Store.increment("vein.web.rate:$${EMBEDS_KEY}:user:$${user}", 1, .Some(std.time.seconds(3_600)))
+        if count > 0 && count.to_u64() > EMBEDS_PER_HOUR {
+            fail http.Answered { answer: http.Response.status(429).with_header("Retry-After", "3600") }
+        }
+    }
+
     /// `POST /vein/richtext/embeds` (`vein.richtext.EMBEDS_PATH`): the editor's upload script posts
     /// an uploaded file's signed id here, as the JSON `{"signed_id": S}`, and is answered 200 with
     /// `vein.richtext.embed_answer`'s JSON `{"ref":R,"url":P}`: the embed's reference the saved text
     /// keeps, and the file's signed path. A body over `MOST_EMBED_BODY_BYTES` answers 413; one that is
     /// not exactly that JSON object with a string value, 422; an id that does not verify (forged,
     /// expired, signed for another purpose, or its file gone), 404; a database failure, 500. The id
-    /// is never logged. It comes through the visit, so the session's CSRF token is needed.
-    pub fn editor_embed_reply(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, vein.crypto.Keys } {
+    /// is never logged. It comes through the visit, so the session's CSRF token is needed. Each
+    /// request counts against `EMBEDS_PER_HOUR` first (`embed_counted`; 429 past it).
+    pub fn editor_embed_reply(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, vein.crypto.Keys, vein.web.Session, vein.web.Current, vein.cache.Store } {
+        match try embed_counted() {
+            .Ok(_) => {},
+            .Err(http.Answered { answer }) => return answer,
+        }
         let body = req.body_bytes()
         if body.len() > MOST_EMBED_BODY_BYTES { return http.Response.status(413) }
         let .Some(signed_id) = embed_signed_id(body) else { return http.Response.status(422) }
@@ -361,6 +388,27 @@ priv const EDITOR_TESTS_TEXT: str = """
             assert padded.len() == 1_025
             assert editor_embed_post(visit, padded).status == 413
             assert editor_embed_post(visit, "a".repeat(1_048_576)).status == 413
+        }
+    }
+
+    test "a client asking for more than 60 embeds an hour is refused with 429" {
+        provide {
+            std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+            vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+            vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+            vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+            Site.Web(test_config()),
+        } {
+            ready()?
+            let visit = visit_headers()
+            let answered: Vec<u16> = []
+            for _ in 0..61 {
+                answered.push(editor_embed_post(visit, "{\\"signed_id\\":\\"v1.forged.forged\\"}").status)
+            }
+            // The first 60 reach the route (404: the id does not verify); the 61st is refused.
+            assert answered.get_cloned(59) == .Some(404)
+            assert answered.get_cloned(60) == .Some(429)
+            assert editor_embed_post(visit, "{}").header("Retry-After") == .Some("3600")
         }
     }
 
