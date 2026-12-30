@@ -220,3 +220,10 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
   - A Lexxy upgrade changes the vendored file and its checksum line: four `tools/vein-check` tests fail until the embedded and example copies follow, and the surface check (W5-13) runs as tests, not in `vein_check.main`.
   - `blood test` reports a test that does not compile as refused with failed=0; read the refused count.
 - Next: the owner's checkpoint (STATE §6 item 20).
+
+## 2026-12-30 — v0.7.0 released
+
+- The owner's go-ahead ("go ahead") for STATE §6 item 20, run in its order (ruling L-release-order-2): `release` fast-forwarded to origin's badge commits (8104303); `wave-5` merged into `release` at 767ea47 (`--no-ff`); a8dd294 names the merge in the changelog; annotated tag `v0.7.0` on a8dd294; the three archives built from a clean checkout of the tag (every step passed; macOS `vein about` stamps `build a8dd2949880d macos-arm64`); the tag pushed alone; `gh release create v0.7.0 --verify-tag` with the three archives and `SHA256SUMS` at once; then `release` pushed (8104303..a8dd294); Pages run 52812534097 succeeded and the live pages show v0.7.0 (the changelog names merge 767ea47).
+- Proven after the push: the published acceptance at the tag (every step that ran passed; PostgreSQL steps blocked without a server); the install page's download commands as written (sum `OK`, no quarantine attribute, the stamp); the README's source recipe at the tag (11 verified dependencies, `vein about` prints `vein 0.7.0`); a new app made by the downloaded `vein` with a `rich_text` scaffold, built unchanged as a Docker image, ran `serve --prepare` (5 migrations) in production and answered `/up` 200.
+- Still unproven: Linux x86-64 outside emulation; a PostgreSQL app's image fetching Vein from its tag; `kamal setup`; AWS S3 itself; SMTP STARTTLS and implicit TLS; Safari and a screen reader (Firefox and WebKit ran in the browser pass).
+- The `wave-5` and `verify` worktrees and the `wave-5` branch are removed. No wave is in flight. Next: the owner names the next wave; the items carried past v0.7.0 are in STATE §7 and the ledger's "Carried past v0.7.0".
