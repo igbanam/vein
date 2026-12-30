@@ -159,7 +159,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.6.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.7.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -189,8 +189,8 @@ blood pkg lock
 blood build veinhost.main -o vein
 ```
 
-Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.6.0`. To build an unreleased
-commit instead, replace `tag: "v0.6.0"` with `rev: "<commit>"`.
+Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.7.0`. To build an unreleased
+commit instead, replace `tag: "v0.7.0"` with `rev: "<commit>"`.
 
 `blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
 script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.25 without asking.

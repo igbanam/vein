@@ -61,7 +61,7 @@ not how its source is written, and we write our own code, tests and documentatio
 | Browser-driven system tests | Request tests through the loopback caller, plus HTML assertions. Extension point documented. |
 | YAML fixtures | Typed fixture functions written in Blood. |
 | Template files read or interpreted at run time | Template files are compiled into Blood view functions before the build (D11). |
-| A bundled rich-text editor, `importmap pin` downloads | The editor is an open owner decision (section 14, O4). The WebSocket client and the direct-upload script are in version 1 as Vein's own small scripts (owner, 2026-12-26; W3-22), not third-party bundles. |
+| `importmap pin` downloads | The rich-text editor is no longer a non-goal: from wave 5 Lexxy is vendored (owner, 2026-12-30; section 14, O4 closed). Pins still never download anything. The WebSocket client and the direct-upload script are in version 1 as Vein's own small scripts (owner, 2026-12-26; W3-22), not third-party bundles. |
 | Importing bcrypt password hashes | Argon2id from `std.crypto`. |
 | Windows | Blood marks Windows experimental. Revisit when upstream does. |
 | Google Cloud Storage and Azure native clients | Disk and S3-compatible storage. Rails 8.1 itself removed its Azure service. |
@@ -131,7 +131,7 @@ Rejected.
 |---|---|
 | D1 | Approach 1: idiomatic Blood. |
 | D2 | Cryptography and TLS are pure Blood (`std.crypto`, `tls`), behind one swappable seam, shipped with a clear "unaudited" notice. Production HTTPS is expected to terminate at a reverse proxy the operator runs. |
-| D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code, and the two Vein-authored scripts of O4 (owner, 2026-12-26; W3-22). |
+| D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code, and the two Vein-authored scripts of O4 (owner, 2026-12-26; W3-22). From wave 5 the rich-text editor Lexxy is vendored the same way, and a third Vein-authored script, the editor's upload stand-in, joins them (owner, 2026-12-30; E1, E2, E3, E7; ruling W5-2). |
 | D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
 | D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
 | D6 | The toolchain is Blood 0.0.25. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
@@ -150,8 +150,8 @@ Anything not on this list is a decision point: stop and ask the owner.
 |---|---|
 | Blood standard library | all of `std` |
 | First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
-| Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256 |
-| Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26): `pkg/vein/cable/js/vein_cable.js` and `pkg/vein/storage/js/vein_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27; contracts 20, "Vein-authored scripts") |
+| Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256; Lexxy <version>, MIT, vendored from the `lexxy` gem's bundled build, with the notices of the libraries bundled in it (owner, 2026-12-30; E1, E2, E7; ruling W5-2; `vendor/lexxy/`; the version is the newest `lexxy` gem release when WP-50 starts, 1.0.7 at the wave's opening, shown to the owner with its checksums before it is committed, W5-3) |
+| Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26), `vein_editor_upload.js` (owner, 2026-12-30; E3, W5-2): `pkg/vein/cable/js/vein_cable.js`, `pkg/vein/storage/js/vein_upload.js` and `pkg/vein/richtext/js/vein_editor_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27, W5-5; contracts 20, "Vein-authored scripts") |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
 | Generated text | Dockerfile, Kamal `deploy.yml`, CI config |
 | Vein itself, in generated apps | `.Git { url: "https://github.com/igbanam/vein.git", tag \| rev, path: "pkg/vein/<x>" }` (D9); never inside the Vein workspace |
@@ -1299,9 +1299,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   disposition parameters, multipart parsing with boundary and part-count limits, and multipart
   building. Shared by uploads, mail and inbound mail.
 - `vein.richtext` (wave 4): stores sanitised HTML per record and name, embeds attachments by
-  signed id, renders safely, and converts to plain text. The editor is a later decision
-  (section 14, O4; owner, 2026-12-27: no editor yet). Its shape (wave 4, rulings W4-18 to W4-25;
-  contracts 29):
+  signed id, renders safely, and converts to plain text. Wave 4 shipped it without an editor
+  (owner, 2026-12-27); wave 5 adds one (owner, 2026-12-30; section 14, O4 closed; below). Its
+  shape (wave 4, rulings W4-18 to W4-25; contracts 29):
   - Functions and one table, `vein_rich_texts`, unique on record, record id and name. The rows
     are written with `sql` directly; the package does not depend on `vein.record`.
   - Markup is sanitised on write under `vein.richtext.policy()`: `Policy.basic()` plus `figure`,
@@ -1326,6 +1326,33 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
     private, and a second sanitiser in `vein.richtext` would be a weaker one.
   - In an app it is a field kind, `rich_text`, for `vein generate model`, `scaffold` and
     `resource`: no column, a `<textarea>` in the form, and a generated one-line accessor.
+- The rich-text editor (wave 5; owner decisions E1 to E10, 2026-12-30; rulings W5-1 to W5-15;
+  contracts 7, 12, 13, 20, 22, 23 and 29; the spike `plans/wp/WP-5-spike.md`):
+  - **Lexxy** (37signals, MIT, built on Lexical), vendored from the `lexxy` gem's bundled build in
+    `vendor/lexxy/` like Turbo (E1, E2, E7), embedded in `vein.gen` as text constants (G1, P92;
+    `scripts/lexxy.blood`). Tiptap 3 was the fallback; the spike passed in Chromium, Firefox and
+    WebKit, so it is not used.
+  - **Loaded only where there is an editor** (E6): `vein.view.rich_text_editor` writes Lexxy's
+    stylesheets, a same-origin module script and the `<lexxy-editor>` element, configured by
+    attributes alone (no off-site images, no colour highlights, headings `h2` to `h4`).
+    `application.js` does not import it.
+  - **Uploads** go through Vein's own direct-upload protocol (contracts 19): a third
+    Vein-authored script, `vein_editor_upload.js`, is pinned as `@rails/activestorage` and gives
+    Lexxy the one class it uses, `DirectUpload` (E3, W5-5). After the upload it asks the app's
+    embed route (`POST /vein/richtext/embeds`) for a reference that lasts while someone drafts
+    and an address to show the file now.
+  - **Two translations** (E5): `from_editor` (run by `write`) turns Lexxy's
+    `<action-text-attachment sgid>` into `<vein-embed ref>` with `vein.dom.retag`, and
+    `to_editor` turns stored embeds back into attachments for the edit form. Captions are not
+    kept in this wave (W5-12).
+  - **The stored policy grows** (E4): tables and code blocks (`data-language`) are kept.
+  - **The security policy** (E8, E10): the style rule stays (`style-src 'self'` plus Turbo's
+    hash); an app with the editor adds `img-src 'self' blob:` (`web.editor_images`), app-wide,
+    for the editor's local preview of an upload. What the browser still refuses, with nothing
+    broken, is the measured list in contracts 12 ("The editor's images").
+  - **In an app** (E9): an app gets the editor with its first `rich_text` field, lazily (files,
+    pins, the embed route, the setting); `vein generate editor` installs it into an app made
+    before 0.7.0, whose forms are swapped by hand (upgrade notes). API apps are unchanged.
 
 ### 9.15 `vein.testing`
 
@@ -1422,6 +1449,12 @@ Wave 3 (rulings W3-11, W3-12, W3-16, W3-18, W3-21; Tasks 10, 12 to 16):
   adds entries at `// vein:channels` and `// vein:channel-arms` in `app/channels.blood` (Task 13;
   W3-17). It prints the import-map pin and import line (no anchors there yet) and is refused in
   `--api` apps.
+- `vein generate editor` (wave 5, WP-55; E9, W5-11) installs the rich-text editor into a full app
+  made before 0.7.0 that has a `rich_text` field: Lexxy's files and the upload script, the two
+  import-map pins, the embed route and `web.editor_images`, each edit `optional` with a `skip`
+  line. It is refused in `--api` apps, writes nothing in an app that has the editor, and leaves the
+  forms to the app (the upgrade notes show the swap). A new app's first `rich_text` field
+  installs the same.
 - `vein dev`, `vein ci`, `vein assets` and `vein credentials edit` are WP-38a's (Task 10). Child
   processes it starts (`$EDITOR`, `blood`) take argument arrays, a timeout and an environment with
   no `*_MASTER_KEY`; the app binary is the master key's consumer and gets `VEIN_MASTER_KEY` only
@@ -1491,7 +1524,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.6.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.7.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
         Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
@@ -1516,7 +1549,7 @@ pub fn main() -> u8 {
 
 then `blood pkg lock` and `blood build veinhost.main -o vein`. The returned `u8` is the process
 exit status. `veincli` exposes `pub fn run(args: Vec<str>) -> u8`; its own `main` only provides
-`std.sys.Host` and calls it. Replace `v0.6.0` with the release wanted; until that tag is published,
+`std.sys.Host` and calls it. Replace `v0.7.0` with the release wanted; until that tag is published,
 use `rev: "<commit>"` in place of `tag:`.
 
 **What `vein about` prints, and the build stamp (ruling W4-40).** Outside an app, three lines:
@@ -1870,7 +1903,7 @@ decision (section 14); the default is no.
 
 ## 12. Parity matrix
 
-Status: **1** to **4** is the delivery wave, **X** an extension point for a later decision,
+Status: **1** to **5** is the delivery wave, **X** an extension point for a later decision,
 **N** a non-goal.
 
 | Rails 8.1 area | Feature | Status | Vein form |
@@ -1933,7 +1966,7 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 | Action Mailbox | Inbound mail, relay ingress | 4 | `vein.mailbox` |
 | | Provider webhooks | X | Later packages |
 | Action Text | Rich content model, sanitising, attachments | 4 | `vein.richtext` |
-| | Editor | X | Needs a client script |
+| | Editor | 5 | Lexxy, vendored; `vein.view.rich_text_editor`, `vein_editor_upload.js` (owner, 2026-12-30; E1 to E10, W5-2) |
 | Testing | Unit, request and integration tests | 2 | Blood tests, `vein.testing` |
 | | Fixtures | 2 | Typed functions |
 | | System tests | X | Extension point |
@@ -1959,11 +1992,11 @@ Status: **1** to **4** is the delivery wave, **X** an extension point for a late
 ## 14. Open for the owner
 
 The owner settled the earlier open items on 2026-12-24; they are recorded as decisions D6 to
-D10 in section 5. O6 and O7 are closed; O4 is closed for two of its three scripts.
+D10 in section 5. O4, O6 and O7 are closed.
 
 | # | Question | Until answered |
 |---|---|---|
-| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). Open for the rich-text editor. Owner, 2026-12-27 (wave 4; ruling W4-3): no editor yet. Wave 4 builds the content model (`vein.richtext`, section 9.14) so that an editor can be chosen afterwards; markup arrives from a form field or an API; the parity row "Editor" stays X and the site keeps "Later". The earlier answer stands for when it is taken up: the owner may choose an existing library vendored like Turbo and Stimulus, from candidates the lead proposes (adding it changes the approved list, section 5; STATE 6 item 1). |
+| O4 | Client scripts for WebSocket channels, direct uploads and a rich-text editor: vendor third-party builds, write originals, or leave out. | Closed for the WebSocket channel client and the direct-upload script (owner, 2026-12-26; W3-22): Vein writes original scripts, `vein_cable.js` and `vein_upload.js` (section 5, the approved list and D3). CLOSED for the rich-text editor (owner, 2026-12-30; decisions E1 to E10; ruling W5-2): vendor an existing editor, Lexxy, from its gem's bundled build, with a third Vein-authored script, the upload stand-in `vein_editor_upload.js` (section 5; section 9.14; parity row "Editor" 5; STATE 6 item 1). Earlier: owner, 2026-12-27 (wave 4; ruling W4-3): no editor yet. Wave 4 builds the content model (`vein.richtext`, section 9.14) so that an editor can be chosen afterwards; markup arrives from a form field or an API; the parity row "Editor" stays X and the site keeps "Later". The earlier answer stands for when it is taken up: the owner may choose an existing library vendored like Turbo and Stimulus, from candidates the lead proposes (adding it changes the approved list, section 5; STATE 6 item 1). |
 | O6 | The Git remote and tag apps fetch Vein from. | Closed (2026-12-25): the owner named the repository, https://github.com/igbanam/vein (D9). The owner pushes `release` and tags; agents never push. |
 | O7 | A spend or time limit for the run. | Closed (owner, 2026-12-25; STATE 6 item 3): no spend limit. The cap of three strong agents (D10) still holds, and the per-wave checkpoint (D8) is where the owner can stop or redirect. |
 
