@@ -1,0 +1,295 @@
+namespace vein_accept
+
+// The rich-text editor's steps (wave 5, Task 8a; the plan's Task 8 Step 2). An app with a
+// rich_text field has the editor (W5-11): Lexxy's files and Vein's upload script, their two pins,
+// the embed route, and `web.editor_images = true`, so its pages' policy ends with
+// `img-src 'self' blob:` (E10); an app without one has none of them. On the served app, a file is
+// uploaded as the editor's upload script uploads it (contracts 19: the upload target, then the
+// bytes), its signed id goes to the embed route, which answers `{"ref","url"}`; a form post
+// carrying Lexxy's `<action-text-attachment sgid>` for that reference is stored as an embed (the
+// show page draws it: `vein.richtext.render` draws a figure only for a stored `<vein-embed>` whose
+// file is attached), and the edit page opens it in the editor again (`vein.richtext.to_editor`
+// writes the attachment from the stored embed's reference). No signed id or reference is ever
+// written into a message.
+
+/// The files `vein generate` writes with an app's editor (W5-4, W5-11), its tests aside.
+priv const EDITOR_FILES: [str; 10] = [
+    "assets/vendor/lexxy.js",
+    "assets/vendor/lexxy.css",
+    "assets/vendor/lexxy-variables.css",
+    "assets/vendor/lexxy-content.css",
+    "assets/vendor/lexxy-editor.css",
+    "assets/vendor/LICENSE-lexxy",
+    "assets/vendor/NOTICES-lexxy",
+    "assets/vein/editor.css",
+    "assets/vein/editor_upload.js",
+    "app/editor.blood",
+]
+
+/// The lines the editor adds to files a full app has, as `(file, text)`: the two pins, the embed
+/// route's mount, and the setting.
+priv const EDITOR_LINES: [(str, str); 4] = [
+    ("config/importmap.toml", "\"lexxy\" = \"vendor/lexxy.js\""),
+    ("config/importmap.toml", "\"@rails/activestorage\" = \"vein/editor_upload.js\""),
+    ("app/site.blood", "@http.post(path: \"/vein/richtext/embeds\")"),
+    ("config/app.toml", "web.editor_images = true"),
+]
+
+/// The source every page of an app with the editor adds to its policy (`vein.web.EDITOR_IMG_SOURCE`).
+priv const EDITOR_POLICY: str = "img-src 'self' blob:"
+
+/// The file the embed check uploads, and its bytes.
+priv const EMBED_FILENAME: str = "gate8.txt"
+priv const EMBED_BYTES: str = "A file uploaded by gate 8, as the editor uploads it.\n"
+
+/// Where the editor's upload script asks for an upload target (`vein.storage.DIRECT_UPLOADS_PATH`)
+/// and where it then posts the signed id (`vein.richtext.EMBEDS_PATH`).
+priv const DIRECT_UPLOADS: str = "/vein/files/direct_uploads"
+priv const EMBEDS: str = "/vein/richtext/embeds"
+
+/// The step that checks the editor's parts in `apps/app`: all there (`present`) or none.
+priv fn editor_files_step(apps: str, app: str, present: bool) -> Step {
+    let title = if present {
+        "$app: the editor is in the app: Lexxy's files, the two pins, the embed route, web.editor_images = true"
+    } else {
+        "$app: no rich_text field, so no editor: none of Lexxy's files, the two pins, the embed route or web.editor_images = true"
+    }
+    Step { title, action: .EditorFiles { app_dir: std.path.join(apps, app), present } }
+}
+
+/// What is wrong with an app's editor parts: `found` are the `EDITOR_FILES` that exist, `texts`
+/// the contents of the files `EDITOR_LINES` names (`(path, contents)`; the last pair of a path
+/// counts, and a path with none reads as empty). With `present`, each file missing and each line
+/// absent is named; without, each file there and each line there.
+priv fn editor_problems(present: bool, found: Vec<str>, texts: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in EDITOR_FILES {
+        let there = found.contains(f)
+        if present && !there { out.push("$f is missing") }
+        if !present && there { out.push("$f is there") }
+    }
+    for (path, line) in EDITOR_LINES {
+        let text = ""
+        for t in texts {
+            if t.0 == path { text = t.1.clone() }
+        }
+        let held = text.contains(line)
+        if present && !held { out.push("$path lacks `$line`") }
+        if !present && held { out.push("$path holds `$line`") }
+    }
+    out
+}
+
+/// The `EditorFiles` step: reads the app's files and passes when `editor_problems` finds none.
+priv fn editor_files_run(app_dir: str, present: bool) -> Outcome needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for f in EDITOR_FILES {
+        let full = std.path.join(app_dir, f)
+        let there = std.sys.Fs.exists(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not look for $full: ${kind.message()}" }
+        }
+        if there { found.push(f.clone()) }
+    }
+    let texts: Vec<(str, str)> = []
+    for (path, _) in EDITOR_LINES {
+        let full = std.path.join(app_dir, path)
+        // A file the app does not have (an --api app's import map) holds none of the lines.
+        let present_file = std.sys.Fs.exists(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not look for $full: ${kind.message()}" }
+        }
+        if !present_file {
+            texts.push((path.clone(), ""))
+            continue
+        }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { kind, .. } => return Outcome { passed: false, output: "could not read $full: ${kind.message()}" },
+            std.Malformed { .. } => return Outcome { passed: false, output: "could not read $full: it is not UTF-8 text" },
+        }
+        texts.push((path.clone(), text))
+    }
+    let problems = editor_problems(present, found, texts)
+    if problems.is_empty() {
+        let said = if present { "every editor part is there" } else { "no editor part is there" }
+        return Outcome { passed: true, output: said }
+    }
+    Outcome { passed: false, output: std.text.join(problems, "\n") }
+}
+
+/// The `content` of the page's `<meta name="csrf-token">` (the token the upload script sends as
+/// `X-CSRF-Token`): printable ASCII, at most 512 bytes; `.None` when there is none.
+priv fn meta_token_of(body: str) -> Option<str> {
+    let after = body.split("name=\"csrf-token\" content=\"")
+    if after.len() < 2 { return .None }
+    let rest = after.get_cloned(1) ?? ""
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '"' { return .Some(out.into_str_lossy()) }
+        if b < 0x21 || b >= 0x7f || out.len() >= 512 { return .None }
+        out.push_byte(b)
+    }
+    .None
+}
+
+/// The upload script's first request body for `bytes` (contracts 19): the file's name, type,
+/// size and SHA-256 in hex.
+priv fn upload_json(bytes: str) -> str {
+    let checksum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(bytes)))
+    "{\"filename\":\"$EMBED_FILENAME\",\"content_type\":\"text/plain\",\"byte_size\":${bytes.len()},\"checksum\":\"$checksum\"}"
+}
+
+/// The page's session as the upload script sends it: its cookie and its CSRF token.
+@derive(Eq)
+priv struct Visit {
+    cookie: str
+    token: str
+}
+
+/// A JSON `POST path` with `body` on the session `visit`, as the upload script sends it.
+priv fn json_request(path: str, body: str, visit: Visit) -> str {
+    "POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: ${body.len()}\r\nCookie: ${visit.cookie}\r\nX-CSRF-Token: ${visit.token}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// What the upload script reads from the direct upload's answer.
+@derive(Eq)
+priv struct UploadTarget {
+    signed_id: str
+    method: str
+    url: str
+    content_type: str
+}
+
+/// The bytes sent to `target`, with its content type, on the session `visit`.
+priv fn put_request(target: UploadTarget, bytes: str, visit: Visit) -> str {
+    "${target.method} ${target.url} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: ${target.content_type}\r\nContent-Length: ${bytes.len()}\r\nCookie: ${visit.cookie}\r\nX-CSRF-Token: ${visit.token}\r\nConnection: close\r\n\r\n$bytes"
+}
+
+/// The upload target in the direct upload's JSON answer `body`: its signed id, and the upload's
+/// method, URL and `Content-Type` header; `.None` without a signed id or a method, or when the URL
+/// is not a path on this server (one `/`, never `//`).
+priv fn upload_target_of(body: str) -> Option<UploadTarget> {
+    let .Ok(doc) = try std.json.Doc.parse(body) else { return .None }
+    let root = doc.root()
+    let signed_id = (root.get("signed_id") ?? root).as_str() ?? ""
+    let .Some(upload) = root.get("upload") else { return .None }
+    let method = (upload.get("method") ?? root).as_str() ?? ""
+    let url = (upload.get("url") ?? root).as_str() ?? ""
+    let content_type = ((upload.get("headers") ?? root).get("Content-Type") ?? root).as_str() ?? ""
+    if signed_id.is_empty() || method.is_empty() || !url.starts_with("/") || url.starts_with("//") {
+        return .None
+    }
+    .Some(UploadTarget { signed_id, method, url, content_type })
+}
+
+/// What the embed route answers: the reference the saved text keeps, and the file's signed path.
+@derive(Eq)
+priv struct Embed {
+    reference: str
+    url: str
+}
+
+/// The embed route's answer `body`: `{"ref":R,"url":P}`, its keys in that order (W5-6), `R` not
+/// empty and `P` a stored file's path (under `/vein/files/`); `.None` for anything else.
+priv fn embed_of(body: str) -> Option<Embed> {
+    if !body.starts_with("{\"ref\":") { return .None }
+    let .Ok(doc) = try std.json.Doc.parse(body) else { return .None }
+    let root = doc.root()
+    let reference = (root.get("ref") ?? root).as_str() ?? ""
+    let url = (root.get("url") ?? root).as_str() ?? ""
+    if reference.is_empty() || !url.starts_with("/vein/files/") { return .None }
+    .Some(Embed { reference, url })
+}
+
+/// The body the editor's form sends for a text holding the uploaded file of `size` bytes: a
+/// paragraph, then Lexxy's attachment for `embed` (the attributes `vein.richtext.to_editor`
+/// writes, W5-6).
+priv fn attachment_markup(embed: Embed, size: u64) -> str {
+    "<p>A file from the editor</p><action-text-attachment sgid=\"${embed.reference}\" url=\"${embed.url}\" content-type=\"text/plain\" filename=\"$EMBED_FILENAME\" filesize=\"$size\"></action-text-attachment>"
+}
+
+/// The `Location` of a response's head: a path on this server (one `/`, never `//`) of printable
+/// ASCII, at most `MAX_SRC` bytes; `.None` for anything else.
+priv fn location_of(response: str) -> Option<str> {
+    let head = response.split("\r\n\r\n").get_cloned(0) ?? ""
+    let name = "location:"
+    for l in head.split("\r\n") {
+        if !std.text.ascii_lower_str(l).starts_with(name) { continue }
+        let value = (std.text.get_view(l, name.len(), l.len()) ?? "").trim().clone()
+        if !value.starts_with("/") || value.starts_with("//") || value.len() > MAX_SRC { return .None }
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b < 0x21 || b >= 0x7f { return .None }
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+/// The session's cookie after `response`: the cookies it sets, or `cookie` when it sets none.
+priv fn cookie_after(cookie: str, response: str) -> str {
+    let set = cookies_of(response)
+    if set.is_empty() { cookie.clone() } else { set }
+}
+
+/// Whether a show page draws the stored embed of `EMBED_FILENAME`: `vein.richtext.render`'s
+/// figure linking to a stored file.
+priv fn shows_embed(body: str) -> bool {
+    body.contains("<figure class=\"embed\"><a href=\"/vein/files/") && body.contains(">$EMBED_FILENAME</a></figure>")
+}
+
+/// Whether an edit page opens the embed `reference` in the editor: a `<lexxy-editor` whose value
+/// (escaped as an attribute) holds Lexxy's attachment with that reference as its `sgid`.
+priv fn edits_embed(body: str, reference: str) -> bool {
+    let parts = body.split("<lexxy-editor")
+    if parts.len() < 2 { return false }
+    let editor = parts.get_cloned(1) ?? ""
+    let element = editor.split("></lexxy-editor>").get_cloned(0) ?? ""
+    element.contains("&lt;action-text-attachment sgid=&quot;$reference&quot;")
+}
+
+/// Sends `request` and answers the response, or why not (`what` names the request).
+priv fn sent(port: u16, request: str, what: str) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let got = try { exchange(port, request)? }
+    match got {
+        .Ok(text) => .Ok(text),
+        .Err(std.sys.IoError { kind, .. }) => .Err("$what failed: ${kind.message()}"),
+    }
+}
+
+/// The `Embed` check (see `Check.Embed`); the first problem, or `.Ok("")`.
+priv fn embed_check(port: u16, page: str, action: str, field: str) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let form = sent(port, get_with_cookie(page, ""), "GET $page")?
+    if response_status(form) != .Some(200) { return .Err("GET $page: ${response_head(form)}") }
+    let .Some(form_token) = token_of(response_body(form)) else { return .Err("GET $page: no authenticity_token in its form") }
+    let .Some(token) = meta_token_of(response_body(form)) else { return .Err("GET $page: no csrf-token meta tag") }
+    let cookie = cookies_of(form)
+    // The upload script's three requests: the upload target, the bytes, the embed.
+    let asked = sent(port, json_request(DIRECT_UPLOADS, upload_json(EMBED_BYTES), Visit { cookie: cookie.clone(), token: token.clone() }), "POST $DIRECT_UPLOADS")?
+    if response_status(asked) != .Some(200) { return .Err("POST $DIRECT_UPLOADS: ${response_head(asked)}, expected 200") }
+    let .Some(target) = upload_target_of(response_body(asked)) else { return .Err("POST $DIRECT_UPLOADS: its answer names no upload target here") }
+    cookie = cookie_after(cookie, asked)
+    let stored = sent(port, put_request(target, EMBED_BYTES, Visit { cookie: cookie.clone(), token: token.clone() }), "the upload")?
+    if response_status(stored) != .Some(204) { return .Err("the upload (${target.method}): ${response_head(stored)}, expected 204") }
+    cookie = cookie_after(cookie, stored)
+    let embed_body = "{\"signed_id\":${std.json.encode(target.signed_id)}}"
+    let answered = sent(port, json_request(EMBEDS, embed_body, Visit { cookie: cookie.clone(), token: token.clone() }), "POST $EMBEDS")?
+    if response_status(answered) != .Some(200) { return .Err("POST $EMBEDS: ${response_head(answered)}, expected 200") }
+    if !has_head_line(answered, "content-type: application/json") { return .Err("POST $EMBEDS: the answer is not application/json") }
+    let .Some(embed) = embed_of(response_body(answered)) else { return .Err("POST $EMBEDS: the answer is not {\"ref\",\"url\"} with a stored file's path") }
+    cookie = cookie_after(cookie, answered)
+    // The editor's form, sent as Turbo sends it, with Lexxy's attachment in the body.
+    let fields: Vec<(str, str)> = [("$field[title]", "Gate 8 editor"), ("$field[body]", attachment_markup(embed, EMBED_BYTES.len()))]
+    let posted = sent(port, post_form(action, form_body(form_token, fields), cookie), "POST $action")?
+    let status = response_status(posted) ?? 0
+    if status < 300 || status > 399 { return .Err("POST $action: ${response_head(posted)}, expected a redirect") }
+    let .Some(shown_at) = location_of(posted) else { return .Err("POST $action: its redirect names no path here") }
+    cookie = cookie_after(cookie, posted)
+    let shown = sent(port, get_with_cookie(shown_at, cookie), "GET $shown_at")?
+    if response_status(shown) != .Some(200) { return .Err("GET $shown_at: ${response_head(shown)}") }
+    if !shows_embed(response_body(shown)) { return .Err("GET $shown_at: the page draws no embed of $EMBED_FILENAME, so the attachment was not stored as an embed") }
+    let edit_at = "$shown_at/edit"
+    let edit = sent(port, get_with_cookie(edit_at, cookie), "GET $edit_at")?
+    if response_status(edit) != .Some(200) { return .Err("GET $edit_at: ${response_head(edit)}") }
+    if !edits_embed(response_body(edit), embed.reference) { return .Err("GET $edit_at: its <lexxy-editor> holds no attachment with the embed's reference") }
+    .Ok("")
+}

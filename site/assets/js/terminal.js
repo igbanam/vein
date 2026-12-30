@@ -1,12 +1,14 @@
-// First Pulse: a terminal that types a first run of `vein` 0.6.0.
+// First Pulse: a terminal that types a first run of `vein` 0.7.0.
 // The script and its helpers are pure (FIRST_PULSE, commandsOf, stepsOf, lineHtml,
 // transcriptHtml); initTerminal wires them to the page (ruling R3).
 
 /** @typedef {{kind: 'cmd'|'out', text: string}} Entry */
 
-/** A first run of v0.6.0: a new app, a scaffold whose body is rich text, sign-in, the database,
- *  the tests and the dev loop. Every line is what `vein` 0.6.0 printed in a scratch app on
- *  2026-12-29; the output is shortened, and a line that starts with `…` says what was left out
+/** A first run of v0.7.0: a new app, a scaffold whose body is rich text (with its editor),
+ *  sign-in, the database, the tests and the dev loop. Every line is what `vein` 0.7.0 printed in
+ *  a scratch app on 2026-12-30 (built from the wave-5 trunk at 985f0f8, the merge of its Task 8a, Vein read by
+ *  `--vein-path`, so each command also printed a `Setting BLOOD_PKG_ALLOW_LOCAL=1` line, left
+ *  out); the output is shortened, and a line that starts with `…` says what was left out
  *  (the counts are real). Keep it in step with the static transcript in index.html, and run the
  *  commands again when a version changes. */
 export const FIRST_PULSE = [
@@ -30,15 +32,19 @@ export const FIRST_PULSE = [
     kind: 'out',
     text: [
       '  create  app/models/post.blood',
-      '  create  db/migrate/20261229031910_create_posts.blood',
-      '  create  db/migrate/20261229031911_create_vein_rich_texts.blood',
+      '  create  db/migrate/20261230123825_create_posts.blood',
+      '  create  db/migrate/20261230123826_create_vein_rich_texts.blood',
       '  create  app/controllers/posts.blood',
       '  … 6 more files: five views and the tests',
+      '  create  assets/vendor/lexxy.js',
+      "  … 10 more files: the editor's stylesheets, licence and notices, its upload script, its route and tests",
       '  edit    package.blood',
       '  edit    db/migrations.blood',
       '  edit    main.blood',
       '  edit    app/site.blood',
-      '  … 3 notes, and the dependencies locked again',
+      '  edit    config/importmap.toml',
+      '  edit    config/app.toml',
+      '  … 4 notes, and the dependencies locked again',
     ].join('\n'),
   },
   { kind: 'cmd', text: 'vein generate authentication' },
@@ -47,7 +53,7 @@ export const FIRST_PULSE = [
     text: [
       '  create  app/mailers/mail.blood',
       '  create  app/models/user.blood',
-      '  create  db/migrate/20261229031912_create_users.blood',
+      '  create  db/migrate/20261230123827_create_users.blood',
       '  … 11 more files, 6 edits, 11 notes, and the dependencies locked again',
     ].join('\n'),
   },
@@ -57,7 +63,7 @@ export const FIRST_PULSE = [
     text: [
       'build: hello is missing or older than its sources, building it first',
       'views: compiled 14 templates into gen/views (16 files written, 0 unchanged)',
-      'assets: 9 files (307389 bytes) into public/assets',
+      'assets: 18 files (1235214 bytes) into public/assets',
       'ok: built hello.main -> hello',
       'build: wrote hello',
       '6 migrations applied',
@@ -68,7 +74,7 @@ export const FIRST_PULSE = [
     kind: 'out',
     text: [
       '  … 4 lines: the views checked, and the cases of the one fuzz test',
-      'ok listed=0 picked=170 executed=170 passed=170 failed=0 skipped=0 refused=0',
+      'ok listed=0 picked=186 executed=186 passed=186 failed=0 skipped=0 refused=0',
     ].join('\n'),
   },
   { kind: 'cmd', text: 'vein dev' },
@@ -77,7 +83,7 @@ export const FIRST_PULSE = [
     text: [
       'dev: watching app/, db/, config/, assets/ and main.blood every 500 ms; Ctrl-C stops',
       'views: compiled 14 templates into gen/views (0 files written, 15 unchanged)',
-      'assets: 9 files (307389 bytes) into public/assets',
+      'assets: 18 files (1235214 bytes) into public/assets',
       'dev: building hello (build 1)…',
       '  … the build, and the server\'s two start-up records',
       'dev: build 1 serves on port 3000',

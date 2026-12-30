@@ -17,9 +17,13 @@ inside the app: never guess a signature.
 - `vein new NAME [--database sqlite|postgresql] [--api]`: a new app (an `--api` app answers JSON
   and has no views, channels or mailboxes).
 - `vein generate KIND NAME [WORDS...]`, KIND one of `model`, `controller`, `resource`, `scaffold`,
-  `migration`, `job`, `mailer`, `channel`, `mailbox`, `authentication` (no NAME). Fields are
-  `name:type`, type one of `str i32 i64 bool f64 decimal time date bytes json references
-  rich_text`, `?` for nullable (`bio:str?`). `mailbox` takes a pattern (`support@*`).
+  `migration`, `job`, `mailer`, `channel`, `mailbox`, `authentication` (no NAME), `editor` (no
+  NAME). Fields are `name:type`, type one of `str i32 i64 bool f64 decimal time date bytes json
+  references rich_text`, `?` for nullable (`bio:str?`). `mailbox` takes a pattern (`support@*`).
+  An app's first `rich_text` field in a full app also writes the rich-text editor (Lexxy, its
+  upload script, two import-map pins, the route `POST /vein/richtext/embeds` in `app/editor.blood`
+  and `web.editor_images = true`); `generate editor` writes the same into an app made before
+  0.7.0, whose forms you then swap by hand (the site's upgrading page).
 - `vein dev` (serve and rebuild on change), `vein check`, `vein test`, `vein ci` (the steps of
   `config/ci.toml`; run it before you call a change done), `vein build`, `vein views build`,
   `vein routes`, `vein about`, `vein credentials show|edit`, `vein db
@@ -42,8 +46,9 @@ inside the app: never guess a signature.
 - `config/app.toml` (settings per environment), `config/credentials.enc` (secrets; opened with
   `config/master.key` or `VEIN_MASTER_KEY`; never commit, print or log the key),
   `config/recurring.toml`, `config/importmap.toml`, `config/ci.toml`.
-- `assets/` (your CSS and modules), `assets/vein/` and `assets/vendor/` (Vein's and Turbo's
-  scripts: do not edit), `public/`, `storage/` and `tmp/` (not committed).
+- `assets/` (your CSS and modules), `assets/vein/` and `assets/vendor/` (Vein's scripts and the
+  vendored Turbo, Stimulus and, with rich text, Lexxy: do not edit), `app/editor.blood` (the
+  editor's embed route, with rich text), `public/`, `storage/` and `tmp/` (not committed).
 
 Generators edit files at `// vein:…` and `# vein:…` anchor comments: keep them. An app made before
 0.6.0 lacks the newer anchors, and a generator prints a `skip` line with the text to add by hand.
@@ -175,6 +180,10 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
   would copy the nonce onto every script it inserts) and never add `'unsafe-inline'`. Your own
   inline `<style>` is refused: use a stylesheet. An app that sets its own
   `content_security_policy` must keep `vein.web.TURBO_PROGRESS_BAR_STYLE_SOURCE` in `style-src`.
+  With the editor (`web.editor_images`), `img-src 'self' blob:` joins every page's policy, not
+  only the editor's, and only when the policy names no `img-src`: one that does must add
+  `blob:` itself (`vein.web.EDITOR_IMG_SOURCE`) or uploads show no preview; `serve` warns once.
+  In WebKit the editor's inline styles give many `style-src-attr` reports; nothing is blocked.
   `form-action` is not set; add `form-action 'self'` if the app posts only to itself.
 - **`vein check`'s code rules.** It flags `sql.unsafe_raw`; `sql.frag`, `sql.exec`,
   `sql.exec_script`, `sql.query_as/one/opt`, `sql.Db.exec`, `sql.Db.exec_script`, `sql.Db.run`'s
@@ -220,7 +229,12 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
   must be idempotent. Let only the relay reach `/vein/mailbox/relay`; give it an `https://` URL.
 - **Files and rich text.** A stored file nothing is attached to is deleted by the nightly sweep
   once older than `storage.sweep_grace_hours` (24) counted from its upload, not its detachment: an
-  image uploaded for rich text must be saved within that time or its embed is dropped silently. An
+  image uploaded for rich text must be saved within that time or its embed is dropped silently.
+  The editor (`vein.view.rich_text_editor`) posts Lexxy's `<action-text-attachment sgid>`;
+  `vein.richtext.write` translates it into `<vein-embed ref>` first, so code of yours that reads
+  the form's text must take either, or call `vein.richtext.from_editor` first. An edit form opens
+  a body with `vein.richtext.to_editor`, never the stored markup itself (the editor drops an embed
+  it is given in the stored form). A caption typed on an embed is not kept. An
   app's own foreign key to `vein_blobs` with `ON DELETE CASCADE` or `SET NULL` lets the sweep
   delete or blank its rows. Make previews (`vein.storage.preview`, `analyze`) in a job, never in a
   request.

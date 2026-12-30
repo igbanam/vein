@@ -1,0 +1,499 @@
+namespace vein.richtext
+
+// The editor's side (contracts 29; rulings W5-6, W5-7, W5-12, W5-15; Review Focus 1 to 3) against
+// a real SQLite engine (`sql.sqlite.Memory`) and `Blobs.Memory`.
+
+/// `Keys.Fixed` with a `random` that answers new bytes on every call.
+priv layer Edited.Keys: vein.crypto.Keys needs { vein.crypto.Keys } {
+    let turns: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn random(n: u64) -> Vec<u8> {
+        let turn: u64 = turns.with_mutex { t =>
+            t += 1
+            t
+        }
+        drawn_bytes(turn, n)
+    }
+
+    ..
+}
+
+/// The attachment Lexxy submits for a file whose `sgid` is `sgid`, with the attributes its export
+/// adds (wave 5's spike, finding d).
+priv fn attachment(sgid: str) -> str {
+    "<action-text-attachment sgid=\"$sgid\" url=\"/vein/files/t/a.png\" alt=\"\" caption=\"a caption\" content-type=\"image/png\" filename=\"a.png\" filesize=\"12\" presentation=\"gallery\"></action-text-attachment>"
+}
+
+/// The attachment `to_editor` writes for `blob`.
+priv fn opened(blob: vein.storage.Blob, ttl: std.time.Duration) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    let path = vein.storage.signed_path(blob, ttl)
+    let name = html.escape_attr(blob.filename)
+    "<action-text-attachment sgid=\"${embed_ref(blob)}\" url=\"$path\" content-type=\"${blob.content_type}\" filename=\"$name\" filesize=\"${blob.byte_size}\"></action-text-attachment>"
+}
+
+/// The signed id a direct upload answers for `blob` (contracts 19: purpose `vein.storage.direct`,
+/// the id as eight bytes high first, valid for one hour), made here because the route that
+/// answers it needs `http`, which this package's tests do not have.
+priv fn direct_id(blob: vein.storage.Blob) -> str needs { vein.crypto.Keys, std.sys.Clock } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_be(blob.id.to_u64())
+    let expires = std.time.Timestamp { ns: std.i64.saturating_add(std.sys.Clock.wall().ns, 3_600_000_000_000) }
+    (try vein.crypto.sign("vein.storage.direct", payload.view_of(), vein.crypto.SignOptions { expires_at: .Some(expires) })).ok() ?? ""
+}
+
+/// The value of the JSON string after `"key":` in `answer` (keys and values hold no `"`).
+priv fn field_of(answer: str, key: str) -> str {
+    let parts = answer.split("\"")
+    let k: u64 = 0
+    while k + 3 < parts.len() {
+        if parts.get_view(k) is .Some(p) && p == key {
+            return (parts.get_view(k + 2) ?? "").to_owned()
+        }
+        k += 1
+    }
+    ""
+}
+
+// Step 2: the stored policy keeps tables and code blocks (owner decision E4, ruling W5-7).
+
+test "a table with caption, colgroup, head, body and foot survives write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "<table><caption>c</caption><colgroup><col><col></colgroup><thead><tr><th>h</th></tr></thead><tbody><tr><td>d</td></tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>"
+        assert write("posts", 1, "body", markup)?.body == markup
+    }
+}
+
+test "colspan, rowspan and scope survive write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "<table><tbody><tr><th scope=\"row\" rowspan=\"2\">h</th><td colspan=\"3\">d</td></tr></tbody></table>"
+        assert write("posts", 1, "body", markup)?.body == markup
+    }
+}
+
+test "pre data-language survives write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert write("posts", 1, "body", "<pre data-language=\"js\">a<br>b</pre>")?.body == "<pre data-language=\"js\">a<br>b</pre>"
+    }
+}
+
+test "data-highlight-language does not survive write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert write("posts", 1, "body", "<pre data-language=\"js\" data-highlight-language=\"js\">a</pre>")?.body == "<pre data-language=\"js\">a</pre>"
+    }
+}
+
+test "class on a cell does not survive write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "<table><tbody><tr><th class=\"lexxy-content__table-cell--header\">h</th><td class=\"x\">d</td></tr></tbody></table>"
+        assert write("posts", 1, "body", markup)?.body == "<table><tbody><tr><th>h</th><td>d</td></tr></tbody></table>"
+    }
+}
+
+test "a table cell's attributes carry no script" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "<table><tbody><tr><td onclick=\"x()\" style=\"color:red\" scope=\"col\">d</td></tr></tbody></table>"
+        assert write("posts", 1, "body", markup)?.body == "<table><tbody><tr><td scope=\"col\">d</td></tr></tbody></table>"
+    }
+}
+
+// Step 3: `write` applies `from_editor` first (Review Focus 1).
+
+test "an attachment whose sgid is a valid embed reference is stored as vein-embed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${attachment(embed_ref(blob))}")?
+        assert content.body == "<p>a</p>${embed_tag(blob)}"
+    }
+}
+
+test "an attachment whose sgid is a valid embed reference attaches its file" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", attachment(embed_ref(blob)))?
+        assert embedded_ids(content.id)? == [blob.id]
+    }
+}
+
+test "write_with stores an attachment as vein-embed too" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert write_with("posts", 1, "body", attachment(embed_ref(blob)), policy())?.body == embed_tag(blob)
+    }
+}
+
+test "an attachment's caption is not stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let body = write("posts", 1, "body", attachment(embed_ref(blob)))?.body
+        assert times_in(body, "caption") == 0
+    }
+}
+
+test "a forged sgid stores nothing for it" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "a${attachment("${embed_ref(blob)}A")}${attachment("v1.AAAA.AAAA")}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "an sgid signed for vein.storage.direct stores nothing for it" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "a${attachment(direct_id(blob))}b")?
+        assert content.body == "ab"
+        assert embedded_ids(content.id)?.len() == 0
+    }
+}
+
+test "an attachment without sgid holding a script leaves no script" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "a<action-text-attachment url=\"/u\"><script>alert(1)</script><img src=x onerror=alert(2)>t</action-text-attachment>b"
+        assert write("posts", 1, "body", markup)?.body == "ab"
+    }
+}
+
+test "10,000 attachments fail Markup(.TooLarge)" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = repeated("<action-text-attachment sgid=\"${embed_ref(blob)}\"></action-text-attachment>", 10_000)
+        assert (try write("posts", 1, "body", markup)) is .Err(.Markup(.TooLarge))
+    }
+}
+
+test "10,000 attachments store nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = repeated("<action-text-attachment sgid=\"${embed_ref(blob)}\"></action-text-attachment>", 10_000)
+        let _ = try write("posts", 1, "body", markup)
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "10,000 forged attachments are dropped and the rest is stored" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = "a${repeated(attachment("v1.AAAA.AAAA"), 10_000)}b"
+        assert write("posts", 1, "body", markup)?.body == "ab"
+    }
+}
+
+test "attachments of 65 files keep 64" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let markup = std.bytes.Bytes.new()
+        for k in 0..65 {
+            markup.push_str(attachment(embed_ref(text_file("f$k.txt")?)))
+        }
+        let content = write("posts", 1, "body", markup.into_str_lossy())?
+        assert embedded_ids(content.id)?.len() == 64
+    }
+}
+
+test "an attachment nested in another is stored once, as the outer one" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let outer = image("outer.png")?
+        let inner = image("inner.png")?
+        let markup = "<action-text-attachment sgid=\"${embed_ref(outer)}\">${attachment(embed_ref(inner))}</action-text-attachment>"
+        let content = write("posts", 1, "body", markup)?
+        assert content.body == embed_tag(outer)
+        assert embedded_ids(content.id)? == [outer.id]
+    }
+}
+
+test "an attachment in a table cell is kept" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let markup = "<table><tbody><tr><td><p>a</p>${attachment(embed_ref(blob))}</td></tr></tbody></table>"
+        assert write("posts", 1, "body", markup)?.body == "<table><tbody><tr><td><p>a</p>${embed_tag(blob)}</td></tr></tbody></table>"
+    }
+}
+
+test "markup from_editor refuses stores nothing and fails Markup" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert (try write("posts", 1, "body", repeated("<b>", 257))) is .Err(.Markup(.TooDeep))
+        assert count("vein_rich_texts")? == 0
+    }
+}
+
+test "from_editor turns an attachment into the stored embed element" {
+    assert from_editor("<p>a</p>${attachment("S")}")? == "<p>a</p><vein-embed ref=\"S\"></vein-embed>"
+}
+
+test "from_editor fails Markup for markup vein.dom refuses" {
+    assert (try from_editor(repeated("a", 4_194_305))) is .Err(.Markup(.TooLarge))
+}
+
+// Markup built from the editor's pieces and hostile ones.
+priv fn editor_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "<", ">", "\"", "'", "&", "x", " ", "=", "<p>", "</p>", "<action-text-attachment",
+        "<action-text-attachment sgid=\"s\">", " sgid=", " sgid=\"\"", "</action-text-attachment>",
+        "<vein-embed ref=\"r\">", "</vein-embed>", "<script>", "</script>", "alert(1)", "<td>",
+        "<table>", "<img src=x onerror=y>", " onclick=z", "<!--", "-->", "<style>",
+    ]
+    if t.bool() {
+        return t.utf8(64)
+    }
+    let n = t.uint_span(0, 32)
+    let out = ""
+    for _ in 0..n {
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+test "fuzz: editor markup leaves no attachment and, sanitised, no script" (seed: u64, mut t: std.Tape) {
+    let markup = editor_draw(mut t)
+    let got = try from_editor(markup)
+    if got is .Ok(out) {
+        let read = (try vein.dom.parse_fragment(out, vein.dom.Limits { max_bytes: std.u64.MAX, max_nodes: std.u64.MAX })).ok()
+        assert read is .Some(_)
+        if read is .Some(d) {
+            assert ((try d.select("action-text-attachment")).ok() ?? []).is_empty()
+        }
+        let stored = vein.dom.sanitize(out, policy()).into_str()
+        let kept = (try vein.dom.parse_fragment(stored, vein.dom.Limits { max_bytes: std.u64.MAX, max_nodes: std.u64.MAX })).ok()
+        assert kept is .Some(_)
+        if kept is .Some(e) {
+            assert ((try e.select("script")).ok() ?? []).is_empty()
+            for node in (try e.select("*")).ok() ?? [] {
+                assert e.attr(node, "onerror") is .None
+                assert e.attr(node, "onclick") is .None
+            }
+        }
+    } else {
+        assert got.err() is .Some(.Markup(_))
+    }
+}
+
+// (A `fuzz:` test cannot provide the database: tapes run without host effects. The texts below
+// stand in for arbitrary ones; `fuzz: a reference of arbitrary text names nothing` covers the
+// verifier.)
+test "signed ids of arbitrary text fail NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let _ = image("cover.png")?
+        for signed in ["1", ".", "..", "v1..", "v1.\u{0}.\u{0}", "\u{FFFD}", "{\"signed_id\":\"x\"}", "v1.AAAA.AAAA.AAAA", " v1.AAAA.AAAA"] {
+            assert (try embed_answer(signed)) is .Err(.NotFound)
+        }
+    }
+}
+
+// Step 4: `to_editor` (Review Focus 3).
+
+test "an embed is written as an attachment with sgid, url, content-type, filename, filesize" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}")?
+        assert to_editor(content) == "<p>a</p>${opened(blob, Config {}.embed_ttl)}"
+    }
+}
+
+test "an embed's url lasts as long as the config says" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("notes.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        let ttl = std.time.seconds(60)
+        assert to_editor(content, Config { embed_ttl: ttl }) == opened(blob, ttl)
+    }
+}
+
+test "an embed's file name is written escaped" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = text_file("a\"<b>&.txt")?
+        let content = write("posts", 1, "body", embed_tag(blob))?
+        assert times_in(to_editor(content), "filename=\"a&quot;&lt;b&gt;&amp;.txt\"") == 1
+    }
+}
+
+test "a gone blob is left out" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let content = write("posts", 1, "body", "<p>a</p>${embed_tag(blob)}<p>b</p>")?
+        vein.storage.purge(blob)?
+        assert to_editor(content) == "<p>a</p><p>b</p>"
+    }
+}
+
+test "an embed whose reference does not verify is left out" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let direct = vein.crypto.sign("vein.storage.direct", std.bytes.of_str("${blob.id}")) catch { _ => fail Error.NotFound }
+        assert to_editor(Content { id: 1, body: "a${tag_for(direct)}${tag_for("v1.AAAA.AAAA")}b", updated_at: 0 }) == "ab"
+    }
+}
+
+test "a body edited by hand is opened under the policy" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let body = "<p onclick=\"x()\">a</p><script>alert(1)</script><action-text-attachment sgid=\"S\"></action-text-attachment>"
+        assert to_editor(Content { id: 1, body, updated_at: 0 }) == "<p>a</p>"
+    }
+}
+
+test "write(from_editor(to_editor(c))) stores c.body unchanged" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let notes = text_file("notes.txt")?
+        let markup = "<h2>t</h2><p>a &amp; b</p>${embed_tag(picture)}<pre data-language=\"js\">x<br>y</pre><table><tbody><tr><th scope=\"col\">h</th></tr><tr><td colspan=\"2\">${embed_tag(notes)}</td></tr></tbody></table>"
+        let c = write("posts", 1, "body", markup)?
+        let again = write("posts", 1, "body", from_editor(to_editor(c))?)?
+        assert again.body == c.body
+    }
+}
+
+test "writing what to_editor answers stores the same body and the same files" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let notes = text_file("notes.txt")?
+        let c = write("posts", 1, "body", "<p>a</p>${embed_tag(picture)}<ul><li>${embed_tag(notes)}</li></ul>")?
+        let again = write("posts", 1, "body", to_editor(c))?
+        assert again.body == c.body
+        assert embedded_ids(again.id)? == [picture.id, notes.id]
+    }
+}
+
+test "a blob purged after to_editor drops only its embed on save" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let picture = image("cover.png")?
+        let notes = text_file("notes.txt")?
+        let c = write("posts", 1, "body", "<p>a</p>${embed_tag(picture)}<p>b</p>${embed_tag(notes)}")?
+        let opened_text = to_editor(c)
+        vein.storage.purge(picture)?
+        let saved = write("posts", 1, "body", opened_text)?
+        assert saved.body == "<p>a</p><p>b</p>${embed_tag(notes)}"
+        assert embedded_ids(saved.id)? == [notes.id]
+    }
+}
+
+// Step 5: `embed_answer` (Review Focus 2).
+
+test "a fresh upload's signed id answers {\"ref\":…,\"url\":…}" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let path = vein.storage.signed_path(blob, Config {}.embed_ttl)
+        assert embed_answer(direct_id(blob))? == "{\"ref\":\"${embed_ref(blob)}\",\"url\":\"$path\"}"
+    }
+}
+
+test "an answer's url lasts as long as the config says" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let ttl = std.time.seconds(60)
+        assert field_of(embed_answer(direct_id(blob), Config { embed_ttl: ttl })?, "url") == vein.storage.signed_path(blob, ttl)
+    }
+}
+
+test "the reference verifies under vein.richtext.embed" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let reference = field_of(embed_answer(direct_id(blob))?, "ref")
+        let payload = vein.crypto.verify("vein.richtext.embed", reference) catch { _ => fail Error.NotFound }
+        assert payload == std.bytes.of_str("${blob.id}")
+    }
+}
+
+test "the reference an answer gives is stored by write" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let reference = field_of(embed_answer(direct_id(blob))?, "ref")
+        assert write("posts", 1, "body", attachment(reference))?.body == embed_tag(blob)
+    }
+}
+
+test "an answer attaches nothing" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let _ = embed_answer(direct_id(blob))?
+        assert count("vein_attachments")? == 0
+    }
+}
+
+test "a forged signed id fails NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert (try embed_answer("${direct_id(blob)}A")) is .Err(.NotFound)
+        assert (try embed_answer("v1.AAAA.AAAA")) is .Err(.NotFound)
+        assert (try embed_answer("")) is .Err(.NotFound)
+    }
+}
+
+test "an expired signed id fails NotFound" {
+    provide { std.sys.Clock.Test, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let signed = direct_id(blob)
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert (try embed_answer(signed)) is .Err(.NotFound)
+    }
+}
+
+test "an embed-signed id fails NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        assert (try embed_answer(embed_ref(blob))) is .Err(.NotFound)
+    }
+}
+
+test "a signed id of a gone blob fails NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        let blob = image("cover.png")?
+        let signed = direct_id(blob)
+        vein.storage.purge(blob)?
+        assert (try embed_answer(signed)) is .Err(.NotFound)
+    }
+}
+
+test "a signed id over a kilobyte fails NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        tables()?
+        assert (try embed_answer(repeated("A", 1_048_576))) is .Err(.NotFound)
+    }
+}
+
+test "a database that fails while an answer is made fails Database, not NotFound" {
+    provide { std.sys.Clock.Fixed, vein.crypto.Keys.Fixed, Edited.Keys, sql.sqlite.Memory, vein.storage.Blobs.Memory } {
+        // No tables: the blob's row cannot be read.
+        let signed = direct_id(vein.storage.Blob { id: 1, key: "k", filename: "f", content_type: "t", byte_size: 1, checksum: "c", created_at: 0 })
+        assert (try embed_answer(signed)) is .Err(.Database(_))
+    }
+}

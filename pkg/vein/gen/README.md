@@ -15,12 +15,14 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
 - `app(AppSpec { name, database, api_only, vein_source })`; `Database` (`Sqlite`, `Postgresql`);
   `Source` (`Workspace`, `Git { url, pin }`, `Local { dir, rev }`), `Source.default()` (the
   repository at tag `v${VEIN_VERSION}`).
-- `model`, `resource`, `scaffold` (with `api_only` and `rich_text_table`), `controller`,
-  `migration`, `job`, `mailer`, `channel`, `authentication`, `mailbox`; `Field.parse` (kinds `str
+- `model`, `resource`, `scaffold` (with `api_only`, `rich_text_table` and `editor_files`),
+  `controller`, `migration`, `job`, `mailer`, `channel`, `authentication`, `mailbox`,
+  `editor(app, api_only, editor)` with `EditorFiles` (`Absent`, `Present`: whether the app has
+  `assets/vendor/lexxy.js`, wave 5); `Field.parse` (kinds `str
   i32 i64 bool f64 decimal time date bytes json references rich_text`, `?` for nullable).
 - `package_text(text, packages, source)`, `mailer_packages()`, `mailbox_packages()`,
   `rich_text_packages(api_only)`, `package_graph()`, `script_files(names)`.
-- Constants: `VEIN_REPOSITORY`, `VEIN_VERSION` (`0.6.0`), `VEIN_TOOLCHAIN` (`0.0.25`),
+- Constants: `VEIN_REPOSITORY`, `VEIN_VERSION` (`0.7.0`), `VEIN_TOOLCHAIN` (`0.0.25`),
   `BLOOD_INSTALLER_SHA256`.
 - `Error`: `BadName { name }`, `BadField { text }`, `AnchorMissing { path, anchor }`,
   `Conflict { path }`.
@@ -66,8 +68,22 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   `mailbox.max_bytes` (413), the type (415), two bodies at once (503); with `web.force_tls` on a
   non-HTTPS relay request is refused 403, even from the same machine.
 - A `rich_text` field makes no column: an accessor, `create_with`, `patch_with` and a `destroy`
-  that write or remove the rich text in the row's transaction, a `<textarea>`, and `render` in
-  `show`; an `--api` app answers it as stored and as `<field>_html`, and keeps no embed.
+  that write or remove the rich text in the row's transaction, the editor in the form
+  (`vein.view.rich_text_editor`, the templates needing `vein.assets.Manifest`; the edit form opens
+  the body through `vein.richtext.to_editor`), and `render` in `show`; an `--api` app answers it
+  as stored and as `<field>_html`, and keeps no embed.
+- The rich-text editor (wave 5): in a full app whose `EditorFiles` is `Absent`, `model`, `resource`
+  and `scaffold` with a `rich_text` field also apply the editor's plan, which `editor` applies
+  alone (`vein generate editor`; an `--api` app is refused, and an app that has the editor gets a
+  note and nothing written): `script_files(["lexxy", "vein_editor_upload"])` (Lexxy's script,
+  four stylesheets, licence and notices under `assets/vendor/`, `assets/vein/editor.css` and
+  `assets/vein/editor_upload.js`), `app/editor.blood` (the embed route's reply: 1 KiB body,
+  60 an hour per signed-in user else per client, 200/404/413/422/429/500) and its 15 tests, the
+  pins `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"` at
+  `# vein:pins`, the route at `// vein:mounts`, `// vein:site-needs` and `// vein:mount-impls`,
+  `web.editor_images = true` before `[development]` in `config/app.toml`, and the setting in
+  `main.blood`'s `Settings` and `web_config`. Every edit is `optional`, so an app missing an
+  anchor gets a `skip` line with the text to add. It does not rewrite existing forms.
 - PostgreSQL apps read `database.url` and `queue.database.url` through `vein.Secrets` as
   `std.Redacted<str>`, exposed only where a pool is opened; the cable gets a pool of its own (one
   connection, 5 s connect timeout). `serve --prepare` and `db` say on PostgreSQL whether the
@@ -79,7 +95,7 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   opening it makes the file); on PostgreSQL it creates nothing: the database must exist already
   (`createdb` it once). Then it applies the pending migrations under the migrator lock.
 - A new app's `AGENTS.md` names the Vein skill of the version that wrote it:
-  `https://github.com/igbanam/vein/blob/v0.6.0/skills/vein/SKILL.md` (`VEIN_REPOSITORY` at
+  `https://github.com/igbanam/vein/blob/v0.7.0/skills/vein/SKILL.md` (`VEIN_REPOSITORY` at
   `v${VEIN_VERSION}`, whatever source the app fetches Vein from).
 - **The session cookie** (ruling L-host-cookie): every app's `Settings` reads
   `web.session_cookie` (`_session` unless set) into `vein.web.Config.session_cookie`; a new full

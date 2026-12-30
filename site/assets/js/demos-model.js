@@ -442,6 +442,74 @@ export function signIn(email, password, attempts, users) {
   };
 }
 
+// ---------- The editor's round trip (vein.richtext: from_editor, write, to_editor) ----------
+
+/** The most files one body keeps, and the most embed elements it may hold (contracts 29). */
+export const EMBED_FILES_MAX = 64;
+export const EMBED_ELEMENTS_MAX = 256;
+
+const ATTACHMENT = /<action-text-attachment\b([^>]*)>([\s\S]*?)<\/action-text-attachment>/g;
+const EMBED = /<vein-embed ref="([^"]*)"><\/vein-embed>/g;
+
+/** The attributes of one start tag's text, `name="value"` pairs only. */
+function attrsOf(text) {
+  const out = {};
+  for (const m of String(text).matchAll(/([a-z][a-z0-9-]*)="([^"]*)"/g)) out[m[1]] = m[2];
+  return out;
+}
+
+/**
+ * `vein.richtext.from_editor`: every `<action-text-attachment>` with a non-empty `sgid` becomes
+ * `<vein-embed ref="sgid"></vein-embed>` (its other attributes and what it holds dropped, a
+ * caption included); one without an `sgid` is removed with everything inside it.
+ */
+export function fromEditor(markup) {
+  return String(markup).replace(ATTACHMENT, (_, attrs) => {
+    const sgid = attrsOf(attrs).sgid ?? '';
+    return sgid === '' ? '' : `<vein-embed ref="${sgid}"></vein-embed>`;
+  });
+}
+
+/**
+ * What `write` stores for the editor's markup, for the record `owner`. `files` maps a reference
+ * to its file ({name, type, size, attachedTo}); a reference not in it does not verify. After
+ * `fromEditor`, the policy drops `class`, `style` and every `<script>`; an embed is kept only when
+ * its reference verifies, its file exists and is attached to nothing or to this same body.
+ * @returns {{body: string, kept: string[], dropped: {ref: string, why: string}[]}}
+ */
+export function storeFromEditor(markup, files, owner) {
+  const kept = [];
+  const dropped = [];
+  const cleaned = fromEditor(markup)
+    .replace(/<script\b[\s\S]*?<\/script>/g, '')
+    .replace(/\s(?:class|style)="[^"]*"/g, '');
+  const body = cleaned.replace(EMBED, (whole, ref) => {
+    const file = Object.hasOwn(files, ref) ? files[ref] : null;
+    if (!file) { dropped.push({ ref, why: 'does not verify' }); return ''; }
+    if (file.gone) { dropped.push({ ref, why: 'its file is gone' }); return ''; }
+    if (file.attachedTo != null && file.attachedTo !== owner) { dropped.push({ ref, why: `attached to ${file.attachedTo}` }); return ''; }
+    if (!kept.includes(ref)) {
+      if (kept.length >= EMBED_FILES_MAX) { dropped.push({ ref, why: 'over 64 files' }); return ''; }
+      kept.push(ref);
+    }
+    return whole;
+  });
+  return { body, kept, dropped };
+}
+
+/**
+ * `vein.richtext.to_editor`: the stored body as the edit form opens it, each embed whose file
+ * still exists written as Lexxy's attachment with exactly the five attributes it needs; an embed
+ * whose file is gone is left out. `path(ref)` is the file's signed path.
+ */
+export function toEditor(body, files, path) {
+  return String(body).replace(EMBED, (_, ref) => {
+    const file = Object.hasOwn(files, ref) ? files[ref] : null;
+    if (!file || file.gone) return '';
+    return `<action-text-attachment sgid="${ref}" url="${path(ref)}" content-type="${file.type}" filename="${file.name}" filesize="${file.size}"></action-text-attachment>`;
+  });
+}
+
 /** The URL a reverse-URL function answers: `mount` + `path` with each {parameter} filled. */
 export function routeUrl(mount, p, values) {
   const filled = p.replace(/\{([a-z_][a-z0-9_]*)\}/g, (_, n) => encodeURIComponent(String(values[n] ?? '')));

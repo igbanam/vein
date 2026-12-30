@@ -31,6 +31,7 @@ export const WAVES = [
   { id: '3', title: 'Live and deployed', status: 'built', date: '2026-12-27', summary: 'Hotwire, storage, cable, dev loop, deploy (v0.4.0)' },
   { id: '3b', title: 'Blood 0.0.25', status: 'built', date: '2026-12-27', summary: 'the toolchain upgrade (v0.5.0)' },
   { id: '4', title: 'Breadth and release', status: 'built', date: '2026-12-29', summary: 'inbound mail, rich text, docs held to the code, PostgreSQL and hardening sweeps, prebuilt binaries (v0.6.0)' },
+  { id: '5', title: 'The rich-text editor', status: 'built', date: '2026-12-30', summary: 'Lexxy vendored, uploads through Vein, tables and code blocks kept (v0.7.0)' },
 ];
 
 export const PARITY = [
@@ -108,14 +109,14 @@ export const PARITY = [
   { area: 'Action Mailbox', feature: 'Inbound mail, relay ingress', vein: 'vein.mailbox', wave: '4', status: 'built', note: 'A relay you run posts each message to the app. Vein checks no SPF, DKIM or DMARC: the relay must.' },
   { area: 'Action Mailbox', feature: 'Provider webhooks', vein: 'Later packages', wave: 'later', status: 'later' },
 
-  { area: 'Action Text', feature: 'Rich content model, sanitising, attachments', vein: 'vein.richtext', wave: '4', status: 'built', note: 'The rich_text field kind in the generators; markup comes from a text area or an API.' },
-  { area: 'Action Text', feature: 'Editor', vein: 'Needs a client script', wave: 'later', status: 'later' },
+  { area: 'Action Text', feature: 'Rich content model, sanitising, attachments', vein: 'vein.richtext', wave: '4 · 5', status: 'built', note: 'The rich_text field kind in the generators in wave 4; tables and code blocks kept from wave 5. Captions on embedded files are not kept.' },
+  { area: 'Action Text', feature: 'Editor', vein: 'Lexxy, vendored; vein.view.rich_text_editor, vein_editor_upload.js', wave: '5', status: 'built', note: "An app gets it with its first rich_text field; vein generate editor puts it into an older app. Uploads go through Vein's own direct uploads." },
 
   { area: 'Testing', feature: 'Unit, request and integration tests', vein: 'Blood tests, vein.testing', wave: '2', status: 'built' },
   { area: 'Testing', feature: 'Fixtures', vein: 'Typed functions', wave: '2', status: 'built' },
   { area: 'Testing', feature: 'System tests', vein: 'Extension point', wave: 'later', status: 'later' },
 
-  { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2b · 3 · 4', status: 'built', note: 'Core in wave 2b; job, mailer, channel and authentication in wave 3; mailbox and the rich_text field in wave 4.' },
+  { area: 'Tooling', feature: 'New app, generators, authentication generator', vein: 'vein', wave: '2b · 3 · 4 · 5', status: 'built', note: 'Core in wave 2b; job, mailer, channel and authentication in wave 3; mailbox and the rich_text field in wave 4; the editor in wave 5.' },
   { area: 'Tooling', feature: 'Dev server with reload', vein: 'vein dev', wave: '3', status: 'built', note: 'Rebuilds and restarts the app on a change; the browser page is not reloaded for you.' },
   { area: 'Tooling', feature: 'Docker, Kamal config', vein: 'Generated files', wave: '3', status: 'built', note: 'The Dockerfile was built and run on Linux arm64 for SQLite, API and PostgreSQL apps, with Vein from a local source; kamal config was run for v0.4.0; kamal setup never was.' },
 ];

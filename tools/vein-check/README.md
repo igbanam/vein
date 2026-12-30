@@ -4,7 +4,8 @@
 
 `vein_check` checks the repository against Vein's own rules (gate 3), and its tests hold the
 documentation to the code (gate 1): the dependency graph and capability ceilings of contracts 1,
-keyed cryptography, ownership, file names, vendored checksums, the two Vein-authored scripts, the
+keyed cryptography, ownership, file names, vendored checksums, the three Vein-authored scripts
+and the surface of the vendored editor they serve, the
 namespaces, Vein's own SQL, and every code sample on the site, in the READMEs and in the skill.
 
 ## Seams
@@ -23,6 +24,9 @@ folder does not exist or holds no workspace member. The rules: `UndeclaredDep`,
 
 ## Guarantees
 
+- `Checksum`: every file in `vendor/hotwire/`, `vendor/lexxy/`, `pkg/vein/richtext/css/` and the
+  Vein-authored scripts' `js/` folders has the SHA-256 its folder's `SHA256SUMS` lists; a listed
+  file that is missing, and a `.js` or `.css` file with no line, are findings too.
 - `SqlRaw`: `sql.unsafe_raw`, or `sql.frag` of anything but one plain string literal, in Vein's own
   packages, without a reasoned `// vein:trusted`.
 - `MailboxSecureEq`: `vein.mailbox.authorized` compares through `vein.crypto.secure_eq`, both before

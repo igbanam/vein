@@ -1,0 +1,172 @@
+namespace vein.dom
+
+// `retag` (contracts 7; rulings W5-9, L5-lint).
+
+/// The rule `vein.richtext.from_editor` uses.
+priv fn editor_rule() -> Retag {
+    Retag { from_tag: "action-text-attachment", from_attr: "sgid", to_tag: "vein-embed", to_attr: "ref" }
+}
+
+/// `retag` under `editor_rule()`, or `"<failed>"`.
+priv fn retagged(markup: str) -> str {
+    (try retag(markup, editor_rule())).ok() ?? "<failed>"
+}
+
+/// `n` copies of `text`.
+priv fn copies(text: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_str(text) }
+    out.into_str_lossy()
+}
+
+test "an element with the attribute becomes the new element with only that attribute" {
+    let markup = "<action-text-attachment sgid=\"s1\" url=\"/u\" content-type=\"image/png\" caption=\"c\" presentation=\"gallery\"></action-text-attachment>"
+    assert retagged(markup) == "<vein-embed ref=\"s1\"></vein-embed>"
+}
+
+test "its children are dropped" {
+    assert retagged("<action-text-attachment sgid=\"s\">in<b>side</b><script>x()</script></action-text-attachment>after") == "<vein-embed ref=\"s\"></vein-embed>after"
+}
+
+test "an element without the attribute is removed with its children" {
+    assert retagged("a<action-text-attachment url=\"/u\"><script>alert(1)</script>t</action-text-attachment>b") == "ab"
+}
+
+test "an element whose attribute is empty is removed with its children" {
+    assert retagged("a<action-text-attachment sgid=\"\"><b>t</b></action-text-attachment>b") == "ab"
+}
+
+test "other markup is unchanged" {
+    let markup = "<p class=\"k\">a &amp; b</p><!--c--><script>if (a<b) {}</script><vein-embed ref=\"r\"></vein-embed><ul><li>x</li></ul>"
+    assert retagged(markup) == markup
+}
+
+test "other markup is written as the parser read it" {
+    let markup = "<p>a<p>b<li>c<img src=x><textarea><i></textarea>"
+    assert retagged(markup) == parse_fragment(markup)?.to_html()
+}
+
+test "the attribute's value is written escaped" {
+    assert retagged("<action-text-attachment sgid='a\"b<c>&amp;'></action-text-attachment>") == "<vein-embed ref=\"a&quot;b&lt;c&gt;&amp;\"></vein-embed>"
+}
+
+test "the element and attribute are matched whatever their case" {
+    assert retagged("<ACTION-TEXT-ATTACHMENT SGID=\"s\"></ACTION-TEXT-ATTACHMENT>") == "<vein-embed ref=\"s\"></vein-embed>"
+}
+
+test "of repeated attributes the first counts" {
+    assert retagged("<action-text-attachment sgid=\"a\" sgid=\"b\"></action-text-attachment>") == "<vein-embed ref=\"a\"></vein-embed>"
+}
+
+test "an element nested in another is replaced once, with the outer one" {
+    assert retagged("<action-text-attachment sgid=\"o\"><action-text-attachment sgid=\"i\"></action-text-attachment></action-text-attachment>") == "<vein-embed ref=\"o\"></vein-embed>"
+}
+
+test "an element with the attribute nested in one without is removed with it" {
+    assert retagged("<action-text-attachment><action-text-attachment sgid=\"i\"></action-text-attachment></action-text-attachment>x") == "x"
+}
+
+test "an element inside a table cell is renamed in place" {
+    let markup = "<table><tbody><tr><td><p>a</p><action-text-attachment sgid=\"s\" url=\"/u\"></action-text-attachment></td></tr></tbody></table>"
+    assert retagged(markup) == "<table><tbody><tr><td><p>a</p><vein-embed ref=\"s\"></vein-embed></td></tr></tbody></table>"
+}
+
+test "an element of the new name already in the markup is kept as it is" {
+    assert retagged("<vein-embed ref=\"r\" title=\"t\">x</vein-embed>") == "<vein-embed ref=\"r\" title=\"t\">x</vein-embed>"
+}
+
+test "the new element is written with the rule's own names" {
+    let rule = Retag { from_tag: "x-old", from_attr: "key", to_tag: "x-new", to_attr: "id" }
+    assert retag("<X-OLD KEY=\"k\"></X-OLD>", rule)? == "<x-new id=\"k\"></x-new>"
+}
+
+test "a rule with an empty element name renames nothing" {
+    let rule = Retag { from_tag: "", from_attr: "sgid", to_tag: "x-new", to_attr: "ref" }
+    assert retag("a<!--c--><p>b</p>", rule)? == "a<!--c--><p>b</p>"
+}
+
+test "markup over the limits fails" {
+    assert (try retag(copies("a", 4_194_305), editor_rule())) is .Err(.TooLarge)
+}
+
+test "markup nested past the limits fails" {
+    assert (try retag(copies("<b>", 257), editor_rule())) is .Err(.TooDeep)
+}
+
+test "markup over the node limit fails" {
+    assert (try retag(copies("<br>", 100_001), editor_rule())) is .Err(.TooLarge)
+}
+
+test "markup at the size limit is retagged" {
+    let head = "<action-text-attachment sgid=\"s\"></action-text-attachment>"
+    let pad = copies("x", Limits {}.max_bytes - head.len())
+    let markup = "${head}${pad}"
+    assert markup.len() == Limits {}.max_bytes
+    assert retagged(markup) == "<vein-embed ref=\"s\"></vein-embed>${pad}"
+}
+
+test "four mebibytes of attachments are retagged" {
+    // Nineteen thousand attachments of 216 bytes, each with a 150-byte `sgid`: 4,104,000 bytes
+    // and 57,000 nodes and attributes, inside the default limits.
+    let sgid = copies("s", 150)
+    let one = "<action-text-attachment sgid=\"${sgid}\" url=\"/u\"></action-text-attachment>"
+    let markup = copies(one, 19_000)
+    assert markup.len() <= Limits {}.max_bytes
+    assert markup.len() > 4_000_000
+    assert retagged(markup) == copies("<vein-embed ref=\"${sgid}\"></vein-embed>", 19_000)
+}
+
+// Markup built from pieces that reach the tokenizer's states and the rule's element.
+priv fn retag_draw(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "<", ">", "/", "!", "\"", "'", "&", ";", "x", " ", "=", "<p>", "</p>", "<b>", "</b>",
+        "<action-text-attachment", "<action-text-attachment sgid=", "<action-text-attachment sgid=\"s\">",
+        "</action-text-attachment>", " sgid", " sgid=\"\"", " url=\"/u\"", "<table>", "<td>", "</td>",
+        "<script>", "</script>", "<!--", "-->", "<textarea>", "</textarea>", "<br>", "&amp;",
+    ]
+    if t.bool() {
+        return t.utf8(64)
+    }
+    let n = t.uint_span(0, 32)
+    let out = ""
+    for _ in 0..n {
+        let k = t.pick(pieces.len())
+        if pieces.get_view(k) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+// Every `x-new` element of `d` that holds exactly one attribute, `ref`, not empty, and no node.
+priv fn every_new_element_is_bare(d: Document) -> bool {
+    for node in (try d.select("x-new")).ok() ?? [] {
+        let held = attrs(d, node)
+        if held.len() != 1 || children(d, node).len() != 0 {
+            return false
+        }
+        if held.get_view(0) is .Some(a) {
+            if a.0 != "ref" || a.1.is_empty() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "fuzz: any markup is retagged without a trap" (seed: u64, mut t: std.Tape) {
+    let markup = retag_draw(mut t)
+    let rule = Retag { from_tag: "action-text-attachment", from_attr: "sgid", to_tag: "x-new", to_attr: "ref" }
+    let got = try retag(markup, rule)
+    if got is .Ok(out) {
+        let read = (try parse_fragment(out, Limits { max_bytes: std.u64.MAX, max_nodes: std.u64.MAX })).ok()
+        assert read is .Some(_)
+        if read is .Some(d) {
+            assert ((try d.select("action-text-attachment")).ok() ?? []).is_empty()
+            // The drawn markup never writes `x-new`, so every one in the output is `retag`'s.
+            assert every_new_element_is_bare(d)
+        }
+    } else {
+        assert got.err() is .Some(.TooLarge) | .Some(.TooDeep)
+    }
+}

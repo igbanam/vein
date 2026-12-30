@@ -1,0 +1,325 @@
+namespace blog
+
+// The rich-text editor under test (written by `vein generate` with the editor): the requests its
+// upload script sends, replayed as a browser sends them (contracts 19, then the embed route), and
+// the embed route's refusals. `test_config`, `ready`, `visit_headers`, `cookie_header` and
+// `text_of` are in app/app_tests.blood. By hand in the example: its uploads are for a signed-in
+// reader only (`upload_refusal` in app/site.blood), so the tests that upload a file visit as one
+// (`signed_in_headers`, in app/app_tests.blood) where the generator's visit anonymously.
+
+/// The bytes the replayed upload sends.
+priv const EDITOR_UPLOAD_BYTES: str = "Hello from the editor."
+
+/// The headers the upload script adds to its JSON requests, besides the visit's.
+priv const EDITOR_JSON_HEADERS: str = "Content-Type: application/json\r\nAccept: application/json\r\n"
+
+/// What the upload script reads from the answer to its first request.
+priv struct EditorTarget {
+    signed_id: str
+    method: str
+    url: str
+    headers: str
+}
+
+/// The upload script's first request: `POST vein.storage.DIRECT_UPLOADS_PATH` with the JSON
+/// `{"filename","content_type","byte_size","checksum"}` of `bytes` and the visit's `visit`
+/// headers (its cookie and `X-CSRF-Token`); what the answer names.
+priv fn editor_upload_target(visit: str, bytes: str) -> EditorTarget needs { http.App } {
+    let checksum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(bytes)))
+    let request = "{\"filename\":\"hello.txt\",\"content_type\":\"text/plain\",\"byte_size\":${bytes.len()},\"checksum\":\"${checksum}\"}"
+    let reply = http.call(.Post, vein.storage.DIRECT_UPLOADS_PATH, "${visit}${EDITOR_JSON_HEADERS}", request)
+    let doc = (try std.json.Doc.parse(text_of(reply))).ok() ?? std.json.Doc.new()
+    let root = doc.root()
+    let signed_id = (root.get("signed_id") ?? root).as_str() ?? ""
+    let .Some(upload) = root.get("upload") else { return EditorTarget { signed_id, method: "", url: "", headers: "" } }
+    let method = (upload.get("method") ?? root).as_str() ?? ""
+    let url = (upload.get("url") ?? root).as_str() ?? ""
+    let content_type = ((upload.get("headers") ?? root).get("Content-Type") ?? root).as_str() ?? ""
+    EditorTarget { signed_id, method, url, headers: "Content-Type: ${content_type}\r\n" }
+}
+
+/// The upload script's three requests for `bytes`, in order, with the visit's `visit` headers:
+/// the upload target, the bytes to it, then `POST vein.richtext.EMBEDS_PATH` with the signed id.
+/// The embed route's answer.
+priv fn editor_embed_for(visit: str, bytes: str) -> http.Response needs { http.App } {
+    let target = editor_upload_target(visit, bytes)
+    let _ = http.call(.Put, target.url, "${visit}${target.headers}", bytes)
+    editor_embed_post(visit, "{\"signed_id\":${std.json.encode(target.signed_id)}}")
+}
+
+/// `POST vein.richtext.EMBEDS_PATH` with `body` and the headers `visit`, as the upload script sends it.
+priv fn editor_embed_post(visit: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, vein.richtext.EMBEDS_PATH, "${visit}${EDITOR_JSON_HEADERS}", body)
+}
+
+/// The text at `key` of the JSON object `text`; empty when there is none.
+priv fn editor_json_text(text: str, key: str) -> str {
+    let doc = (try std.json.Doc.parse(text)).ok() ?? std.json.Doc.new()
+    let root = doc.root()
+    (root.get(key) ?? root).as_str() ?? ""
+}
+
+test "the embeds route is vein.richtext's path" {
+    assert vein.richtext.EMBEDS_PATH == "/vein/richtext/embeds"
+}
+
+test "the settings key web.editor_images reads true" {
+    let settings = config.Snapshot.from_pairs([("web.editor_images", "true")], "test").decode<Settings>()?
+    assert web_config(settings, config.Snapshot.new()).editor_images
+}
+
+test "a page's policy lets the editor show an image from the browser's memory when web.editor_images is on" {
+    let c = test_config()
+    c.editor_images = true
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(c),
+    } {
+        ready()?
+        assert (http.call(.Get, "/").header("Content-Security-Policy") ?? "").ends_with("; img-src 'self' blob:")
+    }
+}
+
+test "the editor's upload sequence is answered end to end" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = signed_in_headers()?
+        let target = editor_upload_target(visit, EDITOR_UPLOAD_BYTES)
+        assert target.method == "PUT"
+        assert http.call(.Put, target.url, "${visit}${target.headers}", EDITOR_UPLOAD_BYTES).status == 204
+        let answer = editor_embed_post(visit, "{\"signed_id\":${std.json.encode(target.signed_id)}}")
+        assert answer.status == 200
+        assert (answer.header("Content-Type") ?? "").starts_with("application/json")
+        assert answer.header("Cache-Control") == .Some("no-store")
+        let body = text_of(answer)
+        assert body.starts_with("{\"ref\":")
+        let reference = editor_json_text(body, "ref")
+        assert editor_json_text(body, "url").starts_with("/vein/files/")
+        // What the editor's form then sends: Lexxy's attachment, which the save keeps as an embed.
+        let saved = vein.richtext.write("notes", 1, "body", "<p>Hi</p><action-text-attachment sgid=\"${reference}\" url=\"/x\" filename=\"hello.txt\"></action-text-attachment>")?
+        assert saved.body.contains("<vein-embed ref=\"${reference}\"></vein-embed>")
+    }
+}
+
+test "a post to the embeds route without the CSRF token is refused" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let target = editor_upload_target(signed_in_headers()?, EDITOR_UPLOAD_BYTES)
+        assert target.signed_id != ""
+        let refused = editor_embed_post(cookie_header(), "{\"signed_id\":${std.json.encode(target.signed_id)}}")
+        assert refused.status == 422
+        assert !text_of(refused).contains("\"ref\"")
+    }
+}
+
+test "the embeds route answers 404 for a signed id that does not verify" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert editor_embed_post(visit_headers(), "{\"signed_id\":\"v1.forged.forged\"}").status == 404
+    }
+}
+
+test "the embeds route answers 404 for an expired signed id" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = signed_in_headers()?
+        let target = editor_upload_target(visit, EDITOR_UPLOAD_BYTES)
+        // A signed id lives an hour (`vein.storage.blob_from_signed`).
+        std.sys.Clock.TestControl.advance(std.time.seconds(3_601))
+        assert editor_embed_post(visit, "{\"signed_id\":${std.json.encode(target.signed_id)}}").status == 404
+    }
+}
+
+test "the embeds route answers 404 for an embed reference in place of a signed id" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = signed_in_headers()?
+        let reference = editor_json_text(text_of(editor_embed_for(visit, EDITOR_UPLOAD_BYTES)), "ref")
+        assert reference != ""
+        // Signed for `vein.richtext.embed`, not `vein.storage.direct`.
+        assert editor_embed_post(visit, "{\"signed_id\":${std.json.encode(reference)}}").status == 404
+    }
+}
+
+test "the embeds route answers 422 for a body that is not one signed id" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = visit_headers()
+        assert editor_embed_post(visit, "").status == 422
+        assert editor_embed_post(visit, "signed_id=x").status == 422
+        assert editor_embed_post(visit, "[\"x\"]").status == 422
+        assert editor_embed_post(visit, "{}").status == 422
+        assert editor_embed_post(visit, "{\"signed_id\":1}").status == 422
+        assert editor_embed_post(visit, "{\"signed_id\":\"x\",\"more\":1}").status == 422
+        assert editor_embed_post(visit, "{\"id\":\"x\"}").status == 422
+    }
+}
+
+test "the embeds route refuses a body over 1 KiB with 413" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = visit_headers()
+        let padded = "{\"signed_id\":\"${"a".repeat(1_009)}\"}"
+        assert padded.len() == 1_025
+        assert editor_embed_post(visit, padded).status == 413
+        assert editor_embed_post(visit, "a".repeat(1_048_576)).status == 413
+    }
+}
+
+test "a client asking for more than 60 embeds an hour is refused with 429" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Memory(vein.cache.Config {}), vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = visit_headers()
+        let answered: Vec<u16> = []
+        for _ in 0..61 {
+            answered.push(editor_embed_post(visit, "{\"signed_id\":\"v1.forged.forged\"}").status)
+        }
+        // The first 60 reach the route (404: the id does not verify); the 61st is refused.
+        assert answered.get_cloned(59) == .Some(404)
+        assert answered.get_cloned(60) == .Some(429)
+        assert editor_embed_post(visit, "{}").header("Retry-After") == .Some("3600")
+    }
+}
+
+test "a signed-in user's embeds are counted under the user's own key" {
+    provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+        vein.web.Session.set(SIGNED_IN_KEY, "7")
+        embed_counted()?
+        assert vein.cache.Store.increment("vein.web.rate:vein.richtext.embeds:user:7", 0, .None) == 1
+    }
+}
+
+test "one embed past the limit for a signed-in user is answered 429 with retry-after" {
+    provide { std.sys.Clock.Fixed, vein.web.Session.Memory, vein.web.Current.Memory, vein.cache.Store.Memory(vein.cache.Config {}) } {
+        vein.web.Session.set(SIGNED_IN_KEY, "7")
+        for _ in 0..EMBEDS_PER_HOUR {
+            embed_counted()?
+        }
+        let refused = try embed_counted()
+        assert refused is .Err(http.Answered { answer }) && answer.status == 429 && answer.header("Retry-After") == .Some("3600")
+    }
+}
+
+test "a get of the embeds route is not answered by it" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), std.Log.Null,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        assert http.call(.Get, vein.richtext.EMBEDS_PATH, visit_headers()).status == 405
+    }
+}
+
+test "the embeds route writes no signed id into the log" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs(), EditorLog,
+        vein.crypto.Keys.Fixed, vein.web.SessionStore.Cookie, vein.assets.Manifest.Embedded([]),
+        vein.cache.Store.Null, vein.i18n.Catalog.Memory([]), sql.sqlite.Memory,
+        vein.storage.Blobs.Memory, vein.storage.Previewer.None, vein.storage.Files.Live,
+        Site.Web(test_config()),
+    } {
+        ready()?
+        let visit = signed_in_headers()?
+        let target = editor_upload_target(visit, EDITOR_UPLOAD_BYTES)
+        let _ = http.call(.Put, target.url, "${visit}${target.headers}", EDITOR_UPLOAD_BYTES)
+        let answer = editor_embed_post(visit, "{\"signed_id\":${std.json.encode(target.signed_id)}}")
+        let reference = editor_json_text(text_of(answer), "ref")
+        let _ = editor_embed_post(visit, "{\"signed_id\":\"v1.forged.forged\"}")
+        assert target.signed_id != "" && reference != ""
+        assert !EditorLines.lines().is_empty()
+        assert !(EditorLines.lines().any { line => line.contains(target.signed_id) || line.contains(reference) || line.contains("v1.forged.forged") })
+    }
+}
+
+/// What the editor's log test reads back from `EditorLog`.
+priv service EditorLines {
+    /// Every record so far, one line each: level, target, message and the fields.
+    fn lines() -> Vec<str>
+}
+
+/// A log that keeps every record as a line (`EditorLines`).
+priv layer EditorLog: std.Log, EditorLines {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "${std.text.show(level)} $target $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => line.push(" $k=$v"),
+                .Int(k, v) => line.push(" $k=$v"),
+                .Uint(k, v) => line.push(" $k=$v"),
+                .Float(k, v) => line.push(" $k=$v"),
+                .Bool(k, v) => line.push(" $k=$v"),
+            }
+        }
+        kept.with_mutex { all => all.push(line.clone()) }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let _ = open.into_parts()
+    }
+
+    fn lines() -> Vec<str> {
+        kept.with_mutex { all => all.clone() }
+    }
+}

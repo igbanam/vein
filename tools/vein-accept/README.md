@@ -20,7 +20,15 @@ blood run vein_accept.main [-- [--plan] [--verbose] [--keep] [--published]
 - `--vein-rev`, `--vein-tag`, `--published`: make the apps fetch Vein from the repository instead of
   the workspace (after a tag is pushed).
 - `--postgres-url URL` or `--postgres-url-file PATH`: also run the PostgreSQL steps on that
-  server. 79 steps in all: without a server the 46 PostgreSQL steps are `blocked`, never `ok`.
+  server. 82 steps in all: without a server the 46 PostgreSQL steps are `blocked`, never `ok`.
+
+The full SQLite app also checks the rich-text editor (wave 5): before its first `rich_text` field
+neither it nor the `--api` app has any of the editor's files, pins, embed route or setting, and
+its pages' policy names no `img-src`; after `generate scaffold Article title:str body:rich_text` it
+has all of them; its served editor page carries `<lexxy-editor` and `img-src 'self' blob:`; and a
+file uploaded as the editor's upload script uploads it, posted to `POST /vein/richtext/embeds`
+(200, `{"ref","url"}`), then sent in a form as Lexxy's `<action-text-attachment sgid>`, is drawn
+by the show page as an embed and opened again in the edit page's `<lexxy-editor>`.
 
 Exit codes: 0 when every step passed, 1 when one failed or the run could not be prepared, 2 for a
 usage error.

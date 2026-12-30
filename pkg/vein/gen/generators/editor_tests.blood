@@ -1,0 +1,426 @@
+namespace vein.gen
+
+// The rich-text editor in an app (E9, W5-11 as amended by W5-15; WP-55): what an app's first
+// `rich_text` field adds in a full app, what a second one and an `--api` app add (nothing), and
+// what `vein generate editor` writes on an app made by 0.6.0 and on one that has the editor.
+
+/// The scaffold's migration version in these tests.
+priv const EDITOR_VERSION: i64 = 20261230120000
+
+/// `title:str body:rich_text`.
+priv fn editor_fields() -> Vec<Field> {
+    [Field.parse("title:str") ?? Field { name: "", kind: "", nullable: false, references: .None }, Field.parse("body:rich_text") ?? Field { name: "", kind: "", nullable: false, references: .None }]
+}
+
+/// `title:str` only.
+priv fn plain_fields() -> Vec<Field> {
+    [Field.parse("title:str") ?? Field { name: "", kind: "", nullable: false, references: .None }]
+}
+
+/// The app's first rich text scaffold, in an app without the editor; empty if refused.
+priv fn first_rich_scaffold() -> Plan {
+    scaffold("blog", "Post", editor_fields(), EDITOR_VERSION, false, .Absent, .Absent) ?? plan_empty()
+}
+
+/// A second rich text scaffold, in an app that has the editor; empty if refused.
+priv fn second_rich_scaffold() -> Plan {
+    scaffold("blog", "Article", editor_fields(), EDITOR_VERSION, false, .Present, .Present) ?? plan_empty()
+}
+
+/// `vein generate editor` on a full app without the editor; empty if refused.
+priv fn editor_alone() -> Plan {
+    editor("blog", false, .Absent) ?? plan_empty()
+}
+
+/// The paths of `plan`'s files.
+priv fn editor_paths(plan: Plan) -> Vec<str> {
+    [f.path.clone() for f in plan.files]
+}
+
+/// The inserts of `plan`'s edits at `anchor` in `path`, in order.
+priv fn editor_inserts(plan: Plan, path: str, anchor: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.edits {
+        if e.path == path && e.anchor == anchor { out.push(e.insert.clone()) }
+    }
+    out
+}
+
+/// The text of `path` in `plan`; empty when the plan has no such file.
+priv fn editor_text_of(plan: Plan, path: str) -> str {
+    for f in plan.files {
+        if f.path == path { return f.contents.clone() }
+    }
+    ""
+}
+
+/// The files the editor's plan writes, in order.
+priv fn editor_file_paths() -> Vec<str> {
+    [
+        "assets/vendor/lexxy.js", "assets/vendor/lexxy.css", "assets/vendor/lexxy-variables.css",
+        "assets/vendor/lexxy-content.css", "assets/vendor/lexxy-editor.css", "assets/vendor/LICENSE-lexxy",
+        "assets/vendor/NOTICES-lexxy", "assets/vein/editor.css", "assets/vein/editor_upload.js",
+        "app/editor.blood", "app/editor_tests.blood",
+    ]
+}
+
+/// Whether every path of `want` is among `paths`.
+priv fn has_all(paths: Vec<str>, want: Vec<str>) -> bool {
+    for p in want {
+        if !paths.contains(p) { return false }
+    }
+    true
+}
+
+/// Whether any path of `want` is among `paths`.
+priv fn has_any(paths: Vec<str>, want: Vec<str>) -> bool {
+    for p in want {
+        if paths.contains(p) { return true }
+    }
+    false
+}
+
+/// The `(path, anchor)` of every edit of the editor's plan.
+priv fn editor_anchors() -> Vec<(str, str)> {
+    [
+        ("config/importmap.toml", "# vein:pins"),
+        ("app/site.blood", "// vein:mounts"),
+        ("app/site.blood", "// vein:site-needs"),
+        ("app/site.blood", "// vein:mount-impls"),
+        ("config/app.toml", "[development]"),
+        ("main.blood", EDITOR_SETTING_ANCHOR),
+        ("main.blood", EDITOR_WEB_ANCHOR),
+    ]
+}
+
+/// A full app `blog` with `plans` applied in order, every edit given, as the `vein` tool applies
+/// them; `.None` when anything is refused.
+priv fn editor_app(plans: [Plan]) -> Option<Vec<File>> {
+    app_with(plans)
+}
+
+/// The edits of `plan` that `files` has no anchor for: each would be a `skip` line.
+priv fn skipped_in(files: Vec<File>, plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.edits {
+        let text = file_text(files, e.path)
+        if text.is_empty() || (try apply_edit(text, e)).is_err() { out.push("${e.path} ${e.anchor}") }
+    }
+    out
+}
+
+/// `files` with the anchor `anchor` taken out of `path` (an app made before it, or edited by hand).
+priv fn without_anchor(files: Vec<File>, path: str, anchor: str) -> Vec<File> {
+    let out: Vec<File> = []
+    for f in files {
+        if f.path != path {
+            out.push(File { path: f.path.clone(), contents: f.contents.clone() })
+            continue
+        }
+        let kept: Vec<str> = []
+        for line in f.contents.split("\n") {
+            if line.trim() != anchor { kept.push(line.clone()) }
+        }
+        out.push(File { path: f.path.clone(), contents: std.text.join(kept, "\n") })
+    }
+    out
+}
+
+test "the first rich_text field in a full app installs the editor files, pins, route and setting" {
+    let plan = first_rich_scaffold()
+    assert has_all(editor_paths(plan), editor_file_paths())
+    for (path, anchor) in editor_anchors() {
+        assert has_editor_edit(plan, path, anchor)
+    }
+}
+
+/// Whether `plan` holds the editor's own edit at `anchor` in `path` (other generators edit there
+/// too).
+priv fn has_editor_edit(plan: Plan, path: str, anchor: str) -> bool {
+    let ours = editor_inserts(editor_alone(), path, anchor).get_cloned(0) ?? "-"
+    editor_inserts(plan, path, anchor).contains(ours)
+}
+
+test "every edit of the editor's plan is optional" {
+    assert editor_alone().edits.all { e => e.optional }
+}
+
+test "the editor's pins are lexxy and the upload script at the import map's anchor" {
+    let pins = editor_inserts(editor_alone(), "config/importmap.toml", "# vein:pins").get_cloned(0) ?? ""
+    assert pins.contains("\"lexxy\" = \"vendor/lexxy.js\"\n")
+    assert pins.contains("\"@rails/activestorage\" = \"vein/editor_upload.js\"\n")
+}
+
+test "the editor turns web.editor_images on in config/app.toml's default section" {
+    let files = editor_app([editor_alone()]) ?? []
+    let toml = file_text(files, "config/app.toml")
+    let before_development = (try std.text.split_once(toml, "[development]")).ok()
+    assert before_development is .Some(p) && p.before.contains("\nweb.editor_images = true\n") && p.before.contains("[default]")
+}
+
+test "an app made with the editor passes web.editor_images into the web settings" {
+    let files = editor_app([editor_alone()]) ?? []
+    let main = file_text(files, "main.blood")
+    assert main.contains("    @config.Config(key: \"web.editor_images\")\n    pub editor_images: bool = false\n")
+    assert main.contains("        editor_images: settings.editor_images,\n")
+}
+
+test "a new full app reads web.editor_images already, so the main.blood edits change nothing there" {
+    let base = editor_app([]) ?? []
+    let main = file_text(base, "main.blood")
+    let edits: Vec<Edit> = [Edit { path: e.path.clone(), anchor: e.anchor.clone(), insert: e.insert.clone(), optional: e.optional } for e in editor_alone().edits if e.path == "main.blood"]
+    assert edits.len() == 2
+    for e in edits {
+        assert (try apply_edit(main, e)).ok() == .Some(main.clone())
+    }
+}
+
+test "an api app's main.blood does not read web.editor_images" {
+    let api = app(AppSpec { name: "blog", database: .Sqlite, api_only: true, vein_source: .Workspace }) ?? plan_empty()
+    assert !editor_text_of(api, "main.blood").contains("editor_images")
+}
+
+test "the embed route is mounted at vein.richtext's path inside the site" {
+    let mounts = editor_inserts(editor_alone(), "app/site.blood", "// vein:mounts").get_cloned(0) ?? ""
+    assert mounts.contains("@http.post(path: \"${vein.richtext.EMBEDS_PATH}\")\n")
+    assert !mounts.contains("public: true")
+}
+
+test "the embed route's body is the app's editor_embed_reply" {
+    let impls = editor_inserts(editor_alone(), "app/site.blood", "// vein:mount-impls").get_cloned(0) ?? ""
+    assert impls.contains("editor_embed_reply(req)")
+    assert editor_text_of(editor_alone(), "app/editor.blood").contains("pub fn editor_embed_reply(req: http.Request) -> http.Response")
+}
+
+test "the editor's files and edits make an app whose site and settings are edited once" {
+    let files = editor_app([editor_alone()]) ?? []
+    let site = file_text(files, "app/site.blood")
+    assert times_in(site, "fn editor_embeds(") == 2
+    assert times_in(file_text(files, "config/importmap.toml"), "\"lexxy\" = ") == 1
+}
+
+test "the editor's plan applied twice changes nothing more" {
+    let once = editor_app([editor_alone()]) ?? []
+    let twice = editor_app([editor_alone(), editor_alone()]) ?? []
+    for f in once {
+        assert file_text(twice, f.path) == f.contents
+    }
+}
+
+test "a second one installs nothing more" {
+    let paths = editor_paths(second_rich_scaffold())
+    assert !has_any(paths, editor_file_paths())
+    for (path, anchor) in editor_anchors() {
+        assert !has_editor_edit(second_rich_scaffold(), path, anchor)
+    }
+}
+
+test "a model and a resource with the first rich_text field install the editor too" {
+    let m = model("blog", "Post", editor_fields(), EDITOR_VERSION, false, .Absent, .Absent) ?? plan_empty()
+    let r = resource("blog", "Post", editor_fields(), EDITOR_VERSION, false, .Absent, .Absent) ?? plan_empty()
+    assert has_all(editor_paths(m), editor_file_paths())
+    assert has_all(editor_paths(r), editor_file_paths())
+}
+
+test "a scaffold without a rich_text field installs no editor" {
+    let plain = scaffold("blog", "Post", plain_fields(), EDITOR_VERSION, false, .Absent, .Absent) ?? plan_empty()
+    assert !has_any(editor_paths(plain), editor_file_paths())
+}
+
+test "an --api app installs no editor" {
+    let api = scaffold("blog", "Post", editor_fields(), EDITOR_VERSION, true, .Absent, .Absent) ?? plan_empty()
+    assert !has_any(editor_paths(api), editor_file_paths())
+    for (path, anchor) in editor_anchors() {
+        assert !has_editor_edit(api, path, anchor)
+    }
+}
+
+test "vein generate editor is refused in an --api app" {
+    assert (try editor("blog", true, .Absent)) is .Err(.BadName { .. })
+}
+
+test "vein generate editor refuses a bad app name" {
+    assert (try editor("Blog App", false, .Absent)) is .Err(.BadName { .. })
+}
+
+test "vein generate editor writes the editor's files and edits" {
+    let plan = editor_alone()
+    assert editor_paths(plan) == editor_file_paths()
+    assert plan.edits.len() == editor_anchors().len()
+}
+
+test "vein generate editor on an app that has the editor writes nothing and says so" {
+    let plan = editor("blog", false, .Present) ?? Plan { files: [File { path: "x", contents: "" }], edits: [], notes: [] }
+    assert plan.files.is_empty()
+    assert plan.edits.is_empty()
+    assert plan.notes.any { n => n.contains("has the editor already") }
+}
+
+test "vein generate editor on an app without anchors gives a skip line per anchor" {
+    let base = editor_app([]) ?? []
+    let bare = base
+    for (path, anchor) in editor_anchors() {
+        bare = without_anchor(bare, path, anchor)
+    }
+    let skipped = skipped_in(bare, editor_alone())
+    assert skipped.len() == editor_anchors().len()
+}
+
+test "vein generate editor on a new app gives no skip line" {
+    let base = editor_app([]) ?? []
+    assert skipped_in(base, editor_alone()).is_empty()
+}
+
+test "the editor's notes say how to swap a form's textarea for the editor" {
+    let notes = std.text.join(editor_alone().notes, "\n")
+    assert notes.contains("swap <%= rich.text_area(\"FIELD\") %> for <%= vein.view.rich_text_editor(vein.view.EditorField { name: \"SINGULAR[FIELD]\", id: \"SINGULAR_FIELD\", value: text.FIELD.clone(), upload_url: vein.storage.DIRECT_UPLOADS_PATH }) %>")
+    assert notes.contains("vein.richtext.to_editor(c) in place of c.body.clone()")
+}
+
+test "the editor's notes say how to move a form's tests to the editor" {
+    let notes = std.text.join(editor_alone().notes, "\n")
+    assert !notes.contains("_b.submit")
+    assert notes.contains("vein.testing.select(_form, \"lexxy-editor[name=\\\"SINGULAR[FIELD]\\\"]\").attr(\"value\")")
+}
+
+test "a scaffold that brings the editor says nothing of swapping its own form" {
+    assert !(first_rich_scaffold().notes.any { n => n.contains("rich.text_area") })
+}
+
+/// Whether `plan` has the note on the forms of rich text written before the editor.
+priv fn notes_older_forms(plan: Plan) -> bool {
+    plan.notes.any { n => n == OLDER_FORMS_NOTE }
+}
+
+test "a scaffold that brings the editor into an app with rich text already points to the upgrade steps for its older forms" {
+    let plan = scaffold("blog", "Article", editor_fields(), EDITOR_VERSION, false, .Present, .Absent) ?? plan_empty()
+    assert notes_older_forms(plan)
+}
+
+test "the note on older forms names the hand swap and where its steps are" {
+    assert OLDER_FORMS_NOTE == "this app had rich_text fields before the editor: their forms keep their <textarea> until each is swapped by hand for vein.view.rich_text_editor (with its model's _text and the edit form's test), as `vein generate editor` notes and the upgrade steps say: https://igbanam.github.io/vein/docs/upgrading/#from-0-6-0"
+}
+
+test "a model that brings the editor into an app with rich text already points to the upgrade steps" {
+    let plan = model("blog", "Article", editor_fields(), EDITOR_VERSION, false, .Present, .Absent) ?? plan_empty()
+    assert notes_older_forms(plan)
+}
+
+test "a resource that brings the editor into an app with rich text already points to the upgrade steps" {
+    let plan = resource("blog", "Article", editor_fields(), EDITOR_VERSION, false, .Present, .Absent) ?? plan_empty()
+    assert notes_older_forms(plan)
+}
+
+test "an app's first rich text scaffold has no note on older forms" {
+    assert !notes_older_forms(first_rich_scaffold())
+}
+
+test "a scaffold in an app that has the editor has no note on older forms" {
+    assert !notes_older_forms(second_rich_scaffold())
+}
+
+test "the note on older forms comes alongside the editor's other notes" {
+    let plan = scaffold("blog", "Article", editor_fields(), EDITOR_VERSION, false, .Present, .Absent) ?? plan_empty()
+    assert plan.notes.any { n => n.contains("the editor (Lexxy) loads only on a page") }
+}
+
+test "the form writes rich_text_editor for the field" {
+    let form = editor_text_of(first_rich_scaffold(), "app/views/posts/form.html.vein")
+    assert form.contains("<%= vein.view.rich_text_editor(vein.view.EditorField { name: \"post[body]\", id: \"post_body\", value: text.body.clone(), upload_url: vein.storage.DIRECT_UPLOADS_PATH }) %>")
+    assert !form.contains("text_area(\"body\")")
+}
+
+test "the form's templates need the asset manifest the editor reads" {
+    let plan = first_rich_scaffold()
+    for name in ["form", "new", "edit"] {
+        assert editor_text_of(plan, "app/views/posts/$name.html.vein").contains("vein.assets.Manifest")
+    }
+}
+
+test "a form without rich text keeps its needs" {
+    let plain = scaffold("blog", "Post", plain_fields(), EDITOR_VERSION) ?? plan_empty()
+    assert !editor_text_of(plain, "app/views/posts/form.html.vein").contains("vein.assets.Manifest")
+}
+
+test "edit fills it from to_editor" {
+    let plan = first_rich_scaffold()
+    assert editor_text_of(plan, "app/controllers/posts.blood").contains("let _text = post_text(post)?\n")
+    assert editor_text_of(plan, "app/models/post.blood").contains("PostText { body: if body is .Some(c) { vein.richtext.to_editor(c) } else { \"\" } }")
+}
+
+test "an api app's model gives its rich text as stored" {
+    let api = scaffold("blog", "Post", editor_fields(), EDITOR_VERSION, true, .Absent, .Absent) ?? plan_empty()
+    assert editor_text_of(api, "app/models/post.blood").contains("PostText { body: if body is .Some(c) { c.body.clone() } else { \"\" } }")
+}
+
+test "new passes an empty value to the editor" {
+    let controller = editor_text_of(first_rich_scaffold(), "app/controllers/posts.blood")
+    assert controller.contains("let _text = PostText { body: \"\" }")
+}
+
+test "the editor's app tests replay the upload script's request sequence" {
+    let tests = editor_text_of(editor_alone(), "app/editor_tests.blood")
+    assert tests.contains("test \"the editor's upload sequence is answered end to end\"")
+    assert tests.contains("vein.storage.DIRECT_UPLOADS_PATH")
+    assert tests.contains("vein.richtext.EMBEDS_PATH")
+}
+
+test "the editor's app tests pin the embed route's refusals" {
+    let tests = editor_text_of(editor_alone(), "app/editor_tests.blood")
+    for sentence in [
+        "a post to the embeds route without the CSRF token is refused",
+        "the embeds route answers 404 for a signed id that does not verify",
+        "the embeds route answers 404 for an expired signed id",
+        "the embeds route answers 404 for an embed reference in place of a signed id",
+        "the embeds route answers 422 for a body that is not one signed id",
+        "the embeds route refuses a body over 1 KiB with 413",
+        "a client asking for more than 60 embeds an hour is refused with 429",
+        "a signed-in user's embeds are counted under the user's own key",
+        "one embed past the limit for a signed-in user is answered 429 with retry-after",
+        "a get of the embeds route is not answered by it",
+        "the embeds route writes no signed id into the log",
+        "the settings key web.editor_images reads true",
+    ] {
+        assert tests.contains("test \"$sentence\"")
+    }
+}
+
+test "the embed route is counted like the upload targets, 60 an hour" {
+    let route = editor_text_of(editor_alone(), "app/editor.blood")
+    assert route.contains("priv const EMBEDS_PER_HOUR: u64 = 60\n")
+    assert route.contains("vein.web.rate_limit(EMBEDS_KEY, EMBEDS_PER_HOUR, std.time.seconds(3_600))?")
+}
+
+test "the embed route counts a request before it reads the body" {
+    let route = editor_text_of(editor_alone(), "app/editor.blood")
+    let counted = (try route.find("match try embed_counted()")).ok() ?? route.len()
+    let read = (try route.find("let body = req.body_bytes()")).ok() ?? 0
+    assert counted < read
+}
+
+test "the editor's route code names no test-only layer" {
+    assert !editor_text_of(editor_alone(), "app/editor.blood").contains(".Fixed")
+}
+
+test "the editor's app files name the app's namespace" {
+    assert editor_text_of(editor_alone(), "app/editor.blood").contains("namespace blog\n")
+    assert editor_text_of(editor_alone(), "app/editor_tests.blood").contains("namespace blog\n")
+}
+
+test "a rich text scaffold's tests post an editor embed through the form" {
+    let tests = editor_text_of(first_rich_scaffold(), "app/controllers/posts_tests.blood")
+    assert tests.contains("<action-text-attachment sgid=")
+    assert tests.contains("<vein-embed ref=")
+}
+
+test "a rich text scaffold's form tests leave the editor's field to the form" {
+    let tests = editor_text_of(first_rich_scaffold(), "app/controllers/posts_tests.blood")
+    assert tests.contains("_b.submit(\"form\", [(\"post[title]\", \"Hello\")])")
+    assert !tests.contains("(\"post[body]\", \"\")")
+}
+
+test "a rich text scaffold's edit test reads the editor's value" {
+    let tests = editor_text_of(first_rich_scaffold(), "app/controllers/posts_tests.blood")
+    assert tests.contains("lexxy-editor[name=")
+    assert !tests.contains("textarea[name=")
+}
