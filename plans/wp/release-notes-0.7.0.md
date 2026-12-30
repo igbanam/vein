@@ -166,4 +166,15 @@ New in 0.7.0:
   4 MiB may be refused after the translation escapes it; `vein generate editor` decides an app has
   the editor by `assets/vendor/lexxy.js` alone (remove it and run again to write what is missing).
 
+Found at this release, not new in it (present since live updates were built, wave 3):
+
+- **A broadcast just after a page rendered can miss it** (ruling L5-stream-window, contracts 20
+  "Stream start"): a page's stream starts at the topic's head as of the first tick after it
+  connected, not as of the render. A broadcast published in between (up to 100 ms, plus opening
+  the cable's `LISTEN` connection on PostgreSQL when the process is not listening yet) never
+  reaches that page; later ones do, and a reload shows the change. A client can send
+  `Last-Event-ID` with an id read before it connected to get everything after it. Gate 8's
+  broadcast check lost this race intermittently (v0.6.0 and 0.7.0's candidate alike, on
+  PostgreSQL 15 and 19) and now opens its stream that way (`pgcable-report.md`).
+
 Every limit of 0.6.0 is kept (`release-notes-0.6.0.md`, "Known limits in 0.6.0").

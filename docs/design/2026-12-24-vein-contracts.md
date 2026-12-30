@@ -2826,6 +2826,17 @@ Guarantees: best-effort fan-out; a subscriber that reconnects resumes from its c
 retention window (`PubSub.Db`), otherwise it starts from now. No delivery guarantee to a
 disconnected client beyond that window.
 
+Stream start (known limit, lead ruling L5-stream-window; found at 0.7.0, present since wave 3): "now"
+for a stream opened without `Last-Event-ID` is the topic's `PubSub.head` at the first `pump` after
+`answer` subscribed it, not when its response head was written. `answer` takes no cursor (it has
+no `PubSub`). A message committed in between (up to one tick, 100 ms in a generated app; with
+`vein.cable.pg.PubSub` the topic's first head also opens the `LISTEN` connection first) is before
+the stream's start and is never sent to it: so a broadcast published after a page rendered and
+before its stream's first tick does not reach that page. A client that must not miss it opens the
+stream with `Last-Event-ID` at a head it read before (the stream then gets every later message,
+whichever comes first; gate 8's broadcast check does this, pgcable-report), or the page reloads.
+Taking the cursor at render or subscribe time would change this seam and is not decided.
+
 Retention (rulings W4-41, L-cable-config; WP-43b). `vein.cable.Config.retention` (24 hours; below
 zero is read as zero) is housekeeping by wall time; cursors stay sequence numbers (DS-3).
 
