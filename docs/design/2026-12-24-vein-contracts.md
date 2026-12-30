@@ -635,7 +635,27 @@ pub fn strip_tags(html: str) -> str
 pub fn sanitize_embeds(markup: str, policy: Policy, tag: str, attr: str, embeds: [(str, html.Html)]) -> html.Html
 /// Decoded text with one `\n` between block elements; `""` when the markup is refused.
 pub fn plain_text(markup: str) -> str
+
+// Wave 5 (ruling W5-9; `retag.blood`; built by WP-51, security-reviewed)
+/// Every element named `from_tag` with a non-empty `from_attr` becomes `<to_tag to_attr="v"></to_tag>`
+/// (children dropped); one without it is removed with its children; the rest is written as parsed.
+pub fn retag(markup: str, from_tag: str, from_attr: str, to_tag: str, to_attr: str) -> str fails { Error }
 ```
+
+`retag` (wave 5, ruling W5-9) exists so that `vein.richtext.from_editor` (section 29) can turn the
+editor's `<action-text-attachment sgid>` into `<vein-embed ref>` with `vein.dom`'s own parser:
+renaming by splitting strings would be a second, weaker parser. `retag(markup, from_tag,
+from_attr, to_tag, to_attr)` parses `markup` with `parse_fragment` under the default `Limits` and
+fails with its `Error` when that refuses it. Each element named `from_tag` whose `from_attr` is
+present and not empty is written as `<to_tag to_attr="v"></to_tag>`, `v` being that value
+(written escaped), and its children and other attributes are not written; one with the attribute
+absent or empty is removed together with everything inside it. Every other node is written as
+`Document.to_html` writes it: `retag` does not sanitise, and callers sanitise after (`write` does,
+under its policy). Linear in the markup. No tree-builder change comes with it: the tree builder
+has no table insertion modes, foster parenting or implied `tbody`, so malformed table markup sent
+by hand (`<td>a<td>b`) may nest instead of closing (a stated limit; the sanitiser still applies).
+Lexxy 1.0.7 writes every table element closed and `tbody` explicit (wave 5's spike,
+`plans/wp/WP-5-spike.md`, finding d).
 
 `sanitize_embeds` and `plain_text` (wave 4, ruling W4-24) exist because `vein.dom`'s tree walk is
 private, and splitting sanitised text by hand in `vein.richtext` would be a second, weaker
@@ -1122,6 +1142,7 @@ pub struct Config {
     pub public_dir: str = "public"
     pub compress: bool = true
     pub content_security_policy: str = "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'"   // wave 4, L-csp-hash
+    pub editor_images: bool = false                  // wave 5, W5-10; settings key `web.editor_images`
     pub locale_sources: Vec<LocaleSource> = [.Param, .Cookie, .Header]
     pub available_locales: Vec<str> = ["en"]
     pub sessions: bool = true                        // false in API-only apps: no session, flash or CSRF
@@ -1147,6 +1168,8 @@ pub struct Config {
 pub const TURBO_PROGRESS_BAR_CSS: str
 /// Its `style-src` source, the SHA-256 of that text: an app with its own policy carries it.
 pub const TURBO_PROGRESS_BAR_STYLE_SOURCE: str = "'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='"
+/// The rich-text editor's image source (wave 5, owner decision E10, ruling W5-10).
+pub const EDITOR_IMG_SOURCE: str = "img-src 'self' blob:"
 @derive(Copy, Eq, Show) pub enum LocaleSource { Path, Param, Cookie, Header }
 
 @derive(Copy, Eq, Show)
@@ -1385,6 +1408,24 @@ Wave 4 (WP-43a, Task 7; rulings L-csp-hash, which REPLACES W4-36, L-hosts-empty,
 - **Early replies** (`finish_early`, for HTML): `default-src 'self'; script-src 'self'; style-src
   'self' 'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'` (every
   `'nonce-{nonce}'` source removed).
+- **The editor's images** (wave 5; owner decision E10, rulings W5-10 and W5-15; built by WP-52;
+  security-reviewed). `editor_images` is false by default, and then nothing above changes. When
+  it is true, the policy of an HTML reply (the visit's and an early reply's) is the policy it
+  would have had, then `"; "`, then `EDITOR_IMG_SOURCE` (`img-src 'self' blob:`), so the default
+  becomes `default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self'
+  'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='; base-uri 'self'; img-src 'self' blob:`.
+  It is added only as that directive: never to `default-src` or any other, `'self'` kept, and
+  `data:` not in it. When `content_security_policy` already names `img-src` (a directive name,
+  matched whatever its letter case), the policy is left unchanged and `serve` logs one `Warn` on
+  `vein.web.serve` at start (field `setting=web.editor_images`; never the policy's text). It is
+  app-wide: a policy per page would not hold under Turbo Drive, which keeps the first page's. An
+  app that has the editor sets `web.editor_images = true` in `config/app.toml`, and its generated
+  `web_config` passes the setting into `Config` (W5-11, W5-15). What the editor still has refused,
+  and nothing breaks (measured, `plans/wp/WP-5-spike.md`, finding a; E8 keeps the style rule):
+  `style-src-attr` on each edit of a body holding a table (every browser) and of formatted text
+  (WebKit, hundreds a session), one per upload-button click, and `img-src data:` once per image
+  upload (the placeholder while it uploads shows no image) and once for the code-language
+  picker's arrow (gone with the app's `vein/editor.css`, W5-15). No script is refused.
 - **`serve`'s start warning for an empty host list**: one `Warn` on `vein.web.serve`, "web.hosts
   is empty, so every Host header is accepted, and the server is reachable beyond loopback"
   (fields `setting=web.hosts`, `addr`; never a value), whenever `config.hosts` is empty and
@@ -1537,7 +1578,35 @@ pub fn sanitize(markup: str) -> html.Html  // parameter renamed in wave 2d so it
 pub fn markdown(text: str) -> html.Html
 pub fn cached(key: str, ttl: std.time.Duration, body: () -> html.Html from { body } fails E) -> html.Html
     needs { vein.cache.Store } fails E
+
+// Wave 5 (rulings W5-8 and W5-15; `editor.blood`; built by WP-54)
+/// The rich-text editor for one form field and the files it loads (below).
+pub fn rich_text_editor(name: str, id: str, value: str, upload_url: str) -> html.Html needs { vein.assets.Manifest }
 ```
+
+**The editor helper (wave 5; owner decision E6, rulings W5-8 and W5-15).** A form with a
+`rich_text` field writes `rich_text_editor(name, id, value, upload_url)` in place of a
+`<textarea>`: `value` is the stored body in the editor's form (`vein.richtext.to_editor`, section
+29), `upload_url` the direct-upload path (`vein.storage.DIRECT_UPLOADS_PATH`). It writes, one per
+line:
+
+1. `<link rel="stylesheet" href="P">` for `vendor/lexxy-variables.css`, `vendor/lexxy-content.css`,
+   `vendor/lexxy-editor.css` and `vein/editor.css`, in that order (not `vendor/lexxy.css`, which
+   only `@import`s the content and editor files, so linking it as well would load them twice;
+   `vein/editor.css` redraws the code-language picker's arrow without a `data:` image);
+2. `<script type="module" src="P"></script>` for `vendor/lexxy.js`: a same-origin file, so
+   `script-src 'self'` admits it with no nonce, and no inline script is written;
+3. `<lexxy-editor name="N" id="I" value="V" data-direct-upload-url="U" data-blob-url-template=":signed_id" remote-images="false" highlight='{"buttons":{"color":[],"background-color":[]}}' headings='["h2","h3","h4"]'></lexxy-editor>`.
+
+`N`, `I`, `V` and `U` are escaped attribute values; each `P` is the manifest's path for the
+logical name and passes `vein.html.is_safe_url` (a name the manifest lacks, or a path the check
+refuses, writes the `<!-- missing asset: NAME -->` comment in that tag's place, as
+`stylesheet_link_tag` does). The element's other attributes are the fixed texts above:
+no off-site images, no colour highlights (they are written as `style`, which the stored policy
+drops), headings `h2` to `h4`. The result is sealed with `html.Html.raw_trusted`, as
+`javascript_importmap_tags` is: the ledger allows this one place more (W5-8). The page loads Lexxy
+only where a form has an editor; `application.js` does not import it. A Turbo Drive visit to an
+editor page runs the module once and defines Lexxy's elements once (spike finding c).
 
 ## 14. `vein.cache`
 
@@ -2350,6 +2419,10 @@ through presign parameters, so safety rests on the forced `attachment` and the s
 
 Vein's own protocol (ruling W3-29; owner Q2). The script is `pkg/vein/storage/js/vein_upload.js`
 (WP-31b, Task 19; applied), written into full apps as `assets/vein/upload.js` and pinned `vein/upload`.
+From wave 5 a second script runs the same protocol for the rich-text editor:
+`pkg/vein/richtext/js/vein_editor_upload.js` (rulings W5-5, W5-13; contracts 20 and 29), with its
+own copy of the steps below, then a `POST` to `vein.richtext.EMBEDS_PATH`. `vein_upload.js` does
+not change, and the server side of this protocol does not change.
 
 1. The script finds `input[type=file][data-direct-upload-url]` (the app passes
    `("data-direct-upload-url", vein.storage.DIRECT_UPLOADS_PATH)` in the field's attributes). On
@@ -2924,7 +2997,8 @@ skipped.
 ### Vein-authored scripts (W3-22, W3-27, W3-30)
 
 The only Vein-authored JavaScript is `pkg/vein/cable/js/vein_cable.js` (WP-34b) and
-`pkg/vein/storage/js/vein_upload.js` (WP-31b), each with `js/SHA256SUMS` and `js/README.md`
+`pkg/vein/storage/js/vein_upload.js` (WP-31b), and from wave 5 the editor's upload script
+`pkg/vein/richtext/js/vein_editor_upload.js` (WP-53; below), each with `js/SHA256SUMS` and `js/README.md`
 (purpose, protocol pointer to these contracts, size budget, how it is checked). Embedded per W3-15
 (`pkg/vein/gen/generators/scripts/vein_cable.blood`, `vein_upload.blood`, written by
 `tools/vein-embed`). **Form:** one ES2017 module each, no dependencies, no build step, not
@@ -2954,6 +3028,51 @@ as committed).
   name or under it. A name whose first segment is capitalised (`Store.Db`, `Wire.Live.read`) is
   relative to the file's namespace and is not read; comments and string literals (plain, block,
   raw: generator templates and goldens) are not code (contracts 1, "Namespaces").
+
+**The third script and the vendored editor (wave 5; owner decisions E1 to E3, rulings W5-2 to
+W5-5, W5-13 and W5-15).** `pkg/vein/richtext/js/vein_editor_upload.js` (WP-53) is the third and
+last Vein-authored script, with its own `js/SHA256SUMS` and `js/README.md`, embedded as
+`pkg/vein/gen/generators/scripts/vein_editor_upload.blood` and written into an app that has the
+editor as `assets/vein/editor_upload.js`, pinned `"@rails/activestorage" = "vein/editor_upload.js"`
+(Lexxy imports that bare name). Form as above; budget 6,144 bytes. It exports only `class
+DirectUpload` with `constructor(file, url, delegate)`, a writable `delegate` (read when it calls,
+because Lexxy assigns it after constructing), and `create(callback)`. `create` runs "Direct
+uploads v1" (section 19): the SHA-256 of the file and `POST url` with the four keys and
+`X-CSRF-Token` (same origin only), the first request's `XMLHttpRequest` handed first to
+`delegate.directUploadWillCreateBlobWithXHR(xhr)`; the bytes to the answer's target through an
+`XMLHttpRequest` handed first to `delegate.directUploadWillStoreFileWithXHR(xhr)` (Lexxy's
+progress bar and abort); then `POST "/vein/richtext/embeds"` with JSON `{"signed_id": S}`, and
+`callback(null, {signed_id: url, attachable_sgid: ref, filename, content_type, byte_size,
+previewable: false})` from the answer `{ref, url}`, or `callback(error)` on any failure. It
+imports nothing (importing `vein_upload.js` would also run its `start()`), so `vein_upload.js`
+does not change. The editor element's `data-blob-url-template=":signed_id"` makes the address
+Lexxy shows exactly `url` (spike finding b).
+
+The vendored editor is Lexxy (`vendor/lexxy/`, WP-50): `lexxy.js` (the gem's
+`app/assets/javascript/lexxy.min.js`, renamed), the gem's four CSS files under their own names
+(`lexxy.css`, `lexxy-variables.css`, `lexxy-content.css`, `lexxy-editor.css`), `LICENSE-lexxy`,
+`NOTICES` (each bundled library's name, version taken from its npm package, and licence text:
+Lexical and its `@lexical/*` packages, DOMPurify, marked, Prism, `@preact/signals-core`, and any
+other the bundle carries), `README.md` in `vendor/hotwire/README.md`'s shape and `SHA256SUMS`. It
+is embedded as `pkg/vein/gen/generators/scripts/lexxy.blood` (`LEXXY_JS`, one constant per CSS
+file, `LEXXY_LICENSE`, `LEXXY_NOTICES`, and the Vein-authored `vein/editor.css` text), written by
+`tools/vein-embed`, and pinned `"lexxy" = "vendor/lexxy.js"`. Vendored scripts are not
+Vein-authored: `JsStyle` does not read them.
+
+`tools/vein-check` rules, wave 5 (WP-53, W5-13): `ScriptPlace` and `Checksum` know the third
+script and `vendor/lexxy/SHA256SUMS`; `JsStyle` holds the third script to 6,144 bytes; `JsProtocol`
+has its lists (the upload protocol's keys, equal to `vein_upload.js`'s, a test holds them equal;
+the delegate names; the blob keys); `ScriptOwner` rows for `lexxy.blood` (WP-50) and
+`vein_editor_upload.blood` (WP-53); a conformance test that the vendored `lexxy.js` still holds
+`import('@rails/activestorage')`, `new DirectUpload(`, `.create(`,
+`directUploadWillCreateBlobWithXHR`, `directUploadWillStoreFileWithXHR`, and reads
+`attachable_sgid`, `signed_id`, `filename`, `content_type`, `byte_size` and `previewable`; that the
+stand-in defines them; that its embeds path equals `vein.richtext.EMBEDS_PATH`; and that every
+embedded copy equals its source. A Lexxy upgrade that moves the surface fails the gates. The
+minified build spells two of these differently (spike, "Imports in `lexxy.min.js`"): it holds
+`import("@rails/activestorage")` with double quotes and constructs the imported class under a
+minified name, `new e(this.file,this.uploadUrl,this)`; WP-53 holds the texts the vendored file
+really has and names each in its note (ruling W5T1-surface).
 
 Fixtures for these rules are in-memory strings in the test source, never `.js` files (PF-24).
 Behaviour is tested without a browser (W3-30, owner Q5 (a)): the protocol is data in
@@ -3021,7 +3140,7 @@ pub struct AppSpec { pub name: str, pub database: Database, pub api_only: bool, 
 
 // Ruling P85: where a generated app finds Vein.
 pub const VEIN_REPOSITORY: str = "https://github.com/igbanam/vein.git"
-pub const VEIN_VERSION: str = "0.6.0"         // wave 4 (W4-1); 0.5.0 in wave 3b (B1); 0.4.0 in wave 3 (W3-1); 0.3.0 in wave 2d (H3)
+pub const VEIN_VERSION: str = "0.7.0"         // wave 5 (W5-1); 0.6.0 in wave 4 (W4-1); 0.5.0 in wave 3b (B1); 0.4.0 in wave 3 (W3-1); 0.3.0 in wave 2d (H3)
 pub const VEIN_TOOLCHAIN: str = "0.0.25"      // the workspace pin; generated manifests, Dockerfile, `vein about`
 /// The SHA-256 of Blood's `tools/install/install.sh` at `v${VEIN_TOOLCHAIN}` (wave 4, WP-43a):
 /// the generated Dockerfile runs the downloaded installer only when it matches.
@@ -3046,6 +3165,9 @@ pub fn mailbox(app: str, name: str, pattern: str, version: i64, database: Databa
 pub fn mailbox_packages() -> Vec<str>            // ["vein.mailbox", "vein.mime"]
 @derive(Copy, Eq, Show) pub enum RichTextTable { Absent, Present }
 pub fn rich_text_packages(api_only: bool) -> Vec<str>   // ["vein.richtext"], and "vein.storage" when api_only
+// Wave 5 (Task 7, WP-55; E9, W5-11, W5-15; `generators/editor.blood`)
+@derive(Copy, Eq, Show) pub enum EditorFiles { Absent, Present }   // the `vein` tool: does `assets/vendor/lexxy.js` exist?
+pub fn editor(app: str, api_only: bool, editor: EditorFiles) -> Plan fails { Error }   // `vein generate editor`
 pub fn migration(app: str, name: str, version: i64) -> Plan fails { Error }
 pub fn job(app: str, name: str) -> Plan fails { Error }
 pub fn mailer(app: str, name: str, actions: [str]) -> Plan fails { Error }
@@ -3368,11 +3490,46 @@ writes `vein.richtext.render`; JSON controllers take it as a string and answer i
 `<field>_html`, an `--api` app's writes inside `provide { vein.storage.Blobs.Memory }`. Refused
 fields: `?` on `rich_text`, a name in the model's companions, a column `<field>_html`.
 
+**The editor in an app (wave 5; owner decision E9, rulings W5-4, W5-11 and W5-15; built by
+WP-55).** An app gets the editor with its first `rich_text` field, lazily. `model`, `resource` and
+`scaffold` gain a last parameter of type `EditorFiles` with the default `.Absent` (Task 7 adds
+and names it; the opening task did not, so existing calls are unchanged). With a `rich_text` field, in
+a full app, with `EditorFiles.Absent`, the plan also holds the editor's plan (`editor_plan()`,
+the same `editor` writes):
+
+- files: `script_files(["lexxy", "vein_editor_upload"])` (`assets/vendor/lexxy.js`, the four
+  `assets/vendor/lexxy*.css`, `assets/vendor/LICENSE-lexxy`, `assets/vendor/NOTICES-lexxy`,
+  `assets/vein/editor.css`, `assets/vein/editor_upload.js`);
+- edits, each `optional` with a `skip` line naming the text to add in an app without its anchor:
+  the pins `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"`
+  at `# vein:pins`; the embed route at `// vein:mounts`, `// vein:site-needs` and
+  `// vein:mount-impls` of `app/site.blood`; `web.editor_images = true` in `config/app.toml`'s
+  default section; and in `main.blood`, `web.editor_images` read in `Settings` and passed by
+  `web_config` into `vein.web.Config.editor_images` (spike finding: an app's policy is built in
+  `web_config`, and `web.content_security_policy` is not a setting in 0.6.0).
+
+The route (W5-11): `POST vein.richtext.EMBEDS_PATH`, inside `Site.Web` (so the pipeline's CSRF
+check and the session apply), a JSON body `{"signed_id": S}` of at most 1 KiB, answered 200 with
+`vein.richtext.embed_answer(S)`'s JSON (`application/json`), 404 for `NotFound`, 413 for a larger
+body, 422 for a body that is not that JSON; another method is not routed. Nothing signed is
+logged. The form's `rich_text` field writes `vein.view.rich_text_editor(name, id, value,
+vein.storage.DIRECT_UPLOADS_PATH)` in place of the `<textarea>`; `new` passes `""` and `edit`
+passes `vein.richtext.to_editor(content)`; `create` and `update` are unchanged (`write` applies
+`from_editor` itself, section 29). An `--api` app is unchanged: no editor, no files, no route.
+
+`editor(app, api_only, editor)` is `vein generate editor`: the editor's plan alone, for an app made
+before 0.7.0 that has a `rich_text` field (it never re-runs the field's generator). Refused in an
+`api_only` app; with `editor` `Present` it writes nothing and its plan's note says the app has the
+editor already. It does not rewrite forms, which are the app's code: the upgrade notes show the
+one-line swap of a `<textarea>` for `rich_text_editor`. `scripts/files.blood` gains the names
+`"lexxy"` and `"vein_editor_upload"`; `ScriptOwner` gives `scripts/lexxy.blood` to WP-50 and
+`scripts/vein_editor_upload.blood` to WP-53.
+
 Wave 4 (Task 7, WP-43a; rulings W4-37, L-csp-hash, L-hosts-signal).
 
 - `BLOOD_INSTALLER_SHA256` (above): the generated `Dockerfile` runs the downloaded installer only
   after `sha256sum -c --status` against it; a mismatch fails the build with "error: Blood's
-  installer at v0.0.25 is not the script vein 0.6.0 checked; read the new one before you change the
+  installer at v0.0.25 is not the script vein <VEIN_VERSION> checked; read the new one before you change the
   SHA-256 above". The sum covers the installer script only, not the toolchain it then downloads.
   The `Dockerfile` also has, after the build line, "# Another blood command (check, test) goes in
   that RUN with &&: in a later RUN it fails, errno 18."
@@ -3616,6 +3773,11 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `app/mailboxes.blood` | `// vein:mailbox-arms` | mailbox (W4-17; Task 5): one arm per mailbox in `route_mail`, above the final `fail .Unrouted`. The file is written by the first `generate mailbox`, not by `vein new` |
 | `main.blood` | `// vein:roots` | mailbox (W4-17, L-relay-root): a process root that wraps `Site.Root` (`MailRelay(web)`), last in `serve_site`'s provide, after the root it wraps. Written by `vein new` from 0.6.0 (full apps); optional, a `skip` line in an older app |
 | `config/recurring.toml` | `# vein:recurring` | mailbox (L-recurring-anchor): the nightly `mailbox_sweep` task (`30 3 * * *`); authentication in an `--api` app (WP-43a-wire): the nightly `session_trim` task (`15 4 * * *`). The file's last line from 0.6.0, in full and `--api` apps (a full app's file also holds `storage_sweep`, `0 4 * * *`, above it); optional, a `skip` line in an older app |
+
+| `config/importmap.toml` | `# vein:pins` | the editor (wave 5, W5-11; Task 7): an app's first `rich_text` field in a full app, or `vein generate editor`, adds `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"`; optional, a `skip` line naming the two lines in an app without the anchor |
+| `app/site.blood` | `// vein:mounts`, `// vein:site-needs`, `// vein:mount-impls` | the editor (W5-11): the embed route `POST /vein/richtext/embeds` (`vein.richtext.EMBEDS_PATH`) inside `Site.Web`, its service in `Site.Live`'s `needs` and its implementation; optional, as above |
+| `config/app.toml` | the default section (no anchor comment; Task 7 fixes the place) | the editor (W5-11): `web.editor_images = true`; optional, as above |
+| `main.blood` | `web_config` (Task 7 fixes the anchor; W5-15) | the editor: `web.editor_images` read in `Settings` and passed into `vein.web.Config`; optional, as above |
 
 The 0.6.0 anchors are optional: an app made before 0.6.0 has none, so `generate mailbox` and
 `generate authentication` (`--api`) write what they can and print one `skip` line each with the
@@ -4248,7 +4410,11 @@ L-to-text, L-embed-cap, L-embed-owner and L-ref-attr; closes open item P35). Ope
 first task and built by WP-41 (Task 3); every signature below is declared in
 `pkg/vein/richtext/` as written. The package gives functions and one table: sanitised markup keyed by record and name, with stored
 files embedded by a signed reference that never expires, rendered through the `vein.html` gate.
-There is no editor (design 14, O4): markup arrives from a form field or an API.
+Until wave 5 there was no editor: markup arrives from a form field or an API. From wave 5 (owner
+decisions E1 to E10, design 14's O4 closed; rulings W5-6, W5-7, W5-11, W5-12 and W5-15) a
+generated full app edits a `rich_text` field in Lexxy, vendored, and this package translates
+between Lexxy's `<action-text-attachment>` and the stored `<vein-embed ref>` both ways (WP-51;
+the editor's four items are declared in `editor.blood`, three pending, and `EMBEDS_PATH` real).
 
 ```blood
 namespace vein.richtext
@@ -4283,6 +4449,12 @@ pub fn remove(record: str, record_id: i64, name: str) needs { sql.Db } fails { E
 // `render.blood` (W4-23)
 pub fn render(content: Content, config: Config = Config {}) -> html.Html needs { sql.Db, std.sys.Clock, vein.crypto.Keys }
 pub fn to_text(content: Content) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys }
+
+// `editor.blood` (wave 5, W5-6; WP-51)
+pub const EMBEDS_PATH: str = "/vein/richtext/embeds"
+pub fn from_editor(markup: str) -> str fails { Error }
+pub fn to_editor(content: Content, config: Config = Config {}) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys }
+pub fn embed_answer(signed_id: str, config: Config = Config {}) -> str needs { sql.Db, std.sys.Clock, vein.crypto.Keys } fails { Error }
 ```
 
 Spellings Blood asked for, and what the rulings left unsaid (opening task's rulings T1-needs,
@@ -4317,7 +4489,14 @@ and run on PostgreSQL 19 and 15 by `tools/vein-pg` (WP-3A-a).
 
 **The policy (W4-20).** `policy()` is `vein.dom.Policy.basic()` plus the tags `figure`,
 `figcaption` and `vein-embed` and the attribute `ref`. `class` and `id` stay out (W1-16); an app
-that wants `class` passes its own policy to `write_with`.
+that wants `class` passes its own policy to `write_with`. From wave 5 (owner decision E4, ruling
+W5-7; WP-51) it also keeps tables and code blocks: the tags `table`, `caption`, `colgroup`, `col`,
+`thead`, `tbody`, `tfoot`, `tr`, `th` and `td`, and the attributes `colspan`, `rowspan`, `scope` and
+`data-language`. `vein.dom.Policy` has one flat attribute list, so those four are allowed on every
+element (none can carry script or a URL). Lexxy's table classes and `data-highlight-language` are
+dropped on save, so a stored code block keeps its language name, not its colours. Bodies stored
+before are unaffected; `render` sanitises under the same policy, so the rendered page shows
+tables and plain code blocks.
 
 **Embeds (W4-21).** An embed in stored markup is `<vein-embed ref="R"></vein-embed>`. `R` is
 `vein.crypto.sign("vein.richtext.embed", <the blob's id as decimal text>)` with no expiry:
@@ -4336,8 +4515,11 @@ error); and two writers who both hold the reference of a new file and write at t
 same moment may both attach it (the check reads committed rows and takes no lock). `render` and
 `to_text` do not ask whose a blob is: the rule is kept by `write`.
 
-**Writing (W4-22, L-embed-owner, L-embed-cap).** `write(record, record_id, name, markup,
-config)`, in order: markup over the limits fails `Markup` and stores nothing; it is sanitised
+**Writing (W4-22, L-embed-owner, L-embed-cap; W5-6).** `write(record, record_id, name, markup,
+config)`, in order: from wave 5 (WP-51), `from_editor(markup)` first, before everything else, so
+an editor's `<action-text-attachment sgid>` arrives as a `<vein-embed ref>` and is judged as one
+(`write_with` the same; a `from_editor` failure fails `Markup` and stores nothing); markup over the
+limits fails `Markup` and stores nothing; it is sanitised
 under `policy()` (`write_with`: under the policy given); an embed whose `ref` does not verify,
 whose blob does not exist, or whose blob is another's is dropped, and at most 64 files are kept;
 a body in which more than 256 embed elements still stand fails `Markup(.TooLarge)` and stores
@@ -4394,6 +4576,47 @@ body with one line break between block elements (`vein.dom.plain_text`) and `[F]
 `F` being the file's name with every C0 control byte and DEL written as one space. It is never
 `""` for a stored body that holds text or an embed; it is `""` for a body `vein.dom` refuses.
 
+**The editor (wave 5; owner decisions E5, E10; rulings W5-6, W5-12, W5-15; built by WP-51,
+security-reviewed).** Three functions and a constant translate between Lexxy and the stored form
+and answer the embed route an app mounts (contracts 22, "The editor in an app"):
+
+- `from_editor(markup)` is `vein.dom.retag(markup, "action-text-attachment", "sgid", "vein-embed",
+  "ref")` (section 7): an attachment with an `sgid` becomes `<vein-embed ref="sgid"></vein-embed>`
+  and every other attribute of it (`url`, `alt`, `caption`, `content-type`, `filename`,
+  `filesize`, `presentation`) is dropped, because the blob's row is the truth; an attachment with
+  no `sgid` (none arrives under the editor's configuration; a hand-made post can send one) is
+  removed with what it holds, not left for the sanitiser to unwrap. It does not sanitise: `write`
+  does, after. A reference is then judged by `write` exactly as before (verifies, the blob exists,
+  not another's; the 64-file and 256-element caps hold). Fails `Markup` when `vein.dom` refuses
+  the markup.
+- `to_editor(content, config)` is the stored body in the form the editor opens: the body under
+  `policy()`, and each `<vein-embed ref="R">` whose reference verifies and whose blob exists
+  written, through `vein.dom.sanitize_embeds`, as `<action-text-attachment sgid="R" url="P"
+  content-type="T" filename="F" filesize="N"></action-text-attachment>`, with `P` =
+  `vein.storage.signed_path(blob, config.embed_ttl)` and `T`, `F` and `N` (decimal bytes) from the
+  blob's row, each escaped. Exactly those five attributes: the spike found each needed and none
+  more (`plans/wp/WP-5-spike.md`, finding e). An embed whose blob is gone is left out, as `render`
+  leaves it; nothing fails. The result is text for the editor's `value` attribute, which the
+  caller writes escaped (`vein.view.rich_text_editor`). It writes nothing. It reads what `render`
+  reads and is bound by the same caps.
+- `embed_answer(signed_id, config)` answers the JSON `{"ref":"R","url":"P"}` (keys in that order),
+  `R` = `embed_ref(blob)` and `P` = `vein.storage.signed_path(blob, config.embed_ttl)`, for a
+  `signed_id` that `vein.storage.blob_from_signed` accepts (purpose `vein.storage.direct`, one
+  hour); `NotFound` for any other: forged, expired, signed for another purpose (a
+  `vein.richtext.embed` reference included) or naming a blob that is gone. It writes nothing and
+  attaches nothing (the blob stays unattached until a `write` keeps its embed). The `signed_id`
+  never appears in an error value, a log field or a message (contracts 24).
+- `EMBEDS_PATH` is `"/vein/richtext/embeds"`, the route's path; the editor's upload script posts
+  there (`tools/vein-check` holds the script's path equal to it).
+
+The round trip: `to_editor`, then the editor, then `from_editor` and `write` of an unchanged body
+stores the same body; a blob purged between opening the editor and saving drops its embed and
+nothing else. Captions are not kept in this wave (ruling W5-12): a caption typed on an embedded
+file is in the attachment's `caption` attribute, which `from_editor` drops, because a caption
+belongs to an embed occurrence, not a blob, and keeping it needs a stored form of its own (a known
+limit, on the rich-text page and in the release notes). Not promised, as before: that a file
+uploaded into an editor survives if the text is saved more than a day later.
+
 **Personal data (design 10.3).** A body is what a user wrote. It lives as long as its record:
 the generated `destroy` calls `remove` (W4-25). There is no separate retention setting.
 
@@ -4406,3 +4629,10 @@ in the row's transaction, which `create`, `update` and `destroy` call; a `<texta
 form and `<%= vein.richtext.render(...) %>` in `show`. API apps accept the markup as a string
 field and answer it as stored and rendered (`<field>_html`); an API app keeps no file, so its
 writes get a `vein.storage.Blobs.Memory` of their own and no embed is ever kept there.
+
+From wave 5 (E9, W5-11; built by Task 7, WP-55) a full app's form writes
+`vein.view.rich_text_editor` in place of the `<textarea>` (the edit form filled from
+`to_editor`), and the app's first `rich_text` field also installs the editor: Lexxy's files, the
+upload script, the two import-map pins, the embed route answering with `embed_answer`, and
+`web.editor_images = true` (contracts 12 and 22). `vein generate editor` installs the same into an
+app made before 0.7.0. API apps are unchanged.

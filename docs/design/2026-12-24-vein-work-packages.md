@@ -273,6 +273,28 @@ Wave 4 as planned (`docs/superpowers/plans/2026-12-27-vein-wave-4.md`, approved 
 WP-3A's integration run is no longer assumed blocked: the owner allowed real PostgreSQL servers
 (2026-12-27, OQ-1), PostgreSQL 19 and 15 from Docker Hub on loopback (W4-6).
 
+### Wave 5: the rich-text editor
+
+The owner's decisions E1 to E10 (2026-12-30; design `docs/superpowers/specs/2026-12-30-vein-richtext-editor-design.md`,
+approved, untracked; design 9.14 and section 14, O4 closed) give a generated app's `rich_text` field
+a real editor: Lexxy, vendored. One wave, one release, `v0.7.0` (plan
+`docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`, untracked; rulings W5-1 to W5-15 in the
+ledger, "Wave 5 (lead)"). Ten tasks, each with its brief under `plans/wp/briefs/` (Tasks 2 to 7)
+and its row in `plans/STATUS.md`:
+
+| Task | Work package | Paths | What |
+|---|---|---|---|
+| 0 | WP-5-spike | (scratch, nothing committed) | The throwaway spike: Lexxy under Vein's policy in three browsers; findings `plans/wp/WP-5-spike.md`. |
+| 1 | WP-5-open | `plans/`, the three design documents, `AGENTS.md`, the stubs | Open the wave: rulings, contracts, design, pending stubs, `vein` 0.7.0, the briefs. |
+| 2 | WP-50 | `vendor/lexxy`, `pkg/vein/gen/generators/scripts/lexxy.blood` | Vendor Lexxy (owner sees version and checksums first, W5-3) and embed it (W5-4). |
+| 3 | WP-51 | `pkg/vein/dom/retag*.blood`, `pkg/vein/richtext` | `vein.dom.retag`; `vein.richtext`'s `from_editor`, `to_editor`, `embed_answer` and the grown policy (W5-6, W5-7, W5-9, W5-12). |
+| 4 | WP-52 | `pkg/vein/web/config.blood` and its policy assembly | `web.editor_images` and `EDITOR_IMG_SOURCE` honoured (W5-10). |
+| 5 | WP-53 | `pkg/vein/richtext/js`, `pkg/vein/gen/generators/scripts/vein_editor_upload.blood`, the `tools/vein-check` rules | The upload stand-in `vein_editor_upload.js` and the checks that hold it and Lexxy (W5-5, W5-13). |
+| 6 | WP-54 | `pkg/vein/view/editor*.blood` | `vein.view.rich_text_editor` (W5-8, W5-15). |
+| 7 | WP-55 | the generators, `apps/vein` | The editor in apps: the first `rich_text` field, `vein generate editor`, the embed route, the form (W5-11, W5-15). |
+| 8 | WP-5-read | `examples/`, `site/`, `README.md`, release notes (lead) | The example app moved by hand, gate 8, what users read. |
+| 9 | WP-5-exit | (lead) | The exit: the browser pass (W5-14), the final review, the release candidate, the checkpoint. |
+
 ## 7. Dependency graph
 
 ```text
@@ -308,6 +330,16 @@ wave 4    Task 1 (open the wave) first, alone; then at most three at once, each 
           Every file under `pkg/vein/gen/` and `apps/vein/` is held by one task at a time: Task 5,
           then Task 7, then Task 6b (Task 12 holds only `apps/vein/main.blood`, `about.blood` and
           their tests). A trunk verify runs after Task 1 and after each of the groups A to E.
+wave 5    Task 0 (the spike, throwaway) alone; then Task 1 (open the wave) alone; then at most three
+          at once, each task after its dependencies (the plan's schedule,
+          `docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`):
+          A  Task 2 (WP-50 vendor and embed Lexxy), Task 3 (WP-51 vein.dom.retag, vein.richtext),
+             Task 4 (WP-52 vein.web editor images)
+          B  Task 5 (WP-53 the stand-in and its checks; after 2, 3), Task 6 (WP-54 vein.view
+             helper; after 2)
+          C  Task 7 (WP-55 generators and the `vein` tool; after 3, 4, 5, 6)
+          then Task 8 (WP-5-read, the lead; after 7) and Task 9 (WP-5-exit, the lead).
+          A trunk verify runs after Task 1 and after each of the groups A to C.
 ```
 
 Because wave 0 freezes the seams, a later WP may start early against stubs when capacity
@@ -322,6 +354,7 @@ allows. The lead decides, and the brief names which stubs are still stubs.
 | Wave 2 | Run `vein new` and `vein generate scaffold`, migrate, and ship a database-backed HTML and JSON app with sessions, CSRF protection, mail and background jobs. |
 | Wave 3 | Add live page updates, file uploads with image variants and previews, recurring and resumable jobs, authentication, a watch-and-rebuild dev loop, and deploy with Docker or Kamal. |
 | Wave 4 | Receive mail, store rich text, read documentation whose code samples a test holds to the code, run on PostgreSQL behaviour that was exercised against a real server, rely on measured performance and a reviewed security posture, and install `vein` as a download. |
+| Wave 5 | Edit a `rich_text` field in a real editor (Lexxy): formatting, tables, code blocks and file embeds that upload through Vein's own direct-upload protocol, saved in Vein's stored format and opened again for editing; add it to an app made by 0.6.0 with `vein generate editor`. |
 
 ## 9. Toolchain upgrades
 
