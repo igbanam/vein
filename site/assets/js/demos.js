@@ -6,7 +6,7 @@ import { initTabs } from './ui.js';
 import {
   renderHole, decodeParams, queryCount, budgetResult, publish, fencedWrite, routeInfo, routeUrl,
   liveStart, livePublish, liveToggle, uploadPlan, sizeText, channelSubscribe, channelMessage,
-  signIn, SIGN_IN_LIMIT, MOST_TITLE_BYTES,
+  signIn, SIGN_IN_LIMIT, MOST_TITLE_BYTES, storeFromEditor, toEditor,
 } from './demos-model.js';
 
 const reducedMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -957,9 +957,67 @@ function signin(stage, article) {
   paintLines(code, src, {});
 }
 
+// ---------- 12. Rich text that comes back the same ----------
+
+// The references are shortened: a real one is the file's id signed for `vein.richtext.embed`.
+const EDITOR_FILES = {
+  'signed:desk': { name: 'desk.png', type: 'image/png', size: 245760, attachedTo: null },
+  'signed:old': { name: 'old.png', type: 'image/png', size: 81920, attachedTo: 'post 2' },
+};
+const EDITOR_CASES = {
+  image: '<p>Our new desk, by the window.</p><action-text-attachment sgid="signed:desk" url="/vein/files/…/desk.png" content-type="image/png" filename="desk.png" filesize="245760" caption="The desk"></action-text-attachment>',
+  table: '<table class="lexxy-content__table"><tbody><tr><th>Setting</th><th>Default</th></tr><tr><td>web.editor_images</td><td>false</td></tr></tbody></table><pre data-language="toml">web.editor_images = true</pre>',
+  copied: '<p>Same picture again.</p><action-text-attachment sgid="signed:old" url="/vein/files/…/old.png" content-type="image/png" filename="old.png" filesize="81920"></action-text-attachment>',
+  forged: '<p>A picture.</p><action-text-attachment sgid="forged:desk" url="/vein/files/…/desk.png" content-type="image/png" filename="desk.png" filesize="245760"></action-text-attachment>',
+  nosgid: '<p>Hello.</p><action-text-attachment url="/x.png"><script>alert(1)</script></action-text-attachment>',
+};
+const EDITOR_SAID = {
+  image: 'Saved: the attachment became an embed that keeps only its reference; the caption was dropped. Opened again, the editor gets the same file back with the five attributes it needs.',
+  table: 'Saved: the table and the code block are kept, the class is dropped, and the code block keeps its language name. Opened again, it is unchanged.',
+  copied: 'Dropped: that file is already attached to post 2, so a reference copied out of it embeds nothing here. The rest of the text is kept.',
+  forged: 'Dropped: the reference does not verify with the app\u2019s keys. The rest of the text is kept, and nothing fails.',
+  nosgid: 'Removed: an attachment without an sgid goes with everything inside it, the script included.',
+};
+
+function roundtrip(stage, article) {
+  const radios = [...stage.querySelectorAll('input[name="d12-case"]')];
+  const gone = stage.querySelector('[data-gone]');
+  const outSent = stage.querySelector('[data-out-sent]');
+  const outStored = stage.querySelector('[data-out-stored]');
+  const outOpened = stage.querySelector('[data-out-opened]');
+  const status = stage.querySelector('[data-status]');
+  const saveCode = article.querySelector('[data-roundtrip-save]');
+  const openCode = article.querySelector('[data-roundtrip-open]');
+  const saveSrc = saveCode.textContent;
+  const openSrc = openCode.textContent;
+
+  const show = ({ quiet = false } = {}) => {
+    const which = radios.find((r) => r.checked)?.value ?? 'image';
+    const sent = EDITOR_CASES[which];
+    const stored = storeFromEditor(sent, EDITOR_FILES, 'post 1');
+    const files = gone.checked
+      ? Object.fromEntries(Object.entries(EDITOR_FILES).map(([k, f]) => [k, { ...f, gone: true }]))
+      : EDITOR_FILES;
+    const opened = toEditor(stored.body, files, (ref) => `/vein/files/…/${EDITOR_FILES[ref].name}`);
+    outSent.textContent = sent;
+    outStored.textContent = stored.body;
+    outOpened.textContent = opened;
+    paintLines(saveCode, saveSrc, { 2: 'is-live', 3: stored.dropped.length || which === 'nosgid' ? 'is-error' : 'is-live' });
+    paintLines(openCode, openSrc, { 3: 'is-live' });
+    if (quiet) return;
+    const lost = gone.checked && stored.kept.length
+      ? ' The file was removed before the edit, so the editor opens without it: only that embed is lost.'
+      : '';
+    say(status, EDITOR_SAID[which] + lost);
+  };
+  for (const r of radios) r.addEventListener('change', () => show());
+  gone.addEventListener('change', () => show());
+  show({ quiet: true });
+}
+
 // ---------- entry ----------
 
-const DEMOS = { escaping, routes, shapes, effects, pulse, budget, visit, live, upload, channel, signin };
+const DEMOS = { escaping, routes, shapes, effects, pulse, budget, visit, live, upload, channel, signin, roundtrip };
 
 /** Wires every demo stage inside `root` (the element with data-demos). Safe to call twice. */
 export function initDemos(root) {

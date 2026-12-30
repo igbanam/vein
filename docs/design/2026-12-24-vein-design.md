@@ -1305,8 +1305,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   - Functions and one table, `vein_rich_texts`, unique on record, record id and name. The rows
     are written with `sql` directly; the package does not depend on `vein.record`.
   - Markup is sanitised on write under `vein.richtext.policy()`: `Policy.basic()` plus `figure`,
-    `figcaption`, `vein-embed` and the attribute `ref`. Content over `vein.dom`'s limits (4 MiB,
-    256 levels) is refused.
+    `figcaption`, `vein-embed` and the attribute `ref` (and from wave 5 tables and code blocks,
+    below). Content over `vein.dom`'s limits (4 MiB, 256 levels) is refused.
   - A stored file is embedded as `<vein-embed ref="R"></vein-embed>`, where `R` is the blob's id
     signed under the purpose `vein.richtext.embed`, with no expiry. On write an embed whose
     reference does not verify or whose blob is gone is dropped, and the blobs attached to the
@@ -1325,7 +1325,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   - `vein.dom` gains `sanitize_embeds` and `plain_text` for it (contracts 7): its tree walk is
     private, and a second sanitiser in `vein.richtext` would be a weaker one.
   - In an app it is a field kind, `rich_text`, for `vein generate model`, `scaffold` and
-    `resource`: no column, a `<textarea>` in the form, and a generated one-line accessor.
+    `resource`: no column, a field in the form (a `<textarea>` in wave 4; the editor in a full app
+    from wave 5, below), and a generated one-line accessor.
 - The rich-text editor (wave 5; owner decisions E1 to E10, 2026-12-30; rulings W5-1 to W5-15;
   contracts 7, 12, 13, 20, 22, 23 and 29; the spike `plans/wp/WP-5-spike.md`):
   - **Lexxy** (37signals, MIT, built on Lexical), vendored from the `lexxy` gem's bundled build in
@@ -1353,6 +1354,8 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   - **In an app** (E9): an app gets the editor with its first `rich_text` field, lazily (files,
     pins, the embed route, the setting); `vein generate editor` installs it into an app made
     before 0.7.0, whose forms are swapped by hand (upgrade notes). API apps are unchanged.
+  - **Built** in wave 5 (WP-50 to WP-55, WP-5-read) and released as 0.7.0. Its known limits are
+    in `plans/wp/release-notes-0.7.0.md`; the release's browser pass (W5-14) is the exit's.
 
 ### 9.15 `vein.testing`
 
@@ -1562,7 +1565,8 @@ host package the release tool writes, whose `main.blood` calls
 `veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: "<commit>", target: "<target>" })`
 instead of `veincli.run`; no source file of the repository is rewritten for a release. The tool
 builds from the committed HEAD of a clean tree, checks that the built `vein about` prints the
-stamp it gave, packs `vein`, `LICENSE`, the two vendored licences and `README.txt` into
+stamp it gave, packs `vein`, `LICENSE`, the two Hotwire licences, `LICENSE-lexxy` and
+`NOTICES-lexxy` (from wave 5: the binary embeds Lexxy; ruling L5-archive-notices) and `README.txt` into
 `vein-<version>-<target>.tar.gz`, runs the unpacked binary (`about`, `new`, `check`, `test`),
 and writes `SHA256SUMS` over the archives of that one release: an output folder holds a
 `release-record.txt` naming its version and commit, and a run for another is refused.

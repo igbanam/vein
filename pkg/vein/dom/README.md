@@ -57,5 +57,7 @@ is section 7 of `docs/design/2026-12-24-vein-contracts.md`.
 - Sanitising `sanitize_embeds`' output again does not return it unchanged.
 - No table insertion modes, foster parenting or implied `tbody`: malformed table markup
   (`<td>a<td>b`) nests instead of closing, in `retag` as in `parse`.
+- A hand-written `from_tag` element without `from_attr` that is never closed holds everything
+  after it, so `retag` removes the rest of the body with it.
 - Markup over 4 MiB, 256 levels, 100,000 nodes and attributes, or 256 attributes on one tag is
   refused (written as text by `sanitize`).

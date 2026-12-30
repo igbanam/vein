@@ -20,7 +20,7 @@ export const DOCS = [
       { slug: 'routing', title: 'Routing and controllers', summary: 'Services as controllers, routes as annotations, and the composition root.' },
       { slug: 'models', title: 'Models and records', summary: 'Validations that need no database, records over SQL, and migrations.' },
       { slug: 'views', title: 'Views and templates', summary: 'Tagged HTML strings that escape by default, layouts and view helpers.' },
-      { slug: 'rich-text', title: 'Rich text', summary: 'Formatted text sanitised on write and on render, with files embedded by signed reference.' },
+      { slug: 'rich-text', title: 'Rich text', summary: 'Formatted text written in the Lexxy editor, sanitised on write and on render, with files embedded by signed reference.' },
       { slug: 'live-updates', title: 'Live updates', summary: 'Turbo frames and streams, and broadcasts that reach every open page.' },
       { slug: 'channels', title: 'Channels', summary: 'WebSocket channels: two-way messages with a page, denied by default.' },
       { slug: 'pipeline', title: 'The request pipeline', summary: 'What happens to a request before and after your action runs.' },
@@ -39,7 +39,7 @@ export const DOCS = [
     group: 'Reference',
     pages: [
       { slug: 'cli', title: 'The vein command', summary: 'Generators, the server, migrations and the other subcommands.' },
-      { slug: 'upgrading', title: 'Upgrading', summary: 'Moving an app to v0.6.0, step by step, and the known limits of that version.' },
+      { slug: 'upgrading', title: 'Upgrading', summary: 'Moving an app to v0.7.0, step by step, and the known limits of that version.' },
       { slug: 'philosophy', title: 'Philosophy', summary: 'Convention over configuration, explicit capabilities, and the trade-offs.' },
       { slug: 'rails-to-vein', title: 'Rails to Vein', summary: 'A map from Rails ideas to their Vein counterparts.' },
       { slug: 'design', title: 'Design documents', summary: 'The design, the package contracts and the work packages on GitHub.' },

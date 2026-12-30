@@ -13,9 +13,10 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
 
 - `Config { hosts, force_tls, trusted_proxies, session_cookie = "_session", session_ttl = 14 days,
   csrf_exempt_prefixes, filter_parameters, public_dir, compress, content_security_policy,
-  locale_sources, available_locales, sessions, cors, json_errors, diagnostics, query_budget,
+  editor_images = false, locale_sources, available_locales, sessions, cors, json_errors, diagnostics, query_budget,
   params: ParamLimits, drain = 5 s, health_path = "/up" }`.
-- `TURBO_PROGRESS_BAR_CSS` and `TURBO_PROGRESS_BAR_STYLE_SOURCE` (the policy's style source).
+- `TURBO_PROGRESS_BAR_CSS` and `TURBO_PROGRESS_BAR_STYLE_SOURCE` (the policy's style source);
+  `EDITOR_IMG_SOURCE` (`img-src 'self' blob:`, the rich-text editor's image source, wave 5).
 - Request-scoped services `Session`, `Flash`, `Cookies`, `Csrf`, `Current`, each with a `Live`
   layer over `Visit.share()` and a `Memory` double; `Visit.open`, `Visit.open_within`,
   `Visit.refusal`, `Visit.locale`; `SessionStore` with `SessionStore.Cookie` and
@@ -41,6 +42,16 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
   Early replies carry the same policy with every nonce source removed. There is no `csp-nonce`
   meta: Turbo would copy its nonce onto every script it inserts (checked in Chromium: without the
   meta a nonce-less script in a turbo-frame response does not run; with it, it ran).
+- **The editor's images.** With `editor_images` true (the setting `web.editor_images`, which an
+  app with the rich-text editor sets), an HTML reply's policy, early replies included, is
+  `content_security_policy` followed by `; ` and `EDITOR_IMG_SOURCE`, so the editor can show an
+  upload from a `blob:` URL the page made. `blob:` is never added to any other directive, and
+  `data:` never. When the policy already names `img-src` (a directive at its start or after a
+  `;`, white space skipped, any letter case) it is left unchanged and `serve` writes one `Warn` at
+  start: `web.editor_images is true but the content security policy already names img-src, so it
+  is left unchanged: the editor's preview needs blob: in that img-src` (field
+  `setting=web.editor_images`). An empty policy still sends no header. With it false, nothing
+  changes.
 - Every reply carries `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options`,
   `X-Request-Id`, and HSTS when secure and `force_tls`. Visit replies get `Cache-Control: private,
   no-cache` when they set none.
@@ -112,6 +123,10 @@ contract is section 12 of `docs/design/2026-12-24-vein-contracts.md`; design 9.8
   app with its own `content_security_policy` must carry `TURBO_PROGRESS_BAR_STYLE_SOURCE` in
   `style-src`, or Turbo's bar is refused; its own inline `<style>` stays refused. Never add a
   `csp-nonce` meta or `'unsafe-inline'`.
+- The `img-src` look-up splits the policy on `;` only: a policy written as several
+  comma-separated policies, with `img-src` after a comma, is not seen as naming it, so
+  `EDITOR_IMG_SOURCE` is appended without the warning, and the browser may still refuse the
+  editor's preview under the other policy. Nothing is loosened by it.
 - The empty-hosts warning misses a production server bound to loopback behind a proxy on the same
   host, whose empty list is just as open: list the hosts in production.
 - **`trusted_proxies` is text, not a network check.** Blood's `http` gives the app no peer address,

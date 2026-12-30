@@ -105,7 +105,8 @@ the example's hand-changed `app/site.blood` included. What it adds:
   `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"`;
 - the embed route `POST /vein/richtext/embeds` in `app/site.blood` (its mount, `sql.Db,
   std.sys.Clock, vein.crypto.Keys,` in `Site.Live`'s needs, its one-line implementation), with its
-  reply and its 14 tests in `app/editor.blood` and `app/editor_tests.blood`;
+  reply and its 15 tests in `app/editor.blood` and `app/editor_tests.blood` (`EDITOR_TESTS_TEXT`
+  has held 15 since 4f12bf6; this record said 14 until Task 8b's fix round counted them);
 - `web.editor_images = true` at the end of `[default]` in `config/app.toml`, with two comment lines;
 - the setting `web.editor_images` in `main.blood`'s `Settings` (with its doc comment) and
   `editor_images: settings.editor_images,` in `web_config`.
@@ -190,7 +191,7 @@ Two things found on `examples/blog`, which the four steps above do not cover; an
   writes `let visit = signed_in_headers()?` (its helper in `app/app_tests.blood`, which signs in
   through the sign-in form and returns the `Cookie` and `X-CSRF-Token` lines) for `let visit =
   visit_headers()`, and `editor_upload_target(signed_in_headers()?, …)` in the CSRF test. After
-  it, all 14 passed.
+  it, all of the example's 15 passed (the same 15 tests the generator writes).
 - **Your own code that reads the form's text.** After step 5.3, `<singular>_text` gives the
   editor's form: each embed is `<action-text-attachment sgid="…" …></action-text-attachment>`,
   not `<vein-embed ref="…"></vein-embed>`, and so is what the form sends back. `vein.richtext.write`
