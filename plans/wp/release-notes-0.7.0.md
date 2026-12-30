@@ -154,10 +154,15 @@ New in 0.7.0:
   generated app in Chromium 159, Firefox 159 and WebKit 27.2, and all seven of its checks passed
   in all three. It found the editor drawing no table grid, strike-through, underline, quote bar or
   code styling, because the element lacked Lexxy's `lexxy-content` class; that was fixed before
-  the release (`rich_text_editor` writes the class, ruling L5-lexxy-content). Not run: Safari
+  the release (`rich_text_editor` writes the class, ruling L5-lexxy-content), and checks 1 to 3
+  were run again on the fixed build (a96b160) in all three browsers: the styles show, and the
+  class adds no policy report. Checks 4 to 7 ran on 3912e91; a class on the editor element does
+  not touch them. Not run: Safari
   itself, mobile browsers, a screen reader, a signed-in writer, a production build.
 - **Smaller ones**: the toolbar's paint-bucket button opens an empty panel (colours are turned
-  off; Lexxy 1.0.7 cannot hide the button); a stored code block keeps its language name, not its colours; a body a few bytes under
+  off; Lexxy 1.0.7 cannot hide the button); while an image uploads, its progress bar covers the
+  file's name and size (the refused `data:` placeholder leaves the box one line tall), only until
+  the upload ends; a stored code block keeps its language name, not its colours; a body a few bytes under
   4 MiB may be refused after the translation escapes it; `vein generate editor` decides an app has
   the editor by `assets/vendor/lexxy.js` alone (remove it and run again to write what is missing).
 

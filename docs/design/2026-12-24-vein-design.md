@@ -1357,7 +1357,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
   - **Built** in wave 5 (WP-50 to WP-55, WP-5-read) and released as 0.7.0. Its known limits are
     in `plans/wp/release-notes-0.7.0.md`. The release's browser pass (W5-14,
     `plans/wp/browser-checks-0.7.0.md`) ran a newly generated app's editor in Chromium 159,
-    Firefox 159 and WebKit 27.2: all seven checks passed in all three.
+    Firefox 159 and WebKit 27.2: all seven checks passed in all three (checks 1 to 3 again on
+    the fixed build a96b160; 4 to 7 on 3912e91, which a class on the editor element does not
+    touch).
 
 ### 9.15 `vein.testing`
 

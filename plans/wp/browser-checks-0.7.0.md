@@ -271,18 +271,121 @@ Chromium and WebKit also have `14-control-csp.png` and `14-control-nocsp.png`. F
 The scratch folder named above is outside the repository and is not kept with it; its paths are
 recorded as they were.
 
-## After the fix wave
+## Re-run after the fix wave (a96b160)
 
-The wave's fix wave (branch `w5/fixwave`, cut from 3912e91) acted on both findings:
+Ruling L5-lexxy-content adds `class="lexxy-content"` to the `<lexxy-editor>` written by
+`vein.view.rich_text_editor`. Checks 1, 2 and 3 were run again on a fresh app with the same drive.
+Checks 4 to 6 also ran inside it.
 
-- Finding 1 (ruling L5-lexxy-content): `vein.view.rich_text_editor` now writes
-  `class="lexxy-content"` on `<lexxy-editor>`, as Lexxy's Rails helper does
-  (`pkg/vein/view/editor_tests.blood` pins the element's line). This is the change the probe above
-  made in the page, which restored the content styles in all three browsers: the table grid,
-  strike-through, underline, the quote bar, the code block's background and token colours, and
-  figures placed `position: relative` so an upload's progress sits on its figure. The release
-  notes and the site no longer blame Lexxy's stylesheet. The whole pass was not run again on the
-  fixed build; how many policy reports the class adds is still not measured.
-- Finding 2 (ruling L5-paste-markdown): Lexxy's Markdown option stays on, since the typing
-  shortcuts depend on it; the rich-text page, the upgrading page's known limits and the release
-  notes now say that pasted plain text is read as Markdown and HTML.
+### Setup
+
+- `vein` was built from `w5/fixwave` at `a96b1600760e`
+  (`/Users/igbanam/projects/igbanam/vein.worktrees/fixwave`, left unchanged) with
+  `blood build --db $R/store veincli.main -o $R/bin/vein`. `vein about` printed `vein 0.7.0`.
+  `$R` is `$S/rerun/`, a new scratch folder.
+- App, with no hand edits: `vein new blog --vein-path <fixwave>`,
+  `vein generate scaffold Post title:str body:rich_text`, `vein db migrate` (5 migrations),
+  `vein build`, then `./blog serve --addr 127.0.0.1 --port 3962` (development).
+- `/posts/new` now holds `<lexxy-editor class="lexxy-content" name="post[body]" id="post_body" …>`.
+- The drive was `$S/pw/drive.js`, copied to `$R/pw/drive.js` with two additions in step 3, so
+  the steps and their order are unchanged:
+  - the computed content styles, read after both uploads and before the save;
+  - the position of the upload's `<progress>` against its figure.
+  
+  The copy takes one extra screenshot, `09b-before-save.png`.
+- The server was stopped with SIGINT (`stopped drain_ms=0`), with 0 `WARN` and 0 `ERROR` in
+  `$R/out/server.log`. No browser or server is left (`pgrep` shows none).
+  `~/.cache/blood/v1/ws` held 7 entries before and 7 after.
+
+### Check 1: loading `/posts/new` directly and by a Turbo visit
+
+Pass in Chromium, Firefox and WebKit, as in the first run:
+
+- 1 editor, 1 toolbar, 1 editable, `define` once per element, 1 Lexxy script;
+- the four stylesheets;
+- 0 policy reports and 0 console errors on both loads.
+
+WebKit's 2 `style-src-elem` reports are again its two screenshots. Screenshots:
+`$R/out/<browser>/01-direct-new.png` and `02-turbo-new.png`.
+
+### Check 2: the picker's arrow, light and dark
+
+Pass in Chromium, Firefox and WebKit. In both schemes:
+
+- the picker is shown with `js` selected;
+- its `background-image` is Vein's two gradients;
+- 0 `img-src data:` refusals.
+
+The arrow is visible in all six screenshots (`13-picker-light.png` and `13-picker-dark.png` for
+each browser). The picker now sits at the code block's right-hand edge (x ≈ 811 px, against
+182 px before). That is Lexxy's own placement (`inset-inline-end`), now that its content styles
+apply.
+
+### Check 3: the content styles while editing
+
+The content styles now show in Chromium, Firefox and WebKit, with identical values in all three.
+They were read in the new form after typing, the table and both uploads:
+
+| | First run (3912e91) | Re-run (a96b160) |
+|---|---|---|
+| `lexxy-editor` class | none | `lexxy-content` |
+| Strike-through (`text-decoration-line`) | `none` | `line-through` |
+| Underline | `none` | `underline` |
+| Table cell border | `0px none` | `1px solid` (grid lines; header cells shaded) |
+| Quote bar (`border-inline-start`) | `0px` | `4px solid` |
+| Code block | no background, no token colours | background `oklch(0.96 0 0)`, Prism token colours (5 colours, e.g. `rgb(215, 58, 73)` for `const`, `rgb(0, 92, 197)` for numbers) |
+| Attachment figure `position` | `static` | `relative` |
+| Upload `<progress>` (1/100, `PUT` held) | near the editor's top line | inside its own figure (e.g. Chromium: progress top 780, figure 760–805) |
+
+The rest of check 3 passes as before in all three browsers:
+
+- the formatting, the heading, the list and the quote are in the value;
+- 9 table cells, and `data-language="js"`;
+- the `blob:` preview is complete at 120×80, and the server image after it has `naturalWidth` 120;
+- the PDF card;
+- the save.
+
+Checks 4 to 6 also pass inside the drive: the show page, the edit page, a byte-identical stored
+body after saving unchanged, the `blob:` tab, and the header.
+
+Screenshots in `$R/out/<browser>/`:
+
+- `03-code-block.png`: code colours;
+- `04-table.png`: grid lines;
+- `05-during-upload.png`: the progress bar on its file;
+- `09b-before-save.png`: everything at once, with the image and the PDF card;
+- `11-edit.png`.
+
+### Policy reports compared with the first run
+
+The class adds **none**. Per step and kind:
+
+- Chromium: 190 against 190.
+- Firefox: 190 against 190.
+- WebKit: every `style-src-attr` and `img-src` count is identical (1,125 and 1).
+  `style-src-elem` is 17 against 16. The extra report falls in the PDF step, where the copy
+  takes the one extra screenshot (`09b`), and Playwright's caret-hiding `<style>` causes one
+  report per screenshot (first run, check 1).
+
+| Kind | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| `style-src-attr` | 189 → 189 | 189 → 189 | 1,125 → 1,125 |
+| `img-src data:` (the upload placeholder) | 1 → 1 | 1 → 1 | 1 → 1 |
+| `style-src-elem` (screenshots) | 0 → 0 | 0 → 0 | 16 → 17 (+1 screenshot) |
+| script blocked | 0 | 0 | 0 |
+
+### Findings of the re-run
+
+1. Finding 1 of the first run is fixed in all three browsers. While editing, the editor now
+   shows grid lines, strike-through, underline, the quote bar, code styling, and the upload's
+   progress bar on its own file. The docs' sentence "a table shows no grid lines in the editor
+   (Lexxy's stylesheet)" is now untrue and should go.
+2. This one is cosmetic and is not caused by the class alone. While an image uploads, its figure
+   holds only the refused `data:` placeholder, which has no size, so the figure is one line
+   high. Lexxy places the progress bar 2ch from the figure's top, so it now covers the file's
+   name and size (`05-during-upload.png` in each browser). It lasts only while the upload runs.
+   The known-limits text already says the placeholder "has no image".
+
+The fix wave's documents act on both: the grid-lines sentence was removed before this re-run,
+and finding 2 is in the release notes' and the rich-text page's known limits. Finding 2 of the
+first run (paste read as Markdown and HTML) is documented, not changed (ruling L5-paste-markdown).

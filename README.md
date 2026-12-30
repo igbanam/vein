@@ -89,7 +89,8 @@ with checksums, loaded only on a page whose form has one, and written into an ap
 upload through Vein's direct uploads and a third Vein-authored script, stored rich text keeps
 tables and code blocks, and an app with the editor adds `img-src 'self' blob:` to its policy. The
 editor of a newly generated app passed the release's browser pass in Chromium 159, Firefox 159
-and WebKit 27.2 (`plans/wp/browser-checks-0.7.0.md`); pasted plain text is read as Markdown and
+and WebKit 27.2 (`plans/wp/browser-checks-0.7.0.md`; its editing checks run again on the
+released code); pasted plain text is read as Markdown and
 HTML, and captions on embedded files are not kept yet.
 
 v0.6.0 (wave 4) added inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
