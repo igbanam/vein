@@ -30,6 +30,12 @@ socket routes are answered in the app's process root (`Site.Root`) and pumped by
   right after the last message it received, within the retention window and the topic's newest
   1,000 messages; otherwise it starts from now. Nothing is promised to a disconnected client
   beyond that, and a stream whose queue is full misses live frames.
+- **"Now" is the first tick after the stream opened** (a known limit): a stream opened without
+  `Last-Event-ID` starts at the topic's `PubSub.head` as `pump` reads it on its next tick, not
+  when its response head is written. A message stored in between (up to one tick, plus the first
+  `LISTEN` connect with `vein.cable.pg.PubSub`) never reaches that stream, so a broadcast published
+  just after a page rendered can miss it. Open the stream with `Last-Event-ID` at a head read
+  before, or reload the page.
 - Every frame carries its own message's cursor, so a client that drops anywhere in a batch resumes
   exactly there. `SseHub` writes every CR, LF and CRLF of a payload as a new `data:` line, so a
   payload cannot inject a field.
