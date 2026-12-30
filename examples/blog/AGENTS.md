@@ -62,7 +62,11 @@ This app lives in the Vein repository as its example, so a few things differ fro
   `vein views build` after changing a template.
 - `assets/vein/cable.js` and `assets/vein/upload.js` are copies of
   `pkg/vein/cable/js/vein_cable.js` and `pkg/vein/storage/js/vein_upload.js`; the repository's
-  checks compare them byte for byte. Change the package's script, then copy it.
+  checks compare them byte for byte. Change the package's script, then copy it. The rich-text
+  editor's files, which `vein generate editor` wrote, are copies too: `assets/vein/editor_upload.js`
+  of `pkg/vein/richtext/js/vein_editor_upload.js`, `assets/vein/editor.css` of
+  `pkg/vein/richtext/css/vein_editor.css`, and Lexxy under `assets/vendor/` of `vendor/lexxy/`;
+  copy them again when their source changes.
 - Who can write: anyone reads posts and stored files; only a signed-in reader gets the post
   forms, creates, updates or deletes a post, asks for an upload target or uploads
   (`Authentication.require()` in `app/controllers/posts.blood`, `upload_refusal` in

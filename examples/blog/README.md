@@ -28,8 +28,10 @@ in and what each of them may change.
 
 ## Rich text and comments by mail
 
-A post's body is rich text (`vein.richtext`): the form's markup is sanitised when it is stored,
-and the show page renders it; an empty or blank body is refused (422). A cover chosen in the form
+A post's body is rich text (`vein.richtext`), written in the form's editor (Lexxy, which `vein
+generate editor` added; images and files dropped into it upload straight to storage and are
+embedded where they were dropped): the form's markup is sanitised when it is stored, and the show
+page renders it; an empty or blank body is refused (422). A cover chosen in the form
 is embedded at the head of the body, so the body shows it as a figure and the cover frame shows
 its sized variants. A new cover takes the place of the embed at the very head of the body (the
 old cover, or a first embed you wrote there yourself, which is swapped too); embeds further on
