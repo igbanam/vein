@@ -89,7 +89,9 @@ with checksums, loaded only on a page whose form has one, and written into an ap
 upload through Vein's direct uploads and a third Vein-authored script, stored rich text keeps
 tables and code blocks, and an app with the editor adds `img-src 'self' blob:` to its policy. The
 editor was run in Chromium, Firefox and WebKit before it was built in, and the release's own
-browser pass is recorded with the release; captions on embedded files are not kept yet. v0.6.0 (wave 4) added inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
+browser pass is recorded with the release; captions on embedded files are not kept yet.
+
+v0.6.0 (wave 4) added inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
 (`vein.richtext`, the `rich_text` field); ran PostgreSQL apps on a real server (PostgreSQL 19 is
 recommended, 15 and newer are supported, and both were run for v0.6.0); added the nightly
 clean-up, with settings, and a documented retention and deletion path for every store that holds

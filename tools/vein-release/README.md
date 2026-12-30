@@ -13,8 +13,8 @@ blood run vein_release.main -- build --out DIR [--plan] [--verbose] [--keep]
 blood run vein_release.main -- linux --arch arm64|amd64 --out DIR [--plan] [--verbose] [--keep]
 ```
 
-Each writes `DIR/vein-<version>-<target>.tar.gz` (`vein`, `LICENSE`, the two vendored licences,
-`README.txt`) and rewrites `DIR/SHA256SUMS`. Exit codes: 0 when every step passed, 1 when one
+Each writes `DIR/vein-<version>-<target>.tar.gz` (`vein`, `LICENSE`, the two Hotwire licences,
+`LICENSE-lexxy` and `NOTICES-lexxy` from `vendor/lexxy/`, `README.txt`) and rewrites `DIR/SHA256SUMS`. Exit codes: 0 when every step passed, 1 when one
 failed or the run could not be prepared, 2 for a usage error.
 
 ## Guarantees

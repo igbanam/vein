@@ -78,7 +78,7 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   note and nothing written): `script_files(["lexxy", "vein_editor_upload"])` (Lexxy's script,
   four stylesheets, licence and notices under `assets/vendor/`, `assets/vein/editor.css` and
   `assets/vein/editor_upload.js`), `app/editor.blood` (the embed route's reply: 1 KiB body,
-  60 an hour per signed-in user else per client, 200/404/413/422/429/500) and its 14 tests, the
+  60 an hour per signed-in user else per client, 200/404/413/422/429/500) and its 15 tests, the
   pins `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"` at
   `# vein:pins`, the route at `// vein:mounts`, `// vein:site-needs` and `// vein:mount-impls`,
   `web.editor_images = true` before `[development]` in `config/app.toml`, and the setting in

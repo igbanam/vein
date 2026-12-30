@@ -1565,7 +1565,8 @@ host package the release tool writes, whose `main.blood` calls
 `veincli.run_stamped(std.os.args(), veincli.BuildStamp { commit: "<commit>", target: "<target>" })`
 instead of `veincli.run`; no source file of the repository is rewritten for a release. The tool
 builds from the committed HEAD of a clean tree, checks that the built `vein about` prints the
-stamp it gave, packs `vein`, `LICENSE`, the two vendored licences and `README.txt` into
+stamp it gave, packs `vein`, `LICENSE`, the two Hotwire licences, `LICENSE-lexxy` and
+`NOTICES-lexxy` (from wave 5: the binary embeds Lexxy; ruling L5-archive-notices) and `README.txt` into
 `vein-<version>-<target>.tar.gz`, runs the unpacked binary (`about`, `new`, `check`, `test`),
 and writes `SHA256SUMS` over the archives of that one release: an output folder holds a
 `release-record.txt` naming its version and commit, and a run for another is refused.

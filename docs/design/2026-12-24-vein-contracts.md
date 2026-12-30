@@ -3042,8 +3042,8 @@ DirectUpload`). **Budget:** `vein_cable.js` at most 8 KiB, `vein_upload.js` and
 - `Checksum`: each existing script's line in its folder's `SHA256SUMS`.
 - `ScriptOwner` (PF-5): the per-file owners of `pkg/vein/gen/generators/scripts/` in
   `plans/wp_map.yml` (`files.blood`, `hotwire.blood` WP-30; `vein_upload.blood` WP-31;
-  `vein_cable.blood` WP-34; `lexxy.blood` WP-50; `vein_editor_upload.blood` WP-53).
-  `vein_editor_css.blood` (WP-50's, ruling L5-editor-css) is not listed in the map yet.
+  `vein_cable.blood` WP-34; `lexxy.blood` and `vein_editor_css.blood` WP-50;
+  `vein_editor_upload.blood` WP-53).
 - `ForeignNamespace` (Task 20, owner decision F4): in every `.blood` file under `pkg/` (tests
   included, manifests not), a `namespace` line or a qualified item name (`layer`, `fn`, `struct`,
   `enum`, `service`, `const`, `trait`, `bundle`, `type`) that is not the nearest manifest's package
@@ -3529,7 +3529,7 @@ existing callers are unchanged; the `vein` tool passes what it reads (whether
 - files: `script_files(["lexxy", "vein_editor_upload"])` (`assets/vendor/lexxy.js`, the four
   `assets/vendor/lexxy*.css`, `assets/vendor/LICENSE-lexxy`, `assets/vendor/NOTICES-lexxy`,
   `assets/vein/editor.css`, `assets/vein/editor_upload.js`), and `app/editor.blood` (the route's
-  reply, `editor_embed_reply`) with its 14 tests in `app/editor_tests.blood`, which replay the
+  reply, `editor_embed_reply`) with its 15 tests in `app/editor_tests.blood`, which replay the
   upload script's requests through `vein.testing` (ruling L5-transcript);
 - `vein.richtext` in `package.blood` when it is missing;
 - edits, each `optional` with a `skip` line naming the text to add in an app without its anchor:
