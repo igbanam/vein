@@ -322,7 +322,12 @@ and the code beside it. To add one:
 
 ## Status words and copy rules
 
-The site uses five status words, the same as the parity map in design section 12:
+The site uses five status words. The site's parity map (`PARITY` in
+`site/assets/data/progress.js`) takes its rows from the parity map in design section 12, which
+marks each row by its delivery wave (1 to 5), X (an extension point) or N (a non-goal); the
+site's map adds a status word and a note per row, and may name more waves than the design's
+row where later waves added to it (the Tooling row). Built, Later and Not planned are the site's
+words for a delivered row, X and N:
 
 | Word | Means |
 |---|---|
@@ -347,8 +352,10 @@ When you write for the site:
   covers more than was tried, split it or say in its note what has never been tried;
 - say what is built but not proven where a reader would rely on it (in v0.7.0: S3 against MinIO
   only, no real `kamal setup`, x86-64 Linux under emulation only, SMTP's TLS never run,
-  unaudited cryptography, the editor's paste never tried and its released build in a browser
-  only once the release's browser pass is recorded; and the limits that were found, such as a
+  unaudited cryptography, the editor's paste from Word or another site never tried, and its
+  released build run in Chromium 159, Firefox 159 and WebKit 27.2 only, by the release's browser
+  pass (`plans/wp/browser-checks-0.7.0.md`; Safari proper, mobile browsers and a screen reader
+  never); and the limits that were found, such as a
   hung PostgreSQL server stalling every process that queries it);
 - make no promise of production readiness. Vein and Blood are experimental and the site says so
   near the top and in full in the `experimental` section;

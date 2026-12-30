@@ -1610,14 +1610,23 @@ line:
    `vein/editor.css` redraws the code-language picker's arrow without a `data:` image);
 2. `<script type="module" src="P"></script>` for `vendor/lexxy.js`: a same-origin file, so
    `script-src 'self'` admits it with no nonce, and no inline script is written;
-3. `<lexxy-editor name="N" id="I" value="V" data-direct-upload-url="U" data-blob-url-template=":signed_id" remote-images="false" highlight='{"buttons":{"color":[],"background-color":[]}}' headings='["h2","h3","h4"]'></lexxy-editor>`.
+3. `<lexxy-editor class="lexxy-content" name="N" id="I" value="V" data-direct-upload-url="U" data-blob-url-template=":signed_id" remote-images="false" highlight='{"buttons":{"color":[],"background-color":[]}}' headings='["h2","h3","h4"]'></lexxy-editor>`.
 
-`N`, `I`, `V` and `U` are escaped attribute values. `U` is written only when it is a path on this
+The class `lexxy-content` is the one every rule of `lexxy-content.css` is scoped to
+(`:where(.lexxy-content)`), and Lexxy's own Rails helper writes it on the element: without it the
+editor draws no table grid, no strike-through or underline, no quote bar and no code styling, and
+an upload's progress bar is not placed on its figure (the release's browser pass,
+`plans/wp/browser-checks-0.7.0.md`; ruling L5-lexxy-content). It is on the editor element only and
+is never stored. `N`, `I`, `V` and `U` are escaped attribute values. `U` is written only when it is a path on this
 site: it starts with `/`, its second byte is neither `/` nor `\`, it holds no control byte (C0 or
 DEL) and no space, and `vein.html.is_safe_url` accepts it (ruling L5-upload-url). Otherwise the
 element has `attachments="false"` in place of `data-direct-upload-url` (Lexxy then offers no
 upload, so nothing is posted), and the line before it is `<!-- missing asset:
-data-direct-upload-url -->`. The lines are joined by a newline, with none after the element. Each
+data-direct-upload-url -->`. That guard is for a refused path, and only a hand-written call reaches
+it (the generators always pass `DIRECT_UPLOADS_PATH`). An editor written with a refused upload URL
+has no uploads; whether Lexxy 1.0.7 keeps the stored embeds of its `value` on import with
+`attachments="false"` is untested, and if it drops them a save from that editor drops those embeds.
+A field whose text holds embeds must be given a good path (ruling L5-refused-url-embeds). The lines are joined by a newline, with none after the element. Each
 `P` is the manifest's path for the
 logical name and passes `vein.html.is_safe_url` (a name the manifest lacks, or a path the check
 refuses, writes the `<!-- missing asset: NAME -->` comment in that tag's place, as
@@ -3816,11 +3825,10 @@ above) and `Ci`; `NewArgs` gains `offline: bool = false`. As built:
 | `app/mailboxes.blood` | `// vein:mailbox-arms` | mailbox (W4-17; Task 5): one arm per mailbox in `route_mail`, above the final `fail .Unrouted`. The file is written by the first `generate mailbox`, not by `vein new` |
 | `main.blood` | `// vein:roots` | mailbox (W4-17, L-relay-root): a process root that wraps `Site.Root` (`MailRelay(web)`), last in `serve_site`'s provide, after the root it wraps. Written by `vein new` from 0.6.0 (full apps); optional, a `skip` line in an older app |
 | `config/recurring.toml` | `# vein:recurring` | mailbox (L-recurring-anchor): the nightly `mailbox_sweep` task (`30 3 * * *`); authentication in an `--api` app (WP-43a-wire): the nightly `session_trim` task (`15 4 * * *`). The file's last line from 0.6.0, in full and `--api` apps (a full app's file also holds `storage_sweep`, `0 4 * * *`, above it); optional, a `skip` line in an older app |
-
-| `config/importmap.toml` | `# vein:pins` | the editor (wave 5, W5-11; Task 7): an app's first `rich_text` field in a full app, or `vein generate editor`, adds `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"`; optional, a `skip` line naming the two lines in an app without the anchor |
+| `config/importmap.toml` | `# vein:pins` | the editor (wave 5, W5-11; WP-55): an app's first `rich_text` field in a full app, or `vein generate editor`, adds `"lexxy" = "vendor/lexxy.js"` and `"@rails/activestorage" = "vein/editor_upload.js"`; optional, a `skip` line naming the two lines in an app without the anchor |
 | `app/site.blood` | `// vein:mounts`, `// vein:site-needs`, `// vein:mount-impls` | the editor (W5-11): the embed route `POST /vein/richtext/embeds` (`vein.richtext.EMBEDS_PATH`) inside `Site.Web`, its service in `Site.Live`'s `needs` and its implementation; optional, as above |
-| `config/app.toml` | the default section (no anchor comment; Task 7 fixes the place) | the editor (W5-11): `web.editor_images = true`; optional, as above |
-| `main.blood` | `web_config` (Task 7 fixes the anchor; W5-15) | the editor: `web.editor_images` read in `Settings` and passed into `vein.web.Config`; optional, as above |
+| `config/app.toml` | the line `[development]` (no anchor comment): the setting goes before it, so at the end of the `[default]` section | the editor (W5-11): `web.editor_images = true` with its two comment lines; optional, as above |
+| `main.blood` | the doc comment of `web.drain_ms` in `Settings` (`/// How long a stopping server finishes the requests in flight, in milliseconds: 0 is no wait,`), and the line `drain: drain_time(settings.drain_ms),` in `web_config` (no anchor comments; ruling L-editor-anchors, W5-15) | the editor: the `Settings` field `editor_images` (`@config.Config(key: "web.editor_images")`, default `false`) before the first, and `editor_images: settings.editor_images,` before the second, so `vein.web.Config` gets the setting; each inserted once, at the anchor's indentation, so a new app (which has both) is unchanged; optional, as above |
 
 The 0.6.0 anchors are optional: an app made before 0.6.0 has none, so `generate mailbox` and
 `generate authentication` (`--api`) write what they can and print one `skip` line each with the
@@ -4457,7 +4465,8 @@ Until wave 5 there was no editor: markup arrives from a form field or an API. Fr
 decisions E1 to E10, design 14's O4 closed; rulings W5-6, W5-7, W5-11, W5-12 and W5-15) a
 generated full app edits a `rich_text` field in Lexxy, vendored, and this package translates
 between Lexxy's `<action-text-attachment>` and the stored `<vein-embed ref>` both ways (WP-51;
-the editor's four items are declared in `editor.blood`, three pending, and `EMBEDS_PATH` real).
+the editor's four items, `from_editor`, `to_editor`, `embed_answer` and `EMBEDS_PATH`, are built
+in `editor.blood`, none pending).
 
 ```blood
 namespace vein.richtext

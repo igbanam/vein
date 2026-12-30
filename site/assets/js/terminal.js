@@ -6,7 +6,7 @@
 
 /** A first run of v0.7.0: a new app, a scaffold whose body is rich text (with its editor),
  *  sign-in, the database, the tests and the dev loop. Every line is what `vein` 0.7.0 printed in
- *  a scratch app on 2026-12-30 (built from the wave-5 trunk at 985f0f8, Vein read by
+ *  a scratch app on 2026-12-30 (built from the wave-5 trunk at 985f0f8, the merge of its Task 8a, Vein read by
  *  `--vein-path`, so each command also printed a `Setting BLOOD_PKG_ALLOW_LOCAL=1` line, left
  *  out); the output is shortened, and a line that starts with `…` says what was left out
  *  (the counts are real). Keep it in step with the static transcript in index.html, and run the

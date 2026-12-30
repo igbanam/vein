@@ -1,7 +1,7 @@
 # Vendored Lexxy build
 
-Update only by an owner-approved change (design D3, D10; ruling W5-3). Checksums are in
-`SHA256SUMS`.
+Update only by an owner-approved change (design D3, D10; ruling W5-3). Checksums of the files
+it names are in `SHA256SUMS` (this README, being prose, is not among them).
 
 ## Source
 - Gem: `lexxy` 1.0.7 (newest release on rubygems.org on 2026-12-30; created 2026-12-29T22:21:44Z)

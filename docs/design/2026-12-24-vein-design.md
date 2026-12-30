@@ -150,7 +150,7 @@ Anything not on this list is a decision point: stop and ask the owner.
 |---|---|
 | Blood standard library | all of `std` |
 | First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
-| Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256; Lexxy <version>, MIT, vendored from the `lexxy` gem's bundled build, with the notices of the libraries bundled in it (owner, 2026-12-30; E1, E2, E7; ruling W5-2; `vendor/lexxy/`; the version is the newest `lexxy` gem release when WP-50 starts, 1.0.7 at the wave's opening, shown to the owner with its checksums before it is committed, W5-3) |
+| Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256; Lexxy 1.0.7, MIT, vendored from the `lexxy` gem's bundled build, with the notices of the libraries bundled in it (owner, 2026-12-30; E1, E2, E7; ruling W5-2; `vendor/lexxy/`; the owner approved 1.0.7, the newest `lexxy` gem release, with its checksums on 2026-12-30, before it was committed, W5-3) |
 | Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26), `vein_editor_upload.js` (owner, 2026-12-30; E3, W5-2): `pkg/vein/cable/js/vein_cable.js`, `pkg/vein/storage/js/vein_upload.js` and `pkg/vein/richtext/js/vein_editor_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27, W5-5; contracts 20, "Vein-authored scripts") |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
 | Generated text | Dockerfile, Kamal `deploy.yml`, CI config |
@@ -1355,7 +1355,9 @@ validation errors in a form matches on `Invalid` itself before the bridge sees i
     pins, the embed route, the setting); `vein generate editor` installs it into an app made
     before 0.7.0, whose forms are swapped by hand (upgrade notes). API apps are unchanged.
   - **Built** in wave 5 (WP-50 to WP-55, WP-5-read) and released as 0.7.0. Its known limits are
-    in `plans/wp/release-notes-0.7.0.md`; the release's browser pass (W5-14) is the exit's.
+    in `plans/wp/release-notes-0.7.0.md`. The release's browser pass (W5-14,
+    `plans/wp/browser-checks-0.7.0.md`) ran a newly generated app's editor in Chromium 159,
+    Firefox 159 and WebKit 27.2: all seven checks passed in all three.
 
 ### 9.15 `vein.testing`
 
@@ -1969,7 +1971,7 @@ Status: **1** to **5** is the delivery wave, **X** an extension point for a late
 | | Client library | 3 | `vein_cable.js`, Vein's own client and protocol (owner, 2026-12-26; W3-22, W3-28) |
 | Action Mailbox | Inbound mail, relay ingress | 4 | `vein.mailbox` |
 | | Provider webhooks | X | Later packages |
-| Action Text | Rich content model, sanitising, attachments | 4 | `vein.richtext` |
+| Action Text | Rich content model, sanitising, attachments | 4, 5 | `vein.richtext`; the `rich_text` field kind in wave 4, tables and code blocks kept from wave 5; captions on embedded files are not kept |
 | | Editor | 5 | Lexxy, vendored; `vein.view.rich_text_editor`, `vein_editor_upload.js` (owner, 2026-12-30; E1 to E10, W5-2) |
 | Testing | Unit, request and integration tests | 2 | Blood tests, `vein.testing` |
 | | Fixtures | 2 | Typed functions |
