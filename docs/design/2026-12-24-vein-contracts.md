@@ -636,16 +636,20 @@ pub fn sanitize_embeds(markup: str, policy: Policy, tag: str, attr: str, embeds:
 /// Decoded text with one `\n` between block elements; `""` when the markup is refused.
 pub fn plain_text(markup: str) -> str
 
-// Wave 5 (ruling W5-9; `retag.blood`; built by WP-51, security-reviewed)
-/// Every element named `from_tag` with a non-empty `from_attr` becomes `<to_tag to_attr="v"></to_tag>`
-/// (children dropped); one without it is removed with its children; the rest is written as parsed.
-pub fn retag(markup: str, from_tag: str, from_attr: str, to_tag: str, to_attr: str) -> str fails { Error }
+// Wave 5 (rulings W5-9 and L5-lint; `retag.blood`; built by WP-51, security-reviewed)
+pub struct Retag { pub from_tag: str, pub from_attr: str, pub to_tag: str, pub to_attr: str }
+/// Every element named `rule.from_tag` with a non-empty `rule.from_attr` becomes
+/// `<to_tag to_attr="v"></to_tag>` (children dropped); one without it is removed with its
+/// children; the rest is written as parsed.
+pub fn retag(markup: str, rule: Retag) -> str fails { Error }
 ```
 
 `retag` (wave 5, ruling W5-9) exists so that `vein.richtext.from_editor` (section 29) can turn the
 editor's `<action-text-attachment sgid>` into `<vein-embed ref>` with `vein.dom`'s own parser:
-renaming by splitting strings would be a second, weaker parser. `retag(markup, from_tag,
-from_attr, to_tag, to_attr)` parses `markup` with `parse_fragment` under the default `Limits` and
+renaming by splitting strings would be a second, weaker parser. The four names travel in a
+`Retag` so that every call site names each string (the lead's ruling L5-lint: four or five `str`
+parameters in a row draw lint's `swappable_str_params` advice, and an allowance would hide it
+everywhere). `retag(markup, Retag { from_tag, from_attr, to_tag, to_attr })` parses `markup` with `parse_fragment` under the default `Limits` and
 fails with its `Error` when that refuses it. Each element named `from_tag` whose `from_attr` is
 present and not empty is written as `<to_tag to_attr="v"></to_tag>`, `v` being that value
 (written escaped), and its children and other attributes are not written; one with the attribute
@@ -1579,14 +1583,15 @@ pub fn markdown(text: str) -> html.Html
 pub fn cached(key: str, ttl: std.time.Duration, body: () -> html.Html from { body } fails E) -> html.Html
     needs { vein.cache.Store } fails E
 
-// Wave 5 (rulings W5-8 and W5-15; `editor.blood`; built by WP-54)
+// Wave 5 (rulings W5-8, W5-15 and L5-lint; `editor.blood`; built by WP-54)
+pub struct EditorField { pub name: str, pub id: str, pub value: str, pub upload_url: str }
 /// The rich-text editor for one form field and the files it loads (below).
-pub fn rich_text_editor(name: str, id: str, value: str, upload_url: str) -> html.Html needs { vein.assets.Manifest }
+pub fn rich_text_editor(field: EditorField) -> html.Html needs { vein.assets.Manifest }
 ```
 
-**The editor helper (wave 5; owner decision E6, rulings W5-8 and W5-15).** A form with a
-`rich_text` field writes `rich_text_editor(name, id, value, upload_url)` in place of a
-`<textarea>`: `value` is the stored body in the editor's form (`vein.richtext.to_editor`, section
+**The editor helper (wave 5; owner decision E6, rulings W5-8, W5-15 and L5-lint).** A form with a
+`rich_text` field writes `rich_text_editor(EditorField { name, id, value, upload_url })` in place
+of a `<textarea>` (a struct, so the call site names each string; L5-lint): `value` is the stored body in the editor's form (`vein.richtext.to_editor`, section
 29), `upload_url` the direct-upload path (`vein.storage.DIRECT_UPLOADS_PATH`). It writes, one per
 line:
 
@@ -3065,15 +3070,19 @@ script and `vendor/lexxy/SHA256SUMS`; `JsStyle` holds the third script to 6,144 
 has its lists (the upload protocol's keys, equal to `vein_upload.js`'s, a test holds them equal;
 the delegate names; the blob keys); `ScriptOwner` rows for `lexxy.blood` (WP-50) and
 `vein_editor_upload.blood` (WP-53); a conformance test that the vendored `lexxy.js` still holds
-`import('@rails/activestorage')`, `new DirectUpload(`, `.create(`,
-`directUploadWillCreateBlobWithXHR`, `directUploadWillStoreFileWithXHR`, and reads
-`attachable_sgid`, `signed_id`, `filename`, `content_type`, `byte_size` and `previewable`; that the
-stand-in defines them; that its embeds path equals `vein.richtext.EMBEDS_PATH`; and that every
-embedded copy equals its source. A Lexxy upgrade that moves the surface fails the gates. The
-minified build spells two of these differently (spike, "Imports in `lexxy.min.js`"): it holds
-`import("@rails/activestorage")` with double quotes and constructs the imported class under a
-minified name, `new e(this.file,this.uploadUrl,this)`; WP-53 holds the texts the vendored file
-really has and names each in its note (ruling W5T1-surface).
+the texts the minified file really has (the lead's ruling L5-surface, accepting W5T1-surface;
+spike, "Imports in `lexxy.min.js`"): the dynamic import `import("@rails/activestorage")` as it
+appears (double quotes), `.create(`, `directUploadWillCreateBlobWithXHR`,
+`directUploadWillStoreFileWithXHR`, and the blob keys it reads, `attachable_sgid`, `signed_id`,
+`filename`, `content_type`, `byte_size` and `previewable`; that the stand-in defines `class
+DirectUpload`, `create(`, both delegate names and those keys; that its embeds path equals
+`vein.richtext.EMBEDS_PATH`; and that every embedded copy equals its source. The constructor call
+is minified (`new e(this.file,this.uploadUrl,this)` in 1.0.7: the imported class under a one-letter
+name), so `new DirectUpload(` is not in the vendored file and is not held there; WP-53 records the
+exact texts it holds in its note. A Lexxy upgrade that moves the held surface fails the gates. The
+replay of the stand-in's request sequence (direct upload, then `POST EMBEDS_PATH`) is a test
+against a generated app through `vein.testing` (WP-55; the lead's ruling L5-transcript):
+`vein.richtext` gains no test dependency.
 
 Fixtures for these rules are in-memory strings in the test source, never `.js` files (PF-24).
 Behaviour is tested without a browser (W3-30, owner Q5 (a)): the protocol is data in
@@ -3513,9 +3522,9 @@ The route (W5-11): `POST vein.richtext.EMBEDS_PATH`, inside `Site.Web` (so the p
 check and the session apply), a JSON body `{"signed_id": S}` of at most 1 KiB, answered 200 with
 `vein.richtext.embed_answer(S)`'s JSON (`application/json`), 404 for `NotFound`, 413 for a larger
 body, 422 for a body that is not that JSON; another method is not routed. Nothing signed is
-logged. The form's `rich_text` field writes `vein.view.rich_text_editor(name, id, value,
-vein.storage.DIRECT_UPLOADS_PATH)` in place of the `<textarea>`; `new` passes `""` and `edit`
-passes `vein.richtext.to_editor(content)`; `create` and `update` are unchanged (`write` applies
+logged. The form's `rich_text` field writes `vein.view.rich_text_editor(vein.view.EditorField {
+name, id, value, upload_url: vein.storage.DIRECT_UPLOADS_PATH })` in place of the `<textarea>`;
+`new` passes `value: ""` and `edit` passes `value: vein.richtext.to_editor(content)`; `create` and `update` are unchanged (`write` applies
 `from_editor` itself, section 29). An `--api` app is unchanged: no editor, no files, no route.
 
 `editor(app, api_only, editor)` is `vein generate editor`: the editor's plan alone, for an app made
@@ -4581,8 +4590,9 @@ body with one line break between block elements (`vein.dom.plain_text`) and `[F]
 security-reviewed).** Three functions and a constant translate between Lexxy and the stored form
 and answer the embed route an app mounts (contracts 22, "The editor in an app"):
 
-- `from_editor(markup)` is `vein.dom.retag(markup, "action-text-attachment", "sgid", "vein-embed",
-  "ref")` (section 7): an attachment with an `sgid` becomes `<vein-embed ref="sgid"></vein-embed>`
+- `from_editor(markup)` is `vein.dom.retag(markup, vein.dom.Retag { from_tag:
+  "action-text-attachment", from_attr: "sgid", to_tag: "vein-embed", to_attr: "ref" })`
+  (section 7; ruling L5-lint): an attachment with an `sgid` becomes `<vein-embed ref="sgid"></vein-embed>`
   and every other attribute of it (`url`, `alt`, `caption`, `content-type`, `filename`,
   `filesize`, `presentation`) is dropped, because the blob's row is the truth; an attachment with
   no `sgid` (none arrives under the editor's configuration; a hand-made post can send one) is

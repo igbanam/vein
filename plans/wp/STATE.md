@@ -100,7 +100,7 @@ Now (2026-12-30): wave 5, on trunk `wave-5` (section 2): Task 0 (the spike) is d
     12. A generated app's Dockerfile built unchanged, so that Vein is fetched from its tag inside the image.
     13. The Pages deploy (`gh run list --workflow pages.yml`) and the live install, status, changelog and rich-text pages fetched with a query string.
     14. Remove the wave's worktrees and branches (`wave-5`, `verify`).
-    Why this order: item 19's (L-release-order-2). Before the go-ahead the lead also names what the browser pass (W5-14) did not cover and whether `swappable_str_params` stays allowed (W5T1-lint-str).
+    Why this order: item 19's (L-release-order-2). Before the go-ahead the lead also names what the browser pass (W5-14) did not cover.
 
 ## 7. Open items carried into later waves
 

@@ -7,7 +7,7 @@ Task 7 of wave 5 (`docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`; its
 1. `AGENTS.md` and `plans/wp/briefs/COMMON.md` ("Wave 5 conventions"; "Wave 4 conventions" for optional edits and `skip` lines).
 2. This brief.
 3. Your row in `plans/STATUS.md`: WP-55.
-4. `plans/wp/ledger.md`, "Wave 5 (lead)": E9, W5-4, W5-5 (the pins), W5-8, W5-10, W5-11, W5-15; Task 1's rulings W5T1-route, W5T1-anchors, W5T1-param-editor. The entries and notes of Tasks 2 to 6 (`plans/wp/WP-50.md` to `WP-54.md`). "Wave 4 (lead)": W4-25, L-first-only, L-richtext-api (the `rich_text` field kind as built), L-relay-root and L-recurring-anchor (optional anchors in 0.6.0 apps).
+4. `plans/wp/ledger.md`, "Wave 5 (lead)": E9, W5-4, W5-5 (the pins), W5-8, W5-10, W5-11, W5-15; Task 1's rulings W5T1-route, W5T1-anchors, W5T1-param-editor; the lead's L5-lint and L5-transcript. The entries and notes of Tasks 2 to 6 (`plans/wp/WP-50.md` to `WP-54.md`). "Wave 4 (lead)": W4-25, L-first-only, L-richtext-api (the `rich_text` field kind as built), L-relay-root and L-recurring-anchor (optional anchors in 0.6.0 apps).
 5. `plans/wp/WP-5-spike.md`: setup (the embed route the spike mounted in `Site.Web`; the form swap; the policy line in `web_config`), extra finding 2 (`web.content_security_policy` is not a setting in 0.6.0).
 6. `docs/design/2026-12-24-vein-contracts.md`: 22 (**"The editor in an app"**, the `rich_text` field kind), 23 (the editor's rows), 29 ("The editor", "In an app"), 12 ("The editor's images"), 13 ("The editor helper"), 19 (`Files`' mount in `app/site.blood`).
 7. `docs/design/2026-12-24-vein-design.md`: 9.14, 9.16 (`vein generate editor`).
@@ -19,7 +19,7 @@ Task 7 of wave 5 (`docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`; its
 
 **Interfaces:** Consumes Tasks 2 to 6. Produces `pub fn vein.gen.editor(app: str, api_only: bool, editor: EditorFiles) -> Plan fails { Error }` and the `EditorFiles` argument on `model`, `resource`, `scaffold` (default `.Present`, so existing callers are unchanged).
 
-- **Step 1:** tests: "the first rich_text field in a full app installs the editor files, pins, route and setting"; "a second one installs nothing more"; "an `--api` app installs no editor"; "`vein generate editor` on an app without anchors prints a skip line per anchor"; "on an app that has the editor it writes nothing"; "the form writes `rich_text_editor` for the field"; "`edit` fills it from `to_editor`"; "the route answers 200, 404, 422 and refuses a body over 1 KiB" (scratch app through `vein.testing`); "a post without the CSRF token is refused" (Review Focus 2).
+- **Step 1:** tests: "the first rich_text field in a full app installs the editor files, pins, route and setting"; "a second one installs nothing more"; "an `--api` app installs no editor"; "`vein generate editor` on an app without anchors prints a skip line per anchor"; "on an app that has the editor it writes nothing"; "the form writes `rich_text_editor` for the field"; "`edit` fills it from `to_editor`"; "the route answers 200, 404, 422 and refuses a body over 1 KiB" (scratch app through `vein.testing`); "a post without the CSRF token is refused" (Review Focus 2). And, moved here from Task 5 by the lead's ruling L5-transcript: "the editor's upload sequence is answered end to end": the stand-in's exact request sequence (as Task 5 recorded it in `pkg/vein/richtext/js/README.md` and `plans/wp/WP-53.md`: the direct-upload request with the four keys and `X-CSRF-Token`, the bytes to the disk target, then `POST /vein/richtext/embeds` with `{"signed_id": S}`) replayed against a generated app through `vein.testing`, ending in `{"ref":…,"url":…}` whose `ref` a later save keeps as a `<vein-embed>`.
 - **Step 2:** implement W5-11; `apps/vein` reads `EditorFiles` and adds `generate editor`.
 - **Step 3 (Review Focus 5):** a scratch app made by the released `v0.6.0` tool with a `rich_text` field: `vein generate editor`, the hand swap from the notes, `vein ci` passes. Gates 1 to 7. Commit.
 
@@ -27,7 +27,7 @@ Task 7 of wave 5 (`docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`; its
 
 - `pkg/vein/gen/generators/editor.blood`: `@derive(Copy, Eq, Show) pub enum EditorFiles { Absent, Present }` (real) and `pub fn editor(app: str, api_only: bool, editor: EditorFiles) -> Plan fails { Error }`, pending (`// pending: WP-55`). Both named in `pkg/vein/gen/contract_tests.blood`.
 - `model`, `resource` and `scaffold` do not have the `EditorFiles` argument yet: adding it (last, default `.Present`, its name yours) is yours.
-- From the other tasks: `vein.gen.script_files(["lexxy", "vein_editor_upload"])` (Tasks 2, 5); `vein.view.rich_text_editor` (Task 6); `vein.richtext.from_editor`, `to_editor`, `embed_answer`, `EMBEDS_PATH` (Task 3; `write` applies `from_editor` itself, so `create` and `update` need no change for it); `vein.web.Config.editor_images` honoured (Task 4).
+- From the other tasks: `vein.gen.script_files(["lexxy", "vein_editor_upload"])` (Tasks 2, 5); `vein.view.rich_text_editor(field: vein.view.EditorField)` (Task 6; the struct is the lead's ruling L5-lint, so the generated form writes `vein.view.rich_text_editor(vein.view.EditorField { name: …, id: …, value: …, upload_url: vein.storage.DIRECT_UPLOADS_PATH })`); `vein.richtext.from_editor`, `to_editor`, `embed_answer`, `EMBEDS_PATH` (Task 3; `write` applies `from_editor` itself, so `create` and `update` need no change for it); `vein.web.Config.editor_images` honoured (Task 4).
 
 ## Rulings that bind this task (quoted)
 
@@ -36,6 +36,7 @@ Task 7 of wave 5 (`docs/superpowers/plans/2026-12-30-vein-wave-5-editor.md`; its
 - **W5T1-route** (Task 1): a body over 1 KiB answers 413; no other method is routed (Review Focus 2: a `GET` gets what the pipeline gives an unrouted method).
 - **W5T1-anchors** (Task 1): you fix the place of `web.editor_images = true` in `config/app.toml` and the anchor of the `web_config` edit in `main.blood`; contracts 23 gets the rows at your merge (put them under "Contract text for the lead").
 - **W5T1-param-editor** (Task 1): `editor`'s third parameter is named `editor`; rename it if the body needs to call the function (a spelling, not a seam change).
+- **L5-transcript** (the lead): the replay of the editor's upload script's request sequence is yours, as a test against a generated app through `vein.testing`; `vein.richtext` gains no test dependency.
 - **E9**: an app with no `rich_text` field carries none of it; for an app made by 0.6.0, the command plus upgrade notes showing the one-line swap of each field's `<textarea>` for the editor in the app's own form (forms are the app's code; Vein does not rewrite them). `examples/blog` is moved by hand by the lead (Task 8), not by you.
 
 ## Named risks you pin (Review Focus 2 and 5)
