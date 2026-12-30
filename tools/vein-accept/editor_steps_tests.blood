@@ -1,0 +1,219 @@
+namespace vein_accept
+
+// The rich-text editor's steps (wave 5, Task 8a): the editor's parts in an app's files, the
+// policy probes, and the pure parts of the embed check.
+
+/// Every file of `EDITOR_FILES`.
+priv fn all_editor_files() -> Vec<str> {
+    [f.clone() for f in EDITOR_FILES]
+}
+
+/// The texts of the files `EDITOR_LINES` names, each holding its lines (`with`) or holding none.
+priv fn editor_texts(with: bool) -> Vec<(str, str)> {
+    if !with {
+        return [("config/importmap.toml", "[imports]\n# vein:pins\n"), ("app/site.blood", "// vein:mounts\n"), ("config/app.toml", "[default]\n")]
+    }
+    [
+        ("config/importmap.toml", "[imports]\n\"lexxy\" = \"vendor/lexxy.js\"\n\"@rails/activestorage\" = \"vein/editor_upload.js\"\n# vein:pins\n"),
+        ("app/site.blood", "    @http.post(path: \"/vein/richtext/embeds\")\n// vein:mounts\n"),
+        ("config/app.toml", "[default]\nweb.editor_images = true\n"),
+    ]
+}
+
+// The editor's parts in the files
+
+test "an app with every editor file and line has its editor" {
+    assert editor_problems(true, all_editor_files(), editor_texts(true)) == []
+}
+
+test "an app with none of the editor's files or lines has no editor" {
+    assert editor_problems(false, [], editor_texts(false)) == []
+}
+
+test "an editor app missing Lexxy's script is named" {
+    let found: Vec<str> = [f.clone() for f in EDITOR_FILES if f != "assets/vendor/lexxy.js"]
+    assert editor_problems(true, found, editor_texts(true)) == ["assets/vendor/lexxy.js is missing"]
+}
+
+test "an editor app missing a pin is named" {
+    let texts = editor_texts(true)
+    texts.push(("config/importmap.toml", "[imports]\n\"lexxy\" = \"vendor/lexxy.js\"\n"))
+    assert editor_problems(true, all_editor_files(), texts) == ["config/importmap.toml lacks `\"@rails/activestorage\" = \"vein/editor_upload.js\"`"]
+}
+
+test "an app without rich text that has the embed route is named" {
+    let texts = editor_texts(false)
+    texts.push(("app/site.blood", "@http.post(path: \"/vein/richtext/embeds\")\n"))
+    assert editor_problems(false, [], texts) == ["app/site.blood holds `@http.post(path: \"/vein/richtext/embeds\")`"]
+}
+
+test "an app without rich text that has Lexxy's files is named" {
+    assert editor_problems(false, ["assets/vein/editor_upload.js"], editor_texts(false)) == ["assets/vein/editor_upload.js is there"]
+}
+
+test "an app without rich text that turns editor images on is named" {
+    let texts = editor_texts(false)
+    texts.push(("config/app.toml", "web.editor_images = true\n"))
+    assert editor_problems(false, [], texts) == ["config/app.toml holds `web.editor_images = true`"]
+}
+
+test "the editor's files are the eleven the generator writes but its tests" {
+    assert EDITOR_FILES.len() == 10
+}
+
+test "the editor's files step says what it checks" {
+    assert editor_files_step("/t/apps", "blog", true).title == "blog: the editor is in the app: Lexxy's files, the two pins, the embed route, web.editor_images = true"
+}
+
+test "the no-editor step says what it checks" {
+    assert editor_files_step("/t/apps", "blogapi", false).title == "blogapi: no rich_text field, so no editor: none of Lexxy's files, the two pins, the embed route or web.editor_images = true"
+}
+
+test "the editor's files step looks in the app's folder" {
+    assert editor_files_step("/t/apps", "blog", true).action == .EditorFiles { app_dir: "/t/apps/blog", present: true }
+}
+
+// The policy probes
+
+/// A response whose policy header is `policy`.
+priv fn with_policy(policy: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Security-Policy: $policy\r\n\r\n<lexxy-editor>"
+}
+
+test "a probe for the editor's image source passes when the policy ends with it" {
+    let p = Probe { path: "/articles/new", body_has: "<lexxy-editor", policy_has: EDITOR_POLICY }
+    assert probe_failure(p, with_policy("default-src 'self'; base-uri 'self'; img-src 'self' blob:")) == .None
+}
+
+test "a probe for the editor's image source fails on a policy without it" {
+    let p = Probe { path: "/articles/new", body_has: "<lexxy-editor", policy_has: EDITOR_POLICY }
+    assert probe_failure(p, with_policy("default-src 'self'")) == .Some("GET /articles/new answered 200 with a policy without `img-src 'self' blob:`")
+}
+
+test "a probe for the editor's image source fails on a reply with no policy" {
+    let p = Probe { path: "/articles/new", body_has: "", policy_has: EDITOR_POLICY }
+    assert probe_failure(p, "HTTP/1.1 200 OK\r\n\r\n") == .Some("GET /articles/new answered 200 with no Content-Security-Policy")
+}
+
+test "a probe for a page without an image source passes on a policy without one" {
+    let p = Probe { path: "/posts", body_has: "", policy_lacks: "img-src" }
+    assert probe_failure(p, with_policy("default-src 'self'; base-uri 'self'")) == .None
+}
+
+test "a probe for a page without an image source fails on a policy naming one" {
+    let p = Probe { path: "/posts", body_has: "", policy_lacks: "img-src" }
+    assert probe_failure(p, with_policy("default-src 'self'; img-src 'self' blob:")) == .Some("GET /posts answered 200 with a policy naming `img-src`")
+}
+
+test "a probe for a page without an image source fails on a reply with no policy" {
+    let p = Probe { path: "/posts", body_has: "", policy_lacks: "img-src" }
+    assert probe_failure(p, "HTTP/1.1 200 OK\r\n\r\n") == .Some("GET /posts answered 200 with no Content-Security-Policy")
+}
+
+test "a policy probe's title says what the policy must hold" {
+    assert probe_title(Probe { path: "/articles/new", body_has: "", policy_has: EDITOR_POLICY }) == "GET /articles/new (policy with img-src 'self' blob:)"
+}
+
+test "a policy probe's title says what the policy must not hold" {
+    assert probe_title(Probe { path: "/posts", body_has: "", policy_lacks: "img-src" }) == "GET /posts (policy without img-src)"
+}
+
+test "the policy line is read whatever the header's case" {
+    assert policy_of("HTTP/1.1 200 OK\r\ncontent-security-policy: default-src 'self'\r\n\r\n") == .Some("default-src 'self'")
+}
+
+// The embed check's parts
+
+test "the page's csrf token is read from its meta tag" {
+    assert meta_token_of("<meta name=\"csrf-token\" content=\"abc-123\">") == .Some("abc-123")
+}
+
+test "a page with no csrf meta tag gives no token" {
+    assert meta_token_of("<p>none</p>") == .None
+}
+
+test "the upload's request names the file, its type, size and checksum" {
+    assert upload_json("hi") == "{\"filename\":\"gate8.txt\",\"content_type\":\"text/plain\",\"byte_size\":2,\"checksum\":\"8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4\"}"
+}
+
+test "a json request carries the session's cookie, its csrf token and its length" {
+    let r = json_request("/vein/files/direct_uploads", "{}", "_session=s", "tok")
+    assert r == "POST /vein/files/direct_uploads HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: 2\r\nCookie: _session=s\r\nX-CSRF-Token: tok\r\nConnection: close\r\n\r\n{}"
+}
+
+test "the bytes go to the upload target with its content type" {
+    let t = UploadTarget { signed_id: "s", method: "PUT", url: "/vein/files/upload/k", content_type: "text/plain" }
+    assert put_request(t, "hi", "_session=s", "tok") == "PUT /vein/files/upload/k HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCookie: _session=s\r\nX-CSRF-Token: tok\r\nConnection: close\r\n\r\nhi"
+}
+
+/// The direct upload's answer as `vein.storage` writes it (contracts 19).
+priv const TARGET_ANSWER: str = "{\"key\":\"k\",\"signed_id\":\"v1.a.b\",\"upload\":{\"method\":\"PUT\",\"url\":\"/vein/files/upload/t\",\"headers\":{\"Content-Type\":\"text/plain\"}}}"
+
+test "the upload target is read from the direct upload's answer" {
+    assert upload_target_of(TARGET_ANSWER) == .Some(UploadTarget { signed_id: "v1.a.b", method: "PUT", url: "/vein/files/upload/t", content_type: "text/plain" })
+}
+
+test "an answer with no signed id gives no upload target" {
+    assert upload_target_of("{\"upload\":{\"method\":\"PUT\",\"url\":\"/u\",\"headers\":{}}}") == .None
+}
+
+test "an answer whose target is not a path here gives no upload target" {
+    assert upload_target_of(TARGET_ANSWER.replace("/vein/files/upload/t", "//evil.example/t")) == .None
+}
+
+test "the embed route's answer is read in its order, ref then url" {
+    assert embed_of("{\"ref\":\"v1.r.s\",\"url\":\"/vein/files/v1.x/gate8.txt\"}") == .Some(Embed { reference: "v1.r.s", url: "/vein/files/v1.x/gate8.txt" })
+}
+
+test "an embed answer with its keys in another order is refused" {
+    assert embed_of("{\"url\":\"/vein/files/x\",\"ref\":\"v1.r.s\"}") == .None
+}
+
+test "an embed answer whose url is not a stored file's is refused" {
+    assert embed_of("{\"ref\":\"v1.r.s\",\"url\":\"/elsewhere\"}") == .None
+}
+
+test "the form's body holds Lexxy's attachment for the embed" {
+    let e = Embed { reference: "v1.r.s", url: "/vein/files/v1.x/gate8.txt" }
+    assert attachment_markup(e, 2) == "<p>A file from the editor</p><action-text-attachment sgid=\"v1.r.s\" url=\"/vein/files/v1.x/gate8.txt\" content-type=\"text/plain\" filename=\"gate8.txt\" filesize=\"2\"></action-text-attachment>"
+}
+
+test "a redirect's location is read from its head" {
+    assert location_of("HTTP/1.1 303 See Other\r\nLocation: /articles/2\r\n\r\n") == .Some("/articles/2")
+}
+
+test "a redirect elsewhere gives no location" {
+    assert location_of("HTTP/1.1 303 See Other\r\nlocation: //evil.example/\r\n\r\n") == .None
+}
+
+test "a later cookie replaces the session's" {
+    assert cookie_after("_session=a", "HTTP/1.1 200 OK\r\nSet-Cookie: _session=b; Path=/\r\n\r\n") == "_session=b"
+}
+
+test "a reply setting no cookie keeps the session's" {
+    assert cookie_after("_session=a", "HTTP/1.1 200 OK\r\n\r\n") == "_session=a"
+}
+
+test "the show page draws the stored embed as a link to its file" {
+    assert shows_embed("<dd><figure class=\"embed\"><a href=\"/vein/files/v1.x/gate8.txt\">gate8.txt</a></figure></dd>")
+}
+
+test "a show page with the attachment's markup as text does not draw the embed" {
+    assert !shows_embed("<dd>&lt;action-text-attachment sgid=&quot;v1&quot;&gt;</dd>")
+}
+
+test "the edit page opens the embed in the editor by its reference" {
+    assert edits_embed("<lexxy-editor name=\"article[body]\" value=\"&lt;action-text-attachment sgid=&quot;v1.r.s&quot; url=&quot;/x&quot;&gt;\"></lexxy-editor>", "v1.r.s")
+}
+
+test "an edit page without the editor does not open the embed" {
+    assert !edits_embed("<textarea>&lt;action-text-attachment sgid=&quot;v1.r.s&quot;</textarea>", "v1.r.s")
+}
+
+test "an edit page whose attachment has another reference does not open the embed" {
+    assert !edits_embed("<lexxy-editor value=\"&lt;action-text-attachment sgid=&quot;v1.other&quot;\"></lexxy-editor>", "v1.r.s")
+}
+
+test "the embed check's title says each part" {
+    assert check_title(.Embed { page: "/articles/new", action: "/articles", field: "article" }) == "a file uploaded as the editor uploads it, POST /vein/richtext/embeds answering {\"ref\",\"url\"}, POST /articles with Lexxy's <action-text-attachment sgid> (3xx), the show page drawing the embed, the edit page's <lexxy-editor> holding it"
+}
