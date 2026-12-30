@@ -4,7 +4,8 @@
 
 `vein_check` checks the repository against Vein's own rules (gate 3), and its tests hold the
 documentation to the code (gate 1): the dependency graph and capability ceilings of contracts 1,
-keyed cryptography, ownership, file names, vendored checksums, the two Vein-authored scripts, the
+keyed cryptography, ownership, file names, vendored checksums, the three Vein-authored scripts
+and the surface of the vendored editor they serve, the
 namespaces, Vein's own SQL, and every code sample on the site, in the READMEs and in the skill.
 
 ## Seams

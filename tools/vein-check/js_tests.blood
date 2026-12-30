@@ -86,6 +86,49 @@ priv fn good_upload() -> Vec<str> {
     ]
 }
 
+priv const EDITOR: str = "pkg/vein/richtext/js/vein_editor_upload.js"
+
+/// An editor upload stand-in that names every key, text and guard its protocol asks for (W5-5).
+priv fn good_editor() -> Vec<str> {
+    [
+        "// vein_editor_upload.js: the editor's uploads (contracts 19 and 20).",
+        "const EMBEDS = \"/vein/richtext/embeds\";",
+        "const csrf = () => document.querySelector(\"meta[name=csrf-token]\").content;",
+        "export class DirectUpload {",
+        "  constructor(file, url, delegate) {",
+        "    this.file = file;",
+        "    this.url = url;",
+        "    this.delegate = delegate;",
+        "  }",
+        "  create(callback) {",
+        "    run(this).then((blob) => callback(null, blob), (error) => callback(error));",
+        "  }",
+        "}",
+        "function send(upload, method, url, headers, body, hook) {",
+        "  const xhr = new XMLHttpRequest();",
+        "  xhr.open(method, url);",
+        "  if (new URL(url, location.href).origin === location.origin) {",
+        "    xhr.setRequestHeader(\"X-CSRF-Token\", csrf());",
+        "  }",
+        "  upload.delegate[hook](xhr);",
+        "  xhr.send(body);",
+        "}",
+        "async function run(upload) {",
+        "  const file = upload.file;",
+        "  const body = { filename: file.name, content_type: file.type, byte_size: file.size,",
+        "    checksum: \"\" };",
+        "  const answer = await send(upload, \"POST\", upload.url, {}, body,",
+        "    \"directUploadWillCreateBlobWithXHR\");",
+        "  const target = answer.upload;",
+        "  const hook = \"directUploadWillStoreFileWithXHR\";",
+        "  await send(upload, target.method, target.url, target.headers, target.fields, hook);",
+        "  const embed = await send(upload, \"POST\", EMBEDS, {}, { signed_id: answer.signed_id });",
+        "  return { signed_id: embed.url, attachable_sgid: embed.ref, filename: file.name,",
+        "    content_type: file.type, byte_size: file.size, previewable: false };",
+        "}",
+    ]
+}
+
 /// `lines` with line `at` replaced by `line`.
 priv fn replaced(lines: [str], at: u64, line: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -317,6 +360,158 @@ test "a request key missing from the upload script is reported" {
 
 test "an upload script that does not find its inputs by the data attribute is reported" {
     assert upload_rules(replaced(good_upload(), 1, "const SELECTOR = \"input[type=file]\";")) == [Rule.JsProtocol]
+}
+
+// The editor's upload stand-in (W5-5, W5-13; contracts 20, "The third script and the vendored
+// editor").
+
+test "the editor's upload script is an allowed place for javascript" {
+    assert check_script_place(EDITOR).is_empty()
+}
+
+test "a second script beside the editor's upload script is reported" {
+    assert rules_in(check_script_place("pkg/vein/richtext/js/extra.js")) == [Rule.ScriptPlace]
+}
+
+test "the editor's upload script's budget is 6 KiB" {
+    assert script_budget(EDITOR) == .Some(6_144)
+}
+
+test "the place finding names the editor's upload script among the allowed ones" {
+    let found = check_script_place("pkg/vein/richtext/x.js")
+    assert (found.get_cloned(0) ?? finding(.ScriptPlace, "", "")).detail.contains(EDITOR)
+}
+
+priv fn editor_rules(lines: [str]) -> Vec<Rule> {
+    rules_in(check_js_protocol(EDITOR, script(lines)))
+}
+
+test "an editor upload script that speaks its protocol has no protocol finding" {
+    assert editor_rules(good_editor()).is_empty()
+}
+
+test "an editor upload script sending the csrf header without an origin test is reported" {
+    assert editor_rules(replaced(good_editor(), 16, "  if (url) {")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that never sends the csrf header is reported" {
+    assert editor_rules(replaced(good_editor(), 17, "    xhr.setRequestHeader(\"X-Token\", csrf());")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that does not read the csrf meta is reported" {
+    assert editor_rules(replaced(good_editor(), 2, "const csrf = () => \"\";")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that dispatches an upload event is reported" {
+    assert editor_rules(replaced(good_editor(), 20, "  xhr.send(body); emit(\"vein:upload:end\");")) == [Rule.JsProtocol]
+}
+
+test "a blob key the editor reads, spelled another way, is reported" {
+    assert editor_rules(replaced(good_editor(), 32, "  return { signed_id: embed.url, attachable_id: embed.ref, filename: file.name,")) == [Rule.JsProtocol, Rule.JsProtocol]
+}
+
+test "an editor upload script that leaves out previewable is reported" {
+    assert editor_rules(replaced(good_editor(), 33, "    content_type: file.type, byte_size: file.size };")) == [Rule.JsProtocol, Rule.JsProtocol]
+}
+
+test "an editor upload script that calls the blob previewable is reported" {
+    assert editor_rules(replaced(good_editor(), 33, "    content_type: file.type, byte_size: file.size, previewable: true };")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that never names the embed's reference is reported" {
+    assert editor_rules(replaced(good_editor(), 32, "  return { signed_id: embed.url, attachable_sgid: embed.sgid, filename: file.name,")) == [Rule.JsProtocol]
+}
+
+test "a request key missing from the editor upload script is reported" {
+    assert editor_rules(replaced(good_editor(), 25, "    sum: \"\" };")) == [Rule.JsProtocol]
+}
+
+test "an upload target key missing from the editor upload script is reported" {
+    assert editor_rules(replaced(good_editor(), 30, "  await send(upload, target.method, target.url, target.headers, null, hook);")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that never hands the first request to the delegate is reported" {
+    assert editor_rules(replaced(good_editor(), 27, "    \"create\");")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that never hands the bytes' request to the delegate is reported" {
+    assert editor_rules(replaced(good_editor(), 29, "  const hook = \"store\";")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script posting to another embeds path is reported" {
+    assert editor_rules(replaced(good_editor(), 1, "const EMBEDS = \"/vein/embeds\";")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script whose class has another name is reported" {
+    assert editor_rules(replaced(good_editor(), 3, "export class Upload {")) == [Rule.JsProtocol, Rule.JsProtocol]
+}
+
+test "an editor upload script whose constructor takes other arguments is reported" {
+    assert editor_rules(replaced(good_editor(), 4, "  constructor(file, url) {")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script without create(callback) is reported" {
+    assert editor_rules(replaced(good_editor(), 9, "  start(callback) {")) == [Rule.JsProtocol]
+}
+
+test "an editor upload script that exports anything else is reported" {
+    assert editor_rules(replaced(good_editor(), 13, "export function send(upload, method, url, headers, body, hook) {")) == [Rule.JsProtocol]
+}
+
+test "a comment naming the protocol does not stand in for code" {
+    assert editor_rules(replaced(good_editor(), 29, "  // const hook = \"directUploadWillStoreFileWithXHR\";")) == [Rule.JsProtocol]
+}
+
+test "the blob keys the editor reads are Lexxy's six" {
+    assert EDITOR_BLOB_KEYS == ["attachable_sgid", "signed_id", "filename", "content_type", "byte_size", "previewable"]
+}
+
+test "the editor's embeds path is the one W5-6 names" {
+    assert EDITOR_EMBEDS_PATH == "/vein/richtext/embeds"
+}
+
+test "the texts the stand-in must hold name the embeds path as a string" {
+    assert EDITOR_TEXTS.to_vec().contains("\"$EDITOR_EMBEDS_PATH\"")
+}
+
+// The vendored Lexxy's side of the surface (W5-13 as amended by L5-surface).
+
+/// A text holding every piece of the surface Lexxy calls, minified as 1.0.7 writes it.
+priv const LEXXY_FIXTURE: str = "const{DirectUpload:e}=await import(\"@rails/activestorage\"),t=new e(this.file,this.uploadUrl,this);t.create((e,t)=>{});({directUploadWillCreateBlobWithXHR:t=>{},directUploadWillStoreFileWithXHR:t=>{}});({sgid:e.attachable_sgid,contentType:e.content_type,fileName:e.filename,fileSize:e.byte_size,previewable:e.previewable});this.blob.signed_id"
+
+test "a lexxy build holding the whole surface has no surface finding" {
+    assert check_lexxy_surface("vendor/lexxy/lexxy.js", LEXXY_FIXTURE).is_empty()
+}
+
+test "a lexxy build missing any one piece of the surface is reported for it" {
+    for text in LEXXY_SURFACE {
+        let changed = LEXXY_FIXTURE.replace(text, "@")
+        assert rules_in(check_lexxy_surface("vendor/lexxy/lexxy.js", changed)).len() >= 1
+    }
+}
+
+test "a lexxy build importing the stand-in with single quotes is reported" {
+    let changed = LEXXY_FIXTURE.replace("import(\"@rails/activestorage\")", "import('@rails/activestorage')")
+    assert rules_in(check_lexxy_surface("vendor/lexxy/lexxy.js", changed)) == [Rule.JsProtocol]
+}
+
+test "the lexxy surface is the dynamic import, the export it takes, create, the two delegate names and the six blob keys" {
+    assert LEXXY_SURFACE == [
+        "import(\"@rails/activestorage\")", "DirectUpload", ".create(",
+        "directUploadWillCreateBlobWithXHR", "directUploadWillStoreFileWithXHR",
+        "attachable_sgid", "signed_id", "filename", "content_type", "byte_size", "previewable",
+    ]
+}
+
+// The two upload scripts speak one protocol (W5-13): the keys of the request and the reply each
+// names, read from its code.
+
+test "the upload keys a script names are read in the protocol's order" {
+    assert upload_keys_named(script(good_editor())) == ["filename", "content_type", "byte_size", "checksum", "signed_id", "upload", "method", "url", "headers", "fields"]
+}
+
+test "an upload key named only in a comment is not named" {
+    assert upload_keys_named("// checksum\nconst x = 1\n").is_empty()
 }
 
 test "a script with no protocol of its own has no protocol finding" {
