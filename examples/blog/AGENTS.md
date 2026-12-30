@@ -63,7 +63,8 @@ This app lives in the Vein repository as its example, so a few things differ fro
 - `assets/vein/cable.js` and `assets/vein/upload.js` are copies of
   `pkg/vein/cable/js/vein_cable.js` and `pkg/vein/storage/js/vein_upload.js`; the repository's
   checks compare them byte for byte. Change the package's script, then copy it. The rich-text
-  editor's files, which `vein generate editor` wrote, are copies too: `assets/vein/editor_upload.js`
+  editor's files, which `vein generate editor` wrote (as the 0.6.0 upgrade notes run it), are
+  copies too: `assets/vein/editor_upload.js`
   of `pkg/vein/richtext/js/vein_editor_upload.js`, `assets/vein/editor.css` of
   `pkg/vein/richtext/css/vein_editor.css`, and Lexxy under `assets/vendor/` of `vendor/lexxy/`;
   copy them again when their source changes.

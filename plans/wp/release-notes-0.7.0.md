@@ -104,13 +104,21 @@ New in 0.7.0:
 - **The policy reports Lexxy's inline styles; nothing is blocked** (E8, W5-15). Measured in
   Chromium, Firefox and WebKit (Task 0): the browser's console reports a `style-src-attr`
   violation on each edit of a body that holds a table (all three), on each edit of formatted text
-  (WebKit only, hundreds in a session), and once per click of an upload button; and an
+  (WebKit only, and many: the release's browser pass counted about 1,140 in WebKit against 190 in
+  Chromium and Firefox for the same session of typing, pasting, a code block, a table and two
+  uploads, in line with Task 0's count), and once per click of an upload button; and an
   `img-src data:` report once per image upload (the placeholder shown while it uploads has no
   image, so Lexxy does not learn its size). No script is blocked and editing, uploading, saving
   and editing again all work. The policy stays strict: no `'unsafe-inline'` style, no `data:` in
   `img-src`. The code-language picker's arrow is redrawn without a `data:` image
   (`assets/vein/editor.css`).
-- **Pasting from Word or another site was not tried.** What was observed: Lexxy's own formatted
+- **Pasted plain text is read as Markdown and HTML** (ruling L5-paste-markdown), so text can
+  change on paste: `**x**` becomes bold and `_x_` italic, and tags in the pasted text are read as
+  markup, the unsafe ones dropped with what they held (`<img src=x onerror=…>` vanished; nothing
+  unsafe was stored and no script ran). Text without such characters is pasted as written. Lexxy's
+  Markdown option stays on, because the typing shortcuts depend on the same option. Seen in
+  Chromium, Firefox and WebKit by the release's browser pass.
+- **Pasting from Word or another site was not tried** (only plain text was pasted). What was observed: Lexxy's own formatted
   text and tables carry inline `style` in the editor, which the policy reports
   (`style-src-attr`) without breaking anything, and a save keeps only what stored rich text allows
   (the tags above, links), dropping `class`, `style` and other attributes. What pasted markup does
@@ -142,12 +150,19 @@ New in 0.7.0:
   the policy reports counted, the template that hands Lexxy the file's path, one load across Turbo
   visits, the saved markup, the attributes the edit form needs and the unchanged round trip, the
   direct-upload script leaving the editor's form alone, the upload's `blob:` preview). The
-  release's own browser pass (W5-14, `plans/wp/browser-checks-0.7.0.md`)
-  is run by the lead on the release candidate; until it is recorded, no browser has run the
-  released build.
+  release's own browser pass (W5-14, `plans/wp/browser-checks-0.7.0.md`) ran the editor of a newly
+  generated app in Chromium 159, Firefox 159 and WebKit 27.2, and all seven of its checks passed
+  in all three. It found the editor drawing no table grid, strike-through, underline, quote bar or
+  code styling, because the element lacked Lexxy's `lexxy-content` class; that was fixed before
+  the release (`rich_text_editor` writes the class, ruling L5-lexxy-content), and checks 1 to 3
+  were run again on the fixed build (a96b160) in all three browsers: the styles show, and the
+  class adds no policy report. Checks 4 to 7 ran on 3912e91; a class on the editor element does
+  not touch them. Not run: Safari
+  itself, mobile browsers, a screen reader, a signed-in writer, a production build.
 - **Smaller ones**: the toolbar's paint-bucket button opens an empty panel (colours are turned
-  off; Lexxy 1.0.7 cannot hide the button); a table shows no grid lines in the editor (Lexxy's
-  stylesheet); a code block keeps its language name, not its colours; a body a few bytes under
+  off; Lexxy 1.0.7 cannot hide the button); while an image uploads, its progress bar covers the
+  file's name and size (the refused `data:` placeholder leaves the box one line tall), only until
+  the upload ends; a stored code block keeps its language name, not its colours; a body a few bytes under
   4 MiB may be refused after the translation escapes it; `vein generate editor` decides an app has
   the editor by `assets/vendor/lexxy.js` alone (remove it and run again to write what is missing).
 

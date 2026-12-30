@@ -180,6 +180,10 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
   would copy the nonce onto every script it inserts) and never add `'unsafe-inline'`. Your own
   inline `<style>` is refused: use a stylesheet. An app that sets its own
   `content_security_policy` must keep `vein.web.TURBO_PROGRESS_BAR_STYLE_SOURCE` in `style-src`.
+  With the editor (`web.editor_images`), `img-src 'self' blob:` joins every page's policy, not
+  only the editor's, and only when the policy names no `img-src`: one that does must add
+  `blob:` itself (`vein.web.EDITOR_IMG_SOURCE`) or uploads show no preview; `serve` warns once.
+  In WebKit the editor's inline styles give many `style-src-attr` reports; nothing is blocked.
   `form-action` is not set; add `form-action 'self'` if the app posts only to itself.
 - **`vein check`'s code rules.** It flags `sql.unsafe_raw`; `sql.frag`, `sql.exec`,
   `sql.exec_script`, `sql.query_as/one/opt`, `sql.Db.exec`, `sql.Db.exec_script`, `sql.Db.run`'s
