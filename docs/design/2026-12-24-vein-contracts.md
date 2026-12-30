@@ -3055,7 +3055,8 @@ The vendored editor is Lexxy (`vendor/lexxy/`, WP-50): `lexxy.js` (the gem's
 Lexical and its `@lexical/*` packages, DOMPurify, marked, Prism, `@preact/signals-core`, and any
 other the bundle carries), `README.md` in `vendor/hotwire/README.md`'s shape and `SHA256SUMS`. It
 is embedded as `pkg/vein/gen/generators/scripts/lexxy.blood` (`LEXXY_JS`, one constant per CSS
-file, `LEXXY_LICENSE`, `LEXXY_NOTICES`, and the Vein-authored `vein/editor.css` text), written by
+file, `LEXXY_LICENSE`, `LEXXY_NOTICES`, and `VEIN_EDITOR_CSS`, the Vein-authored
+`assets/vein/editor.css` with no `data:` URL), written by
 `tools/vein-embed`, and pinned `"lexxy" = "vendor/lexxy.js"`. Vendored scripts are not
 Vein-authored: `JsStyle` does not read them.
 
@@ -3492,10 +3493,10 @@ fields: `?` on `rich_text`, a name in the model's companions, a column `<field>_
 
 **The editor in an app (wave 5; owner decision E9, rulings W5-4, W5-11 and W5-15; built by
 WP-55).** An app gets the editor with its first `rich_text` field, lazily. `model`, `resource` and
-`scaffold` gain a last parameter of type `EditorFiles` with the default `.Absent` (Task 7 adds
-and names it; the opening task did not, so existing calls are unchanged). With a `rich_text` field, in
-a full app, with `EditorFiles.Absent`, the plan also holds the editor's plan (`editor_plan()`,
-the same `editor` writes):
+`scaffold` gain a last parameter of type `EditorFiles` with the default `.Present`, so existing
+callers are unchanged (Task 7 adds and names it; the opening task did not); the `vein` tool passes
+what it reads. With a `rich_text` field, in a full app, with `EditorFiles.Absent`, the plan also
+holds the editor's plan (`editor_plan()`, the same `editor` writes):
 
 - files: `script_files(["lexxy", "vein_editor_upload"])` (`assets/vendor/lexxy.js`, the four
   `assets/vendor/lexxy*.css`, `assets/vendor/LICENSE-lexxy`, `assets/vendor/NOTICES-lexxy`,
