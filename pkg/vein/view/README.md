@@ -40,13 +40,16 @@ contract is section 13 of `docs/design/2026-12-24-vein-contracts.md`; design 9.4
 - `rich_text_editor` writes, one per line, a stylesheet link for each of
   `vendor/lexxy-variables.css`, `vendor/lexxy-content.css`, `vendor/lexxy-editor.css` and
   `vein/editor.css`, a same-origin `<script type="module">` for `vendor/lexxy.js` (no nonce, no
-  inline script), and the `<lexxy-editor>` element with no off-site images, no colour highlights
-  and headings `h2` to `h4`; `name`, `id`, `value` and `upload_url` are escaped, and every path
+  inline script), and the `<lexxy-editor class="lexxy-content">` element (the class Lexxy's
+  content styles are scoped to) with no off-site images, no colour highlights and headings `h2`
+  to `h4`; `name`, `id`, `value` and `upload_url` are escaped, and every path
   comes from the manifest and passes `vein.html.is_safe_url` (a missing one writes `<!-- missing
   asset: NAME -->` in its place). `upload_url` is written only when it is a path on this site
   (it starts with `/`, its second byte is neither `/` nor `\`, no control byte or space, and
   `is_safe_url` accepts it); otherwise the element has `attachments="false"` (no upload offered)
-  and the line before it is `<!-- missing asset: data-direct-upload-url -->`.
+  and the line before it is `<!-- missing asset: data-direct-upload-url -->`. Give a field whose
+  text holds embeds a good path: whether Lexxy keeps imported attachments with uploads off is
+  untested.
 
 ## Limits
 
