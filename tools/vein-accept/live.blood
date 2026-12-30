@@ -480,26 +480,64 @@ priv fn form_check(port: u16, page: str, action: str, fields: Vec<(str, str)>) -
     .Ok("")
 }
 
-/// The broadcast check: the signed stream of `previous`'s `<turbo-stream-source>` opened, its
-/// head read (200, an event stream), `BROADCAST_MARK` published on `posts` through
-/// `vein.cable.pg.PubSub` over the app's database `database`, then read on the stream.
+/// The broadcast check: the head of `posts` read through `vein.cable.pg.PubSub` over the app's
+/// database `database`, the signed stream of `previous`'s `<turbo-stream-source>` opened with
+/// `Last-Event-ID` at that head, its head read (200, an event stream), `BROADCAST_MARK` published
+/// on `posts` through `vein.cable.pg.PubSub`, then read on the stream.
+///
+/// Why `Last-Event-ID`: a stream opened without one starts from the topic's head as of the app's
+/// first tick after it opened, not as of its response head (`vein.cable.pump`: "a new stream
+/// starts from now"). A message committed between the two is before the stream's start and never
+/// reaches it: without the header this check failed intermittently, and the server's statement
+/// log showed the app's first `MAX(id)` of the topic after the publish's `COMMIT`. From the head
+/// read here, the stream gets every message published after it, whichever of the two comes first.
 priv fn broadcast_check(port: u16, previous: str, database: str, url: Option<std.Redacted<str>>) -> Result<str, str> needs { LiveServices } {
     let .Some(server) = url else { return .Err("no --postgres-url") }
     let .Some(path) = src_of(response_body(previous), "turbo-stream-source") else {
         return .Err("the previous response holds no `<turbo-stream-source` with a path in its `src`")
     }
+    let app_url = database_url(server, database)
+    let after = match topic_head(app_url) {
+        .Ok(h) => h,
+        .Err(why) => return .Err("the head of posts could not be read: $why"),
+    }
     let opened = try { connect_local(port)? }
     let .Ok(fd) = opened else { return .Err("could not connect for the stream") }
-    let result = stream_and_publish(fd, path, database_url(server, database))
+    let result = stream_and_publish(fd, stream_request(path, after), app_url)
     std.sys.Net.close(move fd) ?? ()
     result
 }
 
-/// See `broadcast_check`: on the open connection `fd`.
-priv fn stream_and_publish(fd: std.os.Fd, path: str, url: std.Redacted<str>) -> Result<str, str> needs { LiveServices } {
+/// The stream's request for `path`, resuming after the cursor `after`.
+priv fn stream_request(path: str, after: u64) -> str {
+    "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nLast-Event-ID: $after\r\n\r\n"
+}
+
+/// The head of the topic `posts` (`vein.cable.PubSub.head`) through `vein.cable.pg.PubSub` on
+/// the database at `url`; why not.
+priv fn topic_head(url: std.Redacted<str>) -> Result<u64, str> needs { LiveServices } {
+    let pool = sql.pg.Pool.open_url(url.expose()) catch { e => return .Err("$e") }
+    defer sql.pg.Pool.close(move pool)
+    let cable_pool = sql.pg.Pool.open_url(url.expose()) catch { e => return .Err("$e") }
+    defer sql.pg.Pool.close(move cable_pool)
+    let read = try {
+        provide { std.Log.Null, sql.pg.Pooled(pool) } {
+            provide { vein.cable.pg.PubSub(vein.cable.pg.Config {}, cable_pool) } {
+                vein.cable.PubSub.head("posts")?
+            }
+        }
+    }
+    match read {
+        .Ok(h) => .Ok(h),
+        .Err(_) => .Err("vein.cable.PubSub.head failed"),
+    }
+}
+
+/// See `broadcast_check`: `request` sent on the open connection `fd`.
+priv fn stream_and_publish(fd: std.os.Fd, request: str, url: std.Redacted<str>) -> Result<str, str> needs { LiveServices } {
     let into = std.bytes.Bytes.new()
     let head = try {
-        std.sys.Net.send(fd, std.bytes.of_str(request_text(path)))?
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
         std.sys.Net.set_nonblocking(fd, true)?
         read_until(fd, mut into, std.sys.Clock.now().saturating_add(REQUEST_BUDGET_NS), "\r\n\r\n")?
     }
