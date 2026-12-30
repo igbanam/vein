@@ -1,0 +1,63 @@
+// The rich-text editor's embed route, written by `vein generate` with the app's first rich_text
+// field (or `vein generate editor`). Mounted in Site at `// vein:mounts` (app/site.blood).
+namespace blog
+
+/// The most bytes the embed route reads: `{"signed_id": S}` for any signed id Vein writes.
+priv const MOST_EMBED_BODY_BYTES: u64 = 1_024
+
+/// How many embed answers one signed-in user, or else one client, may ask for an hour, and the
+/// cache key they are counted under: as many as the upload targets (`UPLOAD_TARGETS_PER_HOUR`
+/// in app/site.blood), since the editor asks for one embed after each upload.
+priv const EMBEDS_PER_HOUR: u64 = 60
+priv const EMBEDS_KEY: str = "vein.richtext.embeds"
+
+/// Counts one embed request, as `upload_target_counted` (app/site.blood) counts an upload
+/// target: the session's signed-in user when it has one, else the client's address
+/// (`vein.web.rate_limit`; with no trusted proxy every such client shares one count). Past
+/// `EMBEDS_PER_HOUR` in the hour it fails with a 429 and `Retry-After: 3600`.
+priv fn embed_counted() needs { vein.web.Session, vein.web.Current, vein.cache.Store } fails { http.Answered } {
+    let user = vein.web.Session.get(SIGNED_IN_KEY) ?? ""
+    if !is_user_id(user) {
+        vein.web.rate_limit(EMBEDS_KEY, EMBEDS_PER_HOUR, std.time.seconds(3_600))?
+        return
+    }
+    let count = vein.cache.Store.increment("vein.web.rate:${EMBEDS_KEY}:user:${user}", 1, .Some(std.time.seconds(3_600)))
+    if count > 0 && count.to_u64() > EMBEDS_PER_HOUR {
+        fail http.Answered { answer: http.Response.status(429).with_header("Retry-After", "3600") }
+    }
+}
+
+/// `POST /vein/richtext/embeds` (`vein.richtext.EMBEDS_PATH`): the editor's upload script posts
+/// an uploaded file's signed id here, as the JSON `{"signed_id": S}`, and is answered 200 with
+/// `vein.richtext.embed_answer`'s JSON `{"ref":R,"url":P}`: the embed's reference the saved text
+/// keeps, and the file's signed path. A body over `MOST_EMBED_BODY_BYTES` answers 413; one that is
+/// not exactly that JSON object with a string value, 422; an id that does not verify (forged,
+/// expired, signed for another purpose, or its file gone), 404; a database failure, 500. The id
+/// is never logged. It comes through the visit, so the session's CSRF token is needed. Each
+/// request counts against `EMBEDS_PER_HOUR` first (`embed_counted`; 429 past it).
+pub fn editor_embed_reply(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, vein.crypto.Keys, vein.web.Session, vein.web.Current, vein.cache.Store } {
+    match try embed_counted() {
+        .Ok(_) => {},
+        .Err(http.Answered { answer }) => return answer,
+    }
+    let body = req.body_bytes()
+    if body.len() > MOST_EMBED_BODY_BYTES { return http.Response.status(413) }
+    let .Some(signed_id) = embed_signed_id(body) else { return http.Response.status(422) }
+    // Each failure is answered by its status; none is logged, so the signed id never is.
+    let answer = vein.richtext.embed_answer(signed_id) catch {
+        vein.richtext.Error.NotFound => return http.Response.status(404),
+        vein.richtext.Error.Database(_) | vein.richtext.Error.Markup(_) | vein.richtext.Error.Storage(_) => return http.Response.status(500),
+    }
+    http.Response.text(200, answer).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+/// The signed id of a body that is exactly the JSON object `{"signed_id": S}` with `S` a string;
+/// `.None` for any other body.
+priv fn embed_signed_id(body: [u8]) -> Option<str> {
+    let .Ok(doc) = try std.json.Doc.parse_bytes(body) else { return .None }
+    let root = doc.root()
+    // One member: `get` finds `signed_id` only in an object.
+    if root.len() != 1 { return .None }
+    let .Some(field) = root.get("signed_id") else { return .None }
+    field.as_str()
+}
