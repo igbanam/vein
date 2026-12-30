@@ -12,7 +12,11 @@ priv struct GenerateRequest {
 /// `vein generate` in the app at `root`: answers the exit status (0, 1 failure, 2 usage).
 ///
 /// KIND is `model`, `controller`, `resource`, `scaffold`, `migration`, `job`, `mailer`, `channel`,
-/// `mailbox` or `authentication` (else usage). `mailbox` takes a NAME and exactly one PATTERN
+/// `mailbox`, `authentication` or `editor` (else usage). `editor` takes no NAME and no words
+/// (usage otherwise), is refused in an `--api` app with exit 1, writes nothing on an app that has
+/// `assets/vendor/lexxy.js` already (its note says so), and adds `vein.gen.rich_text_packages` to
+/// `package.blood`; a `model`, `resource` or `scaffold` with a `rich_text` field in an app
+/// without that file brings the editor too (W5-11). `mailbox` takes a NAME and exactly one PATTERN
 /// (usage otherwise; a pattern the generator refuses is a usage error naming the rule), is
 /// refused in an `--api` app with exit 1, is the app's first when `app/mailboxes.blood` is
 /// missing, and adds `vein.gen.mailbox_packages()` to `package.blood`; `generate_locked` then
@@ -114,11 +118,15 @@ priv fn ingress_ready(root: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sy
 /// Vein source when `package.blood` changed.
 priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timestamp) -> (Applied, Vec<str>, Option<vein.gen.Source>) needs { std.sys.Fs, Planner } fails { Error } {
     let .Some(kind) = kind_of(request.kind) else {
-        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job, mailer, channel, mailbox or authentication" }
+        fail .Usage { message: "vein generate: KIND '${printable(request.kind)}' is not model, controller, resource, scaffold, migration, job, mailer, channel, mailbox, authentication or editor" }
     }
     if kind == .Authentication {
         if !request.name.is_empty() || !request.rest.is_empty() {
             fail .Usage { message: "vein generate authentication takes no NAME: it writes the User model, sessions and (in a full app) password resets" }
+        }
+    } else if kind == .Editor {
+        if !request.name.is_empty() || !request.rest.is_empty() {
+            fail .Usage { message: "vein generate editor takes no NAME: it adds the rich-text editor's files, pins, route and setting to the app" }
         }
     } else if request.name.is_empty() {
         fail .Usage { message: "vein generate ${request.kind} needs a NAME" }
@@ -158,10 +166,14 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     if kind == .Mailbox && !opened.manifest.has_views {
         fail .Failed { message: "generate mailbox puts the mail relay in front of the process root, and an --api app has none" }
     }
+    if kind == .Editor && !opened.manifest.has_views {
+        fail .Failed { message: "generate editor puts the rich-text editor on an app's forms; an --api app has no pages: its JSON takes rich text as markup" }
+    }
     let existing = migration_files(root)?
     let rich_text = fields.any { f => f.kind == "rich_text" }
     let first = !(std.sys.Fs.exists(std.path.join(root, MAILBOXES_PATH)) catch { e => fail io_error(MAILBOXES_PATH, e) })
-    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views, database: opened.manifest.database ?? .Sqlite, pattern: pattern.clone(), first: first, rich_text_table: has_migration(existing, RICH_TEXT_MIGRATION) }
+    let editor_files = std.sys.Fs.exists(std.path.join(root, EDITOR_PATH)) catch { e => fail io_error(EDITOR_PATH, e) }
+    let spec = GenerateSpec { kind: kind, app: opened.name.clone(), name: request.name.clone(), fields: fields, actions: actions, version: next_version(version_at(now), existing), api_only: !opened.manifest.has_views, database: opened.manifest.database ?? .Sqlite, pattern: pattern.clone(), first: first, rich_text_table: has_migration(existing, RICH_TEXT_MIGRATION), editor_files: editor_files }
     let plan = Planner.generate(spec) catch {
         vein.gen.Error.BadName { name } => fail .Usage { message: if kind == .Job { job_name_refusal(name) } else if kind == .Mailbox { mailbox_name_refusal(name) } else { name_refusal(name) } },
         vein.gen.Error.BadField { text } => fail .Usage { message: if kind == .Mailbox { pattern_refusal(text) } else { field_refusal(text) } },
@@ -187,8 +199,11 @@ priv fn generate_steps(request: GenerateRequest, root: str, now: std.time.Timest
     if kind == .Mailbox {
         rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.mailbox_packages())? })
     }
-    // A `rich_text` field (W4-25): its packages, `vein.storage` too in an --api app.
-    if rich_text {
+    // A `rich_text` field (W4-25): its packages, `vein.storage` too in an --api app. The editor's
+    // embed route answers with `vein.richtext` (W5-11), so `generate editor` adds it too (a full
+    // app: never `--api`), unless it wrote nothing.
+    let editor_writes = kind == .Editor && !plan.files.is_empty()
+    if rich_text || editor_writes {
         rewrites.push(vein.gen.File { path: "package.blood", contents: manifest_with(root, opened.manifest.source, vein.gen.rich_text_packages(!opened.manifest.has_views))? })
     }
     let notes = plan.notes.clone()
@@ -231,6 +246,7 @@ priv fn kind_of(word: str) -> Option<Kind> {
         "channel" => .Some(.Channel),
         "authentication" => .Some(.Authentication),
         "mailbox" => .Some(.Mailbox),
+        "editor" => .Some(.Editor),
         _ => .None,
     }
 }
@@ -245,6 +261,10 @@ priv const ROOTS_ANCHOR: str = "// vein:roots"
 /// The file every mailbox of an app shares: an app without it gets its first mailbox
 /// (ruling L-first-only).
 priv const MAILBOXES_PATH: str = "app/mailboxes.blood"
+
+/// The file that says an app has the rich-text editor (ruling W5-11): an app without it gets the
+/// editor with its first `rich_text` field.
+priv const EDITOR_PATH: str = "assets/vendor/lexxy.js"
 
 /// The name of the rich text table's migration: an app whose `db/migrate` has it gets no second
 /// one (ruling L-first-only).
