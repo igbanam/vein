@@ -23,6 +23,9 @@ folder does not exist or holds no workspace member. The rules: `UndeclaredDep`,
 
 ## Guarantees
 
+- `Checksum`: every file in `vendor/hotwire/`, `vendor/lexxy/`, `pkg/vein/richtext/css/` and the
+  Vein-authored scripts' `js/` folders has the SHA-256 its folder's `SHA256SUMS` lists; a listed
+  file that is missing, and a `.js` or `.css` file with no line, are findings too.
 - `SqlRaw`: `sql.unsafe_raw`, or `sql.frag` of anything but one plain string literal, in Vein's own
   packages, without a reasoned `// vein:trusted`.
 - `MailboxSecureEq`: `vein.mailbox.authorized` compares through `vein.crypto.secure_eq`, both before
