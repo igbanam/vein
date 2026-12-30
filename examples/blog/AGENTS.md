@@ -1,7 +1,7 @@
 # blog: agent guide
 
 A Vein app (a Rails-like framework written in Blood). Read this first.
-How to write a Vein app, its traps and what differs from Rails: https://github.com/igbanam/vein/blob/v0.6.0/skills/vein/SKILL.md
+How to write a Vein app, its traps and what differs from Rails: https://github.com/igbanam/vein/blob/v0.7.0/skills/vein/SKILL.md
 
 ## Commands
 
