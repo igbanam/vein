@@ -18,6 +18,8 @@ is section 7 of `docs/design/2026-12-24-vein-contracts.md`.
 - `sanitize(html, policy) -> html.Html`, `strip_tags(html) -> str`.
 - `sanitize_embeds(markup, policy, tag, attr, embeds) -> html.Html` and `plain_text(markup) -> str`
   (wave 4, for `vein.richtext`).
+- `Retag { from_tag, from_attr, to_tag, to_attr }` and `retag(markup, rule) -> str fails { Error }`
+  (wave 5, for `vein.richtext.from_editor`).
 - `Error`: `TooLarge`, `TooDeep`, `BadSelector`.
 
 ## Guarantees
@@ -39,6 +41,11 @@ is section 7 of `docs/design/2026-12-24-vein-contracts.md`.
   Markup with no such element comes out exactly as `sanitize` writes it.
 - `plain_text` is decoded text, one `\n` between block elements and for a `br`, `""` when the
   markup is refused; it is never markup.
+- `retag` writes every element named `from_tag` with a non-empty `from_attr` as
+  `<to_tag to_attr="v"></to_tag>` (the value escaped, nothing else of the element or inside it),
+  removes one without it together with its content, and writes every other node as
+  `Document.to_html` does. It fails with the parser's `Error` under the default limits. It does
+  not sanitise: callers sanitise its output.
 - Every parser and builder is linear in its input; none traps (fuzz and large-input tests).
   Text and attribute values write U+0000 as U+FFFD.
 
@@ -48,5 +55,7 @@ is section 7 of `docs/design/2026-12-24-vein-contracts.md`.
   repair in unusual ways may come out shaped differently from a browser's tree.
 - `class` and `id` are not in `Policy.basic()`; a policy of your own may list them.
 - Sanitising `sanitize_embeds`' output again does not return it unchanged.
+- No table insertion modes, foster parenting or implied `tbody`: malformed table markup
+  (`<td>a<td>b`) nests instead of closing, in `retag` as in `parse`.
 - Markup over 4 MiB, 256 levels, 100,000 nodes and attributes, or 256 attributes on one tag is
   refused (written as text by `sanitize`).
