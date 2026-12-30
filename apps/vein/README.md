@@ -13,7 +13,7 @@ the folder and does the file I/O `vein.gen` does not. The contract is section 22
 ```text
 vein new NAME [--database sqlite|postgresql] [--api] [--vein-tag TAG | --vein-rev SHA | --vein-path DIR] [--force] [--offline]
 vein generate KIND [NAME] [WORDS...] [--force]
-    KIND: model, controller, resource, scaffold, migration, job, mailer, channel, mailbox, authentication
+    KIND: model, controller, resource, scaffold, migration, job, mailer, channel, mailbox, authentication, editor
 vein views build
 vein check
 vein test [WORDS...]

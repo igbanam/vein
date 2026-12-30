@@ -107,7 +107,8 @@ all of them in one commit:
    it reads "Next: …" and says what is planned next and on whose word (after wave 3 it first read "Next:
    Blood 0.0.24, then wave 4", from `plans/wp/STATE.md`; the owner then chose 0.0.25, and after
    wave 3b it reads "Next: wave 4"; after wave 4, the last wave of the plan, it reads "Next:
-   after wave 4" and lists what is left, each item Later, from `plans/STATUS.md`). Keep the id.
+   after wave 4" and lists what is left, each item Later, from `plans/STATUS.md`; after wave 5,
+   which the owner added for the editor, "Next: after wave 5"). Keep the id.
    "Not yet exercised" lists only what the wave's real runs did not reach: take it from the
    runs' reports and the release notes, and drop what a run has now exercised.
 4. `site/changelog/index.html`: add an entry for the new wave at the top (newest first). A wave
@@ -325,7 +326,7 @@ The site uses five status words, the same as the parity map in design section 12
 
 | Word | Means |
 |---|---|
-| Built | Merged into `release` and in the version named on the installation page (`v0.6.0` now). |
+| Built | Merged into `release` and in the version named on the installation page (`v0.7.0` now). |
 | Building | Work in progress now. |
 | Planned | Scheduled for a later wave. |
 | Later | An extension point, left for a future decision. |
@@ -344,10 +345,11 @@ When you write for the site:
   intention, not a plan", or left out;
 - a row of the parity map is Built only if all of what it names is in Vein. Where a design row
   covers more than was tried, split it or say in its note what has never been tried;
-- say what is built but not proven where a reader would rely on it (in v0.6.0: S3 against MinIO
+- say what is built but not proven where a reader would rely on it (in v0.7.0: S3 against MinIO
   only, no real `kamal setup`, x86-64 Linux under emulation only, SMTP's TLS never run,
-  unaudited cryptography; and the limits that were found, such as a hung PostgreSQL server
-  stalling every process that queries it);
+  unaudited cryptography, the editor's paste never tried and its released build in a browser
+  only once the release's browser pass is recorded; and the limits that were found, such as a
+  hung PostgreSQL server stalling every process that queries it);
 - make no promise of production readiness. Vein and Blood are experimental and the site says so
   near the top and in full in the `experimental` section;
 - use the anatomy words (circulation, pulse, vital signs and the like) only as eyebrow labels, not

@@ -5,10 +5,12 @@
 Rich text on a record: sanitised markup kept per record and name in one table, with stored files
 embedded by a signed reference, rendered through the `vein.html` gate and turned into plain text.
 Markup arrives from a form field or an API; the package also translates between the stored form
-and the Lexxy editor's (`from_editor`, `to_editor`, `embed_answer`: wave 5). The generators that
-put the editor into an app's forms are later wave 5 work; until they land, a generated form has a
-`<textarea>`. In an app, the field kind `rich_text` (`vein generate model`, `scaffold`,
-`resource`) wires it. The contract is section 29 of `docs/design/2026-12-24-vein-contracts.md`;
+and the Lexxy editor's (`from_editor`, `to_editor`, `embed_answer`: wave 5). In an app, the field
+kind `rich_text` (`vein generate model`, `scaffold`, `resource`) wires it, and in a full app the
+form writes the editor (`vein.view.rich_text_editor`) and the app's first such field installs it
+(the embed route at `EMBEDS_PATH` in the generated `app/editor.blood`). The editor's upload
+script, `js/vein_editor_upload.js`, and its stylesheet, `css/vein_editor.css`, live here and are
+embedded in `vein.gen`. The contract is section 29 of `docs/design/2026-12-24-vein-contracts.md`;
 design 9.14.
 
 ## Seams
@@ -62,7 +64,9 @@ design 9.14.
   `<action-text-attachment sgid url content-type filename filesize>`, as text for the editor's
   `value` attribute (the caller escapes it); writing what it answers back unchanged stores the
   same body. `embed_answer` turns an upload's signed id (`vein.storage.direct`, one hour) into
-  `{"ref":"R","url":"P"}`; any other id fails `NotFound`, which carries nothing of the id.
+  `{"ref":"R","url":"P"}`; any other id fails `NotFound`, which carries nothing of the id, and a
+  database that fails while the file's row is read fails `Database` (the generated route answers
+  500). It writes and attaches nothing.
 - `write` runs in the caller's transaction when one is provided (a savepoint); rolled back, nothing
   is stored. The generated model writes the row and its rich text in one transaction.
 
@@ -75,7 +79,11 @@ design 9.14.
   meanwhile the reference can be used once more.
 - **An image uploaded for an editor must be saved within the grace period**: a file uploaded more
   than a day before the text is saved may be swept first, and its embed is then dropped from the
-  saved text without an error.
+  saved text without an error. So the reference `embed_answer` hands out outlasts the upload id's
+  hour: it stays usable until the sweep removes the unattached file, still bound by the rule that a
+  file moves into one content only.
+- An `<action-text-attachment>` without a non-empty `sgid` that is never closed holds everything
+  after it, so `from_editor` removes the rest of the body with it. Lexxy never writes one.
 - Two writers who both hold the reference of a new file and write at the same moment may both
   attach it (the check reads committed rows and takes no lock).
 - A page holding `render`'s output must not be cached longer than `embed_ttl` (the signed paths

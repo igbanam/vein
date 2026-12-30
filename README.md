@@ -11,7 +11,7 @@ The website has the tour, the demos and the documentation: <https://igbanam.gith
 
 ## What you get
 
-One `vein new` writes an app that builds, passes its tests and serves a page. In v0.6.0 it has:
+One `vein new` writes an app that builds, passes its tests and serves a page. In v0.7.0 it has:
 
 - **Records and pages.** Models, migrations, validations, typed routes, templates that escape
   every value by where it sits, and a scaffold generator that writes all of it with tests.
@@ -23,8 +23,10 @@ One `vein new` writes an app that builds, passes its tests and serves a page. In
   SMTP delivery.
 - **Inbound mail.** `vein generate mailbox Support "support@*"` takes mail from a relay, stores
   each message once, routes it to your code by recipient and sweeps old ones.
-- **Rich text.** A `body:rich_text` field: markup sanitised on write and on render, with files
-  embedded by signed reference.
+- **Rich text, with an editor.** A `body:rich_text` field is written in Lexxy (37signals, MIT),
+  vendored like Turbo: headings, lists, links, tables, code blocks and files dropped into the
+  text, uploaded through Vein's own direct uploads. It is stored as markup sanitised on write and
+  on render, with files embedded by signed reference.
 - **Clean-up built in.** Nightly jobs remove unattached files, settled mail and expired API
   sessions; every store that holds personal data has a documented retention and deletion path,
   and the clean-up jobs have settings.
@@ -49,11 +51,11 @@ vein test
 vein dev
 ```
 
-That is a blog with posts whose body is sanitised rich text, a sign-in page and a passing test
-suite, served on port 3000.
+That is a blog with posts whose body is sanitised rich text written in an editor, a sign-in page
+and a passing test suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
-fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.6.0`); to use an
+fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.7.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
 
@@ -81,12 +83,18 @@ the transaction itself: the
 
 ## Status
 
-Early. v0.6.0 (wave 4) adds inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
-(`vein.richtext`, the `rich_text` field); runs PostgreSQL apps on a real server (PostgreSQL 19 is
-recommended, 15 and newer are supported, and both were run for this release); adds the nightly
+Early. v0.7.0 (wave 5) gives a `rich_text` field a real editor: Lexxy, vendored from its gem
+with checksums, loaded only on a page whose form has one, and written into an app with its first
+`rich_text` field (`vein generate editor` puts it into an older app); files dropped into it
+upload through Vein's direct uploads and a third Vein-authored script, stored rich text keeps
+tables and code blocks, and an app with the editor adds `img-src 'self' blob:` to its policy. The
+editor was run in Chromium, Firefox and WebKit before it was built in, and the release's own
+browser pass is recorded with the release; captions on embedded files are not kept yet. v0.6.0 (wave 4) added inbound mail (`vein.mailbox`, `vein generate mailbox`) and rich text
+(`vein.richtext`, the `rich_text` field); ran PostgreSQL apps on a real server (PostgreSQL 19 is
+recommended, 15 and newer are supported, and both were run for v0.6.0); added the nightly
 clean-up, with settings, and a documented retention and deletion path for every store that holds
-personal data; fixes what the project's own security review found; holds every code sample on the website to the code by a test, with a
-README for every package and a skill for coding agents (`skills/vein/SKILL.md`); and ships
+personal data; fixed what the project's own security review found; held every code sample on the website to the code by a test, with a
+README for every package and a skill for coding agents (`skills/vein/SKILL.md`); and shipped
 prebuilt `vein` binaries for macOS arm64, Linux arm64 and Linux x86-64 (the last proved under
 emulation only). v0.5.0 (wave 3b) moved v0.4.0 to Blood 0.0.25; v0.4.0 (wave 3) was the rest of
 the default stack: live updates, channels, file storage, recurring jobs, an authentication
@@ -111,7 +119,7 @@ matters yet.
 **If you have an app made by Vein 0.4.** It is pinned to Blood 0.0.23, which Blood 0.0.25 refuses
 ("pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24"). Raise its pins
 as the [upgrade steps](https://igbanam.github.io/vein/docs/upgrading/#from-0-4-0) say. If you had
-exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0 and 0.6.0 need no such
+exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0, 0.6.0 and 0.7.0 need no such
 variable, and an upgraded app is refused while it is set.
 
 ## Install `vein`
@@ -122,21 +130,21 @@ needed.
 
 ### Download
 
-From v0.6.0 each release carries a prebuilt `vein`: `vein-0.6.0-macos-arm64.tar.gz`,
-`vein-0.6.0-linux-arm64.tar.gz` and `vein-0.6.0-linux-x86_64.tar.gz`, with `SHA256SUMS`.
+From v0.6.0 each release carries a prebuilt `vein`: for v0.7.0, `vein-0.7.0-macos-arm64.tar.gz`,
+`vein-0.7.0-linux-arm64.tar.gz` and `vein-0.7.0-linux-x86_64.tar.gz`, with `SHA256SUMS`.
 Download with `curl` (on macOS a browser's download is quarantined and refused):
 
 ```sh
-curl -fLO https://github.com/igbanam/vein/releases/download/v0.6.0/vein-0.6.0-macos-arm64.tar.gz
-curl -fLO https://github.com/igbanam/vein/releases/download/v0.6.0/SHA256SUMS
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.7.0/vein-0.7.0-macos-arm64.tar.gz
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.7.0/SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf vein-0.6.0-macos-arm64.tar.gz
+tar -xzf vein-0.7.0-macos-arm64.tar.gz
 ```
 
 On Linux name `linux-arm64` or `linux-x86_64` instead and check with
 `sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 and need
-glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on the
-release candidate's binaries. On an older distribution, build from source. Put `vein-0.6.0-<target>/vein` on your `PATH`. A
+glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on
+v0.6.0's release candidate's binaries, built the same way. On an older distribution, build from source. Put `vein-0.7.0-<target>/vein` on your `PATH`. A
 downloaded `vein about` ends with a line naming the commit and the target it was built from.
 The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
 
@@ -199,10 +207,11 @@ Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.6.0. Each is marked Later (`plans/STATUS.md`, design section 12):
+None of this is in v0.7.0. Each is marked Later (`plans/STATUS.md`, design section 12, ruling
+W5-12):
 
-- an editor for rich text (which script is the owner's open decision; today rich text comes from
-  a form field or an API);
+- captions on files embedded in rich text (the editor lets a writer type one; 0.7.0 drops it on
+  save, since keeping it needs a stored form of its own);
 - webhooks for mail providers that deliver inbound mail by HTTP, as packages of their own;
 - waiting on Blood: trusted proxies matched against the connection's address, upload bodies
   spooled to disk, `vein dev` waiting for its server on Ctrl-C;
