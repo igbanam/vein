@@ -5,8 +5,11 @@ namespace vein.view
 
 /// One form field for the editor: the field's `name` and `id`, its `value` (the stored body in the
 /// editor's form, `vein.richtext.to_editor`) and the direct-upload path `upload_url`
-/// (`vein.storage.DIRECT_UPLOADS_PATH`). A struct so that every call site names each string
-/// (ruling L5-lint).
+/// (`vein.storage.DIRECT_UPLOADS_PATH`). `upload_url` is written only when it is a path on this
+/// site: it starts with `/`, its second byte is neither `/` nor `\`, it holds no control byte (C0 or
+/// DEL) and no space, and `vein.html.is_safe_url` accepts it; any other value turns the editor's
+/// uploads off (ruling L5-upload-url). A struct so that every call site names each string (ruling
+/// L5-lint).
 pub struct EditorField {
     pub name: str
     pub id: str
@@ -20,13 +23,87 @@ pub struct EditorField {
 /// `<script type="module" src="P"></script>` for `vendor/lexxy.js` (same origin, no nonce, no
 /// inline script); then
 /// `<lexxy-editor name id value data-direct-upload-url data-blob-url-template=":signed_id" remote-images="false" highlight='{"buttons":{"color":[],"background-color":[]}}' headings='["h2","h3","h4"]'></lexxy-editor>`.
-/// The field's `name`, `id`, `value` and `upload_url` are escaped. Every path comes from the asset
+/// The field's `name`, `id`, `value` and `upload_url` are escaped. An `upload_url` that is not a
+/// path on this site (see `EditorField`) is not written: the element has `attachments="false"` in
+/// place of `data-direct-upload-url` (Lexxy then offers no upload, so nothing is posted), and the
+/// line before it is `<!-- missing asset: data-direct-upload-url -->`. Every path comes from the asset
 /// manifest and passes `vein.html.is_safe_url`; a name the manifest lacks, or a path the check
 /// refuses, writes the missing-asset comment `stylesheet_link_tag` writes, in that tag's place
 /// (contracts 13). Written through `raw_trusted`, as `javascript_importmap_tags` is (the ledger
 /// allows this one place).
-// pending: WP-54
 pub fn rich_text_editor(field: EditorField) -> html.Html needs { vein.assets.Manifest } {
-    assert false
-    html.Html.empty()
+    let value = html.escape_attr(field.value)
+    let out = std.bytes.Bytes.with_capacity(value.len().saturating_add(1024))
+    for logical in EDITOR_STYLESHEETS {
+        out.push_str(stylesheet_link_tag(logical).as_str())
+        out.push_str("\n")
+    }
+    if asset_path(EDITOR_SCRIPT) is .Some(path) {
+        out.push_str("<script type=\"module\" src=\"")
+        out.push_str(html.escape_attr(path))
+        out.push_str("\"></script>\n")
+    } else {
+        out.push_str(missing_asset(EDITOR_SCRIPT).as_str())
+        out.push_str("\n")
+    }
+    let uploads = is_same_origin_path(field.upload_url)
+    if !uploads {
+        out.push_str(missing_asset(UPLOAD_ATTRIBUTE).as_str())
+        out.push_str("\n")
+    }
+    out.push_str("<lexxy-editor name=\"")
+    out.push_str(html.escape_attr(field.name))
+    out.push_str("\" id=\"")
+    out.push_str(html.escape_attr(field.id))
+    out.push_str("\" value=\"")
+    out.push_str(value)
+    if uploads {
+        out.push_str("\" data-direct-upload-url=\"")
+        out.push_str(html.escape_attr(field.upload_url))
+        out.push_str("\" ")
+    } else {
+        out.push_str("\" attachments=\"false\" ")
+    }
+    out.push_str(EDITOR_SETTINGS)
+    out.push_str("></lexxy-editor>")
+    // Every hole is a field string through `html.escape_attr`, a manifest path through
+    // `is_safe_url` and `html.escape_attr` (here or in `stylesheet_link_tag`), or a missing-asset
+    // comment through `html.escape_text`; the rest are the constants above. The builder refuses
+    // holes in `script` and `link href` (W1-11), so this is the ledger's place for `raw_trusted`
+    // (W5-8).
+    html.Html.raw_trusted(out.into_str_lossy())
 }
+
+// Lexxy's three stylesheets (not `vendor/lexxy.css`, which only `@import`s the others) and Vein's,
+// in the order they are linked (W5-15).
+priv const EDITOR_STYLESHEETS: [str; 4] = [
+    "vendor/lexxy-variables.css"
+    "vendor/lexxy-content.css"
+    "vendor/lexxy-editor.css"
+    "vein/editor.css"
+]
+
+// Lexxy's module.
+priv const EDITOR_SCRIPT: str = "vendor/lexxy.js"
+
+// The name the missing-asset comment gives a refused upload URL.
+priv const UPLOAD_ATTRIBUTE: str = "data-direct-upload-url"
+
+// Whether `url` is a path on this site (ruling L5-upload-url): it starts with `/`, its second byte
+// is neither `/` nor `\` (a browser reads both as another host), it holds no control byte (C0 or
+// DEL) and no space, and `vein.html.is_safe_url` accepts it.
+priv fn is_same_origin_path(url: str) -> bool {
+    let n = url.len()
+    if n == 0 || url.byte(0) != '/' { return false }
+    if n > 1 && (url.byte(1) == '/' || url.byte(1) == '\\') { return false }
+    for i in 0..n {
+        let c = url.byte(i)
+        if c <= ' ' || c == 0x7f { return false }
+    }
+    vein.html.is_safe_url(url)
+}
+
+// The element's fixed attributes: uploaded files are addressed by their signed id, no off-site
+// images, no colour highlights, headings `h2` to `h4` (W5-8; the spike's findings (b) and 4). The
+// JSON values are in single quotes because they hold `"`.
+priv const EDITOR_SETTINGS: str = "data-blob-url-template=\":signed_id\" remote-images=\"false\" highlight='{\"buttons\":{\"color\":[],\"background-color\":[]}}' headings='[\"h2\",\"h3\",\"h4\"]'"
