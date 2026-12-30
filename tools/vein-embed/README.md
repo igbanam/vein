@@ -25,3 +25,7 @@ read or written or is too large, 2 for a usage error.
 - After changing `pkg/vein/cable/js/vein_cable.js` or `pkg/vein/storage/js/vein_upload.js`, update
   its `SHA256SUMS`, re-embed it with this tool, and copy it to `examples/blog/assets/vein/`
   (`AGENTS.md`).
+- The vendored Lexxy is re-embedded into `lexxy.blood` only after an owner-approved upgrade
+  (`vendor/lexxy/README.md` gives the command). After changing
+  `pkg/vein/richtext/css/vein_editor.css`, update its `SHA256SUMS` and re-embed it:
+  `blood run vein_embed.main -- pkg/vein/richtext/css/vein_editor.css vein.gen.VEIN_EDITOR_CSS pkg/vein/gen/generators/scripts/vein_editor_css.blood`.
