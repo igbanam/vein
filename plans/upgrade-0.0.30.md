@@ -72,15 +72,16 @@ Measured on branch `up30-survey` (worktree `../vein-up30`) and on a `git archive
 - Modify: `docs/design/2026-12-24-vein-contracts.md` section 1 (the `vein.testing` ceiling gains `.Random`; `vein.cable.pg` gains upstream `sql`), `pkg/vein/gen/graph.blood` (the same rows, plus first-party rows re-read from `blood pkg add` on 0.0.30: `sql.sqlite`/`bsqlite` `.Random`, `sql.pg` now depends on `crypto`)
 - Modify: `tools/vein-check/table.blood` (`approved_first_party()` gains `"crypto"` after `"schedule"`, matching design 5's order) and `tools/vein-check/table_tests.blood` (test "crypto is an approved first-party package": `approved_first_party().contains("crypto")`; and a manifest naming `Dep { name: "crypto", source: .Blood, caps: [] }` passes the dependency check)
 - Modify: `pkg/vein/gen/new_app.blood:7` (`VEIN_VERSION = "0.8.0"`, O3) and the tests and fixtures that hold `0.7.0`/`v0.7.0` as the current version (history stays, as in WP-UP25's ruling)
+- Modify: `pkg/vein/gen/generators/editor_tests.blood:185,365`: compare with the literal `/vein/richtext/embeds` instead of `vein.richtext.EMBEDS_PATH`, because contracts 1 gives `vein.gen` no `vein.richtext` edge and 0.0.30 refuses the reference (ruling R3)
 - Modify: the pin texts listed in Global Constraints; `BLOOD_INSTALLER_SHA256` from `tools/install/install.sh` at tag `v0.0.30`; goldens in `pkg/vein/gen/generators/deploy/files_tests.blood`; the probe manifests under `tools/vein-upstream/probes/*/package.blood` that hold a `Grant` (`source: .Blood`)
 
 **Interfaces:**
 - Produces: a workspace where `blood pkg update` succeeds under 0.0.30. Every later task branches from this commit.
 
-- [ ] **Step 1:** Create the upgrade branch from `release`: `git worktree add -b up30 ../vein-up30-port release`. Carry over `plans/upstream/0.0.25-0.0.30/` and this plan from `up30-survey`.
+- [ ] **Step 1:** Work on branch `up30` in `../vein-up30` (ledger ruling R1); the survey and this plan are already there.
 - [ ] **Step 2:** Make the edits above. Commit the pin first and the manifests second (the pin has to move before `blood pkg update`).
 - [ ] **Step 3:** Run `blood pkg update`. Expected: exit 0, with `+Random` printed for `sql.sqlite` and `bsqlite`, and `crypto` added. Commit `package.lock`.
-- [ ] **Step 4:** Run `blood test pkg/vein/gen -k toolchain` and `blood test tools/vein-accept -k toolchain`. Expected: the pin tests pass ("the generator's toolchain is the workspace's pin").
+- [ ] **Step 4:** Run `blood test pkg/vein/gen -k toolchain`. Expected: the pin tests pass ("the generator's toolchain is the workspace's pin"). `tools/vein-accept` cannot compile until Task 5 (ruling R4): set `HOST_TOOLCHAIN` and its test expectations, and leave running them to Task 5.
 - [ ] **Step 5:** Run `blood test pkg/vein/gen -k graph`. Expected: the graph rows match contracts 1.
 - [ ] **Step 6:** Run `blood test tools/vein-check` and `blood run vein_check.main`. Expected: PASS, including "crypto is an approved first-party package". The lockfile's `crypto` entry is not flagged.
 
@@ -139,6 +140,7 @@ Split into 4a (`vein.record`, `vein.cache.db`, `vein.testing`), 4b (`vein.storag
   - `vein.cable.pg`: covered by `tools/vein-pg` check `cable.pg.*` with `sslmode=require`.
 - [ ] **Step 2:** Run `blood test` on those packages. Expected: they fail to check (`tls.Tls` not held).
 - [ ] **Step 3:** Add the `needs` to layer headers and the provides at test and tool roots.
+- [ ] **Step 3b:** Run `blood test tools/vein-accept -k toolchain` (moved here from Task 1, ruling R4). Expected: PASS.
 - [ ] **Step 4:** Run `blood test` on the packages, then `blood run vein_pg.main` on PostgreSQL 15 and 19. Expected: PASS with unchanged counts.
 - [ ] **Step 5:** Commit by path.
 
@@ -154,7 +156,7 @@ Split into 4a (`vein.record`, `vein.cache.db`, `vein.testing`), 4b (`vein.storag
 
 ### Task 7: Generators, the blog example, and acceptance
 
-**Files:** `pkg/vein/gen/generators/app/manifest.blood:105` (writes `Grant { via: [...], source: .Blood, caps: [...] }`) and its tests (`app/api_tests.blood`, `app_tests.blood`, `mailer_tests.blood`); `tools/vein-release/plan.blood:192-195` and `plan_tests.blood:269`; the generators that write a `provide` of `sql.sqlite.*`, `sql.pg.*` or redis (`app/main_file.blood`, `app/site.blood`, `app/api.blood`, `app/storage_sweep.blood`, `session_trim.blood`, `mailer.blood`, `editor.blood`, `api_controller.blood`, and the `*_tests_file` generators): they write `std.sys.Random` needs, and O2's layers for PostgreSQL, Redis and SMTP; `pkg/vein/gen/generators/editor_tests.blood:185,365` (compare with the literal `/vein/richtext/embeds`, because `vein.gen` has no `vein.richtext` edge in contracts 1); `examples/blog/*` (it must match the generators byte for byte wherever goldens say so); `apps/vein/manifest_tests.blood:72` fixture; `vein.record` test for Review Focus 4.
+**Files:** `pkg/vein/gen/generators/app/manifest.blood:105` (writes `Grant { via: [...], source: .Blood, caps: [...] }`) and its tests (`app/api_tests.blood`, `app_tests.blood`, `mailer_tests.blood`); `tools/vein-release/plan.blood:192-195` and `plan_tests.blood:269`; the generators that write a `provide` of `sql.sqlite.*`, `sql.pg.*` or redis (`app/main_file.blood`, `app/site.blood`, `app/api.blood`, `app/storage_sweep.blood`, `session_trim.blood`, `mailer.blood`, `editor.blood`, `api_controller.blood`, and the `*_tests_file` generators): they write `std.sys.Random` needs, and O2's layers for PostgreSQL, Redis and SMTP; `examples/blog/*` (it must match the generators byte for byte wherever goldens say so); `apps/vein/manifest_tests.blood:72` fixture; `vein.record` test for Review Focus 4.
 
 - [ ] **Step 1:** Run `blood test pkg/vein/gen apps/vein tools/vein-release`. Expected: golden and digest failures where the manifest and main text changed.
 - [ ] **Step 2:** Update the generators and the example. Re-record the goldens and the API digests (list the old and new digests in the task report, as WP-UP25 did).
