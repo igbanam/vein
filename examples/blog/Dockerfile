@@ -11,11 +11,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl clang lld git \
  && rm -rf /var/lib/apt/lists/*
 # Blood's installer (https://github.com/anomalyco/blood) at the tag of the toolchain package.blood
-# pins, run only if it is the script whose SHA-256 vein 0.7.0 holds for that tag, and asked for
+# pins, run only if it is the script whose SHA-256 vein 0.8.0 holds for that tag, and asked for
 # that version (with no version it installs the latest release).
 RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o /tmp/install.sh \
  && (echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  /tmp/install.sh" | sha256sum -c --status - \
-     || (echo "error: Blood's installer at v0.0.30 is not the script vein 0.7.0 checked; read the new one before you change the SHA-256 above" >&2; exit 1)) \
+     || (echo "error: Blood's installer at v0.0.30 is not the script vein 0.8.0 checked; read the new one before you change the SHA-256 above" >&2; exit 1)) \
  && sh /tmp/install.sh --version 0.0.30 \
  && /root/.blood/bin/blood toolchain install 0.0.30
 ENV PATH=/root/.blood/bin:$PATH
