@@ -1930,7 +1930,7 @@ pub struct WorkerConfig {
 /// for `Error.Database`. It reads signals between jobs only: when it reads one it logs `Info`
 /// `stopping` on `vein.job.work` with `signal`, at most `config.poll` after the signal when idle,
 /// and after the job in hand (whose `job performed` record comes first) when one is running.
-pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
+pub fn work<J: std.Json + std.Storable>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
     needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
 /// Claims one job on `queues` and runs it; false when there was none (ruling P82). A failure of
@@ -1938,7 +1938,7 @@ pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () fr
 /// failure of `run`, after the retry is recorded, ends `work`; the caller restarts it.
 /// `vein.testing.run_jobs` loops it until false. `Steps` has private fields, so only this package
 /// can build the value `run` takes.
-pub fn perform_next<J: std.Json>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
+pub fn perform_next<J: std.Json + std.Storable>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
     needs { Queue, std.sys.Clock, std.Log } fails { Error, E }
 
 /// Resumable steps inside one job (continuations).
@@ -2920,6 +2920,8 @@ pub service Sockets {
     fn count() -> u64
     fn hold(stream: str, payloads: Vec<Vec<u8>>)          // broadcasts deferred to the next tick, in order
     fn held() -> Vec<(str, Vec<Vec<u8>>)>
+    fn lodge(move fd: std.os.Fd)           // adopt's host descriptor, kept between ticks (Blood 0.0.29)
+    fn lend(raw: i32) -> Option<std.os.Fd> // the pump's Wire takes it, then lodges it again or closes it
 }
 pub layer Sockets.Memory(limits: SocketLimits): Sockets
 pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]) -> Option<http.Outcome>
@@ -2995,7 +2997,11 @@ the identity token (`token`) and the channel's own `subscribed` function, which 
 denies by default (contracts 22); the subscribe frame carries no stream token (PF-20). A foreign `Origin` answers 403 and does not upgrade; a frame over the
 limit closes with 1009; a socket whose outgoing queue passes its limit is closed (Review Focus 6).
 Package tests run over an in-process connection service with a scripted layer; the loopback
-`http.WsConn` run is a recorded integration run (PF-21).
+`http.WsConn` run is a recorded integration run (PF-21). From Blood 0.0.29 (upgrade 0.0.30, Task 6) `adopt` lodges the
+socket's owned `std.os.Fd` in `Sockets` (`lodge`) and `Wire.Live` borrows it per call (`lend`, then
+`lodge` again, or close), since a descriptor number no longer turns back into an `std.os.Fd`
+without `std.os.Libc`; a connection of a custom `http.Transport` (no host descriptor: `into_fd`
+gives it back) is handed back by `adopt`, so the server closes it through its transport.
 
 ### Cable wire protocol v1 (W3-28)
 
@@ -3164,7 +3170,7 @@ pub fn Selection.count(s: Selection) -> u64
 pub fn Selection.text(s: Selection) -> str
 pub fn Selection.attr(s: Selection, name: str) -> Option<str>
 
-pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
+pub fn run_jobs<J: std.Json + std.Storable>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
     needs { vein.job.Queue, vein.job.Queue.MemoryControl, std.sys.Clock, std.Log } fails { vein.job.Error, E }   // W2-30
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```

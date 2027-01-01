@@ -99,22 +99,31 @@ priv service Wire {
     fn close(raw: i32)
 }
 
-/// The real descriptor (spike S12's pattern): an `std.os.Fd` is rebuilt around the raw number for
-/// each call and given back afterwards, so the number stays owned by the socket's record.
-/// `WouldBlock` is matched as `std.sys.IoError { kind: .WouldBlock, .. }` (S12).
-priv layer Wire.Live: Wire needs { std.sys.Net } {
+/// The real descriptor: each call takes the socket's `std.os.Fd` from `Sockets` (`lend`, where
+/// `adopt` lodged it) and gives it back afterwards (`lodge`), so the descriptor stays owned by
+/// `Sockets` between ticks; `close` takes it for good. A number `Sockets` holds no descriptor for
+/// reads and writes as failed. `WouldBlock` is matched as
+/// `std.sys.IoError { kind: .WouldBlock, .. }` (S12).
+priv layer Wire.Live: Wire needs { Sockets, std.sys.Net } {
     fn prepare(raw: i32) -> bool {
-        let fd = std.os.from_raw(raw)
-        let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
-        let _ = std.os.into_raw(move fd)
-        ok
+        match Sockets.lend(raw) {
+            .Some(fd) => {
+                let ok = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+                Sockets.lodge(move fd)
+                ok
+            },
+            .None => false,
+        }
     }
 
     fn recv(raw: i32, max: u64) -> Recv {
-        let fd = std.os.from_raw(raw)
+        let fd = match Sockets.lend(raw) {
+            .Some(fd) => fd,
+            .None => return .Failed,
+        }
         let buf = std.bytes.Bytes.new()
         let got = try std.sys.Net.recv_upto(fd, mut buf, max)
-        let _ = std.os.into_raw(move fd)
+        Sockets.lodge(move fd)
         match got {
             .Ok(0) => .Closed,
             .Ok(_) => .Data(std.bytes.Bytes.into_vec(move buf)),
@@ -124,9 +133,12 @@ priv layer Wire.Live: Wire needs { std.sys.Net } {
     }
 
     fn send(raw: i32, tx: std.bytes.Bytes, from: u64) -> Sent {
-        let fd = std.os.from_raw(raw)
+        let fd = match Sockets.lend(raw) {
+            .Some(fd) => fd,
+            .None => return .Failed,
+        }
         let wrote = try std.sys.Net.send_from(fd, tx, from)
-        let _ = std.os.into_raw(move fd)
+        Sockets.lodge(move fd)
         match wrote {
             .Ok(n) => .Wrote(n),
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Full,
@@ -135,6 +147,9 @@ priv layer Wire.Live: Wire needs { std.sys.Net } {
     }
 
     fn close(raw: i32) {
-        std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+        match Sockets.lend(raw) {
+            .Some(fd) => std.sys.Net.close(move fd) ?? (),
+            .None => {},
+        }
     }
 }

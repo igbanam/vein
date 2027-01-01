@@ -1028,3 +1028,113 @@ test "the sockets a tick's read budget leaves unread are read first next tick" {
         assert unread == 0 && Script.reads(20) == 1
     }
 }
+
+// A connection detached from a custom `http.Transport` (Blood 0.0.29: `into_fd` gives it back):
+// an in-process transport whose one connection, descriptor 100, asks for an upgrade, a poll
+// queue that reports the listener and that connection ready on every wait, and a handler that
+// answers `101` and keeps what the reactor detaches.
+
+/// The listener's descriptor and the one connection's, in `Detaching.Poll` and `OneUpgrade`.
+priv const DETACH_LISTENER: i32 = 3
+priv const DETACH_CONN: i32 = 100
+
+/// A transport with one connection that sends an upgrade request once and takes every write.
+priv struct OneUpgrade {
+    accepted: bool = false
+    asked: bool = false
+    closed: u64 = 0
+}
+
+impl http.Transport for OneUpgrade {
+    fn accept(mut t: Self) -> http.Accepted {
+        if t.accepted { return .Empty }
+        t.accepted = true
+        .Conn { fd: DETACH_CONN }
+    }
+    fn read(mut t: Self, fd: i32, mut rx: std.bytes.Bytes) -> http.Flow {
+        if fd != DETACH_CONN || t.asked { return .Blocked }
+        t.asked = true
+        let before = rx.len()
+        rx.push_str("GET /raw HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: raw/1\r\n\r\n")
+        .Moved { n: rx.len() - before }
+    }
+    fn write(mut _t: Self, _fd: i32, tx: std.bytes.Bytes, from: u64) -> http.Flow {
+        if from >= tx.len() { return .Ended }
+        .Moved { n: tx.len() - from }
+    }
+    fn shutdown_write(mut _t: Self, _fd: i32) {}
+    fn close(mut t: Self, _fd: i32) {
+        t.closed += 1
+    }
+}
+
+/// Answers every request `101` and keeps each connection the reactor detaches.
+priv struct KeepDetached {
+    detached: Vec<http.DetachedConn>
+}
+
+impl http.StreamHandler for KeepDetached {
+    fn check_head(mut _h: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(mut _h: Self, _id: http.ConnId, _req: http.WireRequest, _rx: [u8], date: [u8], _close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let _ = http.write_upgrade_response(mut tx, "raw/1", "", date)
+        .UpgradeDetach
+    }
+    fn on_stream_close(mut _h: Self, _id: http.ConnId, _reason: http.StreamCloseReason) {}
+    fn on_upgrade_detach(mut h: Self, move detached: http.DetachedConn) {
+        h.detached.push_linear(move detached)
+    }
+}
+
+/// `std.sys.Poll.Test` with the listener and the connection ready on every wait.
+priv layer Detaching.Poll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = try std.sys.test_poll_ready(mut p, DETACH_LISTENER, std.sys.ReadySet.of(.Readable))
+        let _ = try std.sys.test_poll_ready(mut p, DETACH_CONN, std.sys.ReadySet.of(.Readable))
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+
+    ..
+}
+
+/// The clock reading of turn `ms`.
+priv fn detach_now(ms: u64) -> http.Now {
+    http.Now { ms, date: http.date_header(std.time.Timestamp { ns: 1_793_661_304_000_000_000 }) }
+}
+
+test "a connection detached from a custom transport is refused, not adopted" {
+    provide { std.sys.Poll.Test, Detaching.Poll, Sockets.Memory(SocketLimits {}) } {
+        let t = OneUpgrade {}
+        let r = http.Reactor.open(http.Config {}, DETACH_LISTENER, 4)?
+        let h = KeepDetached { detached: Vec.new_linear<http.DetachedConn>() }
+        let turn: u64 = 1
+        while h.detached.is_empty_linear() && turn < 8 {
+            if (try r.wait(turn)).is_err() { break }
+            if (try r.dispatch_stream(mut t, mut h, detach_now(turn))).is_err() { break }
+            turn += 1
+        }
+        let KeepDetached { detached } = move h
+        let handed_back: u64 = 0
+        for d in move detached {
+            match adopt(move d) {
+                .Some(back) => {
+                    let (_id, fd, _buffered) = back.into_raw()
+                    if fd == DETACH_CONN { handed_back += 1 }
+                },
+                .None => {},
+            }
+        }
+        r.close(mut t)
+        assert handed_back == 1
+        assert Sockets.count() == 0 && Sockets.refused().is_empty()
+        let lodged = match Sockets.lend(DETACH_CONN) {
+            .Some(fd) => {
+                let _ = std.os.into_raw(move fd)
+                true
+            },
+            .None => false,
+        }
+        assert !lodged
+    }
+}
