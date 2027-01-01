@@ -13,7 +13,7 @@ The website has the tour, the demos and the documentation: <https://igbanam.gith
 
 ## What you get
 
-One `vein new` writes an app that builds, passes its tests and serves a page. In v0.7.0 it has:
+One `vein new` writes an app that builds, passes its tests and serves a page. In v0.8.0 it has:
 
 - **Records and pages.** Models, migrations, validations, typed routes, templates that escape
   every value by where it sits, and a scaffold generator that writes all of it with tests.
@@ -57,7 +57,7 @@ That is a blog with posts whose body is sanitised rich text written in an editor
 and a passing test suite, served on port 3000.
 Generating sign-in does not guard the posts: you add `Authentication.require()` to the actions
 that write, as the tutorial shows. `vein new`
-fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.7.0`); to use an
+fetches Vein's packages from GitHub at the tag matching the `vein` you installed (`v0.8.0`); to use an
 unreleased commit, pin it with `vein new blog --vein-rev <commit>`. Without the dev loop,
 `vein build` makes the release binary and `./blog serve` runs it.
 
@@ -85,7 +85,13 @@ the transaction itself: the
 
 ## Status
 
-Early. v0.7.0 (wave 5) gives a `rich_text` field a real editor: Lexxy, vendored from its gem
+Early. v0.8.0 (wave 5b) moves v0.7.0 to Blood 0.0.30 and adds no feature. An app now names
+the TLS and the cryptography it runs under, at its root: Blood's pure-Blood layers
+`tls.Unaudited` and, for PostgreSQL, `crypto.Unaudited`, the same unaudited code that ran unnamed
+before; and every grant in a manifest names its source. An app made by 0.7.0 moves with the steps
+on the [upgrading page](https://igbanam.github.io/vein/docs/upgrading/#from-0-7-0).
+
+v0.7.0 (wave 5) gives a `rich_text` field a real editor: Lexxy, vendored from its gem
 with checksums, loaded only on a page whose form has one, and written into an app with its first
 `rich_text` field (`vein generate editor` puts it into an older app); files dropped into it
 upload through Vein's direct uploads and a third Vein-authored script, stored rich text keeps
@@ -118,15 +124,20 @@ matters yet.
 ## Requirements
 
 - Blood 0.0.30 (the toolchain pin is exact)
-- Clang 16 or newer (and lld on Linux), and Git
+- Clang 18 or newer on arm64 (Apple Clang 17 or newer on a Mac), Clang 16 or newer on x86-64; lld
+  on Linux; and Git
 - macOS on Apple silicon, or Linux on arm64 or x86-64
 - for a PostgreSQL app, PostgreSQL 15 or newer (19 recommended)
 
-**If you have an app made by Vein 0.4.** It is pinned to Blood 0.0.23, which Blood 0.0.25 refuses
-("pins Blood 0.0.23, which is older than the minimum allowed checkout pin 0.0.24"). Raise its pins
-as the [upgrade steps](https://igbanam.github.io/vein/docs/upgrading/#from-0-4-0) say. If you had
-exported `BLOOD_TOOLCHAIN=0.0.23` for Vein 0.4, unset it first: Vein 0.5.0, 0.6.0 and 0.7.0 need no such
-variable, and an upgraded app is refused while it is set.
+**If you have an app made by Vein 0.5.0, 0.6.0 or 0.7.0.** It is pinned to Blood 0.0.25, which
+Blood 0.0.30 refuses ("pins Blood 0.0.25, which is older than the minimum allowed checkout pin
+0.0.30"). Move it to 0.8.0 with the
+[upgrade steps](https://igbanam.github.io/vein/docs/upgrading/#from-0-7-0). Until then, put
+`BLOOD_TOOLCHAIN=0.0.25` in front of each command in that app (`BLOOD_TOOLCHAIN=0.0.25 vein test`,
+with the `vein` that made it; `blood toolchain install 0.0.25` once), and do not export it: Blood
+0.0.25 cannot read what Vein 0.8.0 writes, so while it is set, the recipe below and an upgraded
+app fail with "Grant has no field 'source'". An app made by Vein 0.4 is pinned to Blood 0.0.23;
+the upgrading page has its steps too.
 
 ## Install `vein`
 
@@ -145,21 +156,21 @@ brew install igbanam/servings/vein
 
 ### Download
 
-From v0.6.0 each release carries a prebuilt `vein`: for v0.7.0, `vein-0.7.0-macos-arm64.tar.gz`,
-`vein-0.7.0-linux-arm64.tar.gz` and `vein-0.7.0-linux-x86_64.tar.gz`, with `SHA256SUMS`.
+From v0.6.0 each release carries a prebuilt `vein`: for v0.8.0, `vein-0.8.0-macos-arm64.tar.gz`,
+`vein-0.8.0-linux-arm64.tar.gz` and `vein-0.8.0-linux-x86_64.tar.gz`, with `SHA256SUMS`.
 Download with `curl` (on macOS a browser's download is quarantined and refused):
 
 ```sh
-curl -fLO https://github.com/igbanam/vein/releases/download/v0.7.0/vein-0.7.0-macos-arm64.tar.gz
-curl -fLO https://github.com/igbanam/vein/releases/download/v0.7.0/SHA256SUMS
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.8.0/vein-0.8.0-macos-arm64.tar.gz
+curl -fLO https://github.com/igbanam/vein/releases/download/v0.8.0/SHA256SUMS
 shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf vein-0.7.0-macos-arm64.tar.gz
+tar -xzf vein-0.8.0-macos-arm64.tar.gz
 ```
 
 On Linux name `linux-arm64` or `linux-x86_64` instead and check with
 `sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 and need
 glibc 2.36 or newer (for example Debian 12 or Ubuntu 24.04); they do not start on Ubuntu 22.04 or
-RHEL 9. On an older distribution, build from source. Put `vein-0.7.0-<target>/vein` on your `PATH`. A
+RHEL 9. On an older distribution, build from source. Put `vein-0.8.0-<target>/vein` on your `PATH`. A
 downloaded `vein about` ends with a line naming the commit and the target it was built from.
 The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
 
@@ -185,10 +196,10 @@ Package {
         Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.8.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
-        Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
-        Grant { via: ["veincli", "vein"], caps: [.Clock, .Env, .Fs, .Random] }
-        Grant { via: ["veincli", "vein.assets"], caps: [.Fs] }
-        Grant { via: ["veincli", "vein.crypto"], caps: [.Clock, .Random] }
+        Grant { via: ["veincli", "vein", "config"], source: .Blood, caps: [.Env, .Fs] }
+        Grant { via: ["veincli", "vein"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Grant { via: ["veincli", "vein.assets"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/assets" }, caps: [.Fs] }
+        Grant { via: ["veincli", "vein.crypto"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/crypto" }, caps: [.Clock, .Random] }
     ]
 }
 ```
@@ -222,10 +233,10 @@ Then follow [A first example](#a-first-example) above.
 
 ## What is coming
 
-None of this is in v0.7.0. Each is marked Later (`plans/STATUS.md`, design section 12, ruling
+None of this is in v0.8.0. Each is marked Later (`plans/STATUS.md`, design section 12, ruling
 W5-12):
 
-- captions on files embedded in rich text (the editor lets a writer type one; 0.7.0 drops it on
+- captions on files embedded in rich text (the editor lets a writer type one; Vein drops it on
   save, since keeping it needs a stored form of its own);
 - webhooks for mail providers that deliver inbound mail by HTTP, as packages of their own;
 - waiting on Blood: trusted proxies matched against the connection's address, upload bodies

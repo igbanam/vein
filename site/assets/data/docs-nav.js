@@ -39,7 +39,7 @@ export const DOCS = [
     group: 'Reference',
     pages: [
       { slug: 'cli', title: 'The vein command', summary: 'Generators, the server, migrations and the other subcommands.' },
-      { slug: 'upgrading', title: 'Upgrading', summary: 'Moving an app to v0.7.0, step by step, and the known limits of that version.' },
+      { slug: 'upgrading', title: 'Upgrading', summary: 'Moving an app to v0.8.0, step by step, and the known limits of that version.' },
       { slug: 'philosophy', title: 'Philosophy', summary: 'Convention over configuration, explicit capabilities, and the trade-offs.' },
       { slug: 'rails-to-vein', title: 'Rails to Vein', summary: 'A map from Rails ideas to their Vein counterparts.' },
       { slug: 'design', title: 'Design documents', summary: 'The design, the package contracts and the work packages on GitHub.' },
