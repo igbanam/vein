@@ -37,7 +37,9 @@ pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
             blocked.push("symbol ${s.path}: ${unrecorded(before.toolchain)}")
             continue
         }
-        if changed(.Break, s.path, old, value_of(after.signatures, s.path), s.used_by) is .Some(f) { found.push(f) }
+        let now = value_of(after.signatures, s.path)
+        if now is .Some(text) && comparable(text) == comparable(old) { continue }
+        if changed(.Break, s.path, old, now, s.used_by) is .Some(f) { found.push(f) }
     }
     for pair in before.signatures {
         if !pair.0.starts_with("derive:") || is_blocked(pair.1) { continue }
@@ -405,14 +407,17 @@ priv fn is_kind(word: str) -> bool {
 }
 
 /// Pure: the public names `blood map --sig '<package>.*'` lists, qualified by `package`, in the
-/// order printed.
+/// order printed. 0.0.30 prints a name already qualified (`pub struct http.MethodSet`); it is
+/// kept as printed.
 pub fn public_names(package: str, output: str) -> Vec<str> {
     let names: Vec<str> = []
+    let own = "$package."
     for raw in output.lines() {
         let line = raw.trim()
         if !line.starts_with("pub ") { continue }
         let name = item_name(line)
-        if !name.is_empty() { names.push("$package.$name") }
+        if name.is_empty() { continue }
+        names.push(if name.starts_with(own) { name } else { "$own$name" })
     }
     names
 }
@@ -593,6 +598,82 @@ priv fn widened(manifest: str, cap: str, lists: str) -> str {
     out
 }
 
+/// What `blood pkg update` prints, up to the name, for a dependency its toolchain's Blood
+/// repository does not have (0.0.25 has no `crypto`).
+priv const NOT_OFFICIAL: str = "official package '"
+
+/// Pure: the dependency a refused `blood pkg update` says its toolchain does not have, or `.None`.
+priv fn missing_official(output: str) -> Option<str> {
+    for raw in output.lines() {
+        let parts = raw.split(NOT_OFFICIAL)
+        if parts.len() < 2 || !raw.contains("' not found") { continue }
+        let name = parts[1].split("'")
+        if !name.is_empty() && !name[0].is_empty() { return .Some(name[0].clone()) }
+    }
+    .None
+}
+
+/// Pure: `manifest` without its one-line `Dep` on `name`.
+priv fn without_dep(manifest: str, name: str) -> str {
+    let out = ""
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        if line.starts_with("Dep {") && quoted_name(line) is .Some(n) && n == name { continue }
+        out.push("$raw\n")
+    }
+    out
+}
+
+/// Pure: a signature as compared across toolchains. From 0.0.30 `blood show --sig` qualifies the
+/// declared name (`pub fn http.Response.text(`, 0.0.25 `pub fn Response.text(`), breaks a long
+/// parameter list as `( a, b, )` and no longer prints an intrinsic body (`= @intrinsic(..)`): the
+/// first line's declared name is cut to its last segment, the space after `(` and the comma before
+/// `)` are dropped, and an intrinsic body is left out.
+priv fn comparable(text: str) -> str {
+    let out = ""
+    let first = true
+    for raw in text.lines() {
+        if !first { out.push("\n") }
+        out.push(if first { unqualified(raw) } else { raw.clone() })
+        first = false
+    }
+    out.replace("( ", "(").replace(", )", ")")
+}
+
+/// Pure: a declaration line with its declared name cut to the last segment and without an
+/// intrinsic body.
+priv fn unqualified(line: str) -> str {
+    let words: Vec<str> = []
+    let seen_kind = false
+    let done = false
+    for word in line.split(" ") {
+        if seen_kind && !done {
+            words.push(last_name(word))
+            done = true
+            continue
+        }
+        if is_kind(word) { seen_kind = true }
+        words.push(word.clone())
+    }
+    let cut = joined(words, " ").split(" = @intrinsic(")
+    if cut.is_empty() { "" } else { cut[0].clone() }
+}
+
+/// Pure: a declared name word (`http.Response.json<T:`) with the name before its first `(`, `<`,
+/// `:` or `{` cut to its last segment (`json<T:`).
+priv fn last_name(word: str) -> str {
+    let end = word.len()
+    for i in 0..word.len() {
+        let b = std.text.byte(word, i)
+        if b == 40 || b == 60 || b == 58 || b == 123 {
+            end = i
+            break
+        }
+    }
+    if end == 0 { return word.clone() }
+    "${last_segment(word[0..end].clone())}${word[end..word.len()].clone()}"
+}
+
 /// How many refusals of `blood pkg update` the survey answers on its copy before it gives up; each
 /// answer widens what one refusal names (0.0.30 names one ceiling at a time).
 priv const WIDEN_ROUNDS: u64 = 60
@@ -713,6 +794,16 @@ pub fn names_under(root: str, toolchain: str) -> Result<Vec<str>, str>
 {
     let manifest = std.sys.Fs.read_text(std.path.join(root, "tools/vein-inventory/package.blood"))?
     let ready = prepare(manifest, STUB, .Some(toolchain.clone()))?
+    // An older toolchain may lack a package the inventory depends on today (0.0.25 has no
+    // `crypto`): its names are listed without it. Each pass leaves out one more.
+    let passes: u64 = 0
+    while !ready.update.ok && passes < WIDEN_ROUNDS {
+        let .Some(gone) = missing_official(ready.update.text) else { break }
+        passes = passes + 1
+        ready.temp.close_quiet()
+        manifest = without_dep(manifest, gone)
+        ready = prepare(manifest, STUB, .Some(toolchain.clone()))?
+    }
     if !ready.update.ok {
         ready.temp.close_quiet()
         return .Err("public names under $toolchain: ${answer_or_blocked("pkg update", ready.update)}")
