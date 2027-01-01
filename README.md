@@ -134,6 +134,15 @@ Install [Blood](https://github.com/anomalyco/blood) first; `blood` downloads the
 and Blood's own packages itself, and `vein` runs `blood` for you. No checkout of Vein or Blood is
 needed.
 
+### Homebrew
+
+On macOS (Apple silicon), or Linux with glibc 2.36 or newer:
+
+```sh
+brew tap igbanam/servings
+brew install igbanam/servings/vein
+```
+
 ### Download
 
 From v0.6.0 each release carries a prebuilt `vein`: for v0.7.0, `vein-0.7.0-macos-arm64.tar.gz`,
@@ -149,8 +158,8 @@ tar -xzf vein-0.7.0-macos-arm64.tar.gz
 
 On Linux name `linux-arm64` or `linux-x86_64` instead and check with
 `sha256sum -c --ignore-missing SHA256SUMS`. The Linux archives are built on Debian 13 and need
-glibc 2.34 or newer (for example Debian 12, Ubuntu 22.04 or RHEL 9 and later); measured on
-v0.6.0's release candidate's binaries, built the same way. On an older distribution, build from source. Put `vein-0.7.0-<target>/vein` on your `PATH`. A
+glibc 2.36 or newer (for example Debian 12 or Ubuntu 24.04); they do not start on Ubuntu 22.04 or
+RHEL 9. On an older distribution, build from source. Put `vein-0.7.0-<target>/vein` on your `PATH`. A
 downloaded `vein about` ends with a line naming the commit and the target it was built from.
 The [installation page](https://igbanam.github.io/vein/docs/installation/) has the details.
 

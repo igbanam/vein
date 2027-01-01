@@ -200,6 +200,10 @@ all of them in one commit:
    ("None of this is in v0.5.0", "what `vein new` of v0.5.0 writes", a demo's caption). A caption
    or a quoted output may move only after the code or the output was compared again.
 
+   Once the GitHub Release has its archives, move the Homebrew formula too: `version`, the URLs
+   and the sums of `Formula/vein.rb` in `igbanam/homebrew-servings`, from the release's
+   `SHA256SUMS`. Try it on macOS and in a Linux container.
+
    The new pages for a wave (a feature page, the steps in `site/docs/upgrading/index.html`) are
    part of the same change: the site is Vein's documentation, so a wave is not recorded until
    the site says what is in it.
