@@ -2,7 +2,8 @@
 
 Every entry is "Ready to file". Entry format: title, Blood version, minimal reproduction, what
 Vein did instead, and the ruling it caused. Each entry names the release it was first seen on;
-the last section, "Re-tried on Blood 0.0.25", says what each one does on 0.0.25.
+the section "Re-tried on Blood 0.0.25" says what each one did on 0.0.25, and the last section, "Re-tried on
+Blood 0.0.30", what each one does on 0.0.30.
 
 ## The tape (VM) engine refuses host effects
 
@@ -954,3 +955,82 @@ Filed upstream by the owner (2026-12-28): https://github.com/anomalyco/blood/iss
 - Vein: no workaround in 0.6.0; a known limit (ruling L-db-hang-limit; contracts 20, the site's
   deployment and live-updates pages, the release notes). Step A's measurements:
   `plans/wp/WP-43c-2.md`, "Item 13, Step A".
+
+## Re-tried on Blood 0.0.30 (the port for Vein 0.8.0, 2027-01-01)
+
+Every open entry above was tried again on Blood 0.0.30 (`blood 0.0.30 (#76630ce8, store vintage
+#0a10e4f8)`) by the port's Task 9, each with a short probe: standalone packages and small
+workspaces in a scratch folder outside the repository, each with its own `BLOOD_DB`, and, for the
+entries that need Vein's own derives or tables, a test file added to `pkg/vein/model`,
+`pkg/vein/record` or `pkg/vein/storage` for one run and removed (`git status` clean after each).
+`blood show`/`blood map` answers were taken in this worktree (0.0.30) and in the `release`
+checkout (0.0.25) and compared. Result: **0.0.30 lifts none of them**; one entry (the tape) is
+narrower; three messages now say what to write. Nothing in Vein changes; each entry stays ready
+to file with "0.0.30" added to its version.
+
+| Entry | On 0.0.30 | Evidence |
+|---|---|---|
+| The tape (VM) engine refuses host effects | Open, narrower | Eight `test "fuzz: …" (seed: u64, mut t: std.Tape)` tests in one package (`std.enc.push_hex`; `MemFs` + `make_dir_all`; `http.Form.parse`; `std.url.encode_component`; `std.sys.Clock.Test` provided; a layer holding `Shared.new_mutex`; `std.crypto.sha256`; `html"<p>${s}</p>"`). `blood test`: all 8 pass; the seven run on the VM, and the `html` one now runs on the **native** engine (0.0.25 refused it). `blood test --fuzz 5s -k fuzz`: seven pass (42,038 to 238,614 cases), the `html` one is still refused ("host effects require native execution"). **Gate 5 changed**: `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release` ran all 8 (`release`, `picked=8 executed=8 passed=8 refused=0`), where 0.0.25 refused every tape test ("allocator checks require native execution"). The ledger's "gate 5 refuses tape tests" no longer holds on 0.0.30 (routed to the final gates). |
+| A closure parameter cannot carry `needs` | Open | `priv fn with<R>(act: () -> R needs { Session } from { act }) -> R`: `[load] rejected syntax_error: expected comma, newline or )`. Without it, `with { => Session.id() }` in a test: `service_wiring: this call needs zz02b.Session, which the enclosing definition does not hold`. |
+| A `priv` function on a type is visible only in its own file | Open | `priv fn R.make()` in `a.blood`, `R.make()` in `b.blood`: `[check] rejected trait_impl: no trait impl providing make for zz03.R`. |
+| An attribute that names a function is refused on a field of generic type | Open | In `pkg/vein/model` (removed after): `@vein.model.Validate(validate: …)` on `note: Option<str>`, for a function of `Option<str>` and of `str`: `[expand] rejected derive_attr: generic attribute named type (Validate_for_ZzReviewer)` both times. |
+| An app cannot learn its peer address | Open | `blood show http.Request`, `http.RequestMeta`: identical to 0.0.25's. `blood map --sig 'http.*'` has no `peer` or `remote_addr` item for a request (its `peer` hits are TLS and H1 internals). |
+| `sql.sqlite` refuses `pragma_index_list` | Open | Under `sql.sqlite.Memory` (with `std.sys.Random.Fixed`, now needed): the `sqlite_master` query passes, `SELECT name FROM pragma_index_list('articles')` fails `sql.Error.Usage`. `blood show sql.Error` identical to 0.0.25's. |
+| A failing callback cannot be passed to `sql.load_many_*` | Not reproduced (as on 0.0.25) | `sql.load_many_chunked_with_key<Comment, i64>(…, \|k\| key_of(k)?) catch { _ => return 0 }` with `key_of` failing `sql.Error`: `ok: check`. |
+| `http.ServerConfig.addr` is an IPv4 `u32` | Open | `blood show http.ServerConfig` identical: `pub addr: u32 = LOOPBACK`. (`std.sys.Net` gained `set_v6_only`, but `http` binds by the `u32`.) |
+| A `priv` layer can be provided only in the file that declares it | Open | `[load] rejected privacy_violation: zz09.Wire.Tcp is a file-private companion: provide it in the file that declares it or mark it pub`. |
+| A generic function cannot catch its callback's open `fails E` | Open; the message says more | `[check] rejected unhandled_failure: an open callback failure row (fails E) cannot be caught here: forward it with ?, or drop fails E from the callback … and have the callback return Result<T, E> …`. |
+| A slice cannot be a `shareable` layer's state | Open, as on 0.0.25 | `layer_service_mismatch: … its parameter table of type [u64] is not both Shareable and Portable: use an owned Vec<T> instead of a borrowed slice, or drop shareable from the service`. |
+| Code cannot read the build mode | Open | `blood map --sig std.sys` has no debug/release/build-mode item (only the `release` functions of locks, wakers and `WatchedSpawn`). |
+| `std.sys.Fs.write` takes no mode and creates `0600` | Open | `fn std.sys.Fs.write(path: str, bytes: std.Vec<u8>) fails { IoError }`; a built program wrote a new file under umask 022: `-rw------- 600`. |
+| A text literal refuses `\xNN` at 0x80 and above | Open | `"caf\xC3\xA9"`: `[load] rejected syntax_error: hex escape must be ASCII`. |
+| A deriver cannot see another deriver's field attribute | Open | `blood show std.meta.Field`: the same `attrs` sentence; 0.0.30 adds only `may_borrow: bool`. |
+| `std.Log` has only `Null` | Open for a writing layer | `blood map std.Log`: `Null` and a new `std.Log.Sim` (`std/sim/log.blood`: "a terminal, in-memory `std.Log` layer for tests"), which writes nothing out. (Superseded for Vein by `log`, P89.) |
+| Facts: an app outside any workspace fetching Vein (F-P85) | Hold, with 0.0.27's rule | Apps made by `vein` 0.7.0 and moved to 0.8.0 fetch Vein from a Git source (`file://`, `BLOOD_PKG_ALLOW_LOCAL=1`), lock, check, lint 0 and pass their tests on 0.0.30 (`plans/wp/upgrade-0.7.0-to-0.8.0.md`). Each grant now names its source, and a grant to a direct dependency is refused ("a direct dependency's authority stays on its Dep edge, not a grant"). |
+| A dependency's `main` cannot be built from a host package (F-P93) | Open | A host package with a Git dependency (`file://`) on a package `tool` whose `main` provides `std.sys.Host`: `blood check` and `blood build tool.main` in the host both answer `service_wiring: a fetched package uses the service its caller installed: only the project itself may wire std.sys.Host (tool.main)`. |
+| `sql` encodes no decimal or date type | Open | `blood map --sig sql`: `ToVal`/`FromVal` for `sql.Val`, `Vec<u8>`, `bool`, the numbers and `str` (and `Option<T>`); none for `decimal.Decimal` or a date. |
+| `http.ApiContract` drops a mounted service's name | Open | `blood show http.EndpointContract` identical to 0.0.25's. |
+| `http.openapi` takes no title or version | Open | `blood show http.openapi` identical to 0.0.25's. |
+| A program started by `blood run` cannot run `blood` under another toolchain | Open | A package pinned 0.0.25 whose `main` runs `blood --version`, with 0.0.30 first on `PATH`: `BLOOD_TOOLCHAIN=0.0.25 blood run zzrun.main` printed `ran: blood 0.0.30 (#76630ce8, …)`, while `BLOOD_TOOLCHAIN=0.0.25 blood --version` printed `blood 0.0.25`. |
+| `BLOOD_DB` inside the workspace is refused, `--db` with the same path is accepted | Open | `BLOOD_DB=<ws>/.store blood check`: `error: cache directory … is inside checkout …; choose a directory outside the checkout`, exit 2; `--db <ws>/.store`: accepted. New beside it (0.0.26, measured on 0.0.30): an explicit `BLOOD_DB` bound to another workspace exits 2 ("belongs to workspace …; use a fresh --db or run `blood load .` … to rebind it"), where 0.0.25 warned and used the other workspace's root. |
+| `html"..."` writes an https hole / `javascript:` outside its URL list; the policy note | Open; unchanged where recorded | `pkg/vein/html/upstream_tests.blood` 4 of 4 on 0.0.30 (Task 8). The minting table: compared item by item (0.0.30's `blood map` qualifies every item), `html` gains only a read-only parser (`html.parse`, `Tree`, `Node`), `http` the same three sinks, `md` none; contracts 5. |
+| Tape entry (the `html` interpolator) | Narrower | The first row's `html` test: passes on the native engine under plain `blood test`; still refused under `--fuzz`. |
+| A custom column type cannot declare its SQL type | Open | In `pkg/vein/record` (removed after), a struct with `at: vein.record.Time` and no field attribute: `create_table_sql(.Sqlite)` is `CREATE TABLE IF NOT EXISTS "stamps" ("id" INTEGER PRIMARY KEY NOT NULL, "at" TEXT NOT NULL)`. |
+| `std.sys.Command` finds `program` on the caller's `PATH`, not on `env`'s | Open | A built program, `program: "zzprobe"`, `env: ["PATH=<dir>:/usr/bin:/bin"]`: with `<dir>` absent from its own `PATH`, "could not run"; with `<dir>` on its own `PATH` and `env`'s `PATH` a missing folder, it ran. `blood show std.sys.Command` keeps "looks up on `PATH` when it's a bare name" (0.0.30 adds Windows notes only). |
+| A non-entry function cannot `provide` another package's layer without `needs` of its service | Open; the message says what to write | A three-package workspace: `service_wiring: cannot provide layer zz30c.S in a non-entry function without holding its service: declare needs { zz30a.S } on this function (naming the service, not the layer zz30c.S), or wire provide { zz30c.S } at main / test`. (The same rule, met through `sql.sqlite.Open`'s new `std.sys.Random` need, points at the wrong fix; see "New on 0.0.30".) |
+| Spike S12: a WebSocket read and written from the server tick | Not re-run (a spike keeps the toolchain it was measured on); its friction is open | `blood map --sig 'http.*'` on 0.0.30: the client `WsClient`/`WsConn` and the upgrade helpers (`write_websocket_upgrade`, `Conn.enter_upgraded`), the same as 0.0.25's; no server-side WebSocket connection. The cable's sockets pass their tests on 0.0.30 (Task 4c; `Sockets` gained `lodge`/`lend`, ruling R11). |
+| Probe S13: two `sql.sqlite.Memory` layers in nested `provide` | Holds | `baseline-0.0.30.json`: `nested_db: Passes` (with `std.sys.Random.Fixed` added to the probe). |
+| `http`'s graceful drain waits for connections that sent no request, and reads no signal while draining | Open | An app made by `vein` 0.7.0, moved to 0.8.0 and built on 0.0.30 (`web.drain_ms = 1000`), `serve --addr 127.0.0.1 --port 3917`, then `kill -INT`: nothing open, exit 0 after 0.06 s (`stopped drain_ms=0`); a connection that sent no bytes, 1.09 s (`drain_ms=1000`); the same and a second `kill -INT` 0.3 s later, 1.08 s (`drain_ms=1002`). `http`'s source was not re-read (`blood show` does not reach its private server loop). |
+| `image.decode` answers `Malformed` for a PNG over about 16 MiB | Open, the same sizes | The entry's `ffmpeg testsrc` files, made again byte for byte (16,699,429; 16,853,813; 21,668,027 bytes), decoded by a built program with `image.Caps { max_pixels: 16_777_216 }`: ok, `Error.Malformed`, `Error.Malformed`. A single-IDAT PNG of 17,283,788 bytes (written by a script) decodes, as wave 4 found. |
+| A second `blood` workspace command in a later image layer fails with errno 18 | Not re-run | It needs a Linux image with Blood 0.0.30 installed and two build layers; no image was built for this release. The generated Dockerfile still runs one `blood` command. |
+| `sql.pg` reads PostgreSQL 18's `RESTRICT` refusal as `Constraint` | Open | `blood show sql.pg.map_sqlstate`: `23505` → `UniqueViolation`, `23503` → `ForeignKeyViolation`, every other `23…` → `Constraint`; `23001` is not named. |
+| `sql.sqlite` refuses some correlated subqueries with `Usage` | Open | In `pkg/vein/storage` (appended to `blob_tests.blood` for one run, restored with `git checkout`), the entry's three forms on rows: `Usage`, `Usage`, `Usage`; the rewritten fourth form runs. |
+| `blood build` refuses a `vein.job.work` call in a nested `provide` with `UseUninit` | Not re-run | The reproduction is a generated app with the workaround (`work_beside`) undone; gate 8 built its eight apps with `--release` on 0.0.30, the workaround in place, with no `UseUninit` (Task 7). |
+| `pg` has no read deadline on a query (anomalyco/blood#10933) | Open | `blood show pg.Config`: `connect_timeout_ms` is its only time limit; `pg.TcpTransport.read_some` still calls `std.sys.Net.recv_upto` with no deadline, and `std.sys.Net` has no socket option for one. |
+
+Also carried by entries' workarounds and re-checked: `http.BodyPlan` is byte for byte 0.0.25's
+("`Spool`, `Pipe`, and `Worker` honor tighter `max_bytes` caps … until their dedicated runtime
+lanes land"), so upload bodies are still held in memory.
+
+### New on 0.0.30
+
+Recorded for the owner; none needs Vein code beyond what the port did.
+
+- **A pin below 0.0.30 is refused.** `blood: ./package.blood pins Blood 0.0.25, which is older
+  than the minimum allowed checkout pin 0.0.30; raise the pin, or set BLOOD_TOOLCHAIN=0.0.25 (or
+  BLOOD_TOOLCHAIN=local) if you trust this checkout; to upgrade, run `BLOOD_TOOLCHAIN=local blood
+  rewrite --to 0.0.30 --from 0.0.25` …` (exit 2). Not friction: the same rule as 0.0.25's. With
+  `BLOOD_TOOLCHAIN=0.0.25` exported, a 0.0.30 manifest is refused in turn ("Grant has no field
+  'source'"), so the stopgap is per command (the upgrade notes say so).
+- **A misleading fix for `sql.sqlite.Open`'s new need (ready to file).** In a function that is
+  not `main` or a test, `provide { sql.sqlite.Open(…) }` without `std.sys.Random` in the
+  function's `needs` is refused with "cannot provide layer `sql.sqlite.Open` in a non-entry
+  function without holding its service: declare `needs { sql.sqlite.Sqlite, sql.Db }` on this
+  function". The fix is `std.sys.Random` in `needs` (what the layer needs), not the services the
+  message names. Wanted: name the missing dependency of the layer. Met 9 times in a generated
+  app's `main.blood`, and 11 times in the workspace (the example's `main.blood` and
+  `bench.blood`, the inventory; the plan's compatibility check).
+- **`blood rewrite` notes by method name (ready to file, as on 0.0.25).** `--to 0.0.30 --from
+  0.0.25` printed 334 notes in a generated app (8 subjects) and 3,687 in the workspace (52
+  subjects), many of them guesses by method name (`http.SocketTransport.write` "may target"
+  every `.write(` call of a generated app).
