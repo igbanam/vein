@@ -75,7 +75,7 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.testing` | `pkg/vein/testing` | http set, `.Stdio` | `vein.web`, `vein.html`, `vein.dom`, `vein.job`, `vein.mail` | `http`, `sql`, `sql.sqlite` |
 | `vein.cache.db` | `pkg/vein/cache/db` | `.Clock` | `vein.cache` | `sql` |
 | `vein.cache.redis` | `pkg/vein/cache/redis` | `.Clock, .Fs, .Net, .Random` | `vein.cache` | `redis` |
-| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg` |
+| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg`, `sql` |
 | `vein.cable.redis` | `pkg/vein/cable/redis` | http set | `vein.cable` | `redis` |
 | `vein.storage.s3` | `pkg/vein/storage/s3` | http set | `vein.storage`, `vein.crypto` | `http` |
 | `vein.mail.smtp` | `pkg/vein/mail/smtp` | `.Clock, .Fs, .Net, .Random` | `vein.mail` | `tls`, `tls.io` |
@@ -119,6 +119,18 @@ dependency's caps `.Clock, .Fs, .Stdio` as in W3-25 (their own `test_caps` are t
 attachments both write are only proved against a real engine. No capability ceiling widens.
 `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
 
+Blood 0.0.30 (upgrade to 0.8.0, Task 1): `sql.sqlite` and its `bsqlite` ask for `.Random`, so
+every `Dep` on `sql.sqlite` and the workspace grant to `bsqlite` add it. No ceiling in the table
+widens (`vein.testing`, the only package with `sql.sqlite` as a normal dependency, already has the
+http set); the test allowances do: `vein.job` becomes `.Clock, .Process, .Fs, .Random, .Stdio` and
+`vein.cache.db` `.Clock, .Fs, .Random, .Stdio`, and the dependency's caps in the W3-25 and W4-4
+allowances become `.Clock, .Fs, .Random, .Stdio`. `vein.cable.pg` gains the first-party dependency
+`sql`: it names `sql.*` itself, and 0.0.26 refuses a reference to a package missing from `deps`.
+`sql.pg` and `pg` now depend on `crypto` (design 5, owner 2027-01-01). The workspace grant
+`sql.pg → pg` goes: `tools/vein-inventory` names `pg` directly (a `Dep`), and 0.0.30 refuses a
+grant that ends at a member's direct dependency.
+`tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
+
 `html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.25 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
 first-party dependency of every row that names `html.Html` or another `html` symbol:
@@ -138,7 +150,7 @@ These rows keep a `vein.html` edge but get no `html` dependency:
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
 capabilities and the Vein then first-party dependencies, followed by the first-party packages'
-own 0.0.25 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+own 0.0.30 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
 
