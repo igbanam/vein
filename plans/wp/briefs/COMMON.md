@@ -14,11 +14,11 @@ brief's numbered **Lead rulings** win, then the WP brief, then this file.
   for you.
 - Your WP note `plans/wp/<WP>.md` is your own spec: what you read, every decision you took, and
   anything you deliberately left out and why.
-- Toolchain: Blood 0.0.25 (pinned in `workspace.blood`). Run it from its own folder, first on
+- Toolchain: Blood 0.0.30 (pinned in `workspace.blood`). Run it from its own folder, first on
   `PATH`: see "Wave 3b conventions" at the end of this file, which replaces the wave 3 line
   "0.0.23 first on PATH".
 - **The release is the reference.** Check an upstream API with `blood show` or `blood map` in a
-  project pinned to 0.0.25. The Blood checkout is on another commit and may show APIs that do
+  project pinned to 0.0.30. The Blood checkout is on another commit and may show APIs that do
   not exist in the release.
 
 ## Isolation (your own of everything)
