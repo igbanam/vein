@@ -104,8 +104,10 @@ priv struct Link {
 /// came over TLS. The connection is closed when the `provide` ends.
 ///
 /// Not exercised by package tests, which open no port (ruling P71): its first run against a real
-/// server is wave 2b's acceptance.
-priv layer Wire.Tcp(config: Config): Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+/// server is wave 2b's acceptance. The one exception (Blood 0.0.30, plan upgrade-0.0.30 Task 5):
+/// `layer_tests.blood` opens a loopback listener that never answers, to show that securing the
+/// wire under the app's `tls.Unaudited` starts a TLS handshake.
+priv layer Wire.Tcp(config: Config): Wire needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vein.mail.Error } {
     let link: Shared<Mutex<Link>> = dial(config)?
     defer hang_up(move link)
 
@@ -236,7 +238,7 @@ priv fn take_socket(link: Shared<Mutex<Link>>) -> Socket {
 }
 
 /// Puts `socket` back into `link`, closing whatever was there (nothing, in practice).
-priv fn put_socket(link: Shared<Mutex<Link>>, move socket: Socket) needs { std.sys.Net } {
+priv fn put_socket(link: Shared<Mutex<Link>>, move socket: Socket) needs { std.sys.Net, tls.Tls } {
     let old: Socket = link.with_mutex { l => std.mem.replace(mut l.socket, move socket) }
     close_socket(move old)
 }
@@ -248,7 +250,7 @@ priv fn step_of(link: Shared<Mutex<Link>>) -> u64 {
 
 /// Closes the connection when the `provide` ends: a TLS close alert when secure, then the
 /// socket. The link is never shared, so it always unwraps.
-priv fn hang_up(move link: Shared<Mutex<Link>>) needs { std.sys.Net } {
+priv fn hang_up(move link: Shared<Mutex<Link>>) needs { std.sys.Net, tls.Tls } {
     close_socket(take_socket(link))
     loop (cur: Shared<Mutex<Link>> = move link) {
         match move Shared.try_unwrap_mutex(move cur) {
@@ -262,7 +264,7 @@ priv fn hang_up(move link: Shared<Mutex<Link>>) needs { std.sys.Net } {
 }
 
 /// Closes `socket`: a TLS close alert when secure, then the descriptor.
-priv fn close_socket(move socket: Socket) needs { std.sys.Net } {
+priv fn close_socket(move socket: Socket) needs { std.sys.Net, tls.Tls } {
     match move socket {
         .Plain { fd } => std.sys.Net.close_quiet(move fd)
         .Tls { stream } => { let _ = stream.shutdown_write().close() }
@@ -313,7 +315,7 @@ priv fn close_poller(mut poll: std.sys.Poller) needs { std.sys.Poll } {
 }
 
 /// `Wire.send` over `link`.
-priv fn link_send(link: Shared<Mutex<Link>>, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+priv fn link_send(link: Shared<Mutex<Link>>, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { vein.mail.Error } {
     let deadline = deadline_after(step_of(link))
     let socket = take_socket(link)
     let (back, result): (Socket, Result<(), vein.mail.Error>) = socket_send(move socket, bytes, deadline)
@@ -322,7 +324,7 @@ priv fn link_send(link: Shared<Mutex<Link>>, bytes: [u8]) needs { std.sys.Net, s
 }
 
 /// Writes all of `bytes` before `deadline`, giving the socket back.
-priv fn socket_send(move socket: Socket, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn socket_send(move socket: Socket, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move socket {
         .Plain { fd } => {
             let r = try plain_send(fd, bytes, deadline)
@@ -352,7 +354,7 @@ priv fn plain_send(fd: std.os.Fd, bytes: [u8], deadline: u64) needs { std.sys.Ne
 }
 
 /// Writes all of `bytes` over TLS before `deadline`, then drains the ciphertext.
-priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tls_send(move stream: tls.io.Stream, bytes: [u8], deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop (s: tls.io.Stream = move stream, at: u64 = 0) {
         let blocked: bool = if at < bytes.len() {
             let end = at + std.num.min<u64>(TLS_WRITE_CHUNK, bytes.len() - at)
@@ -395,7 +397,7 @@ priv fn link_begin_final_reply(link: Shared<Mutex<Link>>) needs { std.sys.Clock 
 
 /// `Wire.line` over `link`: the next line, reading from the socket until one is whole, within the
 /// deadline of the reply it belongs to.
-priv fn link_line(link: Shared<Mutex<Link>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.mail.Error } {
+priv fn link_line(link: Shared<Mutex<Link>>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { vein.mail.Error } {
     let began: Option<u64> = link.with_mutex { l => l.reply_by }
     let deadline = reply_deadline(began, std.sys.Clock.now(), step_of(link))
     loop {
@@ -417,7 +419,7 @@ priv fn link_line(link: Shared<Mutex<Link>>) -> str needs { std.sys.Net, std.sys
 
 /// Reads some bytes into `chunk` before `deadline`, giving the socket back. The peer closing is
 /// `Transport`.
-priv fn socket_read(move socket: Socket, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn socket_read(move socket: Socket, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match move socket {
         .Plain { fd } => {
             let r = try plain_read(fd, mut chunk, deadline)
@@ -446,7 +448,7 @@ priv fn plain_read(fd: std.os.Fd, mut chunk: std.bytes.Bytes, deadline: u64) nee
 }
 
 /// Reads at least one byte of plaintext over TLS before `deadline`.
-priv fn tls_read(move stream: tls.io.Stream, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn tls_read(move stream: tls.io.Stream, mut chunk: std.bytes.Bytes, deadline: u64) -> (Socket, Result<(), vein.mail.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop (s: tls.io.Stream = move stream) {
         let (next, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut chunk)
         match flow {
@@ -466,7 +468,7 @@ priv fn tls_read(move stream: tls.io.Stream, mut chunk: std.bytes.Bytes, deadlin
 /// `Wire.secure` over `link`: the TLS 1.3 client handshake on the plain socket, verifying the
 /// certificate for `host` against the system roots. Bytes already waiting in the inbox (sent
 /// in the clear past the STARTTLS reply) refuse the upgrade.
-priv fn link_secure(link: Shared<Mutex<Link>>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+priv fn link_secure(link: Shared<Mutex<Link>>, host: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vein.mail.Error } {
     let clean: bool = link.with_mutex { l => inbox_is_empty(l.inbox) }
     if !clean { fail .Transport }
     let step_ns = step_of(link)
@@ -489,7 +491,8 @@ priv fn link_secure(link: Shared<Mutex<Link>>, host: str) needs { std.sys.Net, s
         }
     }
     let now_ms = std.sys.Clock.now() / 1_000_000
-    let hs = tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), now_ms, step_ns / 1_000_000 + 1)
+    // Closes `fd` when it fails (a `Tls` layer that refuses, such as `tls.Disabled`, fails here).
+    let hs = try { tls.io.Handshake.client(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall(), now_ms, step_ns / 1_000_000 + 1)? } catch { _ => fail .Transport }
     let opened: Result<tls.io.Stream, vein.mail.Error> = loop (h: tls.io.Handshake = move hs) {
         let step: Result<tls.io.Drive, tls.io.HandshakeError> = try h.drive(std.sys.Clock.now() / 1_000_000)
         match move step {
@@ -516,7 +519,7 @@ priv fn link_secure(link: Shared<Mutex<Link>>, host: str) needs { std.sys.Net, s
 /// One delivery over `Wire.Tcp`: a fresh message id and the wall-clock date, a connection, the
 /// conversation. Here because a private layer is provided only in its own file (Blood 0.0.22 and
 /// 0.0.23).
-priv fn deliver_over_tcp(config: Config, message: vein.mail.Message) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.mail.Error } {
+priv fn deliver_over_tcp(config: Config, message: vein.mail.Message) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vein.mail.Error } {
     let id = message_id(message.from.email)?
     let date = std.sys.Clock.wall()
     provide { Wire.Tcp(config) } {
