@@ -40,7 +40,17 @@ pub fn diff(before: Baseline, after: Baseline, new_symbols: [str],
         if changed(.Break, s.path, old, value_of(after.signatures, s.path), s.used_by) is .Some(f) { found.push(f) }
     }
     for pair in before.signatures {
-        if !pair.0.starts_with("derive:") { continue }
+        if !pair.0.starts_with("derive:") || is_blocked(pair.1) { continue }
+        // A derive is recorded whenever the real inventory was compiled, so one the newer baseline
+        // lacks, or holds marked blocked, was not captured: the run failed, nothing was compared.
+        let .Some(now) = value_of(after.signatures, pair.0) else {
+            blocked.push("${after.toolchain} signature ${pair.0}: not captured (the inventory did not load)")
+            continue
+        }
+        if is_blocked(now) {
+            blocked.push("${after.toolchain} signature ${pair.0}: $now")
+            continue
+        }
         let trait = pair.0.replace("derive:", "")
         let users = users_of(symbols, { s => s.path == trait })
         if changed(.Break, pair.0, pair.1, value_of(after.signatures, pair.0), users) is .Some(f) { found.push(f) }
@@ -508,6 +518,194 @@ priv fn repinned(workspace: str, version: str) -> str {
     out
 }
 
+/// Pure: the `workspace.blood` of the survey's copy: `workspace` pinned to `version`, each one-line
+/// grant that names no source given `source: .Blood` (0.0.27 refuses a grant without one; every
+/// grant Vein holds is for a Blood package).
+priv fn copy_workspace_text(workspace: str, version: str) -> str {
+    let out = ""
+    for raw in repinned(workspace, version).lines() {
+        let line = raw.trim()
+        if line.starts_with("Grant {") && !line.contains("source:") && line.contains("], caps:") {
+            out.push("${raw.replace("], caps:", "], source: .Blood, caps:")}\n")
+        } else {
+            out.push("$raw\n")
+        }
+    }
+    out
+}
+
+/// One ceiling a refused `blood pkg update` names (0.0.30): the package's own `caps` (or
+/// `test_caps`) list, in the manifest at `manifest`, lacks a capability its dependency asks for.
+priv struct Ceiling { manifest: str, dependency: str, cap: str, package: str, lists: str }
+
+/// What 0.0.30's `blood pkg update` prints between the capability a dependency asks for and the
+/// package whose ceiling it exceeds.
+priv const EXCEEDS: str = "', which exceeds package '"
+
+/// Pure: each ceiling refusal in what `blood pkg update` printed, such as `pkg: pkg/a/package.blood:
+/// dependency 'sql.sqlite' requires capability '.Random', which exceeds package 'a' own
+/// caps/test_caps ceiling`.
+priv fn ceilings_asked(output: str) -> Vec<Ceiling> {
+    let out: Vec<Ceiling> = []
+    for raw in output.lines() {
+        let line = raw.trim()
+        if !line.contains(EXCEEDS) { continue }
+        let head = line.split(": dependency '")
+        if head.len() < 2 { continue }
+        let dep = head[1].split("' requires capability '")
+        if dep.len() < 2 { continue }
+        let cap = dep[1].split(EXCEEDS)
+        if cap.len() < 2 { continue }
+        let package = cap[1].split("' own ")
+        if package.len() < 2 { continue }
+        out.push(Ceiling {
+            manifest: head[0].replace("pkg: ", "").trim()
+            dependency: dep[0].clone()
+            cap: cap[0].clone()
+            package: package[0].clone()
+            lists: package[1].replace(" ceiling", "").trim()
+        })
+    }
+    out
+}
+
+/// Pure: a `Capability` finding for each ceiling a refused `blood pkg update` names, touching the
+/// package whose ceiling must widen (contracts 1 holds the ceilings).
+priv fn ceiling_findings(refusal: str) -> Vec<Finding> {
+    [Finding { class: .Capability, subject: c.package.clone(), before: "own ${c.lists} of ${c.manifest} lack it; dependency '${c.dependency}' asks for it", after: c.cap.clone(), touches: [c.package.clone()] } for c in ceilings_asked(refusal)]
+}
+
+/// Pure: `manifest` with `cap` added, in name order, to each of its own one-line capability lists
+/// that `lists` (`caps`, `test_caps` or `caps/test_caps`) names.
+priv fn widened(manifest: str, cap: str, lists: str) -> str {
+    let named = lists.split("/")
+    let out = ""
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        let list = if line.starts_with("caps:") { "caps" } else if line.starts_with("test_caps:") { "test_caps" } else { "" }
+        if list.is_empty() || !named.contains(list) {
+            out.push("$raw\n")
+            continue
+        }
+        let indent = raw.replace(line, "")
+        out.push("$indent$list: ${with_cap(line.replace("$list:", "").trim(), cap)}\n")
+    }
+    out
+}
+
+/// How many refusals of `blood pkg update` the survey answers on its copy before it gives up; each
+/// answer widens what one refusal names (0.0.30 names one ceiling at a time).
+priv const WIDEN_ROUNDS: u64 = 60
+
+/// Answers one refused `blood pkg update` on the survey's copy at `copy`: widens each ceiling it
+/// names, replaces each `Dep` it asks to widen, and adds the grants it asks for to `workspace`,
+/// with a `Capability` finding for each in `found`. Answers the copy's `workspace.blood` text when
+/// anything changed, or `.None` when the refusal asks for nothing it can give (so it stays blocked).
+priv fn answer_refusal(copy: str, workspace: str, refusal: str, packages: [(str, str)], mut found: Vec<Finding>) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let changed = false
+    let ceilings = ceilings_asked(refusal)
+    for c in ceilings {
+        let path = std.path.join(copy, c.manifest)
+        let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+        let .Some(text) = read else { continue }
+        let wider = widened(text, c.cap, c.lists)
+        if wider == text { continue }
+        std.sys.write_text(path, wider)?
+        changed = true
+    }
+    if changed { for f in ceiling_findings(refusal) { found.push(copy_of(f)) } }
+    for d in deps_asked(refusal) {
+        let path = std.path.join(copy, d.manifest)
+        let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+        let .Some(text) = read else { continue }
+        let (wider, old) = with_dep(text, d.dependency, d.line)
+        if wider == text { continue }
+        std.sys.write_text(path, wider)?
+        let name = manifest_package(d.manifest, packages)
+        found.push(Finding { class: .Capability, subject: "$name dependency ${d.dependency}", before: old, after: d.line.clone(), touches: [name] })
+        changed = true
+    }
+    if refusal.contains(NEEDS_GRANTS) {
+        let fresh = [g.clone() for g in grants_asked(refusal) if !workspace.contains(g)]
+        if !fresh.is_empty() {
+            for f in grant_findings(workspace, refusal) { if fresh.contains(f.after) { found.push(copy_of(f)) } }
+            let granted = with_grants(workspace, fresh)
+            std.sys.write_text(std.path.join(copy, "workspace.blood"), granted)?
+            return .Some(granted)
+        }
+    }
+    if changed { .Some(workspace.clone()) } else { .None }
+}
+
+/// One dependency whose `Dep` a refused `blood pkg update` asks to widen (0.0.27: `direct
+/// dependency 'X' in P requires caps: [..]`), with the `Dep { .. }` line it prints for the manifest.
+priv struct DepAsked { manifest: str, dependency: str, line: str }
+
+/// Pure: each `Dep` a refused `blood pkg update` asks to widen, from its `direct dependency` line
+/// and the `manifest: Dep { .. }` line below it.
+priv fn deps_asked(output: str) -> Vec<DepAsked> {
+    let out: Vec<DepAsked> = []
+    let manifest = ""
+    let dependency = ""
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.starts_with("direct dependency '") && line.contains(" requires caps:") {
+            let parts = line.replace("direct dependency '", "").split("' in ")
+            manifest = ""
+            if parts.len() < 2 { continue }
+            let rest = parts[1].split(" requires caps:")
+            if rest.is_empty() { continue }
+            dependency = parts[0].clone()
+            manifest = rest[0].clone()
+            continue
+        }
+        if line.starts_with("manifest: Dep {") && !manifest.is_empty() {
+            out.push(DepAsked { manifest: manifest.clone(), dependency: dependency.clone(), line: line.replace("manifest:", "").trim() })
+            manifest = ""
+        }
+    }
+    out
+}
+
+/// Pure: `manifest` with its one-line `Dep` on `dependency` replaced by `dep`, and the line it
+/// replaced ("" and `manifest` unchanged when it has none).
+priv fn with_dep(manifest: str, dependency: str, dep: str) -> (str, str) {
+    let out = ""
+    let old = ""
+    for raw in manifest.lines() {
+        let line = raw.trim()
+        if old.is_empty() && line.starts_with("Dep {") && quoted_name(line) is .Some(n) && n == dependency && line != dep {
+            old = line.clone()
+            out.push("${raw.replace(line, dep)}\n")
+            continue
+        }
+        out.push("$raw\n")
+    }
+    if old.is_empty() { return (manifest.clone(), "") }
+    (out, old)
+}
+
+/// Pure: the package whose manifest is at `manifest` (a path relative to the workspace), from the
+/// `(folder, name)` table, else the path itself.
+priv fn manifest_package(manifest: str, packages: [(str, str)]) -> str {
+    for (dir, name) in packages { if manifest == "$dir/package.blood" { return name.clone() } }
+    manifest.clone()
+}
+
+/// Pure: a `[.A, .B]` list with `cap` in it, in name order, each once.
+priv fn with_cap(list: str, cap: str) -> str {
+    let caps: Vec<str> = []
+    for part in list.replace("[", "").replace("]", "").split(",") {
+        let c = part.trim()
+        if !c.is_empty() && !caps.contains(c) { caps.push(c.clone()) }
+    }
+    if !caps.contains(cap) { caps.push(cap.clone()) }
+    caps.sort()
+    "[${joined(caps, ", ")}]"
+}
+
 /// The public names of `std` and every first-party package the inventory depends on, under
 /// `toolchain`, or a line saying why they could not be listed.
 pub fn names_under(root: str, toolchain: str) -> Result<Vec<str>, str>
@@ -552,9 +750,10 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let from = upgrade.from.clone()
     let temp = std.test.TempDir.with_prefix("vein-survey")?
     let copy = std.path.join(temp.path(), "workspace")
+    let current = copy_workspace_text(workspace, toolchain)
     let made = try {
         copy_workspace(root, copy)?
-        std.sys.write_text(std.path.join(copy, "workspace.blood"), repinned(workspace, toolchain))?
+        std.sys.write_text(std.path.join(copy, "workspace.blood"), current)?
         package_folders(copy, "")?
     }
     let packages = match made {
@@ -568,14 +767,19 @@ pub fn workspace_breaks(root: str, workspace: str, upgrade: Upgrade) -> (Vec<Fin
     let found: Vec<Finding> = []
     let blocked: Vec<str> = []
     let update = run_tool(copy, ["pkg", "update"], env, true)
-    if !update.ok && update.text.contains(NEEDS_GRANTS) {
-        let pinned = repinned(workspace, toolchain)
-        for f in grant_findings(pinned, update.text) { found.push(copy_of(f)) }
-        let granted = try { std.sys.write_text(std.path.join(copy, "workspace.blood"), with_grants(pinned, grants_asked(update.text)))? }
-        if granted is .Err(e) {
-            temp.close_quiet()
-            fail e
+    let rounds: u64 = 0
+    while !update.ok && rounds < WIDEN_ROUNDS {
+        rounds = rounds + 1
+        let answered = try { answer_refusal(copy, current, update.text, packages, mut found)? }
+        let next = match answered {
+            .Ok(n) => n
+            .Err(e) => {
+                temp.close_quiet()
+                fail e
+            }
         }
+        let .Some(ws) = next else { break }
+        current = ws
         update = run_tool(copy, ["pkg", "update"], env, true)
     }
     if !update.ok {
