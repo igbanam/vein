@@ -22,7 +22,7 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   i32 i64 bool f64 decimal time date bytes json references rich_text`, `?` for nullable).
 - `package_text(text, packages, source)`, `mailer_packages()`, `mailbox_packages()`,
   `rich_text_packages(api_only)`, `package_graph()`, `script_files(names)`.
-- Constants: `VEIN_REPOSITORY`, `VEIN_VERSION` (`0.7.0`), `VEIN_TOOLCHAIN` (`0.0.25`),
+- Constants: `VEIN_REPOSITORY`, `VEIN_VERSION` (`0.8.0`), `VEIN_TOOLCHAIN` (`0.0.30`),
   `BLOOD_INSTALLER_SHA256`.
 - `Error`: `BadName { name }`, `BadField { text }`, `AnchorMissing { path, anchor }`,
   `Conflict { path }`.
@@ -95,7 +95,7 @@ section 22 of `docs/design/2026-12-24-vein-contracts.md` (section 23 lists the a
   opening it makes the file); on PostgreSQL it creates nothing: the database must exist already
   (`createdb` it once). Then it applies the pending migrations under the migrator lock.
 - A new app's `AGENTS.md` names the Vein skill of the version that wrote it:
-  `https://github.com/igbanam/vein/blob/v0.7.0/skills/vein/SKILL.md` (`VEIN_REPOSITORY` at
+  `https://github.com/igbanam/vein/blob/v0.8.0/skills/vein/SKILL.md` (`VEIN_REPOSITORY` at
   `v${VEIN_VERSION}`, whatever source the app fetches Vein from).
 - **The session cookie** (ruling L-host-cookie): every app's `Settings` reads
   `web.session_cookie` (`_session` unless set) into `vein.web.Config.session_cookie`; a new full

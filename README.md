@@ -117,7 +117,7 @@ matters yet.
 
 ## Requirements
 
-- Blood 0.0.25 (the toolchain pin is exact)
+- Blood 0.0.30 (the toolchain pin is exact)
 - Clang 16 or newer (and lld on Linux), and Git
 - macOS on Apple silicon, or Linux on arm64 or x86-64
 - for a PostgreSQL app, PostgreSQL 15 or newer (19 recommended)
@@ -216,7 +216,7 @@ Put the resulting `vein` on your `PATH`; `vein about` prints `vein 0.8.0`. To bu
 commit instead, replace `tag: "v0.8.0"` with `rev: "<commit>"`.
 
 `blood` asks before it downloads a toolchain it does not have, and fails without a terminal; in a
-script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.25 without asking.
+script or CI, set `BLOOD_TOOLCHAIN_AUTO=1` so it downloads 0.0.30 without asking.
 
 Then follow [A first example](#a-first-example) above.
 
