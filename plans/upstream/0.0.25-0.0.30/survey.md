@@ -1,52 +1,121 @@
 # Blood upgrade survey: 0.0.25 to 0.0.30
 
-32 findings.
+52 findings.
 
-## Break (10)
+## Break (29)
 
 Fix in the packages named; no ruling needed.
 
-- **derive:http.Query**: touches vein-upstream
-  - before: `// @derive vein_inventory.Query_for_SampleForm / namespace vein_inventory; /  / impl http.Query for SampleForm { /     fn from_query(v0: str) -> SampleForm fails { http.QueryError } { /         http.Query.from_query_pairs<SampleForm>(http.parse_query_pairs(v0)?)? /     } /     fn from_query_pairs(v0: [(str, str)]) -> SampleForm fails { http.QueryError } { /         let v1: str = http.internal.query_decode_req<str>(v0, "title", false)? /         let v2: SampleForm = SampleForm { title: v1 } /         v2 /     } /     fn write_query(v0: SampleForm, mut v1: str, mut v2: bool) { /         http.internal.query_write_req<str>("title", v0.title, mut v1, mut v2) /     } / }`
-  - after: `(absent)`
+- **sql.Db**: touches vein.record, vein.web.record, vein.job, vein.cable, vein.storage, vein.cache.db, vein.mailbox, vein.richtext, vein.testing
+  - before: `pub service Db / fn dialect() -> Dialect / fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } / fn run_batch(tx: TxScope, ops: [BatchOp]) -> std.Vec<BatchOut> fails { Error } / fn exec_script(s: str) fails { Error } / fn begin(mode: TxMode) -> u64 fails { Error } / fn commit(tx_id: u64) fails { Error } / fn rollback(tx_id: u64) fails { Error } / fn run_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } / priv fn in_tx_signal(_sig: InTxSignal) -> std.Option<u64> / priv fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error }`
+  - after: `pub service sql.Db / fn dialect() -> Dialect / fn run(tx: TxScope, kind: BatchKind, s: str, params: [Val], stmt_id: u64) -> BatchOut fails { Error } / fn run_batch(tx: TxScope, ops: [BatchOp]) -> std.Vec<BatchOut> fails { Error } / fn exec_script(s: str) fails { Error } / fn begin(mode: TxMode) -> u64 fails { Error } / fn commit(tx_id: u64) fails { Error } / fn rollback(tx_id: u64) fails { Error } / fn run_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error } / fn begin_with_foreign_keys(_mode: ForeignKeysMode) -> (u64, ForeignKeysMode) fails { Error } / priv fn in_tx_signal(_sig: InTxSignal) -> std.Option<u64> / priv fn in_tx_savepoint(tx_id: u64, op: SavepointOp, seq: u64) fails { Error }`
+- **sql.sqlite.Memory**: touches vein.testing
+  - before: `pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error }`
+  - after: `pub layer sql.sqlite.Memory: sql.Db, Sqlite needs { std.sys.Clock, std.sys.Random } fails { sql.Error }`
+- **sql.sqlite.MemoryWith**: touches vein.testing
+  - before: `pub layer MemoryWith(options: MemoryOptions): sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error }`
+  - after: `pub layer sql.sqlite.MemoryWith(options: MemoryOptions): sql.Db, Sqlite needs { std.sys.Clock, std.sys.Random } fails { sql.Error }`
+- **sql.sqlite.Open**: touches vein.testing
+  - before: `pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.Fs, std.sys.Clock } fails { sql.Error }`
+  - after: `pub layer sql.sqlite.Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }`
+- **sql.pg.Open**: touches vein.cable.pg
+  - before: `pub layer Open(config: PoolConfig): sql.Db, Pg needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error }`
+  - after: `pub layer sql.pg.Open(config: PoolConfig): sql.Db, Pg needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { sql.Error }`
+- **bind.Pack**: touches vein.cache
+  - before: `pub trait Pack / fn pack(x: Self, mut out: buf<u8>) / fn unpack(bytes: [u8], mut r: Reader) -> Self from {} fails { std.Malformed }`
+  - after: `pub trait bind.Pack / fn pack(x: Self, mut out: buf<u8>) / fn unpack(bytes: [u8], mut r: Reader) -> Self from {} fails { std.Malformed } / priv fn pack_buf_bulk(_x: buf<Self>, mut _out: buf<u8>) -> bool / priv fn unpack_buf_bulk(_bytes: [u8], mut _r: Reader) -> std.Option<buf<Self>> fails { std.Malformed }`
+- **std.sys.Fs**: touches vein, vein.zone, vein.i18n, vein.assets, vein.mail, vein.storage, vein.web, veincli
+  - before: `pub shareable service std.sys.Fs default std.sys.SystemFs / fn read(path: str) -> std.Vec<u8> fails { IoError } / fn read_into(path: str, mut into: std.bytes.Bytes) fails { IoError } / fn read_text(path: str) -> str fails { IoError, std.Malformed } / fn write(path: str, bytes: std.Vec<u8>) fails { IoError } / fn list(dir: str) -> std.Vec<DirEntry> fails { IoError } / fn list_lossless(dir: str) -> std.os.DirListing fails { IoError } / fn stat(path: str) -> Stat fails { IoError } / fn stat_fd(fd: std.os.Fd) -> Stat fails { IoError } / fn remove(path: str) fails { IoError } / fn rename(r#from: str, to: str) fails { IoError } / fn create_dir_mode(path: str, mode: u32) fails { IoError } / fn read_link(path: str) -> str fails { IoError } / fn resolve(path: str) -> str fails { IoError } / fn exists(path: str) -> bool fails { IoError } / fn make_dir_all(path: str) fails { IoError } / fn remove_tree(path: str) fails { IoError } / fn open(path: str, how: OpenHow) -> std.os.Fd from {} fails { IoError } / fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_all(fd: std.os.Fd, bytes: [u8]) fails { IoError } / fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { IoError } / fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { IoError } / fn size(fd: std.os.Fd) -> u64 fails { IoError } / fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { IoError } / fn truncate(fd: std.os.Fd, len: u64) fails { IoError } / fn temp_seed(leaf: str) -> (i32, u64) / fn copy_file_with(r#from: str, to: str, opts: CopyOptions) -> u64 fails { IoError } / fn native_fd(fd: std.os.Fd) -> std.Option<NativeFileFd> from fd / fn allow_native_child_mutations(_dir: std.os.Fd) -> bool / priv fn native_watch_token() -> std.Option<NativeWatchToken> / fn close(move fd: std.os.Fd) fails { IoError } / fn open_mode_os(path: std.path.OsPath, how: OpenHow, mode: u32) -> std.os.Fd from {} fails { IoError } / fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { IoError } / fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { IoError } / fn stat_os(path: std.path.OsPath) -> Stat fails { IoError } / fn stat_follow_os(path: std.path.OsPath) -> Stat fails { IoError } / fn exists_os(path: std.path.OsPath) -> bool fails { IoError } / fn remove_os(path: std.path.OsPath) fails { IoError } / fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { IoError } / fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { IoError } / fn symlink(_target: str, link: str) fails { IoError } / fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { IoError } / fn sync_dir_os(dir: std.path.OsPath) fails { IoError } / fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap from {} fails { IoError } / fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap from {} fails { IoError } / fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap from {} fails { IoError } / fn read_some_max(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { IoError } / fn exchange(_from: str, _to: str) fails { IoError } / fn set_times(path: str, _atime: FileTime, _mtime: FileTime) fails { IoError } / fn set_times_nofollow(path: str, _atime: FileTime, _mtime: FileTime) fails { IoError } / fn set_times_fd(_fd: std.os.Fd, _atime: FileTime, _mtime: FileTime) fails { IoError }`
+  - after: `pub shareable service std.sys.Fs default std.sys.SystemFs / fn read(path: str) -> std.Vec<u8> fails { IoError } / fn read_into(path: str, mut into: std.bytes.Bytes) fails { IoError } / fn read_text(path: str) -> str fails { IoError, std.Malformed } / fn write(path: str, bytes: std.Vec<u8>) fails { IoError } / fn list(dir: str) -> std.Vec<DirEntry> fails { IoError } / fn list_lossless(dir: str) -> std.os.DirListing fails { IoError } / fn stat(path: str) -> Stat fails { IoError } / fn stat_fd(fd: std.os.Fd) -> Stat fails { IoError } / priv fn read_prealloc_fd(_fd: std.os.Fd) -> u64 / fn remove(path: str) fails { IoError } / fn rename(r#from: str, to: str) fails { IoError } / fn create_dir_mode(path: str, mode: u32) fails { IoError } / fn read_link(path: str) -> str fails { IoError } / fn resolve(path: str) -> str fails { IoError } / fn exists(path: str) -> bool fails { IoError } / fn make_dir_all(path: str) fails { IoError } / fn remove_tree(path: str) fails { IoError } / fn open(path: str, how: OpenHow) -> std.os.Fd from {} fails { IoError } / fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_all(fd: std.os.Fd, bytes: [u8]) fails { IoError } / fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { IoError } / fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { IoError } / fn size(fd: std.os.Fd) -> u64 fails { IoError } / fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { IoError } / fn truncate(fd: std.os.Fd, len: u64) fails { IoError } / fn temp_seed(leaf: str) -> (i32, u64) / fn copy_file_with(r#from: str, to: str, opts: CopyOptions) -> u64 fails { IoError } / fn native_fd(fd: std.os.Fd) -> std.Option<NativeFileFd> from fd / fn allow_native_child_mutations(_dir: std.os.Fd) -> bool / priv fn native_watch_token() -> std.Option<NativeWatchToken> / fn close(move fd: std.os.Fd) fails { IoError } / fn open_mode_os(path: std.path.OsPath, how: OpenHow, mode: u32) -> std.os.Fd from {} fails { IoError } / fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { IoError } / fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { IoError } / fn stat_os(path: std.path.OsPath) -> Stat fails { IoError } / fn stat_follow_os(path: std.path.OsPath) -> Stat fails { IoError } / fn exists_os(path: std.path.OsPath) -> bool fails { IoError } / fn remove_os(path: std.path.OsPath) fails { IoError } / fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { IoError } / fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { IoError } / fn symlink(_target: str, link: str) fails { IoError } / fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { IoError } / fn sync_dir_os(dir: std.path.OsPath) fails { IoError } / fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap from {} fails { IoError } / fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap from {} fails { IoError } / fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap from {} fails { IoError } / fn read_some_max(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { IoError } / fn exchange(_from: str, _to: str) fails { IoError } / fn set_times(path: str, _atime: FileTime, _mtime: FileTime) fails { IoError } / fn set_times_nofollow(path: str, _atime: FileTime, _mtime: FileTime) fails { IoError } / fn set_times_fd(_fd: std.os.Fd, _atime: FileTime, _mtime: FileTime) fails { IoError }`
+- **std.sys.Net**: touches vein.web, vein.mail.smtp
+  - before: `pub shareable service std.sys.Net default std.sys.Net.Live / fn socket(family: IpFamily, kind: SockKind) -> std.os.Fd from {} fails { IoError } / fn listen(addr: SocketAddr, options: ListenOptions) -> std.os.Fd from {} fails { IoError } / fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { IoError } / fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd from {} fails { IoError } / fn connect(addr: SocketAddr, timeout: std.Option<std.os.Timespec>) -> std.os.Fd from {} fails { IoError } / fn connect_start(addr: SocketAddr) -> std.os.TcpConnectStart from {} fails { IoError } / fn connect_finish(fd: std.os.Fd) fails { IoError } / fn set_nonblocking(fd: std.os.Fd, on: bool) fails { IoError } / fn local_port(fd: std.os.Fd) -> u16 fails { IoError } / fn send(fd: std.os.Fd, bytes: [u8]) fails { IoError } / fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { IoError } / fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { IoError } / fn try_sendfile_os(fd: std.os.Fd, file: NativeFileFd, offset: u64, len: u64) -> std.Option<u64> fails { IoError } / fn native_fd(fd: std.os.Fd) -> std.Option<NativeSocketFd> from fd / fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { IoError } / fn readable(fd: std.os.Fd) -> u64 fails { IoError } / fn shutdown_write(fd: std.os.Fd) fails { IoError } / fn bind(fd: std.os.Fd, addr: SocketAddr) fails { IoError } / fn send_to(fd: std.os.Fd, addr: SocketAddr, bytes: [u8]) -> u64 fails { IoError } / fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> DatagramInfo fails { IoError } / fn local_addrs() -> std.Vec<Ipv4Addr> fails { IoError } / fn join_multicast_v4(_fd: std.os.Fd, _multiaddr: Ipv4Addr, _interface: Ipv4Addr) fails { IoError } / fn set_mark(_fd: std.os.Fd, _mark: u32) fails { IoError } / fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { IoError } / fn connect_fd(_fd: std.os.Fd, _addr: SocketAddr) fails { IoError } / fn close(move fd: std.os.Fd) fails { IoError }`
+  - after: `pub shareable service std.sys.Net default std.sys.Net.Live / fn socket(family: IpFamily, kind: SockKind) -> std.os.Fd from {} fails { IoError } / fn listen(addr: SocketAddr, options: ListenOptions) -> std.os.Fd from {} fails { IoError } / fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { IoError } / fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd from {} fails { IoError } / fn connect(addr: SocketAddr, timeout: std.Option<std.os.Timespec>) -> std.os.Fd from {} fails { IoError } / fn connect_start(addr: SocketAddr) -> std.os.TcpConnectStart from {} fails { IoError } / fn connect_finish(fd: std.os.Fd) fails { IoError } / fn set_nonblocking(fd: std.os.Fd, on: bool) fails { IoError } / fn local_port(fd: std.os.Fd) -> u16 fails { IoError } / fn send(fd: std.os.Fd, bytes: [u8]) fails { IoError } / fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { IoError } / fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { IoError } / fn try_sendfile_os(fd: std.os.Fd, file: NativeFileFd, offset: u64, len: u64) -> std.Option<u64> fails { IoError } / fn native_fd(fd: std.os.Fd) -> std.Option<NativeSocketFd> from fd / fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { IoError } / fn readable(fd: std.os.Fd) -> u64 fails { IoError } / fn shutdown_write(fd: std.os.Fd) fails { IoError } / fn bind(fd: std.os.Fd, addr: SocketAddr) fails { IoError } / fn send_to(fd: std.os.Fd, addr: SocketAddr, bytes: [u8]) -> u64 fails { IoError } / fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> DatagramInfo fails { IoError } / fn local_addrs() -> std.Vec<Ipv4Addr> fails { IoError } / fn join_multicast_v4(_fd: std.os.Fd, _multiaddr: Ipv4Addr, _interface: Ipv4Addr) fails { IoError } / fn set_mark(_fd: std.os.Fd, _mark: u32) fails { IoError } / fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { IoError } / fn set_v6_only(_fd: std.os.Fd, _on: bool) fails { IoError } / fn connect_fd(_fd: std.os.Fd, _addr: SocketAddr) fails { IoError } / fn close(move fd: std.os.Fd) fails { IoError }`
+- **std.sys.Stdio**: touches vein.testing, veincli
+  - before: `pub shareable service std.sys.Stdio default std.sys.SystemStdio / fn read_in(mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_out(bytes: [u8]) fails { IoError } / priv fn write_out_progress(bytes: [u8], mut written: u64) fails { IoError } / fn write_err_bytes(bytes: [u8]) fails { IoError } / fn eprintln(s: str) / fn is_tty(fd: i32) -> bool / fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { IoError } / fn write_out_no_sigpipe(bytes: [u8]) fails { IoError } / fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { IoError }`
+  - after: `pub shareable service std.sys.Stdio default std.sys.SystemStdio / fn read_in(mut into: std.bytes.Bytes) -> u64 fails { IoError } / fn write_out(bytes: [u8]) fails { IoError } / priv fn write_out_progress(bytes: [u8], mut written: u64) fails { IoError } / fn write_err_bytes(bytes: [u8]) fails { IoError } / fn eprintln(s: str) / fn is_tty(fd: i32) -> bool / fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { IoError } / fn write_out_no_sigpipe(bytes: [u8]) fails { IoError } / fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { IoError } / priv fn is_native_stdio() -> bool`
+- **std.crypto.Secret.from_mut**: touches vein.crypto
+  - before: `pub fn Secret.from_mut<T: Wipe>(mut src: T) -> Secret<T>`
+  - after: `pub fn std.crypto.Secret.from_mut<T: Wipe + std.Storable>(mut src: T) -> Secret<T>`
+- **tls.io.Handshake.client**: touches vein.mail.smtp
+  - before: `pub fn Handshake.client(move cfg: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64) -> Handshake`
+  - after: `pub fn tls.io.Handshake.client( move config: tls.ClientConfig, move fd: std.os.Fd, seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64, ) -> Handshake needs { std.sys.Net, tls.Tls } fails { tls.Error }`
+- **tls.io.Handshake.drive**: touches vein.mail.smtp
+  - before: `pub fn Handshake.drive(move state: Handshake, now_ms: u64) -> Drive needs { std.sys.Net } fails { HandshakeError }`
+  - after: `pub fn tls.io.Handshake.drive( move state: Handshake, now_ms: u64, ) -> Drive needs { std.sys.Net, tls.Tls } fails { HandshakeError }`
+- **tls.io.Handshake.close**: touches vein.mail.smtp
+  - before: `pub fn Handshake.close(move hs: Handshake) needs { std.sys.Net }`
+  - after: `pub fn tls.io.Handshake.close(move hs: Handshake) needs { std.sys.Net, tls.Tls }`
+- **tls.io.Stream.read**: touches vein.mail.smtp
+  - before: `pub fn Stream.read(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net }`
+  - after: `pub fn tls.io.Stream.read(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { std.sys.Net, tls.Tls }`
+- **tls.io.Stream.write**: touches vein.mail.smtp
+  - before: `pub fn Stream.write(move s: Stream, plain: [u8]) -> (Stream, Flow) needs { std.sys.Net }`
+  - after: `pub fn tls.io.Stream.write(move s: Stream, plain: [u8]) -> (Stream, Flow) needs { std.sys.Net, tls.Tls }`
+- **tls.io.Stream.flush**: touches vein.mail.smtp
+  - before: `pub fn Stream.flush(mut s: Stream) -> Flush needs { std.sys.Net }`
+  - after: `pub fn tls.io.Stream.flush(mut s: Stream) -> Flush needs { std.sys.Net, tls.Tls }`
+- **tls.io.Stream.shutdown_write**: touches vein.mail.smtp
+  - before: `pub fn Stream.shutdown_write(move s: Stream) -> Shutdown needs { std.sys.Net }`
+  - after: `pub fn tls.io.Stream.shutdown_write(move s: Stream) -> Shutdown needs { std.sys.Net, tls.Tls }`
+- **std.os.from_raw**: touches vein.cable
+  - before: `pub fn std.os.from_raw(raw: i32) -> std.os.Fd`
+  - after: `pub fn std.os.from_raw(raw: i32) -> std.os.Fd needs { std.os.Libc }`
+- **http.DetachedConn.into_fd**: touches vein.cable
+  - before: `pub fn DetachedConn.into_fd(move d: DetachedConn) -> (std.os.Fd, std.bytes.Bytes)`
+  - after: `pub fn http.DetachedConn.into_fd( move d: DetachedConn, ) -> Result<(std.os.Fd, std.bytes.Bytes), DetachedConn>`
+- **sql.pg.Pool.close**: touches vein.gen
+  - before: `pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll }`
+  - after: `pub fn sql.pg.Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls }`
+- **sql.pg.Pooled**: touches vein.gen, vein-accept, vein-pg
+  - before: `pub layer Pooled(pool: Pool): sql.Db, Pg needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }`
+  - after: `pub layer sql.pg.Pooled(pool: Pool): sql.Db, Pg needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }`
 - **derive:http.Api**: touches vein.web, vein.cable, vein.storage, vein.mailbox
   - before: `// @derive vein_inventory.Samples.Http / namespace vein_inventory.Samples; /  / struct Http {} /  / // @derive vein_inventory.Samples.Http.Routes / namespace vein_inventory.Samples.Http; /  / struct Routes { /     base_id: u32 = 0u32 /     param_offset: u8 = 0u8 / } /  / // @derive vein_inventory.Samples.Http.Route / namespace vein_inventory.Samples.Http; /  / enum Route { /     Show { id: u64 } /     Create /     Replace { id: u64 } /     Revise { id: u64 } /     Destroy { id: u64 } / } /  / // @derive vein_inventory.Samples.Http.Url / namespace vein_inventory.Samples.Http; /  / struct Url { /     prefix: str = "" / } /  / // @derive vein_inventory.Samples.Http.Routes.register / namespace vein_inventory.Samples.Http.Routes; /  / fn register(mut v0: http.RouterBuilder, v1: u32) -> (vein_inventory.Samples.Http.Routes, u32) fails { http.RouteConflict } { /     let v2: u8 = http.internal.current_param_count(v0)? /     let v3: u32 = v1 /     let v4: u32 = http.internal.register_leaf(mut v0, http.Method.Get, "/{id}", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(true, 0u64), http.BodyPlan.Discard)? /     let v5: u32 = http.internal.register_leaf(mut v0, http.Method.Post, "/", v4, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     let v6: u32 = http.internal.register_leaf(mut v0, http.Method.Put, "/{id}", v5, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     let v7: u32 = http.internal.register_leaf(mut v0, http.Method.Patch, "/{id}", v6, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     let v8: u32 = http.internal.register_leaf(mut v0, http.Method.Delete, "/{id}", v7, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(true, 0u64), http.BodyPlan.Discard)?; /     (vein_inventory.Samples.Http.Routes { base_id: v1, param_offset: v2 }, v8) / } /  / // @derive vein_inventory.Samples.Http.ApiTable_for_Routes / namespace vein_inventory.Samples.Http; /  / impl http.ApiTable for Routes { /     fn layout(v0: u32, v1: u8) -> (Routes, u32) { /         let v2: u32 = http.internal.u32_sat_add(v0, 5u32); /         (Routes { base_id: v0, param_offset: v1 }, v2) /     } /     fn push_endpoints(v0: str, mut v1: std.Vec<http.EndpointContract>) { /         let v2: std.Vec<http.ParamContract> = http.internal.new_params() /         http.internal.push_param(mut v2, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /         let v3: std.Vec<str> = http.internal.new_errors() /         http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "show", http.Method.Get, move "/{id}", 200u16, move "", true, http.internal.opt_u64(true, 0u64), http.RouteKind.Reply, http.BodyPlan.Discard, http.ParamEncoding.Strict, move v2, move "Response", move v3)) /         let v4: std.Vec<http.ParamContract> = http.internal.new_params() /         http.internal.push_param(mut v4, move http.internal.make_param(move "form", move "form", http.ParamIn.Form, move "SampleForm", http.internal.ParamMode.Required)) /         let v5: std.Vec<str> = http.internal.new_errors() /         http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "create", http.Method.Post, move "/", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v4, move "Response", move v5)) /         let v6: std.Vec<http.ParamContract> = http.internal.new_params() /         http.internal.push_param(mut v6, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /         let v7: std.Vec<str> = http.internal.new_errors() /         http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "replace", http.Method.Put, move "/{id}", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v6, move "Response", move v7)) /         let v8: std.Vec<http.ParamContract> = http.internal.new_params() /         http.internal.push_param(mut v8, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /         let v9: std.Vec<str> = http.internal.new_errors() /         http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "revise", http.Method.Patch, move "/{id}", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v8, move "Response", move v9)) /         let v10: std.Vec<http.ParamContract> = http.internal.new_params() /         http.internal.push_param(mut v10, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /         let v11: std.Vec<str> = http.internal.new_errors() /         http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "destroy", http.Method.Delete, move "/{id}", 200u16, move "", false, http.internal.opt_u64(true, 0u64), http.RouteKind.Reply, http.BodyPlan.Discard, http.ParamEncoding.Strict, move v10, move "Response", move v11)); /         () /     } /     fn register(mut v0: http.RouterBuilder, v1: u32) -> (Routes, u32) fails { http.RouteConflict } { /         vein_inventory.Samples.Http.Routes.register(mut v0, v1)? /     } / } /  / // @derive vein_inventory.Samples.Http.Url.of / namespace vein_inventory.Samples.Http.Url; /  / fn of(v0: vein_inventory.Samples.Http.Url, v1: vein_inventory.Samples.Http.Route) -> str { /     match v1 { /         vein_inventory.Samples.Http.Route.Show { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Create => { /             let v2: str = http.internal.url_new() /             http.internal.url_lit(mut v2, "/") /             let v3: str = http.internal.url_join(v0.prefix, v2) /             v3 /         }, /         vein_inventory.Samples.Http.Route.Replace { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Revise { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Destroy { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         } /     } / } /  / // @derive vein_inventory.Samples.Http.contract / namespace vein_inventory.Samples.Http; /  / fn contract() -> http.ApiContract { /     http.internal.make_contract<Routes>(move "Samples", move "/", move "The route attributes Vein's controllers use, including the `public:` route argument.") / } /  / // @derive vein_inventory.Samples.Http.handle / namespace vein_inventory.Samples.Http; /  / fn handle(mut v0: http.At<Routes>) -> http.Response needs { vein_inventory.Samples } { /     let v1: u32 = v0.req.route_id /     match http.internal.match_offset(v1, v0.table.base_id, 5u32) { /         0u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.show(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         1u32 => try { /             let v2: vein_inventory.SampleForm = http.internal.body_form<vein_inventory.SampleForm>(v0.req)? /             let v3: http.Response = vein_inventory.Samples.create(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         2u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.replace(v2, v0.req) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         3u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.RequestHead = http.internal.req_head(v0.req) /             let v4: http.Response = vein_inventory.Samples.revise(v2, v3) /             v4 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         4u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.destroy(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         _ => http.internal.unmatched(v0.req) /     } / } /  / // @derive vein_inventory.Samples.Http.App / namespace vein_inventory.Samples.Http; /  / layer App: http.App needs { vein_inventory.Samples } { /     fn handle(mut v0: http.Request) -> http.Response { /         match http.ApiTable.layout<Routes>(0u32, 0u8) { /             (v1, _) => { /                 let v2: http.At<Routes> = http.internal.take_at<Routes>(mut v0, move v1) /                 let v3: http.Response = handle(mut v2) /                 v0 = http.internal.into_request<Routes>(move v2) /                 v3 /             } /         } /     } /     fn routes(mut v0: http.RouterBuilder) fails { http.RouteConflict } { /         http.internal.require_zero_params(v0)? /         let v1: (Routes, u32) = vein_inventory.Samples.Http.Routes.register(mut v0, 0u32)? /     } / } /  / // @derive vein_inventory.Samples.Http.Client / namespace vein_inventory.Samples.Http; /  / struct Client { /     base: str / } /  / // @derive vein_inventory.Samples.Http.Url.show / namespace vein_inventory.Samples.Http.Url; /  / fn show(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.create / namespace vein_inventory.Samples.Http.Url; /  / fn create(v0: vein_inventory.Samples.Http.Url) -> str { /     let v1: str = http.internal.url_new() /     http.internal.url_lit(mut v1, "/") /     let v2: str = http.internal.url_join(v0.prefix, v1) /     v2 / } /  / // @derive vein_inventory.Samples.Http.Url.replace / namespace vein_inventory.Samples.Http.Url; /  / fn replace(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.revise / namespace vein_inventory.Samples.Http.Url; /  / fn revise(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.destroy / namespace vein_inventory.Samples.Http.Url; /  / fn destroy(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Client.show / namespace vein_inventory.Samples.Http.Client; /  / fn show(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.show(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Get, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.create / namespace vein_inventory.Samples.Http.Client; /  / fn create(v0: vein_inventory.Samples.Http.Client, v1: vein_inventory.SampleForm) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.create(vein_inventory.Samples.Http.Url { prefix: "" }) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Post, v0.base, v2)? /     let v4: http.ClientRequest = http.internal.client_body_form<vein_inventory.SampleForm>(move v3, v1)? /     http.internal.client_send(move v4)? / } /  / // @derive vein_inventory.Samples.Http.Client.replace / namespace vein_inventory.Samples.Http.Client; /  / fn replace(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.replace(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Put, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.revise / namespace vein_inventory.Samples.Http.Client; /  / fn revise(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.revise(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Patch, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.destroy / namespace vein_inventory.Samples.Http.Client; /  / fn destroy(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.destroy(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Delete, v0.base, v2)? /     http.internal.client_send(move v3)? / }`
-  - after: `(absent)`
+  - after: `// @derive vein_inventory.Samples.Http / namespace vein_inventory.Samples; /  / struct Http {} /  / // @derive vein_inventory.Samples.Http.Routes / namespace vein_inventory.Samples.Http; /  / struct Routes { /     base_id: u32 = 0u32 /     param_offset: u8 = 0u8 / } /  / // @derive vein_inventory.Samples.Http.Route / namespace vein_inventory.Samples.Http; /  / enum Route { /     Show { id: u64 } /     Create /     Replace { id: u64 } /     Revise { id: u64 } /     Destroy { id: u64 } / } /  / // @derive vein_inventory.Samples.Http.Url / namespace vein_inventory.Samples.Http; /  / struct Url { /     prefix: str = "" / } /  / // @derive vein_inventory.Samples.Http.Routes.register / namespace vein_inventory.Samples.Http.Routes; /  / fn register(mut v0: http.RouterBuilder, v1: u32) -> (vein_inventory.Samples.Http.Routes, u32) fails { http.RouteConflict } { /     let v2: u8 = http.internal.current_param_count(v0)? /     let v3: u32 = v1 /     v3 = http.internal.register_leaf(mut v0, http.Method.Get, "/{id}", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(true, 0u64), http.BodyPlan.Discard)? /     v3 = http.internal.register_leaf(mut v0, http.Method.Post, "/", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     v3 = http.internal.register_leaf(mut v0, http.Method.Put, "/{id}", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     v3 = http.internal.register_leaf(mut v0, http.Method.Patch, "/{id}", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(false, 0u64), http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) })? /     v3 = http.internal.register_leaf(mut v0, http.Method.Delete, "/{id}", v3, http.RouteKind.Reply, http.ParamEncoding.Strict, http.internal.opt_u64(true, 0u64), http.BodyPlan.Discard)?; /     (vein_inventory.Samples.Http.Routes { base_id: v1, param_offset: v2 }, v3) / } /  / // @derive vein_inventory.Samples.Http.ApiTable_for_Routes / namespace vein_inventory.Samples.Http; /  / impl http.ApiTable for Routes { /     fn layout(v0: u32, v1: u8) -> (Routes, u32) { /         let v2: u32 = http.internal.u32_sat_add(v0, 5u32); /         (Routes { base_id: v0, param_offset: v1 }, v2) /     } /     fn push_endpoints(v0: str, mut v1: std.Vec<http.EndpointContract>) { /         { /             let v2: std.Vec<http.ParamContract> = http.internal.new_params() /             http.internal.push_param(mut v2, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /             let v3: std.Vec<str> = http.internal.new_errors() /             http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "show", http.Method.Get, move "/{id}", 200u16, move "", true, http.internal.opt_u64(true, 0u64), http.RouteKind.Reply, http.BodyPlan.Discard, http.ParamEncoding.Strict, move v2, move "Response", move v3)); /             () /         }; /         { /             let v2: std.Vec<http.ParamContract> = http.internal.new_params() /             http.internal.push_param(mut v2, move http.internal.make_param(move "form", move "form", http.ParamIn.Form, move "SampleForm", http.internal.ParamMode.Required)) /             let v3: std.Vec<str> = http.internal.new_errors() /             http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "create", http.Method.Post, move "/", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v2, move "Response", move v3)); /             () /         }; /         { /             let v2: std.Vec<http.ParamContract> = http.internal.new_params() /             http.internal.push_param(mut v2, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /             let v3: std.Vec<str> = http.internal.new_errors() /             http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "replace", http.Method.Put, move "/{id}", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v2, move "Response", move v3)); /             () /         }; /         { /             let v2: std.Vec<http.ParamContract> = http.internal.new_params() /             http.internal.push_param(mut v2, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /             let v3: std.Vec<str> = http.internal.new_errors() /             http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "revise", http.Method.Patch, move "/{id}", 200u16, move "", false, http.internal.opt_u64(false, 0u64), http.RouteKind.Reply, http.BodyPlan.Buffer { max_bytes: http.internal.opt_u64(false, 0u64) }, http.ParamEncoding.Strict, move v2, move "Response", move v3)); /             () /         }; /         { /             let v2: std.Vec<http.ParamContract> = http.internal.new_params() /             http.internal.push_param(mut v2, move http.internal.make_param(move "id", move "id", http.ParamIn.Path, move "u64", http.internal.ParamMode.Required)) /             let v3: std.Vec<str> = http.internal.new_errors() /             http.internal.push_endpoint(mut v1, v0, move http.internal.make_endpoint(move "destroy", http.Method.Delete, move "/{id}", 200u16, move "", false, http.internal.opt_u64(true, 0u64), http.RouteKind.Reply, http.BodyPlan.Discard, http.ParamEncoding.Strict, move v2, move "Response", move v3)); /             () /         }; /         () /     } /     fn register(mut v0: http.RouterBuilder, v1: u32) -> (Routes, u32) fails { http.RouteConflict } { /         vein_inventory.Samples.Http.Routes.register(mut v0, v1)? /     } / } /  / // @derive vein_inventory.Samples.Http.Url.of / namespace vein_inventory.Samples.Http.Url; /  / fn of(v0: vein_inventory.Samples.Http.Url, v1: vein_inventory.Samples.Http.Route) -> str { /     match v1 { /         vein_inventory.Samples.Http.Route.Show { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Create => { /             let v2: str = http.internal.url_new() /             http.internal.url_lit(mut v2, "/") /             let v3: str = http.internal.url_join(v0.prefix, v2) /             v3 /         }, /         vein_inventory.Samples.Http.Route.Replace { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Revise { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         }, /         vein_inventory.Samples.Http.Route.Destroy { id: v2 } => { /             let v3: str = http.internal.url_new() /             http.internal.url_lit(mut v3, "/") /             http.internal.url_param<u64>(mut v3, v2) /             let v4: str = http.internal.url_join(v0.prefix, v3) /             v4 /         } /     } / } /  / // @derive vein_inventory.Samples.Http.contract / namespace vein_inventory.Samples.Http; /  / fn contract() -> http.ApiContract { /     http.internal.make_contract<Routes>(move "Samples", move "/", move "The route attributes Vein's controllers use, including the `public:` route argument.") / } /  / // @derive vein_inventory.Samples.Http.handle / namespace vein_inventory.Samples.Http; /  / fn handle(mut v0: http.At<Routes>) -> http.Response needs { vein_inventory.Samples } { /     let v1: u32 = v0.req.route_id /     match http.internal.match_offset(v1, v0.table.base_id, 5u32) { /         0u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.show(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         1u32 => try { /             let v2: vein_inventory.SampleForm = http.internal.body_form<vein_inventory.SampleForm>(v0.req)? /             let v3: http.Response = vein_inventory.Samples.create(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         2u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.replace(v2, v0.req) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         3u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.RequestHead = http.internal.req_head(v0.req) /             let v4: http.Response = vein_inventory.Samples.revise(v2, v3) /             v4 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         4u32 => try { /             let v2: u64 = http.internal.path_param<u64>(v0.req, v0.table.param_offset, 0u64, http.internal.PathMode.SegmentStrict)? /             let v3: http.Response = vein_inventory.Samples.destroy(v2) /             v3 /         } catch { /             http.Answered { answer: v2 } => v2 /         }, /         _ => http.internal.unmatched(v0.req) /     } / } /  / // @derive vein_inventory.Samples.Http.App / namespace vein_inventory.Samples.Http; /  / layer App: http.App needs { vein_inventory.Samples } { /     fn handle(mut v0: http.Request) -> http.Response { /         match http.ApiTable.layout<Routes>(0u32, 0u8) { /             (v1, _) => { /                 let v2: http.At<Routes> = http.internal.take_at<Routes>(mut v0, move v1) /                 let v3: http.Response = handle(mut v2) /                 v0 = http.internal.into_request<Routes>(move v2) /                 v3 /             } /         } /     } /     fn routes(mut v0: http.RouterBuilder) fails { http.RouteConflict } { /         http.internal.require_zero_params(v0)? /         let v1: (Routes, u32) = vein_inventory.Samples.Http.Routes.register(mut v0, 0u32)? /     } / } /  / // @derive vein_inventory.Samples.Http.Client / namespace vein_inventory.Samples.Http; /  / struct Client { /     base: str / } /  / // @derive vein_inventory.Samples.Http.Url.show / namespace vein_inventory.Samples.Http.Url; /  / fn show(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.create / namespace vein_inventory.Samples.Http.Url; /  / fn create(v0: vein_inventory.Samples.Http.Url) -> str { /     let v1: str = http.internal.url_new() /     http.internal.url_lit(mut v1, "/") /     let v2: str = http.internal.url_join(v0.prefix, v1) /     v2 / } /  / // @derive vein_inventory.Samples.Http.Url.replace / namespace vein_inventory.Samples.Http.Url; /  / fn replace(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.revise / namespace vein_inventory.Samples.Http.Url; /  / fn revise(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Url.destroy / namespace vein_inventory.Samples.Http.Url; /  / fn destroy(v0: vein_inventory.Samples.Http.Url, v1: u64) -> str { /     let v2: str = http.internal.url_new() /     http.internal.url_lit(mut v2, "/") /     http.internal.url_param<u64>(mut v2, v1) /     let v3: str = http.internal.url_join(v0.prefix, v2) /     v3 / } /  / // @derive vein_inventory.Samples.Http.Client.show / namespace vein_inventory.Samples.Http.Client; /  / fn show(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.show(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Get, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.create / namespace vein_inventory.Samples.Http.Client; /  / fn create(v0: vein_inventory.Samples.Http.Client, v1: vein_inventory.SampleForm) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.create(vein_inventory.Samples.Http.Url { prefix: "" }) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Post, v0.base, v2)? /     let v4: http.ClientRequest = http.internal.client_body_form<vein_inventory.SampleForm>(move v3, v1)? /     http.internal.client_send(move v4)? / } /  / // @derive vein_inventory.Samples.Http.Client.replace / namespace vein_inventory.Samples.Http.Client; /  / fn replace(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.replace(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Put, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.revise / namespace vein_inventory.Samples.Http.Client; /  / fn revise(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.revise(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Patch, v0.base, v2)? /     http.internal.client_send(move v3)? / } /  / // @derive vein_inventory.Samples.Http.Client.destroy / namespace vein_inventory.Samples.Http.Client; /  / fn destroy(v0: vein_inventory.Samples.Http.Client, v1: u64) -> http.ClientResponse needs { http.Call } fails { http.ClientError } { /     let v2: str = vein_inventory.Samples.Http.Url.destroy(vein_inventory.Samples.Http.Url { prefix: "" }, v1) /     let v3: http.ClientRequest = http.internal.client_request(http.Method.Delete, v0.base, v2)? /     http.internal.client_send(move v3)? / }`
 - **derive:std.Json**: touches vein.mail, vein.job, vein.web, vein.testing
   - before: `// @derive vein_inventory.Json_for_SampleBody / namespace vein_inventory; /  / impl std.Json for SampleBody { /     fn absent() -> SampleBody fails { std.json.Bad } { /         SampleBody { ok: std.Json.absent()? } /     } /     fn from_json(v0: [u8], mut v1: u64) -> SampleBody fails { std.json.Bad } { /         std.Json.from_json_at(v0, mut v1, 0u64)? /     } /     fn from_json_at(v0: [u8], mut v1: u64, v2: u64) -> SampleBody fails { std.json.Bad } { /         let v3: u64 = v1; /         { /             let v4: u64 = std.slice.len(v0) /             let v5: u64 = if !(std.os.target() is std.os.Os.Wasm) { /                 if v1 < v4 && v0[v1] > 32 { /                     v1 /                 } else { /                     std.json.skip_ws(v0, v1) /                 } /             } else { /                 v1 /             } /             if v5 < v4 && v0[v5] == 123 && v2 < 128u64 { /                 v1 = v5 + 1u64 /             } else { /                 std.json_derive_open_object(v0, mut v1, v2, "SampleBody")? /             } /         } /         let v4: u64 = v2 + 1u64 /         let v5: u64 = 0u64 /         let v6: u64 = 0u64 /         let v7: u64 = 1u64 /         try { /             let v8: bool = false /             if !(std.os.target() is std.os.Os.Wasm) { /                 { /                     let v9: u64 = std.json.skip_ws(v0, v1) /                     if v9 <= std.slice.len(v0) && std.slice.len(v0) - v9 >= 5u64 && std.bytes.load_u32_le(v0, v9) == 577466146u32 && std.bytes.load_u32_le(v0, v9 + 1u64) == 975334255u32 { /                         { /                             v1 = v9 + 5u64 /                             v7 = 0u64 /                             if { /                                 if v1 < v0.len && v0[v1] == 32 { /                                     v1 = v1 + 1u64 /                                 } /                                 std.Json.from_json(v0, mut v1)? /                             } { /                                 v5 = v5 | 1u64 /                             } /                             v6 = v6 | 1u64 /                         } /                         let v10: u64 = std.json.skip_ws(v0, v1) /                         if v10 < v0.len && v0[v10] == 125 { /                             v1 = v10 + 1u64 /                             v8 = true /                         } /                     } /                 } /                 v7 = 1u64 /             } /             if !v8 { /                 { /                     let v9: bool = v6 == 0u64 /                     let v10: u64 = 0u64 /                     loop { /                         let v11: u64 = match std.json_derive_next_field(v0, mut v1, v9, "\0\x02\0ok", mut v10)? { /                             std.Option.None => break, /                             std.Option.Some(v11) => { /                                 v9 = false /                                 match v11 { /                                     std.Option.Some(v12) => v12, /                                     std.Option.None => { /                                         std.json.skip_value_at(v0, mut v1, v4)? /                                         continue /                                     } /                                 } /                             } /                         } /                         let v12: u64 = 1u64 << v11 /                         if v6 & v12 != 0u64 { /                             v7 = v11 /                             fail std.json_derive_bad_duplicate(v10) /                         } /                         v7 = v11 /                         match v11 { /                             0u64 => if { /                                 if v1 < v0.len && v0[v1] == 32 { /                                     v1 = v1 + 1u64 /                                 } /                                 std.Json.from_json(v0, mut v1)? /                             } { /                                 v5 = v5 | 1u64 /                             }, /                             _ => () /                         } /                         v6 = v6 | v12 /                         v7 = 1u64 /                     } /                 } /                 if v6 & 1u64 != 1u64 { /                     v7 = std.u64.trailing_zeros(1u64 ^ v6 & 1u64) /                     fail std.json_derive_bad_missing(v3, "\0\x04\0bool", v7) /                 } /             } /         } catch { /             v8 => fail std.json_derive_bad_in_slot(move v8, "\0\x02\0ok", v7) /         } /         let v8: bool = v5 & 1u64 != 0u64 /         SampleBody { ok: v8 } /     } /     fn to_json(v0: SampleBody, mut v1: [u8], mut v2: u64) { /         std.json.put(mut v1, mut v2, "{\"ok\":") /         std.Json.to_json(v0.ok, mut v1, mut v2) /         std.json.put(mut v1, mut v2, "}") /     } / }`
-  - after: `(absent)`
-- **derive:sql.Table**: touches vein.record, vein.storage
-  - before: `// @derive vein_inventory.Eq_for_Sample / namespace vein_inventory; /  / impl std.Eq for Sample { /     fn eq(v0: Sample, v1: Sample) -> bool { /         std.Eq.eq(v0.id, v1.id) && std.Eq.eq(v0.label, v1.label) /     } / } /  / // @derive vein_inventory.Show_for_Sample / namespace vein_inventory; /  / impl std.Show for Sample { /     fn show(v0: Sample, mut v1: str) { /         std.Show.show("Sample { id: ", mut v1) /         std.Show.show(v0.id, mut v1) /         std.Show.show(", label: ", mut v1) /         std.Show.show(v0.label, mut v1) /         std.Show.show(" }", mut v1) /     } / } /  / // @derive vein_inventory.Table_for_Sample / namespace vein_inventory; /  / impl sql.Table for Sample { /     fn cols() -> sql.Query { /         sql.internal.table_cols("id,label") /     } /     fn cols_as(v0: str) -> sql.Query { /         sql.internal.table_cols_as(v0, "id,label") /     } /     fn column_defs() -> std.Vec<sql.ColumnDef> { /         [sql.ColumnDef { name: "id", sql_type: "BIGINT", nullable: false, primary_key: true, unique: false, default_expr: std.Option<str>.None }, sql.ColumnDef { name: "label", sql_type: "TEXT", nullable: false, primary_key: false, unique: false, default_expr: std.Option<str>.None }] /     } /     fn create_table_sql(v0: sql.Dialect) -> str { /         match v0 { /             sql.Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)", /             sql.Dialect.Postgres => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)", /             sql.Dialect.Mysql => "CREATE TABLE IF NOT EXISTS `samples` (`id` BIGINT PRIMARY KEY NOT NULL, `label` TEXT NOT NULL)", /             sql.Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)" /         } /     } /     fn pk_column() -> str { /         "id" /     } /     fn table() -> sql.Query { /         sql.internal.table_ident("samples") /     } /     fn table_name() -> str { /         "samples" /     } / } /  / // @derive vein_inventory.Sample.Cols / namespace vein_inventory.Sample; /  / struct Cols { /     id: sql.Col<i64> /     label: sql.Col<str> / } /  / // @derive vein_inventory.Sample.c / namespace vein_inventory.Sample; /  / fn c() -> Cols { /     Cols { id: sql.internal.derive_col<i64>("samples", "id"), label: sql.internal.derive_col<str>("samples", "label") } / } /  / // @derive vein_inventory.Sample.pk / namespace vein_inventory.Sample; /  / fn pk() -> sql.Col<i64> { /     sql.internal.derive_col<i64>("samples", "id") / } /  / // @derive vein_inventory.Sample.table / namespace vein_inventory.Sample; /  / fn table() -> sql.Query { /     sql.internal.table_ident("samples") / } /  / // @derive vein_inventory.Sample.cols / namespace vein_inventory.Sample; /  / fn cols() -> sql.Query { /     sql.internal.table_cols("id,label") / } /  / // @derive vein_inventory.Sample.cols_as / namespace vein_inventory.Sample; /  / fn cols_as(v0: str) -> sql.Query { /     sql.internal.table_cols_as(v0, "id,label") / } /  / // @derive vein_inventory.Sample.table_name / namespace vein_inventory.Sample; /  / fn table_name() -> str { /     "samples" / } /  / // @derive vein_inventory.Sample.pk_column / namespace vein_inventory.Sample; /  / fn pk_column() -> str { /     "id" / } /  / // @derive vein_inventory.Sample.column_defs / namespace vein_inventory.Sample; /  / fn column_defs() -> std.Vec<sql.ColumnDef> { /     [sql.ColumnDef { name: "id", sql_type: "BIGINT", nullable: false, primary_key: true, unique: false, default_expr: std.Option<str>.None }, sql.ColumnDef { name: "label", sql_type: "TEXT", nullable: false, primary_key: false, unique: false, default_expr: std.Option<str>.None }] / } /  / // @derive vein_inventory.Sample.create_table_sql / namespace vein_inventory.Sample; /  / fn create_table_sql(v0: sql.Dialect) -> str { /     match v0 { /         sql.Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)", /         sql.Dialect.Postgres => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)", /         sql.Dialect.Mysql => "CREATE TABLE IF NOT EXISTS `samples` (`id` BIGINT PRIMARY KEY NOT NULL, `label` TEXT NOT NULL)", /         sql.Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS \"samples\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"label\" TEXT NOT NULL)" /     } / } /  / // @derive vein_inventory.Sample.find / namespace vein_inventory.Sample; /  / fn find(v0: i64) -> std.Option<vein_inventory.Sample> needs { sql.Db } fails { sql.Error } { /     sql.internal.table_find<vein_inventory.Sample, i64>("samples", "id,label", "id", v0)? / } /  / // @derive vein_inventory.Sample.insert / namespace vein_inventory.Sample; /  / fn insert(v0: vein_inventory.Sample) -> i64 needs { sql.Db } fails { sql.Error } { /     sql.internal.table_insert("samples", "id,label", [sql.internal.encode_param<i64>(v0.id)?, sql.internal.encode_param<str>(v0.label)?])? / } /  / // @derive vein_inventory.Sample.update / namespace vein_inventory.Sample; /  / fn update(v0: vein_inventory.Sample) -> i64 needs { sql.Db } fails { sql.Error } { /     sql.internal.table_update("samples", "label", "id", [sql.internal.encode_param<str>(v0.label)?, sql.internal.encode_param<i64>(v0.id)?])? / } /  / // @derive vein_inventory.Sample.delete / namespace vein_inventory.Sample; /  / fn delete(v0: i64) -> i64 needs { sql.Db } fails { sql.Error } { /     sql.internal.table_delete<i64>("samples", "id", v0)? / } /  / // @derive vein_inventory.Row_for_Sample / namespace vein_inventory; /  / impl sql.Row for Sample { /     fn columns() -> std.Vec<str> { /         ["id", "label"] /     } /     fn from_indexed(v0: sql.Record, v1: [u32]) -> Sample fails { sql.Error } { /         Sample { id: sql.internal.decode_at<i64>(v0, v1, 0u64)?, label: sql.internal.decode_at<str>(v0, v1, 1u64)? } /     } / }`
-  - after: `(absent)`
-- **derive:sql.Row**: touches vein.record
-  - before: `// @derive vein_inventory.Row_for_SampleCount / namespace vein_inventory; /  / impl sql.Row for SampleCount { /     fn columns() -> std.Vec<str> { /         ["n"] /     } /     fn from_indexed(v0: sql.Record, v1: [u32]) -> SampleCount fails { sql.Error } { /         SampleCount { n: sql.internal.decode_at<i64>(v0, v1, 0u64)? } /     } / }`
-  - after: `(absent)`
-- **derive:sql.Patch**: touches vein.record
-  - before: `// @derive vein_inventory.Patch_for_SamplePatch / namespace vein_inventory; /  / impl sql.Patch for SamplePatch { /     fn apply(v0: SamplePatch, mut v1: sql.Update) fails { sql.Error } { /         sql.internal.apply_patch_field<sql.FieldPatch<str>>(mut v1, "label", v0.label, true)? /     } / }`
-  - after: `(absent)`
-- **derive:sql.Params**: touches vein.record
-  - before: `// @derive vein_inventory.Params_for_SampleParams / namespace vein_inventory; /  / impl sql.Params for SampleParams { /     fn encode_params(v0: SampleParams) -> std.Vec<sql.Val> fails { sql.Error } { /         [sql.internal.encode_param<str>(v0.label)?] /     } /     fn param_count() -> u64 { /         1u64 /     } / } /  / // @derive vein_inventory.SampleParams.Slots / namespace vein_inventory.SampleParams; /  / struct Slots { /     label: sql.Slot<vein_inventory.SampleParams, str> / } /  / // @derive vein_inventory.SampleParams.slots / namespace vein_inventory.SampleParams; /  / fn slots() -> Slots { /     Slots { label: sql.internal.derive_slot<vein_inventory.SampleParams, str>(0u64) } / }`
-  - after: `(absent)`
-- **derive:config.Config**: touches vein
-  - before: `// @derive vein_inventory.Config_for_SampleSettings / namespace vein_inventory; /  / impl config.Config for SampleSettings { /     fn from_snapshot(v0: config.Snapshot) -> SampleSettings fails { config.Error } { /         let v1: config.Error = config.internal.new_err() /         let v2: std.Option<u16> = config.internal.opt<u16>(v0, "port", "", mut v1) /         config.internal.finish_err(move v1)? /         let v3: SampleSettings = SampleSettings {} /         config.internal.apply_opt<u16>(mut v3.port, move v2) /         v3 /     } / }`
-  - after: `(absent)`
-- **derive:bind.Pack**: touches vein.cache
-  - before: `// @derive vein_inventory.Pack_for_SamplePacked / namespace vein_inventory; /  / impl bind.Pack for SamplePacked { /     fn pack(v0: SamplePacked, mut v1: buf<u8>) { /         bind.Pack.pack(v0.n, mut v1) /     } /     fn unpack(v0: [u8], mut v1: bind.Reader) -> SamplePacked fails { std.Malformed } { /         bind.enter_record(mut v1, 2u64)? /         defer bind.leave(mut v1) /         let v2: u64 = bind.Pack.unpack(v0, mut v1)? /         SamplePacked { n: v2 } /     } / }`
-  - after: `(absent)`
-- **derive:cli.Value**: touches veincli
-  - before: `// @derive vein_inventory.Value_for_SampleChoice / namespace vein_inventory; /  / impl cli.Value for SampleChoice { /     fn choices() -> std.Vec<str> { /         ["first", "second"] /     } /     fn kind() -> cli.Kind { /         cli.Kind.One /     } /     fn read(move v0: std.Vec<str>) -> SampleChoice fails { cli.ValueError } { /         let v1: str = cli.internal.last(v0) /         if v1 == "first" { /             SampleChoice.First /         } else if v1 == "second" { /             SampleChoice.Second /         } else { /             fail cli.ValueError { text: v1.clone(), expected: "one of: first, second" } /         } /     } / } /  / // @derive vein_inventory.SampleChoice.parse / namespace vein_inventory.SampleChoice; /  / fn parse(v0: str) -> vein_inventory.SampleChoice fails { cli.ValueError } { /     if v0 == "first" { /         vein_inventory.SampleChoice.First /     } else if v0 == "second" { /         vein_inventory.SampleChoice.Second /     } else { /         fail cli.ValueError { text: v0.clone(), expected: "one of: first, second" } /     } / }`
-  - after: `(absent)`
+  - after: `// @derive vein_inventory.Json_for_SampleBody / namespace vein_inventory; /  / impl std.Json for SampleBody { /     fn absent() -> SampleBody fails { std.json.Bad } { /         SampleBody { ok: std.Json.absent()? } /     } /     fn from_json(v0: [u8], mut v1: u64) -> SampleBody fails { std.json.Bad } { /         std.Json.from_json_at(v0, mut v1, 0u64)? /     } /     fn from_json_at(v0: [u8], mut v1: u64, v2: u64) -> SampleBody fails { std.json.Bad } { /         let v3: u64 = if !(std.os.target() is std.os.Os.Wasm) { /             if v1 < std.slice.len(v0) && v0[v1] > 32 { /                 v1 /             } else { /                 std.json.skip_ws(v0, v1) /             } /         } else { /             std.skip_ws_out_of_line(v0, v1) /         } /         if v3 < std.slice.len(v0) && v0[v3] == 123 && v2 < 128u64 { /             v1 = v3 + 1u64 /         } else { /             std.json_derive_open_object(v0, mut v1, v2, "SampleBody")? /         } /         let v4: u64 = v2 + 1u64 /         let v5: u64 = 0u64 /         let v6: u64 = 0u64 /         let v7: u64 = 1u64 /         try { /             let v8: bool = false; /             { /                 let v9: u64 = std.json.skip_ws(v0, v1) /                 if v9 <= std.slice.len(v0) && std.slice.len(v0) - v9 >= 5u64 && std.bytes.load_u32_le(v0, v9) == 577466146u32 && std.bytes.load_u32_le(v0, v9 + 1u64) == 975334255u32 { /                     { /                         v1 = v9 + 5u64 /                         v7 = 0u64 /                         if { /                             if v1 < v0.len && v0[v1] == 32 { /                                 v1 = v1 + 1u64 /                             } /                             std.Json.from_json(v0, mut v1)? /                         } { /                             v5 = v5 | 1u64 /                         } /                         v6 = v6 | 1u64 /                     } /                     let v10: u64 = std.json.skip_ws(v0, v1) /                     if v10 < v0.len && v0[v10] == 125 { /                         v1 = v10 + 1u64 /                         v8 = true /                     } /                 } /             } /             v7 = 1u64 /             if !v8 { /                 { /                     let v9: bool = v6 == 0u64 /                     let v10: u64 = 0u64 /                     loop { /                         let v11: u64 = match std.json_derive_next_field(v0, mut v1, v9, "\0\x02\0ok", mut v10)? { /                             std.Option.None => break, /                             std.Option.Some(v11) => { /                                 v9 = false /                                 match v11 { /                                     std.Option.Some(v12) => v12, /                                     std.Option.None => { /                                         std.json.skip_value_at(v0, mut v1, v4)? /                                         continue /                                     } /                                 } /                             } /                         } /                         let v12: u64 = 1u64 << v11 /                         if v6 & v12 != 0u64 { /                             v7 = v11 /                             fail std.json_derive_bad_duplicate(v10) /                         } /                         v7 = v11 /                         match v11 { /                             0u64 => if { /                                 if v1 < v0.len && v0[v1] == 32 { /                                     v1 = v1 + 1u64 /                                 } /                                 std.Json.from_json(v0, mut v1)? /                             } { /                                 v5 = v5 | 1u64 /                             }, /                             _ => () /                         } /                         v6 = v6 | v12 /                         v7 = 1u64 /                     } /                 } /                 if v6 & 1u64 != 1u64 { /                     v7 = std.u64.trailing_zeros(1u64 ^ v6 & 1u64) /                     fail std.json_derive_bad_missing(v3, "\0\x04\0bool", v7) /                 } /             } /         } catch { /             v8 => fail std.json_derive_bad_in_slot(move v8, "\0\x02\0ok", v7) /         } /         let v8: bool = v5 & 1u64 != 0u64 /         SampleBody { ok: v8 } /     } /     fn to_json(v0: SampleBody, mut v1: [u8], mut v2: u64) { /         std.json.put(mut v1, mut v2, "{\"ok\":") /         std.Json.to_json(v0.ok, mut v1, mut v2) /         std.json.put(mut v1, mut v2, "}") /     } / }`
+- **vein.i18n (blood check)**: touches vein.i18n
+  - before: `blood check passed at 0.0.25`
+  - after: `[load] rejected unbound_name: yaml.parse is not bound; renamed to yaml.Doc.parse in 0.0.29 (run `blood rewrite --to 0.0.29`) (pkg/vein/i18n/tables.blood) at pkg/vein/i18n/tables.blood:115:22`
+- **vein.zone (blood check)**: touches vein.zone
+  - before: `blood check passed at 0.0.25`
+  - after: `[load] rejected unbound_name: std.bytes.Writer is not bound; in 0.0.26: removed; use Vec<u8> directly (Vec.new<u8>(), Vec.with_capacity<u8>(cap), .push_u8(v) -> .push(v), .put_u8(at, v) -> w[at] = v, .put_bytes(at, xs) -> .copy_from_slice(at, xs, 0, xs.len()), .resize(new_len, fill) -> .resize_u8(new_len, fill), drop .into_vec(); .len(), .is_empty(), .view_of(), .push_bytes(xs), .push_u{16,32,64}_{le,be}, .put_u{16,32,64}_{le,be}, and .push_hex(x, width, case) are unchanged) (pkg/vein/zone/fixture_tests.blood) at pkg/vein/zone/fixture_tests.blood:18:13`
+- **vein.i18n (blood lint)**: touches vein.i18n
+  - before: `blood lint passed at 0.0.25`
+  - after: `[load] rejected unbound_name: yaml.parse is not bound; renamed to yaml.Doc.parse in 0.0.29 (run `blood rewrite --to 0.0.29`) (pkg/vein/i18n/tables.blood) at pkg/vein/i18n/tables.blood:115:22`
+- **vein.zone (blood lint)**: touches vein.zone
+  - before: `blood lint passed at 0.0.25`
+  - after: `[load] rejected unbound_name: std.bytes.Writer is not bound; in 0.0.26: removed; use Vec<u8> directly (Vec.new<u8>(), Vec.with_capacity<u8>(cap), .push_u8(v) -> .push(v), .put_u8(at, v) -> w[at] = v, .put_bytes(at, xs) -> .copy_from_slice(at, xs, 0, xs.len()), .resize(new_len, fill) -> .resize_u8(new_len, fill), drop .into_vec(); .len(), .is_empty(), .view_of(), .push_bytes(xs), .push_u{16,32,64}_{le,be}, .put_u{16,32,64}_{le,be}, and .push_hex(x, width, case) are unchanged) (pkg/vein/zone/fixture_tests.blood) at pkg/vein/zone/fixture_tests.blood:18:13`
+- **vein.i18n (blood test)**: touches vein.i18n
+  - before: `blood test passed at 0.0.25`
+  - after: `refused request: [load] rejected unbound_name: yaml.parse is not bound; renamed to yaml.Doc.parse in 0.0.29 (run `blood rewrite --to 0.0.29`) (pkg/vein/i18n/tables.blood) at pkg/vein/i18n/tables.blood:115:22`
+- **vein.zone (blood test)**: touches vein.zone
+  - before: `blood test passed at 0.0.25`
+  - after: `[load] rejected unbound_name: std.bytes.Writer is not bound; in 0.0.26: removed; use Vec<u8> directly (Vec.new<u8>(), Vec.with_capacity<u8>(cap), .push_u8(v) -> .push(v), .put_u8(at, v) -> w[at] = v, .put_bytes(at, xs) -> .copy_from_slice(at, xs, 0, xs.len()), .resize(new_len, fill) -> .resize_u8(new_len, fill), drop .into_vec(); .len(), .is_empty(), .view_of(), .push_bytes(xs), .push_u{16,32,64}_{le,be}, .put_u{16,32,64}_{le,be}, and .push_hex(x, width, case) are unchanged) (pkg/vein/zone/fixture_tests.blood) at pkg/vein/zone/fixture_tests.blood:18:13`
 
-## FactFlipped (2)
+## Capability (1)
+
+Check the capability ceilings of contracts 1 and the grants, then fix; no ruling needed unless the approved dependency list must change (owner). A workspace grant the new release asks for is the lead's (workspace.blood); one marked OWNER QUESTION asks for foreign code or callbacks and goes to the owner first (design 5).
+
+- **sql.sqlite**: touches vein-upstream, vein.testing
+  - before: `[.Clock, .Fs, .Stdio]`
+  - after: `[.Clock, .Fs, .Random, .Stdio]`
+
+## FactFlipped (1)
 
 Re-run the reasoning behind each C-numbered call named, rule on it and record the ruling in plans/wp/ledger.md; a D-numbered decision goes to the owner.
 
 - **S6a bundle_with_parameters**
   - before: `Refused: refused request: [load] rejected syntax_error: expected `}`, found `(` (probe.blood) at probe.blood:13:35`
   - after: `Refused: refused request: [load] rejected syntax_error: expected comma, newline or } (probe.blood) at probe.blood:13:35`
-- **S10 yaml_locale**
-  - before: `Passes`
-  - after: `Refused: refused request: [load] rejected unbound_name: yaml.parse is not bound; renamed to yaml.Doc.parse in 0.0.29 (run `blood rewrite --to 0.0.29`) (probe.blood) at probe.blood:18:15`
+
+## StandInOvertaken (1)
+
+Decide whether to retire the stand-in for the upstream name; record the call. Adding or swapping a dependency goes to the owner.
+
+- **polling watcher**: touches veincli
+  - after: `std.tasks.scope_watches`
 
 ## Convention (20)
 
@@ -113,812 +182,16 @@ Re-read the guide topic and bring code and docs in line; no ruling needed.
   - before: `(absent)`
   - after: `32c2cfc78c089b0e4e1b194d5e61ddc211d388dd375537c245a535dc1f315b5f`
 
-## Blocked (805)
+## Blocked (9)
 
 Not compared, because a tool run failed. Never read these as changes; re-run when the cause is fixed.
 
-- 0.0.30 signature http.Api: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.post: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.put: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.patch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.delete: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.mount: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.form: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.request: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.At: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RequestHead: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.text: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.json: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.empty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.status: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Answered: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Status: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Method: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RouterBuilder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Router: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.dispatch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.call: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.serve_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.serve_on_signals: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.serve_file: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.check_conditions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Cookie: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CookieOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CookieJar: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Form.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SseHub: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SseWriter: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ws_encode_frame: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ws_decode_frame: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Client: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.App: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Body: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CorsConfig: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RouteConflict: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.FromApp: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Ticker: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RequestMeta: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Outcome: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ConnId: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.BoundServer.run_on_signals: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SseHub.Memory: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Query: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ServeOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WireRequest: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Precondition: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SseFrame: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WsDecoded: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.OpenedResponse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientRequest: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CompletedBody: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TickAction: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.BoundServer: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WorkerLane: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.PipeLane: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SseHubConfig: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.Fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SignalWatcher: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.OsPath: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.bytes.Bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.SipKey: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.HkdfError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.AeadError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Argon2Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Dns: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.TlsRoots: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.gzip.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.zstd.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Malformed: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Overflow: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.FieldPatch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.QueryBuilder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.sqlite.MemoryOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.sqlite.OpenOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.PoolConfig: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.Usage: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TzError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.begin: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.where_clause: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.and_all: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.eq: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.order_by: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.order: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Val: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Col: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Dialect: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Table: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Row: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Patch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Params: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.tx: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.tx_write: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.InTx: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.QueryBudget: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.SlowLog: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Recorder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.migrate: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Migration: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.insert_many: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.ToVal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.FromVal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Param: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.load_many_with_key: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.patch_one: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.sqlite.Memory: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.sqlite.MemoryWith: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.sqlite.Open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Loader: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Snapshot: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Config: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Log: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.SecureMap: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Redacted: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.FieldPatch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Json: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature bind.Pack: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.Command: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Timestamp: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Duration: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.seconds: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.gzip.compress: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.gzip.decompress: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.zstd.compress: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.compress.zstd.decompress: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.hkdf_sha256_extract: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.hkdf_sha256_expand: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.hmac_sha256: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.aes_gcm_seal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.aes_gcm_open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.argon2id: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.sha256: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.md5: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.ct_eq: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Random: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poll: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Process: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stdio: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.args: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Shared: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Mutex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.load_system: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature regex.Matcher: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature decimal.Decimal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.root_id: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.kind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.first_child: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.next_child: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.resolve: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.as_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Doc.scalar_style: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.NodeId: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.NodeKind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.ScalarStyle: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature yaml.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature toml.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature toml.Value: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature toml.Entry: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature toml.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.get_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.put_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.put_with_ttl: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.remove_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.clear: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Cache.with_get_mut_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Config: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.MAX_ENTRIES: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cache.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature bind.reader: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature bind.finished: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature bind.Reader: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature bind.TooLarge: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature regex.Matcher.compile: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature regex.Matcher.matches: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature regex.CompileOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature regex.Refused: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.is_valid_zone_name: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.DEFAULT_ZONEINFO_DIR: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.utc: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.fixed: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.date_time_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.resolve_local: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.TimeZone.offset_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.LocalResolve: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature time.ZoneInfo: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Issue: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.IssueKind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Origin: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Origin.file: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Origin.env: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Location: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Location.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.dotenv.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.dotenv.Entry: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Error.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Error.push: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Error.is_empty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Loader.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Loader.with_snapshot: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Loader.with_toml_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Loader.finish: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Snapshot.from_pairs: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Snapshot.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Snapshot.get_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.parse_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Date: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.DateTime: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.TimeOfDay: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Weekday: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.weekday: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.date: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.utc: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Hour: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.Minute: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.add: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.nanos: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.parse_rfc3339: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.format_civil: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.add_months_checked: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.add_days_checked: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.days_from_civil: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.wall_ns: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Secret: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Secret.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Secret.from_mut: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Secret.expose_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.Secret.wipe: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.base64_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.base64_decode_vec_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.base64_decode_vec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.Base64: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.Base64Mode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_decode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_32: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_digit_lower: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_nibble: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_digit_upper: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.push_hex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.is_lower_hex_byte: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.Level: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.Field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.SpanContext: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.SpanOpen: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.SpanOpen.into_parts: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.show: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.log.SpanStatus: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.DirEntry: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.EnvEntryBytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoKind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoKind.message: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.MemFs: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Host: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.write_text: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Schema: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.DerivePlan: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Def: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Ty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Pat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.ImplFn: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Refused: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.FieldInit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.PatField: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.MatchArm: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Builder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.CallArg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.DefInfo: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.AttrArg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.DefShape: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.ExprNode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.PatNode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.TyNode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.ListItem: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.Scalar: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.OverflowMode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.BinOp: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.def_info: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.def_attrs: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.builder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.emit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.str_lit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.u64_lit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.attr_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.attr_bool: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.attr_int: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.attr_fn: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.has_attr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.declared_use: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.instance_item: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.ty_node: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.named_ty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.param: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.field_expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.local: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.push_expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.push_pat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.push_ty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.bind_pat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.str_pat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.wild_pat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.arm: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.match_expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.block_stmts: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.fn_call: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.inout_arg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.read_arg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.enum_unit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.bin: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.if_expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.let_expr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.unit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Cookie.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Cookie.format: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.SameSite: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.request_header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.method: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.path: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.query: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.body_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.head: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.cors_preflight: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.FileOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.with_header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.with_added_header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.parse_date: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.parse_ip: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Ip: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.LOOPBACK: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ServerConfig: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ServerHandle: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ServerHandle.port: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ServerHandle.release: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.BoundServer.bind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WorkerLane.None: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.PipeLane.None: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CookieJar.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CookieJar.cookie_header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.CookieJar.store_set_cookie: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.column: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.frag: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.list: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.ident: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.exec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.ColumnDef: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Record: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.set: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.where_eq: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.set_count: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.returning_opt: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Update.exec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.load_many_chunked_with_key: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Bad: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.next_field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.next_elem: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.kind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.raw: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.as_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.opt_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Field.key_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Kind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.encode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.decode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.push_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Log.log: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signal.number: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.spawn_io: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.pid: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.try_wait: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.close_exit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Command: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SpawnOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stream: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.StdinMode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Exit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.close_quiet: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.DnsError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poll.register_fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SocketAddr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SocketAddr.v4: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SocketAddr.v6: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Ipv4Addr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Ipv4Addr.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Ipv6Addr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Ipv6Addr.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Interest: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Interest.of: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Interest.with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.InterestFlag: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Token: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poller: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.PollEvent: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoError.is_interrupted: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.FileKind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.Fd.borrow: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.BorrowedFd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.Timespec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.EAGAIN: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.Errno: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Shared.try_unwrap_mutex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Redacted.expose: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.format_rfc3339: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.at_offset: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.between: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.crypto.SipKey.random: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.OsPath.from_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.check_target_non_linear: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.trait_call: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.meta.quote_record: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.ClientConfig: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.ServerName: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.ServerName.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.BadServerName: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.TrustStore: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.TrustStore.system: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake.client: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake.drive: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake.wants_write: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Handshake.borrow_fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Drive: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.HandshakeError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.read: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.write: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.flush: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.wants_write: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.borrow_fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Stream.shutdown_write: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Shutdown: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Shutdown.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Flow: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature tls.io.Flush: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature md.to_html: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature decimal.Rounding: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature decimal.Decimal.round_dp_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature decimal.Decimal.to_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ApiContract: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.EndpointContract: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ApiContract.openapi: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Value: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Value.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Value.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.NotFound: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.object: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.ObjectBuilder: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.ObjectBuilder.push: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.ObjectBuilder.finish: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.report: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature cli.Value: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Process.run: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.command: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Output: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Nonzero: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.OpenHow: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SystemEnv: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.SystemProcess: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env.Fixed: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.EnvMap: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.EnvMap.from: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.EnvMap.empty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env.vars: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.read_stderr_within: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.wait_within: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.abort: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.IoChild.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.temp_dir: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.SIGTERM: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.join: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.normalize: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.parent: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html.raw_trusted: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html.empty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html.concat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html.into_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Html.as_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Render: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.begin: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Interpolator: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Interpolator.lit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Interpolator.val: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Interpolator.finish_strict: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.decode_entities_in: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.DecodeContext: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.escape_text: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.escape_attr: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.each: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature html.when: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.html: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.with_content_type: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.decode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.probe: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Image: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Caps: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Format: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Format.mime: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.Error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.resize_with_cap: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.png_encode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.jpeg_encode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature image.webp_encode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.opt_field: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Cursor.as_u64: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env.Empty: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RoutePolicy: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.BodyPlan: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RouterBuilder.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RouterBuilder.add: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.RouterBuilder.compile: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ExchangeHeadVerdict: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.StreamCloseReason: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.At.method: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TargetMatch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ParamSpan: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Router.match_target_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ConnLimits: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.next_request_with_limits: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Request.from_wire: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestServer: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestServer.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestServer.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Shared.new_mutex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Shared.with_mutex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.num.parse_u64: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.join: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Redacted.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.from_raw: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.into_raw: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.ESRCH: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.TestControl: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.DetachedConn: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.DetachedConn.into_fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.DetachedConn.id: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.websocket_accept_key: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_TEXT: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_CONTINUATION: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_BINARY: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_PING: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_PONG: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WS_OPCODE_CLOSE: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.WsFrame: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ResponseHead: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ResponseHead.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ResponseHead.with_header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.InvalidHeader: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.FlightId: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Response.no_content: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientHeaders: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientHeaders.contains: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientHeaders.set: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq.put: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq.header: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq.body_text: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestServer.call: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestRes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientStubCtrl: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.parse: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.parse_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.parse_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.parse_bytes_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.Doc.root: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.as_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.len: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.as_u64: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.is_object: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.is_number: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.raw_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocNode.fields: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocFields: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocFields.next: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocField: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.DocField.key_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.ParseOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.push_str_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.json.PutStrOptions: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.enc.hex_decode_vec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Map: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Vec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.bytes.of_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Map.get_view: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Vec.retain: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.get_view: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pool.open_url: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pool.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.hash.crc32: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Vec.set: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.find_from: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.from_utf8_lossy: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.Test: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.Test.advance: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.Test.set_step: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stdio.Capture: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.time.millis: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature config.Snapshot.decode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.returning_one: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.query_opt: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.query_one: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.returning_opt: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.scalar: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Query.exec: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Tx: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Tx.scalar: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.scalar: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.exec_script: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Col.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.RecordedCall: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.unsafe_raw: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.query_as: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.query_one: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.query_opt: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.BatchOp: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.exec_script: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.BatchKind: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.BatchOut: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.TxScope: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pooled: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pool: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pool.open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pool.last_server_error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature pg.Config: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature pg.Config.from_url: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature pg.ServerError: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Config: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.next_head: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.header_in: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.bytes.Span: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.line_end_of: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.PullStep: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Form.get_cloned: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq.get: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.TestReq.post: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.target: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.host_cpu: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.Os: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.os.CpuArch: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.path.file_name: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.url.parse_view: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.url.decode_component: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Atomic: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sync.Atomic.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.tasks.PoolTasks: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.tasks.Tasks: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.read_regular_bounded_nofollow: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.lstat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.FileTime: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals.Test: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals.TestControl: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env.Test: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Random.Fixed: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.skip_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.find_byte_from: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.matches_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.count: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.with_capacity: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.trim_end: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.trim_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.find: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.is_ascii_digit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.into_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.strip_suffix: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.bytes.starts_with: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Set: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Set.new: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Set.insert: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Set.contains: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.Map.entries: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.mem.take: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.num.min: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.num.max: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.i64.saturating_sub: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.perf.Bencher: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.perf.Bencher.step: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.begin: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.commit: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.rollback: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.run: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.Db.dialect: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature sql.pg.Pg.last_server_error: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.handle: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.routes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.check_head: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.on_send: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.on_upgrade: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.on_close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.pull: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.Exchange.pipe_chunk: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature http.ClientStubCtrl.request_count: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.now: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.wall: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Clock.TestControl.advance: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Dns.resolve: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Env.vars_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.open_mode_os: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.read_at: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.write_all: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.stat_fd: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.stat_follow_os: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.resolve: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.remove_tree: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.create_dir_mode: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.stat: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.stat_os: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.list: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.exists: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.read: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.set_times: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Fs.symlink: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.connect: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.set_nonblocking: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.send_vectored2: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.recv_upto: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.send_from: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Net.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poll.open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poll.wait: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Poll.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Process.kill: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Process.self_path: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Process.run_status: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Random.bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals.open: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals.wait: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Signals.close: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stdio.eprintln: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.sys.Stdio.write_err_bytes: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.ascii_lower_str: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 signature std.text.trim_start: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps http: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps sql: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps sql.sqlite: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps sql.pg: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps config: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps time: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps regex: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps decimal: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps yaml: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps toml: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps cache: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps md: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps html: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps image: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps tls: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 caps tls.io: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- 0.0.30 probe controller_state: blocked: pkg: ./package.blood: 9:9: Grant needs a field 'source'
-- 0.0.30 probe pre_routing: blocked: pkg: ./package.blood: 10:9: Grant needs a field 'source'
-- 0.0.30 probe static_file: blocked: pkg: ./package.blood: 9:9: Grant needs a field 'source'
-- 0.0.30 probe caps_ceiling: blocked: pkg: ./package.blood: 10:9: Grant needs a field 'source'
-- 0.0.30 probe dep_and_grant: blocked: pkg: ./package.blood: 10:9: Grant needs a field 'source'
-- 0.0.30 probe orphan_impl: blocked: pkg: ./package.blood: 9:9: Grant needs a field 'source'
-- 0.0.30 probe table_shapes: blocked: pkg: ./package.blood: 11:9: Grant needs a field 'source'
-- 0.0.30 probe sqlite_shapes: blocked: pkg: ./package.blood: 11:9: Grant needs a field 'source'
-- 0.0.30 probe nested_db: blocked: pkg: ./package.blood: 11:9: Grant needs a field 'source'
-- public names under 0.0.30: blocked: pkg update: flags:    --caps Clock,Fs,Random,Stdio
-- workspace under 0.0.30: blocked: pkg update: pkg: ./workspace.blood: 6:9: Grant needs a field 'source'
+- symbol yaml.Doc.parse: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol decimal.Decimal.round_dp: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol tls.Tls: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol tls.Unaudited: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol tls.Disabled: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol crypto.Crypto: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol crypto.Unaudited: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol crypto.Error: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
+- symbol std.os.Libc: not in the 0.0.25 baseline, which was recorded before it was tracked or by a toolchain that lacks it; nothing to compare (to compare, re-record that baseline with that toolchain: docs/upgrading-blood.md)
