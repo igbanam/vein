@@ -480,7 +480,7 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 pub fn is_safe_url(text: str) -> bool
 ```
 
-**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b).
+**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b). At 0.0.30 (2027-01-01) `blood map` prints every item qualified (`pub fn html.attr`), so the `grep 'html\.'` of the re-check matches every line of `html` itself (307); compared item by item, 0.0.30 adds only `html.parse` with its read-only `Tree`, `Node`, `ParseOptions` and `ParseError`, and `Escaper` impls on upstream's own escape markers, none of which mints a sealed value; `http` has the same three sinks, and `md` loses `Out` (its `Renderer` writes into a `Vec<u8>`).
 
 - "Flagged": `vein check` reports a use in app code or in a `.vein` template's code tags
   (P61; `gen/` and `vein.*` packages are exempt).
@@ -506,7 +506,8 @@ pub fn is_safe_url(text: str) -> bool
 | `json(value)` | `Json` | harmless (encoded JSON, escaped in text and attributes) |
 | `Srcset.new`, `width`, `density` | `Srcset` | harmless (built from sealed `Url` values) |
 | `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | `str` / `bool` | harmless (no sealed value) |
-| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`, `md.HtmlStream.finish`, `md.Out.finish` (other first-party packages, H18) | `str` | harmless (a `str` hole is escaped; making it markup needs `raw_trusted`, which is flagged; the sanitising helper is `vein.view.markdown`) |
+| `parse` and `Tree.*` (`attr`, `children`, `find_first`, `has_attr`, `nodes`, `text_content`, `title`, `walk`), `Node`, `ParseOptions`, `ParseError` (0.0.30) | `Tree` / `str` / `u64` | harmless (reads markup; mints no sealed value) |
+| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`, `md.HtmlStream.finish`, `md.Out.finish` (until 0.0.30), `md.Renderer.feed` and `md.Renderer.finish_into` (into a `Vec<u8>`, from 0.0.30) (other first-party packages, H18) | `str` / bytes | harmless (a `str` hole is escaped; making it markup needs `raw_trusted`, which is flagged; the sanitising helper is `vein.view.markdown`) |
 | `http.Response.html`, `http.SseWriter.patch_elements`, `http.sse_patch_elements` (H18) | none (they take `html.Html`) | harmless (sinks; 0.0.23's `http` mints no `html` type and has no `SafeHtml`) |
 
 No other approved first-party package depends on `html` at 0.0.23. A future release whose
