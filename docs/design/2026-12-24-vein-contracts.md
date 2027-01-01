@@ -74,9 +74,9 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.storage` | `pkg/vein/storage` | http set | `vein.crypto`, `vein.mime` | `http`, `sql`, `image` |
 | `vein.testing` | `pkg/vein/testing` | http set, `.Stdio` | `vein.web`, `vein.html`, `vein.dom`, `vein.job`, `vein.mail` | `http`, `sql`, `sql.sqlite` |
 | `vein.cache.db` | `pkg/vein/cache/db` | `.Clock` | `vein.cache` | `sql` |
-| `vein.cache.redis` | `pkg/vein/cache/redis` | `.Clock, .Fs, .Net, .Random` | `vein.cache` | `redis` |
-| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg`, `sql` |
-| `vein.cable.redis` | `pkg/vein/cable/redis` | http set | `vein.cable` | `redis` |
+| `vein.cache.redis` | `pkg/vein/cache/redis` | `.Clock, .Fs, .Net, .Random` | `vein.cache` | `redis`, `tls` |
+| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg`, `sql`, `tls`, `crypto` |
+| `vein.cable.redis` | `pkg/vein/cable/redis` | http set | `vein.cable` | `redis`, `tls` |
 | `vein.storage.s3` | `pkg/vein/storage/s3` | http set | `vein.storage`, `vein.crypto` | `http` |
 | `vein.mail.smtp` | `pkg/vein/mail/smtp` | `.Clock, .Fs, .Net, .Random` | `vein.mail` | `tls`, `tls.io` |
 | `vein.mailbox` | `pkg/vein/mailbox` | http set | `vein.mail`, `vein.mime`, `vein.storage`, `vein.job`, `vein.crypto` | `http`, `sql` |
@@ -130,6 +130,15 @@ allowances become `.Clock, .Fs, .Random, .Stdio`. `vein.cable.pg` gains the firs
 `sql.pg → pg` goes: `tools/vein-inventory` names `pg` directly (a `Dep`), and 0.0.30 refuses a
 grant that ends at a member's direct dependency.
 `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
+
+Blood 0.0.30 (Task 5, owner decisions O1 and O2): `sql.pg`, `redis` and `tls.io` need the
+`tls.Tls` service, and `sql.pg`'s pool also `crypto.Crypto`; neither has a default layer. Each
+adapter's layer names them in its `needs`, so `vein.cache.redis` and `vein.cable.redis` gain the
+first-party dependency `tls` (caps `.Fs`, as `vein.mail.smtp` has), and `vein.cable.pg` gains `tls`
+and `crypto` (no caps). No ceiling widens. The roots provide the layers: `tls.Unaudited` and
+`crypto.Unaudited` where PostgreSQL, Redis or SMTP run (an app's `main`, `tools/vein-pg`,
+`tools/vein-accept`), `tls.Disabled` where nothing needs TLS (tests that never connect, SQLite-only
+apps). `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
 
 `html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.25 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
