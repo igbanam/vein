@@ -32,7 +32,7 @@ export const WAVES = [
   { id: '3b', title: 'Blood 0.0.25', status: 'built', date: '2026-12-27', summary: 'the toolchain upgrade (v0.5.0)' },
   { id: '4', title: 'Breadth and release', status: 'built', date: '2026-12-29', summary: 'inbound mail, rich text, docs held to the code, PostgreSQL and hardening sweeps, prebuilt binaries (v0.6.0)' },
   { id: '5', title: 'The rich-text editor', status: 'built', date: '2026-12-30', summary: 'Lexxy vendored, uploads through Vein, tables and code blocks kept (v0.7.0)' },
-  { id: '5b', title: 'Blood 0.0.30', status: 'built', date: '2027-01-01', summary: 'the toolchain upgrade (v0.8.0)' },
+  { id: '5b', title: 'Blood 0.0.30', status: 'built', date: '2027-01-02', summary: 'the toolchain upgrade (v0.8.0)' },
 ];
 
 export const PARITY = [
