@@ -1,9 +1,11 @@
 # Benchmark baselines (design 10.7, ruling W4-39)
 
-`blog.jsonl` was recorded on 2026-12-29 by the lead at the wave 4 exit (trunk `wave-4` at
-a40b05a), with nothing of the wave running (load average 1.9), by the command under "Recording";
-two compares right after exited 0 (instructions per iteration within 0.03% of the baseline).
-Task 10's first recording (2026-12-28, load average 12 to 31) is replaced.
+`blog.jsonl` was recorded on 2027-01-01 under Blood 0.0.30 (the 0.0.30 port, branch `up30` at
+9eeb071; load average 3 to 4.5 on 15 cores, nothing else heavy running), by the command under
+"Recording"; two compares right after exited 0 (instructions per iteration within 0.03% of the
+baseline). It replaces the wave 4 recording under 0.0.25 (2026-12-29, trunk `wave-4` at a40b05a,
+load average 1.9), against which the 0.0.30 build also compared with exit 0 before it was
+replaced.
 
 `blog.jsonl` holds the baselines of the four benchmarks in `examples/blog/bench.blood`:
 
@@ -28,8 +30,11 @@ blood bench --db <worktree>/.blood/store --hw --samples 30 --min-ms 900 --compar
 
 Exit 0: no regression. Exit 2: a regression (`ALERT: BENCH_REGRESSION <name> …`). Exit 1: the
 run could not be judged (a benchmark's checksum differs from the baseline's, the baseline file is
-missing, or the build failed). What `blood bench` 0.0.25 calls a regression is fixed in the
-toolchain; no flag sets it:
+missing, or the build failed). What `blood bench` calls a regression is fixed in the toolchain; no
+flag sets it. It is the same under 0.0.25 and 0.0.30 (re-checked 2027-01-01 with a throwaway
+benchmark slowed on purpose: +1.5% instructions passed, +2.5% printed `inst_watch` and exited 0,
++4% alerted; +48 heap bytes at +1.2% passed, +80 at +2% and +128 at +1.6% alerted; the wall-time
+and peak-memory rules were not re-measured, and `blood guide perf` says the same as under 0.0.25):
 
 - instructions per iteration more than 3% above the baseline (2% to 3% prints `inst_watch` and
   exits 0);

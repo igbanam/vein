@@ -199,7 +199,11 @@ pub bundle AppServices = {
 
 /// Runs the command in the arguments: 0 on success, 1 when it fails, 2 on a usage error.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        tls.Unaudited,
+        // vein:host-layers
+    } {
         let command = vein.Command.parse(std.os.args_bytes()) catch {
             cli.Usage { .. } => {
                 std.sys.Stdio.eprintln(USAGE)
@@ -219,8 +223,9 @@ pub fn main() -> u8 {
 }
 
 /// Every host service a command or an app-lifetime layer may use; `main` provides them all
-/// (`std.sys.Host`). A layer added at `// vein:layers` (the mailer's SMTP delivery, say) may need
-/// any of them.
+/// (`std.sys.Host` and the layers at `// vein:host-layers`). A layer added at `// vein:layers`
+/// (the mailer's SMTP delivery, say) may need any of them, and `run` names at `// vein:run-needs`
+/// what such a layer needs beyond them (the mailer's `tls.Tls`).
 pub bundle HostServices = {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns,
     std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.sys.Stdio,
@@ -229,7 +234,13 @@ pub bundle HostServices = {
 /// Loads the environment and the settings, then runs `command` inside the app-lifetime `provide`
 /// (ruling W3-18): the log, the secrets and the layers generators add at `// vein:layers`, once
 /// for the process.
-priv fn run(command: vein.Command) -> u8 needs { HostServices } {
+priv fn run(command: vein.Command) -> u8
+    needs {
+        HostServices,
+        tls.Tls,
+        // vein:run-needs
+    }
+{
     let env = vein.Env.detect() catch { e => return failed("cannot read VEIN_ENV", describe_vein(e)) }
     let snapshot = vein.settings(env, ".", "BLOG_") catch { e => return failed("cannot load the settings", describe_vein(e)) }
     let settings = snapshot.decode<Settings>() catch { e => return failed("the settings are not valid", describe_config(e)) }
@@ -387,7 +398,7 @@ priv fn key_ring() -> Vec<vein.crypto.MasterKey> needs { std.sys.Fs, std.sys.Env
 /// then applies the pending migrations; `vein.record.migrate` holds the migrator lock while it
 /// runs, so two servers starting at once migrate once. It runs before any worker starts. 0, or 1
 /// when the server must not start.
-priv fn prepare(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log } {
+priv fn prepare(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } {
     std.sys.Fs.make_dir_all(std.path.parent(settings.database) ?? ".") catch {
         std.sys.IoError { kind, path } => return failed("serve --prepare cannot make the database's folder", describe_io(std.sys.IoError { kind, path })),
     }
@@ -460,21 +471,42 @@ priv fn run_seeds(reset: bool, env: vein.Env) -> (str, bool) needs { sql.Db, std
 priv fn run_database(command: vein.DbCommand) -> (str, bool) needs { sql.Db } fails { vein.record.Error } {
     match command {
         .Create => ("the database is ready", true),
-        .Migrate => (counted(vein.record.migrate(migrations())?, "applied"), true),
+        .Migrate => ("${counted(vein.record.migrate(migrations())?, "applied")}${empty_note()}", true),
         .Rollback => (counted(vein.record.rollback(migrations(), 1)?, "rolled back"), true),
         .Seed | .Reset => ("db seed and db reset need the key ring: run_seeds runs them", false),
         .Check => {
-            let waiting = vein.record.pending(migrations())?
+            let waiting = vein.record.pending(migrations())?.filter { v => !empty_versions().contains(v) }
             if !waiting.is_empty() { return ("pending migrations: ${waiting.len()}; run db migrate", false) }
             // Each model's time columns must be integer columns (ruling W3-21): `vein generate
             // model` adds `vein.record.check_times<T>()?` here for its model.
             vein.record.check_times<Post>()?
             vein.record.check_times<User>()?
             // vein:models
-            ("the schema is up to date", true)
+            ("the schema is up to date${empty_note()}", true)
         },
         .Console => ("db console is not available", false),
     }
+}
+
+/// The versions of the migrations with no operation yet (`vein generate migration` writes one so):
+/// `vein.record.migrate` skips them, so they stay pending (ruling R18).
+priv fn empty_versions() -> Vec<i64> needs { sql.Db } {
+    let out: Vec<i64> = []
+    for m in migrations() {
+        if m.is_empty() { out.push(m.version) }
+    }
+    out
+}
+
+/// One line for each migration with no operation yet, naming it: `db migrate` skipped it.
+priv fn empty_note() -> str needs { sql.Db } {
+    let out = ""
+    for m in migrations() {
+        if m.is_empty() {
+            out.push("\nskipped migration ${m.version} ${m.name}: it has no operations yet, so it stays pending")
+        }
+    }
+    out
 }
 
 /// `"<n> migration(s) <what>"`.
@@ -494,7 +526,7 @@ priv fn queue_database(settings: Settings) -> str {
 /// both start it again after a second, a failing database after a wait that doubles up to a
 /// minute (W2-15).
 priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, AppServices }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, AppServices }
 {
     if args.workers is .Some(n) && n > 1 {
         std.Log.log(.Warn, NAME, "one worker runs per process; start more processes for more", [.Uint("workers", n)])
@@ -540,7 +572,7 @@ priv fn work_jobs(args: vein.WorkArgs, env: vein.Env, settings: Settings) -> u8
 /// the app has one app-lifetime service more than a new app with a mailer, authentication and a
 /// mailbox (`blood build`: `UseUninit` at the `vein.job.work` call; `check` and `test` pass).
 priv fn work_beside(settings: Settings) -> Result<(), vein.job.Error>
-    needs { vein.job.Queue, std.sys.Fs, std.sys.Clock, std.sys.Signals, AppServices }
+    needs { vein.job.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, AppServices }
     fails { sql.Error }
 {
     provide { sql.sqlite.Open(settings.database, .{}) } { try vein.job.work(vein.job.WorkerConfig {}, run_job) }
@@ -594,7 +626,7 @@ priv fn wrapped_payload(payload: str) -> str {
 /// database). It stops on a failure other than the database's; a failing database starts it
 /// again after a wait that doubles up to a minute.
 priv fn schedule_jobs(tasks: Vec<vein.job.Recurring>, env: vein.Env, settings: Settings) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.Log }
 {
     std.Log.log(.Info, NAME, "scheduling", [.Str("env", env.name()), .Uint("tasks", tasks.len())])
     let wait: i64 = 1
@@ -625,7 +657,7 @@ priv fn schedule_jobs(tasks: Vec<vein.job.Recurring>, env: vein.Env, settings: S
 /// those jobs again (at least once). With no queue database of its own there is nothing to
 /// relay. A failing database starts it again after a wait that doubles up to a minute.
 priv fn relay_jobs(env: vein.Env, settings: Settings) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.Log }
 {
     if settings.queue_database.is_empty() {
         return failed("jobs relay has nowhere to move jobs", "queue.database is not set, so the queue is in the app's database: enqueue with enqueue_in, inside the transaction")
@@ -674,7 +706,7 @@ priv fn stop_signal(signal: std.sys.Signal) -> str {
 /// One pass of the relay over the app's database: up to `RELAY_BATCH` jobs read from its outbox,
 /// pushed into the queue's database (`relay_batch`), then deleted from the outbox; how many it
 /// moved. A database that cannot be opened is `Database`.
-priv fn relay_once(settings: Settings) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { vein.job.Error } {
+priv fn relay_once(settings: Settings) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { vein.job.Error } {
     let moved = try {
         provide { sql.sqlite.Open(settings.database, .{}) } { try relay_batch(settings) }
     }
@@ -690,7 +722,7 @@ priv fn relay_once(settings: Settings) -> u64 needs { std.sys.Fs, std.sys.Clock 
 /// it the app's again (probe S13). The rows pushed are deleted, then a push that failed part-way
 /// is reported (lead ruling D7), so the next pass starts at the row that failed instead of pushing
 /// the ones before it again.
-priv fn relay_batch(settings: Settings) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { vein.job.Error } {
+priv fn relay_batch(settings: Settings) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { vein.job.Error } {
     let batch = vein.job.outbox_take(RELAY_BATCH)?
     if batch.is_empty() { return 0 }
     let pushed = try {
@@ -724,7 +756,7 @@ priv fn push_outboxed(move batch: Vec<vein.job.Outboxed>) -> (Vec<i64>, Option<v
 
 /// `jobs failed`: every failed job, `FAILED_PAGE` at a time, one line each: the id, the queue, the
 /// job, its attempts, when it failed (UTC) and the first `REASON_BYTES` bytes of the reason.
-priv fn failed_jobs(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn failed_jobs(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     try {
         let queue = queue_database(settings)
         provide { sql.sqlite.Open(queue, .{}), vein.job.Queue.Db } {
@@ -750,7 +782,7 @@ priv fn failed_jobs(settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock,
 /// `jobs retry ID|all` (with `retry`) and `jobs discard ID|all`: makes a failed job ready again
 /// with its attempts at zero, or deletes it; `all` does it to every failed job (ruling PF-7). An
 /// id that is not a number is a usage error (2); an id no failed job has is 1.
-priv fn act_on_failed(id: str, retry: bool, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn act_on_failed(id: str, retry: bool, settings: Settings) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let verb = if retry { "retried" } else { "discarded" }
     if id == "all" {
         let done = try {

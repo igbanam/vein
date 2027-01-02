@@ -134,7 +134,7 @@ Rejected.
 | D3 | Turbo and Stimulus are vendored as pinned, checksummed static files. They are the only non-Blood code, and the two Vein-authored scripts of O4 (owner, 2026-12-26; W3-22). From wave 5 the rich-text editor Lexxy is vendored the same way, and a third Vein-authored script, the editor's upload stand-in, joins them (owner, 2026-12-30; E1, E2, E3, E7; ruling W5-2). |
 | D4 | The framework is named `vein`. That is the CLI command and the root namespace. |
 | D5 | Version 1 includes: the OS time-zone database (read at run time), generated Docker and Kamal deploy files, and video/PDF previews through `ffmpeg` and `poppler` tools when installed. Browser system tests are not in version 1. |
-| D6 | The toolchain is Blood 0.0.25. At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
+| D6 | The toolchain is Blood 0.0.30 (owner, 2027-01-01: "We need to be at 0.0.30"; 0.0.25 before). At the end of every wave the lead runs `blood update`; if Blood changed in a way that affects Vein's design, Vein's shape is updated to match. |
 | D7 | Development includes a part that, on a trigger, looks through what changed in Blood and adjusts Vein accordingly. It is repository tooling, not part of the framework apps use (section 10.8). |
 | D8 | There is an owner checkpoint after every wave. |
 | D9 | Vein is published at https://github.com/igbanam/vein (owner, 2026-12-25; the folder was renamed from `blood-rails` to `vein` the same day). Apps fetch it by tag or commit as `.Git` dependencies, so an app developer needs no checkout of Vein or Blood. `--vein-path` is a contributor option (ruling P85). The owner pushes `release` and tags; agents never push. |
@@ -149,7 +149,7 @@ Anything not on this list is a decision point: stop and ask the owner.
 | Kind | Allowed |
 |---|---|
 | Blood standard library | all of `std` |
-| First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
+| First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `crypto` (owner, 2027-01-01: "embrace the new dependency"; Blood 0.0.30's `sql.pg` and `pg` depend on it, and `sql.pg` needs a `crypto.Crypto` layer the caller provides, which is `crypto.Unaudited` under D2), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
 | Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256; Lexxy 1.0.7, MIT, vendored from the `lexxy` gem's bundled build, with the notices of the libraries bundled in it (owner, 2026-12-30; E1, E2, E7; ruling W5-2; `vendor/lexxy/`; the owner approved 1.0.7, the newest `lexxy` gem release, with its checksums on 2026-12-30, before it was committed, W5-3) |
 | Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26), `vein_editor_upload.js` (owner, 2026-12-30; E3, W5-2): `pkg/vein/cable/js/vein_cable.js`, `pkg/vein/storage/js/vein_upload.js` and `pkg/vein/richtext/js/vein_editor_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27, W5-5; contracts 20, "Vein-authored scripts") |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
@@ -902,7 +902,9 @@ Each operation renders dialect SQL for `up` and knows its inverse for `down`; an
 no inverse requires an explicit one or makes the migration irreversible. `db/migrations.blood`
 lists the migrations compiled into the binary; a test fails if a file in `db/migrate/` is missing
 from the list. Applying uses the bookkeeping table upstream `sql.migrate` defines (version,
-name, SHA-256 checksum), so an edited applied migration is refused. Rollback is Vein's own
+name, SHA-256 checksum), so an edited applied migration is refused. A migration with no
+operations, as `vein generate migration` writes it, is skipped: not applied, not recorded, still
+pending, and the rest of the list applies (lead ruling R18, 2027-01-02). Rollback is Vein's own
 transaction: run `down`, delete the row. One migrator runs at a time, guarded by a database
 advisory lock on PostgreSQL and the write lock on SQLite. On PostgreSQL a second migrator waits
 for the first to finish, with no time limit (wave 4, ruling L-lock-wait; contracts 2).
@@ -1528,16 +1530,16 @@ Package {
     name: "veinhost"
     entry: "veinhost.main"
     src: "."
-    toolchain: "0.0.25"
+    toolchain: "0.0.30"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty]
     deps: [
-        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.7.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
+        Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.8.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
-        Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
-        Grant { via: ["veincli", "vein"], caps: [.Clock, .Env, .Fs, .Random] }
-        Grant { via: ["veincli", "vein.assets"], caps: [.Fs] }
-        Grant { via: ["veincli", "vein.crypto"], caps: [.Clock, .Random] }
+        Grant { via: ["veincli", "vein", "config"], source: .Blood, caps: [.Env, .Fs] }
+        Grant { via: ["veincli", "vein"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Grant { via: ["veincli", "vein.assets"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/assets" }, caps: [.Fs] }
+        Grant { via: ["veincli", "vein.crypto"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/crypto" }, caps: [.Clock, .Random] }
     ]
 }
 ```

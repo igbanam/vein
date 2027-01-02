@@ -1,10 +1,11 @@
 namespace vein.gen
 
-/// The packages a mailer needs that a new app does not have: `vein.mail`, and `vein.mail.smtp`
-/// for production delivery (`vein.mail.smtp.Delivery`). The `vein` tool adds them to
-/// `package.blood` with `package_text`, which knows the app's source.
+/// The packages a mailer needs that a new app does not have: `vein.mail`, `vein.mail.smtp` for
+/// production delivery (`vein.mail.smtp.Delivery`) and Blood's `tls` for the TLS layer that
+/// delivery runs under (`tls.Unaudited`). The `vein` tool adds them to `package.blood` with
+/// `package_text`, which knows the app's source.
 pub fn mailer_packages() -> Vec<str> {
-    ["vein.mail", "vein.mail.smtp"]
+    ["vein.mail", "vein.mail.smtp", "tls"]
 }
 
 /// The plan for a mailer (design 9.11) in a full app: `app/mailers/<snake>.blood` with
@@ -14,8 +15,10 @@ pub fn mailer_packages() -> Vec<str> {
 /// `app/mailers/mail.blood` (the same text for every mailer of the app: `MAIL_FROM`,
 /// `preview_of`, `deliver_mail`, `smtp_config`, `MailDelivery`). Edits: a preview per action at
 /// `// vein:previews`, `Mail(vein.mail.Message)` at `// vein:jobs` and its arm at
-/// `// vein:job-arms`, `vein.mail.Delivery` at `// vein:services` and `MailDelivery(...)` at
-/// `// vein:layers`; each edit applies once, so a second mailer adds only its own lines. The
+/// `// vein:job-arms`, `vein.mail.Delivery` at `// vein:services`, `MailDelivery(...)` at
+/// `// vein:layers`, and SMTP's TLS at the root: `tls.Unaudited` at `// vein:host-layers` and
+/// `tls.Tls` at `run`'s `// vein:run-needs` (optional: an app made before those anchors is told
+/// which lines to add); each edit applies once, so a second mailer adds only its own lines. The
 /// packages (`mailer_packages`) are not in the plan: the tool adds them (`package_text`).
 /// Refused with `BadName { name }`: a bad app name, a name `names_of` refuses, a type the app
 /// declares, or one whose `<Type>Mailer` it declares. Refused with `BadName { name: <action> }`:
@@ -56,6 +59,9 @@ priv fn mailer_plan(app: str, name: str, actions: [str]) -> Plan fails { Error }
     edits.push(Edit { path: "app/jobs.blood", anchor: "// vein:job-arms", insert: ".Mail(message) => deliver_mail(move message)?,\n" })
     edits.push(Edit { path: "main.blood", anchor: "// vein:services", insert: "vein.mail.Delivery,\n" })
     edits.push(Edit { path: "main.blood", anchor: "// vein:layers", insert: "// Mail: .eml files under tmp/mail, SMTP in production (app/mailers/mail.blood).\nMailDelivery(env == .Production),\n" })
+    // SMTP's TLS, at the root and once (design D2): a PostgreSQL app has both lines already.
+    edits.push(Edit { path: "main.blood", anchor: "// vein:host-layers", insert: "tls.Unaudited,\n", optional: true })
+    edits.push(Edit { path: "main.blood", anchor: "// vein:run-needs", insert: "tls.Tls,\n", optional: true })
     Plan {
         files,
         edits,
@@ -174,8 +180,9 @@ pub fn smtp_config() -> Option<vein.mail.smtp.Config> needs { vein.Secrets } {
 /// a mail client, or see `/vein/mail`), and through the SMTP server of `smtp_config` in
 /// production (`vein.mail.smtp.Delivery`). With no SMTP server set, a production delivery is
 /// logged at `Error` and fails; the worker keeps the job (`__APP__ jobs failed`, then `jobs retry`
-/// once the settings are right).
-pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, vein.Secrets } {
+/// once the settings are right). The SMTP connection's TLS (STARTTLS, or implicit TLS on port
+/// 465) is the app's one `tls.Tls`, which `main` provides (`tls.Unaudited`, owner decision O2).
+pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.Log, vein.Secrets } {
     fn deliver(message: vein.mail.Message) fails { vein.mail.Error } {
         if production {
             let .Some(config) = smtp_config() else {
@@ -190,7 +197,7 @@ pub layer MailDelivery(production: bool): vein.mail.Delivery needs { std.sys.Fs,
 }
 "#
 
-/// The text of an app's `package.blood` (`text`) with the Vein packages `packages` added for the
+/// The text of an app's `package.blood` (`text`) with the packages `packages` added for the
 /// app's `source`: a `Dep` line per package not yet among its dependencies or test dependencies,
 /// in the order given, before `// vein:deps` (as `dep_line` writes it for `source`). For `Git`
 /// and `Local`, the grants follow `grants_for` (ruling P87): a grant line Vein wrote that the
@@ -218,8 +225,8 @@ pub fn package_text(text: str, packages: [str], source: Source) -> str fails { E
         return out
     }
     let after = dep_names(out)
-    let old_lines: Vec<str> = [grant_line(g.0, g.1) for g in grants_for(before)]
-    let new_lines: Vec<str> = [grant_line(g.0, g.1) for g in grants_for(after)]
+    let old_lines: Vec<str> = [grant_line(g.0, g.1, source) for g in grants_for(before)]
+    let new_lines: Vec<str> = [grant_line(g.0, g.1, source) for g in grants_for(after)]
     let stale: Vec<str> = []
     for l in old_lines {
         if !new_lines.contains(l) { stale.push(l.clone()) }

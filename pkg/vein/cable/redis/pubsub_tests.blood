@@ -730,14 +730,87 @@ test "a failure log never names the key, the payload or the server's words" {
 }
 
 // `vein.cable.redis.PubSub` itself, with a URL `redis.Config.from_url` refuses: nothing is connected, so no
-// port is opened.
+// port is opened and no TLS is needed (`tls.Disabled`).
 
 test "pubsub.redis with an unusable url fails backend and logs, naming no part of the url" {
-    let (got, lines) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, Kept.Log, vein.cable.redis.PubSub(Config { url: std.Redacted.new("redis://:hunter2@host:notaport") }) } {
+    let (got, lines) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Disabled, Kept.Log, vein.cable.redis.PubSub(Config { url: std.Redacted.new("redis://:hunter2@host:notaport") }) } {
         (try vein.cable.PubSub.head("posts"), record_lines())
     }
     assert got is .Err(.Backend)
     assert lines == ["Level.Warn vein.cable op=head store=redis error=config"]
+}
+
+// `vein.cable.redis.PubSub` over `rediss://` under the TLS layer an app's root provides (owner
+// decision O2, Blood 0.0.30): `tls.Unaudited` starts a real handshake, `tls.Disabled` refuses
+// before a byte is sent. The server is a loopback listener that never answers: the connection
+// waits in its backlog, the client's ClientHello waits in the socket, and the test reads it once
+// the adapter has given up (its one-second deadline) and closed the connection.
+
+/// A listener on `127.0.0.1` at a free port, and that port.
+priv fn silent_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+    match port {
+        .Ok(p) => (fd, p),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// What the one connection waiting on `listener` sent before it closed (nothing when no
+/// connection came), closing both.
+priv fn what_arrived(move listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+    std.sys.Net.close_quiet(move listener)
+    let .Ok(conn) = move accepted else { return [] }
+    let blocking: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(conn, false)
+    if blocking.is_ok() {
+        let _ = try std.sys.Net.recv_upto(conn, mut got, 4096)
+    }
+    std.sys.Net.close_quiet(move conn)
+    got.view_of().to_vec()
+}
+
+test "a rediss url under the app's TLS layer starts a handshake" {
+    let opened: Result<(std.os.Fd, u16), std.sys.IoError> = provide { std.sys.Net.Live } { try silent_listener() }
+    let .Ok((listener, port)) = move opened else {
+        assert false
+        return
+    }
+    let (failed, errors, arrived) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited, Kept.Log } {
+        let (got, errors) = provide { vein.cable.redis.PubSub(Config { url: std.Redacted.new("rediss://127.0.0.1:$port") }) } {
+            (try vein.cable.PubSub.head("posts"), logged_errors())
+        }
+        (got is .Err(.Backend), errors, what_arrived(move listener))
+    }
+    assert failed
+    // One failure was logged, and not the refusal `tls.Disabled` gives (`error=tls`); which
+    // failure a silent server gives (today a timeout) is not pinned, nor the log's wording.
+    assert errors.len() == 1 && errors != ["tls"]
+    // What shows the handshake started is what reached the server: a TLS handshake record
+    // (content type 22), the ClientHello.
+    assert arrived.len() > 5
+    assert arrived.get_cloned(0) == .Some(22)
+}
+
+test "a rediss url under tls.Disabled fails before a byte is sent" {
+    let opened: Result<(std.os.Fd, u16), std.sys.IoError> = provide { std.sys.Net.Live } { try silent_listener() }
+    let .Ok((listener, port)) = move opened else {
+        assert false
+        return
+    }
+    let (lines, arrived) = provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Disabled, Kept.Log } {
+        let lines = provide { vein.cable.redis.PubSub(Config { url: std.Redacted.new("rediss://127.0.0.1:$port") }) } {
+            let _ = try vein.cable.PubSub.head("posts")
+            record_lines()
+        }
+        (lines, what_arrived(move listener))
+    }
+    assert lines == ["Level.Warn vein.cable op=head store=redis error=tls"]
+    assert arrived.is_empty()
 }
 
 test "a usable url becomes a config with one-second limits" {
@@ -798,6 +871,17 @@ priv layer Kept.Log: std.Log, Kept {
     fn records() -> Vec<CableRecord> {
         kept.with_mutex { all => all.clone() }
     }
+}
+
+/// The `error` field of each record `Kept.Log` holds, in order.
+priv fn logged_errors() -> Vec<str> needs { Kept } {
+    let out: Vec<str> = []
+    for r in Kept.records() {
+        for (k, v) in r.fields {
+            if k == "error" { out.push(v.clone()) }
+        }
+    }
+    out
 }
 
 /// The records `Kept.Log` holds as `"<level> <target> k=v k=v"` lines.

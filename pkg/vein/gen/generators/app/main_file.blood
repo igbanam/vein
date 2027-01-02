@@ -132,6 +132,8 @@ priv fn with_database(text: str, app: str, database: Database) -> str {
     out = out.replace("__DB_NEEDS__", db_needs(database))
     out = out.replace("__SEED_NEEDS__", seed_needs(database))
     out = out.replace("__DB_EXTRA__", db_extra_needs(database))
+    out = fill_line(out, "__HOST_LAYERS__", host_layers(database))
+    out = fill_line(out, "__HOST_TLS__", host_tls(database))
     out = out.replace("__DB_CREATED__", db_created(database))
     with_app_name(out, app)
 }
@@ -320,21 +322,22 @@ priv fn db_layer(database: Database) -> str {
     }
 }
 
-/// The services the database layer needs.
+/// The services the database layer needs: since Blood 0.0.27 `sql.sqlite`'s layers draw on
+/// `std.sys.Random` (they seed SQL `random()`), and `sql.pg`'s need `tls.Tls` and `crypto.Crypto`.
 priv fn db_needs(database: Database) -> str {
     match database {
-        .Sqlite => "std.sys.Fs, std.sys.Clock",
-        .Postgresql => "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, vein.Secrets",
+        .Sqlite => "std.sys.Fs, std.sys.Clock, std.sys.Random",
+        .Postgresql => "std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, vein.Secrets",
     }
 }
 
-/// What `db seed` and `db reset` need beyond the database layer's own (`db_needs`): the files
-/// and the randomness that reading the key ring (`key_ring`) and `vein.crypto.Keys.Live` use,
-/// each named once.
+/// What `db seed` and `db reset` need beyond the database layer's own (`db_needs`), with its
+/// leading `, `: the files and the randomness that reading the key ring (`key_ring`) and
+/// `vein.crypto.Keys.Live` use, each named once (nothing for SQLite, whose `db_needs` has both).
 priv fn seed_needs(database: Database) -> str {
     match database {
-        .Sqlite => "std.sys.Random",
-        .Postgresql => "std.sys.Fs",
+        .Sqlite => "",
+        .Postgresql => ", std.sys.Fs",
     }
 }
 
@@ -342,7 +345,29 @@ priv fn seed_needs(database: Database) -> str {
 priv fn db_extra_needs(database: Database) -> str {
     match database {
         .Sqlite => "",
-        .Postgresql => " std.sys.Dns, std.sys.TlsRoots,",
+        .Postgresql => " std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, tls.Tls,",
+    }
+}
+
+/// The lines of the layers `main` provides beside `std.sys.Host`, above `// vein:host-layers`:
+/// none for SQLite; for PostgreSQL `sql.pg`'s TLS and cryptography, Blood's pure-Blood layers
+/// (owner decision O2), `tls.Unaudited` and `crypto.Unaudited`, one per line. The mailer adds
+/// the line `tls.Unaudited,` at the anchor, which a PostgreSQL app already has (`apply_edit`
+/// inserts a line once), so every app has one TLS layer, at the root (design D2).
+priv fn host_layers(database: Database) -> str {
+    match database {
+        .Sqlite => "",
+        .Postgresql => "tls.Unaudited,\ncrypto.Unaudited,",
+    }
+}
+
+/// The lines of the services `HostServices` names beyond the host's: none for SQLite;
+/// `crypto.Crypto` and `tls.Tls` for PostgreSQL (`host_layers`), whose database layers need them
+/// in every command.
+priv fn host_tls(database: Database) -> str {
+    match database {
+        .Sqlite => "",
+        .Postgresql => "crypto.Crypto,\ntls.Tls,",
     }
 }
 
@@ -390,6 +415,7 @@ priv fn fill_line(text: str, token: str, lines: str) -> str {
 
 /// `main.blood`, with `__APP__`, `__PREFIX__`, the database tokens (`__DB_SETTING__`,
 /// `__DB_OPEN__`, `__DB_LAYER__`, `__DB_NEEDS__`, `__SEED_NEEDS__`, `__DB_EXTRA__`,
+/// `__HOST_LAYERS__`, `__HOST_TLS__`,
 /// `__DB_CREATED__`,
 /// `__QUEUE_DB_SETTING__`, `__QUEUE_DB_FN__`, `__QUEUE_SHARED__`, `__QUEUE_OPEN__`,
 /// `__QUEUE_LAYER__`, `__DB_FOLDER__`, `__PREPARE_DOC__`, `__PREPARE_SERVE_DOC__`) and the
@@ -576,7 +602,11 @@ pub bundle AppServices = {
 
 /// Runs the command in the arguments: 0 on success, 1 when it fails, 2 on a usage error.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        __HOST_LAYERS__
+        // vein:host-layers
+    } {
         let command = vein.Command.parse(std.os.args_bytes()) catch {
             cli.Usage { .. } => {
                 std.sys.Stdio.eprintln(USAGE)
@@ -596,17 +626,24 @@ pub fn main() -> u8 {
 }
 
 /// Every host service a command or an app-lifetime layer may use; `main` provides them all
-/// (`std.sys.Host`). A layer added at `// vein:layers` (the mailer's SMTP delivery, say) may need
-/// any of them.
+/// (`std.sys.Host` and the layers at `// vein:host-layers`). A layer added at `// vein:layers`
+/// (the mailer's SMTP delivery, say) may need any of them, and `run` names at `// vein:run-needs`
+/// what such a layer needs beyond them (the mailer's `tls.Tls`).
 pub bundle HostServices = {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns,
     std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, std.sys.Stdio,
+    __HOST_TLS__
 }
 
 /// Loads the environment and the settings, then runs `command` inside the app-lifetime `provide`
 /// (ruling W3-18): the log, the secrets and the layers generators add at `// vein:layers`, once
 /// for the process.
-priv fn run(command: vein.Command) -> u8 needs { HostServices } {
+priv fn run(command: vein.Command) -> u8
+    needs {
+        HostServices,
+        // vein:run-needs
+    }
+{
     let env = vein.Env.detect() catch { e => return failed("cannot read VEIN_ENV", describe_vein(e)) }
     let snapshot = vein.settings(env, ".", "__PREFIX__") catch { e => return failed("cannot load the settings", describe_vein(e)) }
     let settings = snapshot.decode<Settings>() catch { e => return failed("the settings are not valid", describe_config(e)) }
@@ -746,7 +783,7 @@ priv fn prepare(settings: Settings) -> u8 needs { __DB_NEEDS__, std.sys.Stdio, s
 /// production it is refused unless `RESET_OVERRIDE` is `1`. `db seed` and `db reset` first open
 /// the key ring from the credentials (`key_ring`), so `seed()` can register users (lead ruling
 /// G5).
-priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { __DB_NEEDS__, __SEED_NEEDS__, std.sys.Env, std.sys.Stdio } {
+priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> u8 needs { __DB_NEEDS____SEED_NEEDS__, std.sys.Env, std.sys.Stdio } {
     if command is .Reset && env == .Production && !(std.sys.Env.var(RESET_OVERRIDE) is .Some(v) && v == "1") {
         return failed("db reset is refused in production", "it drops every table; set $RESET_OVERRIDE=1 to run it anyway")
     }
@@ -766,7 +803,7 @@ priv fn database(command: vein.DbCommand, env: vein.Env, settings: Settings) -> 
 
 /// `db seed` (`reset` false) or `db reset` (`reset` true): opens the database, then the key ring
 /// from the credentials (`key_ring`, as `serve` does), and runs `run_seeds` with both.
-priv fn seed_database(reset: bool, settings: Settings) -> u8 needs { __DB_NEEDS__, __SEED_NEEDS__, std.sys.Env, std.sys.Stdio } {
+priv fn seed_database(reset: bool, settings: Settings) -> u8 needs { __DB_NEEDS____SEED_NEEDS__, std.sys.Env, std.sys.Stdio } {
     try {
         __DB_OPEN__
         let ring = key_ring() catch { e => return failed("cannot read the keys", describe_vein(e)) }
@@ -799,19 +836,40 @@ priv fn run_seeds(reset: bool) -> (str, bool) needs { sql.Db, std.sys.Clock, vei
 priv fn run_database(command: vein.DbCommand) -> (str, bool) needs { sql.Db } fails { vein.record.Error } {
     match command {
         .Create => (__DB_CREATED__, true),
-        .Migrate => (counted(vein.record.migrate(migrations())?, "applied"), true),
+        .Migrate => ("${counted(vein.record.migrate(migrations())?, "applied")}${empty_note()}", true),
         .Rollback => (counted(vein.record.rollback(migrations(), 1)?, "rolled back"), true),
         .Seed | .Reset => ("db seed and db reset need the key ring: run_seeds runs them", false),
         .Check => {
-            let waiting = vein.record.pending(migrations())?
+            let waiting = vein.record.pending(migrations())?.filter { v => !empty_versions().contains(v) }
             if !waiting.is_empty() { return ("pending migrations: ${waiting.len()}; run db migrate", false) }
             // Each model's time columns must be integer columns (ruling W3-21): `vein generate
             // model` adds `vein.record.check_times<T>()?` here for its model.
             // vein:models
-            ("the schema is up to date", true)
+            ("the schema is up to date${empty_note()}", true)
         },
         .Console => ("db console is not available", false),
     }
+}
+
+/// The versions of the migrations with no operation yet (`vein generate migration` writes one so):
+/// `vein.record.migrate` skips them, so they stay pending (ruling R18).
+priv fn empty_versions() -> Vec<i64> needs { sql.Db } {
+    let out: Vec<i64> = []
+    for m in migrations() {
+        if m.is_empty() { out.push(m.version) }
+    }
+    out
+}
+
+/// One line for each migration with no operation yet, naming it: `db migrate` skipped it.
+priv fn empty_note() -> str needs { sql.Db } {
+    let out = ""
+    for m in migrations() {
+        if m.is_empty() {
+            out.push("\nskipped migration ${m.version} ${m.name}: it has no operations yet, so it stays pending")
+        }
+    }
+    out
 }
 
 /// `"<n> migration(s) <what>"`.

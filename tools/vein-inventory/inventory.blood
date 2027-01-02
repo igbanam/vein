@@ -228,7 +228,7 @@ impl sql.Param for SampleTime {
     fn write_sql(x: SampleTime, mut b: sql.QueryBuilder) {}
 }
 
-priv fn uses_sqlite(memory: sql.sqlite.MemoryOptions, open: sql.sqlite.OpenOptions) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn uses_sqlite(memory: sql.sqlite.MemoryOptions, open: sql.sqlite.OpenOptions) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let _ = provide { sql.sqlite.Memory } { sql"SELECT 1".scalar<i64>()? }
     let _ = provide { sql.sqlite.MemoryWith(memory) } { sql"SELECT 1".scalar<i64>()? }
     provide { sql.sqlite.Open("app.db", open) } { sql"SELECT 1".scalar<i64>()? }
@@ -236,7 +236,21 @@ priv fn uses_sqlite(memory: sql.sqlite.MemoryOptions, open: sql.sqlite.OpenOptio
 
 priv fn uses_pg(pool: sql.pg.PoolConfig) -> i64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
-    provide { sql.pg.Open(pool) } { sql"SELECT 1".scalar<i64>()? }
+    provide { sql.pg.Open(pool), tls.Unaudited, crypto.Unaudited } { sql"SELECT 1".scalar<i64>()? }
+}
+
+// The TLS and crypto layers Vein names at its roots (owner decision O2, 0.0.30): `tls.Unaudited`
+// and `crypto.Unaudited` where PostgreSQL, Redis or SMTP run, `tls.Disabled` where nothing needs
+// TLS (an SQLite app, whose `sql.sqlite` layers now also need `std.sys.Random`).
+priv fn uses_tls_disabled(memory: sql.sqlite.MemoryOptions) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { tls.Disabled } {
+        provide { sql.sqlite.MemoryWith(memory) } { sql"SELECT 1".scalar<i64>()? }
+    }
+}
+
+
+priv fn uses_crypto_service(key: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { crypto.Error } {
+    crypto.Crypto.hmac_sha256(key, [])?
 }
 
 // ---- config -----------------------------------------------------------------------------------
@@ -315,7 +329,7 @@ priv fn uses_decimal(amount: decimal.Decimal) {}
 // ---- yaml, toml ---------------------------------------------------------------------------------
 
 priv fn uses_yaml_parse(input: str) -> yaml.Doc fails { yaml.Error } {
-    yaml.parse(input)?
+    yaml.Doc.parse(input)?
 }
 
 priv fn uses_yaml_nodes(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
@@ -476,8 +490,12 @@ priv fn uses_sys_layers() needs { std.sys.Host } {
 
 priv fn uses_meta_types(
     pat: std.meta.Pat, item: std.meta.ImplFn, field: std.meta.Field, init: std.meta.FieldInit, pf: std.meta.PatField,
-    arm: std.meta.MatchArm, arg: std.meta.CallArg, shape: std.meta.DefShape, expr: std.meta.ExprNode, pn: std.meta.PatNode,
-    ty: std.meta.TyNode, li: std.meta.ListItem, sc: std.meta.Scalar, ov: std.meta.OverflowMode, op: std.meta.BinOp,
+    arm: std.meta.MatchArm, arg: std.meta.CallArg, shape: std.meta.DefShape,
+) {}
+
+priv fn uses_meta_nodes(
+    expr: std.meta.ExprNode, pn: std.meta.PatNode, ty: std.meta.TyNode, li: std.meta.ListItem, sc: std.meta.Scalar,
+    ov: std.meta.OverflowMode, op: std.meta.BinOp,
 ) {}
 
 priv fn uses_meta_read(s: std.meta.Schema, d: std.meta.Def, t: std.meta.Ty, attrs: Vec<std.meta.AttrArg>) -> std.meta.DerivePlan
@@ -746,18 +764,18 @@ priv fn uses_tls_roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { tl
 }
 
 priv fn uses_tls_handshake(move cfg: tls.ClientConfig, move fd: std.os.Fd, now: std.time.Timestamp) -> tls.io.Drive
-    needs { std.sys.Net } fails { tls.io.HandshakeError } {
-    let hs = tls.io.Handshake.client(move cfg, move fd, [0; 32], now, 0, 1000)
+    needs { std.sys.Net, tls.Tls } fails { tls.io.HandshakeError, tls.Error } {
+    let hs = tls.io.Handshake.client(move cfg, move fd, [0; 32], now, 0, 1000)?
     let _ = tls.io.Handshake.wants_write(hs)
     let _: std.os.BorrowedFd = tls.io.Handshake.borrow_fd(hs)
     tls.io.Handshake.drive(move hs, 0)?
 }
 
-priv fn uses_tls_handshake_close(move hs: tls.io.Handshake) needs { std.sys.Net } {
+priv fn uses_tls_handshake_close(move hs: tls.io.Handshake) needs { std.sys.Net, tls.Tls } {
     tls.io.Handshake.close(move hs)
 }
 
-priv fn uses_tls_stream(move first: tls.io.Stream, mut plain: std.bytes.Bytes) -> tls.io.Flush needs { std.sys.Net } {
+priv fn uses_tls_stream(move first: tls.io.Stream, mut plain: std.bytes.Bytes) -> tls.io.Flush needs { std.sys.Net, tls.Tls } {
     let _ = tls.io.Stream.wants_write(first)
     let _: std.os.BorrowedFd = tls.io.Stream.borrow_fd(first)
     let (second, _): (tls.io.Stream, tls.io.Flow) = tls.io.Stream.read(move first, mut plain)
@@ -772,7 +790,7 @@ priv fn uses_markdown(src: str) -> str {
 }
 
 priv fn uses_decimal_rounding(x: decimal.Decimal, mode: decimal.Rounding) -> str fails { std.Overflow } {
-    let y = decimal.Decimal.round_dp_with(x, 2, mode)?
+    let y = decimal.Decimal.round_dp(x, 2, mode)?
     decimal.Decimal.to_str(y)
 }
 
@@ -997,7 +1015,7 @@ priv fn uses_redacted_new() -> std.Redacted<str> {
     std.Redacted.new("x")
 }
 
-priv fn uses_fd_raw(raw: i32) -> i32 {
+priv fn uses_fd_raw(raw: i32) -> i32 needs { std.os.Libc } {
     let fd = std.os.from_raw(raw)
     std.os.into_raw(move fd)
 }
@@ -1018,7 +1036,7 @@ priv fn uses_clock_test_control() needs { std.sys.Clock.TestControl } {
     std.sys.Clock.TestControl.advance(std.time.seconds(1))
 }
 
-priv fn uses_detached(move d: http.DetachedConn) -> (std.os.Fd, std.bytes.Bytes) {
+priv fn uses_detached(move d: http.DetachedConn) -> Result<(std.os.Fd, std.bytes.Bytes), http.DetachedConn> {
     let _: http.ConnId = http.DetachedConn.id(d)
     http.DetachedConn.into_fd(move d)
 }
@@ -1126,7 +1144,7 @@ priv fn uses_crc32(d: [u8]) -> u32 {
     std.hash.crc32(d)
 }
 
-priv fn uses_pg_pool_url(url: str) -> u64 needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+priv fn uses_pg_pool_url(url: str) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls, crypto.Crypto } fails { sql.Error } {
     let pool = sql.pg.Pool.open_url(url)?
     sql.pg.Pool.close(move pool)
     0
@@ -1190,7 +1208,7 @@ priv fn uses_recorded_call(call: sql.RecordedCall) -> u64 {
 }
 
 priv fn uses_pg_pool(config: sql.pg.PoolConfig) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { sql.Error } {
     let pool: sql.pg.Pool = sql.pg.Pool.open(config)?
     let _: Option<pg.ServerError> = sql.pg.Pool.last_server_error(pool)
     provide { sql.pg.Pooled(pool) } {

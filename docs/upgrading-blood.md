@@ -44,12 +44,13 @@ contracts 25, `symbols()` and the inventory and re-records. The test "the pinned
 baseline records every tracked symbol and every fact" (`baseline_tests.blood`) fails until it is
 done. Capture is deterministic: two runs under the same toolchain write identical files.
 
-### Names `vein check` scans for that 0.0.25 lacks
+### Names `vein check` scans for that the pinned Blood lacks
 
 The code rules (`apps/vein/code_scan.blood`) and `vein_check`'s SqlRaw match these names as text;
-every one that exists is tracked in `symbols()` (ruling L-scan-names). These do not exist on 0.0.25:
+every one that exists is tracked in `symbols()` (ruling L-scan-names). These do not exist on 0.0.25
+or on 0.0.30:
 
-- `sql.Db.exec` (`statement_sinks`; `blood show sql.Db.exec`: not found).
+- `sql.Db.exec` (`statement_sinks`; `blood show sql.Db.exec`: not found on both).
 
 ## The procedure
 
@@ -87,15 +88,17 @@ Run every command from the repository root (or any folder under it), with
 
    Then read upstream's release notes for every version in between, quoting each "Breaking
    changes" entry; the tool cannot read prose. Read also what the new toolchain ships for
-   people who upgrade (each of these is there on 0.0.25):
+   people who upgrade (each of these is there on 0.0.25 and on 0.0.30):
    `~/.blood/toolchains/v<new>/share/migrations/` holds `UPGRADE.md` (the release's notes),
    `api-diff.txt` (the public API against the release before it) and the rewrite rules, one
    `to-<version>.blood` file per release that has any (0.0.25 ships `to-0.0.24.blood` and none
-   of its own); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
+   of its own; 0.0.30 ships `to-0.0.24.blood` and `to-0.0.26.blood` to `to-0.0.30.blood`, whose
+   header comments are each release's notes); and `blood guide upgrading` gives upstream's order: compiler, notes, lockfile,
    rewrites, checks.
 
-   Check also the names `vein check` scans for that 0.0.25 lacks (the list under "Names `vein check` scans for that 0.0.25 lacks", above): if a later toolchain
-   adds one, track it (ruling L-scan-names).
+   Check also the names `vein check` scans for that the pinned Blood lacks (the list under "Names
+   `vein check` scans for that the pinned Blood lacks", above): if a later toolchain adds one,
+   track it (ruling L-scan-names).
 3. **Classify and decide**, finding by finding, by this rule:
 
    | Finding | Who decides |
@@ -132,6 +135,15 @@ Run every command from the repository root (or any folder under it), with
      port's branch (step 6).
    - A rename the tool misses costs little: "`blood check` on 0.0.25 finds a rename the tool
      did not".
+
+   For 0.0.30 (`--to 0.0.30 --from 0.0.25`, on a `git archive` copy after granting what
+   `blood pkg update` asked for): 3 files would change, the pin and two renames (`yaml.parse` →
+   `yaml.Doc.parse`, `round_dp_with` → `round_dp`), and it missed the second rename at
+   `pkg/vein/view/numbers.blood:45`, which `blood check` found; its 3,687 notes were 52 subjects,
+   and none of the other 306 rename rules names anything Vein uses (the plan's compatibility
+   check, `plans/upgrade-0.0.30.md`). Run before the grants name their source, the command stops
+   at the manifest (`Grant needs a field 'source'`); run without `--from` after the pin moved,
+   it finds nothing to do.
 4. **Documents lead code.** Update the design (facts, calls), the contracts, the four tables and
    the probes first, so that `blood run vein_upstream.main -- probes --toolchain <new>` exits 0
    against the new facts.
@@ -147,10 +159,18 @@ Run every command from the repository root (or any folder under it), with
    text, in `AGENTS.md` (Invariants),
    `plans/wp/briefs/COMMON.md:17` (and its line 19) and work-packages section 9 (its first
    line, and line 30 of that document); change them in the same commit. The tool's tests read
-   the pin from `workspace.blood`. The pin is `0.0.25` since wave 3b (2026-12-27); from that
-   release a `blood` refuses a checkout pinned below 0.0.24, so the pin moves in the first commit
-   of the port's branch, before `blood pkg update`, and the commands before and after it run from
-   the old and the new toolchain's own folder (`~/.blood/toolchains/v<version>` first on `PATH`).
+   the pin from `workspace.blood`. The pin is `0.0.30` since the port for Vein 0.8.0 (wave 5b,
+   2027-01-01; it was `0.0.25` from wave 3b, 2026-12-27). A `blood` refuses a checkout pinned
+   below its oldest allowed pin (0.0.24 for 0.0.25; 0.0.30 for 0.0.30 itself), so the pin moves in
+   the first commit of the port's branch, before `blood pkg update`, and the commands before and
+   after it run from the old and the new toolchain's own folder (`~/.blood/toolchains/v<version>`
+   first on `PATH`). From 0.0.27 every `Grant` names its `source`: `.Blood` when `via` ends at a
+   first-party package, `.Git { url, path }` (Vein's URL and the package's folder, no revision)
+   when it ends at a Vein package; and a grant to a package that is also a direct dependency is
+   refused. That reaches `workspace.blood`, the probes' manifests, the survey's workspace copy,
+   the install recipe (README, the installation page, `tools/vein-release`'s `host_manifest`,
+   `tools/vein-accept`), the acceptance adapters app and every generated manifest
+   (`vein.gen`'s `grant_line`).
    The acceptance tool's host and adapters packages pin it too (`HOST_TOOLCHAIN` in
    `tools/vein-accept/steps.blood`), as do the generated and the example's `Dockerfile`. The
    generated `Dockerfile` also runs Blood's installer only when its SHA-256 is
@@ -189,14 +209,32 @@ Run every command from the repository root (or any folder under it), with
    One thing differs beside them: 0.0.25 accepts reading a variable named `provide` or `try`,
    which 0.0.23 refused, and that refusal was the reason given for keeping those two words.
    Neither list was changed: the two words stay refused in 0.5.0, which changes nothing a
-   generator accepts (ruling fr-reserved), and whether to drop them is WP-43's.
+   generator accepts (ruling fr-reserved), and whether to drop them is WP-43's. Done for 0.0.30
+   (the port for Vein 0.8.0, 2027-01-01; 0.0.26 to 0.0.29 were skipped): the pin moved; the
+   `ok: 0 lint findings` line, the `blood check` rejection lines and the lint finding's
+   `path:line:col:` form are byte for byte 0.0.25's (scratch packages under both toolchains), so
+   `vein check` needed no change. `VALUE_FLAGS` is unchanged: the one new `blood test` flag,
+   `--offline`, takes no value (a test pins it). The reserved words: 152 candidates
+   (`plans/upstream/reserved-word-candidates.txt`, rebuilt for this run from the sources WP-1A and
+   WP-1B name, since the 0.0.25 run's list was not kept, plus twelve words of the releases since),
+   eight positions, the refused sets identical under 0.0.25 and 0.0.30; both lists unchanged and
+   their comments re-dated. 0.0.30's lint has new and wider rules (`enum_none_variant`,
+   `bool_param_flag` on `priv` functions, `trivial_alias`, `forwarding_twin`, `too_many_params`,
+   `result_str_return`, `banned_knob_name`): the findings in Vein were fixed, but for
+   `trivial_alias` and `forwarding_twin`, which `blood-lint.json` allows workspace-wide because
+   `vein.record.belongs_to` and `vein.web.params` are contract API and the file cannot allow one
+   symbol (ledger).
 
    Since wave 2d (Blood's `html` behind the `vein.html` gate), also re-check, at every upgrade:
 
    - **Who mints `html` types.** For `html` itself and for each approved first-party package
-     that depends on `html` (at 0.0.25: `md`, `http`), run, in a project pinned to `<new>`,
-     `blood map '<pkg>.*' --sig | grep 'html\.'` and review every hit, not only return types
-     (`-> html.` misses a sealed value reached through a parameter, a field or a trait). A new
+     that depends on `html` (at 0.0.25 and 0.0.30: `md`, `http`), run, in a project pinned to the
+     old and then the new toolchain, `blood map '<pkg>.*' --sig`, strip the package qualifier
+     from each item (0.0.30 prints every item qualified, `pub fn html.parse(…)`, where 0.0.25
+     printed `pub fn parse(…)` inside its package, so a plain `grep 'html\.'` now matches every
+     line of `html`), compare the two lists item by item, and review every line that carries an
+     `html.` type, not only return types (`-> html.` misses a sealed value reached through a
+     parameter, a field or a trait). A new
      item that mints or carries markup is a new row of the minting table in contracts 5
      (flagged, unless `vein.view` gives it a sanitising helper; ruling H18), and a package that
      newly depends on `html` joins this list.
@@ -221,8 +259,12 @@ Run every command from the repository root (or any folder under it), with
    Stores (rulings U3, U11; durable): a tool or test that starts `blood` in a temporary folder
    passes `BLOOD_DB` pointing to a folder beside that workspace, inside the temporary folder
    (for example `<tmp>/stores/<name>` beside `<tmp>/apps/<name>`), so removing the temporary
-   folder frees it. Never a folder inside the checkout or inside the workspace it builds (0.0.23
-   and 0.0.25 refuse `BLOOD_DB` there, though `--db` is accepted), and never the default store:
+   folder frees it. Never a folder inside the checkout or inside the workspace it builds (0.0.23,
+   0.0.25 and 0.0.30 refuse `BLOOD_DB` there, though `--db` is accepted), never a store another
+   workspace used (from 0.0.26 an explicit `BLOOD_DB` or `--db` bound to another workspace exits
+   2: "BLOOD_DB '…' belongs to workspace '…' (running in '…'); use a fresh --db or run `blood
+   load .` … to rebind it", measured on 0.0.30; 0.0.25 warned and used the other workspace's
+   root), and never the default store:
    default stores under `<cache>/v1/ws/` are never freed (measured on 0.0.23). Check `ls ~/.cache/blood/v1/ws | wc -l`
    before and after a gate run; it must not grow.
 7. **Record.** `blood run vein_upstream.main -- baseline` writes the new
@@ -240,7 +282,7 @@ that has any, in this order, each opening with what to do:
 
 | Class | Means | `before` / `after` | `touches` |
 |---|---|---|---|
-| `Break` | A symbol removed or re-signed, a derive that emits something else, or a package that no longer checks, lints or tests clean under the new toolchain. | The old signature; the new one, or `(absent)`. For a workspace run: "passed", then the first line naming the package. | The Vein packages that use the symbol, or the failing package. |
+| `Break` | A symbol removed or re-signed, a derive that emits something else, or a package that no longer checks, lints or tests clean under the new toolchain. Signatures are compared with the declared name cut to its last segment, the layout of a broken parameter list (`( a, b, )`) and an `= @intrinsic(..)` body ignored: 0.0.30's `blood show --sig` prints `pub fn http.Response.text(` where 0.0.25 printed `pub fn Response.text(`. A derive the newer toolchain could not capture is Blocked, never a Break. | The old signature; the new one, or `(absent)`. For a workspace run: "passed", then the first line naming the package. | The Vein packages that use the symbol, or the failing package. |
 | `Capability` | A first-party package asks for other capabilities, or the workspace copy needs a grant it lacks (`workspace grant via [..]`). A grant that asks for `allow_ffi` or `allow_callbacks` has a subject starting `OWNER QUESTION`: it goes to the owner before anything changes (design 5). | The two `caps:` lists; for a grant, the workspace's grant on the same path (empty when none) and the grant asked for. | The Vein packages using any of its symbols. A grant touches none: it is the lead's (`workspace.blood`). Check the ceilings of contracts 1. |
 | `FactFlipped` | A kept probe changed outcome, or is still refused but no longer with the fact's diagnostic (or newly with it). | Outcome and diagnostic, before and after. | The C-numbered calls resting on the fact, the packages those calls shape, and the packages `fact_reach()` (in `calls.blood`) names for the fact; `all Vein packages` reaches every package under `pkg/vein`. |
 | `StandInOvertaken` | A public name new in the target, or a first-party package new in the target (by name or description), matches a stand-in's watch word. | The matching names; a package shows as `package <name> (<description>)`. | The package holding the stand-in. A match is a lead to read, not proof. |

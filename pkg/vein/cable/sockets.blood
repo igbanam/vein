@@ -186,11 +186,58 @@ pub service Sockets {
     fn hold(stream: str, payloads: Vec<Vec<u8>>)
     /// The broadcasts kept by `hold`, in order, once each.
     fn held() -> Vec<(str, Vec<Vec<u8>>)>
+    /// Keeps the host descriptor of a socket `adopt` took (open or refused) until `lend` takes it
+    /// (Blood 0.0.29: a descriptor number is not turned back into an `std.os.Fd` without
+    /// `std.os.Libc`, so the owned descriptor stays here between ticks).
+    fn lodge(move fd: std.os.Fd)
+    /// Takes the descriptor `lodge` kept for `raw`, to use and `lodge` again or to close;
+    /// `None` when none is kept.
+    fn lend(raw: i32) -> Option<std.os.Fd>
 }
 
 /// The most descriptors waiting to be closed with 1013; past it a detached connection is handed
 /// back to the server, which closes it without a close frame.
 priv const MAX_REFUSED: u64 = 64
+
+/// The host descriptors `lodge` keeps, and where each is, by its number: `lend` finds one in
+/// constant time however many are kept (the numbers are the kernel's, never request data).
+priv linear struct Lodged {
+    fds: Vec<std.os.Fd>
+    /// The place in `fds` of each kept descriptor, by its number.
+    at: Map<i32, u64>
+}
+
+/// No descriptor kept.
+priv fn no_lodged() -> Lodged {
+    Lodged { fds: Vec.new_linear<std.os.Fd>(), at: Map.new<i32, u64>() }
+}
+
+/// Keeps `fd` in `l`.
+priv fn lodge_in(mut l: Lodged, move fd: std.os.Fd) {
+    let raw = fd.borrow().raw_fd()
+    l.at.insert(raw, l.fds.len_linear())
+    l.fds.push_linear(move fd)
+}
+
+/// Takes the descriptor numbered `raw` out of `l`: the last one kept moves into its place.
+priv fn lend_from(mut l: Lodged, raw: i32) -> Option<std.os.Fd> {
+    let .Some(i) = l.at.remove(raw) else { return .None }
+    let fd = l.fds.swap_remove(i) catch { std.NotFound { .. } => return .None }
+    if i < l.fds.len_linear() {
+        let moved = l.fds.view_linear()[i].borrow().raw_fd()
+        l.at.insert(moved, i)
+    }
+    .Some(fd)
+}
+
+/// Gives up the host descriptors `Sockets.Memory` still holds when it ends (with the process)
+/// without closing them: it has no `std.sys.Net` to close them with, and the process's exit does.
+priv fn let_go(move hosts: Shared<Mutex<Lodged>>) {
+    Shared.release_mutex_with(move hosts) { move lodged =>
+        let Lodged { fds, at: _ } = move lodged
+        for fd in move fds { let _ = std.os.into_raw(move fd) }
+    }
+}
 
 /// What `Sockets.Memory` holds.
 priv struct SocketTable {
@@ -230,6 +277,16 @@ priv fn identity_has_room(open: Vec<Socket>, identity: Option<str>, limits: Sock
 /// left no identity is anonymous.
 pub layer Sockets.Memory(limits: SocketLimits): Sockets {
     let state: Shared<Mutex<SocketTable>> = Shared.new_mutex(empty_table())
+    let hosts: Shared<Mutex<Lodged>> = Shared.new_mutex(no_lodged())
+    defer let_go(move hosts)
+
+    fn lodge(move fd: std.os.Fd) {
+        hosts.with_mutex { l => lodge_in(mut l, move fd) }
+    }
+
+    fn lend(raw: i32) -> Option<std.os.Fd> {
+        hosts.with_mutex { l => lend_from(mut l, raw) }
+    }
 
     fn limits() -> SocketLimits {
         limits
@@ -331,17 +388,25 @@ pub layer Sockets.Memory(limits: SocketLimits): Sockets {
 /// `Exchange.on_upgrade`): its descriptor and the bytes read after the upgrade request go to
 /// `Sockets`, with the identity the upgrade verified. Answers `None` once taken (open, or filed to
 /// be closed with 1013 when `max_sockets` are open), or the connection itself when not even that
-/// is possible: `on_upgrade` returns it, and the server closes it.
+/// is possible: `on_upgrade` returns it, and the server closes it. A connection of a custom
+/// `http.Transport` (one with no host descriptor: `into_fd` gives it back) is not adopted either:
+/// it is handed back the same way, so the server closes it through its own transport.
 pub fn adopt(move detached: http.DetachedConn) -> Option<http.DetachedConn> needs { Sockets } {
     if !Sockets.room() {
         return .Some(detached)
     }
     let conn = detached.id()
-    let (fd, buffered) = detached.into_fd()
-    let early: Vec<u8> = []
-    early.push_bytes(buffered.view_of())
-    let _ = Sockets.adopt(conn, std.os.into_raw(move fd), early)
-    .None
+    match detached.into_fd() {
+        .Err(back) => .Some(back),
+        .Ok((fd, buffered)) => {
+            let early: Vec<u8> = []
+            early.push_bytes(buffered.view_of())
+            let raw = fd.borrow().raw_fd()
+            Sockets.lodge(move fd)
+            let _ = Sockets.adopt(conn, raw, early)
+            .None
+        },
+    }
 }
 
 /// How often each socket gets `{"op":"ping"}` (W3-28).

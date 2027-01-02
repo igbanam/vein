@@ -74,9 +74,9 @@ This table is the allowed dependency graph; `tools/vein-check` holds the same da
 | `vein.storage` | `pkg/vein/storage` | http set | `vein.crypto`, `vein.mime` | `http`, `sql`, `image` |
 | `vein.testing` | `pkg/vein/testing` | http set, `.Stdio` | `vein.web`, `vein.html`, `vein.dom`, `vein.job`, `vein.mail` | `http`, `sql`, `sql.sqlite` |
 | `vein.cache.db` | `pkg/vein/cache/db` | `.Clock` | `vein.cache` | `sql` |
-| `vein.cache.redis` | `pkg/vein/cache/redis` | `.Clock, .Fs, .Net, .Random` | `vein.cache` | `redis` |
-| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg` |
-| `vein.cable.redis` | `pkg/vein/cable/redis` | http set | `vein.cable` | `redis` |
+| `vein.cache.redis` | `pkg/vein/cache/redis` | `.Clock, .Fs, .Net, .Random` | `vein.cache` | `redis`, `tls` |
+| `vein.cable.pg` | `pkg/vein/cable/pg` | http set | `vein.cable` | `sql.pg`, `sql`, `tls`, `crypto` |
+| `vein.cable.redis` | `pkg/vein/cable/redis` | http set | `vein.cable` | `redis`, `tls` |
 | `vein.storage.s3` | `pkg/vein/storage/s3` | http set | `vein.storage`, `vein.crypto` | `http` |
 | `vein.mail.smtp` | `pkg/vein/mail/smtp` | `.Clock, .Fs, .Net, .Random` | `vein.mail` | `tls`, `tls.io` |
 | `vein.mailbox` | `pkg/vein/mailbox` | http set | `vein.mail`, `vein.mime`, `vein.storage`, `vein.job`, `vein.crypto` | `http`, `sql` |
@@ -119,6 +119,27 @@ dependency's caps `.Clock, .Fs, .Stdio` as in W3-25 (their own `test_caps` are t
 attachments both write are only proved against a real engine. No capability ceiling widens.
 `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
 
+Blood 0.0.30 (upgrade to 0.8.0, Task 1): `sql.sqlite` and its `bsqlite` ask for `.Random`, so
+every `Dep` on `sql.sqlite` and the workspace grant to `bsqlite` add it. No ceiling in the table
+widens (`vein.testing`, the only package with `sql.sqlite` as a normal dependency, already has the
+http set); the test allowances do: `vein.job` becomes `.Clock, .Process, .Fs, .Random, .Stdio` and
+`vein.cache.db` `.Clock, .Fs, .Random, .Stdio`, and the dependency's caps in the W3-25 and W4-4
+allowances become `.Clock, .Fs, .Random, .Stdio`. `vein.cable.pg` gains the first-party dependency
+`sql`: it names `sql.*` itself, and 0.0.26 refuses a reference to a package missing from `deps`.
+`sql.pg` and `pg` now depend on `crypto` (design 5, owner 2027-01-01). The workspace grant
+`sql.pg → pg` goes: `tools/vein-inventory` names `pg` directly (a `Dep`), and 0.0.30 refuses a
+grant that ends at a member's direct dependency.
+`tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
+
+Blood 0.0.30 (Task 5, owner decisions O1 and O2): `sql.pg`, `redis` and `tls.io` need the
+`tls.Tls` service, and `sql.pg`'s pool also `crypto.Crypto`; neither has a default layer. Each
+adapter's layer names them in its `needs`, so `vein.cache.redis` and `vein.cable.redis` gain the
+first-party dependency `tls` (caps `.Fs`, as `vein.mail.smtp` has), and `vein.cable.pg` gains `tls`
+and `crypto` (no caps). No ceiling widens. The roots provide the layers: `tls.Unaudited` and
+`crypto.Unaudited` where PostgreSQL, Redis or SMTP run (an app's `main`, `tools/vein-pg`,
+`tools/vein-accept`), `tls.Disabled` where nothing needs TLS (tests that never connect, SQLite-only
+apps). `tools/vein-check/table.blood` and `pkg/vein/gen/graph.blood` hold the same rows.
+
 `html` (wave 2d, ruling H12) is Blood's first-party markup package. Its 0.0.25 manifest is
 `caps: []` with no `ffi`, so adding it raises no capability ceiling and needs no grant. It is a
 first-party dependency of every row that names `html.Html` or another `html` symbol:
@@ -138,7 +159,7 @@ These rows keep a `vein.html` edge but get no `html` dependency:
 `vein.gen` holds a copy of this table (ruling P87): `vein.gen.package_graph()` in
 `pkg/vein/gen/graph.blood` lists every row above except `veincli`, in this order, with the
 capabilities and the Vein then first-party dependencies, followed by the first-party packages'
-own 0.0.25 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
+own 0.0.30 manifests. A generated app's grants are derived from it. `tools/vein-check/graph_tests.blood`
 (a test dependency of `vein_check` on `vein.gen`) holds the two equal row for row; change both
 together.
 
@@ -459,7 +480,7 @@ pub fn audit(chunks: [str]) -> Vec<Issue>
 pub fn is_safe_url(text: str) -> bool
 ```
 
-**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b).
+**Upstream items that mint markup (H13a).** The source is `blood map 'html.*' --sig` at 0.0.23; the same 86 lines at 0.0.25 (wave 3b). At 0.0.30 (2027-01-01) `blood map` prints every item qualified (`pub fn html.attr`), so the `grep 'html\.'` of the re-check matches every line of `html` itself (307); compared item by item, 0.0.30 adds only `html.parse` with its read-only `Tree`, `Node`, `ParseOptions` and `ParseError`, and `Escaper` impls on upstream's own escape markers, none of which mints a sealed value; `http` has the same three sinks, and `md` loses `Out` (its `Renderer` writes into a `Vec<u8>`).
 
 - "Flagged": `vein check` reports a use in app code or in a `.vein` template's code tags
   (P61; `gen/` and `vein.*` packages are exempt).
@@ -485,7 +506,8 @@ pub fn is_safe_url(text: str) -> bool
 | `json(value)` | `Json` | harmless (encoded JSON, escaped in text and attributes) |
 | `Srcset.new`, `width`, `density` | `Srcset` | harmless (built from sealed `Url` values) |
 | `escape_*`, `decode_entities*`, `format_f64`, `classes`, `is_safe_url`, `is_safe_css_value` | `str` / `bool` | harmless (no sealed value) |
-| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`, `md.HtmlStream.finish`, `md.Out.finish` (other first-party packages, H18) | `str` | harmless (a `str` hole is escaped; making it markup needs `raw_trusted`, which is flagged; the sanitising helper is `vein.view.markdown`) |
+| `parse` and `Tree.*` (`attr`, `children`, `find_first`, `has_attr`, `nodes`, `text_content`, `title`, `walk`), `Node`, `ParseOptions`, `ParseError` (0.0.30) | `Tree` / `str` / `u64` | harmless (reads markup; mints no sealed value) |
+| `md.to_html`, `md.to_html_with`, `md.HtmlStream.render`, `md.HtmlStream.finish`, `md.Out.finish` (until 0.0.30), `md.Renderer.feed` and `md.Renderer.finish_into` (into a `Vec<u8>`, from 0.0.30) (other first-party packages, H18) | `str` / bytes | harmless (a `str` hole is escaped; making it markup needs `raw_trusted`, which is flagged; the sanitising helper is `vein.view.markdown`) |
 | `http.Response.html`, `http.SseWriter.patch_elements`, `http.sse_patch_elements` (H18) | none (they take `html.Html`) | harmless (sinks; 0.0.23's `http` mints no `html` type and has no `SafeHtml`) |
 
 No other approved first-party package depends on `html` at 0.0.23. A future release whose
@@ -912,7 +934,8 @@ pub struct ModelAttrs {
 //   missing one.
 // - W2-35: `migrate` detects a pending migration older than the newest applied one and fails
 //   `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older than the newest
-//   applied" }` with the version named; `migrate` and `pending` say so.
+//   applied" }` with the version named; `migrate` and `pending` say so. (Ruling R18 extends the
+//   detail with what to do: "... applied (<n>): renumber it to a version above <n>".)
 // - W2-36: `lock_version` is BIGINT on PostgreSQL; `Column.Integer` stays INTEGER.
 pub trait Model {
     fn id(x: Self) -> i64
@@ -985,6 +1008,9 @@ pub fn preload<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, parent_ids: [i
 // Migrations
 pub struct Migration { pub version: i64, pub name: str, priv ops: Vec<Op> }
 pub fn Migration.new(version: i64, name: str) -> Migration
+/// Runs no statement (no operation yet, or only `execute`s whose `up` is whitespace and `;`);
+/// `migrate` skips it (not applied, not recorded, still pending; ruling R18).
+pub fn Migration.is_empty(m: Migration) -> bool
 pub fn Migration.create_table(move m: Migration, name: str, define: (mut Table) -> ()) -> Migration
 pub fn Migration.drop_table(move m: Migration, name: str) -> Migration
 pub fn Migration.add_column(move m: Migration, table: str, name: str, kind: Column, options: ColumnOptions = ColumnOptions {}) -> Migration
@@ -1918,7 +1944,7 @@ pub struct WorkerConfig {
 /// for `Error.Database`. It reads signals between jobs only: when it reads one it logs `Info`
 /// `stopping` on `vein.job.work` with `signal`, at most `config.poll` after the signal when idle,
 /// and after the job in hand (whose `job performed` record comes first) when one is running.
-pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
+pub fn work<J: std.Json + std.Storable>(config: WorkerConfig, run: (move J, mut Steps) -> () from { run } fails E)
     needs { Queue, std.sys.Clock, std.sys.Signals, std.Log } fails { Error, E }
 
 /// Claims one job on `queues` and runs it; false when there was none (ruling P82). A failure of
@@ -1926,7 +1952,7 @@ pub fn work<J: std.Json>(config: WorkerConfig, run: (move J, mut Steps) -> () fr
 /// failure of `run`, after the retry is recorded, ends `work`; the caller restarts it.
 /// `vein.testing.run_jobs` loops it until false. `Steps` has private fields, so only this package
 /// can build the value `run` takes.
-pub fn perform_next<J: std.Json>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
+pub fn perform_next<J: std.Json + std.Storable>(queues: [str], lease: std.time.Duration, run: (move J, mut Steps) -> () from { run } fails E) -> bool
     needs { Queue, std.sys.Clock, std.Log } fails { Error, E }
 
 /// Resumable steps inside one job (continuations).
@@ -2908,6 +2934,8 @@ pub service Sockets {
     fn count() -> u64
     fn hold(stream: str, payloads: Vec<Vec<u8>>)          // broadcasts deferred to the next tick, in order
     fn held() -> Vec<(str, Vec<Vec<u8>>)>
+    fn lodge(move fd: std.os.Fd)           // adopt's host descriptor, kept between ticks (Blood 0.0.29)
+    fn lend(raw: i32) -> Option<std.os.Fd> // the pump's Wire takes it, then lodges it again or closes it
 }
 pub layer Sockets.Memory(limits: SocketLimits): Sockets
 pub fn upgrade(meta: http.RequestMeta, req: http.Request, allowed_origins: [str]) -> Option<http.Outcome>
@@ -2983,7 +3011,11 @@ the identity token (`token`) and the channel's own `subscribed` function, which 
 denies by default (contracts 22); the subscribe frame carries no stream token (PF-20). A foreign `Origin` answers 403 and does not upgrade; a frame over the
 limit closes with 1009; a socket whose outgoing queue passes its limit is closed (Review Focus 6).
 Package tests run over an in-process connection service with a scripted layer; the loopback
-`http.WsConn` run is a recorded integration run (PF-21).
+`http.WsConn` run is a recorded integration run (PF-21). From Blood 0.0.29 (upgrade 0.0.30, Task 6) `adopt` lodges the
+socket's owned `std.os.Fd` in `Sockets` (`lodge`) and `Wire.Live` borrows it per call (`lend`, then
+`lodge` again, or close), since a descriptor number no longer turns back into an `std.os.Fd`
+without `std.os.Libc`; a connection of a custom `http.Transport` (no host descriptor: `into_fd`
+gives it back) is handed back by `adopt`, so the server closes it through its transport.
 
 ### Cable wire protocol v1 (W3-28)
 
@@ -3152,7 +3184,7 @@ pub fn Selection.count(s: Selection) -> u64
 pub fn Selection.text(s: Selection) -> str
 pub fn Selection.attr(s: Selection, name: str) -> Option<str>
 
-pub fn run_jobs<J: std.Json>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
+pub fn run_jobs<J: std.Json + std.Storable>(run: (move J, mut vein.job.Steps) -> () from { run } fails E) -> u64
     needs { vein.job.Queue, vein.job.Queue.MemoryControl, std.sys.Clock, std.Log } fails { vein.job.Error, E }   // W2-30
 pub fn sent() -> Vec<vein.mail.Message> needs { vein.mail.Delivery.MemoryControl }
 ```
@@ -3936,7 +3968,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `std.meta` | the deriver API behind `vein.model`: `Schema`, `Def`, `Ty`, `Expr`, `Pat`, `ImplFn`, `DerivePlan`, `Refused`, `Field`, `FieldInit`, `PatField`, `MatchArm`, `Builder`, `CallArg`, `DefInfo`, `AttrArg`, `DefShape`, `ExprNode`, `PatNode`, `TyNode`, `ListItem`, `Scalar`, `OverflowMode`, `BinOp`, and `def_info`, `def_attrs`, `builder`, `emit`, `str_lit`, `u64_lit`, `attr_str`, `attr_bool`, `attr_int`, `attr_fn`, `has_attr`, `declared_use`, `instance_item`, `ty_node`, `named_ty`, `param`, `field_expr`, `local`, `push_expr`, `push_pat`, `push_ty`, `bind_pat`, `str_pat`, `wild_pat`, `arm`, `match_expr`, `block_stmts`, `fn_call`, `inout_arg`, `read_arg`, `enum_unit`, `bin`, `if_expr`, `let_expr`, `unit` |
 | `time` | `TimeZone`, `load_system`, `TzError` (supporting); `vein.zone`: `is_valid_zone_name`, `DEFAULT_ZONEINFO_DIR`, `TimeZone.utc`, `fixed`, `parse`, `date_time_at`, `resolve_local`, `offset_at`, `LocalResolve`, `ZoneInfo` |
 | `regex`, `decimal` | `regex.Matcher` (section 10), `decimal.Decimal` (section 13); `vein.model`: `Matcher.compile`, `Matcher.matches`, `CompileOptions`, `Refused` |
-| `yaml` | `parse`, `Doc` (`root_id`, `kind`, `first_child`, `next_child`, `resolve`, `as_str`, `scalar_style`), `NodeId`, `NodeKind`, `ScalarStyle`, `Error` (`vein.i18n`) |
+| `yaml` | `Doc` (`parse`, `root_id`, `kind`, `first_child`, `next_child`, `resolve`, `as_str`, `scalar_style`), `NodeId`, `NodeKind`, `ScalarStyle`, `Error` (`vein.i18n`) |
 | `cache`, `bind` | `cache.Cache` (`new`, `get_at`, `put_at`, `put_with_ttl`, `remove_at`, `clear`, `with_get_mut_at`), `Config`, `MAX_ENTRIES`, `Error`; `bind.reader`, `finished`, `Reader`, `TooLarge` (`vein.cache`) |
 | `http` (wave 2a) | `vein.web`: `Cookie.get`, `Cookie.format`, `SameSite`, `request_header`, `Request.header`, `method`, `path`, `query`, `body_bytes`, `head`, `cors_preflight`, `FileOptions`, `Response.with_header`, `with_added_header`, `header`, `parse_date`, `parse_ip`, `Ip`, `LOOPBACK`, `ServerConfig`, `ServerHandle` (`port`, `release`), `BoundServer.bind`, `WorkerLane.None`, `PipeLane.None`; `vein.testing`: `CookieJar.new`, `cookie_header`, `store_set_cookie`, and `Request.header` |
 | `sql` (wave 2a) | `vein.record`: `column`, `frag`, `ident`, `exec`, `ColumnDef`, `Record`, `Update` (`new`, `set`, `where_eq`, `set_count`, `returning_opt`, `exec`), `load_many_chunked_with_key`; `vein.job`: `frag`, `list` |
@@ -3944,7 +3976,7 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | `std.sys`, `std.os`, `std.sync`, `std.time`, `std.crypto`, `std.path`, `std.meta`, `std.Redacted` (wave 2a) | `vein.web`: `sys.Signal` (`number`), `sys.spawn_io`, `IoChild` (`pid`, `try_wait`, `close_exit`), `Command`, `SpawnOptions`, `Stream`, `StdinMode`, `Exit`, `path.OsPath.from_str`, and `meta.check_target_non_linear`, `trait_call`, `quote_record`; `vein.mail.smtp`: `Net.close_quiet`, `DnsError`, `Poll.register_fd`, `SocketAddr` (`v4`, `v6`), `Ipv4Addr`/`Ipv6Addr` (`parse`), `Interest` (`of`, `with`), `InterestFlag`, `Token`, `Poller`, `PollEvent`, `IoError.is_interrupted`, `os.Fd.borrow`, `os.BorrowedFd`, `os.Timespec`, `os.EAGAIN`, `sync.Shared.try_unwrap_mutex`, `Redacted.expose`; `vein.assets`: `sys.FileKind`; `vein.job`: `time.format_rfc3339`; `vein.mail`: `time.at_offset`, `os.Errno`; `vein.view`: `time.between`; `vein.record`: `crypto.SipKey.random`, `os.Errno` |
 | `tls`, `tls.io` (wave 2a) | `vein.mail.smtp`: `tls.ClientConfig`, `ServerName` (`parse`), `BadServerName`, `TrustStore` (`system`), `Error`; `tls.io.Handshake` (`client`, `drive`, `close`, `wants_write`, `borrow_fd`), `Drive`, `HandshakeError`, `Stream` (`read`, `write`, `flush`, `wants_write`, `borrow_fd`, `shutdown_write`), `Shutdown` (`close`), `Flow`, `Flush` |
 | service operations (wave 2a) | Operations of the listed `std.sys` services that the signature baseline cannot record, because `blood show --sig` prints them without `pub` and `parse_signatures` keeps only `pub` lines: `Signals.open`, `wait`, `close`, `Process.kill`, `self_path`, `Net.connect`, `set_nonblocking`, `send_vectored2`, `recv_upto`, `Dns.resolve`, `Poll.open`, `wait`, `close`, `Random.bytes`, `Clock.now`, `Clock.wall`. The inventory calls each, so a removal or re-signing fails to compile; `symbols()` lists the service itself, and the table's reverse check covers the operation by prefix. Users: `vein.web` (`Signals`, `Process`), `vein.mail.smtp` (`Net`, `Dns`, `Poll`, `Random`, `Clock`), `vein.view` (`Clock.wall`) |
-| `md`, `decimal` (wave 2a) | `vein.view`: `md.to_html`, `decimal.Rounding`, `Decimal.round_dp_with`, `Decimal.to_str` |
+| `md`, `decimal` (wave 2a) | `vein.view`: `md.to_html`, `decimal.Rounding`, `Decimal.round_dp` (`round_dp_with` until 0.0.25), `Decimal.to_str` |
 | `http`, `std.json` (wave 2b) | `vein.web` (`routes`): `http.ApiContract`, `EndpointContract`, `ApiContract.openapi`; `std.json.Value` (`parse`, `get`; `get` fails with `std.NotFound`, also used by `veincli` for `path.parent`), `json.object`, `ObjectBuilder` (`push`, `finish`) |
 | `cli`, `std.sys`, `std.os`, `std.path` (wave 2b) | `veincli`: `cli.report`, `cli.Value` (`@derive(cli.Value)`); `sys.Process.run`, `sys.command`, `Output`, `Nonzero`, `OpenHow` (`CreateNew`), `Env.vars`, `Env.Fixed`, `EnvMap` (`from`, `empty`), the layers `SystemEnv` and `SystemProcess`; `path.join`, `normalize`, `parent`. `veincli` is now also a user of the listed `std.sys.Command`, `Exit`, `Stream`, `FileKind`, `Stat`, `EnvEntryBytes`, `IoKind`, `MemFs`, `path.OsPath` and `OsPath.from_str`, `std.time.Timestamp`, `utc`, `format_civil`, and `cli.Usage`. `vein-accept` (`tools/vein-accept`): `sys.IoChild` (`read_stderr_within`, `wait_within`, `abort`, `close`), `sys.temp_dir`, `os.SIGTERM`, and, as an added user, `sys.command`, `Output`, `Ipv4Addr` |
 | service operations (wave 2b) | Also named by the inventory because the baseline cannot record them (printed without `pub`): `Process.run_status` and `Stdio.write_err_bytes` (users `veincli`, and for `run_status` also `vein.storage`; `std.sys.Process` and `std.sys.Stdio` are listed above) |
@@ -3959,11 +3991,12 @@ packages, and again in the 0.0.23 packages (wave 2c baseline: 0 missing; wave 2d
 | service operations (wave 3 exit) | Named by the inventory because the baseline cannot record them (printed without `pub`): `std.sys.Net.send_from` and `close` (user `vein.cable`; `recv_upto` and `set_nonblocking` are named above), `http.Exchange.on_send` and `on_upgrade` (the generated apps' `Site.Root`), `http.ClientStubCtrl.request_count` (`vein.storage.s3` tests), `std.sys.Clock.TestControl.advance` (generated tests; `TestControl` itself is a `pub` service and is in the baseline) |
 | `std.sys`, `std.os` (wave 3 checkpoint fix, WP-STOP, the P48 tail) | New users of listed symbols: `vein.web` (`serve`'s stop notice and its tests): `std.os.BorrowedFd` (the stop notice layer's `poll_fd`), `std.sys.Clock.Test` (layer), `std.sys.Clock.Test.advance` and the new `std.sys.Clock.Test.set_step` (`pub fn std.sys.Clock.Test.set_step(d: std.time.Duration) needs { std.sys.Clock.TestControl }`); `vein.job` (the worker's stopping record): `std.sys.Signal.number` |
 | `std.time`, `config` (wave 3 checkpoint fix, WP-DRAIN, the P48 tail) | `std.time.nanos` gains the user `vein.gen` (the generated `main.blood`'s `drain_time`; `examples/blog` writes the same). New: `std.time.millis` (`pub fn std.time.millis(n: i64) -> std.time.Duration`; users `vein.storage.s3` (its back-off), `vein.web` and `blog` (tests)) and `config.Snapshot.decode` (`pub fn Snapshot.decode<C: Config>(s: Snapshot) -> C from {} fails { Error }`; users `vein.gen`, which writes the call into every app's `main.blood`, and `blog`). `std.num.min` is a numeric helper and is not tracked |
-| `sql`, `sql.pg`, `pg`, `http` (wave 4 exit, the P48 commit) | `sql.Query` operations `returning_one`, `query_opt`, `query_one`, `returning_opt`, `scalar`, `exec` (users `vein.record`, `vein.cable`, `vein.cache.db`, `vein.job`, `vein.mailbox`, `vein.richtext`, `vein.storage`; `query_one` also `vein.gen`, `vein-accept`, `vein-pg`; `exec` is written by `vein.gen` into the scaffold test); `sql.Tx` (supporting) and `Tx.scalar` (`vein.job`); `sql.scalar`, `exec_script`, `Col.new` (also `vein-pg`); `sql.RecordedCall` (the `Tx*` variants, in tests); `sql.BatchKind`, `BatchOut`, `TxScope` (a test `sql.Db` layer in `vein.mailbox`). `sql.pg.Pooled`, `Pool`, `Pool.open`, `Pool.last_server_error`, `Pg` (users `vein.gen`, `vein.cable.pg`, `vein-accept`, `vein-pg`; `sql.pg.PoolConfig` gains the user `vein.gen`); `pg.Config`, `Config.from_url` (`vein.gen` writes them into a PostgreSQL app's cable pool) and `pg.ServerError` (its `code` field; `vein-pg`, `vein-accept`, `vein.gen`). The `pg` symbols are named through `sql.pg`'s grant (`workspace.blood`); the inventory needs no `pg` dependency, and its reverse check now reads `pg.` as an upstream prefix. `http.Config` (`max_body`, `idle_ms`; `vein.web`, `vein.gen`, `blog`), `next_head`, `Form.get_cloned` (`vein.web`); in generated apps (`vein.gen`): `header_in`, `line_end_of`, `PullStep`, `TestReq.get`, `TestReq.post`, and `std.bytes.Span` (supporting). Fields of listed types are not tracked apart (`http.Request.head`, `.rx`, `RequestHead.headers`, `pg.Config.connect_timeout_ms`) |
+| `sql`, `sql.pg`, `pg`, `http` (wave 4 exit, the P48 commit) | `sql.Query` operations `returning_one`, `query_opt`, `query_one`, `returning_opt`, `scalar`, `exec` (users `vein.record`, `vein.cable`, `vein.cache.db`, `vein.job`, `vein.mailbox`, `vein.richtext`, `vein.storage`; `query_one` also `vein.gen`, `vein-accept`, `vein-pg`; `exec` is written by `vein.gen` into the scaffold test); `sql.Tx` (supporting) and `Tx.scalar` (`vein.job`); `sql.scalar`, `exec_script`, `Col.new` (also `vein-pg`); `sql.RecordedCall` (the `Tx*` variants, in tests); `sql.BatchKind`, `BatchOut`, `TxScope` (a test `sql.Db` layer in `vein.mailbox`). `sql.pg.Pooled`, `Pool`, `Pool.open`, `Pool.last_server_error`, `Pg` (users `vein.gen`, `vein.cable.pg`, `vein-accept`, `vein-pg`; `sql.pg.PoolConfig` gains the user `vein.gen`); `pg.Config`, `Config.from_url` (`vein.gen` writes them into a PostgreSQL app's cable pool) and `pg.ServerError` (its `code` field; `vein-pg`, `vein-accept`, `vein.gen`). The `pg` symbols were named through `sql.pg`'s grant (`workspace.blood`) at 0.0.25; from 0.0.26, which refuses a direct reference to a package missing from `deps`, the inventory lists `pg` as a dependency. Its reverse check reads `pg.` as an upstream prefix. `http.Config` (`max_body`, `idle_ms`; `vein.web`, `vein.gen`, `blog`), `next_head`, `Form.get_cloned` (`vein.web`); in generated apps (`vein.gen`): `header_in`, `line_end_of`, `PullStep`, `TestReq.get`, `TestReq.post`, and `std.bytes.Span` (supporting). Fields of listed types are not tracked apart (`http.Request.head`, `.rx`, `RequestHead.headers`, `pg.Config.connect_timeout_ms`) |
 | `std`, `std.os`, `std.path`, `std.url`, `std.sync`, `std.tasks`, `std.sys`, `std.text`, `std.perf` (wave 4 exit, the P48 commit) | `vein-release`: `std.os.target`, `host_cpu`, `Os`, `CpuArch`, `std.path.file_name` (also `vein-accept`), `std.sys.Fs.read_regular_bounded_nofollow`. `vein-pg`: `std.url.parse_view`, `decode_component`, `std.sync.Atomic`, `std.tasks.PoolTasks` and `Tasks`. Test layers: `std.sys.Signals.Test`, `Signals.TestControl` (`vein-pg`, `vein.job`, `vein.web`), `std.sys.Env.Test` (`vein`, `vein.cache.db`, `vein.storage`, `veincli`), `std.sys.Random.Fixed` (most packages' tests, generated tests, `blog`); `std.sys.Fs.lstat`, `std.sys.FileTime` (tests). `vein-check`: `std.text.skip_bytes`, `find_byte_from`, `matches_at`, `count`, `with_capacity`, `trim_end`, `trim_bytes`, `find`, `is_ascii_digit`, `std.Set` (`new`, `insert`, `contains`), `std.mem.take`, `std.num.min`, `std.num.max` (the wave 3 rows' "`std.num.min` is not tracked" is superseded: the exit's list names both); `std.text.into_bytes` (`veincli`), `strip_suffix` (`vein.gen`), `std.bytes.starts_with` (`vein.storage`), `std.Map.entries` (`vein.cable`), `std.i64.saturating_sub` (`vein.gen`, `vein.mailbox`), `std.perf.Bencher` and `Bencher.step` (`blog`'s benchmarks) |
 | `sql` (wave 4 exit, ruling L-scan-names) | The names `vein check`'s code rules (`apps/vein/code_scan.blood`, user `veincli`) and `vein_check`'s SqlRaw (`vein-check`) match as text are tracked, so a rename upstream fails the inventory instead of silently disabling a scan: `sql.unsafe_raw`, `query_as`, `query_one`, `query_opt`, `BatchOp` (the inventory builds one with its `sql:` field), `Db.exec_script`, and as added users of the listed `sql.frag`, `exec`, `exec_script`, `Db.run`. `sql.Db.exec`, also scanned, does not exist on 0.0.25 (`docs/upgrading-blood.md`, "Names `vein check` scans for that 0.0.25 lacks"). Also `std.sync.Atomic.new` (`vein-pg`), until now covered only by the prefix rule |
 | `std.text` (wave 4 exit, the Task 13a tail) | `blog`'s mailbox (`app/mailboxes/comments.blood`) and rich-text body (`app/models/post.blood`): `std.text.ascii_lower_str` (`pub fn std.text.ascii_lower_str(s: str) -> str`; also used before wave 4 by `vein`, `vein.inflect`, `vein.mail`, `vein.mail.smtp`, `vein.mailbox`, `vein.mime`, `vein.storage.s3`, `vein.testing`, `vein-accept`, `vein-upstream`, untracked until now under W1-4) and `std.text.trim_start` (`pub fn std.text.trim_start(s: str) -> str`; new in 13a) |
 | service operations (wave 4 exit, ruling H12d) | Now in `symbols()` and recorded in the baseline as `fn …` lines (printed without `pub`): every operation the rows "service operations" above name (wave 2a, 2b, 3, 3 exit), and the wave 4 ones: `sql.Db.begin`, `commit`, `rollback` (`vein.mailbox`, `vein-pg`), `Db.run` (`vein.mailbox`), `Db.dialect`; `sql.pg.Pg.last_server_error` (`vein-pg`); `http.Exchange.pull`, `pipe_chunk`, `on_close` (generated apps); `std.sys.Fs.exists`, `read`, `list`, `stat`, `stat_os`, `set_times`, `symlink`; `std.sys.Env.vars_bytes`; `std.sys.Stdio.eprintln`. The service-prefix rule of the reverse check still covers an operation the table does not name, but a new one is added to `symbols()` so the baseline records its signature |
+| `tls`, `crypto`, `std.os` (the port to 0.0.30) | From 0.0.27 `sql.pg`, `redis` and `tls.io` need the service `tls.Tls` (`pub shareable service tls.Tls`), and `sql.pg.Pooled`/`Open` also `crypto.Crypto` (`pub shareable service crypto.Crypto`), which has no default layer. The layers Vein names at the roots of apps and tools (owner decision O2): `tls.Unaudited` (`pub layer tls.Unaudited: Tls`) and `crypto.Unaudited` (`pub layer crypto.Unaudited: Crypto`) where PostgreSQL, Redis or SMTP run, `tls.Disabled` (`pub layer tls.Disabled: Tls`) where nothing needs TLS. Users: `tls.Tls` `vein.mail.smtp`, `vein.cable.pg`, `vein.cable.redis`, `vein.cache.redis`, `vein.gen`, `vein-accept`, `vein-pg`, `blog`; `tls.Unaudited` `vein.mail.smtp`, `vein.cable.redis`, `vein.cache.redis` (their tests), `vein.gen`, `vein-accept`, `vein-pg`, `blog`; `crypto.Unaudited` `vein.gen`, `vein-accept`, `vein-pg`; `tls.Disabled` `vein.mail.smtp`, `vein.cable.redis`, `vein.cache.redis` (their tests), `vein.gen`; `crypto.Crypto` `vein.cable.pg`, `vein.gen`, `vein-accept`, `vein-pg`; `crypto.Error` (supporting, `vein-upstream`). `std.os.Libc`, which `std.os.from_raw` needs from 0.0.29 (both now named only by `vein-inventory`: `vein.cable` stopped using them in the port, ruling R11). Renamed: `yaml.parse` is `yaml.Doc.parse` (0.0.29), `decimal.Decimal.round_dp_with` is `round_dp` (0.0.26), both in the rows above. The users listed are those the port's work packages give them (the port lands in one merge, ruling P48); `std.sys.Random.Fixed` is tracked in the wave 4 exit row. The inventory's reverse check reads `crypto.` as an upstream prefix |
 | `schedule`, `redis`, `ratelimit`, `verify` | No symbol is named in any section yet. An implementer who needs an upstream symbol Vein does not yet track names it under "Upstream symbols" in the report: its path, its signature from `blood show --sig`, and the Vein package using it. The lead adds it to this table, to `symbols()` and to the inventory, and re-records the pinned baseline, at merge (ruling P48; `plans/wp/briefs/COMMON.md` states the same rule). |
 
 

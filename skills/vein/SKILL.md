@@ -51,7 +51,9 @@ inside the app: never guess a signature.
   editor's embed route, with rich text), `public/`, `storage/` and `tmp/` (not committed).
 
 Generators edit files at `// vein:…` and `# vein:…` anchor comments: keep them. An app made before
-0.6.0 lacks the newer anchors, and a generator prints a `skip` line with the text to add by hand.
+0.6.0 lacks the newer anchors, and a generator prints a `skip` line with the text to add by hand;
+an app made before 0.8.0 lacks `// vein:host-layers` (in `main`'s `provide`) and `// vein:run-needs`
+(in `run`'s `needs`), where a mailer puts its TLS (the site's upgrading page adds them).
 
 ## What the code looks like
 
@@ -211,8 +213,8 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
 - **The session cookie.** Production names it `__Host-<app>_session` (`web.session_cookie`), which
   a browser keeps only over HTTPS: keep `web.force_tls = true` in production. Renaming it signs
   every user out once.
-- **A hung PostgreSQL stalls every process that queries it.** Blood 0.0.25's `pg` has no read
-  deadline: a server that stops answering (paused, packets dropped) stalls the serving worker
+- **A hung PostgreSQL stalls every process that queries it.** Blood's `pg` (0.0.25, and still 0.0.30) has
+  no read deadline: a server that stops answering (paused, packets dropped) stalls the serving worker
   reading from it, `/up` included, and `jobs work`, `jobs schedule`, `jobs relay`, `db migrate`
   and `serve --prepare`, until it answers. A stopped server only fails requests that need it; a
   connect timeout bounds only that case.
@@ -238,6 +240,13 @@ test "an anonymous visitor asking for the new post form is sent to sign in" {
   app's own foreign key to `vein_blobs` with `ON DELETE CASCADE` or `SET NULL` lets the sweep
   delete or blank its rows. Make previews (`vein.storage.preview`, `analyze`) in a job, never in a
   request.
+- **TLS and SQLite's randomness are services.** A connection that speaks TLS (SMTP, PostgreSQL,
+  Redis) needs `tls.Tls`, and `sql.pg` also `crypto.Crypto`: `main` provides Blood's
+  `tls.Unaudited` (and `crypto.Unaudited` for PostgreSQL) once, at the root, and functions name
+  `tls.Tls` in their `needs`. Never provide `tls.Disabled` outside a test that never connects: it
+  fails every handshake. `sql.sqlite.Memory` and `Open` need `std.sys.Random`: a test scope gives
+  `std.sys.Random.Fixed` beside `sql.sqlite.Memory` (it answers the same bytes every time, so keep
+  the scope's existing `std.sys.Random` layer where it has one).
 - **PostgreSQL.** Every write transaction runs READ COMMITTED. Call `vein.job` claims, and
   `vein.mailbox.accept_then` and `sweep`, outside a transaction.
 - **Never edit** `gen/`, `assets/vein/`, `assets/vendor/`, or the master key; do not print

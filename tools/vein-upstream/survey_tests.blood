@@ -205,6 +205,12 @@ test "public names are read from the pub lines blood map prints, qualified by th
     assert names == ["http.MethodSet", "http.MethodSet.all_standard", "http.serve_file", "http.Fs", "http.ACCEPT_BUDGET"]
 }
 
+test "a public name blood map already qualifies (0.0.30) is not qualified twice" {
+    let out = ".blood/pkgs/abc/algebra.blood:\n  pub struct http.MethodSet\n  pub fn http.MethodSet.all_standard() -> MethodSet\n"
+    assert public_names("http", out) == ["http.MethodSet", "http.MethodSet.all_standard"]
+    assert public_names("std", "  pub fn std.tasks.scope_watches() -> u64\n") == ["std.tasks.scope_watches"]
+}
+
 test "failing workspace output is attributed to the deepest package folder it names" {
     let packages = [("pkg/vein/web", "vein.web"), ("pkg/vein/web/record", "vein.web.record"), ("apps/vein", "vein")]
     let out = "[load] rejected unbound_name: nope is not bound (pkg/vein/web/record/r.blood) at pkg/vein/web/record/r.blood:4:23\n --> pkg/vein/web/record/r.blood:4:23\n  fail cases=1: assert failed in x (apps/vein/main_tests.blood:2)\n"
@@ -389,6 +395,131 @@ test "a workspace run that timed out or never started is blocked, not a break" {
     assert found[0].subject == "good (blood test)"
     assert blocked.len() == 2
     assert blocked[0].contains("blood check") && blocked[0].contains("timed out")
+}
+
+test "a derive that could not be captured is blocked, not a break" {
+    let symbols = [Symbol { path: "http.Api", used_by: ["vein.web"] }]
+    let before = base([("http.Api", "pub trait Api"), ("derive:http.Api", "impl http.Api for Sample { }")], [])
+    let failed = Baseline { toolchain: "b", signatures: [("http.Api", "pub trait Api"), ("derive:http.Api", "blocked: pkg update: flags: --caps Clock,Fs,Random,Stdio")], caps: [], probes: [], guides: [] }
+    let compared = diff(before, failed, [], [], [], [], symbols)
+    assert compared.findings.is_empty()
+    assert compared.blocked.len() == 1
+    assert compared.blocked[0].contains("derive:http.Api")
+    assert compared.blocked[0].contains("blocked: pkg update")
+    let absent = diff(before, base([("http.Api", "pub trait Api")], []), [], [], [], [], symbols)
+    assert absent.findings.is_empty()
+    assert absent.blocked.len() == 1
+    assert absent.blocked[0].contains("derive:http.Api")
+}
+
+test "the survey's workspace grant names its source" {
+    let ws = "Workspace {\n    members: [\"pkg/**\"]\n    toolchain: \"0.0.25\"\n    grants: [\n        Grant { via: [\"a\", \"b\"], caps: [.Fs] }\n        Grant { via: [\"c\", \"d\"], source: .Blood, caps: [.Net] }\n    ]\n}\n"
+    let written = copy_workspace_text(ws, "0.0.30")
+    assert written.contains("        Grant { via: [\"a\", \"b\"], source: .Blood, caps: [.Fs] }\n")
+    assert written.contains("        Grant { via: [\"c\", \"d\"], source: .Blood, caps: [.Net] }\n")
+    assert pinned_toolchain(written) == "0.0.30"
+}
+
+test "a 0.0.30 ceiling refusal becomes a capability finding" {
+    let refusal = "pkg: pkg/vein/cache/db/package.blood: dependency 'sql.sqlite' requires capability '.Random', which exceeds package 'vein.cache.db' own caps/test_caps ceiling"
+    let (_, fs) = widen_ceilings(refusal, [("pkg/vein/cache/db/package.blood", "Package {\n    caps: [.Clock]\n    test_caps: []\n}\n")])
+    assert classes(fs) == [Class.Capability]
+    assert fs[0].subject == "vein.cache.db"
+    assert fs[0].after == ".Random"
+    assert fs[0].touches == ["vein.cache.db"]
+}
+
+test "a signature that only gained its qualified name, a line break or lost its intrinsic body is no break" {
+    let symbols = [Symbol { path: "http.Response.json", used_by: ["vein.web"] }, Symbol { path: "tls.io.Handshake.close", used_by: ["vein.mail.smtp"] }, Symbol { path: "std.os.target", used_by: ["vein-release"] }, Symbol { path: "std.sys.Fs", used_by: ["vein"] }]
+    let before = base([
+        ("http.Response.json", "pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response")
+        ("tls.io.Handshake.close", "pub fn Handshake.close(move hs: Handshake) needs { std.sys.Net }")
+        ("std.os.target", "pub fn std.os.target() -> std.os.Os = @intrinsic(\"target_os_enum\")")
+        ("std.sys.Fs", "pub shareable service std.sys.Fs default std.sys.SystemFs\nfn read(path: str) -> std.Vec<u8> fails { IoError }")
+    ], [])
+    let after = base([
+        ("http.Response.json", "pub fn http.Response.json<T: std.Json>( status: u16, value: T, ) -> Response")
+        ("tls.io.Handshake.close", "pub fn tls.io.Handshake.close(move hs: Handshake) needs { std.sys.Net, tls.Tls }")
+        ("std.os.target", "pub fn std.os.target() -> std.os.Os")
+        ("std.sys.Fs", "pub shareable service std.sys.Fs default std.sys.SystemFs\nfn read(path: str) -> std.Vec<u8> fails { IoError }")
+    ], [])
+    let fs = findings(before, after, [], [], [], [], symbols)
+    assert classes(fs) == [Class.Break]
+    assert fs[0].subject == "tls.io.Handshake.close"
+    assert fs[0].after.contains("tls.Tls")
+}
+
+test "a parameter type that changed under a qualified declared name is still a break" {
+    let symbols = [Symbol { path: "http.Response.json", used_by: ["vein.web"] }]
+    let before = base([("http.Response.json", "pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response")], [])
+    let after = base([("http.Response.json", "pub fn http.Response.json<T: std.Json>( status: u16, value: U, ) -> Response")], [])
+    let fs = findings(before, after, [], [], [], [], symbols)
+    assert classes(fs) == [Class.Break]
+    assert fs[0].subject == "http.Response.json"
+    assert fs[0].after.contains("value: U")
+}
+
+test "a bracket and space or a trailing comma outside the parameter list is kept as it is" {
+    assert comparable("pub const std.x.MARK: str = \"( a, )\"") == "pub const MARK: str = \"( a, )\""
+    assert comparable("pub fn a.f( x: u8, ) -> str\nfn g(y: u8) -> ( u8, )") == "pub fn f(x: u8) -> str\nfn g(y: u8) -> ( u8, )"
+    assert comparable("pub fn a.f( pair: ( u8, u8, ), ) -> u8") == "pub fn f(pair: ( u8, u8, )) -> u8"
+}
+
+test "a ceiling refusal names only the ceilings that had to widen" {
+    let refusal = "pkg: pkg/a/package.blood: dependency 'sql.sqlite' requires capability '.Random', which exceeds package 'a' own caps ceiling\npkg: pkg/a/package.blood: dependency 'sql.sqlite' requires capability '.Clock', which exceeds package 'a' own caps ceiling\npkg: pkg/b/package.blood: dependency 'sql' requires capability '.Fs', which exceeds package 'b' own caps ceiling\n"
+    let manifests = [("pkg/a/package.blood", "Package {\n    caps: [.Clock]\n}\n"), ("pkg/b/package.blood", "Package {\n    caps: [.Fs]\n}\n")]
+    let (texts, fs) = widen_ceilings(refusal, manifests)
+    assert classes(fs) == [Class.Capability]
+    assert fs[0].subject == "a"
+    assert fs[0].after == ".Random"
+    assert texts == [("pkg/a/package.blood", "Package {\n    caps: [.Clock, .Random]\n}\n"), ("pkg/b/package.blood", "Package {\n    caps: [.Fs]\n}\n")]
+}
+
+test "a derive captured on both sides with different expansions is a break naming the trait's users" {
+    let symbols = [Symbol { path: "http.Api", used_by: ["vein.web"] }]
+    let before = base([("http.Api", "pub trait Api"), ("derive:http.Api", "impl http.Api for Sample { }")], [])
+    let after = base([("http.Api", "pub trait Api"), ("derive:http.Api", "impl http.Api for Sample { fn routes() -> u8 { 0 } }")], [])
+    let compared = diff(before, after, [], [], [], [], symbols)
+    assert compared.blocked.is_empty()
+    assert classes(compared.findings) == [Class.Break]
+    assert compared.findings[0].subject == "derive:http.Api"
+    assert compared.findings[0].touches == ["vein.web"]
+    assert compared.findings[0].after.contains("routes")
+}
+
+test "a dependency the older toolchain does not have is left out of the manifest its names are listed with" {
+    let manifest = "Package {\n    deps: [\n        Dep { name: \"tls\", source: .Blood }\n        Dep { name: \"crypto\", source: .Blood }\n    ]\n}\n"
+    assert missing_official("pkg: official package 'crypto' not found in workspace.blood of fetched repository") == .Some("crypto")
+    assert missing_official("pkg: authority approval required") is .None
+    let without = without_dep(manifest, "crypto")
+    assert !without.contains("crypto")
+    assert without.contains("Dep { name: \"tls\", source: .Blood }")
+    assert dependency_names(without) == ["tls"]
+}
+
+test "a ceiling refusal widens the package's own lists it names, in name order" {
+    let manifest = "Package {\n    name: \"a\"\n    caps: [.Clock, .Fs]\n    test_caps: []\n    deps: [\n        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs] }\n    ]\n}\n"
+    let both = widened(manifest, ".Random", "caps/test_caps")
+    assert both.contains("\n    caps: [.Clock, .Fs, .Random]\n")
+    assert both.contains("\n    test_caps: [.Random]\n")
+    assert both.contains("Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs] }")
+    let own = widened(manifest, ".Random", "caps")
+    assert own.contains("\n    test_caps: []\n")
+    assert widened(both, ".Random", "caps/test_caps") == both
+}
+
+test "a dependency whose Dep caps must widen is read from the refusal and its line replaced" {
+    let refusal = "pkg: authority approval required (no files modified)\n  direct dependency 'sql.sqlite' in pkg/a/package.blood requires caps: [.Random]\n    manifest: Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }\n    flags:    --caps Clock,Fs,Random,Stdio\n"
+    let asked = deps_asked(refusal)
+    assert asked.len() == 1
+    assert asked[0].manifest == "pkg/a/package.blood"
+    assert asked[0].dependency == "sql.sqlite"
+    let manifest = "Package {\n    deps: [\n        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }\n    ]\n}\n"
+    let (wider, old) = with_dep(manifest, "sql.sqlite", asked[0].line)
+    assert old == "Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }"
+    assert wider.contains("        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }\n")
+    assert wider.contains("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n")
+    assert manifest_package("pkg/a/package.blood", [("pkg/a", "a")]) == "a"
 }
 
 test "a survey folder whose versions carry a pre-release is split at the dash that starts the second version" {

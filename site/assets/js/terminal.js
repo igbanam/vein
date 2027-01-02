@@ -1,14 +1,17 @@
-// First Pulse: a terminal that types a first run of `vein` 0.7.0.
+// First Pulse: a terminal that types a first run of `vein` 0.8.0.
 // The script and its helpers are pure (FIRST_PULSE, commandsOf, stepsOf, lineHtml,
 // transcriptHtml); initTerminal wires them to the page (ruling R3).
 
 /** @typedef {{kind: 'cmd'|'out', text: string}} Entry */
 
-/** A first run of v0.7.0: a new app, a scaffold whose body is rich text (with its editor),
+/** A first run of v0.8.0: a new app, a scaffold whose body is rich text (with its editor),
  *  sign-in, the database, the tests and the dev loop. Every line is what `vein` 0.7.0 printed in
  *  a scratch app on 2026-12-30 (built from the wave-5 trunk at 985f0f8, the merge of its Task 8a, Vein read by
  *  `--vein-path`, so each command also printed a `Setting BLOOD_PKG_ALLOW_LOCAL=1` line, left
- *  out); the output is shortened, and a line that starts with `…` says what was left out
+ *  out), and `vein` 0.8.0 printed the same lines on 2027-01-01 (built from the branch `up30` at
+ *  19e26ba, Vein read by `--vein-path` at 0da35cb; `vein new` also printed which commit the app
+ *  builds against, left out like the `Setting` lines; only the migrations' timestamps differed);
+ *  the output is shortened, and a line that starts with `…` says what was left out
  *  (the counts are real). Keep it in step with the static transcript in index.html, and run the
  *  commands again when a version changes. */
 export const FIRST_PULSE = [

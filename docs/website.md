@@ -220,7 +220,10 @@ all of them in one commit:
     in `site/docs/index.html` name the new version, word for word alike.
     When the toolchain moves, the pages that tell users to set `BLOOD_TOOLCHAIN` for the old
     version (the install page's note, the README) are rewritten to what is true of the new one;
-    for v0.5.0 that was "unset it": an upgraded app is refused while the old value is set.
+    for v0.5.0 that was "unset it": an upgraded app is refused while the old value is set. For
+    v0.8.0 it was "per command, never exported": an app kept on the old toolchain needs the
+    variable, but the old toolchain cannot read the new version's manifests, so an exported value
+    breaks the install recipe and every upgraded app.
 
 ## Adding a docs page
 

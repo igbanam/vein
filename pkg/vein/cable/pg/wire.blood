@@ -35,7 +35,7 @@ priv service Wire {
 /// `tools/vein-pg` runs it against PostgreSQL 15 and 19 (WP-3A: `LISTEN`, notifications taken
 /// without waiting, a listening session ended by the server, a server restarted, one that cannot
 /// be reached).
-priv layer Wire.Live(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool): Wire needs { sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv layer Wire.Live(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool): Wire needs { sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
     fn pool_free() -> bool {
         let s = pool.stats()
         s.idle > 0 || s.in_use < s.max_size
@@ -64,7 +64,7 @@ priv layer Wire.Live(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Poo
 /// `Wire.listen` over `slot`: keeps an open lease; otherwise acquires one from `pool` and
 /// `LISTEN`s on it. A lease that fails is discarded, never returned to the pool (its session
 /// holds `LISTEN` state).
-priv fn lease_listen(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, channel: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { vein.cable.Error } {
+priv fn lease_listen(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, channel: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { vein.cable.Error } {
     let taken: Option<sql.pg.Lease> = slot.with_mutex { s => std.mem.replace(mut s, .None) }
     match move taken {
         .Some(lease) => {
@@ -96,7 +96,7 @@ priv fn lease_listen(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Poo
 /// leaves the slot empty and the layer not listening, so an empty slot here means another
 /// caller has the lease out: it answers "busy", no notification now (`.None`), and never
 /// reports the connection lost.
-priv fn lease_next(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool) -> Option<Note> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vein.cable.Error } {
+priv fn lease_next(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool) -> Option<Note> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { vein.cable.Error } {
     let taken: Option<sql.pg.Lease> = slot.with_mutex { s => std.mem.replace(mut s, .None) }
     let lease: sql.pg.Lease = match move taken {
         .Some(l) => l,
@@ -120,7 +120,7 @@ priv fn lease_next(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool)
 /// `Wire.dropped` over `slot`.
 priv fn lease_dropped(slot: Shared<Mutex<Option<sql.pg.Lease>>>) -> u64 {
     slot.with_mutex { s =>
-        match s {
+        match s.view_of() {
             .Some(lease) => lease.conn.dropped_notifications(),
             .None => 0,
         }
@@ -128,7 +128,7 @@ priv fn lease_dropped(slot: Shared<Mutex<Option<sql.pg.Lease>>>) -> u64 {
 }
 
 /// Puts `lease` back into `slot`; a lease another caller put there meanwhile is discarded.
-priv fn put_back(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, move lease: sql.pg.Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn put_back(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, move lease: sql.pg.Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old: Option<sql.pg.Lease> = slot.with_mutex { s => std.mem.replace(mut s, .Some(move lease)) }
     match move old {
         .Some(l) => pool.discard(move l),
@@ -138,7 +138,7 @@ priv fn put_back(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, m
 
 /// Discards the listening lease when the `vein.cable.pg.PubSub` `provide` ends: the connection
 /// closes, so its `LISTEN` ends with it.
-priv fn hang_up(move slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn hang_up(move slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     Shared.release_mutex_with(move slot) { move kept =>
         match move kept {
             .Some(l) => pool.discard(move l),
@@ -150,14 +150,14 @@ priv fn hang_up(move slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Poo
 // Each operation of `vein.cable.pg.PubSub` over `Wire.Live`. Here because a private layer is provided only
 // in its own file (Blood 0.0.22 and 0.0.23).
 
-priv fn live_publish(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str, payload: [u8]) needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+priv fn live_publish(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str, payload: [u8]) needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.Log } fails { vein.cable.Error } {
     provide { Wire.Live(slot, pool) } { wire_publish(board, config, topic, payload)? }
 }
 
-priv fn live_poll(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+priv fn live_poll(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str, cursor: u64, mut out: Vec<vein.cable.Polled>) -> u64 needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.Log } fails { vein.cable.Error } {
     provide { Wire.Live(slot, pool) } { wire_poll(board, config, topic, cursor, mut out)? }
 }
 
-priv fn live_head(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str) -> u64 needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { vein.cable.Error } {
+priv fn live_head(slot: Shared<Mutex<Option<sql.pg.Lease>>>, pool: sql.pg.Pool, board: Shared<Mutex<Board>>, config: Config, topic: str) -> u64 needs { sql.Db, sql.pg.Pg, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls, std.Log } fails { vein.cable.Error } {
     provide { Wire.Live(slot, pool) } { wire_head(board, config, topic)? }
 }
