@@ -574,10 +574,25 @@ priv fn ceilings_asked(output: str) -> Vec<Ceiling> {
     out
 }
 
-/// Pure: a `Capability` finding for each ceiling a refused `blood pkg update` names, touching the
-/// package whose ceiling must widen (contracts 1 holds the ceilings).
-priv fn ceiling_findings(refusal: str) -> Vec<Finding> {
-    [Finding { class: .Capability, subject: c.package.clone(), before: "own ${c.lists} of ${c.manifest} lack it; dependency '${c.dependency}' asks for it", after: c.cap.clone(), touches: [c.package.clone()] } for c in ceilings_asked(refusal)]
+/// Pure: each `(path, text)` manifest in `manifests` with every ceiling a refused `blood pkg update`
+/// names widened in it, and a `Capability` finding for each ceiling that did widen, touching the
+/// package whose ceiling it is (contracts 1 holds the ceilings). A ceiling whose manifest already
+/// lists the capability, or is not among `manifests`, widens nothing and is no finding.
+priv fn widen_ceilings(refusal: str, manifests: [(str, str)]) -> (Vec<(str, str)>, Vec<Finding>) {
+    let texts: Vec<(str, str)> = [(m.0.clone(), m.1.clone()) for m in manifests]
+    let found: Vec<Finding> = []
+    for c in ceilings_asked(refusal) {
+        let next: Vec<(str, str)> = []
+        for t in texts {
+            let wider = if t.0 == c.manifest { widened(t.1, c.cap, c.lists) } else { t.1.clone() }
+            if wider != t.1 {
+                found.push(Finding { class: .Capability, subject: c.package.clone(), before: "own ${c.lists} of ${c.manifest} lack it; dependency '${c.dependency}' asks for it", after: c.cap.clone(), touches: [c.package.clone()] })
+            }
+            next.push((t.0.clone(), wider))
+        }
+        texts = next
+    }
+    (texts, found)
 }
 
 /// Pure: `manifest` with `cap` added, in name order, to each of its own one-line capability lists
@@ -627,17 +642,48 @@ priv fn without_dep(manifest: str, name: str) -> str {
 /// Pure: a signature as compared across toolchains. From 0.0.30 `blood show --sig` qualifies the
 /// declared name (`pub fn http.Response.text(`, 0.0.25 `pub fn Response.text(`), breaks a long
 /// parameter list as `( a, b, )` and no longer prints an intrinsic body (`= @intrinsic(..)`): the
-/// first line's declared name is cut to its last segment, the space after `(` and the comma before
-/// `)` are dropped, and an intrinsic body is left out.
+/// first line's declared name is cut to its last segment, each line's parameter list loses the
+/// space after its `(` and the comma before its `)`, and an intrinsic body is left out.
 priv fn comparable(text: str) -> str {
     let out = ""
     let first = true
     for raw in text.lines() {
         if !first { out.push("\n") }
-        out.push(if first { unqualified(raw) } else { raw.clone() })
+        out.push(unflowed(if first { unqualified(raw) } else { raw.clone() }))
         first = false
     }
-    out.replace("( ", "(").replace(", )", ")")
+    out
+}
+
+/// Pure: a declaration line whose parameter list, printed as `( a, b, )`, is put back as `(a, b)`.
+/// The list is the first `(` outside the generic parameters, with no `"` or `=` before it, up to
+/// its matching `)`; nothing outside it changes.
+priv fn unflowed(line: str) -> str {
+    let angle: u64 = 0
+    let open = line.len()
+    for i in 0..line.len() {
+        let b = std.text.byte(line, i)
+        if b == 34 || b == 61 { return line.clone() }
+        if b == 60 { angle += 1 }
+        if b == 62 && angle > 0 { angle -= 1 }
+        if b == 40 && angle == 0 {
+            open = i
+            break
+        }
+    }
+    let depth: u64 = 0
+    for i in open..line.len() {
+        let b = std.text.byte(line, i)
+        if b == 40 { depth += 1 }
+        if b != 41 { continue }
+        depth -= 1
+        if depth > 0 { continue }
+        let list = line[open..i + 1].clone()
+        if list.starts_with("( ") { list = "(${list[2..list.len()].clone()}" }
+        if list.ends_with(", )") { list = "${list[0..list.len() - 3].clone()})" }
+        return "${line[0..open].clone()}$list${line[i + 1..line.len()].clone()}"
+    }
+    line.clone()
 }
 
 /// Pure: a declaration line with its declared name cut to the last segment and without an
@@ -685,18 +731,19 @@ priv const WIDEN_ROUNDS: u64 = 60
 priv fn answer_refusal(copy: str, workspace: str, refusal: str, packages: [(str, str)], mut found: Vec<Finding>) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
-    let changed = false
-    let ceilings = ceilings_asked(refusal)
-    for c in ceilings {
-        let path = std.path.join(copy, c.manifest)
-        let read: Option<str> = try { std.sys.Fs.read_text(path)? }
-        let .Some(text) = read else { continue }
-        let wider = widened(text, c.cap, c.lists)
-        if wider == text { continue }
-        std.sys.write_text(path, wider)?
-        changed = true
+    let manifests: Vec<(str, str)> = []
+    for c in ceilings_asked(refusal) {
+        if value_of(manifests, c.manifest) is .Some(_) { continue }
+        let read: Option<str> = try { std.sys.Fs.read_text(std.path.join(copy, c.manifest))? }
+        if read is .Some(text) { manifests.push((c.manifest.clone(), text)) }
     }
-    if changed { for f in ceiling_findings(refusal) { found.push(copy_of(f)) } }
+    let (texts, widenings) = widen_ceilings(refusal, manifests)
+    for t in texts {
+        if value_of(manifests, t.0) is .Some(text) && text == t.1 { continue }
+        std.sys.write_text(std.path.join(copy, t.0), t.1)?
+    }
+    let changed = !widenings.is_empty()
+    for f in widenings { found.push(copy_of(f)) }
     for d in deps_asked(refusal) {
         let path = std.path.join(copy, d.manifest)
         let read: Option<str> = try { std.sys.Fs.read_text(path)? }
