@@ -902,7 +902,9 @@ Each operation renders dialect SQL for `up` and knows its inverse for `down`; an
 no inverse requires an explicit one or makes the migration irreversible. `db/migrations.blood`
 lists the migrations compiled into the binary; a test fails if a file in `db/migrate/` is missing
 from the list. Applying uses the bookkeeping table upstream `sql.migrate` defines (version,
-name, SHA-256 checksum), so an edited applied migration is refused. Rollback is Vein's own
+name, SHA-256 checksum), so an edited applied migration is refused. A migration with no
+operations, as `vein generate migration` writes it, is skipped: not applied, not recorded, still
+pending, and the rest of the list applies (lead ruling R18, 2027-01-02). Rollback is Vein's own
 transaction: run `down`, delete the row. One migrator runs at a time, guarded by a database
 advisory lock on PostgreSQL and the write lock on SQLite. On PostgreSQL a second migrator waits
 for the first to finish, with no time limit (wave 4, ruling L-lock-wait; contracts 2).

@@ -1007,6 +1007,8 @@ pub fn preload<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, parent_ids: [i
 // Migrations
 pub struct Migration { pub version: i64, pub name: str, priv ops: Vec<Op> }
 pub fn Migration.new(version: i64, name: str) -> Migration
+/// No operation yet; `migrate` skips it (not applied, not recorded, still pending; ruling R18).
+pub fn Migration.is_empty(m: Migration) -> bool
 pub fn Migration.create_table(move m: Migration, name: str, define: (mut Table) -> ()) -> Migration
 pub fn Migration.drop_table(move m: Migration, name: str) -> Migration
 pub fn Migration.add_column(move m: Migration, table: str, name: str, kind: Column, options: ColumnOptions = ColumnOptions {}) -> Migration

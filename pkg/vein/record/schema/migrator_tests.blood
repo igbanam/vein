@@ -370,3 +370,69 @@ test "a bookkeeping row another migrator already deleted rolls the undo back" {
         assert calls.get_cloned(calls.len() - 1) == .Some(.Rollback { tx_id: 1 })
     }
 }
+
+// How many rows the bookkeeping table holds for `version` (SQLite).
+priv fn migration_recorded(version: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM schema_migrations WHERE version = ${version}".scalar<i64>()?
+}
+
+test "an empty migration is skipped and stays pending" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let blank = Migration.new(2, "add_indexes")
+        assert migrate([migration_posts(), blank])? == 1
+        assert migration_recorded(2)? == 0
+        assert pending([migration_posts(), Migration.new(2, "add_indexes")])? == [2]
+        assert migrate([migration_posts(), Migration.new(2, "add_indexes")])? == 0
+    }
+}
+
+test "the migrations after an empty one still apply" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let third = Migration.new(3, "create_tags").create_table("tags") { mut t => t.text("name") }
+        assert migrate([migration_posts(), Migration.new(2, "add_indexes"), third])? == 2
+        assert migration_table_present("posts")?
+        assert migration_table_present("tags")?
+        assert migration_recorded(3)? == 1
+    }
+}
+
+test "a list of only empty migrations applies nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert migrate([Migration.new(2, "add_indexes")])? == 0
+        assert pending([Migration.new(2, "add_indexes")])? == [2]
+    }
+}
+
+test "an empty migration filled in later applies and is recorded" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert migrate([migration_posts(), Migration.new(2, "add_indexes")])? == 1
+        let filled = Migration.new(2, "add_indexes").add_index("posts", ["title"])
+        assert migrate([migration_posts(), filled])? == 1
+        assert migration_recorded(2)? == 1
+        let again = Migration.new(2, "add_indexes").add_index("posts", ["title"])
+        assert pending([migration_posts(), again])?.is_empty()
+    }
+}
+
+test "a rollback steps over an empty migration and leaves it pending" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let ms = [migration_posts(), Migration.new(2, "add_indexes"), migration_authors_at(3)]
+        assert migrate(ms)? == 2
+        assert rollback(ms, 1)? == 1
+        assert !migration_table_present("authors")?
+        assert migration_table_present("posts")?
+        assert rollback(ms, 5)? == 1
+        assert !migration_table_present("posts")?
+        assert pending(ms)? == [1, 2, 3]
+        assert migrate(ms)? == 2
+    }
+}
+
+test "Migration.is_empty is true until the migration has an operation" {
+    assert Migration.new(2, "add_indexes").is_empty()
+    assert !Migration.new(2, "add_indexes").add_index("posts", ["title"]).is_empty()
+}
+
+priv fn migration_authors_at(version: i64) -> Migration {
+    Migration.new(version, "create_authors").create_table("authors") { mut t => t.text("name") }
+}

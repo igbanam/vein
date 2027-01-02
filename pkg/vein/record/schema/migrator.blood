@@ -18,6 +18,12 @@ namespace vein.record
 /// the applied versions inside the run's transaction, after the migrator lock is taken (ruling
 /// W2-40), so a migrator that finished meanwhile is seen; a refused run writes nothing.
 ///
+/// A migration with no operation (`Migration.is_empty`, as `vein generate migration` writes it)
+/// is skipped (lead ruling R18): it is not applied, not recorded in `schema_migrations` and not
+/// counted, so it stays pending; the others apply as usual. Once it has an operation it applies
+/// and is recorded like any other (nothing was checksummed while it was empty). Its version still
+/// orders it: a filled-in migration older than the newest applied one is refused as above.
+///
 /// The checksum recorded for each migration is over Vein's rendered SQL, so the pinned
 /// conformance tables are a compatibility surface: a renderer change makes an already applied
 /// migration fail `MigrationMismatch`.
@@ -41,7 +47,8 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } 
 /// the migration's `down_sql` statements one by one and deletes its bookkeeping row. An applied
 /// version missing from `migrations`, or one without an inverse, fails `Irreversible { version }`;
 /// the undos before it stay undone. An `execute` whose `down` text holds several statements
-/// fails when it runs: give each statement its own `execute`.
+/// fails when it runs: give each statement its own `execute`. An empty migration is never
+/// applied (`migrate` skips it), so it is not one of the `steps`.
 pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fails { Error } {
     let dialect = sql.Db.dialect()
     checked_dialect(dialect)?
@@ -59,7 +66,8 @@ pub fn rollback(migrations: [Migration], steps: u64) -> u64 needs { sql.Db } fai
 }
 
 /// The versions not yet applied, ascending. A version lower than the newest applied is listed
-/// too, but `migrate` refuses it (`SchemaMismatch`, "older than the newest applied").
+/// too, but `migrate` refuses it (`SchemaMismatch`, "older than the newest applied"). An empty
+/// migration (`Migration.is_empty`) is listed until it has an operation and is applied.
 pub fn pending(migrations: [Migration]) -> Vec<i64> needs { sql.Db } fails { Error } {
     let dialect = sql.Db.dialect()
     checked_dialect(dialect)?
@@ -116,10 +124,14 @@ pub fn check_schema<T: sql.Table>() needs { sql.Db } fails { Error } {
     }
 }
 
-// The upstream list, sorted by version; a repeated version is `Database(.Usage)`.
+// The upstream list, sorted by version, without the empty migrations (ruling R18: upstream
+// refuses an empty `up`); a repeated version is `Database(.Usage)`.
 priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
     let list: Vec<sql.Migration> = []
     for m in migrations {
+        if m.is_empty() {
+            continue
+        }
         list.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up_sql(dialect)? })
     }
     list.sort_by { a, b => if a.version < b.version { .Less } else if a.version > b.version { .Greater } else { .Equal } }
