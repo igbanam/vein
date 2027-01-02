@@ -13,16 +13,18 @@ namespace vein.record
 ///
 /// A pending migration whose version is lower than the newest applied one is refused before
 /// anything runs: `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older
-/// than the newest applied" }`, naming the smallest such `v`. Rails would run it; Vein asks the
+/// than the newest applied (<n>): renumber it to a version above <n>" }`, naming the smallest such
+/// `v` and the newest applied `n`. Rails would run it; Vein asks the
 /// team to renumber interleaved migrations. `pending` still lists such a version. The check reads
 /// the applied versions inside the run's transaction, after the migrator lock is taken (ruling
 /// W2-40), so a migrator that finished meanwhile is seen; a refused run writes nothing.
 ///
-/// A migration with no operation (`Migration.is_empty`, as `vein generate migration` writes it)
-/// is skipped (lead ruling R18): it is not applied, not recorded in `schema_migrations` and not
-/// counted, so it stays pending; the others apply as usual. Once it has an operation it applies
+/// A migration that would run no statement (`Migration.is_empty`: no operation, as `vein generate
+/// migration` writes it, or only blank `execute`s) is skipped (lead ruling R18): it is not
+/// applied, not recorded in `schema_migrations` and not counted, so it stays pending; the others apply as usual. Once it has an operation it applies
 /// and is recorded like any other (nothing was checksummed while it was empty). Its version still
-/// orders it: a filled-in migration older than the newest applied one is refused as above.
+/// orders it (and a repeated version is refused even when one of them is empty): a migration filled
+/// in after a newer one was applied is older than the newest applied, and is refused as above.
 ///
 /// The checksum recorded for each migration is over Vein's rendered SQL, so the pinned
 /// conformance tables are a compatibility surface: a renderer change makes an already applied
@@ -37,7 +39,7 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { sql.Db } fails { Error } 
     let run = migrate_locked(list, dialect) catch { e => fail .Database(e) }
     match run {
         .Ran { count } => count,
-        .Older { version } => fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${version} is older than the newest applied" },
+        .Older { version, newest } => fail .SchemaMismatch { table: "schema_migrations", detail: "migration ${version} is older than the newest applied (${newest}): renumber it to a version above ${newest}" },
     }
 }
 
@@ -125,8 +127,19 @@ pub fn check_schema<T: sql.Table>() needs { sql.Db } fails { Error } {
 }
 
 // The upstream list, sorted by version, without the empty migrations (ruling R18: upstream
-// refuses an empty `up`); a repeated version is `Database(.Usage)`.
+// refuses an empty `up`). A version repeated anywhere in `migrations`, an empty migration's
+// included, is `Database(.Usage)`.
 priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.Migration> fails { Error } {
+    let versions: Vec<i64> = []
+    for m in migrations {
+        versions.push(m.version)
+    }
+    versions.sort()
+    for i in 1..versions.len() {
+        if versions[i] == versions[i - 1] {
+            fail .Database(.Usage)
+        }
+    }
     let list: Vec<sql.Migration> = []
     for m in migrations {
         if m.is_empty() {
@@ -135,11 +148,6 @@ priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.
         list.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up_sql(dialect)? })
     }
     list.sort_by { a, b => if a.version < b.version { .Less } else if a.version > b.version { .Greater } else { .Equal } }
-    for i in 1..list.len() {
-        if list[i].version == list[i - 1].version {
-            fail .Database(.Usage)
-        }
-    }
     list
 }
 
@@ -148,7 +156,7 @@ priv fn upstream_list(migrations: [Migration], dialect: sql.Dialect) -> Vec<sql.
 @derive(Copy)
 priv enum LockedRun {
     Ran { count: u64 }
-    Older { version: i64 }
+    Older { version: i64, newest: i64 }
 }
 
 // The smallest pending version lower than the newest applied one (`applied` newest first):
@@ -181,7 +189,7 @@ priv fn migrate_in_tx(list: [sql.Migration], dialect: sql.Dialect) -> LockedRun 
         _ => fail sql.Error.Internal,
     }
     if older_pending(list, applied) is .Some(version) {
-        return LockedRun.Older { version }
+        return LockedRun.Older { version, newest: applied.get_cloned(0) ?? 0 }
     }
     LockedRun.Ran { count: sql.migrate(list)? }
 }

@@ -934,7 +934,8 @@ pub struct ModelAttrs {
 //   missing one.
 // - W2-35: `migrate` detects a pending migration older than the newest applied one and fails
 //   `SchemaMismatch { table: "schema_migrations", detail: "migration <v> is older than the newest
-//   applied" }` with the version named; `migrate` and `pending` say so.
+//   applied" }` with the version named; `migrate` and `pending` say so. (Ruling R18 extends the
+//   detail with what to do: "... applied (<n>): renumber it to a version above <n>".)
 // - W2-36: `lock_version` is BIGINT on PostgreSQL; `Column.Integer` stays INTEGER.
 pub trait Model {
     fn id(x: Self) -> i64
@@ -1007,7 +1008,8 @@ pub fn preload<C: sql.Table + sql.Row>(foreign_key: sql.Col<i64>, parent_ids: [i
 // Migrations
 pub struct Migration { pub version: i64, pub name: str, priv ops: Vec<Op> }
 pub fn Migration.new(version: i64, name: str) -> Migration
-/// No operation yet; `migrate` skips it (not applied, not recorded, still pending; ruling R18).
+/// Runs no statement (no operation yet, or only `execute`s whose `up` is whitespace and `;`);
+/// `migrate` skips it (not applied, not recorded, still pending; ruling R18).
 pub fn Migration.is_empty(m: Migration) -> bool
 pub fn Migration.create_table(move m: Migration, name: str, define: (mut Table) -> ()) -> Migration
 pub fn Migration.drop_table(move m: Migration, name: str) -> Migration

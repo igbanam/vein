@@ -41,7 +41,7 @@ test "a pending migration older than the newest applied is refused" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         assert migrate([migration_authors()])? == 1
         let failed = (try migrate([migration_posts(), migration_authors()])).err()
-        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied (2): renumber it to a version above 2" })
         assert !migration_table_present("posts")?
     }
 }
@@ -54,7 +54,7 @@ test "the smallest older pending version is the one named" {
         let again = Migration.new(5, "late").create_table("late") { mut t => t.text("x") }
         assert migrate([late])? == 1
         let failed = (try migrate([again, a, b])).err()
-        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied (5): renumber it to a version above 5" })
     }
 }
 
@@ -239,7 +239,7 @@ test "on PostgreSQL an out-of-order migration is refused under the lock" {
         sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(1)] }] })
         sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version"], items: [sql.Record { vals: [.Int(2)] }] })
         let failed = (try migrate([migration_posts(), migration_authors()])).err()
-        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied" })
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 1 is older than the newest applied (2): renumber it to a version above 2" })
     }
 }
 
@@ -435,4 +435,39 @@ test "Migration.is_empty is true until the migration has an operation" {
 
 priv fn migration_authors_at(version: i64) -> Migration {
     Migration.new(version, "create_authors").create_table("authors") { mut t => t.text("name") }
+}
+
+test "a migration holding only blank executes is skipped and stays pending" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let blank = Migration.new(2, "blank").execute("", "")
+        let semis = Migration.new(3, "semis").execute(" ; \n", "SELECT 1")
+        assert migrate([migration_posts(), blank, semis])? == 1
+        assert migration_recorded(2)? == 0
+        assert migration_recorded(3)? == 0
+        assert pending([migration_posts(), Migration.new(2, "blank").execute("", ""), Migration.new(3, "semis").execute(" ; \n", "SELECT 1")])? == [2, 3]
+    }
+}
+
+test "a migration is empty when it would run no statement" {
+    assert Migration.new(2, "x").execute("", "").is_empty()
+    assert Migration.new(2, "x").execute(";", "DROP TABLE t").execute("  ", "").is_empty()
+    assert !Migration.new(2, "x").execute("", "").execute("SELECT 1", "").is_empty()
+}
+
+test "an empty migration filled in after a newer one applied is refused with what to do" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert migrate([migration_posts(), Migration.new(2, "add_indexes")])? == 1
+        assert migrate([migration_posts(), Migration.new(2, "add_indexes"), migration_authors_at(3)])? == 1
+        let filled = Migration.new(2, "add_indexes").add_index("posts", ["title"])
+        let failed = (try migrate([migration_posts(), filled, migration_authors_at(3)])).err()
+        assert failed is .Some(.SchemaMismatch { table: "schema_migrations", detail: "migration 2 is older than the newest applied (3): renumber it to a version above 3" })
+        assert migration_recorded(2)? == 0
+    }
+}
+
+test "an empty migration sharing a version with another is refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        assert (try migrate([migration_posts(), Migration.new(1, "again")])).err() is .Some(.Database(.Usage))
+        assert !migration_table_present("posts")?
+    }
 }
