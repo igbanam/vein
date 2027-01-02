@@ -240,3 +240,9 @@ One bold-dated paragraph per event. Name heads, session ids, numbers, decisions.
   - `sql.sqlite.Open` provided in a non-entry function without `std.sys.Random` is refused with a message that names the wrong fix ("declare `needs { sql.sqlite.Sqlite, sql.Db }`"); the fix is `std.sys.Random` in `needs`.
   - Port 3000 on this machine is held by another project's Ruby server; `vein dev` in a scratch app may report "Address already in use" and still serve on 127.0.0.1.
 - Next: Task 10 (final gates and review), then the owner's checkpoint (STATE §6 item 21).
+
+## 2027-01-02 — v0.8.0 released (wave 5b, Blood 0.0.30)
+
+- Owner: fix every deferred minor and the empty-migration failure, then merge; push `release`; tag, release and update every distribution channel.
+- Before the merge: minors A (survey tool), B (code, tests, docs) and the empty-migration fix (R18 supersedes W2B-3: a migration that runs no statement is skipped, not recorded, and stays pending) merged into `up30` (109a241, 94e8673, 917a09a); gates green (7,838 tests; gate 8 on PostgreSQL 19.0 and 15.20).
+- `release`: merge 15a827a, changelog/date commits 19212c4 and 0d30fe3; tag `v0.8.0` on 0d30fe3; GitHub Release with the three archives and `SHA256SUMS`; Homebrew formula 731b09c in `igbanam/homebrew-servings`; Pages live. Checks run and not run: `plans/wp/STATE.md` section 6, item 21.
