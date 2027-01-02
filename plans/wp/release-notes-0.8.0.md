@@ -68,8 +68,8 @@ What you may notice after the upgrade:
 - **A `sql.Db` layer of your own** without `..` must implement `begin_with_foreign_keys`
   (Blood 0.0.27); generated apps have none.
 - **S3 needs TLS at the root.** `vein.storage.s3.Blobs` talks to the bucket through
-  `http.Client.Live`, which needs `tls.Tls` on Blood 0.0.30: an app that uses it provides
-  `tls.Unaudited` in `main`, as Redis and the mailer do.
+  `http.Client.Live`, which needs a `tls.Tls` layer since v0.8.0 (Blood 0.0.30): an app that
+  uses it provides `tls.Unaudited` in `main`, as Redis and the mailer do.
 
 What did not change, though Blood's release notes may make you ask:
 
