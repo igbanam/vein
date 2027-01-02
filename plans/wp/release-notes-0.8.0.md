@@ -55,6 +55,7 @@ their changes are all in 0.0.30). It adds no feature. It is the same default sta
 
 What you may notice after the upgrade:
 
+- **Fixed: an empty migration no longer fails every migrating test.** A migration with no operations yet (as `vein generate migration` writes it) is skipped by `db migrate` and the tests: not applied, not recorded, still pending, named in one line; filled in, it applies like any other (ruling R18). In an app made by 0.7.0, two generated tests still fail while a migration is empty: "rolling every migration back ..." compares `migrate` with `migrations().len()` (compare with what the first `migrate` returned instead), and the full app's seeds test asserts `pending(...)` is empty (assert that `migrate` has nothing left to apply instead).
 - **A query on a table that does not exist** fails `sql.Error.Usage`, where it failed
   `NotFound` (SQLite's report changed in Blood 0.0.27; `NotFound` is now for missing rows only).
   `vein.record` passes it on as `Error.Database(Usage)`. The page or the JSON a user gets is the

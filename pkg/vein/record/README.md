@@ -21,7 +21,7 @@ PostgreSQL. Generated models are plain structs with `sql.Table`, `sql.Row` and
   `preload`.
 - Migrations: `Migration` (`create_table`, `drop_table`, `add_column`, `remove_column`,
   `rename_column`, `change_column_null`, `add_index`, `remove_index`, `add_reference`, `execute`,
-  `up_sql`, `down_sql`), `Column`, `Table`, `migrate`, `rollback`, `pending`, `structure`,
+  `up_sql`, `down_sql`, `is_empty`), `Column`, `Table`, `migrate`, `rollback`, `pending`, `structure`,
   `check_schema`, `check_times`.
 - Extras: `Sealed` (an encrypted column), `signed_id` and `require_signed`, `@derive(vein.record.Enum)`.
 - `Error`: `NotFound`, `Invalid(errors)`, `Stale`, `Irreversible { version }`,
@@ -44,7 +44,11 @@ PostgreSQL. Generated models are plain structs with `sql.Table`, `sql.Row` and
 - **One migrator at a time**: a `migrate` run is one write transaction (SQLite's write lock; on
   PostgreSQL also `pg_advisory_xact_lock(8342001)`); a failing migration undoes the whole run. An
   applied migration whose rendered SQL changed fails `MigrationMismatch`; a pending migration
-  older than the newest applied one is refused before anything runs.
+  older than the newest applied one is refused before anything runs, with a hint to renumber it.
+- A migration that runs no statement (`Migration.is_empty`: no operation, as `vein generate
+  migration` writes it, or only blank `execute`s) is skipped: not applied, not recorded in
+  `schema_migrations`, still listed by `pending`. Once it has an operation it applies and is
+  recorded like any other (ruling R18).
 - On PostgreSQL every Vein write transaction runs at READ COMMITTED whatever the server's
   default. Every PostgreSQL statement of this package was run on PostgreSQL 19.0 and 15.20 by
   `tools/vein-pg`: Vein recommends 19 and works from 15.
