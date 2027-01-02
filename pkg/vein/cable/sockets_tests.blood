@@ -1038,7 +1038,8 @@ test "the sockets a tick's read budget leaves unread are read first next tick" {
 priv const DETACH_LISTENER: i32 = 3
 priv const DETACH_CONN: i32 = 100
 
-/// A transport with one connection that sends an upgrade request once and takes every write.
+/// A transport with one connection that sends an upgrade request once and takes every write;
+/// `closed` counts the closes of that connection.
 priv struct OneUpgrade {
     accepted: bool = false
     asked: bool = false
@@ -1063,8 +1064,8 @@ impl http.Transport for OneUpgrade {
         .Moved { n: tx.len() - from }
     }
     fn shutdown_write(mut _t: Self, _fd: i32) {}
-    fn close(mut t: Self, _fd: i32) {
-        t.closed += 1
+    fn close(mut t: Self, fd: i32) {
+        if fd == DETACH_CONN { t.closed += 1 }
     }
 }
 
@@ -1103,7 +1104,7 @@ priv fn detach_now(ms: u64) -> http.Now {
     http.Now { ms, date: http.date_header(std.time.Timestamp { ns: 1_793_661_304_000_000_000 }) }
 }
 
-test "a connection detached from a custom transport is handed back to the server, not adopted" {
+test "a connection detached from a custom transport is handed back to the server, not adopted, and the server closes it through its transport" {
     provide { std.sys.Poll.Test, Detaching.Poll, Sockets.Memory(SocketLimits {}) } {
         let t = OneUpgrade {}
         let r = http.Reactor.open(http.Config {}, DETACH_LISTENER, 4)?
@@ -1116,17 +1117,22 @@ test "a connection detached from a custom transport is handed back to the server
         }
         let KeepDetached { detached } = move h
         let handed_back: u64 = 0
+        let closed_before = t.closed
         for d in move detached {
             match adopt(move d) {
                 .Some(back) => {
+                    // As the server does with what `on_upgrade` returns on a custom transport
+                    // (R12): unpack it and close it through its own transport.
                     let (_id, fd, _buffered) = back.into_raw()
                     if fd == DETACH_CONN { handed_back += 1 }
+                    t.close(fd)
                 },
                 .None => {},
             }
         }
         r.close(mut t)
         assert handed_back == 1
+        assert closed_before == 0 && t.closed == 1
         assert Sockets.count() == 0 && Sockets.refused().is_empty()
         let lodged = match Sockets.lend(DETACH_CONN) {
             .Some(fd) => {
@@ -1136,5 +1142,71 @@ test "a connection detached from a custom transport is handed back to the server
             .None => false,
         }
         assert !lodged
+    }
+}
+
+// `lodge` and `lend`, keyed by descriptor number, with virtual descriptors (Blood's `Fd.virtual`).
+
+/// Lodges a virtual descriptor for `id` and answers its number (`-1` when `id` is out of range).
+priv fn lodge_virtual(id: u32) -> i32 needs { Sockets } {
+    match std.os.Fd.virtual(id) {
+        .Some(fd) => {
+            let raw = fd.borrow().raw_fd()
+            Sockets.lodge(move fd)
+            raw
+        },
+        .None => -1,
+    }
+}
+
+/// The number of the descriptor `lend` gives for `raw`, let go of at once; `None` when none is kept.
+priv fn lent(raw: i32) -> Option<i32> needs { Sockets } {
+    match Sockets.lend(raw) {
+        .Some(fd) => .Some(std.os.into_raw(move fd)),
+        .None => .None,
+    }
+}
+
+test "a lent descriptor leaves the table, so a second lend finds nothing" {
+    provide { Sockets.Memory(SocketLimits {}) } {
+        let a = lodge_virtual(1)
+        assert lent(a) == .Some(a)
+        assert lent(a) == .None
+    }
+}
+
+test "lending one of several lodged descriptors leaves each other one to be lent once" {
+    provide { Sockets.Memory(SocketLimits {}) } {
+        let a = lodge_virtual(1)
+        let b = lodge_virtual(2)
+        let c = lodge_virtual(3)
+        let d = lodge_virtual(4)
+        assert lent(b) == .Some(b)
+        assert lent(a) == .Some(a)
+        assert lent(d) == .Some(d)
+        assert lent(c) == .Some(c)
+        assert lent(a) == .None && lent(b) == .None && lent(c) == .None && lent(d) == .None
+    }
+}
+
+test "a descriptor lent and lodged again is lent again" {
+    provide { Sockets.Memory(SocketLimits {}) } {
+        let a = lodge_virtual(1)
+        let b = lodge_virtual(2)
+        match Sockets.lend(a) {
+            .Some(fd) => Sockets.lodge(move fd),
+            .None => assert false,
+        }
+        assert lent(b) == .Some(b)
+        assert lent(a) == .Some(a)
+        assert lent(a) == .None
+    }
+}
+
+test "nothing is lent for a number never lodged" {
+    provide { Sockets.Memory(SocketLimits {}) } {
+        let a = lodge_virtual(1)
+        assert lent(a + 1) == .None
+        assert lent(a) == .Some(a)
     }
 }

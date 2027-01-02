@@ -203,6 +203,16 @@ first grant (`rewrite: ./package.blood: 41:9: Grant needs a field 'source'`, in 
    lines at the end of `HostServices`; and `crypto.Crypto, tls.Tls, ` after every
    `std.sys.TlsRoots, ` in a `needs` (13 lines in `pgapp`). A PostgreSQL app with a mailer
    adds `tls.Tls,` above `// vein:run-needs` too; its `tls.Unaudited` line is already there.
+   To find the `needs` lines still to change, run in the app's folder:
+
+   ```
+   grep -n 'std\.sys\.TlsRoots,' main.blood | grep -v 'TlsRoots, crypto\.Crypto, tls\.Tls' | grep -v 'TlsRoots, std\.sys\.Signals'
+   ```
+
+   It lists every line naming `std.sys.TlsRoots,` without `crypto.Crypto, tls.Tls` after it,
+   leaving out `HostServices`' own line (`std.sys.TlsRoots, std.sys.Signals`), which does not
+   change. Before the edit it lists the 13 lines; after it, nothing (checked on an app `vein new
+   --database postgresql` 0.8.0 made, and on the same file with the edit undone).
 
 ### 7. An app with a mailer: `app/mailers/mail.blood`
 
