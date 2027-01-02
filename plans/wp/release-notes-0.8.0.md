@@ -47,7 +47,8 @@ their changes are all in 0.0.30). It adds no feature. It is the same default sta
   - `app/mailers/mail.blood`: `MailDelivery` needs `tls.Tls`;
   - the tests: every test scope with an in-memory SQLite database provides
     `std.sys.Random.Fixed`;
-  - `Dockerfile`: Blood's installer at `v0.0.30` and its SHA-256.
+  - `Dockerfile`: Blood's installer at `v0.0.30` and its SHA-256, and the comment on which
+    Clang Blood needs (18 or newer for arm64, 16 or newer for x86-64).
 
   That was measured by generating the same apps with both versions and comparing them
   (`plans/wp/upgrade-0.7.0-to-0.8.0.md`), and it is what the upgrade below changes.
@@ -66,6 +67,9 @@ What you may notice after the upgrade:
   descriptor to the process's exit.
 - **A `sql.Db` layer of your own** without `..` must implement `begin_with_foreign_keys`
   (Blood 0.0.27); generated apps have none.
+- **S3 needs TLS at the root.** `vein.storage.s3.Blobs` talks to the bucket through
+  `http.Client.Live`, which needs `tls.Tls` on Blood 0.0.30: an app that uses it provides
+  `tls.Unaudited` in `main`, as Redis and the mailer do.
 
 What did not change, though Blood's release notes may make you ask:
 
@@ -102,7 +106,8 @@ each app's `vein ci` passed after them on Blood 0.0.30. In short:
 8. Tests: `std.sys.Random.Fixed` before `sql.sqlite.Memory` in each one-line `provide` that has
    no `std.sys.Random` layer; a PostgreSQL app with a mailbox gives one test `tls.Disabled,
    crypto.Unaudited`.
-9. `Dockerfile`: Blood's installer at `v0.0.30`, with its SHA-256.
+9. `Dockerfile`: Blood's installer at `v0.0.30`, with its SHA-256 (and, to match a new app, the
+   comment on Clang).
 10. `vein ci`.
 
 Without the two anchors of step 6, a `vein generate mailer` run later prints two `skip` lines

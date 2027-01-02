@@ -259,6 +259,15 @@ RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/i
 The SHA-256 is that of `tools/install/install.sh` at Blood's tag `v0.0.30`, checked again for
 this record (`shasum -a 256`). The image was not built.
 
+The comment on Clang above the first `FROM` changed too (only a comment: Debian 13 ships Clang 19,
+which is new enough either way); to match a new app, make its three lines 0.8.0's:
+
+```
+# Debian 13: Blood needs Clang 18 or newer to build for arm64 and Clang 16 or newer for x86-64
+# (Debian 12 ships 14, Debian 13 ships 19). Both stages use one release, so the binary finds the
+# glibc it was built against.
+```
+
 ### 10. Check, test, serve
 
 ```sh
@@ -285,7 +294,8 @@ the keys, `gen/` and the migrations' timestamps aside). After the steps above, `
 in where the `vein.mail` and `vein.mail.smtp` lines stand among the dependencies. `main.blood` differs only in the doc comment above
 `HostServices` (0.8.0's names the two anchors). The rest:
 
-- `Dockerfile`: the installer lines (step 9); and, for an app whose Vein is a `file://` source,
+- `Dockerfile`: the installer lines (step 9) and the comment on Clang (Blood 0.0.30 needs 18 or
+  newer to build for arm64, 16 or newer for x86-64); and, for an app whose Vein is a `file://` source,
   the note in place of `RUN blood pkg fetch` (not a difference for an app at a tag).
 - `AGENTS.md`: the link to the Vein skill names `v0.8.0` (change it by hand if you like); and a
   note for an app whose Vein is a `file://` source.
