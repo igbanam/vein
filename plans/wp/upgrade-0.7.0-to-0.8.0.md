@@ -321,9 +321,10 @@ Not run:
 - **PostgreSQL against a server.** The upgraded apps' tests need none. Gate 8 ran new 0.8.0 apps
   on PostgreSQL 19 and 15 (82 of 82 each), and an upgraded `pgapp` differs from a new one only in
   the order of two dependency lines and one doc comment.
-- **A PostgreSQL URL with `sslmode=require`, Redis over `rediss://`, and SMTP.** The packages'
-  own tests show that each starts a TLS handshake under `tls.Unaudited` (a ClientHello on the
-  wire) and fails closed under `tls.Disabled`, and `tools/vein-pg` with `sslmode=require` against
+- **A PostgreSQL URL with `sslmode=require`, Redis over `rediss://`, and SMTP.** The Redis
+  adapters' and the SMTP adapter's own tests (SMTP: implicit TLS only, ruling R14) show that each
+  starts a TLS handshake under `tls.Unaudited` (a ClientHello on the wire) and fails closed under
+  `tls.Disabled`; PostgreSQL has no such test, but `tools/vein-pg` with `sslmode=require` against
   PostgreSQL 19 with a self-signed certificate reached the handshake (the server logged "alert
   bad certificate": the client refused the unknown certificate, as 0.0.25 does). A full pass with
   a certificate the client trusts was not run (ruling R13).

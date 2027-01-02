@@ -29,7 +29,10 @@ their changes are all in 0.0.30). It adds no feature. It is the same default sta
   cryptography that ran implicitly before 0.0.27, now named: nothing is weaker or stronger than
   in 0.7.0, and both stay unaudited (decision D2). `crypto` joins the approved dependencies
   (owner decision O1). A PostgreSQL URL with `sslmode=require`, Redis over `rediss://` and SMTP
-  with STARTTLS or implicit TLS start their handshake as before; tests in each adapter check it.
+  with STARTTLS or implicit TLS start their handshake as before. Tests in the Redis adapters and
+  the SMTP adapter (implicit TLS) check it; for PostgreSQL with `sslmode=require` a recorded
+  manual run of `tools/vein-pg` saw the handshake start (a full pass needs a certificate the
+  machine trusts, ruling R13).
 - **What a generator writes changed with Blood.** An app made by 0.8.0 differs from the same app
   made by 0.7.0 in:
   - `package.blood`: the pin and the tags; every grant names its source (`source: .Blood`, or
