@@ -149,7 +149,7 @@ Anything not on this list is a decision point: stop and ask the owner.
 | Kind | Allowed |
 |---|---|
 | Blood standard library | all of `std` |
-| First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `crypto` (owner, 2027-01-01: "embrace the new dependency"; Blood 0.0.30's `sql.pg` and `tls.io` depend on it, and `sql.pg` needs a `crypto.Crypto` layer the caller provides, which is `crypto.Unaudited` under D2), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
+| First-party Blood packages (`source: .Blood`) | `http`, `sql`, `sql.sqlite`, `sql.pg` (with their own transitive `bsqlite`, `pg`, `tls`, `tls.io`, `schedule`), `crypto` (owner, 2027-01-01: "embrace the new dependency"; Blood 0.0.30's `sql.pg` and `pg` depend on it, and `sql.pg` needs a `crypto.Crypto` layer the caller provides, which is `crypto.Unaudited` under D2), `config`, `toml`, `yaml`, `log`, `cache`, `pool`, `regex`, `md`, `image`, `time`, `redis`, `ratelimit`, `decimal`, `html` (owner, 2026-12-25: "also adopt the first party html from Blood"), and `verify` as a test dependency |
 | Vendored data | Turbo and Stimulus JavaScript builds (MIT), pinned by version and SHA-256; Lexxy 1.0.7, MIT, vendored from the `lexxy` gem's bundled build, with the notices of the libraries bundled in it (owner, 2026-12-30; E1, E2, E7; ruling W5-2; `vendor/lexxy/`; the owner approved 1.0.7, the newest `lexxy` gem release, with its checksums on 2026-12-30, before it was committed, W5-3) |
 | Vein-authored JavaScript | `vein_cable.js`, `vein_upload.js` (owner, 2026-12-26), `vein_editor_upload.js` (owner, 2026-12-30; E3, W5-2): `pkg/vein/cable/js/vein_cable.js`, `pkg/vein/storage/js/vein_upload.js` and `pkg/vein/richtext/js/vein_editor_upload.js`, each listed in its folder's `SHA256SUMS`, no dependencies, no build step, no JavaScript tool (W3-22, W3-27, W5-5; contracts 20, "Vein-authored scripts") |
 | Run-time environment | the OS zoneinfo directory; `ffmpeg`, `ffprobe`, `pdftoppm` when present |
@@ -1534,10 +1534,10 @@ Package {
         Dep { name: "veincli", source: .Git { url: "https://github.com/igbanam/vein.git", tag: "v0.8.0", path: "apps/vein" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio, .Tty] }
     ]
     grants: [
-        Grant { via: ["veincli", "vein", "config"], caps: [.Env, .Fs] }
-        Grant { via: ["veincli", "vein"], caps: [.Clock, .Env, .Fs, .Random] }
-        Grant { via: ["veincli", "vein.assets"], caps: [.Fs] }
-        Grant { via: ["veincli", "vein.crypto"], caps: [.Clock, .Random] }
+        Grant { via: ["veincli", "vein", "config"], source: .Blood, caps: [.Env, .Fs] }
+        Grant { via: ["veincli", "vein"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein" }, caps: [.Clock, .Env, .Fs, .Random] }
+        Grant { via: ["veincli", "vein.assets"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/assets" }, caps: [.Fs] }
+        Grant { via: ["veincli", "vein.crypto"], source: .Git { url: "https://github.com/igbanam/vein.git", path: "pkg/vein/crypto" }, caps: [.Clock, .Random] }
     ]
 }
 ```
